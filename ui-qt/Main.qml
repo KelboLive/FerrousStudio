@@ -13,7 +13,7 @@ import com.kdab.dockwidgets 2.0 as KDDW
 //
 // KDDW panel ids are the stable manifest used by docklayoutcontroller.*:
 //   scenes, sources, preview, controls, properties, mixer, stats, performance,
-//   browser, soundboard, tiktok, tiktok-chat, vst3
+//   browser, soundboard, tiktok, tiktok-chat, vst3, filters
 //
 // The Browser dock (Custom Browser Dock in the egui app) is a WebView2 child
 // HWND over browserArea. It is declared but closed in the default layout and
@@ -99,6 +99,7 @@ ApplicationWindow {
     readonly property bool tiktokOpen: tiktokDw.isOpen
     readonly property bool tiktokChatOpen: tiktokChatDw.isOpen
     readonly property bool vst3Open: vst3Dw.isOpen
+    readonly property bool filtersOpen: filtersDw.isOpen
     property bool viewMenuOpen: false
 
     // Native WebView2 airspace guard: in-scene QML cannot draw over the child
@@ -181,6 +182,9 @@ ApplicationWindow {
         // VST3 lives as a second tab in the Properties group (the egui
         // Properties panel has no VST3 surface). Keep Properties current.
         propertiesDw.addDockWidgetAsTab(vst3Dw);
+        // Filters is the third tab: the schema-generated chain editor for the
+        // selected source. It is opened from Properties' "Filters…" or View.
+        propertiesDw.addDockWidgetAsTab(filtersDw);
         propertiesDw.setAsCurrentTab();
         // Browser lives as a closed tab in the Controls group: out of the
         // default layout, but reopening from View restores it in place.
@@ -492,6 +496,7 @@ ApplicationWindow {
             tiktokOpen: root.tiktokOpen
             tiktokChatOpen: root.tiktokChatOpen
             vst3Open: root.vst3Open
+            filtersOpen: root.filtersOpen
             onNativeFallbackToggled: function (value) {
                 root.nativeFallback = value
             }
@@ -528,6 +533,14 @@ ApplicationWindow {
                 else {
                     vst3Dw.open()
                     dockLayout.activatePanel("vst3")
+                }
+            }
+            onFiltersToggleRequested: {
+                if (filtersDw.isOpen)
+                    filtersDw.close()
+                else {
+                    filtersDw.open()
+                    dockLayout.activatePanel("filters")
                 }
             }
             onSaveLayoutRequested: dockLayout.save()
@@ -607,6 +620,11 @@ ApplicationWindow {
                 PropertiesPanel {
                     id: propertiesPanel
                     selectedSourceId: root.selectedSourceId
+                    onFiltersRequested: {
+                        if (!filtersDw.isOpen)
+                            filtersDw.open()
+                        dockLayout.activatePanel("filters")
+                    }
                 }
             }
 
@@ -711,6 +729,18 @@ ApplicationWindow {
                 Vst3Panel {
                     id: vst3Panel
                     dockFloating: vst3Dw.isFloating
+                }
+            }
+
+            KDDW.DockWidget {
+                id: filtersDw
+                uniqueName: "filters"
+                title: "Filters"
+                objectName: "dw-filters"
+
+                FiltersPanel {
+                    id: filtersPanel
+                    selectedSourceId: root.selectedSourceId
                 }
             }
         }
@@ -2535,13 +2565,197 @@ ApplicationWindow {
                     console.log("[verify] diagnostics scan:",
                                 diagnosticsBridge.verifyBundleScan())
                     console.log("[verify] diagnostics final:", diagnosticsBridge.report())
-                    console.log("[verify] verify done | obs:",
-                                obsImportBridge.available,
-                                "| preflight:", preflightBridge.available,
-                                "| diagnostics:", diagnosticsBridge.available)
-                    verifyTimer.stop()
-                    Qt.quit()
                 }
+                break
+            case 160:
+                // ---- Filters: schema, add menu, chain edits, validation -----
+                {
+                    const report = JSON.parse(filtersBridge.report())
+                    console.log("[verify] filters schema:", report.schema,
+                                "| available:", report.available,
+                                "| max chain:", report.maxChain)
+                    console.log("[verify] filters video kinds:", report.kinds.join(", "))
+                    console.log("[verify] filters audio kinds:",
+                                filtersBridge.audioKinds.map(
+                                    function (kind) { return kind.id }).join(", "))
+                    console.log("[verify] filters planned (never offered):",
+                                report.planned.length > 0 ? report.planned.join(", ") : "none")
+                    // Every id the bridge offers must come from schema `kinds`
+                    // (implemented). A planned id in the menu would fail here.
+                    const planned = report.planned
+                    let offeredPlanned = []
+                    for (let k = 0; k < report.kinds.length; ++k) {
+                        if (planned.indexOf(report.kinds[k]) >= 0)
+                            offeredPlanned.push(report.kinds[k])
+                    }
+                    console.log("[verify] filters offered-but-planned:", offeredPlanned.length,
+                                "| categories:", filtersBridge.kindGroups.length)
+                    // The Add menu is a flat projection of kindGroups: a header
+                    // per category, then one entry per implemented kind.
+                    const menu = filtersPanel.addMenuModel()
+                    const headers = []
+                    let menuKinds = 0
+                    for (let m = 0; m < menu.length; ++m) {
+                        if (menu[m].header)
+                            headers.push(menu[m].label)
+                        else
+                            menuKinds += 1
+                    }
+                    console.log("[verify] filters add menu entries:", menuKinds,
+                                "| categories:", headers.join(" / "))
+
+                    if (root.selectedSourceId <= 0) {
+                        const collection = JSON.parse(engineBridge.collectionJson)
+                        for (let s = 0; s < collection.scenes.length
+                                        && root.selectedSourceId <= 0; ++s) {
+                            const items = collection.scenes[s].items
+                            for (let i = 0; i < items.length; ++i) {
+                                if (Number(items[i].id) > 0) {
+                                    root.selectedSourceId = Number(items[i].id)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if (!filtersDw.isOpen)
+                        filtersDw.open()
+                    dockLayout.activatePanel("filters")
+                    filtersBridge.setMedia("video")
+                    console.log("[verify] filters source:", filtersBridge.sourceId,
+                                "|", filtersBridge.sourceName,
+                                "| rows:", filtersBridge.filterCount)
+
+                    console.log("[verify] filters add chroma_key:",
+                                filtersBridge.add("chroma_key"),
+                                "| rows:", filtersBridge.filterCount)
+                    console.log("[verify] filters add color_correction:",
+                                filtersBridge.add("color_correction"),
+                                "| rows:", filtersBridge.filterCount)
+                    console.log("[verify] filters add scroll:",
+                                filtersBridge.add("scroll"),
+                                "| rows:", filtersBridge.filterCount)
+
+                    console.log("[verify] filters set similarity=520:",
+                                filtersBridge.setParam(0, "similarity", 520),
+                                "| chain:", filtersBridge.chainJson)
+                    console.log("[verify] filters set scroll speed_x=40:",
+                                filtersBridge.setParam(2, "speed_x", 40))
+                    console.log("[verify] filters move 2->0:", filtersBridge.move(2, 0),
+                                "| order:", JSON.stringify(filtersBridge.rows.map(
+                                                              function (row) { return row.id })))
+                    console.log("[verify] filters disable row 1:",
+                                filtersBridge.setEnabled(1, false),
+                                "| enabled:", filtersBridge.rows[1].enabled)
+
+                    // The crate refuses an out-of-range patch and names the path.
+                    console.log("[verify] filters invalid patch (speed_x=9999):",
+                                filtersBridge.setParam(0, "speed_x", 9999))
+                    console.log("[verify] filters invalid path:", filtersBridge.lastError)
+                    console.log("[verify] filters invalid kept the chain:",
+                                filtersBridge.chainJson,
+                                "| still valid:", filtersBridge.valid,
+                                "| dirty:", filtersBridge.dirty)
+                    // A valid edit clears the sticky rejection text.
+                    console.log("[verify] filters recover speed_x=40:",
+                                filtersBridge.setParam(0, "speed_x", 40),
+                                "| status:", filtersBridge.status,
+                                "| lastError:", filtersBridge.lastError)
+                }
+                break
+            case 161:
+                if (!dockLayout.floatPanel("filters", 560, 780))
+                    console.warn("[verify] float filters failed:", dockLayout.lastError)
+                dockLayout.captureFloating(verifyDir + "/85-filters-graphite.png")
+                dockLayout.captureRoot(verifyDir + "/85b-filters-graphite-root.png")
+                console.log("[verify] filters graphite: rows:", filtersBridge.filterCount,
+                            "| errors:", filtersBridge.errors.length,
+                            "| dirty:", filtersBridge.dirty)
+                Theme.style = Theme.Style.Glass
+                break
+            case 162:
+                dockLayout.captureFloating(verifyDir + "/86-filters-glass.png")
+                dockLayout.captureRoot(verifyDir + "/86b-filters-glass-root.png")
+                console.log("[verify] filters glass: style:", Theme.themeName)
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 163:
+                dockLayout.captureFloating(verifyDir + "/87-filters-broadcast.png")
+                dockLayout.captureRoot(verifyDir + "/87b-filters-broadcast-root.png")
+                console.log("[verify] filters broadcast: style:", Theme.themeName)
+                Theme.style = Theme.Style.Graphite
+                dockLayout.dockPanel("filters")
+                break
+            case 164:
+                // ---- Filters: Apply, then reload the collection ------------
+                {
+                    console.log("[verify] filters apply:", filtersBridge.apply(),
+                                "| status:", filtersBridge.status,
+                                "| error:", filtersBridge.lastError)
+                    engineBridge.refreshCollection()
+                    const local = JSON.parse(filtersBridge.chainJson)
+                    const collection = JSON.parse(engineBridge.collectionJson)
+                    let persisted = null
+                    for (let s = 0; s < collection.scenes.length; ++s) {
+                        const items = collection.scenes[s].items
+                        for (let i = 0; i < items.length; ++i) {
+                            if (Number(items[i].id) === Number(filtersBridge.sourceId))
+                                persisted = items[i].video_filters || []
+                        }
+                    }
+                    console.log("[verify] filters reloaded video_filters:",
+                                persisted === null ? "source missing" : persisted.length,
+                                "| local:", local.length,
+                                "| persisted:", persisted !== null
+                                             && JSON.stringify(persisted) === JSON.stringify(local),
+                                "| dirty:", filtersBridge.dirty)
+                    if (persisted !== null && JSON.stringify(persisted) !== JSON.stringify(local))
+                        console.log("[verify] filters apply blocked by ferrous-ffi:"
+                                    + " source_update_json's ItemPatch has no"
+                                    + " video_filters/audio_filters fields")
+                }
+                break
+            case 165:
+                // ---- Filters: preset save/load/delete + export/import ------
+                {
+                    const exportPath = verifyDir + "/filters-preset-export.json"
+                    console.log("[verify] filters preset save:",
+                                filtersBridge.savePreset("verify-filters"),
+                                "|", filtersBridge.status)
+                    console.log("[verify] filters preset duplicate:",
+                                filtersBridge.savePreset("Verify-Filters"),
+                                "|", filtersBridge.lastError)
+                    console.log("[verify] filters preset export:",
+                                filtersBridge.exportPreset(exportPath, "verify-filters"),
+                                "|", filtersBridge.status)
+                    console.log("[verify] filters preset load:",
+                                filtersBridge.loadPreset("verify-filters"),
+                                "| rows:", filtersBridge.filterCount,
+                                "|", filtersBridge.status)
+                    console.log("[verify] filters preset delete:",
+                                filtersBridge.deletePreset("verify-filters"),
+                                "| presets:", filtersBridge.presetCount)
+                    console.log("[verify] filters preset import:",
+                                filtersBridge.importPreset(exportPath),
+                                "|", filtersBridge.status)
+                    console.log("[verify] filters preset reload after import:",
+                                filtersBridge.loadPreset("verify-filters"),
+                                "| rows:", filtersBridge.filterCount)
+                    console.log("[verify] filters preset cleanup:",
+                                filtersBridge.deletePreset("verify-filters"),
+                                "| presets:", filtersBridge.presetCount)
+                    console.log("[verify] filters preset report:",
+                                JSON.parse(filtersBridge.report()).presets.join(", ") || "none")
+                }
+                break
+            case 166:
+                console.log("[verify] filters final:", filtersBridge.report())
+                console.log("[verify] verify done | obs:",
+                            obsImportBridge.available,
+                            "| preflight:", preflightBridge.available,
+                            "| diagnostics:", diagnosticsBridge.available,
+                            "| filters:", filtersBridge.available)
+                verifyTimer.stop()
+                Qt.quit()
                 break
             }
             root.verifyStep += 1

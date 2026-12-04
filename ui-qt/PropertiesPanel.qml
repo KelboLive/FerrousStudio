@@ -17,6 +17,9 @@ Rectangle {
     property real topacity: 1
     property string infoText: ""
 
+    // "Filters…" switches the Properties group to the Filters tab (KDDW).
+    signal filtersRequested()
+
     readonly property var sourceData: {
         const list = engineBridge.sources
         for (let i = 0; i < list.length; ++i) {
@@ -200,6 +203,16 @@ Rectangle {
                     compact: true
                     selected: root.sourceData.valid ? root.sourceData.visible : false
                     onClicked: root.toggleVisibility()
+                }
+
+                FerrousButton {
+                    text: "Filters…"
+                    compact: true
+                    enabled: root.sourceData.valid
+                    onClicked: root.filtersRequested()
+
+                    ToolTip.visible: hovered
+                    ToolTip.text: "Edit this source's video and audio filter chains"
                 }
             }
 

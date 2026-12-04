@@ -79,6 +79,8 @@ qt_add_executable(ferrous_qt
     preflightbridge.cpp
     diagnosticsbridge.h
     diagnosticsbridge.cpp
+    filtersbridge.h
+    filtersbridge.cpp
     mixerbridge.h
     mixerbridge.cpp
     statsbridge.h
@@ -117,6 +119,8 @@ set(FERROUS_QML_FILES
     TikTokDock.qml
     TikTokChatDock.qml
     Vst3Panel.qml
+    FiltersPanel.qml
+    FilterParamRow.qml
     ControlsPanel.qml
     MixerPanel.qml
     SetupDialog.qml
@@ -171,6 +175,7 @@ target_include_directories(ferrous_qt PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-obsimport-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-preflight-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-diagnostics-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-filters-ffi/include"
 )
 
 target_link_libraries(ferrous_qt PRIVATE
@@ -374,6 +379,25 @@ else()
     message(WARNING
         "ferrous_diagnostics_ffi.dll not built: Save diagnostics will report "
         "'Diagnostics bridge unavailable'. Run cargo build --release -p ferrous-diagnostics-ffi.")
+endif()
+
+# Filters schema/chain/preset service (ferrous_filters_ffi.dll). Loaded with
+# QLibrary at startup so the packaged-process check sees it; a missing DLL only
+# disables the Filters panel.
+set(FERROUS_FILTERS_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_filters_ffi.dll")
+if(EXISTS "${FERROUS_FILTERS_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_FILTERS_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_filters_ffi.dll"
+        COMMENT "Copying ferrous_filters_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_filters_ffi.dll not built: the Filters panel will report "
+        "'Filters bridge unavailable'. Run cargo build --release -p ferrous-filters-ffi.")
 endif()
 
 # Development-only VST3 bundle: the workspace's test effect is built by

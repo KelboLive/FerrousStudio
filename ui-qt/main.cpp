@@ -4,6 +4,7 @@
 #include "controlsbridge.h"
 #include "diagnosticsbridge.h"
 #include "enginebridge.h"
+#include "filtersbridge.h"
 #include "mixerbridge.h"
 #include "obsimportbridge.h"
 #include "preflightbridge.h"
@@ -402,6 +403,22 @@ int main(int argc, char *argv[])
         qInfo().noquote() << "diagnostics detail:"
                           << diagnostics.detail().split(QLatin1Char('\n')).constFirst();
 
+    // Filters schema/chain/preset service. Declared before the QML engine (so it
+    // outlives QML teardown) and after EngineBridge (so the engine handle is
+    // still valid while the panel is destroyed). Evidence runs use the config
+    // directory inside the verify folder, so filter-presets.json is never
+    // written into the operator profile.
+    FiltersBridge filters(&bridge);
+    qInfo().noquote() << "filters:" << (filters.available() ? "available" : "unavailable")
+                      << "| path:" << filters.libraryPath()
+                      << "| ABI:" << filters.abiVersion()
+                      << "| schema:" << filters.schemaId()
+                      << "| video kinds:" << filters.videoKindCount()
+                      << "| audio kinds:" << filters.audioKindCount();
+    if (!filters.available())
+        qInfo().noquote() << "filters detail:"
+                          << filters.detail().split(QLatin1Char('\n')).constFirst();
+
     QQmlApplicationEngine qml;
 
     // KDDockWidgets' shared QtQuick build ships the com/kdab/dockwidgets QML
@@ -457,6 +474,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("obsImportBridge"), &obsImport);
     qml.rootContext()->setContextProperty(QStringLiteral("preflightBridge"), &preflight);
     qml.rootContext()->setContextProperty(QStringLiteral("diagnosticsBridge"), &diagnostics);
+    qml.rootContext()->setContextProperty(QStringLiteral("filtersBridge"), &filters);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
                                           verifyRestoreMode);

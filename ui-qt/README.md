@@ -289,7 +289,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 
 ## Docking (KDDockWidgets 2.5.1)
 
-`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and thirteen
+`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and fourteen
 `KDDW.DockWidget`s. The stable panel manifest is:
 
 | id | title | default position | content |
@@ -298,8 +298,9 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `sources` | Sources | left, below Scenes (300 px) | `SourcesPanel` (active scene list) |
 | `preview` | Preview | centre | `PreviewPanel` (`TextureItem` + `previewArea`) |
 | `controls` | Controls | right split (340 px) | `ControlsPanel` (record/stream/replay/vcam, pending-state contract, masked stream session) |
-| `properties` | Properties | right, below Controls (300 px) | `PropertiesPanel` (selected source) + `vst3` tab |
+| `properties` | Properties | right, below Controls (300 px) | `PropertiesPanel` (selected source), `Filters…` opens the Filters tab; `vst3` + `filters` tabs |
 | `vst3` | VST3 | tab in the Properties group | `Vst3Panel` (plugin picker/scan, parameters, programs, state, embedded editor) |
+| `filters` | Filters | tab in the Properties group | `FiltersPanel` (schema-generated chain editor, Apply/Revert, presets) |
 | `mixer` | Mixer | bottom split | `MixerPanel` (engine channels, faders, meters, master, devices) |
 | `stats` | Stats | tabbed bottom-right | `StatsPanel` (grouped engine readouts, progress bars, output/destination table, "Choose stats") |
 | `performance` | Performance | tabbed bottom-right | `PerformancePanel` (30 s CPU/process/GPU/frame/GPU-time graphs, stage costs, encoder card) |
@@ -316,7 +317,7 @@ preview centre
 ├─ scenes left (250 px)
 │  └─ sources below (300 px)
 ├─ controls right (340 px)
-│  └─ properties below (300 px), with the vst3 tab
+│  └─ properties below (300 px), with the vst3 and filters tabs
 ├─ mixer bottom (195 px)
 │  └─ stats + performance tabbed right (300 px)
 
@@ -346,7 +347,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 ```json
 {
   "schema": "ferrous.dock-layout",
-  "schemaVersion": 7,
+  "schemaVersion": 8,
   "app": "FerrousStudio",
   "kddwVersion": "2.5.1",
   "qtVersion": "6.8.3",
@@ -402,6 +403,11 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   kept. The validator rejects any other version (older as well as newer) before
   `LayoutSaver` sees the bytes, and the snapshot/rollback behaviour is
   unchanged.
+- **Schema v8**: the manifest grew to fourteen panels with `filters` (Filters),
+  the third tab of the Properties group. A v7 (or older) envelope cannot name the
+  new tab, so it is refused before restore and the default layout is kept. The
+  tab is open by default and is also reopened by Properties' **Filters…** and
+  **View → Filters dock**.
 - **Atomic write**: `QSaveFile`; `layoutVersion` increments on every save.
 - **Save/load timing**: normal runs save on `aboutToQuit`; evidence runs save
   explicitly at the point they want captured. `--verify` does not auto-save on
@@ -410,7 +416,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   (`2.5.1`), `serializationVersion == 3`, main window `FerrousMain`, the
   `allDockWidgets` set equals the panel manifest, no duplicate/unknown ids in
   frames or closed docks, valid `currentTabIndex`, and the workspace manifest
-  contains exactly the thirteen known panel ids. Unknown ids are refused before
+  contains exactly the fourteen known panel ids. Unknown ids are refused before
   `restoreLayout()` is called.
 - **Defensive restore / rollback**: `LayoutSaver::restoreLayout()` is not
   transactional in 2.5.1. The adapter snapshots the current layout first,
@@ -1303,7 +1309,8 @@ dedicated **`vst3`** panel (title **VST3**, objectName `dw-vst3`) as the second
 tab of the **Properties** group. The default layout keeps Properties current;
 **View → VST3 plugin dock** closes/reopens it. Adding this panel bumped the dock
 envelope to **schema v6** (thirteen panels); the engine-backed Controls/Mixer
-step bumped it again to **schema v7** (same manifest, new generation).
+step bumped it again to **schema v7** (same manifest, new generation), and the
+Filters tab to **schema v8** (fourteen panels).
 
 `Vst3Panel.qml` owns the picker/scan UI, the parameter list, the program
 selector, state save/load and the editor placeholder. The C++ side is split in
@@ -1524,6 +1531,224 @@ qml: [verify-restore] vst3 dock: true floating: true loaded: true params: 6
 - **Programs/state are per plugin instance.** Restoring state reloads the
   plugin (the ABI has no separate `set_state`); this is intentional, and the
   editor is closed first.
+
+## Filters panel (generated from the filter schema)
+
+The egui app edits filters in two 440 px source windows and inside Properties;
+the Qt shell gives them a **`filters`** panel (title **Filters**, objectName
+`dw-filters`), the third tab of the **Properties** group. It is open by default,
+**Properties → Filters…** switches to it, and **View → Filters dock** closes or
+reopens it. Adding the panel bumped the dock envelope to **schema v8** (fourteen
+panels).
+
+`FiltersPanel.qml` is the panel; `FilterParamRow.qml` renders one schema
+parameter; `filtersbridge.{h,cpp}` is the data layer binding. There is **no
+hand-written parameter table**: labels, help, ranges, steps, units, defaults and
+the advanced flag all come from `ferrous_filters_schema_json()`.
+
+| File | Role |
+|---|---|
+| `filtersbridge.h/.cpp` | loads `ferrous_filters_ffi.dll`, parses the schema, owns the local chains, chain ops, validation, Apply, presets |
+| `FiltersPanel.qml` | source header, media switch, ordered list, Add menu, inline errors, Apply/Revert, preset bar |
+| `FilterParamRow.qml` | the generated editor for bool / int / float / text / path / color / enum / rgb |
+
+### Build and payload
+
+```powershell
+cargo build --release -p ferrous-filters-ffi   # ferrous_filters_ffi.dll
+cmake --build ui-qt\build                      # copies it next to the exe
+pwsh -File tools/package-qt.ps1                # stages + asserts it
+```
+
+CMake copies `target\release\ferrous_filters_ffi.dll` next to `ferrous_qt.exe`.
+`package-qt.ps1` fails with the cargo command when the DLL is missing, asserts
+the staged file is non-empty, asserts the staged process loaded
+`ferrous_filters_ffi.dll` **from the staging folder**, and requires the Qt log to
+reference the staged path (same pattern as the other FFI DLLs). The bridge loads
+the DLL at startup even when the panel is a background tab, so the packaged
+process check sees it.
+
+### DLL lookup, ABI and schema
+
+Lookup order: `FERROUS_FILTERS_DLL` (file or directory), `<exe>\ferrous_filters_ffi.dll`,
+`<exe>\..\..\target\release\ferrous_filters_ffi.dll`, the debug tree, then
+`<cwd>\target\release`. Every entry point is resolved explicitly and the ABI must
+be `0x00010000`. A missing/incomplete DLL is not fatal: `available` is false, the
+panel shows the candidates and the build command, and the rest of the shell is
+unchanged.
+
+The schema is parsed once and split into the two media. The panel reads
+`schema.kinds` **only**: entries are offered when `implemented: true` and the
+schema lists that `media`. `schema.planned` is never inserted into the menu (the
+menu can show a disabled "N planned filter(s) hidden" row and the bridge's
+`planned` list is available for a tooltip). Today the table is complete for both
+media, so `planned` is empty: 6 video kinds and 7 audio kinds. The tests in the
+crate keep that honest by reading `ferrous-render/src/filters.rs` and
+`ferrous-audio/src/filters.rs`; the panel inherits the guarantee.
+
+### Chain editing and Apply (binding behaviour)
+
+* Selecting a source reads its item from `EngineBridge.collectionJson()` and
+  copies `video_filters` / `audio_filters`. The panel keeps **one local chain per
+  media** and the last chain read from the engine.
+* `add`, `remove`, `move`, `setEnabled` and `setParam` call the crate's chain
+  operation, which returns the new chain **and validates the whole result**. A
+  refused edit keeps the old chain and shows `ferrous_filters_last_error()`
+  (path + message). `setParam` coerces `int` and `rgb` channels before the patch.
+* `validate` (the crate) decides `valid`, the inline error list and the warning
+  list. Errors are mapped back from `[row].param` paths, so the offending filter
+  row and parameter carry the message. Apply is disabled while invalid or when
+  the local chains equal the engine's.
+* `dirty` is a comparison, not a flag: a chain that is edited back to the engine
+  value is clean again. A collection refresh that leaves both chains untouched
+  follows the engine; a dirty chain wins until Revert/Apply.
+* `apply()` validates **both** chains once more, then sends **one**
+  `ferrous_source_update_json` item with `video_filters` and `audio_filters`. It
+  never writes a filter at a time.
+* The result is confirmed by re-reading the collection, not by the call's return
+  code. See the limitation below.
+* `revert()` reloads both chains from the scene item and clears the advanced
+  toggles.
+
+> **Engine gap (not changed here).** In this branch `ferrous_source_update_json`
+> deserialises the item into `ItemPatch` (`name`, `source`, `visible`, `locked`,
+> `keep_running`, `transform`) and ignores unknown keys. The call therefore
+> returns `FERROUS_OK` but `video_filters`/`audio_filters` are not stored, and the
+> collection re-read proves it. The panel reports
+> **"not saved: the engine FFI ignores filter fields"** and keeps the local chain
+> + `dirty`, so the edit can be applied again once the FFI carries the fields.
+> The two-field `ItemPatch` change belongs to `crates/ferrous-ffi` (outside this
+> task's ownership); nothing in `ui-qt/` fakes a successful save.
+
+### Parameter editors
+
+| Schema `kind` | Editor |
+|---|---|
+| `bool` | check box (On/Off) |
+| `int` / `float` | `SettingsDragSpin` with `min`/`max`/`step`, unit suffix, decimals from `step`, reset-to-default |
+| `text` | themed single-line field, `max_length`/`required` shown by the crate's errors |
+| `path` | field + **Browse…** (`QtQuick.Dialogs`), used by Apply LUT |
+| `color` | `#RRGGBB` field + swatch opening `ColorDialog` |
+| `enum` | combo box built from `options` |
+| `rgb` | R/G/B drag-spins + live swatch |
+| `advanced: true` | hidden behind a per-row **More** toggle (the flag is kept in the bridge, so a chain refresh does not close it) |
+
+A schema default is applied by **↺** when the value differs from it. The drag
+grip commits **on release** (`SettingsDragSpin.commitOnRelease`), because a
+parameter commit rebuilds the row model; this deliberately gives no live filter
+preview while dragging (see Left for filters).
+
+### Presets
+
+The bar is a combo (filtered to the current media), **Load**, **Delete**, a name
+field + **Save as**, **Import…** and **Export…**. All of it goes through the
+crate's store (`filter-presets.json` in `ferrous_core::paths::config_dir()`, so
+`FERROUS_CONFIG_DIR` keeps evidence runs inside their verify folder). Duplicate
+names (case-insensitive) surface the crate's `E_EXISTS` message; a preset saved
+for the other media is refused with "switch the panel"; a preset whose LUT is
+missing loads with a `missing_file` warning (it is editable, not refused). Load
+puts the chain in the local list and marks it dirty; **Apply** still decides when
+the engine sees it.
+
+### Verification
+
+The `--verify` run drives the panel through the crate (schema → add → edit →
+reorder → disable → rejected patch → recovery → three themes → Apply/reload →
+preset round-trip). Filters lines from this build:
+
+```text
+[filters] loaded …\ferrous_filters_ffi.dll | ABI 0x00010000 | ferrous-filters-ffi 1.1.6
+          | schema ferrous.filters.schema/1 | video kinds 6 | audio kinds 7 | planned 0
+qml: [verify] filters schema: ferrous.filters.schema/1 | available: true | max chain: 64
+qml: [verify] filters video kinds: chroma_key, color_correction, scroll, lut,
+                background_removal, plugin
+qml: [verify] filters audio kinds: gain, noise_suppression, noise_gate, compressor,
+                limiter, plugin, vst3
+qml: [verify] filters planned (never offered): none
+qml: [verify] filters offered-but-planned: 0 | categories: 4
+qml: [verify] filters add menu entries: 6 | categories: Keying / Color / Motion / Plugin
+qml: [verify] filters source: 2 | Webcam | rows: 0
+qml: [verify] filters add chroma_key: true | rows: 1
+qml: [verify] filters add color_correction: true | rows: 2
+qml: [verify] filters add scroll: true | rows: 3
+qml: [verify] filters set similarity=520: true | chain: [{"enabled":true,
+                "key_rgb":[0,255,0],"kind":"chroma_key","similarity":520,…},…]
+qml: [verify] filters set scroll speed_x=40: true
+qml: [verify] filters move 2->0: true | order: ["scroll","chroma_key","color_correction"]
+qml: [verify] filters disable row 1: true | enabled: false
+qml: [verify] filters invalid patch (speed_x=9999): false
+qml: [verify] filters invalid path: [0].speed_x: Horizontal must be from -500 to 500 px/s
+qml: [verify] filters invalid kept the chain: […] | still valid: true | dirty: true
+qml: [verify] filters recover speed_x=40: true | status: Scroll Horizontal = 40
+qml: [verify] filters apply: false | status: not saved: the engine FFI ignores filter fields
+qml: [verify] filters reloaded video_filters: 0 | local: 3 | persisted: false | dirty: true
+qml: [verify] filters preset save: true | saved preset 'verify-filters'
+qml: [verify] filters preset duplicate: false | a preset named 'Verify-Filters'
+                already exists (names ignore case)
+qml: [verify] filters preset export: true | exported 'verify-filters' to …\filters-preset-export.json
+qml: [verify] filters preset load: true | rows: 3
+qml: [verify] filters preset delete: true | presets: 0
+qml: [verify] filters preset import: true | imported 1 preset(s): verify-filters
+qml: [verify] filters preset cleanup: true | presets: 0
+```
+
+`persisted: false` is the FFI gap described above: the panel's one
+`ferrous_source_update_json` call is accepted but the collection re-read has
+`video_filters: []`, and the panel keeps the chain as unsaved. It is deliberately
+logged, not hidden.
+
+The separate restore process accepts the v8 envelope with the new tab:
+
+```text
+[layout] restored …\ferrous-dock-layout.json version 5
+qml: [verify-restore] status: restored layout v5
+qml: [verify-restore] error:
+qml: [verify-restore] open: 9 floating: 0 tabbed: 4 windows: 0
+… "tabGroup":["properties","filters"] … "name":"filters","open":true,"tabIndex":1
+```
+
+Screenshots (`ui-qt\build\verify\`):
+
+| File | Shows |
+|---|---|
+| `85-filters-graphite.png` | The floated Filters panel (560×780) in Graphite: Webcam source, 3 filters, Scroll first with 40 px/s, Chroma Key disabled at 520, Color Correction; Add menu chip, unsaved marker, Apply/Revert, preset bar |
+| `85b-filters-graphite-root.png` | The same state docked/tabbed in the Properties group (full workspace) |
+| `86-filters-glass.png` / `86b-…-root.png` | Studio Glass |
+| `87-filters-broadcast.png` / `87b-…-root.png` | Broadcast |
+
+The `--verify` process exits 0 and the run logs **zero** QML warnings, binding
+loops or `qrc:` errors (checked over the whole stderr log).
+
+### Left for filters
+
+- **Live preview while dragging.** A drag commits on release because a commit
+  rebuilds the row model; a live preview needs either a preview chain the FFI
+  can push without marking the source dirty, or a model that updates one cell
+  (`QAbstractListModel`) so delegates survive a drag. Today the picture follows
+  the next Apply.
+- **The engine write.** Until `ItemPatch` carries `video_filters` /
+  `audio_filters`, Apply reports "not saved" and keeps the local chain. The
+  panel is ready for the two-field change; nothing else needs to move.
+- **Plugin / VST3 filters** need the plugin host's list to add
+  (`{"kind":"plugin","plugin":…}` or the VST3 scan fields). The editors exist,
+  but the panel has no picker for them yet, so those kinds are only reachable
+  through a chain that already contains one.
+- **Reorder is buttons only** (↑/↓). Drag-and-drop in the list is not wired
+  (KDDW/KDDW QML has no tab reordering either); KDDW's drag would conflict with
+  the chain drag.
+- **Undo/redo and copy/paste of a filter** between sources is not implemented.
+- **Path checks** run when a preset is loaded (`check_paths_json`), not on every
+  edit, so a deleted LUT is only flagged at Apply (the crate's `missing_file`
+  check) or at preset load.
+- **Enum/color editors** are implemented from the schema but no current filter
+  uses those kinds; they need a real filter to exercise.
+
+### Packaging
+
+`package-qt.ps1` stages the DLL, asserts it is present and non-empty, asserts the
+staged process loaded it from the staging directory, and asserts the log
+references the staged path. A missing source DLL fails with
+`ferrous_filters_ffi.dll (run cargo build --release -p ferrous-filters-ffi)`.
 
 ## Setup & Benchmark (Auto-tune this PC)
 
@@ -2750,7 +2975,7 @@ ui-qt/
   tiktokchatmodel.h/.cpp   bounded QAbstractListModel (400 rows) for the room feed
   Theme.qml                pragma Singleton, three palettes, glass levels, tokens
   GlassBackdrop.qml        cached Canvas bg + 3 static Glass blobs
-  Main.qml                 1440x860 window, KDDW DockingArea + thirteen docks, default layout,
+  Main.qml                 1440x860 window, KDDW DockingArea + fourteen docks, default layout,
                            save/restore/reset, preview-mode switch, verify runs
   Toolbar.qml              brand, scene, theme/glass, layout save/restore/reset, chips
   ScenesPanel.qml          engine scene list, add/remove/rename/drag-reorder
@@ -2774,6 +2999,12 @@ ui-qt/
   vst3bridge.h/.cpp        ferrous_vst3_ffi.dll binding: scan worker, load, params, state, editor
   vst3models.h/.cpp        bounded plugin (400) and parameter (1024) list models
   vst3editorhost.h/.cpp    Win32 child-HWND plugin editor: geometry, DPI, clip, reparent
+  FiltersPanel.qml         Filters tab: source header, media switch, chain list, Add
+                           menu from the schema, inline errors, Apply/Revert, presets
+  FilterParamRow.qml       one schema parameter editor (bool/int/float/text/path/
+                           color/enum/rgb, min/max/step/unit, advanced)
+  filtersbridge.h/.cpp     ferrous_filters_ffi.dll binding: schema, local chains,
+                           chain ops, validation, one-update Apply, preset store
   ControlsPanel.qml        right dock: record/stream/replay/vcam, pending chips,
                            masked stream session; ParamRow/TabBtn are unused now
   controlsbridge.h/.cpp    output ABI state machine, 4 Hz snapshot, event pump

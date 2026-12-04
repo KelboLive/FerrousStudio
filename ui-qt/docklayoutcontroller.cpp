@@ -32,12 +32,11 @@
 namespace {
 
 constexpr const char *kSchema = "ferrous.dock-layout";
-// v7: Controls and Mixer became engine-backed panels. The panel manifest is
-// unchanged (same thirteen ids), but the workspace generation is bumped so a
-// v6 file written against the placeholder panels is refused by the validator
-// before LayoutSaver sees it, and the default layout is kept instead of a
-// half-migrated workspace.
-constexpr int kSchemaVersion = 7;
+// v8: the Filters panel (`filters`) joins the Properties group; the manifest is
+// now fourteen ids. Bumping the version makes the validator refuse a v7 file
+// before LayoutSaver sees it, so the default layout wins over a workspace that
+// cannot name the new tab.
+constexpr int kSchemaVersion = 8;
 constexpr const char *kMainWindowName = "FerrousMain";
 
 QString kddwVersion()
@@ -73,6 +72,8 @@ QString dockTitle(const QString &name)
         return QStringLiteral("TikTok LIVE Chat");
     if (name == QStringLiteral("vst3"))
         return QStringLiteral("VST3");
+    if (name == QStringLiteral("filters"))
+        return QStringLiteral("Filters");
     return name;
 }
 
@@ -105,7 +106,7 @@ QStringList DockLayoutController::panelNames()
              QStringLiteral("stats"), QStringLiteral("performance"),
              QStringLiteral("browser"), QStringLiteral("soundboard"),
              QStringLiteral("tiktok"), QStringLiteral("tiktok-chat"),
-             QStringLiteral("vst3") };
+             QStringLiteral("vst3"), QStringLiteral("filters") };
 }
 
 QString DockLayoutController::panelTitle(const QString &name)
@@ -327,7 +328,7 @@ bool DockLayoutController::validateEnvelope(const QJsonObject &envelope, QString
             return false;
     }
 
-    // The Ferrous manifest is canonical: all twelve panels must be present and
+    // The Ferrous manifest is canonical: all fourteen panels must be present and
     // uniquely described. Closed-by-default docks (Browser, Soundboard, TikTok
     // LIVE, TikTok LIVE Chat) still appear with `open: false`; that is the
     // closed-dock entry for this schema.

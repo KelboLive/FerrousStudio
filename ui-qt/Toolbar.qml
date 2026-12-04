@@ -16,6 +16,7 @@ Rectangle {
     property bool tiktokOpen: false
     property bool tiktokChatOpen: false
     property bool vst3Open: false
+    property bool filtersOpen: false
 
     signal nativeFallbackToggled(bool value)
     signal browserToggleRequested()
@@ -23,6 +24,7 @@ Rectangle {
     signal tiktokToggleRequested()
     signal tiktokChatToggleRequested()
     signal vst3ToggleRequested()
+    signal filtersToggleRequested()
     signal menuOpenChanged(bool open)
     signal saveLayoutRequested()
     signal restoreLayoutRequested()
@@ -343,6 +345,13 @@ Rectangle {
                     checkable: true
                     checked: root.vst3Open
                     onTriggered: root.vst3ToggleRequested()
+                }
+
+                MenuItem {
+                    text: "Filters dock"
+                    checkable: true
+                    checked: root.filtersOpen
+                    onTriggered: root.filtersToggleRequested()
                 }
 
                 MenuSeparator { }

@@ -18,6 +18,10 @@ Item {
     // Set by the caller while it loads a value; suppresses commit feedback.
     property bool loading: false
     property bool readOnly: false
+    // When true the drag grip updates the field while dragging and emits one
+    // `committed` when the drag ends. Needed where a commit rebuilds the row
+    // (the Filters panel), so a live rebuild cannot cancel the drag.
+    property bool commitOnRelease: false
 
     signal committed(real value)
 
@@ -64,6 +68,15 @@ Item {
         setFromUser(value + direction * step)
     }
 
+    // Re-applies `value` to the field text. Needed when a caller sets the same
+    // value the control already holds (no valueChanged), e.g. a fresh row whose
+    // parameter is 0.
+    function refreshText() {
+        field.text = textFor(value)
+    }
+
+    Component.onCompleted: refreshText()
+
     onValueChanged: {
         if (!field.activeFocus)
             field.text = textFor(value)
@@ -91,15 +104,23 @@ Item {
                 target: null
                 enabled: !root.readOnly
                 property real startValue: 0
-                onActiveChanged: {
-                    if (active)
-                        startValue = root.value
-                }
                 onTranslationChanged: {
                     if (!active)
                         return
                     const delta = Math.round(drag.translation.x / 5) * root.step
-                    root.setFromUser(startValue + delta)
+                    if (root.commitOnRelease) {
+                        const next = root.clamp(root.rounded(startValue + delta))
+                        root.value = next
+                        field.text = root.textFor(next)
+                    } else {
+                        root.setFromUser(startValue + delta)
+                    }
+                }
+                onActiveChanged: {
+                    if (active)
+                        startValue = root.value
+                    else if (root.commitOnRelease)
+                        root.setFromUser(root.value)
                 }
             }
 

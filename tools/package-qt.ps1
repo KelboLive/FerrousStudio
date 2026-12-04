@@ -502,6 +502,7 @@ function Invoke-StagedLaunchCheck {
     $obsImportFfi = Join-Path $StagingDir 'ferrous_obsimport_ffi.dll'
     $preflightFfi = Join-Path $StagingDir 'ferrous_preflight_ffi.dll'
     $diagnosticsFfi = Join-Path $StagingDir 'ferrous_diagnostics_ffi.dll'
+    $filtersFfi = Join-Path $StagingDir 'ferrous_filters_ffi.dll'
     $webViewLoader = Join-Path $StagingDir 'WebView2Loader.dll'
     $kddwDll = Join-Path $StagingDir 'kddockwidgets-qt62.dll'
 
@@ -511,6 +512,7 @@ function Invoke-StagedLaunchCheck {
         'FERROUS_VST3_DLL', 'FERROUS_VST3_PATHS', 'FERROUS_AUTOTUNE_DLL',
         'FERROUS_CONFIG_DLL', 'FERROUS_CONFIG_DIR',
         'FERROUS_OBSIMPORT_DLL', 'FERROUS_PREFLIGHT_DLL', 'FERROUS_DIAGNOSTICS_DLL',
+        'FERROUS_FILTERS_DLL',
         'QT_ASSUME_STDERR_HAS_CONSOLE', 'QML_IMPORT_TRACE',
         'QML_IMPORT_PATH', 'QML2_IMPORT_PATH'
     )
@@ -541,6 +543,7 @@ function Invoke-StagedLaunchCheck {
         Remove-Item Env:FERROUS_OBSIMPORT_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_PREFLIGHT_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_DIAGNOSTICS_DLL -ErrorAction SilentlyContinue
+        Remove-Item Env:FERROUS_FILTERS_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:QML_IMPORT_PATH -ErrorAction SilentlyContinue
         Remove-Item Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
         Set-Item -Path Env:QT_ASSUME_STDERR_HAS_CONSOLE -Value '1'
@@ -670,6 +673,16 @@ function Invoke-StagedLaunchCheck {
                 "$($diagnosticsModule.FileName) (expected $diagnosticsFfi)")
         }
 
+        $filtersModule = $modules | Where-Object { $_.ModuleName -ieq 'ferrous_filters_ffi.dll' } | Select-Object -First 1
+        if (-not $filtersModule) {
+            throw 'ferrous_filters_ffi.dll was not loaded by the staged process.'
+        }
+        if (-not [string]::Equals([IO.Path]::GetFullPath($filtersModule.FileName),
+                [IO.Path]::GetFullPath($filtersFfi), [StringComparison]::OrdinalIgnoreCase)) {
+            throw ("ferrous_filters_ffi.dll loaded from the wrong location: " +
+                "$($filtersModule.FileName) (expected $filtersFfi)")
+        }
+
         $webViewModule = $modules | Where-Object { $_.ModuleName -ieq 'WebView2Loader.dll' } | Select-Object -First 1
         if (-not $webViewModule) {
             throw 'WebView2Loader.dll was not loaded by the staged process.'
@@ -725,6 +738,9 @@ function Invoke-StagedLaunchCheck {
         if ($log -notmatch [regex]::Escape($diagnosticsFfi)) {
             throw "Qt log does not reference the staged ferrous_diagnostics_ffi.dll: $diagnosticsFfi"
         }
+        if ($log -notmatch [regex]::Escape($filtersFfi)) {
+            throw "Qt log does not reference the staged ferrous_filters_ffi.dll: $filtersFfi"
+        }
 
         # This dev build's executable still contains the compile-time
         # KDDW_QML_IMPORT_DIR fallback. Record which qmldir actually won so the
@@ -752,6 +768,7 @@ function Invoke-StagedLaunchCheck {
             "ferrous_obsimport_ffi.dll=$($obsImportModule.FileName)",
             "ferrous_preflight_ffi.dll=$($preflightModule.FileName)",
             "ferrous_diagnostics_ffi.dll=$($diagnosticsModule.FileName)",
+            "ferrous_filters_ffi.dll=$($filtersModule.FileName)",
             "WebView2Loader.dll=$($webViewModule.FileName)",
             "kddw_qml_qmldir=$kddwQmlFrom",
             "staging=$StagingDir",
@@ -927,8 +944,9 @@ Copy-Item -LiteralPath $configFfiDll -Destination (Join-Path $Staging 'ferrous_c
 Copy-Item -LiteralPath $obsImportFfiDll -Destination (Join-Path $Staging 'ferrous_obsimport_ffi.dll') -Force
 Copy-Item -LiteralPath $preflightFfiDll -Destination (Join-Path $Staging 'ferrous_preflight_ffi.dll') -Force
 Copy-Item -LiteralPath $diagnosticsFfiDll -Destination (Join-Path $Staging 'ferrous_diagnostics_ffi.dll') -Force
-# Staged for the Filters panel. There is no load assertion yet: the shell does not link the
-# filters DLL until that panel lands, so asserting it would fail packaging.
+# Staged for the Filters panel. The bridge loads it at startup (the panel may be
+# closed, but the packaged-process assertion needs the module), so it is also
+# listed in the Loaded-from-staging check below.
 Copy-Item -LiteralPath $filtersFfiDll -Destination (Join-Path $Staging 'ferrous_filters_ffi.dll') -Force
 Copy-Item -LiteralPath $webView2Loader -Destination (Join-Path $Staging 'WebView2Loader.dll') -Force
 Copy-Item -LiteralPath $kddwRuntime -Destination (Join-Path $Staging 'kddockwidgets-qt62.dll') -Force
@@ -952,6 +970,7 @@ Assert-StagedFile $Staging 'ferrous_config_ffi.dll' 'ferrous_config_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_obsimport_ffi.dll' 'ferrous_obsimport_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_preflight_ffi.dll' 'ferrous_preflight_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_diagnostics_ffi.dll' 'ferrous_diagnostics_ffi.dll'
+Assert-StagedFile $Staging 'ferrous_filters_ffi.dll' 'ferrous_filters_ffi.dll'
 Assert-StagedFile $Staging 'WebView2Loader.dll' 'WebView2Loader.dll'
 Assert-StagedFile $Staging 'kddockwidgets-qt62.dll' 'kddockwidgets-qt62.dll'
 Assert-StagedFile $Staging 'com\kdab\dockwidgets\qmldir' 'KDDW QML qmldir'
