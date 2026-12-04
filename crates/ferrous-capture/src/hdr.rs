@@ -11,9 +11,10 @@ use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
@@ -126,6 +127,94 @@ fn query_hdr(only_device: Option<&str>) -> Option<f32> {
         }
         None
     }
+}
+
+/// The active display outputs as Windows' display configuration describes them: the monitor's own
+/// device-interface path, the adapter LUID + target id of the output ("which port") and the GDI
+/// device name. This is the stable identity a saved display source stores (design
+/// `docs/DESIGN-STABLE-SOURCE-IDS.md` §2.1); it reuses the same `QueryDisplayConfig` walk as the
+/// HDR probe above instead of opening a second one.
+///
+/// `monitorDevicePath` can be empty for virtual/RDP/indirect displays; the LUID + target id and
+/// the GDI name are then all the identity there is.
+pub(crate) fn display_targets() -> Vec<crate::DisplayTarget> {
+    let mut out = Vec::new();
+    // SAFETY: plain Win32 queries into buffers sized by the API itself; every buffer is owned here
+    // and outlives the calls that fill it.
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm)
+            .ok()
+            .is_err()
+        {
+            return out;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .ok()
+        .is_err()
+        {
+            return out;
+        }
+        paths.truncate(np as usize);
+        for p in &paths {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: p.sourceInfo.adapterId,
+                    id: p.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0 {
+                continue;
+            }
+            let device_name = utf16_fixed(&source.viewGdiDeviceName);
+            if device_name.is_empty() {
+                continue;
+            }
+            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                    adapterId: p.targetInfo.adapterId,
+                    id: p.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            // A virtual/indirect display may refuse the target name: the path stays `None` and the
+            // port tier answers instead.
+            let path = (DisplayConfigGetDeviceInfo(&mut target.header) == 0)
+                .then(|| utf16_fixed(&target.monitorDevicePath))
+                .filter(|p| !p.is_empty());
+            out.push(crate::DisplayTarget {
+                device_name,
+                path,
+                adapter_luid: Some(luid_i64(p.targetInfo.adapterId)),
+                target_id: Some(p.targetInfo.id),
+            });
+        }
+    }
+    out
+}
+
+/// The NUL-terminated string inside a fixed UTF-16 array.
+fn utf16_fixed(buf: &[u16]) -> String {
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn luid_i64(luid: windows::Win32::Foundation::LUID) -> i64 {
+    (i64::from(luid.HighPart) << 32) | i64::from(luid.LowPart)
 }
 
 const SHADER: &str = r#"

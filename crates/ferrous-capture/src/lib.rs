@@ -16,6 +16,9 @@ mod gpu_ring;
 #[cfg(windows)]
 mod hdr;
 pub mod obs;
+pub mod resolve;
+#[cfg(windows)]
+mod screen;
 pub mod text;
 #[cfg(windows)]
 mod wgc;
@@ -23,7 +26,7 @@ mod wgc;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ferrous_core::{SourceConfig, VideoFrame};
+use ferrous_core::{DisplayId, SourceConfig, VideoFrame, WindowId};
 
 pub use basic::{ColorSource, ImageSource, TestPatternSource};
 #[cfg(windows)]
@@ -288,19 +291,37 @@ pub fn create_source(
         }
         SourceConfig::VideoDevice {
             device,
+            device_path,
             resolution,
             fps,
             audio_device,
         } => {
-            if device.trim().is_empty() {
+            let device_path = device_path.as_deref().filter(|p| !p.trim().is_empty());
+            if device.trim().is_empty() && device_path.is_none() {
                 anyhow::bail!("no device selected");
+            }
+            // A stored symbolic link is resolved by Media Foundation. A link that misses is a
+            // refusal, never a fall-through to the friendly name: FFmpeg (and the name tier) would
+            // open whatever camera carries that name now, which is the silent retarget.
+            let mut ffmpeg_device = device.clone();
+            #[cfg(windows)]
+            if let Some(path) = device_path {
+                ffmpeg_device = mfcam::friendly_name_of_path(path)?.ok_or_else(|| {
+                    anyhow::anyhow!("device not found: camera \"{device}\" (path {path})")
+                })?;
+            }
+            #[cfg(not(windows))]
+            if let Some(path) = device_path {
+                anyhow::bail!("device not found: camera \"{device}\" (path {path})");
             }
             // A webcam without audio of its own can be read in this process (no helper process, no CPU colour
             // conversion). FFmpeg is the fallback when this can't start, or when FERROUS_FFMPEG_CAMERA is set.
             #[cfg(windows)]
             if audio_device.is_none() && std::env::var_os("FERROUS_FFMPEG_CAMERA").is_none() {
-                match mfcam::MfCamSource::start(device, *resolution, *fps, ctx.fps) {
+                match mfcam::MfCamSource::start(device, device_path, *resolution, *fps, ctx.fps) {
                     Ok(s) => return Ok(Box::new(s)),
+                    // The link resolved above, so the device is present: FFmpeg gets its current
+                    // friendly name, still the same physical camera.
                     Err(e) => log::warn!(
                         "camera '{device}': in-process capture failed ({e:#}); using FFmpeg"
                     ),
@@ -309,7 +330,7 @@ pub fn create_source(
             Box::new(FfmpegSource::start(
                 &ctx.ffmpeg,
                 ffsource::Input::Device {
-                    device,
+                    device: &ffmpeg_device,
                     resolution: *resolution,
                     fps: *fps,
                     canvas_fps: ctx.fps,
@@ -330,10 +351,12 @@ pub fn create_source(
         #[cfg(windows)]
         SourceConfig::DisplayCapture {
             monitor_index,
+            display_id,
             capture_cursor,
             max_fps,
         } => Box::new(wgc::WgcSource::monitor(
             *monitor_index,
+            display_id.as_ref(),
             *capture_cursor,
             ctx.fps,
             *max_fps,
@@ -341,10 +364,12 @@ pub fn create_source(
         #[cfg(windows)]
         SourceConfig::DxgiDisplayCapture {
             monitor_index,
+            display_id,
             capture_cursor,
             max_fps,
         } => Box::new(dxgi::DxgiDisplaySource::monitor(
             *monitor_index,
+            display_id.clone(),
             *capture_cursor,
             ctx.fps,
             *max_fps,
@@ -352,10 +377,12 @@ pub fn create_source(
         #[cfg(windows)]
         SourceConfig::WindowCapture {
             title_contains,
+            window_id,
             capture_cursor,
             max_fps,
         } => Box::new(wgc::WgcSource::window(
             title_contains,
+            window_id.as_ref(),
             *capture_cursor,
             ctx.fps,
             *max_fps,
@@ -387,8 +414,10 @@ pub fn create_source(
 ///
 /// `index` is the value `SourceConfig::DisplayCapture`/`DxgiDisplayCapture` stores in
 /// `monitor_index` (it follows the same [`wgc::list_monitors`] order as the capture path).
-/// `id`/`device_name` (`\\.\DISPLAY1`) survive reordering and are the stable key for a saved
-/// layout; `name` is the user-facing monitor name when Windows reports one.
+/// `index` is positional and must not be treated as an identity: a saved source stores the id
+/// [`MonitorInfo::display_id`] returns. `id`/`device_name` (`\\.\DISPLAY1`) are the GDI names and
+/// are the weakest tier of that id; `name` is the user-facing monitor name when Windows reports
+/// one.
 #[derive(Clone, Debug)]
 pub struct MonitorInfo {
     pub index: usize,
@@ -432,12 +461,118 @@ pub struct WindowInfo {
 /// One video capture device (webcam or capture card) as the engine's media path names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraInfo {
-    /// The value `SourceConfig::VideoDevice::device` must hold: the device's friendly name.
+    /// The value `SourceConfig::VideoDevice::device` holds: the device's friendly name. A legacy
+    /// address only; a new pick stores [`CameraInfo::device_path`] beside it.
     pub id: String,
     pub name: String,
-    /// Media Foundation's symbolic link, when the device reports one. Informational: the engine
-    /// and FFmpeg both address the device by [`CameraInfo::id`].
+    /// Media Foundation's symbolic link for the device instance. This is the stable address a
+    /// saved camera stores: it follows a friendly-name rename, and two identical cameras (which
+    /// share a name) still resolve individually. `None` when the device reports no link.
     pub device_path: Option<String>,
+}
+
+impl CameraInfo {
+    /// A video-device source that stores both the stable path and the friendly-name mirror.
+    pub fn camera_source(&self) -> SourceConfig {
+        SourceConfig::VideoDevice {
+            device: self.id.clone(),
+            device_path: self.device_path.clone(),
+            resolution: None,
+            fps: None,
+            audio_device: None,
+        }
+    }
+}
+
+impl MonitorInfo {
+    /// The strongest identity Windows can give this display (design §2.1): the monitor's own
+    /// device-interface path, the adapter LUID + target id of the output, and `\\.\DISPLAYn`.
+    ///
+    /// Queries the display configuration; call it from a worker thread, as the enumerations are.
+    /// When the query does not know the display (virtual/RDP, or a failed query) only the GDI name
+    /// is available — the weakest tier, but still resolvable.
+    pub fn display_id(&self) -> DisplayId {
+        let target = display_targets()
+            .into_iter()
+            .find(|t| t.device_name.eq_ignore_ascii_case(&self.device_name));
+        match target {
+            Some(target) => DisplayId {
+                path: target.path,
+                adapter_luid: target.adapter_luid,
+                target_id: target.target_id,
+                device_name: Some(self.device_name.clone()),
+            },
+            None => DisplayId {
+                device_name: Some(self.device_name.clone()),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A display-capture source that stores both the stable id and the legacy index mirror.
+    pub fn display_source(&self) -> SourceConfig {
+        SourceConfig::DisplayCapture {
+            monitor_index: self.index,
+            display_id: Some(self.display_id()),
+            capture_cursor: true,
+            max_fps: 0,
+        }
+    }
+
+    /// The DXGI variant of [`MonitorInfo::display_source`].
+    pub fn dxgi_display_source(&self) -> SourceConfig {
+        SourceConfig::DxgiDisplayCapture {
+            monitor_index: self.index,
+            display_id: Some(self.display_id()),
+            capture_cursor: true,
+            max_fps: 0,
+        }
+    }
+}
+
+impl WindowInfo {
+    /// The identity a saved window source stores: the handle, the class and process that validate
+    /// it against handle reuse, and the exact title for disambiguation (design §2.1, §5.1).
+    pub fn window_id(&self) -> WindowId {
+        WindowId {
+            hwnd: Some(self.hwnd),
+            class: non_empty(self.class.clone()),
+            process: non_empty(self.process.clone()),
+            // A generation marker; the enumeration does not read the process creation time today,
+            // so a pick leaves it empty and resolution compares what both sides have.
+            process_started: None,
+            title: non_empty(self.title.clone()),
+        }
+    }
+
+    /// A window-capture source that stores both the stable id and the title mirror.
+    pub fn window_source(&self) -> SourceConfig {
+        SourceConfig::WindowCapture {
+            title_contains: self.title.clone(),
+            window_id: Some(self.window_id()),
+            capture_cursor: true,
+            max_fps: 0,
+        }
+    }
+}
+
+fn non_empty(value: String) -> Option<String> {
+    (!value.trim().is_empty()).then_some(value)
+}
+
+/// One active display output's identity, from Windows' display configuration. Kept separate from
+/// [`MonitorInfo`] so a caller that needs the raw tiers (a picker, the scene doctor) can compare
+/// them without a second query per monitor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisplayTarget {
+    /// `\\.\DISPLAYn`, the GDI source name assigned to this output.
+    pub device_name: String,
+    /// `DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorDevicePath`, when Windows reports one.
+    pub path: Option<String>,
+    /// The output adapter's `LUID`, as `(HighPart << 32) | LowPart`.
+    pub adapter_luid: Option<i64>,
+    /// `DISPLAYCONFIG_PATH_TARGET_INFO.id`.
+    pub target_id: Option<u32>,
 }
 
 /// The cap `ferrous_capture_windows_json` applies to its window list (400). `list_capture_windows`
@@ -448,6 +583,21 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
     #[cfg(windows)]
     {
         wgc::list_monitors()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Every active display output as Windows' display configuration describes it (path, adapter LUID
+/// + target id, GDI name). Empty where the platform has no display configuration to query.
+///
+/// One `QueryDisplayConfig` per call; enumerating displays is worker-thread work.
+pub fn display_targets() -> Vec<DisplayTarget> {
+    #[cfg(windows)]
+    {
+        hdr::display_targets()
     }
     #[cfg(not(windows))]
     {
@@ -509,6 +659,99 @@ pub fn list_cameras() -> Vec<CameraInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_pick_stores_both_the_id_and_the_index_mirror() {
+        let monitor = MonitorInfo {
+            index: 1,
+            id: r"\\.\DISPLAY2".into(),
+            name: "DELL U2720Q".into(),
+            device_name: r"\\.\DISPLAY2".into(),
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            dpi: 96,
+            primary: false,
+            refresh_hz: 60,
+        };
+        let source = monitor.display_source();
+        match source {
+            SourceConfig::DisplayCapture {
+                monitor_index,
+                display_id,
+                ..
+            } => {
+                assert_eq!(monitor_index, 1, "the legacy mirror is the pick's index");
+                let id = display_id.expect("a pick writes the stable id");
+                assert_eq!(id.device_name.as_deref(), Some(r"\\.\DISPLAY2"));
+                assert!(!id.is_empty());
+            }
+            other => panic!("wrong kind: {other:?}"),
+        }
+        match monitor.dxgi_display_source() {
+            SourceConfig::DxgiDisplayCapture {
+                monitor_index,
+                display_id,
+                ..
+            } => {
+                assert_eq!(monitor_index, 1);
+                assert!(display_id.is_some());
+            }
+            other => panic!("wrong kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_window_pick_stores_both_the_id_and_the_title_mirror() {
+        let window = WindowInfo {
+            hwnd: 0x1A2B3C,
+            title: "Untitled - Notepad".into(),
+            class: "Notepad".into(),
+            process: "notepad.exe".into(),
+            process_id: 4242,
+            capturable: true,
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        match window.window_source() {
+            SourceConfig::WindowCapture {
+                title_contains,
+                window_id,
+                ..
+            } => {
+                assert_eq!(title_contains, "Untitled - Notepad");
+                let id = window_id.expect("a pick writes the stable id");
+                assert_eq!(id.hwnd, Some(0x1A2B3C));
+                assert_eq!(id.class.as_deref(), Some("Notepad"));
+                assert_eq!(id.process.as_deref(), Some("notepad.exe"));
+                assert_eq!(id.title.as_deref(), Some("Untitled - Notepad"));
+            }
+            other => panic!("wrong kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_camera_pick_stores_both_the_path_and_the_name_mirror() {
+        let camera = CameraInfo {
+            id: "Logitech BRIO".into(),
+            name: "Logitech BRIO".into(),
+            device_path: Some(r"\\?\usb#vid_046d&pid_085e#1".into()),
+        };
+        match camera.camera_source() {
+            SourceConfig::VideoDevice {
+                device,
+                device_path,
+                ..
+            } => {
+                assert_eq!(device, "Logitech BRIO");
+                assert_eq!(device_path.as_deref(), Some(r"\\?\usb#vid_046d&pid_085e#1"));
+            }
+            other => panic!("wrong kind: {other:?}"),
+        }
+    }
 
     #[test]
     fn the_capture_window_list_is_bounded_and_reports_truncation() {

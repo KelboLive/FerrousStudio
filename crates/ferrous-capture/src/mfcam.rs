@@ -33,11 +33,14 @@ pub struct MfCamSource {
 }
 
 impl MfCamSource {
-    /// Opens the device named `device` (its friendly name, as DirectShow lists it) at about
-    /// `resolution` and `fps`. Fails, without side effects, if it can't deliver pictures.
+    /// Opens the device with this symbolic link (`device_path`), falling back to the device with
+    /// this friendly name only when no link is saved, at about `resolution` and `fps`. A saved link
+    /// that does not match any device is an error, never a name lookup. Fails, without side
+    /// effects, if it can't deliver pictures.
     /// The device keeps its own rate; only a picture every 1/`canvas_fps` (0 = every picture) is published.
     pub fn start(
         device: &str,
+        device_path: Option<&str>,
         resolution: Option<[u32; 2]>,
         fps: Option<u32>,
         canvas_fps: u32,
@@ -51,6 +54,7 @@ impl MfCamSource {
             let (latest, size, alive, stop) =
                 (latest.clone(), size.clone(), alive.clone(), stop.clone());
             let device = device.to_string();
+            let device_path = device_path.map(str::to_string);
             thread::Builder::new()
                 .name("camera".into())
                 .spawn(move || {
@@ -62,7 +66,7 @@ impl MfCamSource {
                             return;
                         }
                     };
-                    let reader = match open(&device, resolution, fps) {
+                    let reader = match open(&device, device_path.as_deref(), resolution, fps) {
                         Ok(r) => r,
                         Err(e) => {
                             let _ = ready_tx.send(Err(e));
@@ -180,8 +184,8 @@ unsafe fn friendly_name(a: &IMFActivate) -> Option<String> {
     Some(s)
 }
 
-/// Media Foundation's device interface path. Informational only: `SourceConfig::VideoDevice`
-/// stores the friendly name, which both this crate and FFmpeg match case-insensitively.
+/// Media Foundation's device interface path: the device *instance*, which survives a friendly-name
+/// rename and tells two identical cameras apart. This is the stable address a saved camera stores.
 unsafe fn symbolic_link(a: &IMFActivate) -> Option<String> {
     let mut p = windows::core::PWSTR::null();
     let mut len = 0u32;
@@ -196,20 +200,21 @@ unsafe fn symbolic_link(a: &IMFActivate) -> Option<String> {
     Some(s)
 }
 
-/// The video capture devices Windows reports, in Media Foundation order, deduplicated by name.
-/// Enumerating devices starts Media Foundation, so call it from a worker thread.
-pub fn list_cameras() -> Vec<CameraInfo> {
-    let Ok(_mf) = MfSession::start() else {
-        return Vec::new();
-    };
-    // SAFETY: every pointer is initialised here and released before returning.
+/// Every video capture device Media Foundation reports: the activation for opening it, its
+/// friendly name and its symbolic link, in MF order. The caller owns the activations.
+///
+/// # Safety
+/// Starts nothing; every pointer is created here and released before returning.
+unsafe fn enumerate() -> Vec<(IMFActivate, String, Option<String>)> {
+    let mut out = Vec::new();
+    // SAFETY: every pointer is initialised above and released before returning.
     unsafe {
         let mut attrs = None;
         if MFCreateAttributes(&mut attrs, 1).is_err() {
-            return Vec::new();
+            return out;
         }
         let Some(attrs) = attrs else {
-            return Vec::new();
+            return out;
         };
         if attrs
             .SetGUID(
@@ -218,14 +223,13 @@ pub fn list_cameras() -> Vec<CameraInfo> {
             )
             .is_err()
         {
-            return Vec::new();
+            return out;
         }
         let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut count = 0u32;
         if MFEnumDeviceSources(&attrs, &mut list, &mut count).is_err() {
-            return Vec::new();
+            return out;
         }
-        let mut cameras: Vec<CameraInfo> = Vec::new();
         for i in 0..count as usize {
             let Some(activate) = (*list.add(i)).clone() else {
                 continue;
@@ -233,15 +237,8 @@ pub fn list_cameras() -> Vec<CameraInfo> {
             let Some(name) = friendly_name(&activate) else {
                 continue;
             };
-            let id = name.trim().to_string();
-            if id.is_empty() || cameras.iter().any(|c| c.id.eq_ignore_ascii_case(&id)) {
-                continue;
-            }
-            cameras.push(CameraInfo {
-                id,
-                name,
-                device_path: symbolic_link(&activate),
-            });
+            let path = symbolic_link(&activate);
+            out.push((activate, name, path));
         }
         for i in 0..count as usize {
             std::ptr::drop_in_place(list.add(i));
@@ -249,38 +246,99 @@ pub fn list_cameras() -> Vec<CameraInfo> {
         if !list.is_null() {
             CoTaskMemFree(Some(list as *const _));
         }
-        cameras
     }
+    out
+}
+
+/// The video capture devices Windows reports, in Media Foundation order, deduplicated by symbolic
+/// link when there is one (falling back to the friendly name). Two identical cameras share a name
+/// but have different links, so both are offered and each can be picked (design §5.3).
+///
+/// Enumerating devices starts Media Foundation, so call it from a worker thread.
+pub fn list_cameras() -> Vec<CameraInfo> {
+    let Ok(_mf) = MfSession::start() else {
+        return Vec::new();
+    };
+    // SAFETY: `enumerate` owns everything it allocates.
+    let devices = unsafe { enumerate() };
+    let mut cameras: Vec<CameraInfo> = Vec::new();
+    for (_, name, path) in devices {
+        let id = name.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let duplicate = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(link) => cameras.iter().any(|c| {
+                c.device_path
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(link))
+            }),
+            None => cameras
+                .iter()
+                .any(|c| c.id.eq_ignore_ascii_case(&id) && c.device_path.is_none()),
+        };
+        if duplicate {
+            continue;
+        }
+        cameras.push(CameraInfo {
+            id,
+            name,
+            device_path: path,
+        });
+    }
+    cameras
+}
+
+/// The friendly name of the device whose symbolic link is `path`, or `None` when the device is not
+/// present. Used to hand an FFmpeg fallback the *same* device a saved path names: FFmpeg addresses
+/// cameras by name, and a name lookup alone would be the silent retarget.
+///
+/// The `Err` case means Media Foundation itself did not start, which is not "device not found".
+pub fn friendly_name_of_path(path: &str) -> anyhow::Result<Option<String>> {
+    let want = path.trim();
+    if want.is_empty() {
+        return Ok(None);
+    }
+    MfSession::start()
+        .context("Media Foundation didn't start, so the saved camera can't be resolved")?;
+    // SAFETY: `enumerate` owns everything it allocates.
+    let devices = unsafe { enumerate() };
+    Ok(devices
+        .into_iter()
+        .find(|(_, _, link)| is_link(link.as_deref(), want))
+        .map(|(_, name, _)| name.trim().to_string())
+        .filter(|name| !name.is_empty()))
+}
+
+fn is_link(link: Option<&str>, want: &str) -> bool {
+    link.is_some_and(|link| link.trim().eq_ignore_ascii_case(want))
 }
 
 fn open(
     device: &str,
+    device_path: Option<&str>,
     resolution: Option<[u32; 2]>,
     fps: Option<u32>,
 ) -> anyhow::Result<IMFSourceReader> {
     unsafe {
-        let mut attrs = None;
-        MFCreateAttributes(&mut attrs, 1)?;
-        let attrs = attrs.ok_or_else(|| anyhow!("no attributes"))?;
-        attrs.SetGUID(
-            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-        )?;
-        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
-        let mut count = 0u32;
-        MFEnumDeviceSources(&attrs, &mut list, &mut count)?;
-        let devices: Vec<IMFActivate> = (0..count as usize)
-            .filter_map(|i| (*list.add(i)).clone())
-            .collect();
-        for i in 0..count as usize {
-            std::ptr::drop_in_place(list.add(i));
-        }
-        CoTaskMemFree(Some(list as *const _));
-        let want = device.trim().to_lowercase();
-        let activate = devices
-            .iter()
-            .find(|a| friendly_name(a).is_some_and(|n| n.trim().to_lowercase() == want))
-            .ok_or_else(|| anyhow!("camera '{device}' isn't a Media Foundation device"))?;
+        let devices = enumerate();
+        // A saved path is the only key: when it misses, the answer is "device not found" and the
+        // friendly name is never consulted (that would open whatever camera carries the name now).
+        let activate = match device_path.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(path) => devices
+                .iter()
+                .find(|(_, _, link)| is_link(link.as_deref(), path))
+                .map(|(activate, _, _)| activate)
+                .ok_or_else(|| anyhow!("device not found: camera \"{device}\" (path {path})"))?,
+            None => {
+                let want = device.trim().to_lowercase();
+                devices
+                    .iter()
+                    .find(|(_, name, _)| name.trim().to_lowercase() == want)
+                    .map(|(activate, _, _)| activate)
+                    .ok_or_else(|| anyhow!("camera '{device}' isn't a Media Foundation device"))?
+            }
+        };
         let source: IMFMediaSource = activate.ActivateObject()?;
 
         let mut ra = None;

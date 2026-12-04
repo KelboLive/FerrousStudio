@@ -55,7 +55,6 @@ use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
-use windows_capture::monitor::Monitor;
 
 use crate::cursor::CursorCapture;
 use crate::gpu_ring::{HeldError, HeldRing, Rejected, Ring, SurfaceHold, DXGI_HOLD_LIMIT};
@@ -359,12 +358,13 @@ struct Info {
 }
 
 impl Session {
-    fn open(monitor_index: usize) -> anyhow::Result<Self> {
-        let monitor = Monitor::enumerate()
-            .ok()
-            .and_then(|v| v.get(monitor_index).copied())
-            .or_else(|| Monitor::primary().ok())
-            .context("no monitor to capture")?;
+    fn open(
+        monitor_index: usize,
+        display_id: Option<&ferrous_core::DisplayId>,
+    ) -> anyhow::Result<Self> {
+        // `id -> index -> refuse`; the monitor opened is the entry the resolver picked (no second
+        // enumeration, no primary-display fallback for an out-of-range index).
+        let monitor = crate::screen::monitor_for(monitor_index, display_id)?;
         let target = HMONITOR(monitor.as_raw_hmonitor());
         // SAFETY: process-wide COM/Win32 calls; every returned interface is checked.
         unsafe {
@@ -397,7 +397,11 @@ impl Session {
             }
         }
         Err(anyhow!(
-            "no DXGI output is attached to monitor index {monitor_index}"
+            "no DXGI output is attached to {}",
+            match display_id {
+                Some(id) => format!("display {}", id.describe()),
+                None => format!("monitor index {monitor_index}"),
+            }
         ))
     }
 
@@ -766,8 +770,10 @@ fn record_publish(stats: &mut Stats) {
     stats.last_publish = Some(at);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     monitor_index: usize,
+    display_id: Option<ferrous_core::DisplayId>,
     canvas_fps: u32,
     max_fps: u32,
     capture_cursor: bool,
@@ -780,7 +786,7 @@ fn run(
     let wait_timer = WaitTimer::new();
     let interval = acquire_interval(canvas_fps, max_fps);
 
-    let mut session = match Session::open(monitor_index) {
+    let mut session = match Session::open(monitor_index, display_id.as_ref()) {
         Ok(s) => s,
         Err(e) => {
             let _ = start.send(Err(format!("{e:#}")));
@@ -1219,6 +1225,7 @@ pub struct DxgiDisplaySource {
 impl DxgiDisplaySource {
     pub fn monitor(
         index: usize,
+        display_id: Option<ferrous_core::DisplayId>,
         capture_cursor: bool,
         canvas_fps: u32,
         max_fps: u32,
@@ -1234,6 +1241,7 @@ impl DxgiDisplaySource {
             .spawn(move || {
                 run(
                     index,
+                    display_id,
                     canvas_fps,
                     max_fps,
                     capture_cursor,

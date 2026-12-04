@@ -1,9 +1,11 @@
 # Design: per-source audio parity
 
-**Status:** design note. Written against `ui/modern-shell` at `32b0c39` (2026-12-04). Other agents
-had uncommitted work in `crates/**`, `ui-qt/**` and `tools/**` while this was written; nothing in
-`crates/**`, `ui-qt/**`, `tools/**` or `PARITY-MATRIX.md` was edited to produce it, and no build was
-run. Runtime claims are code claims unless a test or a committed measurement is named.
+**Status:** design note; **slice 1 (the write path) implemented** in the working tree on 2026-12-04 —
+see §9. Written against `ui/modern-shell` at `32b0c39` (2026-12-04); the paragraphs below are the
+note as written then. Other agents had uncommitted work in `crates/**`, `ui-qt/**` and `tools/**`
+while this was written; nothing in `crates/**`, `ui-qt/**`, `tools/**` or `PARITY-MATRIX.md` was
+edited to produce it, and no build was run (slice 1 has since been built, tested and measured —
+§9). Runtime claims are code claims unless a test or a committed measurement is named.
 `crates/ferrous-engine/src/lib.rs` was edited by another agent while this note was being written (it
 gained ~19 lines between two reads), so every citation to it names the enclosing function and is
 accurate for the tree as read; expect it to drift by a few lines. Everywhere else the lines are
@@ -655,3 +657,55 @@ needs a compositor decision), browser/plugin audio capture (+40–80, capture wo
     the real header is `crates/ferrous-ffi/include/ferrous.h:95-172`, `:507-691` and the code is
     `crates/ferrous-ffi/src/audio.rs`. That page should be regenerated from the header, separately
     from this note.
+
+---
+
+## 9. Status log
+
+### Slice 1 — the write path (implemented 2026-12-04, uncommitted)
+
+**Landed.** The snap-back, the swallowed patch fields and the monitoring sleep are fixed; no GPU
+or capture path changed, no ABI struct changed, no new mix pass.
+
+| # | Change | Where |
+|---|---|---|
+| 1 | `SceneItem.audio_balance: f32` (`#[serde(default)]`, 0.0 neutral) + both constructors; OBS import maps `balance` (−1…1) | `crates/ferrous-core/src/scene.rs`, `import_obs.rs` |
+| 2 | `AudioBlock { volume, muted, balance, tracks, monitor, sync_ms }` and `CachedSource.audio_applied: Option<AudioBlock>`; the pass applies the item block **only when it differs** from the last one applied. `finish_start` clears it (a restart re-applies the whole block), a sleeping source clears it with the channel | `crates/ferrous-engine/src/lib.rs` (`sync_sources`, `finish_start`) |
+| 3 | `needed = keep_running || shown || audio_monitor != 0 || Scene/Clone`, so a monitored source never sleeps after `IDLE_GRACE`; unmonitored items keep the old policy | `crates/ferrous-engine/src/lib.rs` |
+| 4 | `may_have_audio` is now `pub` (the FFI's `has_audio` uses the same predicate as the capture wiring) | `crates/ferrous-engine/src/lib.rs` |
+| 5 | `ItemPatch` accepts `audio_volume`, `audio_muted`, `audio_balance`, `audio_tracks`, `audio_monitor`, `audio_sync_ms`; each is validated (finite/ranges: 0…2, bool, −1…1, 0…63, 0…2, 0…5000) with `FERROUS_E_INVALID` naming the field and nothing changed; `add` honours the same block | `crates/ferrous-ffi/src/scenes.rs` |
+| 6 | A successful patch also mirrors the block onto the live `source-<id>` channel when it exists (best effort, no error state touched; a stopped source stores the values and applies them at start) | `crates/ferrous-ffi/src/scenes.rs` (`apply_live_audio`) |
+| 7 | `ferrous_source_audio_json(handle, out)` — `{count, max_tracks:6, max_sync_ms:5000, sources:[{id, scene, current, name, kind, has_audio, running, active, channel, volume, muted, balance, tracks, monitor, sync_ms}]}`; borrows the collection (`EngineInner::with_collection`), reports stopped sources (`running:false`), null-safe | `crates/ferrous-ffi/src/scenes.rs`, `engine.rs`, header |
+| 8 | Header regenerated; additive ABI (no struct/shape change) | `crates/ferrous-ffi/include/ferrous.h` |
+
+**Change-guard mechanism.** The item is the persisted document; the channel atomic is the live
+authority. The render pass compares the six-word `AudioBlock` built from the item against
+`audio_applied` (one compare per cached source per frame, no lock/allocation). A channel-only edit
+does not change the item, so it is not reverted; an item edit (patch, collection reload, import,
+undo, another pane) does, so it reaches the channel on the next pass. A restarted source starts
+from `None` and re-applies everything. `balance` is part of the compared block but is **not**
+applied to the audio layer (see below), so a balance edit is stored and persisted only.
+
+**Evidence.** `cargo test -p ferrous-engine --lib idle_tests` 16/16, including
+`an_item_audio_edit_reaches_the_channel_and_channel_edits_are_not_reverted` (edit reaches the
+channel; a channel-only edit survives a later pass; a later item edit still reaches it) and
+`a_monitored_source_never_goes_idle_but_an_unmonitored_one_still_does`. `cargo test -p ferrous-ffi
+--lib` 48/48 (patch parse/validation, inclusive bounds, per-field refusal messages);
+`cargo test -p ferrous-ffi --test abi source_audio -- --test-threads 1` passes (shape/types, a
+stopped source's row, `has_audio:false` for display capture, out-of-range refusal naming each
+field, collection round trip, null arguments). clippy `-D warnings`, `cargo fmt --check`, header
+`check.bat` (C11/C++17) clean. No `render_bench`/GPU figure is needed: audio only, no pass added.
+
+**Slice 2 still needs (balance end to end).**
+1. `ferrous-audio`: `AudioChannel::balance: AtomicF32` + `balance()`/`set_balance()` clamped to
+   −1…1; apply between the fader and the meters in `MixPass::tick`, skipped at 0.0; unit tests at
+   0/−1/+1 (bit-identical at 0, opposite side attenuated only).
+2. Engine: `AudioBlock::apply` adds `set_balance`; remove the "not applied" comment in
+   `AudioBlock`; no new comparison needed (balance is already in the block).
+3. FFI: `apply_live_audio` adds `set_balance`; `ferrous_audio_state_json` gains `balance` per
+   channel (JSON only — `FerrousAudioChannel` is pinned at 216 bytes by the smoke header test, so
+   do **not** add a field to the struct). Optionally a `ferrous_audio_set_balance` setter.
+4. UI: the Qt Sources tab's Balance column and egui's per-channel window write `audio_balance`
+   through the item patch (slice 3 routing); OBS import already maps it.
+5. Confirm OBS's balance law (attenuate-the-opposite vs sine/square law, §8.1) against a capture
+   before calling the row done; add A7 to the evidence table.

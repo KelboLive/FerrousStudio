@@ -1343,11 +1343,16 @@ FerrousCode ferrous_source_add_json(struct FerrousEngine *handle, uint32_t scene
  * The id comes from the `id` argument, not from `item_json`; the item keeps its id, position
  * and scene. Only the fields present in `item_json` change:
  * `name`, `source` (a whole `SourceConfig`, e.g. a new display/colour/audio variant), `visible`,
- * `locked`, `keep_running`, `video_filters`, `audio_filters`, and `transform`. `transform` is
+ * `locked`, `keep_running`, `video_filters`, `audio_filters`, and `transform`, plus the
+ * per-source audio block: `audio_volume` (0.0…2.0), `audio_muted`, `audio_balance` (−1.0…1.0),
+ * `audio_tracks` (0…63), `audio_monitor` (0…2) and `audio_sync_ms` (0…5000). `transform` is
  * itself partial, so `{"transform":{"crop":[10,20,30,40]}}` or `{"transform":{"opacity":0.5}}`
  * changes only those fields. The two filter keys replace the *whole* chain when present (they
  * are not merged item by item), and omitting them leaves the stored chains untouched. Each
  * entry is a `ferrous_core::filters::Filter`: `{"kind":..., "enabled":..., <settings>}`.
+ * An audio value outside its range is `FERROUS_E_INVALID` with a message naming the field, and
+ * nothing changes; a valid one is written to the item, persisted with the collection and
+ * mirrored onto the source's live channel if it is running.
  * Unknown fields are ignored. An unknown id returns `FERROUS_E_INVALID` and changes nothing.
  * Replacing `source` with a `Scene` that would close a nesting cycle is refused the same way,
  * and the message names the path.
@@ -1435,6 +1440,28 @@ FerrousCode ferrous_source_info(struct FerrousEngine *handle, uint64_t id, uint3
  * `handle` must be live.
  */
 FerrousCode ferrous_source_retry(struct FerrousEngine *handle, uint64_t id);
+
+/**
+ * Every scene item's per-source audio block as one JSON document, including sources that are
+ * stopped, so a Sources tab can show (and edit) their controls without a mixer channel.
+ *
+ * Shape: `{"count":N,"max_tracks":6,"max_sync_ms":5000,"sources":[{...}]}` where each source is
+ * `{id, scene, current, name, kind, has_audio, running, active, channel, volume, muted, balance,
+ * tracks, monitor, sync_ms}`. `has_audio` is the engine's own predicate (the capture wiring), so
+ * a kind that cannot carry sound is reported with `has_audio: false`. `running` is whether a live
+ * mixer channel exists for `channel` (a source that has not started has none; a source that is
+ * unmonitored and asleep has none either); `active` is whether audio is arriving on it. Both are
+ * false when the engine is not running. Values are the stored item block, so a stopped source
+ * reports the values it will apply when it starts.
+ *
+ * Non-destructive and cheap (borrows the collection, copies only the fields above); poll it at
+ * 1-2 Hz with the state timer. Null `out` or handle is `FERROUS_E_INVALID` with nothing written.
+ *
+ * # Safety
+ * `handle` must be live; `out` must be writable for one `char*` (free with
+ * `ferrous_string_free`) or null.
+ */
+FerrousCode ferrous_source_audio_json(struct FerrousEngine *handle, char **out);
 
 #ifdef __cplusplus
 }  // extern "C"

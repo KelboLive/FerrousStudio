@@ -3209,3 +3209,199 @@ fn capture_probe_and_source_catalog_reach_the_desktop() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Per-source audio (DESIGN-AUDIO-PARITY slice 1)
+// ---------------------------------------------------------------------------
+
+/// Reads `ferrous_source_audio_json` as a parsed document.
+unsafe fn source_audio_value(handle: *mut FerrousEngine) -> serde_json::Value {
+    let mut out: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { ferrous_source_audio_json(handle, &mut out) },
+        FERROUS_OK
+    );
+    // SAFETY: `take_string` frees the Rust-owned string.
+    serde_json::from_str(&unsafe { take_string(out) }).expect("source audio JSON")
+}
+
+fn source_audio_row(document: &serde_json::Value, id: u64) -> Option<&serde_json::Value> {
+    document["sources"]
+        .as_array()?
+        .iter()
+        .find(|row| row["id"].as_u64() == Some(id))
+}
+
+#[test]
+fn source_audio_patch_persists_round_trips_and_lists_stopped_sources() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        // A hidden media source: audio-capable but not running (monitor off, so nothing keeps it
+        // alive), so it has no mixer channel yet.
+        let media = CString::new(
+            r#"{"name":"Game audio","source":{"kind":"media","input":"","looping":false,"hw_decode":false},"visible":false,
+                "audio_volume":0.5,"audio_tracks":33,"audio_monitor":0,"audio_sync_ms":80}"#,
+        )
+        .unwrap();
+        let mut id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, media.as_ptr(), &mut id),
+            FERROUS_OK
+        );
+        assert_ne!(id, 0);
+
+        // `add` applies the block it was given (defaults for the fields it omitted).
+        let added = collection_value(handle);
+        let item = find_item(&added, id).expect("the added source");
+        assert_eq!(item["audio_volume"], 0.5);
+        assert_eq!(item["audio_muted"], false);
+        assert_eq!(item["audio_balance"], 0.0);
+        assert_eq!(item["audio_tracks"], 33);
+        assert_eq!(item["audio_monitor"], 0);
+        assert_eq!(item["audio_sync_ms"], 80);
+
+        // The source never started: the list still has a row, with running and active false and
+        // the stored block a Sources tab can edit.
+        let document = source_audio_value(handle);
+        assert_eq!(document["max_tracks"], 6);
+        assert_eq!(document["max_sync_ms"], 5000);
+        let rows = document["sources"].as_array().expect("sources array");
+        assert_eq!(document["count"].as_u64().unwrap() as usize, rows.len());
+        let row = source_audio_row(&document, id).expect("the hidden source has a row");
+        assert_eq!(row["name"], "Game audio");
+        assert_eq!(row["kind"], "media");
+        assert_eq!(row["has_audio"], true);
+        assert_eq!(row["running"], false);
+        assert_eq!(row["active"], false);
+        assert_eq!(row["channel"], format!("source-{id}"));
+        assert_eq!(row["volume"], 0.5);
+        assert_eq!(row["muted"], false);
+        assert_eq!(row["balance"], 0.0);
+        assert_eq!(row["tracks"], 33);
+        assert_eq!(row["monitor"], 0);
+        assert_eq!(row["sync_ms"], 80);
+        assert_eq!(row["scene"], 0);
+        assert_eq!(row["current"], true);
+        // The default collection's display capture cannot carry audio.
+        let display = rows
+            .iter()
+            .find(|row| row["kind"] == "display_capture")
+            .expect("the default source");
+        assert_eq!(display["has_audio"], false);
+
+        // A partial update changes only the audio keys it names.
+        let patch = CString::new(
+            r#"{"audio_volume":0.25,"audio_muted":true,"audio_balance":-0.5,"audio_tracks":5,"audio_monitor":2,"audio_sync_ms":250}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ferrous_source_update_json(handle, id, patch.as_ptr()),
+            FERROUS_OK
+        );
+        let collection = collection_value(handle);
+        let item = find_item(&collection, id).expect("the patched source");
+        assert_eq!(item["audio_volume"], 0.25);
+        assert_eq!(item["audio_muted"], true);
+        assert_eq!(item["audio_balance"], -0.5);
+        assert_eq!(item["audio_tracks"], 5);
+        assert_eq!(item["audio_monitor"], 2);
+        assert_eq!(item["audio_sync_ms"], 250);
+
+        let document = source_audio_value(handle);
+        let row = source_audio_row(&document, id).expect("the patched row");
+        assert_eq!(row["volume"], 0.25);
+        assert_eq!(row["muted"], true);
+        assert_eq!(row["balance"], -0.5);
+        assert_eq!(row["tracks"], 5);
+        assert_eq!(row["monitor"], 2);
+        assert_eq!(row["sync_ms"], 250);
+
+        // Types are the documented ones, not strings.
+        for key in ["id", "scene"] {
+            assert!(row[key].is_u64(), "{key} must be an integer: {row}");
+        }
+        for key in ["volume", "balance"] {
+            assert!(
+                row[key].is_f64() || row[key].is_i64(),
+                "{key} must be a number"
+            );
+        }
+        for key in ["tracks", "monitor", "sync_ms"] {
+            assert!(row[key].is_u64(), "{key} must be an unsigned integer");
+        }
+        for key in ["muted", "has_audio", "running", "active", "current"] {
+            assert!(row[key].is_boolean(), "{key} must be a boolean");
+        }
+
+        // A full collection round trip keeps every audio value (the persistence guarantee).
+        let collection_text = CString::new(collection.to_string()).unwrap();
+        assert_eq!(
+            ferrous_engine_set_collection(handle, collection_text.as_ptr()),
+            FERROUS_OK
+        );
+        let reloaded = collection_value(handle);
+        let after = find_item(&reloaded, id).expect("the reloaded source");
+        assert_eq!(after["audio_volume"], 0.25);
+        assert_eq!(after["audio_muted"], true);
+        assert_eq!(after["audio_balance"], -0.5);
+        assert_eq!(after["audio_tracks"], 5);
+        assert_eq!(after["audio_monitor"], 2);
+        assert_eq!(after["audio_sync_ms"], 250);
+        let document = source_audio_value(handle);
+        let row = source_audio_row(&document, id).expect("the reloaded row");
+        assert_eq!(row["tracks"], 5);
+        assert_eq!(row["balance"], -0.5);
+
+        // Out-of-range values are refused per field, named in the message, and nothing changes.
+        for (json, field) in [
+            (r#"{"audio_volume":2.5}"#, "audio_volume"),
+            (r#"{"audio_volume":-0.1}"#, "audio_volume"),
+            (r#"{"audio_balance":-1.5}"#, "audio_balance"),
+            (r#"{"audio_tracks":64}"#, "audio_tracks"),
+            (r#"{"audio_tracks":-1}"#, "audio_tracks"),
+            (r#"{"audio_monitor":3}"#, "audio_monitor"),
+            (r#"{"audio_sync_ms":5001}"#, "audio_sync_ms"),
+            (r#"{"audio_sync_ms":-1}"#, "audio_sync_ms"),
+        ] {
+            let bad = CString::new(json).unwrap();
+            assert_eq!(
+                ferrous_source_update_json(handle, id, bad.as_ptr()),
+                FERROUS_E_INVALID,
+                "{json} must be refused"
+            );
+            let message = handle_error(handle);
+            assert!(
+                message.contains(field),
+                "{json} must name {field}: {message}"
+            );
+            let unchanged = collection_value(handle);
+            let item = find_item(&unchanged, id).expect("unchanged source");
+            assert_eq!(item["audio_tracks"], 5, "{json} must not change the item");
+            assert_eq!(item["audio_volume"], 0.25);
+            assert_eq!(item["audio_balance"], -0.5);
+            assert_eq!(item["audio_monitor"], 2);
+            assert_eq!(item["audio_sync_ms"], 250);
+        }
+
+        // Null arguments are invalid, like the neighbouring reads.
+        assert_eq!(
+            ferrous_source_audio_json(handle, ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_source_audio_json(ptr::null_mut(), ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            ferrous_source_audio_json(ptr::null_mut(), &mut out),
+            FERROUS_E_INVALID
+        );
+        assert!(out.is_null(), "a refused call writes no string");
+    }
+}

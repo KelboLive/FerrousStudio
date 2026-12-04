@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use ferrous_core::VideoFrame;
+use ferrous_core::{DisplayId, VideoFrame, WindowId};
 use parking_lot::Mutex;
 use windows::core::{Interface, BOOL, HRESULT, PCWSTR};
 use windows::Foundation::TypedEventHandler;
@@ -32,8 +32,8 @@ use windows::Win32::System::WinRT::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetClassNameW, GetMessageW, IsIconic, PeekMessageW, PostThreadMessageW,
-    TranslateMessage, MSG, PM_NOREMOVE, WM_QUIT,
+    DispatchMessageW, GetClassNameW, GetMessageW, IsIconic, IsWindow, PeekMessageW,
+    PostThreadMessageW, TranslateMessage, MSG, PM_NOREMOVE, WM_QUIT,
 };
 use windows_capture::graphics_capture_api::GraphicsCaptureApi;
 use windows_capture::monitor::Monitor;
@@ -41,6 +41,7 @@ use windows_capture::settings::{GraphicsCaptureItemType, MinimumUpdateIntervalSe
 use windows_capture::window::Window;
 
 use crate::gpu_ring::{HeldError, HeldRing, Ring, SurfaceHold, MAX_HELD};
+use crate::resolve::{pick_window, Pick, WindowKey};
 use crate::{MonitorInfo, Source, WindowInfo};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
@@ -82,6 +83,63 @@ pub(crate) fn process_name_of(w: &Window) -> Option<String> {
             .next()
             .filter(|n| !n.is_empty())
             .map(str::to_string)
+    }
+}
+
+/// One window as the resolver sees it.
+fn window_key(w: &Window) -> WindowKey {
+    WindowKey {
+        hwnd: w.as_raw_hwnd() as usize as u64,
+        class: class_name_of(w),
+        process: process_name_of(w).unwrap_or_default(),
+        // The creation-time generation marker is optional and not read by the enumeration today;
+        // resolution compares it only when both sides have one.
+        process_started: None,
+        title: w.title().unwrap_or_default(),
+        valid: true,
+    }
+}
+
+/// The snapshot a saved window id is resolved against: the visible, titled top-level windows, plus
+/// the saved handle itself when Windows still has it. The visible enumeration skips minimized,
+/// cloaked, hidden and untitled windows, but a validated handle must resolve regardless (design
+/// §5.1: a window minimized after the source was saved is not a device miss).
+fn window_keys(saved_hwnd: Option<u64>) -> Vec<WindowKey> {
+    let mut keys: Vec<WindowKey> = Window::enumerate()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| w.is_valid())
+        .filter(|w| !w.title().unwrap_or_default().trim().is_empty())
+        .map(|w| window_key(&w))
+        .collect();
+    if let Some(hwnd) = saved_hwnd.filter(|hwnd| *hwnd != 0) {
+        if !keys.iter().any(|k| k.hwnd == hwnd) {
+            // SAFETY: `IsWindow` on a handle taken from a saved configuration; an invalid handle
+            // simply answers false and the class+process tier decides.
+            let alive = unsafe { IsWindow(Some(HWND(hwnd as usize as *mut core::ffi::c_void))) };
+            if alive.as_bool() {
+                let window = Window::from_raw_hwnd(hwnd as usize as *mut core::ffi::c_void);
+                keys.insert(0, window_key(&window));
+            }
+        }
+    }
+    keys
+}
+
+/// The window a saved window id names, or an error naming it. A miss never falls through to
+/// `title_contains`; a recycled handle never attaches the source to the unrelated window now
+/// holding the number.
+fn resolve_window(id: &WindowId) -> anyhow::Result<Window> {
+    let keys = window_keys(id.hwnd);
+    match pick_window(id, &keys) {
+        Pick::One(i) => Ok(Window::from_raw_hwnd(
+            keys[i].hwnd as usize as *mut core::ffi::c_void,
+        )),
+        Pick::Missing => Err(anyhow::anyhow!("device not found: {}", id.describe())),
+        Pick::Ambiguous => Err(anyhow::anyhow!(
+            "device ambiguous: {}; re-pick the window",
+            id.describe()
+        )),
     }
 }
 
@@ -1219,19 +1277,16 @@ impl WgcSource {
         }
     }
 
-    /// `index` is zero-based, in enumeration order.
+    /// `index` is the legacy zero-based position, in enumeration order. `display_id`, when the
+    /// source has one, is the only address used: a miss is "device not found", never the index.
     pub fn monitor(
         index: usize,
+        display_id: Option<&DisplayId>,
         capture_cursor: bool,
         canvas_fps: u32,
         max_fps: u32,
     ) -> anyhow::Result<Self> {
-        let monitors = Monitor::enumerate().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let monitor = monitors
-            .get(index)
-            .copied()
-            .or_else(|| Monitor::primary().ok())
-            .ok_or_else(|| anyhow::anyhow!("no monitor found"))?;
+        let monitor = crate::screen::monitor_for(index, display_id)?;
         // A display keeps making CPU frames when unpolled (unchanged behaviour).
         let refresh_hz = monitor.refresh_rate().unwrap_or(0);
         Self::start(
@@ -1246,15 +1301,21 @@ impl WgcSource {
 
     pub fn window(
         title_contains: &str,
+        window_id: Option<&WindowId>,
         capture_cursor: bool,
         canvas_fps: u32,
         max_fps: u32,
     ) -> anyhow::Result<Self> {
-        if title_contains.trim().is_empty() {
-            anyhow::bail!("no window selected");
-        }
-        let window = Window::from_contains_name(title_contains)
-            .map_err(|_| anyhow::anyhow!("window \"{title_contains}\" not found"))?;
+        let window = match window_id.filter(|id| !id.is_empty()) {
+            Some(id) => resolve_window(id)?,
+            None => {
+                if title_contains.trim().is_empty() {
+                    anyhow::bail!("no window selected");
+                }
+                Window::from_contains_name(title_contains)
+                    .map_err(|_| anyhow::anyhow!("window \"{title_contains}\" not found"))?
+            }
+        };
         let refresh_hz = window
             .monitor()
             .and_then(|m| m.refresh_rate().ok())
@@ -2180,7 +2241,7 @@ mod tests {
 
         crate::set_gpu_capture(true);
         std::env::set_var("FERROUS_CAPTURE_SDR", "1");
-        let mut source = match WgcSource::monitor(0, true, 60, 0) {
+        let mut source = match WgcSource::monitor(0, None, true, 60, 0) {
             Ok(s) => s,
             Err(e) => panic!("WGC monitor capture did not start: {e:#}"),
         };
@@ -2274,7 +2335,7 @@ mod tests {
             return;
         }
         crate::set_gpu_capture(true);
-        let mut source = match WgcSource::monitor(0, false, 60, 0) {
+        let mut source = match WgcSource::monitor(0, None, false, 60, 0) {
             Ok(s) => s,
             Err(e) => panic!("WGC monitor capture did not start: {e:#}"),
         };

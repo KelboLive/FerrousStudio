@@ -685,6 +685,9 @@ struct CachedSource {
     size: (u32, u32),
     /// The source's own mixer channel, kept alive with the source.
     audio: Option<Arc<ferrous_audio::AudioChannel>>,
+    /// The item audio block last applied to `audio`. `None` after a (re)start or while the
+    /// channel was released, so the whole block is applied again rather than only what changed.
+    audio_applied: Option<AudioBlock>,
     filters: ferrous_render::filters::VideoFilterChain,
     filter_error: Option<String>,
     perf: SourcePerf,
@@ -697,6 +700,49 @@ struct CachedSource {
     starting: Option<PendingStart>,
     /// Last seen visibility and when it changed, for show / hide transitions.
     shown: Option<(bool, Instant)>,
+}
+
+/// The per-item audio block as last **applied** to a source's mixer channel.
+///
+/// The item is the persisted document; the channel atomic is the live authority. The engine
+/// re-applies this block only when it differs from the last one applied, so a channel-only edit (a
+/// Qt fader drag, a hotkey, the remote protocol) is not reverted by the next frame, while a
+/// collection reload, an OBS import, an undo or another pane's edit still reaches the channel on
+/// the next pass. Cost is one six-word comparison per cached source per frame: no lock, no
+/// allocation, nothing on the mixer thread.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AudioBlock {
+    volume: f32,
+    muted: bool,
+    balance: f32,
+    tracks: u32,
+    monitor: u8,
+    sync_ms: u32,
+}
+
+impl AudioBlock {
+    fn of(item: &ferrous_core::SceneItem) -> Self {
+        Self {
+            volume: item.audio_volume,
+            muted: item.audio_muted,
+            balance: item.audio_balance,
+            tracks: item.audio_tracks,
+            monitor: item.audio_monitor,
+            sync_ms: item.audio_sync_ms,
+        }
+    }
+
+    /// Writes the block to the channel. `balance` is part of the compared block but is deliberately
+    /// not applied yet: `ferrous-audio` has no channel balance (design slice 2), and folding it
+    /// into `set_volume` would make the fader do pan's job and change the documented 0…2 fader
+    /// range. It is stored and persisted until the audio-side balance lands.
+    fn apply(self, channel: &ferrous_audio::AudioChannel) {
+        channel.set_volume(self.volume);
+        channel.set_muted(self.muted);
+        channel.set_tracks(self.tracks);
+        channel.set_monitor(monitor_mode(self.monitor));
+        channel.set_delay_ms(self.sync_ms);
+    }
 }
 
 type StartResult = anyhow::Result<Box<dyn Source>>;
@@ -724,7 +770,10 @@ const IDLE_GRACE: Duration = Duration::from_secs(10);
 
 /// Sources that can bring sound with them. They keep running while visible on either layout, because
 /// what is heard doesn't depend on which canvas draws the picture.
-fn may_have_audio(config: &SourceConfig) -> bool {
+///
+/// Public so the FFI's source list (`ferrous_source_audio_json`) and any editor agree with the
+/// capture wiring instead of duplicating the predicate.
+pub fn may_have_audio(config: &SourceConfig) -> bool {
     matches!(
         config,
         SourceConfig::Media { .. }
@@ -6124,6 +6173,7 @@ fn sync_sources(
             error: None,
             size: (0, 0),
             audio: None,
+            audio_applied: None,
             filters: Default::default(),
             filter_error: None,
             perf: SourcePerf::default(),
@@ -6132,9 +6182,12 @@ fn sync_sources(
             starting: None,
             shown: None,
         });
-        // Sources nobody can see stop after a grace period (and don't start).
+        // Sources nobody can see stop after a grace period (and don't start). A monitored source
+        // is needed even off-canvas: monitoring is what keeps it audible (and OBS keeps such a
+        // source active too), so it must not sleep after `IDLE_GRACE`.
         let needed = item.keep_running
             || shown.contains(&id)
+            || item.audio_monitor != 0
             || matches!(
                 config,
                 SourceConfig::Scene { .. } | SourceConfig::Clone { .. }
@@ -6154,6 +6207,7 @@ fn sync_sources(
             }
             // Release the mixer channel too: otherwise its filters keep processing silence forever.
             entry.audio = None;
+            entry.audio_applied = None;
             entry.config = config.clone();
             env.link_receivers.lock().remove(&id);
             continue;
@@ -6253,9 +6307,13 @@ fn sync_sources(
         }
         if let Some(ch) = &entry.audio {
             ch.filters.lock().set(&item.audio_filters);
-            ch.set_tracks(item.audio_tracks);
-            ch.set_monitor(monitor_mode(item.audio_monitor));
-            ch.set_delay_ms(item.audio_sync_ms);
+            // Apply the item's audio block only when it changed since the last pass: a channel-only
+            // edit then sticks, while a collection reload/import/undo still reaches the channel.
+            let block = AudioBlock::of(item);
+            if entry.audio_applied != Some(block) {
+                block.apply(ch);
+                entry.audio_applied = Some(block);
+            }
             if *ch.name.lock() != item.name {
                 *ch.name.lock() = item.name.clone();
             }
@@ -6293,6 +6351,9 @@ fn finish_start(
                 ch.set_muted(item.audio_muted);
             }
             entry.audio = channel;
+            // A (re)started source re-applies the whole item block on the next pass, not just the
+            // volume/mute set here (which avoids a full-volume blip before that pass).
+            entry.audio_applied = None;
         }
         Err(e) => {
             if entry.error.as_deref() != Some(&e.to_string()) {
@@ -7761,6 +7822,151 @@ mod idle_tests {
         cache.get_mut(&hidden).unwrap().last_attempt = Instant::now() - Duration::from_secs(60); // past the retry throttle
         sync_sources(&mut cache, &c, &env, &on_screen);
         assert!(cache[&hidden].source.is_some());
+    }
+
+    // ---- per-source audio write path (DESIGN-AUDIO-PARITY slice 1) ----
+
+    fn media() -> SourceConfig {
+        SourceConfig::Media {
+            input: "missing.mp4".into(),
+            looping: false,
+            hw_decode: false,
+        }
+    }
+
+    /// A cached source with its mixer channel but no running capture, and a start throttle that
+    /// keeps `sync_sources` from spawning one: the audio apply still runs at the end of the pass.
+    fn audio_cache(env: &SourceEnv, item: &ferrous_core::SceneItem) -> CachedSource {
+        CachedSource {
+            config: item.source.clone(),
+            source: None,
+            last_attempt: Instant::now(),
+            error: None,
+            size: (0, 0),
+            audio: Some(
+                env.mixer
+                    .source_channel(&format!("source-{}", item.id), &item.name),
+            ),
+            audio_applied: None,
+            filters: Default::default(),
+            filter_error: None,
+            perf: SourcePerf::default(),
+            acc: (0.0, 0.0, 0.0, false),
+            idle_since: None,
+            starting: None,
+            shown: None,
+        }
+    }
+
+    /// The snap-back regression: an item edit reaches the channel; a channel-only edit is not
+    /// reverted by the next pass; a later collection edit still reaches the channel.
+    #[test]
+    fn an_item_audio_edit_reaches_the_channel_and_channel_edits_are_not_reverted() {
+        let mut c = SceneCollection::default();
+        let id = c.add_item_to(0, "Game audio", media());
+        {
+            let item = c.scenes[0].items.iter_mut().find(|i| i.id == id).unwrap();
+            item.visible = false; // off canvas: the apply must not depend on visibility
+            item.audio_volume = 0.5;
+            item.audio_muted = true;
+            item.audio_tracks = 0b100;
+            item.audio_monitor = 1;
+            item.audio_sync_ms = 80;
+        }
+        let env = test_env();
+        let mut cache = HashMap::new();
+        {
+            let item = c.scenes[0].items.iter().find(|i| i.id == id).unwrap();
+            cache.insert(id, audio_cache(&env, item));
+        }
+        let nobody = HashSet::new();
+        sync_sources(&mut cache, &c, &env, &nobody);
+
+        let ch = cache[&id].audio.clone().expect("channel kept during grace");
+        assert_eq!(ch.volume(), 0.5);
+        assert!(ch.muted());
+        assert_eq!(ch.tracks(), 0b100);
+        assert_eq!(ch.monitor(), ferrous_audio::MonitorMode::MonitorOnly);
+        assert_eq!(ch.delay_ms(), 80);
+
+        // A channel-only edit (Qt strip, hotkey, remote) sticks: the next pass does not re-apply
+        // the unchanged item block over it.
+        ch.set_volume(0.25);
+        ch.set_muted(false);
+        ch.set_tracks(0b010);
+        ch.set_delay_ms(0);
+        ch.set_monitor(ferrous_audio::MonitorMode::Off);
+        sync_sources(&mut cache, &c, &env, &nobody);
+        assert_eq!(ch.volume(), 0.25, "a sync pass must not revert the fader");
+        assert!(!ch.muted(), "a sync pass must not revert mute");
+        assert_eq!(ch.tracks(), 0b010, "a sync pass must not revert tracks");
+        assert_eq!(ch.monitor(), ferrous_audio::MonitorMode::Off);
+        assert_eq!(ch.delay_ms(), 0);
+
+        // A collection edit (reload, OBS import, undo, another pane) still reaches the channel
+        // because the item block now differs from the last one applied.
+        {
+            let item = c.scenes[0].items.iter_mut().find(|i| i.id == id).unwrap();
+            item.audio_volume = 0.75;
+            item.audio_muted = false;
+            item.audio_tracks = 0b001;
+            item.audio_monitor = 2;
+            item.audio_sync_ms = 250;
+        }
+        sync_sources(&mut cache, &c, &env, &nobody);
+        assert_eq!(ch.volume(), 0.75);
+        assert!(!ch.muted());
+        assert_eq!(ch.tracks(), 0b001);
+        assert_eq!(ch.monitor(), ferrous_audio::MonitorMode::MonitorAndOutput);
+        assert_eq!(ch.delay_ms(), 250);
+    }
+
+    /// Monitoring keeps a source alive off canvas; clearing it restores the ordinary idle policy.
+    #[test]
+    fn a_monitored_source_never_goes_idle_but_an_unmonitored_one_still_does() {
+        let mut c = SceneCollection::default();
+        let id = c.add_item_to(0, "Game audio", media());
+        {
+            let item = c.scenes[0].items.iter_mut().find(|i| i.id == id).unwrap();
+            item.visible = false;
+            item.audio_monitor = 1;
+        }
+        let env = test_env();
+        let mut cache = HashMap::new();
+        {
+            let item = c.scenes[0].items.iter().find(|i| i.id == id).unwrap();
+            cache.insert(id, audio_cache(&env, item));
+        }
+        // Long past the grace: an unmonitored item would be released on this pass.
+        cache.get_mut(&id).unwrap().idle_since =
+            Some(Instant::now() - IDLE_GRACE - Duration::from_secs(1));
+        let nobody = HashSet::new();
+        sync_sources(&mut cache, &c, &env, &nobody);
+        assert!(
+            cache[&id].audio.is_some(),
+            "a monitored source keeps its channel"
+        );
+        assert!(
+            cache[&id].idle_since.is_none(),
+            "monitoring resets the idle clock"
+        );
+
+        // No monitoring, still unseen: kept through the grace, then released exactly as before.
+        c.scenes[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == id)
+            .unwrap()
+            .audio_monitor = 0;
+        sync_sources(&mut cache, &c, &env, &nobody);
+        assert!(cache[&id].audio.is_some(), "kept during the grace period");
+        cache.get_mut(&id).unwrap().idle_since =
+            Some(Instant::now() - IDLE_GRACE - Duration::from_secs(1));
+        sync_sources(&mut cache, &c, &env, &nobody);
+        assert!(
+            cache[&id].audio.is_none(),
+            "an unmonitored idle source still sleeps"
+        );
     }
 
     // ---- Ferrous Link receiver quality (published for the shell) ----

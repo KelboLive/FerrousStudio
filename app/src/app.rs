@@ -1979,6 +1979,7 @@ impl FerrousApp {
                 "Display Capture".into(),
                 SourceConfig::DisplayCapture {
                     monitor_index: 0,
+                    display_id: None,
                     capture_cursor: true,
                     max_fps: 0,
                 },
@@ -1987,6 +1988,7 @@ impl FerrousApp {
                 "Display Capture (DXGI)".into(),
                 SourceConfig::DxgiDisplayCapture {
                     monitor_index: 0,
+                    display_id: None,
                     capture_cursor: true,
                     max_fps: 0,
                 },
@@ -2011,6 +2013,7 @@ impl FerrousApp {
                     "Window Capture".into(),
                     SourceConfig::WindowCapture {
                         title_contains: title,
+                        window_id: None,
                         capture_cursor: true,
                         max_fps: 0,
                     },
@@ -2034,6 +2037,7 @@ impl FerrousApp {
                     "Video Capture Device".into(),
                     SourceConfig::VideoDevice {
                         device,
+                        device_path: None,
                         resolution: None,
                         fps: None,
                         audio_device: None,
@@ -4917,8 +4921,8 @@ impl FerrousApp {
             }
             if part != PropsPart::Filters {
                 match &mut item.source {
-                    SourceConfig::DisplayCapture { monitor_index, capture_cursor, max_fps }
-                    | SourceConfig::DxgiDisplayCapture { monitor_index, capture_cursor, max_fps } => {
+                    SourceConfig::DisplayCapture { monitor_index, capture_cursor, max_fps, .. }
+                    | SourceConfig::DxgiDisplayCapture { monitor_index, capture_cursor, max_fps, .. } => {
                         ui.horizontal(|ui| {
                             let text = monitors
                                 .get(*monitor_index)
@@ -4940,7 +4944,7 @@ impl FerrousApp {
                             capture_limit_ui(ui, max_fps);
                         }
                     }
-                    SourceConfig::WindowCapture { title_contains, capture_cursor, max_fps } => {
+                    SourceConfig::WindowCapture { title_contains, capture_cursor, max_fps, .. } => {
                         ui.horizontal(|ui| {
                             egui::ComboBox::from_id_salt("window")
                                 .selected_text(if title_contains.is_empty() { "Select a window" } else { title_contains.as_str() })
@@ -5005,7 +5009,7 @@ impl FerrousApp {
                             ui.add(egui::DragValue::new(height).range(1..=4320));
                         });
                     }
-                    SourceConfig::VideoDevice { device, resolution, fps, audio_device } => {
+                    SourceConfig::VideoDevice { device, resolution, fps, audio_device, .. } => {
                         ui.horizontal(|ui| {
                             egui::ComboBox::from_id_salt("vdev")
                                 .selected_text(if device.is_empty() { "Select a device" } else { device.as_str() })

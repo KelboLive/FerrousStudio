@@ -150,6 +150,13 @@ impl EngineInner {
         self.collection.lock().clone()
     }
 
+    /// Runs `f` with the authoritative collection borrowed. For cheap, non-destructive reads that
+    /// only copy the fields they need (the source audio list) instead of cloning the whole
+    /// collection. `f` must not call back into the handle.
+    pub(crate) fn with_collection<T>(&self, f: impl FnOnce(&SceneCollection) -> T) -> T {
+        f(&self.collection.lock())
+    }
+
     /// Replaces the authoritative collection and publishes it to the engine.
     ///
     /// This is synchronous: `Engine::set_scenes` has swapped the engine's collection before the

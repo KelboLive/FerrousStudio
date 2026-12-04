@@ -114,11 +114,7 @@ impl From<&MonitorInfo> for MonitorJson {
             scale: monitor.dpi as f32 / 96.0,
             primary: monitor.primary,
             refresh_hz: monitor.refresh_hz,
-            source: config_value(&SourceConfig::DisplayCapture {
-                monitor_index: monitor.index,
-                capture_cursor: true,
-                max_fps: 0,
-            }),
+            source: config_value(&monitor.display_source()),
         }
     }
 }
@@ -199,11 +195,7 @@ impl From<&WindowInfo> for WindowJson {
             y: window.y,
             width: window.width,
             height: window.height,
-            source: config_value(&SourceConfig::WindowCapture {
-                title_contains: window.title.clone(),
-                capture_cursor: true,
-                max_fps: 0,
-            }),
+            source: config_value(&window.window_source()),
         }
     }
 }
@@ -269,12 +261,7 @@ impl From<&CameraInfo> for CameraJson {
             id: camera.id.clone(),
             name: camera.name.clone(),
             device_path: camera.device_path.clone(),
-            source: config_value(&SourceConfig::VideoDevice {
-                device: camera.id.clone(),
-                resolution: None,
-                fps: None,
-                audio_device: None,
-            }),
+            source: config_value(&camera.camera_source()),
         }
     }
 }
@@ -522,7 +509,7 @@ macro_rules! source_catalog {
 }
 
 source_catalog! {
-    DisplayCapture { monitor_index: 0usize, capture_cursor: true, max_fps: 0u32 } => (
+    DisplayCapture { monitor_index: 0usize, display_id: None, capture_cursor: true, max_fps: 0u32 } => (
         vec![
             choice("monitor_index", "Monitor", "monitors", json!(0)),
             boolean("capture_cursor", "Capture cursor", true),
@@ -531,7 +518,7 @@ source_catalog! {
         ],
         cfg!(windows), false
     ),
-    DxgiDisplayCapture { monitor_index: 0usize, capture_cursor: true, max_fps: 0u32 } => (
+    DxgiDisplayCapture { monitor_index: 0usize, display_id: None, capture_cursor: true, max_fps: 0u32 } => (
         vec![
             choice("monitor_index", "Monitor", "monitors", json!(0)),
             boolean("capture_cursor", "Capture cursor", true)
@@ -541,7 +528,7 @@ source_catalog! {
         cfg!(windows), false,
         "prototype alternative to display_capture (DXGI Desktop Duplication)"
     ),
-    WindowCapture { title_contains: String::new(), capture_cursor: true, max_fps: 0u32 } => (
+    WindowCapture { title_contains: String::new(), window_id: None, capture_cursor: true, max_fps: 0u32 } => (
         vec![
             choice("title_contains", "Window", "windows", json!("")),
             boolean("capture_cursor", "Capture cursor", true),
@@ -580,6 +567,7 @@ source_catalog! {
     ),
     VideoDevice {
         device: String::new(),
+        device_path: None,
         resolution: None,
         fps: None,
         audio_device: None

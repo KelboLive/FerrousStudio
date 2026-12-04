@@ -29,11 +29,11 @@
 use std::ffi::c_char;
 
 use ferrous_core::{BlendMode, ScaleFilter, SceneCollection, SceneItem, SourceConfig, Transform};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::engine::{as_ref, remember_error, FerrousEngine};
+use crate::engine::{as_ref, remember_error, EngineSlot, FerrousEngine};
 use crate::error::{begin, guard, FerrousCode, FERROUS_E_INVALID, FERROUS_OK};
-use crate::strings::{input_str, write_optional_string};
+use crate::strings::{input_str, write_optional_string, write_string};
 
 /// The fields of a `SceneItem` the Qt shell may change through `item_json`.
 ///
@@ -41,7 +41,10 @@ use crate::strings::{input_str, write_optional_string};
 /// (the source kind's label as the name, `visible: true`, an identity transform), while
 /// `ferrous_source_update_json` leaves missing fields unchanged. `transform` is itself a patch,
 /// so a caller can change one of `crop`/`opacity`/`x`/… without resending the whole transform.
-/// Unknown keys are ignored, so a full `SceneItem` JSON object also works.
+/// The six per-source audio keys (`audio_volume`, `audio_muted`, `audio_balance`, `audio_tracks`,
+/// `audio_monitor`, `audio_sync_ms`) are part of this patch, validated, written to the live
+/// channel and persisted in the item. Unknown keys are ignored, so a full `SceneItem` JSON object
+/// also works.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ItemPatch {
@@ -57,6 +60,121 @@ struct ItemPatch {
     /// Replaces the whole audio filter chain when present.
     #[serde(default)]
     audio_filters: Option<ferrous_core::filters::AudioFilters>,
+    /// Per-source audio (the `SceneItem.audio_*` block). Every field is optional; each one that
+    /// is present is validated (range/type) and written to the item and its live channel, and
+    /// persisted with the collection.
+    ///
+    /// The numbers are parsed as `f64`/`i64` so an out-of-range or negative value is a named
+    /// range error (`FERROUS_E_INVALID`, e.g. "audio_volume must be …") instead of a generic
+    /// serde type error.
+    audio_volume: Option<f64>,
+    audio_muted: Option<bool>,
+    audio_balance: Option<f64>,
+    audio_tracks: Option<i64>,
+    audio_monitor: Option<i64>,
+    audio_sync_ms: Option<i64>,
+}
+
+impl ItemPatch {
+    /// Whether the patch touches the per-source audio block (so the live channel is updated too).
+    fn touches_audio(&self) -> bool {
+        self.audio_volume.is_some()
+            || self.audio_muted.is_some()
+            || self.audio_balance.is_some()
+            || self.audio_tracks.is_some()
+            || self.audio_monitor.is_some()
+            || self.audio_sync_ms.is_some()
+    }
+
+    /// Validates the audio fields on top of `base`. Out-of-range values are refused with the
+    /// field's JSON name; nothing is clamped, unlike the channel setters (OBS clients expect
+    /// those to clamp).
+    fn audio(&self, base: AudioValues) -> Result<AudioValues, String> {
+        let mut values = base;
+        if let Some(volume) = self.audio_volume {
+            if !volume.is_finite() || !(0.0..=2.0).contains(&volume) {
+                return Err("audio_volume must be a finite number between 0.0 and 2.0".into());
+            }
+            values.volume = volume as f32;
+        }
+        if let Some(muted) = self.audio_muted {
+            values.muted = muted;
+        }
+        if let Some(balance) = self.audio_balance {
+            if !balance.is_finite() || !(-1.0..=1.0).contains(&balance) {
+                return Err("audio_balance must be a finite number between -1.0 and 1.0".into());
+            }
+            values.balance = balance as f32;
+        }
+        if let Some(tracks) = self.audio_tracks {
+            if !(0..=0x3f).contains(&tracks) {
+                return Err(
+                    "audio_tracks must be a mask between 0 and 63 (bit 0 = track 1)".into(),
+                );
+            }
+            values.tracks = tracks as u32;
+        }
+        if let Some(monitor) = self.audio_monitor {
+            if !(0..=2).contains(&monitor) {
+                return Err(
+                    "audio_monitor must be 0 (off), 1 (monitor only) or 2 (monitor and output)"
+                        .into(),
+                );
+            }
+            values.monitor = monitor as u8;
+        }
+        if let Some(ms) = self.audio_sync_ms {
+            if !(0..=5000).contains(&ms) {
+                return Err("audio_sync_ms must be between 0 and 5000 milliseconds".into());
+            }
+            values.sync_ms = ms as u32;
+        }
+        Ok(values)
+    }
+}
+
+/// The item's per-source audio block, validated and ready for the item and its channel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AudioValues {
+    volume: f32,
+    muted: bool,
+    balance: f32,
+    tracks: u32,
+    monitor: u8,
+    sync_ms: u32,
+}
+
+impl AudioValues {
+    /// The model defaults a fresh item starts from (`SceneItem`'s own defaults).
+    const DEFAULTS: Self = Self {
+        volume: 1.0,
+        muted: false,
+        balance: 0.0,
+        tracks: 1,
+        monitor: 0,
+        sync_ms: 0,
+    };
+
+    fn of(item: &SceneItem) -> Self {
+        Self {
+            volume: item.audio_volume,
+            muted: item.audio_muted,
+            balance: item.audio_balance,
+            tracks: item.audio_tracks,
+            monitor: item.audio_monitor,
+            sync_ms: item.audio_sync_ms,
+        }
+    }
+
+    /// Writes the block into the item (the persisted mirror).
+    fn store(self, item: &mut SceneItem) {
+        item.audio_volume = self.volume;
+        item.audio_muted = self.muted;
+        item.audio_balance = self.balance;
+        item.audio_tracks = self.tracks;
+        item.audio_monitor = self.monitor;
+        item.audio_sync_ms = self.sync_ms;
+    }
 }
 
 /// Optional transform fields. JSON numbers are validated (finite, opacity in `0.0..=1.0`).
@@ -173,6 +291,8 @@ fn alloc_unique_id(collection: &mut SceneCollection) -> Result<u64, ()> {
 
 /// Builds a fresh item. Missing `item_json` fields take the model defaults.
 fn build_item(id: u64, patch: ItemPatch, source: SourceConfig) -> Result<SceneItem, String> {
+    // Validate the audio block before any of `patch` is moved into the item.
+    let audio = patch.audio(AudioValues::DEFAULTS)?;
     let transform = patch
         .transform
         .unwrap_or_default()
@@ -190,11 +310,12 @@ fn build_item(id: u64, patch: ItemPatch, source: SourceConfig) -> Result<SceneIt
         // `add` accepts the same item JSON as `update`, so a duplicated source keeps its filters.
         video_filters: patch.video_filters.unwrap_or_default(),
         audio_filters: patch.audio_filters.unwrap_or_default(),
-        audio_tracks: 1,
-        audio_monitor: 0,
-        audio_volume: 1.0,
-        audio_muted: false,
-        audio_sync_ms: 0,
+        audio_tracks: audio.tracks,
+        audio_monitor: audio.monitor,
+        audio_volume: audio.volume,
+        audio_muted: audio.muted,
+        audio_balance: audio.balance,
+        audio_sync_ms: audio.sync_ms,
         pending_layout: None,
         color: None,
         show_transition: None,
@@ -556,11 +677,16 @@ pub unsafe extern "C" fn ferrous_source_add_json(
 /// The id comes from the `id` argument, not from `item_json`; the item keeps its id, position
 /// and scene. Only the fields present in `item_json` change:
 /// `name`, `source` (a whole `SourceConfig`, e.g. a new display/colour/audio variant), `visible`,
-/// `locked`, `keep_running`, `video_filters`, `audio_filters`, and `transform`. `transform` is
+/// `locked`, `keep_running`, `video_filters`, `audio_filters`, and `transform`, plus the
+/// per-source audio block: `audio_volume` (0.0…2.0), `audio_muted`, `audio_balance` (−1.0…1.0),
+/// `audio_tracks` (0…63), `audio_monitor` (0…2) and `audio_sync_ms` (0…5000). `transform` is
 /// itself partial, so `{"transform":{"crop":[10,20,30,40]}}` or `{"transform":{"opacity":0.5}}`
 /// changes only those fields. The two filter keys replace the *whole* chain when present (they
 /// are not merged item by item), and omitting them leaves the stored chains untouched. Each
 /// entry is a `ferrous_core::filters::Filter`: `{"kind":..., "enabled":..., <settings>}`.
+/// An audio value outside its range is `FERROUS_E_INVALID` with a message naming the field, and
+/// nothing changes; a valid one is written to the item, persisted with the collection and
+/// mirrored onto the source's live channel if it is running.
 /// Unknown fields are ignored. An unknown id returns `FERROUS_E_INVALID` and changes nothing.
 /// Replacing `source` with a `Scene` that would close a nesting cycle is refused the same way,
 /// and the message names the path.
@@ -589,6 +715,8 @@ pub unsafe extern "C" fn ferrous_source_update_json(
             Ok(patch) => patch,
             Err(code) => return code,
         };
+        // Read before `patch` is partially moved into the closure.
+        let touched_audio = patch.touches_audio();
         match handle.inner.mutate_collection(|collection| {
             let (scene, index) = locate(collection, id)
                 .ok_or_else(|| remember_invalid(handle, format!("source id {id} was not found")))?;
@@ -601,6 +729,11 @@ pub unsafe extern "C" fn ferrous_source_update_json(
                 }
             }
             let item = &mut collection.scenes[scene].items[index];
+            // Validate the audio block before anything is moved (a range error names the field).
+            let audio = patch
+                .audio(AudioValues::of(item))
+                .map_err(|message| remember_invalid(handle, message))?;
+            audio.store(item);
             if let Some(name) = patch.name {
                 item.name = name;
             }
@@ -627,12 +760,47 @@ pub unsafe extern "C" fn ferrous_source_update_json(
                     .apply(item.transform)
                     .map_err(|message| remember_invalid(handle, message))?;
             }
-            Ok(())
+            Ok(audio)
         }) {
-            Ok(()) => FERROUS_OK,
+            Ok(audio) => {
+                if touched_audio {
+                    apply_live_audio(handle, id, audio);
+                }
+                FERROUS_OK
+            }
             Err(code) => code,
         }
     })
+}
+
+/// Mirrors an item's audio block onto its live mixer channel when the source is running.
+///
+/// This is a best-effort immediate effect: the engine's sync pass applies the same block on its
+/// next frame (the item changed, so the change guard lets it through). A stopped source has no
+/// channel; its values are stored in the item and applied when it starts. An engine that is
+/// starting or busy is not an error here — the item is the durable write — and this path touches
+/// no error state, so a successful patch cannot report a stale busy message.
+fn apply_live_audio(handle: &FerrousEngine, id: u64, audio: AudioValues) {
+    let Some(engine) = handle.inner.engine.try_lock() else {
+        return;
+    };
+    let EngineSlot::Running(engine) = &*engine else {
+        return;
+    };
+    let Some(channel) = engine.mixer().channel(&format!("source-{id}")) else {
+        return;
+    };
+    channel.set_volume(audio.volume);
+    channel.set_muted(audio.muted);
+    channel.set_tracks(audio.tracks);
+    channel.set_monitor(match audio.monitor {
+        1 => ferrous_audio::MonitorMode::MonitorOnly,
+        2 => ferrous_audio::MonitorMode::MonitorAndOutput,
+        _ => ferrous_audio::MonitorMode::Off,
+    });
+    channel.set_delay_ms(audio.sync_ms);
+    // `audio.balance` is stored in the item and persisted; `ferrous-audio` has no channel balance
+    // yet (design slice 2), so it is not folded into the fader here.
 }
 
 /// Removes a source by its stable item id.
@@ -890,6 +1058,145 @@ pub unsafe extern "C" fn ferrous_source_retry(handle: *mut FerrousEngine, id: u6
     })
 }
 
+/// One row of [`ferrous_source_audio_json`]: a scene item and the audio block a Sources list can
+/// edit, whether or not the source is running.
+#[derive(Debug, Serialize)]
+struct SourceAudioJson {
+    id: u64,
+    /// Index of the scene the item lives in.
+    scene: usize,
+    /// Whether that is the current scene.
+    current: bool,
+    name: String,
+    /// The `SourceConfig` kind key (e.g. `media`), for icons and editor routing.
+    kind: String,
+    /// Whether this kind can carry audio at all (the engine and capture agree on this).
+    has_audio: bool,
+    /// Whether a mixer channel exists for it (created with the source, released when it sleeps;
+    /// a source that has not started has none).
+    running: bool,
+    /// Audio is currently arriving on that channel.
+    active: bool,
+    /// The channel id, always `source-<id>`, for `ferrous_audio_*` and the mixer strips.
+    channel: String,
+    volume: f32,
+    muted: bool,
+    balance: f32,
+    tracks: u32,
+    monitor: u8,
+    sync_ms: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct SourcesAudioJson {
+    count: usize,
+    max_tracks: usize,
+    max_sync_ms: u32,
+    sources: Vec<SourceAudioJson>,
+}
+
+/// Every scene item's per-source audio block as one JSON document, including sources that are
+/// stopped, so a Sources tab can show (and edit) their controls without a mixer channel.
+///
+/// Shape: `{"count":N,"max_tracks":6,"max_sync_ms":5000,"sources":[{...}]}` where each source is
+/// `{id, scene, current, name, kind, has_audio, running, active, channel, volume, muted, balance,
+/// tracks, monitor, sync_ms}`. `has_audio` is the engine's own predicate (the capture wiring), so
+/// a kind that cannot carry sound is reported with `has_audio: false`. `running` is whether a live
+/// mixer channel exists for `channel` (a source that has not started has none; a source that is
+/// unmonitored and asleep has none either); `active` is whether audio is arriving on it. Both are
+/// false when the engine is not running. Values are the stored item block, so a stopped source
+/// reports the values it will apply when it starts.
+///
+/// Non-destructive and cheap (borrows the collection, copies only the fields above); poll it at
+/// 1-2 Hz with the state timer. Null `out` or handle is `FERROUS_E_INVALID` with nothing written.
+///
+/// # Safety
+/// `handle` must be live; `out` must be writable for one `char*` (free with
+/// `ferrous_string_free`) or null.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_source_audio_json(
+    handle: *mut FerrousEngine,
+    out: *mut *mut c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if out.is_null() {
+            crate::error::set_last_error("null output pointer");
+            return FERROUS_E_INVALID;
+        }
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let mut rows: Vec<SourceAudioJson> = handle.inner.with_collection(|collection| {
+            let mut rows = Vec::new();
+            for (scene, items) in collection.scenes.iter().enumerate() {
+                for item in &items.items {
+                    rows.push(SourceAudioJson {
+                        id: item.id,
+                        scene,
+                        current: scene == collection.current,
+                        name: item.name.clone(),
+                        kind: serde_json::to_value(&item.source)
+                            .ok()
+                            .and_then(|value| {
+                                value
+                                    .get("kind")
+                                    .and_then(|kind| kind.as_str())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_default(),
+                        has_audio: ferrous_engine::may_have_audio(&item.source),
+                        running: false,
+                        active: false,
+                        channel: format!("source-{}", item.id),
+                        volume: item.audio_volume,
+                        muted: item.audio_muted,
+                        balance: item.audio_balance,
+                        tracks: item.audio_tracks,
+                        monitor: item.audio_monitor,
+                        sync_ms: item.audio_sync_ms,
+                    });
+                }
+            }
+            rows
+        });
+        // Live channel state, read without waiting for a synchronous command (this is a GUI
+        // timer read). The collection lock is already released above.
+        if let Some(engine) = handle.inner.engine.try_lock() {
+            if let EngineSlot::Running(engine) = &*engine {
+                let mixer = engine.mixer();
+                for row in &mut rows {
+                    if let Some(channel) = mixer.channel(&row.channel) {
+                        row.running = true;
+                        row.active = channel.active();
+                    }
+                }
+            }
+        }
+        let document = SourcesAudioJson {
+            count: rows.len(),
+            max_tracks: ferrous_audio::MAX_TRACKS,
+            max_sync_ms: ferrous_audio::MAX_DELAY_MS,
+            sources: rows,
+        };
+        match serde_json::to_string(&document) {
+            Ok(text) => {
+                // SAFETY: `out` is non-null and writable per the contract.
+                unsafe { write_string(out, &text) }
+            }
+            Err(err) => {
+                remember_error(
+                    handle,
+                    format!("could not serialise the source audio list: {err}"),
+                );
+                crate::error::FERROUS_E_ENGINE
+            }
+        }
+    })
+}
+
 /// Records an invalid-argument error on both channels and returns `FERROUS_E_INVALID`.
 fn remember_invalid(handle: &FerrousEngine, message: impl Into<String>) -> FerrousCode {
     remember_error(handle, message.into());
@@ -908,7 +1215,7 @@ fn cycle_message(scene: &str, target: &str, cycle: &[String]) -> String {
 mod tests {
     use ferrous_core::filters::{AudioFilter, Filter, VideoFilter};
 
-    use super::ItemPatch;
+    use super::{AudioValues, ItemPatch};
 
     /// The item JSON the Qt Filters panel sends from `FiltersBridge::apply()`: both chains
     /// exactly as `ferrous-filters-ffi` serialises them (`kind`, `enabled` and every setting).
@@ -1025,5 +1332,82 @@ mod tests {
             error.to_string().contains("enabled"),
             "unexpected message: {error}"
         );
+    }
+
+    // ---- per-source audio (DESIGN-AUDIO-PARITY slice 1) ----
+
+    #[test]
+    fn item_patch_carries_the_audio_block() {
+        let patch = parse(
+            r#"{"audio_volume":0.5,"audio_muted":true,"audio_balance":-1.0,
+                "audio_tracks":33,"audio_monitor":2,"audio_sync_ms":80}"#,
+        );
+        assert!(patch.touches_audio());
+        let audio = patch
+            .audio(AudioValues::DEFAULTS)
+            .expect("a valid audio block");
+        assert_eq!(
+            audio,
+            AudioValues {
+                volume: 0.5,
+                muted: true,
+                balance: -1.0,
+                tracks: 33,
+                monitor: 2,
+                sync_ms: 80,
+            }
+        );
+    }
+
+    #[test]
+    fn a_patch_without_audio_keys_touches_no_audio_and_keeps_the_base() {
+        let patch = parse(r#"{"name":"Camera","visible":false}"#);
+        assert!(!patch.touches_audio());
+        let base = AudioValues {
+            volume: 0.25,
+            muted: true,
+            balance: 0.5,
+            tracks: 0b010,
+            monitor: 1,
+            sync_ms: 40,
+        };
+        assert_eq!(patch.audio(base).expect("nothing to validate"), base);
+    }
+
+    #[test]
+    fn out_of_range_audio_values_are_refused_per_field() {
+        for (json, field) in [
+            (r#"{"audio_volume":2.5}"#, "audio_volume"),
+            (r#"{"audio_volume":-0.1}"#, "audio_volume"),
+            (r#"{"audio_balance":-1.5}"#, "audio_balance"),
+            (r#"{"audio_balance":1.01}"#, "audio_balance"),
+            (r#"{"audio_tracks":64}"#, "audio_tracks"),
+            (r#"{"audio_tracks":-1}"#, "audio_tracks"),
+            (r#"{"audio_monitor":3}"#, "audio_monitor"),
+            (r#"{"audio_monitor":-1}"#, "audio_monitor"),
+            (r#"{"audio_sync_ms":5001}"#, "audio_sync_ms"),
+            (r#"{"audio_sync_ms":-1}"#, "audio_sync_ms"),
+        ] {
+            let patch = parse(json);
+            let error = patch
+                .audio(AudioValues::DEFAULTS)
+                .expect_err("out-of-range audio must be refused");
+            assert!(error.contains(field), "{json} must name {field}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_audio_range_ends_are_inclusive() {
+        let patch = parse(
+            r#"{"audio_volume":0.0,"audio_balance":1.0,"audio_tracks":0,
+                "audio_monitor":0,"audio_sync_ms":5000}"#,
+        );
+        let audio = patch
+            .audio(AudioValues::DEFAULTS)
+            .expect("bounds are valid");
+        assert_eq!(audio.volume, 0.0);
+        assert_eq!(audio.balance, 1.0);
+        assert_eq!(audio.tracks, 0);
+        assert_eq!(audio.sync_ms, 5000);
     }
 }

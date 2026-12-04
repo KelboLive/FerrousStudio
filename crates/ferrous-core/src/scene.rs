@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::source_id::{DisplayId, WindowId};
+
 /// What a scene item shows. Each variant maps to a source implementation in
 /// `ferrous-capture`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -10,7 +12,14 @@ use serde::{Deserialize, Serialize};
 pub enum SourceConfig {
     /// Capture a whole monitor via Windows Graphics Capture.
     DisplayCapture {
+        /// Legacy positional address: the index in the capture crate's monitor enumeration.
+        /// Written at pick time beside `display_id`; a document without `display_id` resolves by it.
         monitor_index: usize,
+        /// Stable identity of the display picked for this source. When present it is the only
+        /// address used: a miss is an error, never a fall-through to `monitor_index` (see
+        /// `docs/DESIGN-STABLE-SOURCE-IDS.md`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_id: Option<DisplayId>,
         capture_cursor: bool,
         /// Most pictures a second to capture; 0 = automatic (a little above the canvas rate).
         #[serde(default)]
@@ -20,6 +29,9 @@ pub enum SourceConfig {
     /// Prototype alternative to [`SourceConfig::DisplayCapture`].
     DxgiDisplayCapture {
         monitor_index: usize,
+        /// Stable identity, as [`SourceConfig::DisplayCapture::display_id`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_id: Option<DisplayId>,
         /// Accepted for parity; the prototype does not compose the cursor (Desktop Duplication
         /// leaves it out of the desktop surface).
         capture_cursor: bool,
@@ -29,7 +41,12 @@ pub enum SourceConfig {
     },
     /// Capture a single window (matched by a substring of its title).
     WindowCapture {
+        /// Legacy address: a substring of the window title, first match in z-order.
         title_contains: String,
+        /// Stable identity of the window picked for this source. When present it is the only
+        /// address used: a miss is an error, never a fall-through to `title_contains`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<WindowId>,
         capture_cursor: bool,
         /// Most pictures a second to capture; 0 = automatic (a little above the canvas rate).
         #[serde(default)]
@@ -62,7 +79,12 @@ pub enum SourceConfig {
     TestPattern { width: u32, height: u32 },
     /// Webcam or capture card (DirectShow on Windows).
     VideoDevice {
+        /// Legacy address: the device's friendly name. Written at pick time beside `device_path`.
         device: String,
+        /// Stable address: Media Foundation's symbolic link for the device instance. When present
+        /// it is the only address used: a miss is an error, never a fall-through to `device`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_path: Option<String>,
         #[serde(default)]
         resolution: Option<[u32; 2]>,
         #[serde(default)]
@@ -609,6 +631,11 @@ pub struct SceneItem {
     pub audio_volume: f32,
     #[serde(default)]
     pub audio_muted: bool,
+    /// Stereo balance, -1.0 (left) … 1.0 (right), 0.0 = centre. Stored from the item patch and
+    /// persisted; the mixer applies it once `ferrous-audio` grows a channel balance (see
+    /// `docs/DESIGN-AUDIO-PARITY.md`, slice 2). Never folded into `audio_volume`.
+    #[serde(default)]
+    pub audio_balance: f32,
     /// Sync offset: holds the source's audio back this many milliseconds.
     #[serde(default)]
     pub audio_sync_ms: u32,
@@ -1035,6 +1062,7 @@ impl Default for SceneCollection {
             name: "Display Capture".into(),
             source: SourceConfig::DisplayCapture {
                 monitor_index: 0,
+                display_id: None,
                 capture_cursor: true,
                 max_fps: 0,
             },
@@ -1048,6 +1076,7 @@ impl Default for SceneCollection {
             audio_monitor: 0,
             audio_volume: 1.0,
             audio_muted: false,
+            audio_balance: 0.0,
             audio_sync_ms: 0,
             pending_layout: None,
             color: None,
@@ -1354,6 +1383,7 @@ impl SceneCollection {
             audio_monitor: 0,
             audio_volume: 1.0,
             audio_muted: false,
+            audio_balance: 0.0,
             audio_sync_ms: 0,
             pending_layout: None,
             color: None,
@@ -1843,6 +1873,7 @@ mod rotation_tests {
             "Cam",
             SourceConfig::VideoDevice {
                 device: "x".into(),
+                device_path: None,
                 resolution: None,
                 fps: None,
                 audio_device: None,
@@ -1875,6 +1906,7 @@ mod rotation_tests {
             "Screen",
             SourceConfig::DisplayCapture {
                 monitor_index: 0,
+                display_id: None,
                 capture_cursor: true,
                 max_fps: 0,
             },
@@ -1983,5 +2015,145 @@ mod rotation_tests {
         let back: SceneCollection =
             serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
+    }
+}
+
+#[cfg(test)]
+mod source_id_tests {
+    use super::*;
+
+    #[test]
+    fn stable_source_ids_round_trip_and_legacy_documents_still_load() {
+        let mut c = SceneCollection::default();
+        c.add_item(
+            "Screen",
+            SourceConfig::DisplayCapture {
+                monitor_index: 1,
+                display_id: Some(DisplayId {
+                    path: Some(r"\\?\DISPLAY#GSM5B7F#5&2a1b2c3d&0&UID4352#{e6f07b5f}".into()),
+                    adapter_luid: Some(0x0000_0001_0000_0002),
+                    target_id: Some(4352),
+                    device_name: Some(r"\\.\DISPLAY2".into()),
+                }),
+                capture_cursor: true,
+                max_fps: 60,
+            },
+        );
+        c.add_item(
+            "Window",
+            SourceConfig::WindowCapture {
+                title_contains: "Untitled - Notepad".into(),
+                window_id: Some(WindowId {
+                    hwnd: Some(0x1A2B3C),
+                    class: Some("Notepad".into()),
+                    process: Some("notepad.exe".into()),
+                    process_started: Some(133_000_000_000_000_000),
+                    title: Some("Untitled - Notepad".into()),
+                }),
+                capture_cursor: false,
+                max_fps: 0,
+            },
+        );
+        c.add_item(
+            "Cam",
+            SourceConfig::VideoDevice {
+                device: "Logitech BRIO".into(),
+                device_path: Some(
+                    r"\\?\usb#vid_046d&pid_085e&mi_00#7&2a1b2c3d&0&0000#{65e8773d}".into(),
+                ),
+                resolution: Some([1920, 1080]),
+                fps: Some(30),
+                audio_device: None,
+            },
+        );
+
+        let json = serde_json::to_string(&c).unwrap();
+        for key in ["display_id", "window_id", "device_path"] {
+            assert!(
+                json.contains(&format!("\"{key}\"")),
+                "{key} missing: {json}"
+            );
+        }
+        let back: SceneCollection = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, c, "the ids are part of the document");
+
+        // A document written before the ids existed loads with `None` and is re-saved unchanged:
+        // the legacy fields alone address the source.
+        let mut legacy = SceneCollection::default();
+        legacy.add_item(
+            "Window",
+            SourceConfig::WindowCapture {
+                title_contains: "Notepad".into(),
+                window_id: None,
+                capture_cursor: true,
+                max_fps: 0,
+            },
+        );
+        legacy.add_item(
+            "Cam",
+            SourceConfig::VideoDevice {
+                device: "USB Video Device".into(),
+                device_path: None,
+                resolution: None,
+                fps: None,
+                audio_device: None,
+            },
+        );
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        for key in ["display_id", "window_id", "device_path"] {
+            assert!(
+                !legacy_json.contains(&format!("\"{key}\"")),
+                "{legacy_json}"
+            );
+        }
+        let loaded: SceneCollection = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(loaded, legacy);
+        assert!(matches!(
+            &loaded.scenes[0].items[0].source,
+            SourceConfig::DisplayCapture {
+                monitor_index: 0,
+                display_id: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &loaded.scenes[0].items[1].source,
+            SourceConfig::WindowCapture { window_id: None, title_contains, .. }
+                if title_contains == "Notepad"
+        ));
+        assert!(matches!(
+            &loaded.scenes[0].items[2].source,
+            SourceConfig::VideoDevice { device_path: None, device, .. } if device == "USB Video Device"
+        ));
+    }
+
+    #[test]
+    fn stable_source_ids_survive_save_and_load() {
+        let dir = std::env::temp_dir().join("ferrous-scene-source-ids-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ids.json");
+
+        let mut c = SceneCollection::default();
+        c.add_item(
+            "Screen",
+            SourceConfig::DxgiDisplayCapture {
+                monitor_index: 0,
+                display_id: Some(DisplayId {
+                    path: None,
+                    adapter_luid: Some(-7),
+                    target_id: Some(2),
+                    device_name: Some(r"\\.\DISPLAY1".into()),
+                }),
+                capture_cursor: true,
+                max_fps: 0,
+            },
+        );
+        c.save(&path).unwrap();
+        let loaded = SceneCollection::load(&path).unwrap();
+        assert_eq!(loaded, c);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"display_id\"") && text.contains("adapter_luid"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

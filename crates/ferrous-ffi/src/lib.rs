@@ -94,9 +94,9 @@ pub use preview::{
 };
 pub use scenes::{
     ferrous_scene_add, ferrous_scene_move, ferrous_scene_remove, ferrous_scene_rename,
-    ferrous_scene_save, ferrous_scene_set_current, ferrous_source_add_json, ferrous_source_info,
-    ferrous_source_move, ferrous_source_remove, ferrous_source_retry, ferrous_source_set_visible,
-    ferrous_source_update_json,
+    ferrous_scene_save, ferrous_scene_set_current, ferrous_source_add_json,
+    ferrous_source_audio_json, ferrous_source_info, ferrous_source_move, ferrous_source_remove,
+    ferrous_source_retry, ferrous_source_set_visible, ferrous_source_update_json,
 };
 
 use std::ffi::c_char;

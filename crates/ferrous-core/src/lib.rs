@@ -8,6 +8,7 @@ pub mod library;
 pub mod paths;
 pub mod scene;
 pub mod settings;
+pub mod source_id;
 
 pub use cpu::{CpuMode, Topology};
 pub use frame::{nv12_to_bgra, FramePool, SharedFence, SharedFrame, VideoFrame};
@@ -16,3 +17,4 @@ pub use scene::{
     SceneItem, SourceConfig, TextAlign, Transform, Transition, TransitionDirection, TransitionKind,
 };
 pub use settings::*;
+pub use source_id::{DisplayId, WindowId};

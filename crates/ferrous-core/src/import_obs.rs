@@ -43,6 +43,9 @@ fn map_source(kind: &str, s: &Value, name: &str) -> Result<SourceConfig, String>
     Ok(match kind {
         "monitor_capture" => SourceConfig::DisplayCapture {
             monitor_index: s["monitor"].as_u64().unwrap_or(0) as usize,
+            // OBS's own address is positional too, so there is no id to recover: imported sources
+            // stay legacy until re-picked (design §3.5).
+            display_id: None,
             capture_cursor: s["capture_cursor"].as_bool().unwrap_or(true),
             max_fps: 0,
         },
@@ -73,6 +76,7 @@ fn map_source(kind: &str, s: &Value, name: &str) -> Result<SourceConfig, String>
             let title = w.split(':').next().unwrap_or_default().replace("#3A", ":");
             SourceConfig::WindowCapture {
                 title_contains: title,
+                window_id: None,
                 capture_cursor: s["cursor"].as_bool().unwrap_or(true),
                 max_fps: 0,
             }
@@ -113,6 +117,7 @@ fn map_source(kind: &str, s: &Value, name: &str) -> Result<SourceConfig, String>
                 .and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]));
             SourceConfig::VideoDevice {
                 device,
+                device_path: None,
                 resolution,
                 fps: None,
                 audio_device: None,
@@ -562,6 +567,12 @@ pub fn import_json(text: &str) -> anyhow::Result<(SceneCollection, ImportReport)
                     .unwrap_or(1.0)
                     .clamp(0.0, 2.0),
                 audio_muted: s["muted"].as_bool().unwrap_or(false),
+                // OBS's per-source balance, -1.0 (left) to 1.0 (right).
+                audio_balance: s["balance"]
+                    .as_f64()
+                    .map(|v| v as f32)
+                    .unwrap_or(0.0)
+                    .clamp(-1.0, 1.0),
                 // OBS stores the sync offset in nanoseconds (negative = earlier, which we can't do).
                 audio_sync_ms: s["sync"]
                     .as_i64()
@@ -831,6 +842,7 @@ mod tests {
             display.source,
             SourceConfig::DisplayCapture {
                 monitor_index: 1,
+                display_id: None,
                 capture_cursor: false,
                 max_fps: 0
             }
