@@ -28,6 +28,7 @@ members = [
     "crates/ferrous-update-ffi",
     "crates/ferrous-chatrules-ffi",
     "crates/ferrous-templates-ffi",
+    "crates/ferrous-streamservices-ffi",
     "crates/ferrous-vertical-ffi",
     "crates/ferrous-link",
     "crates/ferrous-matte",
