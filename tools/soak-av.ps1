@@ -47,6 +47,23 @@
 #   pwsh -File tools/soak-av.ps1 -Shell qt -Exe .\ui-qt\build\ferrous_qt.exe -Minutes 30
 #   pwsh -File tools/soak-av.ps1 -Shell qt -Exe .\ui-qt\build\ferrous_qt.exe -Minutes 0.5
 #
+# Device losses (egui debug builds only):
+#   pwsh -File tools/soak-av.ps1 -Minutes 3 -DeviceLoss "300,600"
+#   pwsh -File tools/soak-av.ps1 -Minutes 2 -DeviceLoss "240,480" -Fps 60
+#   pwsh -File tools/soak-av.ps1 -Minutes 3 -DeviceLoss "300,600" -Exe .\target\debug\ferrous.exe
+#   pwsh -File tools/soak-av.ps1 -SelfTest -DeviceLoss "300,600"
+#
+# -DeviceLoss exports FERROUS_FORCE_DEVICE_LOSS=N[,M] (the compositor device is
+# destroyed on render frame N and every M frames after it) and, after the run,
+# verifies every segment the recording produced: name.mkv, name (recovered).mkv,
+# name (recovered 2).mkv, ... It also checks that the failed segment was not
+# rewritten (SHA-256 captured when it was finalised), that no ffmpeg.exe from
+# the run remains, and that the app exited 0. The hook is compiled only with
+# debug_assertions, so this mode refuses a release build and the Qt shell. When
+# -Exe is not given it uses target\debug\ferrous.exe; when -Encoder is not given
+# it uses h264_nvenc so the in-process path rolls (recovered) segments (libx264
+# is an FFmpeg-process output and keeps one file, bridging the gap).
+#
 # Exit codes:
 #   0  pass
 #   1  setup/launch error (bad exe/config/output, another Ferrous, no window)
@@ -56,6 +73,9 @@
 #   5  recording never started, stayed at 0 bytes, did not stop cleanly, or has
 #      no audio stream
 #   6  ffprobe could not read the recording
+#   7  device-loss verification failed (hook never fired, a segment is missing
+#      or unreadable, the segment sum is short, a failed segment was rewritten,
+#      an ffmpeg.exe orphan remains, or the app did not exit 0)
 #
 # The recording format follows -Output's extension: .mkv (default), .mp4, .mov,
 # .ts, .flv. For egui the test scene is a Test Pattern plus a generated 10 s
@@ -127,6 +147,11 @@ param(
     # toggle_recording chord when settings.hotkeys has no recording binding).
     [string]$Hotkey = "Ctrl+Alt+Shift+F12",
 
+    # Debug-only GPU device-loss soak: destroy the compositor's device on render
+    # frame N and every M frames after it (FERROUS_FORCE_DEVICE_LOSS=N[,M]), then
+    # verify every recording segment. egui only; requires a debug build.
+    [string]$DeviceLoss = "",
+
     # Qt only: folder to poll for the new recording. Empty = the engine default
     # (the Videos known folder, where the Qt shell records).
     [string]$RecordFolder = "",
@@ -161,9 +186,18 @@ $script:Report = [System.Collections.Generic.List[string]]::new()
 $script:Status = 0
 $script:AppProcess = $null
 $script:AppPid = 0
+$script:AppExitCode = $null
+$script:AppWindowHandle = [IntPtr]::Zero
 $script:ActualRecording = $null
 $script:IsolatedConfig = $null
 $script:KeepArtifacts = [bool]$Keep
+$script:SegmentHashes = @{}
+$script:SegmentSizes = @{}
+$script:SegmentFolder = ""
+$script:SegmentStem = ""
+$script:SegmentExt = ""
+$script:LogOffsetAtRecordingStart = [long]0
+$script:FfmpegBefore = @()
 
 function Write-Step([string]$Message) {
     Write-Host "==> $Message" -ForegroundColor Cyan
@@ -237,6 +271,446 @@ function Get-FileInfoLine([string]$Path) {
 function Get-Sha256Short([string]$Path) {
     try { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.Substring(0, 16) }
     catch { return "unknown" }
+}
+
+# --- Device-loss mode helpers ----------------------------------------------
+# FERROUS_FORCE_DEVICE_LOSS takes N or N,M with positive integers (health.rs,
+# ForceLoss::parse). Rejecting it here means a typo fails before the app runs.
+function Resolve-DeviceLoss([string]$Text) {
+    if (-not $Text) { return $null }
+    if ($Text -notmatch '^\s*(?<first>\d+)\s*(?:,\s*(?<every>\d+)\s*)?$') {
+        throw "invalid -DeviceLoss '$Text': use N or N,M with positive integers (for example 300,600)"
+    }
+    $first = [uint64]::Parse($Matches.first, $inv)
+    if ($first -lt 1) {
+        throw "invalid -DeviceLoss '$Text': the first frame must be at least 1"
+    }
+    $every = $null
+    if ($Matches.every) {
+        $every = [uint64]::Parse($Matches.every, $inv)
+        if ($every -lt 1) {
+            throw "invalid -DeviceLoss '$Text': the repeat interval must be at least 1"
+        }
+    }
+    return [pscustomobject]@{
+        First = $first
+        Every = $every
+        Text  = $(if ($null -ne $every) { "$first,$every" } else { "$first" })
+    }
+}
+
+# The PE subsystem tells a debug build (console) from a release build (GUI):
+# app/src/main.rs sets windows_subsystem = "windows" only when not(debug_assertions).
+# Returns 2 (GUI), 3 (console), or $null when the header cannot be read.
+function Get-PeSubsystem([string]$Path) {
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $reader = New-Object System.IO.BinaryReader($stream)
+            $stream.Position = 0x3C
+            $peOffset = $reader.ReadInt32()
+            if ($peOffset -le 0 -or $peOffset -ge ($stream.Length - 0x60)) { return $null }
+            $stream.Position = $peOffset
+            if ($reader.ReadUInt32() -ne 0x00004550) { return $null }   # "PE\0\0"
+            $stream.Position = $peOffset + 0x5C
+            return [int]$reader.ReadUInt16()
+        } finally { $stream.Dispose() }
+    } catch { return $null }
+}
+
+# Rust string literals are UTF-8, so a Latin-1 byte view finds them without a
+# byte-at-a-time scan. Used by the self-test to prove the hook is in the build.
+function Test-BinaryContainsText([string]$Path, [string]$Text) {
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $buffer = New-Object byte[] (4MB)
+            $carry = ""
+            while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $chunk = $carry + [System.Text.Encoding]::Latin1.GetString($buffer, 0, $read)
+                if ($chunk.IndexOf($Text, [System.StringComparison]::Ordinal) -ge 0) { return $true }
+                $carry = if ($chunk.Length -gt 64) { $chunk.Substring($chunk.Length - 64) } else { $chunk }
+            }
+            return $false
+        } finally { $stream.Dispose() }
+    } catch { return $false }
+}
+
+# True for a debug build, false for a release build. The subsystem is the hard
+# signal; the cargo layout and a sidecar .pdb are fallbacks for a copied exe.
+function Test-DebugBuild([string]$Path) {
+    $subsystem = Get-PeSubsystem $Path
+    if ($subsystem -eq 3) { return $true }    # console: debug_assertions build
+    if ($subsystem -eq 2) { return $false }   # GUI: release build
+    $dir = Split-Path -Parent $Path
+    if ((Split-Path -Leaf $dir) -ieq "debug") { return $true }
+    $pdb = Join-Path $dir ([System.IO.Path]::GetFileNameWithoutExtension($Path) + ".pdb")
+    return (Test-Path -LiteralPath $pdb)
+}
+
+function Test-DeviceLossName([string]$Name, [string]$Stem, [string]$Extension) {
+    $pattern = '^' + [regex]::Escape($Stem) +
+        '(?: \(\d+\)| \(recovered(?: \d+)?\)| \(joined(?: \d+)?\))?\.' +
+        [regex]::Escape($Extension) + '$'
+    return [regex]::IsMatch($Name, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+}
+
+# The base segment followed by (recovered), (recovered 2), ... in numeric order.
+# The base may itself carry a numeric suffix if recording_path added one.
+function Get-DeviceLossSegments([string]$Folder, [string]$Stem, [string]$Extension) {
+    if (-not (Test-Path -LiteralPath $Folder)) { return @() }
+    $result = [System.Collections.Generic.List[object]]::new()
+    $basePath = Join-Path $Folder ("{0}.{1}" -f $Stem, $Extension)
+    if (Test-Path -LiteralPath $basePath -PathType Leaf) {
+        $result.Add([pscustomobject]@{ Path = $basePath; Kind = "base"; Number = 0 })
+    }
+    $pattern = '^' + [regex]::Escape($Stem) + ' \(recovered(?: (?<n>\d+))?\)\.' +
+        [regex]::Escape($Extension) + '$'
+    $recovered = [System.Collections.Generic.List[object]]::new()
+    foreach ($file in @(Get-ChildItem -LiteralPath $Folder -File -Force -ErrorAction SilentlyContinue)) {
+        if ($file.Name -notmatch $pattern) { continue }
+        $number = if ($Matches.n) { [int]$Matches.n } else { 1 }
+        $recovered.Add([pscustomobject]@{ Path = $file.FullName; Kind = "recovered"; Number = $number })
+    }
+    foreach ($entry in @($recovered | Sort-Object Number)) { $result.Add($entry) }
+    return @($result)
+}
+
+function Get-DeviceLossJoined([string]$Folder, [string]$Stem, [string]$Extension) {
+    if (-not (Test-Path -LiteralPath $Folder)) { return @() }
+    $pattern = '^' + [regex]::Escape($Stem) + ' \(joined(?: (?<n>\d+))?\)\.' +
+        [regex]::Escape($Extension) + '$'
+    return @(Get-ChildItem -LiteralPath $Folder -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $pattern } |
+        Sort-Object LastWriteTime)
+}
+
+function Get-LatestSegment([string]$Folder, [string]$Stem, [string]$Extension) {
+    $segments = @(Get-DeviceLossSegments $Folder $Stem $Extension)
+    if ($segments.Count -eq 0) { return $null }
+    return ($segments | Sort-Object { (Get-Item -LiteralPath $_.Path).LastWriteTime } -Descending |
+        Select-Object -First 1)
+}
+
+# Waits until the newest segment stops growing. The failed segments are already
+# closed; only the one the stop hotkey finalises changes at the end.
+function Wait-SegmentFinalized([string]$Folder, [string]$Stem, [string]$Extension, [int]$TimeoutSeconds) {
+    $lastSize = -1
+    $stable = 0
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+        $latest = Get-LatestSegment $Folder $Stem $Extension
+        if (-not $latest) { continue }
+        $file = Get-Item -LiteralPath $latest.Path -ErrorAction SilentlyContinue
+        if (-not $file) { continue }
+        if ($file.Length -gt 0) {
+            if ($file.Length -eq $lastSize) { $stable++ } else { $stable = 0; $lastSize = $file.Length }
+            if ($stable -ge 4) { return $file }
+        } else {
+            $stable = 0
+            $lastSize = -1
+        }
+    }
+    $latest = Get-LatestSegment $Folder $Stem $Extension
+    if ($latest) { return (Get-Item -LiteralPath $latest.Path) }
+    return $null
+}
+
+# Hashes every segment that is no longer the newest. At that point the output
+# that wrote it has been retired, so the bytes are final; a later loss must not
+# change them. Run from the recording loop (once a second).
+function Update-DeviceLossHashes([switch]$Final) {
+    if (-not $script:DeviceLossActive) { return }
+    $segments = @(Get-DeviceLossSegments $script:SegmentFolder $script:SegmentStem $script:SegmentExt)
+    if ($segments.Count -lt 2) { return }
+    for ($i = 0; $i -lt $segments.Count - 1; $i++) {
+        $path = $segments[$i].Path
+        if ($script:SegmentHashes.ContainsKey($path)) { continue }
+        $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+        if (-not $file -or $file.Length -le 0) { continue }
+        if (-not $Final) {
+            # Two equal sizes a second apart: the file is closed and no longer grows.
+            $previous = $script:SegmentSizes[$path]
+            $script:SegmentSizes[$path] = $file.Length
+            if ($previous -ne $file.Length) { continue }
+        }
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        $script:SegmentHashes[$path] = $hash
+        Add-Report ("pre-loss hash: {0} | {1:N0} bytes | SHA-256 {2}" -f
+            $file.Name, $file.Length, $hash)
+    }
+}
+
+function Get-FfmpegPids {
+    return @(Get-Process -Name "ffmpeg" -ErrorAction SilentlyContinue | ForEach-Object Id)
+}
+
+# New ffmpeg.exe processes whose command line names this run's recording, after
+# the app and its outputs have stopped. Unrelated ffmpeg processes (other tests,
+# encoders) are ignored; before/after pid snapshots keep pid reuse out of it.
+function Get-FfmpegOrphans([int[]]$Before, [string]$Stem) {
+    $orphans = [System.Collections.Generic.List[object]]::new()
+    foreach ($process in @(Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" -ErrorAction SilentlyContinue)) {
+        if ($Before -contains $process.ProcessId) { continue }
+        $commandLine = [string]$process.CommandLine
+        if ($commandLine -and
+            $commandLine.IndexOf($Stem, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $orphans.Add([pscustomobject]@{ ProcessId = $process.ProcessId; CommandLine = $commandLine })
+        }
+    }
+    return @($orphans)
+}
+
+# Reads the debug build's stderr log from a byte offset (the file stays open for
+# the app), so the report can count only the losses that happened while recording.
+function Get-LogTextFrom([string]$Path, [long]$Offset) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return "" }
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            if ($Offset -lt 0 -or $Offset -gt $stream.Length) { $Offset = 0 }
+            [void]$stream.Seek($Offset, [System.IO.SeekOrigin]::Begin)
+            $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8, $true, 4096, $true)
+            try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+    } catch { return "" }
+}
+
+function Get-DeviceLossLogFacts([string]$Path, [long]$Offset) {
+    $whole = Get-LogTextFrom $Path 0
+    $recent = Get-LogTextFrom $Path $Offset
+    $hook = [regex]::Matches($recent, 'FERROUS_FORCE_DEVICE_LOSS: destroying the GPU device on frame (\d+)')
+    $allHook = [regex]::Matches($whole, 'FERROUS_FORCE_DEVICE_LOSS: destroying the GPU device on frame (\d+)')
+    $frames = @($hook | ForEach-Object { [int64]$_.Groups[1].Value })
+    $allFrames = @($allHook | ForEach-Object { [int64]$_.Groups[1].Value })
+    $lost = [regex]::Matches($recent, 'GPU device lost \(([^)]+)\): ([^\r\n]+)')
+    $recovered = [regex]::Matches($recent, 'Recording recovered \([^)]+\) as ([^\r\n]+) \(attempt ([^)]+)\)')
+    $renderers = [regex]::Matches($whole, '(?m)^.*renderer: ([^\r\n]+)$')
+    $renderer = if ($renderers.Count -gt 0) { $renderers[$renderers.Count - 1].Groups[1].Value.Trim() } else { $null }
+    $zeroCopy = [regex]::Matches($whole, 'encoding on the GPU inside Ferrous Studio \(zero copy\)')
+    return [pscustomobject]@{
+        Renderer       = $renderer
+        HookFrames     = $frames
+        AllHookFrames  = $allFrames
+        LossCount      = $lost.Count
+        LossDetails    = @($lost | ForEach-Object { $_.Groups[2].Value.Trim() })
+        RecoveredCount = $recovered.Count
+        RecoveredPaths = @($recovered | ForEach-Object { $_.Groups[1].Value.Trim() })
+        ZeroCopyCount  = $zeroCopy.Count
+    }
+}
+
+# The whole -DeviceLoss verdict, run after the app has stopped. It probes every
+# segment, checks the sum against the wall clock minus the 5 s-per-loss repeat
+# budget, compares the hashes captured when each segment was retired, looks for
+# an ffmpeg.exe orphan and checks the exit code. Exits 0 (pass) or 7 (fail).
+function Invoke-DeviceLossVerification {
+    $formatSeconds = { param($Value) if ($null -eq $Value) { "n/a" } else { "{0:F3} s" -f [double]$Value } }
+    $failures = [System.Collections.Generic.List[string]]::new()
+    $warnings = [System.Collections.Generic.List[string]]::new()
+
+    $outputBase = Join-Path $script:SegmentFolder ("{0}.{1}" -f $script:SegmentStem, $script:SegmentExt)
+    if ($outputBase -ne $Output) {
+        Add-Report ("note: recording_path used {0} (requested {1})" -f $outputBase, $Output)
+    }
+    $reportPath = $outputBase + ".report.txt"
+
+    $measuredSeconds = 0.0
+    if ($recordingStart -and $recordingStop) {
+        $measuredSeconds = ($recordingStop - $recordingStart).TotalSeconds
+    }
+    if ($measuredSeconds -le 0) { $measuredSeconds = $Minutes * 60.0 }
+
+    $segments = @(Get-DeviceLossSegments $script:SegmentFolder $script:SegmentStem $script:SegmentExt)
+    if ($segments.Count -eq 0) {
+        $failures.Add(("no recording segment found for '{0}' in {1}" -f $script:SegmentStem, $script:SegmentFolder))
+    }
+
+    $facts = Get-DeviceLossLogFacts $logPath $script:LogOffsetAtRecordingStart
+    $lossesDuringRecording = $facts.HookFrames.Count
+    if ($facts.AllHookFrames.Count -eq 0) {
+        $failures.Add("FERROUS_FORCE_DEVICE_LOSS never fired: this is not a debug build, the hook is missing, or the compositor had no GPU device")
+    } elseif ($lossesDuringRecording -eq 0) {
+        $failures.Add("the hook fired only before recording started; the recording did not run through a device loss")
+    }
+    if ($facts.Renderer -and $facts.Renderer -match '^CPU') {
+        $failures.Add(("the compositor ran on the CPU ({0}); the hook has no device to destroy" -f $facts.Renderer))
+    }
+    if ($script:DeviceLossEncoderDefaulted -and $facts.ZeroCopyCount -eq 0) {
+        $warnings.Add("the in-process zero-copy encoder did not start; the recording used the FFmpeg-process path (one file, no (recovered) segments)")
+    }
+    $budgetLosses = [Math]::Max(1, $lossesDuringRecording)
+    $repeatBudget = 5.0 * $budgetLosses
+
+    $sumDuration = 0.0
+    $totalFrames = 0
+    $worstGap = $null
+    $segmentLines = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($segment in $segments) {
+        try {
+            $probe = Get-ProbeReport $segment.Path
+        } catch {
+            $failures.Add(("ffprobe cannot read {0}: {1}" -f $segment.Path, $_.Exception.Message))
+            continue
+        }
+        $duration = $probe.VideoDuration
+        if ($null -eq $duration) { $duration = $probe.ContainerDuration }
+        $hasVideo = ($null -ne $probe.VideoDuration -and $probe.VideoDuration -gt 0) -or
+            ($null -ne $probe.VideoFrames -and $probe.VideoFrames -gt 0)
+        if (-not $hasVideo) {
+            $failures.Add(("{0}: no video stream/duration" -f (Split-Path -Leaf $segment.Path)))
+        }
+        if ($null -eq $probe.AudioDuration) {
+            # This mode is an A/V soak: a video-only segment does not prove the
+            # audio side survived the rebuild, so -AllowVideoOnly does not apply.
+            $failures.Add(("{0}: no audio stream/duration" -f (Split-Path -Leaf $segment.Path)))
+        }
+        if ($null -ne $duration) { $sumDuration += $duration }
+        if ($null -ne $probe.VideoFrames) { $totalFrames += [int64]$probe.VideoFrames }
+        if ($null -ne $probe.MaxGap -and ($null -eq $worstGap -or $probe.MaxGap -gt $worstGap)) {
+            $worstGap = $probe.MaxGap
+        }
+        $hash = (Get-FileHash -LiteralPath $segment.Path -Algorithm SHA256).Hash
+        $segmentLines.Add(("  {0,-36} {1,10} {2,7} frames (expected {3}, missing {4})  max gap {5}  SHA-256 {6}" -f
+            (Split-Path -Leaf $segment.Path), (& $formatSeconds $duration),
+            $(if ($null -ne $probe.VideoFrames) { $probe.VideoFrames } else { "n/a" }),
+            $(if ($null -ne $probe.VideoExpected) { $probe.VideoExpected } else { "n/a" }),
+            $(if ($null -ne $probe.MissingFrames) { $probe.MissingFrames } else { "n/a" }),
+            (& $formatSeconds $probe.MaxGap), $hash))
+        if ($null -ne $probe.MaxGap -and $probe.MaxGap -gt 5.0) {
+            $failures.Add(("{0}: a {1:F3} s PTS gap exceeds the 5 s repeat budget" -f
+                (Split-Path -Leaf $segment.Path), $probe.MaxGap))
+        }
+    }
+
+    $shortBy = $measuredSeconds - $sumDuration
+    if ($segments.Count -gt 0 -and $shortBy -gt ($repeatBudget + $DurationToleranceSec)) {
+        $failures.Add(("segments total {0:F3} s, {1:F3} s short of the {2:F3} s window (budget {3:F3} s = 5 s x {4} loss(es), tolerance {5:F1} s)" -f
+            $sumDuration, $shortBy, $measuredSeconds, $repeatBudget, $budgetLosses, $DurationToleranceSec))
+    }
+    if ($segments.Count -gt 0 -and $sumDuration -gt ($measuredSeconds + $DurationToleranceSec + 2.0)) {
+        $warnings.Add(("segments total {0:F3} s, {1:F3} s longer than the {2:F3} s window (duplicate content?)" -f
+            $sumDuration, ($sumDuration - $measuredSeconds), $measuredSeconds))
+    }
+
+    $joined = @(Get-DeviceLossJoined $script:SegmentFolder $script:SegmentStem $script:SegmentExt)
+    $joinedLines = [System.Collections.Generic.List[string]]::new()
+    foreach ($join in $joined) {
+        try {
+            $probe = Get-ProbeReport $join.FullName
+            $duration = $probe.VideoDuration
+            if ($null -eq $duration) { $duration = $probe.ContainerDuration }
+            if ($null -eq $duration -or $duration -le 0) {
+                $failures.Add(("{0}: no video duration" -f $join.Name))
+            }
+            if ($null -eq $probe.AudioDuration) {
+                $failures.Add(("{0}: no audio stream/duration" -f $join.Name))
+            }
+            $joinedLines.Add(("  {0} | {1} | {2} frames" -f $join.Name, (& $formatSeconds $duration),
+                $(if ($null -ne $probe.VideoFrames) { $probe.VideoFrames } else { "n/a" })))
+        } catch {
+            $failures.Add(("ffprobe cannot read the joined file {0}: {1}" -f $join.Name, $_.Exception.Message))
+        }
+    }
+
+    # The hashes captured while recording: a later loss must not rewrite a file
+    # that was already retired, and no segment may disappear.
+    $hashChecks = 0
+    $hashFailures = 0
+    foreach ($path in @($script:SegmentHashes.Keys)) {
+        if (-not (Test-Path -LiteralPath $path)) {
+            $hashFailures++
+            $failures.Add(("a failed segment disappeared: {0}" -f $path))
+            continue
+        }
+        $now = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        $before = $script:SegmentHashes[$path]
+        if ($now -ne $before) {
+            $hashFailures++
+            $failures.Add(("a failed segment was rewritten after its loss: {0} (SHA-256 {1} -> {2})" -f
+                (Split-Path -Leaf $path), $before, $now))
+        } else {
+            $hashChecks++
+        }
+    }
+
+    # An ffmpeg.exe started by this run must be gone after the app stopped.
+    $orphans = @()
+    $orphanDeadline = (Get-Date).AddSeconds(15)
+    do {
+        $orphans = @(Get-FfmpegOrphans $script:FfmpegBefore $script:SegmentStem)
+        if ($orphans.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $orphanDeadline)
+    if ($orphans.Count -gt 0) {
+        $failures.Add(("ffmpeg.exe orphan(s) from this run: {0}" -f
+            (($orphans | ForEach-Object { "pid $($_.ProcessId)" }) -join ", ")))
+    }
+
+    if ($null -eq $script:AppExitCode) {
+        $failures.Add("the app's exit code was not observed (it may have been force-stopped)")
+    } elseif ($script:AppExitCode -ne 0) {
+        $failures.Add(("the app exited with code {0}; a normal stop is 0" -f $script:AppExitCode))
+    }
+
+    Add-Report ""
+    Add-Report "--- device loss ---"
+    Add-Report ("hook:                FERROUS_FORCE_DEVICE_LOSS={0}" -f $DeviceLossSpec.Text)
+    Add-Report ("renderer:            {0}" -f $(if ($facts.Renderer) { $facts.Renderer } else { "not logged (check the stderr log)" }))
+    Add-Report ("output path:         {0}" -f $(if ($facts.ZeroCopyCount -gt 0) {
+        "in-process zero-copy (NVENC), {0} session(s): each loss rolls a (recovered) segment" -f $facts.ZeroCopyCount
+    } elseif ($Encoder -match 'nvenc') {
+        "FFmpeg process (NVENC, zero-copy did not start): one file, no (recovered) segments"
+    } else {
+        "FFmpeg process ({0}): one file, the gap is bridged with repeated frames" -f $Encoder
+    }))
+    Add-Report ("forced loss frames:  {0}" -f $(if ($facts.AllHookFrames.Count -gt 0) { ($facts.AllHookFrames -join ", ") } else { "none" }))
+    Add-Report ("losses while on:     {0} (of {1} total)" -f $lossesDuringRecording, $facts.AllHookFrames.Count)
+    Add-Report ("GPU loss events:     {0}" -f $facts.LossCount)
+    Add-Report ("recoveries logged:   {0}{1}" -f $facts.RecoveredCount,
+        $(if ($facts.RecoveredPaths.Count -gt 0) { " (last: " + (Split-Path -Leaf $facts.RecoveredPaths[$facts.RecoveredPaths.Count - 1]) + ")" } else { "" }))
+    Add-Report ("segments:            {0}" -f $segments.Count)
+    foreach ($line in $segmentLines) { Add-Report $line }
+    foreach ($line in $joinedLines) { Add-Report ("joined:              {0}" -f $line.TrimStart()) }
+    Add-Report ("sum of segments:     {0}" -f (& $formatSeconds $sumDuration))
+    Add-Report ("total video frames:  {0}" -f $totalFrames)
+    Add-Report ("measured wall clock: {0}" -f (& $formatSeconds $measuredSeconds))
+    Add-Report ("repeat budget:       {0:F1} s (5 s x {1} loss(es) while recording)" -f $repeatBudget, $budgetLosses)
+    Add-Report ("worst PTS gap:       {0}" -f (& $formatSeconds $worstGap))
+    Add-Report ("pre-loss hashes:     {0} checked, {1}" -f $hashChecks,
+        $(if ($hashFailures -eq 0) { "all unchanged" } else { "$hashFailures changed or missing" }))
+    Add-Report ("app exit code:       {0}" -f $(if ($null -ne $script:AppExitCode) { $script:AppExitCode } else { "unknown" }))
+    Add-Report ("ffmpeg orphans:      {0}" -f $(if ($orphans.Count -eq 0) { "none" } else { $orphans.Count }))
+    if ($joined.Count -gt 0) {
+        Add-Report ("keep:                {0} (one playable file); the segments are the originals" -f $joined[0].Name)
+    } elseif ($segments.Count -gt 1) {
+        Add-Report "keep:                the segments in order (the shell's Join action creates (joined).mkv)"
+    } else {
+        Add-Report "keep:                the single recording (the FFmpeg-process path bridged the gap in place)"
+    }
+    Add-Report ""
+    foreach ($warning in $warnings) { Add-Report ("WARN: {0}" -f $warning) }
+
+    if ($failures.Count -eq 0) {
+        Add-Report "RESULT: PASS"
+        $script:Status = 0
+    } else {
+        Add-Report "RESULT: FAIL"
+        foreach ($failure in $failures) { Add-Report ("reason: {0}" -f $failure) }
+        $script:Status = 7
+    }
+    Add-Report ""
+    Add-Report ("elapsed: {0:F1} s" -f $stopwatch.Elapsed.TotalSeconds)
+    Add-Report ("recording: {0}" -f $outputBase)
+    Add-Report ("config/log: {0} (kept: the stderr log is the loss evidence)" -f $WorkDir)
+    $script:Report | Set-Content -LiteralPath $reportPath -Encoding utf8
+    Write-Host ("Report:    {0}" -f $reportPath)
+    exit $script:Status
 }
 
 function Quote-Arg([string]$Value) {
@@ -313,7 +787,11 @@ public static class FerrousSoakNative
     [DllImport("user32.dll")]
     public static extern bool ShowWindow(IntPtr hWnd, int command);
     [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", SetLastError = true)]
     public static extern uint SendInput(uint nInputs, INPUT[] inputs, int cbSize);
+
+    public const uint WM_CLOSE = 0x0010;
 
     public const uint INPUT_KEYBOARD = 1;
     public const uint KEYEVENTF_KEYUP = 0x0002;
@@ -395,9 +873,19 @@ function Stop-OwnApp {
     if (-not $script:AppProcess) { return }
     try {
         $script:AppProcess.Refresh()
-        if ($script:AppProcess.HasExited) { return }
+        if ($script:AppProcess.HasExited) {
+            if ($null -eq $script:AppExitCode) { $script:AppExitCode = $script:AppProcess.ExitCode }
+            return
+        }
         Write-Step "closing Ferrous (pid $($script:AppPid))"
-        [void]$script:AppProcess.CloseMainWindow()
+        if ($script:DeviceLossActive -and $script:AppWindowHandle -ne [IntPtr]::Zero) {
+            # A debug build is a console app; CloseMainWindow() would close the
+            # console (a forced, non-zero exit). Post WM_CLOSE to the egui window.
+            [void][FerrousSoakNative]::PostMessage($script:AppWindowHandle,
+                [FerrousSoakNative]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+        } else {
+            [void]$script:AppProcess.CloseMainWindow()
+        }
         if (-not $script:AppProcess.WaitForExit(15000)) {
             Write-Warning "Ferrous did not close in 15 s; stopping pid $($script:AppPid) only"
             Stop-Process -Id $script:AppPid -Force -ErrorAction SilentlyContinue
@@ -409,7 +897,14 @@ function Stop-OwnApp {
     if ($still) {
         Write-Warning "forcing the test pid $($script:AppPid) to exit"
         Stop-Process -Id $script:AppPid -Force -ErrorAction SilentlyContinue
+        $still.WaitForExit(5000)
     }
+    try {
+        $script:AppProcess.Refresh()
+        if ($script:AppProcess.HasExited -and $null -eq $script:AppExitCode) {
+            $script:AppExitCode = $script:AppProcess.ExitCode
+        }
+    } catch { }
 }
 
 function Test-RecordingName([string]$Name, [string]$Stem, [string]$Extension) {
@@ -727,6 +1222,21 @@ function Get-ProbeReport([string]$Path) {
     }
 }
 
+# -DeviceLoss is a debug-only mode. Resolve it before the shell/exe checks so
+# the self-test and the normal path agree, and use the debug binary by default:
+# a release build compiles the hook out (health.rs, ForceLoss::from_env).
+$DeviceLossSpec = $null
+$DeviceLossError = $null
+if ($DeviceLoss) {
+    try { $DeviceLossSpec = Resolve-DeviceLoss $DeviceLoss } catch { $DeviceLossError = $_.Exception.Message }
+}
+$script:DeviceLossActive = $null -ne $DeviceLossSpec
+if ($script:DeviceLossActive -and -not $PSBoundParameters.ContainsKey('Exe')) {
+    # The hook only exists in a debug build; point at it even before it is built
+    # so the error says which command to run.
+    $Exe = "target\debug\ferrous.exe"
+}
+
 # ---------------------------------------------------------------------------
 # Preflight.
 # ---------------------------------------------------------------------------
@@ -786,6 +1296,42 @@ if ($SelfTest) {
     } else {
         $fails.Add($HotkeyError)
         Write-Host ("[FAIL] hotkey: {0}" -f $HotkeyError) -ForegroundColor Red
+    }
+
+    if ($DeviceLoss) {
+        Write-Host ("mode:       device loss (FERROUS_FORCE_DEVICE_LOSS={0})" -f $DeviceLoss)
+        if ($DeviceLossError) {
+            $fails.Add($DeviceLossError)
+            Write-Host ("[FAIL] {0}" -f $DeviceLossError) -ForegroundColor Red
+        } elseif ($ShellMode -ne "egui") {
+            $message = ("-DeviceLoss is egui only: the hook is debug_assertions-only and there is no Debug Qt shell with staged debug ferrous_ffi.dll. Use -Shell egui -Exe target\debug\ferrous.exe")
+            $fails.Add($message)
+            Write-Host ("[FAIL] {0}" -f $message) -ForegroundColor Red
+        } elseif (Test-Path -LiteralPath $ExePath) {
+            $subsystem = Get-PeSubsystem $ExePath
+            if (Test-DebugBuild $ExePath) {
+                $kind = if ($subsystem -eq 3) { "console subsystem (debug_assertions)" } else { "debug layout/sidecar PDB" }
+                Write-Host ("[ok]   debug build: {0}" -f $kind)
+            } else {
+                $message = ("{0} is a release build (GUI subsystem); the hook is compiled only with debug_assertions. Run 'cargo build -p ferrous' and pass -Exe target\debug\ferrous.exe" -f $ExePath)
+                $fails.Add($message)
+                Write-Host ("[FAIL] {0}" -f $message) -ForegroundColor Red
+            }
+            if ((Test-BinaryContainsText $ExePath "FERROUS_FORCE_DEVICE_LOSS") -and
+                (Test-BinaryContainsText $ExePath "destroying the GPU device on frame")) {
+                Write-Host "[ok]   device-loss hook present in the exe"
+            } else {
+                $message = "device-loss hook not found in $ExePath; rebuild the debug app (cargo build -p ferrous)"
+                $fails.Add($message)
+                Write-Host ("[FAIL] {0}" -f $message) -ForegroundColor Red
+            }
+        }
+        if ($script:DeviceLossActive -and -not $PSBoundParameters.ContainsKey('Encoder')) {
+            Write-Host "[ok]   encoder: h264_nvenc (device-loss default; the in-process path rolls recovered segments)"
+        } elseif ($script:DeviceLossActive -and $Encoder -notmatch 'nvenc') {
+            $warns.Add("encoder '$Encoder' is an FFmpeg-process output: the recording continues in one file and does not produce (recovered) segments")
+            Write-Host ("[warn] encoder '{0}' keeps one file (no (recovered) segments)" -f $Encoder) -ForegroundColor Yellow
+        }
     }
 
     $exeDir = Split-Path -Parent $ExePath
@@ -861,6 +1407,28 @@ if (-not $script:Ffprobe) {
 }
 if (-not $HotkeySpec) { throw $HotkeyError }
 
+if ($DeviceLoss) {
+    if ($DeviceLossError) { throw $DeviceLossError }
+    if ($ShellMode -ne "egui") {
+        throw ("-DeviceLoss is egui only: the hook is compiled only with debug_assertions and there is no Debug Qt shell with staged debug ferrous_ffi.dll. Use -Shell egui -Exe target\debug\ferrous.exe")
+    }
+    if (-not (Test-DebugBuild $ExePath)) {
+        throw ("-DeviceLoss needs a debug build (the hook is compiled only with debug_assertions): {0} is a release build. Run 'cargo build -p ferrous' and pass -Exe target\debug\ferrous.exe" -f $ExePath)
+    }
+    if (-not (Test-BinaryContainsText $ExePath "FERROUS_FORCE_DEVICE_LOSS") -or
+        -not (Test-BinaryContainsText $ExePath "destroying the GPU device on frame")) {
+        throw ("the device-loss hook is not in this build: {0}. Rebuild the debug app (cargo build -p ferrous)" -f $ExePath)
+    }
+    # The in-process (NVENC) path is the one that rolls a new (recovered) segment
+    # per loss. libx264 runs through an FFmpeg process and keeps one file, so the
+    # default exercises the M3 naming unless the caller chose an encoder.
+    if (-not $PSBoundParameters.ContainsKey('Encoder')) {
+        $Encoder = "h264_nvenc"
+        if (-not $PSBoundParameters.ContainsKey('Preset')) { $Preset = "p5" }
+        $script:DeviceLossEncoderDefaulted = $true
+    }
+}
+
 $existing = @(Get-Process -Name "Ferrous Studio", "ferrous", "ferrous_qt" -ErrorAction SilentlyContinue)
 if ($existing.Count -gt 0 -and -not $AllowOtherFerrous -and -not $DryRun) {
     throw ("Ferrous is already running (pid {0}); close it first, or pass -AllowOtherFerrous (only the pid started here is touched)" -f
@@ -906,9 +1474,14 @@ if ($ShellMode -eq "egui") {
         Write-Warning "output name has characters Windows forbids; recording stem becomes '$safeStem'"
     }
     # A previous failed run can leave a 0-byte name or a suffixed "(2)" file. With
-    # -Force, clear every match so the new run can never detect the old one.
+    # -Force, clear every match so the new run can never detect the old one. In
+    # device-loss mode, previous (recovered)/(joined) segments must go too, or the
+    # new run would produce (recovered 2) and mix two runs' files.
     $oldMatches = @(Get-ChildItem -LiteralPath $outDir -File -Force -ErrorAction SilentlyContinue |
-        Where-Object { Test-RecordingName $_.Name $safeStem $ext })
+        Where-Object {
+            if ($script:DeviceLossActive) { Test-DeviceLossName $_.Name $safeStem $ext }
+            else { Test-RecordingName $_.Name $safeStem $ext }
+        })
     if ($oldMatches.Count -gt 0) {
         if (-not $Force) {
             throw ("old recording file(s) match {0}*{1}: {2}; pass -Force to remove them" -f
@@ -1118,6 +1691,22 @@ if ($ShellMode -eq "egui") {
     Add-Report ("record dir: {0}" -f $recordDir)
     Add-Report ("expected:  {0} min (recorded with the Qt shell defaults)" -f $Minutes)
 }
+if ($script:DeviceLossActive) {
+    $totalFrames = [double]$Minutes * 60.0 * $Fps
+    $expectedLosses = 0
+    if ($totalFrames -ge $DeviceLossSpec.First) {
+        $expectedLosses = if ($null -ne $DeviceLossSpec.Every) {
+            1 + [int][Math]::Floor(($totalFrames - $DeviceLossSpec.First) / $DeviceLossSpec.Every)
+        } else { 1 }
+    }
+    Add-Report ("device:    FERROUS_FORCE_DEVICE_LOSS={0} (frame {1}{2})" -f
+        $DeviceLossSpec.Text, $DeviceLossSpec.First,
+        $(if ($null -ne $DeviceLossSpec.Every) { ", then every $($DeviceLossSpec.Every) frames" } else { ", once" }))
+    Add-Report ("losses:    up to {0} forced rebuild(s) in the run; 5 s repeat budget each" -f $expectedLosses)
+    if ($script:DeviceLossEncoderDefaulted) {
+        Add-Report ("encoder:   {0} (device-loss default: the in-process path rolls recovered segments)" -f $Encoder)
+    }
+}
 Add-Report ("output:    {0}" -f $Output)
 Add-Report ("hotkey:    {0}" -f $Hotkey)
 Add-Report ""
@@ -1153,6 +1742,20 @@ try {
         WorkingDirectory = (Split-Path -Parent $ExePath)
         PassThru         = $true
     }
+    if ($script:DeviceLossActive) {
+        # The hook is process environment and is read once at start. Keep the
+        # designed cadence out of RebuildPolicy's storm rule (3 in 30 s): the
+        # losses are the test, not a failing GPU. The debug app logs to stderr,
+        # not ferrous-studio.log, so redirect it and parse the hook/recovery lines.
+        $appEnv.FERROUS_FORCE_DEVICE_LOSS = $DeviceLossSpec.Text
+        if ($null -ne $DeviceLossSpec.Every) {
+            $stormWindow = [int][Math]::Ceiling([double]$DeviceLossSpec.Every / [double][Math]::Max(1, $Fps)) + 2
+            $appEnv.FERROUS_REBUILD_STORM = "$stormWindow,3"
+        }
+        $script:EguiStdErr = Join-Path $WorkDir "ferrous-studio.stderr.log"
+        $startParams.RedirectStandardError = $script:EguiStdErr
+        $logPath = $script:EguiStdErr
+    }
     if ($ShellMode -eq "qt") {
         # Keep the engine's rotating log inside the work folder, and capture the
         # Qt shell's own qInfo/qWarning lines (hotkey registration) when the
@@ -1163,6 +1766,14 @@ try {
         $startParams.RedirectStandardError = $script:QtStdErr
         $startParams.RedirectStandardOutput = $script:QtStdOut
         $logPath = Join-Path $script:QtLogDir "ferrous-studio.log"
+    }
+    if ($script:DeviceLossActive) {
+        # Snapshot before launch so only ffmpeg.exe processes started by this run
+        # are considered orphans (the machine may already have unrelated ones).
+        $script:FfmpegBefore = @(Get-FfmpegPids)
+        Write-Step ("device-loss mode: FERROUS_FORCE_DEVICE_LOSS={0}{1}" -f
+            $DeviceLossSpec.Text,
+            $(if ($appEnv.ContainsKey("FERROUS_REBUILD_STORM")) { " (FERROUS_REBUILD_STORM=$($appEnv.FERROUS_REBUILD_STORM))" } else { "" }))
     }
     if ((Get-Command Start-Process).Parameters.ContainsKey("Environment")) {
         $startParams.Environment = $appEnv
@@ -1203,6 +1814,14 @@ try {
         throw "Ferrous did not create a visible window within $StartupTimeoutSec s"
     }
     Write-Step ("window: {0}x{1} at {2},{3}" -f $window.Width, $window.Height, $window.Left, $window.Top)
+    $script:AppWindowHandle = $window.Handle
+    if ($script:DeviceLossActive) {
+        # A debug build also has a console window; close the egui one by title.
+        $studioWindow = Get-VisibleWindows |
+            Where-Object { $_.ProcessId -eq $script:AppPid -and $_.Title -eq "Ferrous Studio" } |
+            Select-Object -First 1
+        if ($studioWindow) { $script:AppWindowHandle = $studioWindow.Handle }
+    }
     if ($Minimize) {
         [void][FerrousSoakNative]::ShowWindow($window.Handle, 6)   # SW_MINIMIZE
         Write-Step "window minimised (recording continues)"
@@ -1262,14 +1881,30 @@ try {
     }
     Add-Report ("recording: {0}" -f $script:ActualRecording.FullName)
     Write-Step ("recording for {0} min (file detected at {1:HH:mm:ss})" -f $Minutes, $recordingStart)
+    if ($script:DeviceLossActive) {
+        $script:SegmentFolder = $outDir
+        $script:SegmentStem = [System.IO.Path]::GetFileNameWithoutExtension($script:ActualRecording.FullName)
+        $script:SegmentExt = $ext
+        $script:LogOffsetAtRecordingStart = if (Test-Path -LiteralPath $logPath) {
+            [long](Get-Item -LiteralPath $logPath).Length
+        } else { [long]0 }
+        Add-Report ("segments:  stem '{0}' (base, then (recovered), (recovered 2), ...)" -f $script:SegmentStem)
+    }
 
     # Count down in short steps so Ctrl+C and an unexpected app exit are noticed.
+    # Device-loss runs also poll once a second to hash a segment as soon as it is
+    # retired (a later loss must not be able to change those bytes).
     $duration = [TimeSpan]::FromMinutes($Minutes)
     $remaining = $duration
     while ($remaining.TotalSeconds -gt 0) {
-        $slice = [Math]::Min(10, $remaining.TotalSeconds)
+        $slice = if ($script:DeviceLossActive) {
+            [Math]::Min(1.0, $remaining.TotalSeconds)
+        } else {
+            [Math]::Min(10, $remaining.TotalSeconds)
+        }
         Start-Sleep -Seconds $slice
         $remaining = $remaining.Subtract([TimeSpan]::FromSeconds($slice))
+        if ($script:DeviceLossActive) { Update-DeviceLossHashes }
         $script:AppProcess.Refresh()
         if ($script:AppProcess.HasExited) {
             throw ("Ferrous exited while recording (code {0}); see {1}" -f
@@ -1283,7 +1918,13 @@ try {
 
     # Finalising can take a few seconds. Usually the stop hotkey finalises it;
     # closing the app is the fallback if that did not happen.
-    if ($ShellMode -eq "egui") {
+    if ($script:DeviceLossActive) {
+        $final = Wait-SegmentFinalized $outDir $script:SegmentStem $ext 30
+        if (-not $final -or $final.Length -eq 0) {
+            Stop-OwnApp
+            $final = Wait-SegmentFinalized $outDir $script:SegmentStem $ext 30
+        }
+    } elseif ($ShellMode -eq "egui") {
         $final = Wait-RecordingFinalized $outDir $safeStem $ext 30
         if (-not $final -or $final.Length -eq 0) {
             Stop-OwnApp
@@ -1297,6 +1938,7 @@ try {
         }
     }
     if ($final) { $script:ActualRecording = $final }
+    if ($script:DeviceLossActive) { Update-DeviceLossHashes -Final }
 
     if ($script:ActualRecording -and $script:ActualRecording.Length -eq 0) {
         throw ("the recording file stayed at 0 bytes; the encoder or muxer produced no data (see {0})" -f $logPath)
@@ -1343,6 +1985,13 @@ if ($finalItem.Length -le 0) {
     Add-Report ("The encoder or muxer produced no data. Check {0} for encoder/output errors." -f $logPath)
     $script:Report | Set-Content -LiteralPath ($Output + ".report.txt") -Encoding utf8
     exit 5
+}
+
+# Device-loss runs have a different shape: several segments, a wall-clock sum
+# budget, hashes captured as each segment was retired, and the hook/recovery
+# lines in the debug stderr log. This exits with its own report and status.
+if ($script:DeviceLossActive) {
+    Invoke-DeviceLossVerification
 }
 
 # The Qt shell writes the engine's default container (MKV), not -Output's

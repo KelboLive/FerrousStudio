@@ -146,8 +146,59 @@ Exit codes:
 | 4 | Missing frames above `-MaxMissingPct`, or a gated PTS gap |
 | 5 | Recording never appeared, stayed at 0 bytes, no audio stream (without `-AllowVideoOnly`), or the file is missing after stop |
 | 6 | `ffprobe` could not read the recording |
+| 7 | `-DeviceLoss` verification failed (hook never fired, a segment is missing/unreadable, the sum is short, a failed segment was rewritten, an `ffmpeg.exe` orphan remains, or the app did not exit 0) |
 
 A/V duration delta is not the same as lip-sync offset: it compares the two stream lengths. The report also gives the start offset, which should be near zero. A file may have a small duration delta from AAC frame padding and still be in sync; 0.5 s is deliberately generous for a 30-minute soak, so a larger figure is a real muxing/timestamp problem.
+
+### Soak through device losses
+
+The normal soak proves timing on a healthy GPU. This mode destroys the compositor's GPU device while the recording is running, using the debug hook from `docs/DEVICE-OWNERSHIP.md` §5, and then verifies every segment the output rolled.
+
+```powershell
+# Debug build first (the hook is compiled only with debug_assertions)
+cargo build -p ferrous
+
+# 3 minutes, device destroyed on render frame 300 and every 600 frames after it
+pwsh -File tools/soak-av.ps1 -Minutes 3 -DeviceLoss "300,600"
+
+# 2 minutes at 60 fps: about 4 s in, then every 8 s
+pwsh -File tools/soak-av.ps1 -Minutes 2 -DeviceLoss "240,480" -Fps 60
+
+# Explicit binary / self-test (nothing is launched)
+pwsh -File tools/soak-av.ps1 -Minutes 3 -DeviceLoss "300,600" -Exe .\target\debug\ferrous.exe
+pwsh -File tools/soak-av.ps1 -SelfTest -DeviceLoss "300,600"
+```
+
+At 30 fps, `300,600` is about 10 s in and every 20 s; at 60 fps it is about 5 s and every 10 s. The mode sets `FERROUS_FORCE_DEVICE_LOSS=N[,M]` for the app and `FERROUS_REBUILD_STORM` so the designed cadence is not mistaken for a failing GPU (3 losses in 30 s would otherwise fall back to the CPU compositor). When `-Exe` is not given it uses `target\debug\ferrous.exe`; when `-Encoder` is not given it uses `h264_nvenc` with preset `p5`, because the in-process (zero-copy) path is the one that rolls a new segment per loss. `libx264` is an FFmpeg-process output: it keeps one file and repeats the last picture over the gap, so it does not produce `(recovered)` segments.
+
+The hook is `debug_assertions`-only and the mode is egui-only. There is no Debug Qt shell with staged debug `ferrous_ffi.dll`, so `-Shell qt -DeviceLoss` is refused rather than claiming coverage it cannot deliver. For the same reason a release `ferrous.exe` is refused before launch: its GUI subsystem and missing hook are detected, not assumed.
+
+**Expected segment pattern.** The base recording is `name.mkv`. If a loss kills the in-process encoder, M3 retires that file untouched and starts the next one beside it:
+
+```text
+name.mkv
+name (recovered).mkv
+name (recovered 2).mkv
+...
+```
+
+A loss that happens while the compositor is being rebuilt can produce a shorter segment; the next one starts on a keyframe. The failed file is never appended to, renamed or overwritten. If the shell's *Join* action has run, `name (joined).mkv` also exists; it is not a segment and is not counted in the sum.
+
+**Pass criteria** (exit 0; anything below fails with exit 7):
+
+- the binary is a debug build, the hook string is in it, and the app exits 0;
+- the hook fired at least once, the renderer was the GPU (not the CPU compositor), and at least one loss happened while recording;
+- every segment, including `(recovered N)`, parses with `ffprobe` and has a video **and** audio stream (the mode always requires audio; `-AllowVideoOnly` does not relax it);
+- the sum of the segment durations is at least `measured wall time - 5 s x losses - DurationToleranceSec` (the 5 s is the maximum last-picture repeat per rebuild);
+- every SHA-256 captured when a segment was retired is unchanged at the end (no later loss rewrote a failed file);
+- no `ffmpeg.exe` started by this run remains after the app stops;
+- if `name (joined).mkv` exists, it parses and has video and audio too.
+
+The report gives per-segment frames, duration and worst PTS gap, the segment sum against the wall clock and the repeat budget, the hook/recovery lines with frame numbers, the hash checks, the exit code and which file to keep (the joined file if present, otherwise every segment in order). The isolated config and the debug stderr log are kept on success as evidence; the log is where the forced-loss and `Recording recovered` lines come from.
+
+*Measurement status: pending a quiet machine; the 2-minute `240,480` run has not been taken yet.*
+
+**What it does not prove.** A forced `Device::destroy()` is not a real TDR: it exercises the lost-callback, the rebuild, the output supervisor and M3's segment naming, but not a driver timeout, a hung GPU or a reset caused by another process. It only covers the encoder that was selected (the default run proves the in-process NVENC path; `libx264` only proves the one-file FFmpeg-process bridge). It does not cover the Qt shell, AMD/Intel zero-copy, the vertical canvas, or whether audio is gap-free across the loss: the sum is a duration check, not a listen test. Windows' real device-loss behaviour still needs the manual sleep/wake and disable/enable-GPU block in the hardware validation day.
 
 ## Capture matrix
 
