@@ -134,9 +134,10 @@ enum State {
     Stopped,
 }
 
-/// The newest settings waiting to be applied, plus the stop and retry signals. Only one entry is
-/// kept: a newer config replaces an older one that hasn't been picked up yet, which is all the host
-/// needs (it only ever renders the latest).
+/// The settings patch waiting to be applied, plus the stop and retry signals. Only one entry is
+/// kept: patches that arrive before the worker picks one up are merged into it
+/// ([`ferrous_obs::merge_settings`]), so the newest value of every key wins and no key an earlier
+/// patch carried is lost.
 #[derive(Default)]
 struct Pending {
     latest: Option<serde_json::Value>,
@@ -160,13 +161,16 @@ struct Mailbox {
 }
 
 impl Mailbox {
-    /// Queues settings, replacing any older one that hasn't been applied.
+    /// Queues a settings patch, merged over any older one that hasn't been applied yet.
     fn post(&self, settings: serde_json::Value) {
         let mut p = self.pending.lock();
         if p.stopped {
             return;
         }
-        p.latest = Some(settings);
+        p.latest = Some(match p.latest.take() {
+            Some(older) => ferrous_obs::merge_settings(&older, &settings),
+            None => settings,
+        });
         self.ready.notify_one();
     }
 
@@ -330,11 +334,7 @@ impl ObsPluginSource {
         if !ferrous_obs::host_path().exists() {
             anyhow::bail!("ferrous-obs-host is missing next to Ferrous Studio");
         }
-        let settings = if settings.trim().is_empty() {
-            serde_json::json!({})
-        } else {
-            serde_json::from_str(settings)?
-        };
+        let settings = ferrous_obs::parse_settings(settings).map_err(anyhow::Error::msg)?;
         let inner = Arc::new(Mutex::new(Inner::new()));
         let pending = Arc::new(Mailbox::default());
         let worker = {
@@ -422,7 +422,7 @@ impl Worker {
                         match self.pending.wait(TICK) {
                             Wake::Stop => break 'source,
                             Wake::Settings(v) => {
-                                self.settings = v;
+                                self.settings = ferrous_obs::merge_settings(&self.settings, &v);
                                 if let Some(h) = &host {
                                     if let Err(e) = h.update(&self.settings) {
                                         log::warn!("OBS plugin update: {e:#}");
@@ -472,7 +472,9 @@ impl Worker {
                     match self.pending.wait(TICK) {
                         Wake::Stop => break 'source,
                         Wake::Retry => break,
-                        Wake::Settings(v) => self.settings = v,
+                        Wake::Settings(v) => {
+                            self.settings = ferrous_obs::merge_settings(&self.settings, &v)
+                        }
                         Wake::Timeout => {}
                     }
                 }
@@ -491,7 +493,9 @@ impl Worker {
                         restart.reset();
                         break;
                     }
-                    Wake::Settings(v) => self.settings = v,
+                    Wake::Settings(v) => {
+                        self.settings = ferrous_obs::merge_settings(&self.settings, &v)
+                    }
                     Wake::Timeout => {}
                 }
             }
@@ -712,15 +716,21 @@ impl Source for ObsPluginSource {
         let SourceConfig::ObsPlugin { settings, .. } = config else {
             return false;
         };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(if settings.trim().is_empty() {
-            "{}"
-        } else {
-            settings
-        }) else {
-            return true;
+        // Settings that are not a JSON object cannot be applied. Answering `true` here would make the
+        // engine record them as applied while the source kept running on the old ones: the saved
+        // collection and the running source would disagree with no message anywhere. `false` makes the
+        // engine recreate the source from the new config instead, where the same text fails `start`
+        // with the parse error as the source's status, which is where the user can see it.
+        // (`ferrous_source_update_json` refuses such text before it is stored, so this is the net
+        // under a hand-edited collection file, not the normal path.)
+        let Ok(v) = ferrous_obs::parse_settings(settings) else {
+            log::warn!("OBS plugin update: settings are not a JSON object; recreating the source");
+            return false;
         };
-        // Applied live while the host runs; kept for the next start otherwise, so a settings change
-        // during a restart isn't lost (and doesn't make the engine recreate the source).
+        // A patch onto the settings the source already has: applied live while the host runs, and kept
+        // for the next start otherwise (a settings change during a restart isn't lost, and doesn't
+        // make the engine recreate the source). Keys the patch doesn't carry keep their values, so a
+        // caller that sends only the fields its form shows cannot wipe the hidden ones.
         self.pending.post(v);
         true
     }
@@ -865,6 +875,37 @@ mod tests {
         mb.post(serde_json::json!({"v": 3}));
         assert_eq!(mb.take(), Some(serde_json::json!({"v": 3})));
         assert_eq!(mb.take(), None);
+    }
+
+    #[test]
+    fn queued_patches_merge_so_no_key_is_lost() {
+        let mb = Mailbox::default();
+        mb.post(serde_json::json!({"a": 1, "shared": 1}));
+        mb.post(serde_json::json!({"b": 2, "shared": 2}));
+        assert_eq!(
+            mb.take(),
+            Some(serde_json::json!({"a": 1, "b": 2, "shared": 2}))
+        );
+    }
+
+    #[test]
+    fn a_patch_after_a_pickup_starts_a_new_queue() {
+        let mb = Mailbox::default();
+        mb.post(serde_json::json!({"a": 1}));
+        assert!(mb.take().is_some());
+        mb.post(serde_json::json!({"b": 2}));
+        assert_eq!(mb.take(), Some(serde_json::json!({"b": 2})));
+    }
+
+    #[test]
+    fn the_workers_settings_keep_hidden_keys_across_a_patch() {
+        // The worker's rule, as the pure function it applies: what the form shows is a patch.
+        let held = serde_json::json!({"color": 1, "hidden_by_visibility": "x", "width": 10});
+        let patch = serde_json::json!({"color": 5});
+        let next = ferrous_obs::merge_settings(&held, &patch);
+        assert_eq!(next["hidden_by_visibility"], "x");
+        assert_eq!(next["color"], 5);
+        assert_eq!(next["width"], 10);
     }
 
     #[test]

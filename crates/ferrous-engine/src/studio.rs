@@ -521,7 +521,7 @@ mod tests {
         );
     }
 
-    // Availability itself is not testable here: it is the engine's runtime bit
+    // Availability itself is not testable here: it is the engine runtime bit
     // (`Shared::studio_preview_ring`), set by the compositor probe. The engine integration test
     // `studio_availability` covers the CPU (false) case.
 }

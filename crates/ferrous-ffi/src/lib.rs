@@ -38,6 +38,7 @@ mod engine;
 mod error;
 mod events;
 mod obs;
+mod obs_properties;
 mod outputs;
 mod preview;
 mod scenes;
@@ -84,6 +85,7 @@ pub use events::{
     FERROUS_EV_SETTINGS_FAILED, FERROUS_EV_SOURCE_ERROR, FERROUS_EV_STUDIO_MODE_CHANGED,
 };
 pub use obs::{ferrous_obs_source_types_json, ferrous_obs_source_types_refresh};
+pub use obs_properties::{ferrous_obs_click_property, ferrous_obs_properties_json};
 pub use outputs::{
     ferrous_link_quality_reset, ferrous_outputs_get_json, ferrous_record_start,
     ferrous_record_stop, ferrous_replay_save, ferrous_replay_start, ferrous_replay_stop,

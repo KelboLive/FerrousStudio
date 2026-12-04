@@ -246,10 +246,19 @@ fn require_finite(value: f32, field: &str) -> Result<(), String> {
 
 /// Parses `item_json`, recording a precise message on failure.
 fn parse_item_patch(handle: &FerrousEngine, text: &str) -> Result<ItemPatch, FerrousCode> {
-    serde_json::from_str(text).map_err(|err| {
+    let patch: ItemPatch = serde_json::from_str(text).map_err(|err| {
         remember_error(handle, format!("invalid source item JSON: {err}"));
         FERROUS_E_INVALID
-    })
+    })?;
+    // An OBS plugin's `settings` is a JSON *string* inside the JSON: a typo there parses here and
+    // fails much later, inside the source, where nobody sees it. Refuse it now, before anything is
+    // stored, with the parser's own message.
+    if let Some(SourceConfig::ObsPlugin { settings, .. }) = &patch.source {
+        if let Err(message) = ferrous_obs::parse_settings(settings) {
+            return Err(remember_invalid(handle, message));
+        }
+    }
+    Ok(patch)
 }
 
 /// Where `id` lives in the collection: (scene index, item index).

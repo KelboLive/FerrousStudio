@@ -1115,6 +1115,38 @@ FerrousCode ferrous_obs_source_types_json(struct FerrousEngine *handle, char **o
 FerrousCode ferrous_obs_source_types_refresh(struct FerrousEngine *handle);
 
 /**
+ * The property tree and current settings of the OBS plugin source for scene item `id`, as the JSON
+ * described in the module documentation.
+ *
+ * **Blocks** up to 10 s while the host answers; call from a worker thread. An item with no live host
+ * (including an id that does not exist) answers `state: "not_running"`, not an error code.
+ *
+ * # Safety
+ * `handle` must be null or live; `out` must be null or writable for one `char*`.
+ */
+FerrousCode ferrous_obs_properties_json(struct FerrousEngine *handle, uint64_t id, char **out);
+
+/**
+ * Presses the plugin button `name` of scene item `id`, then answers like
+ * [`ferrous_obs_properties_json`] with `"updated"` added: whether the plugin's settings or any
+ * property (visibility, enabled, items, range) differ from what the last
+ * [`ferrous_obs_properties_json`] call showed. The reply carries the new tree, so a shell refreshes
+ * its form from it without a second call.
+ *
+ * `name` must be the `name` of a visible, enabled `button` property; anything else (unknown, a
+ * different kind, disabled, hidden, empty) is `FERROUS_E_INVALID` with the reason through
+ * `ferrous_engine_last_error`, and nothing is sent to the plugin. An item with no live host answers
+ * `state: "not_running"`, `updated: false`.
+ *
+ * **Blocks** up to 20 s (two host requests of up to 10 s each); call from a worker thread.
+ *
+ * # Safety
+ * `handle` must be null or live; `name` must be a NUL-terminated UTF-8 string; `out` must be null or
+ * writable for one `char*`.
+ */
+FerrousCode ferrous_obs_click_property(struct FerrousEngine *handle, uint64_t id, const char *name, char **out);
+
+/**
  * Starts recording. Returns `FERROUS_OK` when the start is queued, not when the file is open.
  *
  * `*out_path` is set to null: the path is chosen on the worker (the engine creates it) and is

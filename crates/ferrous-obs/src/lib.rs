@@ -27,6 +27,9 @@ use parking_lot::Mutex;
 pub mod protocol;
 pub use protocol::*;
 
+mod settings;
+pub use settings::{merge_settings, parse_settings};
+
 mod types;
 pub use types::{
     classify, normalise, refresh_source_types, scan, source_types, HostState, Reason, Scan,
@@ -170,6 +173,22 @@ pub fn user_plugin_dirs(root: &std::path::Path) -> Vec<UserPluginDirs> {
 
 /// How long a command waits for its reply.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The host did not answer in time (or its reply channel closed: it exited).
+///
+/// The text is unchanged from the plain `anyhow!` it replaces, so every existing message stays
+/// the same; the type exists so a caller can tell "the host is not answering" from "the host said
+/// no" without matching on words: `err.downcast_ref::<RequestTimeout>().is_some()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTimeout;
+
+impl std::fmt::Display for RequestTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the OBS plugin host didn't answer")
+    }
+}
+
+impl std::error::Error for RequestTimeout {}
 
 /// How long the host may take to say `Ready` (libobs plus every plugin load).
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -376,7 +395,7 @@ impl Host {
         self.replies
             .lock()
             .recv_timeout(timeout)
-            .map_err(|_| anyhow!("the OBS plugin host didn't answer"))
+            .map_err(|_| anyhow::Error::new(RequestTimeout))
     }
 
     /// Sends a command and waits for its reply.
@@ -582,6 +601,16 @@ impl ObsSource {
     pub fn latest_frame(&self) -> Option<VideoFrame> {
         self.host.latest.lock().clone()
     }
+}
+
+/// The running host for a scene item, or `None` when the item has none (not an OBS source, not
+/// started yet, restarting, gave up, or removed). Never blocks beyond the registry lock.
+///
+/// A host that has died but not yet been dropped is also `None`: the source's worker removes its
+/// entry when it notices, and a caller must not send a request to a process that cannot answer.
+pub fn live_host(item_id: u64) -> Option<Arc<Host>> {
+    let host = registry().lock().get(&item_id).and_then(|w| w.upgrade())?;
+    host.is_alive().then_some(host)
 }
 
 /// Live hosts by scene item, so the properties panel can talk to the running plugin.

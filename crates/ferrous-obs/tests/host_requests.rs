@@ -13,7 +13,7 @@ use std::io::{BufRead, Write};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use ferrous_obs::protocol::{Command_, Reply, TypeInfo};
+use ferrous_obs::protocol::{Command_, Property, PropertyKind, Reply, TypeInfo};
 use ferrous_obs::{Host, DEFAULT_SOURCE_NAME};
 
 const FAKE_ENV: &str = "FERROUS_TEST_OBS_HOST";
@@ -59,6 +59,25 @@ fn main() {
             types_timeout,
         ),
         ("type list: a missing host is not_found", types_host_missing),
+        // The checks below cover the properties form and button clicks. Unverified here (written
+        // without a compiler); they drive the same protocol the ferrous-ffi properties calls use.
+        ("properties: the whole tree comes back", props_tree),
+        (
+            "properties: a button changes what is visible",
+            props_click_changes_visibility,
+        ),
+        (
+            "properties: a settings patch keeps hidden keys",
+            props_patch_keeps_hidden,
+        ),
+        (
+            "properties: a silent host is a typed timeout",
+            props_timeout,
+        ),
+        (
+            "properties: a refused button is the host's text",
+            props_unknown_button,
+        ),
     ];
     let mut failures = 0usize;
     println!("ferrous-obs: Host::request");
@@ -91,6 +110,10 @@ fn fake_host() {
     let _ = writeln!(out, "{}", serde_json::to_string(&ready).unwrap());
     let _ = out.flush();
     let mut created_name = String::new();
+    // The form's state for the properties checks: whether the advanced group's field is shown (a
+    // button flips it) and the settings object, which `Update` patches the way libobs does.
+    let mut shown = false;
+    let mut current = serde_json::json!({ "color": 4278190335u64, "hidden_key": "keep me" });
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(cmd) = serde_json::from_str::<Command_>(&line) else {
@@ -136,10 +159,37 @@ fn fake_host() {
                     source_id: epoch,
                 }
             }
-            Command_::Properties => Reply::Properties {
-                properties: Vec::new(),
-                settings: serde_json::json!({ "created_name": created_name }),
+            Command_::Properties => match std::env::var("FERROUS_TEST_PROPS").as_deref() {
+                // A host that takes longer than the request timeout.
+                Ok("slow") => {
+                    std::thread::sleep(Duration::from_millis(10_400));
+                    Reply::Properties {
+                        properties: Vec::new(),
+                        settings: serde_json::json!({}),
+                    }
+                }
+                Ok("tree") => {
+                    let mut settings = current.clone();
+                    settings["shown"] = serde_json::json!(shown);
+                    Reply::Properties {
+                        properties: test_tree(shown),
+                        settings,
+                    }
+                }
+                _ => Reply::Properties {
+                    properties: Vec::new(),
+                    settings: serde_json::json!({ "created_name": created_name }),
+                },
             },
+            Command_::Update { settings } if std::env::var_os("FERROUS_TEST_PROPS").is_some() => {
+                // libobs applies an update as a patch: keys it doesn't carry keep their values.
+                if let (Some(cur), Some(patch)) = (current.as_object_mut(), settings.as_object()) {
+                    for (k, v) in patch {
+                        cur.insert(k.clone(), v.clone());
+                    }
+                }
+                Reply::Ok
+            }
             Command_::Update { settings } => {
                 // A host that dies without answering: the caller must get an error, not a stale reply.
                 if settings
@@ -163,6 +213,16 @@ fn fake_host() {
                     settings,
                 }
             }
+            Command_::Click { property } if std::env::var_os("FERROUS_TEST_PROPS").is_some() => {
+                if property == "toggle" {
+                    shown = !shown;
+                    Reply::Ok
+                } else {
+                    Reply::Error {
+                        message: format!("no button {property}"),
+                    }
+                }
+            }
             Command_::Click { .. } => Reply::Ok,
             Command_::Quit => break,
         };
@@ -172,6 +232,39 @@ fn fake_host() {
         let _ = out.flush();
     }
     std::process::exit(0);
+}
+
+/// A tree with a group, a hidden field, a disabled field, a colour, a list and a button; `shown`
+/// is the visibility of the field the button reveals.
+fn test_tree(shown: bool) -> Vec<Property> {
+    let p = |name: &str, visible: bool, enabled: bool, kind: PropertyKind| Property {
+        name: name.into(),
+        description: format!("{name} label"),
+        visible,
+        enabled,
+        kind,
+    };
+    vec![
+        p("color", true, true, PropertyKind::Color { alpha: true }),
+        p(
+            "mode",
+            true,
+            true,
+            PropertyKind::List {
+                items: vec![("Fast".into(), serde_json::json!("fast"))],
+            },
+        ),
+        p("locked", true, false, PropertyKind::Bool),
+        p("toggle", true, true, PropertyKind::Button),
+        p(
+            "advanced",
+            true,
+            true,
+            PropertyKind::Group {
+                properties: vec![p("extra", shown, true, PropertyKind::Bool)],
+            },
+        ),
+    ]
 }
 
 fn test_type(id: &str, name: &str, video: bool) -> TypeInfo {
@@ -455,6 +548,98 @@ fn types_host_missing() -> Result<(), String> {
         || scan.reason != Some(ferrous_obs::Reason::HostMissing)
     {
         return Err(format!("expected not_found/host_missing, got {scan:?}"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Properties form and clicks
+// ---------------------------------------------------------------------------------------------------
+
+/// Starts a host whose `Properties` answers with [`test_tree`] (mode `tree`) or never in time (`slow`).
+fn props_host(mode: &str) -> Result<Arc<Host>, String> {
+    std::env::set_var("FERROUS_TEST_PROPS", mode);
+    let host = Host::spawn(None);
+    std::env::remove_var("FERROUS_TEST_PROPS");
+    host.map_err(|e| format!("spawn: {e:#}"))
+}
+
+fn props_tree() -> Result<(), String> {
+    let host = props_host("tree")?;
+    let (props, settings) = host
+        .properties()
+        .map_err(|e| format!("properties: {e:#}"))?;
+    if props != test_tree(false) {
+        return Err(format!("the tree changed on the way: {props:?}"));
+    }
+    if settings["hidden_key"] != "keep me" || settings["color"] != 4278190335u64 {
+        return Err(format!("settings lost keys: {settings}"));
+    }
+    Ok(())
+}
+
+fn props_click_changes_visibility() -> Result<(), String> {
+    let host = props_host("tree")?;
+    let (before, _) = host.properties().map_err(|e| format!("before: {e:#}"))?;
+    host.click("toggle").map_err(|e| format!("click: {e:#}"))?;
+    let (after, settings) = host.properties().map_err(|e| format!("after: {e:#}"))?;
+    if before == after {
+        return Err("a click that reveals a field changed nothing".into());
+    }
+    if after != test_tree(true) {
+        return Err(format!("the revealed tree is wrong: {after:?}"));
+    }
+    if settings["shown"] != true {
+        return Err(format!("the settings did not follow the click: {settings}"));
+    }
+    Ok(())
+}
+
+/// A patch carrying one key leaves the others, which is what the engine relies on when a form sends
+/// only what it shows.
+fn props_patch_keeps_hidden() -> Result<(), String> {
+    let host = props_host("tree")?;
+    host.update(&serde_json::json!({ "color": 5 }))
+        .map_err(|e| format!("update: {e:#}"))?;
+    let (_, settings) = host
+        .properties()
+        .map_err(|e| format!("properties: {e:#}"))?;
+    if settings["color"] != 5 || settings["hidden_key"] != "keep me" {
+        return Err(format!("the patch rebuilt the object: {settings}"));
+    }
+    Ok(())
+}
+
+fn props_timeout() -> Result<(), String> {
+    let host = props_host("slow")?;
+    let t = Instant::now();
+    let err = host
+        .properties()
+        .err()
+        .ok_or("a silent host answered a properties request")?;
+    if t.elapsed() < Duration::from_secs(10) {
+        return Err(format!("timed out after only {:?}", t.elapsed()));
+    }
+    if err.downcast_ref::<ferrous_obs::RequestTimeout>().is_none() {
+        return Err(format!("the timeout is not typed: {err:#}"));
+    }
+    if !err.to_string().contains("didn't answer") {
+        return Err(format!("the timeout text changed: {err:#}"));
+    }
+    Ok(())
+}
+
+fn props_unknown_button() -> Result<(), String> {
+    let host = props_host("tree")?;
+    let err = host
+        .click("nope")
+        .err()
+        .ok_or("the host pressed a button that does not exist")?;
+    if err.downcast_ref::<ferrous_obs::RequestTimeout>().is_some() {
+        return Err("a refusal was reported as a timeout".into());
+    }
+    if !err.to_string().contains("no button nope") {
+        return Err(format!("the host's text was lost: {err:#}"));
     }
     Ok(())
 }

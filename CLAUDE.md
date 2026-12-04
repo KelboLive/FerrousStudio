@@ -99,3 +99,10 @@ of this and are rebuilt only when preparing a release.
   airspace.
 - Use `FERROUS_PERF_LOG=1`, `FERROUS_GPU_STATS=1`, `FERROUS_CAPTURE_STATS=1`,
   `FERROUS_STARTUP_LOG=1` for evidence.
+- **Never share `CARGO_TARGET_DIR` across git worktrees.** Cargo can serve a crate artifact built from
+  another tree, which shows up as phantom errors (functions that exist in the source reported missing).
+  Give each worktree its own target dir; CMake needs `<tree>\target\release` for the DLLs, so point
+  that one path at the main tree with a junction instead of sharing the cargo dir.
+- **Beta scope (owner, 2026-12-04):** the beta is the merged P0 set + the OBS plugin UI + the
+  accessibility/DPI pass + package/soak. Projector output, the transitions GPU mix pass, scene groups
+  and studio mode's render half are post-beta and must not gate a release.
