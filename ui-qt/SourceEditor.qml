@@ -295,7 +295,7 @@ Item {
                     text: "TEST"
                     color: Theme.accent
                     font.family: Theme.monoFont
-                    font.pixelSize: 8
+                    font.pixelSize: Theme.fontMicro
                     font.bold: true
                 }
             }
@@ -412,6 +412,31 @@ Item {
         }
 
         ScrollView {
+            // Page Up/Down and Home/End belong to the scroll area, not to a
+            // focused child: the pane is its own Tab stop and moves its own flickable
+            // (measured: with the flickable focused, Page Down left contentY at 0).
+            activeFocusOnTab: true
+            Accessible.role: Accessible.Pane
+            Accessible.name: qsTr("Source editor")
+            Keys.onPressed: function (event) {
+                if (!contentItem)
+                    return
+                const page = Math.max(40, height * 0.9)
+                const maxY = Math.max(0, contentItem.contentHeight - contentItem.height)
+                if (event.key === Qt.Key_PageDown) {
+                    contentItem.contentY = Math.min(maxY, contentItem.contentY + page)
+                    event.accepted = true
+                } else if (event.key === Qt.Key_PageUp) {
+                    contentItem.contentY = Math.max(0, contentItem.contentY - page)
+                    event.accepted = true
+                } else if (event.key === Qt.Key_Home) {
+                    contentItem.contentY = 0
+                    event.accepted = true
+                } else if (event.key === Qt.Key_End) {
+                    contentItem.contentY = maxY
+                    event.accepted = true
+                }
+            }
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true

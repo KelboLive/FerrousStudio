@@ -72,7 +72,9 @@ Item {
                     to: 360
                     duration: 900
                     loops: Animation.Infinite
-                    running: root.busy
+                    // Reduced motion keeps the ring static; the busy label is
+                    // the state cue, so nothing is lost but the rotation.
+                    running: root.busy && !Theme.reduceMotion
                 }
             }
         }

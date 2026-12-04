@@ -308,18 +308,24 @@ Popup {
 
                         Text {
                             text: !modelData.section ? String(modelData.state) : ""
-                            color: modelData.pick ? Theme.accent : Theme.faint
+                            // On the current row the fill is accentSoft over the
+                            // popup surface; both faint (3.2:1) and accent
+                            // (4.17:1 Broadcast) fail there, text is 13:1.
+                            color: (ListView.isCurrentItem || menuHover.hovered)
+                                   ? Theme.text : (modelData.pick ? Theme.accent
+                                                                  : Theme.faint)
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                         }
                     }
 
                     Text {
                         width: parent.width
                         text: !modelData.section ? String(modelData.help) : ""
-                        color: Theme.faint
+                        color: (ListView.isCurrentItem || menuHover.hovered)
+                               ? Theme.text : Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideRight
                     }
                 }

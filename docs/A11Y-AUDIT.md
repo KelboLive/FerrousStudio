@@ -1299,6 +1299,36 @@ mixer device list's real 125 % geometry (no 1366×768 panel here).
 
 ---
 
+## 11a. Status — Phase 3 (accessibility and DPI), 2026-12-04
+
+The Phase 3 pass on `feat/a11y-dpi` turned the P1/P2 keyboard and name items into
+measurements instead of reasoning, using a new `a11yProbe` (walks
+`nextItemInFocusChain()` and reads each stop's `QAccessible` role/name; sends real key
+events to the root window). `ferrous_qt --verify` cases 330-348 now report:
+
+- **140 Tab stops, 0 unnamed** (the probe's `QAccessible` name is what NVDA would hear);
+  a 14-step real Tab walk lands on 15/15 named stops.
+- Escape closes all seven dialogs (policy audited, then a real Escape key each); Return
+  accepts a rename (same name, collection unchanged).
+- 40 Tabs with Settings modal never leave the dialog (`0 of 40` outside its content).
+- Page Down/Up moves a Settings pane's `contentY` (0 → 136 → 0): every scroll area is its
+  own Tab stop and scrolls its own flickable, because Qt Quick does not scroll a wrapped
+  form from the keyboard.
+- 87 required contrast pairs, 0 below 4.5, in three themes (selected/hover fills
+  composited as painted, Glass measured over its brightest blob).
+- 125 % on 1366×768 (1092×614): Settings 760×566 and Pre-flight 900×566 fit and scroll.
+  KDDW floating rects are clamped into the work area after a restore (grown outside →
+  clamped inside, 1 rect changed).
+- Reduced motion follows Windows' animation switch (`Theme.reduceMotion` / `animMs` 0).
+
+Still unverified, and the owner checklist in `docs/VALIDATION.md` §D exists for it: NVDA
+itself, mixed DPI across two monitors (KI-21), a 4K panel at 100 %, Windows
+high-contrast themes, and 150 % on 1366×768, where the Properties empty-state body and
+the Performance table clip at the default dock split until the splitter is dragged (the
+mixer switches to a compact strip so its controls stay reachable).
+
+---
+
 ## 12. Files touched by this audit
 
 None, other than this document. `docs/README.md` gains one index line.

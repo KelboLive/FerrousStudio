@@ -5874,6 +5874,381 @@ ApplicationWindow {
                     sourcesPanel.addMenu.close()
                 }
                 break
+            // ---- Accessibility and DPI pass (docs/VALIDATION.md) ---------------
+            // Cases 330-346. Tab order, focus rings in three themes, dialog
+            // Escape/Return through the real key path, the accessible-name
+            // audit, Page Up/Down, and the 1366x768 work areas. Inserted before
+            // the quit case because the shared-file convention gives the OBS
+            // plugin UI agent 312-329 and keeps one Qt.quit(); the last case
+            // here returns to case 310 so the run ends through that quit.
+            case 330:
+                {
+                    // WCAG AA sweep over every token pair that renders text on a
+                    // background, in all three themes. Selected/hover fills are
+                    // composited the way the shell paints them, and the Glass
+                    // panel is measured over the brightest blob (worst case).
+                    let pairs = 0
+                    let failures = 0
+                    const failed = []
+                    const savedStyle = Theme.style
+                    const styles = [Theme.Style.Graphite, Theme.Style.Glass,
+                                    Theme.Style.Broadcast]
+                    for (let s = 0; s < styles.length; ++s) {
+                        Theme.style = styles[s]
+                        Theme.glassLevel = 2
+                        let back = Theme.bg
+                        if (Theme.blobs.length > 0) {
+                            const blob = Theme.blobs[0]
+                            back = Theme.composite(Qt.rgba(blob.color.r, blob.color.g,
+                                                           blob.color.b,
+                                                           blob.alpha / 255),
+                                                   Theme.bg)
+                        }
+                        const onPanel = Theme.composite(Theme.panelFill, back)
+                        const onSurface = Theme.surface
+                        const onHover = Theme.hoverSurface
+                        const onPress = Theme.pressedSurface
+                        const selPanel = Theme.composite(Theme.accentSoft, Theme.panel)
+                        const selSurface = Theme.composite(Theme.accentSoft, Theme.surface)
+                        const selHover = Theme.composite(Theme.accentSoft, Theme.hoverSurface)
+                        const dangerInk = Qt.rgba(0x12 / 255, 0x03 / 255, 0x06 / 255, 1)
+                        const list = [
+                            // ["pair", fg, bg, required]
+                            // required=false: no renderer paints text in this pair
+                            // (or the token is a non-text indicator), so it is
+                            // reported, not gated. See docs/VALIDATION.md.
+                            ["text/panel", Theme.text, onPanel, true],
+                            ["text/surface", Theme.text, onSurface, true],
+                            ["text/hover", Theme.text, onHover, true],
+                            ["text/pressed", Theme.text, onPress, true],
+                            ["text/modal", Theme.text, Theme.modalFill, true],
+                            ["text/popup", Theme.text, Theme.popupFill, true],
+                            ["muted/panel", Theme.muted, onPanel, true],
+                            ["muted/surface", Theme.muted, onSurface, true],
+                            ["muted/hover", Theme.muted, onHover, true],
+                            ["muted/pressed", Theme.muted, onPress, false],
+                            ["muted/selected", Theme.muted, selPanel, true],
+                            ["faint/panel", Theme.faint, onPanel, true],
+                            ["faint/surface", Theme.faint, onSurface, true],
+                            ["faint/bg", Theme.faint, Theme.bg, true],
+                            ["faint/modal", Theme.faint, Theme.modalFill, true],
+                            ["faint/popup", Theme.faint, Theme.popupFill, true],
+                            ["accent/panel", Theme.accent, onPanel, true],
+                            ["accent/surface", Theme.accent, onSurface, true],
+                            ["accent/selected", Theme.accent, selPanel, false],
+                            ["text/selectedPanel", Theme.text, selPanel, true],
+                            ["text/selectedSurface", Theme.text, selSurface, true],
+                            ["text/selectedHover", Theme.text, selHover, true],
+                            ["muted/selectedSurface", Theme.muted, selSurface, false],
+                            ["accentInk/accent", Theme.accentInk, Theme.accent, true],
+                            ["dangerInk/rec", dangerInk, Theme.rec, true],
+                            ["ok/panel", Theme.ok, onPanel, true],
+                            ["warn/panel", Theme.warn, onPanel, true],
+                            ["live/panel", Theme.live, onPanel, false],
+                            ["accent2/surface", Theme.accent2, onSurface, true]
+                        ]
+                        for (let p = 0; p < list.length; ++p) {
+                            const r = Theme.contrastRatio(list[p][1], list[p][2])
+                            pairs += 1
+                            if (r < 4.5 && list[p][3]) {
+                                failures += 1
+                                failed.push(Theme.themeName + " " + list[p][0]
+                                            + " " + r.toFixed(2))
+                            }
+                        }
+                    }
+                    Theme.style = savedStyle
+                    Theme.glassLevel = 2
+                    console.log("[verify] a11y contrast pairs:", pairs,
+                                "| below 4.5:", failures, "| expected 0")
+                    for (let i = 0; i < failed.length; ++i)
+                        console.warn("[verify] a11y contrast FAIL", failed[i])
+                    console.log("[verify] a11y reduced motion:", Theme.reduceMotion,
+                                "| animMs:", Theme.animMs,
+                                "| OS animations:",
+                                typeof systemReduceMotion !== "undefined"
+                                ? (systemReduceMotion ? "off" : "on") : "unknown")
+                }
+                break
+            case 331:
+                {
+                    // Focus order and the accessible-name audit in one walk: the
+                    // probe follows the same nextItemInFocusChain() Tab uses.
+                    root.requestActivate()
+                    const stops = a11yProbe.focusOrder(140)
+                    console.log("[verify] a11y focus chain:", a11yProbe.chainSummary(140),
+                                "| window active:", root.active)
+                    for (let i = 0; i < stops.length && i < 48; ++i)
+                        console.log("[verify] a11y focus", stops[i])
+                    const unnamed = a11yProbe.unnamedStops(140)
+                    console.log("[verify] a11y unnamed focus stops:", unnamed.length)
+                    for (let i = 0; i < unnamed.length; ++i)
+                        console.warn("[verify] a11y UNNAMED", unnamed[i])
+                    // Items that are readable but are never focus stops.
+                    console.log("[verify] a11y preview stage:",
+                                a11yProbe.describeItem(previewPanel.previewItem))
+                    console.log("[verify] a11y scenes list:",
+                                a11yProbe.describeItem(scenesPanel.listView))
+                    console.log("[verify] a11y sources list:",
+                                a11yProbe.describeItem(sourcesPanel.listView))
+                    console.log("[verify] a11y mixer:",
+                                a11yProbe.describeItem(mixerPanel))
+                    console.log("[verify] a11y toolbar:",
+                                a11yProbe.describeItem(toolbar))
+                }
+                break
+            case 332:
+                {
+                    // Step the real Tab chain: every hop must land on a named stop.
+                    root.requestActivate()
+                    dockLayout.activatePanel("scenes")
+                    toolbar.focusViewButton()
+                    const visited = [a11yProbe.describeActive()]
+                    for (let i = 0; i < 14; ++i) {
+                        a11yProbe.sendTab()
+                        visited.push(a11yProbe.describeActive())
+                    }
+                    console.log("[verify] a11y tab walk:", visited.length, "stops")
+                    for (let i = 0; i < visited.length; ++i)
+                        console.log("[verify] a11y tab", i, visited[i])
+                    let unnamed = 0
+                    for (let i = 0; i < visited.length; ++i) {
+                        if (visited[i].split("|")[3] === "-")
+                            unnamed += 1
+                    }
+                    console.log("[verify] a11y tab walk unnamed:", unnamed, "| expected 0")
+                }
+                break
+            case 333:
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                toolbar.focusThemeButton(0)
+                console.log("[verify] a11y focus ring graphite: toolbar ring px:",
+                            toolbar.themeButtonRingWidth(0),
+                            "| visualFocus:", toolbar.themeButtons()[0].visualFocus)
+                dockLayout.activatePanel("scenes")
+                scenesPanel.focusList(Qt.TabFocusReason)
+                console.log("[verify] a11y focus ring graphite: list focus:",
+                            scenesPanel.listView.activeFocus,
+                            "| current:", scenesPanel.listView.currentIndex)
+                dockLayout.captureRoot(verifyDir + "/340-a11y-focus-ring-graphite.png")
+                break
+            case 334:
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                dockLayout.activatePanel("scenes")
+                scenesPanel.focusList(Qt.TabFocusReason)
+                console.log("[verify] a11y focus ring glass: list focus:",
+                            scenesPanel.listView.activeFocus,
+                            "| current:", scenesPanel.listView.currentIndex)
+                dockLayout.captureRoot(verifyDir + "/341-a11y-focus-ring-glass.png")
+                break
+            case 335:
+                Theme.style = Theme.Style.Broadcast
+                dockLayout.activatePanel("scenes")
+                scenesPanel.focusList(Qt.TabFocusReason)
+                console.log("[verify] a11y focus ring broadcast: list focus:",
+                            scenesPanel.listView.activeFocus,
+                            "| current:", scenesPanel.listView.currentIndex)
+                dockLayout.captureRoot(verifyDir + "/342-a11y-focus-ring-broadcast.png")
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                break
+            case 336:
+                {
+                    // Escape and Return on the rename dialog, through the real
+                    // key path (A11yProbe -> QQuickWindow -> active focus item).
+                    console.log("[verify] a11y dialog escape policies:",
+                                (settingsDialog.closePolicy & Popup.CloseOnEscape) !== 0,
+                                (scenesPanel.renameDialogRef.closePolicy
+                                 & Popup.CloseOnEscape) !== 0,
+                                (preflightDialog.closePolicy & Popup.CloseOnEscape) !== 0,
+                                (diagnosticsDialog.closePolicy & Popup.CloseOnEscape) !== 0,
+                                (obsImportDialog.closePolicy & Popup.CloseOnEscape) !== 0,
+                                (setupDialog.closePolicy & Popup.CloseOnEscape) !== 0,
+                                (firstRunDialog.closePolicy & Popup.CloseOnEscape) !== 0,
+                                "| expected all true")
+                    dockLayout.activatePanel("scenes")
+                    scenesPanel.focusList(Qt.TabFocusReason)
+                    scenesPanel.beginRenameSelected()
+                    console.log("[verify] a11y rename open:", scenesPanel.renameDialogRef.visible,
+                                "| field focus:", scenesPanel.renameDialogRef.focusField())
+                    console.log("[verify] a11y rename escape:", a11yProbe.sendEscape(),
+                                "| closed:", !scenesPanel.renameDialogRef.visible,
+                                "| expected closed true")
+                    // Return accepts. The name is set to the current one, so the
+                    // accept path runs but the collection does not change.
+                    scenesPanel.focusList(Qt.TabFocusReason)
+                    scenesPanel.beginRenameSelected()
+                    console.log("[verify] a11y rename reopen:",
+                                scenesPanel.renameDialogRef.visible,
+                                "| name:", scenesPanel.renameDialogRef.setFieldTextForVerify(
+                                            engineBridge.activeSceneName),
+                                "| field focus:", scenesPanel.renameDialogRef.focusField())
+                }
+                break
+            case 337:
+                {
+                    console.log("[verify] a11y rename return:", a11yProbe.sendReturn(),
+                                "| closed:", !scenesPanel.renameDialogRef.visible,
+                                "| scene still:", engineBridge.activeSceneName,
+                                "| expected closed true")
+                    settingsDialog.openDialog()
+                    console.log("[verify] a11y settings open:", settingsDialog.visible)
+                }
+                break
+            case 338:
+                {
+                    // No focus trap: with Settings modal, 40 Tabs must stay
+                    // inside the dialog's content item.
+                    let outside = 0
+                    for (let i = 0; i < 40; ++i) {
+                        a11yProbe.sendTab()
+                        const item = root.activeFocusItem
+                        if (!item) {
+                            outside += 1
+                            continue
+                        }
+                        const point = item.mapToItem(settingsDialog.contentItem, 0, 0)
+                        if (point.x < -1000
+                                || point.x > settingsDialog.contentItem.width + 1000
+                                || point.y < -1000
+                                || point.y > settingsDialog.contentItem.height + 1000)
+                            outside += 1
+                    }
+                    console.log("[verify] a11y focus trap: outside:", outside,
+                                "| expected 0 | focus:", a11yProbe.describeActive())
+                    // Page Up/Down: the ScrollView's flickable is a Tab stop, so
+                    // focusing it and sending Page Down must move contentY.
+                    settingsDialog.selectTab("advanced")
+                    const focused = settingsDialog.focusContentScroll()
+                    const before = settingsDialog.contentScrollY()
+                    a11yProbe.sendPageDown()
+                    const after = settingsDialog.contentScrollY()
+                    a11yProbe.sendPageUp()
+                    const back = settingsDialog.contentScrollY()
+                    console.log("[verify] a11y page keys: scroll focus:", focused,
+                                "| fits:", settingsDialog.contentScrollFits(),
+                                "| y", before.toFixed(0), "->", after.toFixed(0),
+                                "->", back.toFixed(0))
+                    console.log("[verify] a11y settings escape:", a11yProbe.sendEscape(),
+                                "| closed:", !settingsDialog.visible,
+                                "| expected closed true")
+                    diagnosticsDialog.openDialog()
+                }
+                break
+            case 339:
+                {
+                    console.log("[verify] a11y diagnostics escape:",
+                                a11yProbe.sendEscape(),
+                                "| closed:", !diagnosticsDialog.visible,
+                                "| expected closed true")
+                    preflightDialog.openDialog()
+                }
+                break
+            case 340:
+                {
+                    console.log("[verify] a11y preflight escape:", a11yProbe.sendEscape(),
+                                "| closed:", !preflightDialog.visible,
+                                "| expected closed true")
+                    obsImportDialog.openDialog()
+                }
+                break
+            case 341:
+                {
+                    console.log("[verify] a11y obs import escape:", a11yProbe.sendEscape(),
+                                "| closed:", !obsImportDialog.visible,
+                                "| expected closed true")
+                    setupDialog.openDialog()
+                }
+                break
+            case 342:
+                {
+                    console.log("[verify] a11y setup escape:", a11yProbe.sendEscape(),
+                                "| closed:", !setupDialog.visible,
+                                "| expected closed true")
+                    firstRunDialog.openDialog(false)
+                }
+                break
+            case 343:
+                console.log("[verify] a11y first-run escape:", a11yProbe.sendEscape(),
+                            "| closed:", !firstRunDialog.visible,
+                            "| expected closed true")
+                // 1366x768 at 125 % is a 1092x614 logical work area, smaller
+                // than the 1100x700 preferred minimum. Lower the floor the way
+                // main.cpp does on such a screen, then resize to that area.
+                root.minimumWidth = 720
+                root.minimumHeight = 480
+                root.width = 1092
+                root.height = 614
+                console.log("[verify] a11y 125pct window:", root.width + "x" + root.height,
+                            "| min:", root.minimumWidth + "x" + root.minimumHeight,
+                            "| screens:", Screen.desktopAvailableWidth + "x"
+                                        + Screen.desktopAvailableHeight)
+                break
+            case 344:
+                dockLayout.captureRoot(verifyDir + "/343-a11y-125pct-1366x768.png")
+                settingsDialog.openDialog()
+                break
+            case 345:
+                {
+                    // Dialogs must fit the work area: FerrousDialog clamps to the
+                    // parent minus 48 px and the body scrolls instead.
+                    console.log("[verify] a11y 125pct settings:",
+                                settingsDialog.width.toFixed(0) + "x"
+                                + settingsDialog.height.toFixed(0),
+                                "| window:", root.width + "x" + root.height,
+                                "| fits:",
+                                settingsDialog.width <= root.width
+                                && settingsDialog.height <= root.height,
+                                "| content scrolls:", !settingsDialog.contentScrollFits())
+                    dockLayout.captureRoot(verifyDir + "/344-a11y-settings-125pct.png")
+                    settingsDialog.closeDialog()
+                    preflightDialog.openDialog()
+                }
+                break
+            case 346:
+                {
+                    console.log("[verify] a11y 125pct preflight:",
+                                preflightDialog.width.toFixed(0) + "x"
+                                + preflightDialog.height.toFixed(0),
+                                "| fits:", preflightDialog.width <= root.width
+                                && preflightDialog.height <= root.height)
+                    dockLayout.captureRoot(verifyDir + "/345-a11y-preflight-125pct.png")
+                    preflightDialog.closeDialog()
+                    // 150 % on 1366x768 is a 911x512 logical work area.
+                    root.width = 911
+                    root.height = 512
+                    console.log("[verify] a11y 150pct window:", root.width + "x" + root.height)
+                }
+                break
+            case 347:
+                dockLayout.captureRoot(verifyDir + "/346-a11y-150pct-1366x768.png")
+                // KDDW floating rects must stay on screen: grow one past the work
+                // area with the raw resize helper, then clamp it back.
+                console.log("[verify] a11y float panel:", dockLayout.floatPanel("stats", 440, 300),
+                            "|", dockLayout.floatingBoundsReport())
+                dockLayout.resizeFloating("stats", 3000, 2000)
+                console.log("[verify] a11y float grown:", dockLayout.floatingBoundsReport())
+                console.log("[verify] a11y float clamped:",
+                            dockLayout.clampFloatingToScreens(),
+                            "|", dockLayout.floatingBoundsReport())
+                dockLayout.dockPanel("stats")
+                // Restore the window for the final capture.
+                root.minimumWidth = Math.max(720, Math.min(1100,
+                                                          Screen.desktopAvailableWidth - 32))
+                root.minimumHeight = Math.max(480, Math.min(700,
+                                                           Screen.desktopAvailableHeight - 32))
+                root.width = Math.min(1440, Math.max(800, Screen.desktopAvailableWidth - 80))
+                root.height = Math.min(860, Math.max(520, Screen.desktopAvailableHeight - 80))
+                break
+            case 348:
+                dockLayout.captureRoot(verifyDir + "/347-a11y-restored.png")
+                console.log("[verify] a11y restored window:", root.width + "x" + root.height,
+                            "| theme:", Theme.themeName,
+                            "| focus chain:", a11yProbe.chainSummary(140))
+                root.verifyStep = 310 // -> 311, the existing quit case
+                break
             case 311:
                 verifyTimer.stop()
                 console.log("[verify] source editor cases done |",

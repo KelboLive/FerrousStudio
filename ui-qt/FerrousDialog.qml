@@ -101,6 +101,12 @@ Popup {
     }
 
     contentItem: FocusScope {
+        // Every modal dialog in the shell announces itself as a dialog with its
+        // own title, and states the two shortcuts the surface implements
+        // (Escape closes via closePolicy, Return accepts via the Shortcut above).
+        Accessible.role: Accessible.Dialog
+        Accessible.name: dialog.title
+        Accessible.description: qsTr("Press Escape to close, Return to accept.")
         ColumnLayout {
             anchors.fill: parent
             spacing: 0

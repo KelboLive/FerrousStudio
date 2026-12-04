@@ -628,6 +628,12 @@ bool DockLayoutController::restoreFrom(const QString &path)
         m_layoutVersion = version;
         emit layoutVersionChanged();
     }
+    // A layout saved on a bigger monitor can restore a floating dock off the
+    // current work area. Clamp after the restore so the dock is always reachable.
+    const int clamped = clampFloatingToScreens();
+    if (clamped > 0)
+        qInfo().noquote() << "[layout] clamped" << clamped
+                          << "floating window(s) into the work area";
     setStatus(QStringLiteral("restored layout v%1").arg(m_layoutVersion));
     qInfo().noquote() << "[layout] restored" << QDir::toNativeSeparators(path)
                       << "version" << m_layoutVersion;
@@ -703,7 +709,88 @@ bool DockLayoutController::floatPanel(const QString &name, int width, int height
         }
         dock->setFloatingGeometry(geo);
     }
+    // Also covers a dock that was already floating (its rect may predate a
+    // monitor/DPI change).
+    clampFloatingToScreens();
     return dock->isFloating();
+}
+
+bool DockLayoutController::isFloatingDockWindow(const QWindow *window) const
+{
+    if (!window || !window->isVisible() || window == rootWindow())
+        return false;
+    if (!qobject_cast<QQuickWindow *>(const_cast<QWindow *>(window)))
+        return false;
+    const QString title = window->title();
+    if (title.isEmpty())
+        return false;
+    for (const QString &name : panelNames()) {
+        if (title.contains(dockTitle(name), Qt::CaseInsensitive))
+            return true;
+    }
+    return false;
+}
+
+int DockLayoutController::clampFloatingToScreens()
+{
+    constexpr int kMargin = 8;
+    int changed = 0;
+    for (QWindow *window : QGuiApplication::topLevelWindows()) {
+        if (!isFloatingDockWindow(window))
+            continue;
+        QScreen *screen = window->screen();
+        if (!screen)
+            screen = QGuiApplication::primaryScreen();
+        if (!screen)
+            continue;
+        const QRect available = screen->availableGeometry();
+        const QRect geo = window->geometry();
+        QRect clamped = geo;
+        clamped.setWidth(qMin(geo.width(), qMax(240, available.width() - kMargin * 2)));
+        clamped.setHeight(qMin(geo.height(), qMax(160, available.height() - kMargin * 2)));
+        if (clamped.left() < available.left() + kMargin)
+            clamped.moveLeft(available.left() + kMargin);
+        if (clamped.right() > available.right() - kMargin)
+            clamped.moveRight(available.right() - kMargin);
+        if (clamped.top() < available.top() + kMargin)
+            clamped.moveTop(available.top() + kMargin);
+        if (clamped.bottom() > available.bottom() - kMargin)
+            clamped.moveBottom(available.bottom() - kMargin);
+        if (clamped == geo)
+            continue;
+        window->setGeometry(clamped);
+        ++changed;
+        qInfo().noquote() << "[layout] clamped floating window" << window->title()
+                          << QStringLiteral("%1x%2+%3+%4 -> %5x%6+%7+%8")
+                                 .arg(geo.width()).arg(geo.height())
+                                 .arg(geo.x()).arg(geo.y())
+                                 .arg(clamped.width()).arg(clamped.height())
+                                 .arg(clamped.x()).arg(clamped.y())
+                          << "| work area" << QStringLiteral("%1x%2+%3+%4")
+                                 .arg(available.width()).arg(available.height())
+                                 .arg(available.x()).arg(available.y());
+    }
+    return changed;
+}
+
+QString DockLayoutController::floatingBoundsReport() const
+{
+    QStringList parts;
+    for (QWindow *window : QGuiApplication::topLevelWindows()) {
+        if (!isFloatingDockWindow(window))
+            continue;
+        const QScreen *screen = window->screen() ? window->screen()
+                                                 : QGuiApplication::primaryScreen();
+        const QRect available = screen ? screen->availableGeometry() : QRect();
+        const QRect geo = window->geometry();
+        parts << QStringLiteral("%1 %2x%3+%4+%5 %6")
+                     .arg(window->title())
+                     .arg(geo.width()).arg(geo.height())
+                     .arg(geo.x()).arg(geo.y())
+                     .arg(available.contains(geo) ? QStringLiteral("inside")
+                                                  : QStringLiteral("outside"));
+    }
+    return parts.join(QStringLiteral(" | "));
 }
 
 bool DockLayoutController::dockPanel(const QString &name)

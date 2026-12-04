@@ -112,7 +112,7 @@ Rectangle {
     }
     Behavior on scale {
         NumberAnimation {
-            duration: 70
+            duration: Theme.reduceMotion ? 0 : 70
             easing.type: Easing.OutCubic
         }
     }
@@ -219,7 +219,7 @@ Rectangle {
                 color: root.active ? Theme.ok : root.subInk
 
                 SequentialAnimation {
-                    running: root.active
+                    running: root.active && !Theme.reduceMotion
                     loops: Animation.Infinite
                     NumberAnimation {
                         target: bar

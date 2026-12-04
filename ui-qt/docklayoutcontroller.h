@@ -7,6 +7,7 @@
 
 class QQmlApplicationEngine;
 class QQuickWindow;
+class QWindow;
 
 // Thin persistence/automation adapter around KDDockWidgets' LayoutSaver.
 //
@@ -80,6 +81,13 @@ public:
     Q_INVOKABLE bool activatePanel(const QString &name);
     // Resizes the native KDDW floating window that currently holds `name`.
     Q_INVOKABLE bool resizeFloating(const QString &name, int width, int height);
+    // Keeps every KDDW floating window inside the work area of its screen. A
+    // layout saved on a 4K monitor and restored on a 1366x768 laptop otherwise
+    // places docks partly (or wholly) off-screen with no way back. Runs after a
+    // restore and after floatPanel(); returns the number of rects it changed.
+    Q_INVOKABLE int clampFloatingToScreens();
+    // "preview 440x300 at 1200,90 (screen 0,0,1092x614)" per floating window.
+    Q_INVOKABLE QString floatingBoundsReport() const;
     // Geometry helper: KDDW's nested OnBottom splits can inherit a collapsed
     // width. The shell measures a panel after first layout and nudges the
     // centre preview to restore the intended default column width.
@@ -108,6 +116,7 @@ private:
     bool verifyManifestState(const QJsonObject &workspace, QString *error) const;
     bool snapshotCurrent(QByteArray *bytes) const;
     QQuickWindow *rootWindow() const;
+    bool isFloatingDockWindow(const QWindow *window) const;
     void setStatus(const QString &status, const QString &error = QString());
 
     QQmlApplicationEngine *m_engine = nullptr;

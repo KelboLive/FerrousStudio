@@ -92,6 +92,16 @@ Rectangle {
                 border.color: Theme.border
                 clip: true
 
+                // The program canvas is the one element a screen reader must be
+                // able to find and identify: it has no text of its own.
+                Accessible.role: Accessible.Graphic
+                Accessible.name: qsTr("Program preview")
+                Accessible.description: (root.textureLive
+                                          ? qsTr("Live, %1 fps.").arg(root.measuredFps.toFixed(0))
+                                          : qsTr("No signal."))
+                                         + qsTr(" Scene %1.").arg(root.sceneName)
+                                         + (root.nativeFallback ? qsTr(" Native child fallback.") : "")
+
                 // Shared-texture layer. The MultiEffect mask gives the same
                 // rounded corners as the old SetWindowRgn path, but in QML and
                 // with normal scene-graph composition.
@@ -293,6 +303,12 @@ Rectangle {
                         spacing: Theme.space3
                         anchors.fill: parent
                         anchors.margins: 16
+                        // Verify fixture only (C15): name it so the object is not
+                        // an anonymous focus stop in the evidence walk. Popup is
+                        // not an Item, so the role/name live on its content.
+                        Accessible.role: Accessible.Dialog
+                        Accessible.name: qsTr("Preview overlay proof")
+                        Accessible.description: qsTr("Verify fixture; not product UI.")
 
                         Text {
                             text: "QML Popup over shared texture"
@@ -335,6 +351,8 @@ Rectangle {
 
             Text {
                 text: "1920 × 1080"
+                Accessible.role: Accessible.StaticText
+                Accessible.name: qsTr("Output resolution 1920 by 1080")
                 color: Theme.muted
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
@@ -342,6 +360,8 @@ Rectangle {
 
             Text {
                 text: qsTr("60 fps target")
+                Accessible.role: Accessible.StaticText
+                Accessible.name: qsTr("Target 60 frames per second")
                 color: Theme.muted
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
@@ -351,6 +371,11 @@ Rectangle {
                 text: root.measuredFps > 0.5
                       ? root.measuredFps.toFixed(0) + " fps compositor"
                       : qsTr("compositor idle")
+                Accessible.role: Accessible.StaticText
+                Accessible.name: root.measuredFps > 0.5
+                                 ? qsTr("Compositor %1 frames per second")
+                                   .arg(root.measuredFps.toFixed(0))
+                                 : qsTr("Compositor idle")
                 color: Theme.faint
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
