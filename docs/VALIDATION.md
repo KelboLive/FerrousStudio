@@ -7,7 +7,7 @@ Two repeatable checks for the hardware validation queue:
 | `tools/soak-av.ps1` | Does a long recording keep video and audio for the whole run, with no A/V drift and no missing frames? |
 | `tools/capture-matrix.ps1` | What does the Ferrous process's GPU cost look like for WGC window capture vs DXGI display capture, and how much of it is the UI pointer/drag path? |
 
-They reuse the existing diagnostics: `tools/gpu-watch.ps1`, `tools/gpu-probe.ps1`, `FERROUS_PERF_LOG`, and `FERROUS_CAPTURE_STATS`. They are not a replacement for in-game PresentMon frame-time runs or a human visual check.
+They reuse the existing diagnostics: `tools/gpu-watch.ps1`, `tools/gpu-probe.ps1`, `FERROUS_PERF_LOG`, and `FERROUS_CAPTURE_STATS`. They are not a replacement for in-game PresentMon frame-time runs or a human visual check. `tools/ui-snapshot.ps1` (see *Visual snapshots*) is the matching before/after evidence for the UI refresh.
 
 ## Workspace tests (release gate)
 
@@ -312,6 +312,73 @@ build. This is the reference result for the beta candidate:
 
 The exe SHA-256 was `FB7C6C9511ACB5FCD70BC9CA3B8379D34855AEE79B8B426F1DFF846CC1EDCBE0`. Keep the
 `.report.txt` beside the release; do not commit the recording.
+
+## Visual snapshots
+
+`tools/ui-snapshot.ps1` is the before/after evidence for the UI refresh. It does not launch the
+shell: capture the screenshots first (the Qt shell's `--verify` mode writes
+`ui-qt\build\verify\*.png`), copy them into a labelled snapshot, then diff two snapshots. It uses
+`System.Drawing` from PowerShell, so there is no new dependency, and it writes only under
+`target\ui-snapshots\`.
+
+```powershell
+# 1. Capture an existing evidence folder (read-only) as a named snapshot
+pwsh -File tools\ui-snapshot.ps1 -Label before -From ui-qt\build\verify
+
+# 2. After the UI change, capture again. -Force replaces an old label.
+pwsh -File tools\ui-snapshot.ps1 -Label after -From ui-qt\build\verify -Force
+
+# 3. Compare. Exit 0: every screen is identical or within 0.5 % of pixels.
+pwsh -File tools\ui-snapshot.ps1 -Compare before after
+pwsh -File tools\ui-snapshot.ps1 -Compare before after -Threshold 0
+pwsh -File tools\ui-snapshot.ps1 -Compare before after -Mask "clock:0,0,320,40"
+
+# Smoke test: a snapshot against itself must report identical and exit 0.
+pwsh -File tools\ui-snapshot.ps1 -Compare before before
+```
+
+Output:
+
+- `target\ui-snapshots\<label>\` holds copies of the source images plus `manifest.json` with each
+  file's name, width, height, SHA-256 and timestamp, and the git commit/branch at capture time.
+- `target\ui-snapshots\diff-<a>-<b>\` holds `composite-<screen>.png` (before | after),
+  `diff-<screen>.png` (per-channel delta multiplied by `-Amplify`, default 4x), `summary.txt` and
+  `summary.csv`.
+
+Verdicts are heuristics; the composite and difference images are the evidence:
+
+| Verdict | Meaning |
+|---|---|
+| `identical` | No pixel differs. |
+| `colour` | Pixels differ, but the change is one solid recoloured region or the edge map stayed in place: same geometry, different palette/contrast. |
+| `layout` | The changed mask moved or split into large separate regions, the edge map shifted, or the image dimensions differ. |
+| `missing/extra` | The screenshot exists in only one snapshot, so no pixel comparison is possible. |
+
+`ChangedPct` is over compared pixels (masks excluded); `MeanDelta` is the mean max-channel delta over
+all compared pixels (0–255). `summary.csv` also gives `ChangedMeanDelta`, `MaxDelta`, the edge
+overlap and the changed-region count so a borderline verdict can be checked. `-Threshold` (default
+0.5 %) gates the exit code: a 10x10 change on a 1440x860 screen is about 0.01 % and passes at the
+default, so use `-Threshold 0` when every pixel must match.
+
+**Masks.** `-Mask x,y,w,h` (alias `-IgnoreRegion`) or `name:x,y,w,h` applies to every screen.
+Separate several rectangles with `;` (each rectangle already uses commas), for example
+`-Mask "clock:0,0,320,40;fps:1200,0,100,20"`, or pass a PowerShell array. Nothing is masked by
+default: the `--verify` screenshots contain no live clock/fps and every pixel is compared. Use a
+mask only for a known live element (for example a clock in a real capture) and record the rectangle
+and the reason in the review. Masked pixels are painted dark purple with a magenta outline in the
+difference image; the stored snapshots are never blurred or modified. There is no whole-image blur
+option.
+
+**Exit codes:** `0` all pairs identical or within `-Threshold`; `1` setup/usage error; `2` one or
+more screens changed beyond `-Threshold`; `3` one or more pairs missing/extra (no verdict can be
+trusted).
+
+**Limit.** This compares pixels, not intent. A deliberate redesign (new spacing, type, colours) is
+reported as a large diff and must be reviewed screen by screen; it cannot approve itself. It also
+cannot catch a change that leaves pixels identical (a button wired to the wrong action, a
+keyboard/focus regression), changes below `-Threshold`, screens that were not captured, or content
+outside the screenshot (native child windows, animation frames, different DPI/font rendering on
+another machine). A pass means "no unintended pixel change in the captured set", not "the UI works".
 
 ## Manual fallback
 
