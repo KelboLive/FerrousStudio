@@ -2041,6 +2041,7 @@ dependencies = [
  "ferrous-capture",
  "ferrous-core",
  "ferrous-engine",
+ "ferrous-obs",
  "log",
  "parking_lot",
  "serde",

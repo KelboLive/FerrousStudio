@@ -29,6 +29,27 @@ const RESET_AFTER: Duration = Duration::from_secs(30);
 const HOLD: Duration = Duration::from_secs(5);
 /// How often the worker wakes to look at the host, the settings and the retry request.
 const TICK: Duration = Duration::from_millis(250);
+/// A running host that has sent no picture for this long is reported as silent. The host sends a
+/// frame per libobs render pass, but sends none while the source has no size (a page still loading),
+/// so this only ever says what is observed, never that the plugin is broken.
+const SILENT_AFTER: Duration = Duration::from_secs(5);
+/// A running host that has never sent a picture this long after it started is reported the same way.
+const NO_PICTURE_AFTER: Duration = Duration::from_secs(15);
+
+/// What the UI should say about a host that is alive but not delivering pictures, or `None` when
+/// nothing is wrong (yet). Pure; `age` is [`ferrous_obs::Host::frame_age`], `uptime` its `uptime`.
+fn silent_status(age: Option<Duration>, uptime: Duration) -> Option<String> {
+    match age {
+        Some(age) if age >= SILENT_AFTER => Some(format!(
+            "OBS plugin host is running but has sent no picture for {} s",
+            age.as_secs()
+        )),
+        None if uptime >= NO_PICTURE_AFTER => {
+            Some("OBS plugin host is running but has not produced a picture yet".to_string())
+        }
+        _ => None,
+    }
+}
 
 /// The wait before restart attempt `attempt` (1-based); attempts past the last share its delay.
 fn backoff(attempt: u32) -> Duration {
@@ -243,6 +264,12 @@ impl Inner {
                         MAX_ATTEMPTS
                     ),
                 })
+            }
+            // No restart state to report: say so when the live host has gone quiet. The last picture
+            // stays on screen (it is not replaced by the offline slate), so without this line a
+            // frozen plugin looks healthy.
+            State::Running(source) if self.status.is_none() => {
+                silent_status(source.host.frame_age(), source.host.uptime())
             }
             _ => self.status.clone(),
         }
@@ -792,5 +819,43 @@ mod tests {
         mb.retry();
         assert_eq!(mb.take(), None);
         assert!(matches!(mb.wait(Duration::from_millis(10)), Wake::Stop));
+    }
+}
+
+#[cfg(test)]
+mod silent_status_tests {
+    //! Unverified here: written without a compiler.
+    use super::*;
+
+    #[test]
+    fn a_fresh_picture_says_nothing() {
+        assert_eq!(
+            silent_status(Some(Duration::from_secs(1)), Duration::from_secs(60)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stalled_host_reports_how_long() {
+        let text = silent_status(Some(Duration::from_secs(12)), Duration::from_secs(60)).unwrap();
+        assert!(text.contains("no picture for 12 s"), "{text}");
+    }
+
+    #[test]
+    fn a_host_that_never_drew_is_reported_only_after_a_grace() {
+        assert_eq!(silent_status(None, Duration::from_secs(3)), None);
+        assert!(silent_status(None, Duration::from_secs(20))
+            .unwrap()
+            .contains("not produced a picture"));
+    }
+
+    #[test]
+    fn the_threshold_is_inclusive() {
+        assert!(silent_status(Some(SILENT_AFTER), Duration::from_secs(60)).is_some());
+        assert!(silent_status(
+            Some(SILENT_AFTER - Duration::from_millis(1)),
+            Duration::from_secs(60)
+        )
+        .is_none());
     }
 }

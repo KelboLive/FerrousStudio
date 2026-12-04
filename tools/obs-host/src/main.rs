@@ -432,6 +432,20 @@ impl Host {
         (host.api.obs_add_main_render_callback)(on_draw, host.media_ptr());
         let _ = &data;
         host.load_modules(&modules, &data, probe_only)?;
+        // Plugins installed for this user only (`%APPDATA%\\obs-studio\\plugins\\<name>\\bin\\64bit`).
+        // A probe child checks one module and stops, so it skips this.
+        if probe_only.is_none() {
+            if let Some(root) = ferrous_obs::user_plugins_root() {
+                for plugin in ferrous_obs::user_plugin_dirs(&root) {
+                    if let Err(e) = host.load_modules(&plugin.bin, &plugin.data, None) {
+                        eprintln!(
+                            "ferrous-obs-host: user plugin {} not loaded: {e:#}",
+                            plugin.name
+                        );
+                    }
+                }
+            }
+        }
         // Post-load is where UI plugins build their docks and menus, so it's part of the probe.
         (host.api.obs_post_load_modules)();
         if probe_only.is_some() {
@@ -585,6 +599,7 @@ impl Host {
                 name: if name.is_empty() { s(id) } else { name },
                 video: flags & OBS_SOURCE_VIDEO != 0,
                 audio: flags & OBS_SOURCE_AUDIO != 0,
+                output_flags: flags,
             });
         }
         v

@@ -1054,6 +1054,35 @@ int32_t ferrous_last_error(char *buf, size_t cap);
 void ferrous_string_free(char *s);
 
 /**
+ * The OBS plugin source types, as
+ * `{"state","reason","message","host":{"path","present"},"obs":{"dir","found","version"},
+ * "count","limit":512,"truncated","types":[{"id","name","video","audio","output_flags",
+ * "duplicate_name"}],"age_ms"}`.
+ *
+ * `state` is `not_found` (no host binary or no OBS install; `reason` says which: `host_missing`,
+ * `obs_missing`), `starting` (another thread is scanning; `types` is the previous list), `ready`, or
+ * `error` (`reason`: `unsupported_obs`, `start_failed`, `timeout`, `list_failed`; `message` is the
+ * host's text). `types` is sorted video-first by display name; `duplicate_name` marks types that
+ * share a name. A `ready` list is cached until [`ferrous_obs_source_types_refresh`]; an `error` is
+ * remembered for 30 s; `not_found` is never cached.
+ *
+ * **Blocks** while it scans; call from a worker thread. See the module documentation.
+ *
+ * # Safety
+ * `handle` must be null or live; `out` must be null or writable for one `char*`.
+ */
+FerrousCode ferrous_obs_source_types_json(struct FerrousEngine *handle, char **out);
+
+/**
+ * Forgets the cached type list. Cheap and non-blocking; the **next**
+ * [`ferrous_obs_source_types_json`] call starts a host and re-scans (and blocks its caller).
+ *
+ * # Safety
+ * `handle` must be null or live.
+ */
+FerrousCode ferrous_obs_source_types_refresh(struct FerrousEngine *handle);
+
+/**
  * Starts recording. Returns `FERROUS_OK` when the start is queued, not when the file is open.
  *
  * `*out_path` is set to null: the path is chosen on the worker (the engine creates it) and is

@@ -27,6 +27,12 @@ use parking_lot::Mutex;
 pub mod protocol;
 pub use protocol::*;
 
+mod types;
+pub use types::{
+    classify, normalise, refresh_source_types, scan, source_types, HostState, Reason, Scan,
+    Snapshot, SourceType, TypesCache, ERROR_TTL, MAX_SOURCE_TYPES,
+};
+
 /// The helper next to Ferrous's executable.
 pub fn host_path() -> PathBuf {
     if let Some(p) = std::env::var_os("FERROUS_OBS_HOST") {
@@ -43,22 +49,20 @@ pub fn host_path() -> PathBuf {
         .unwrap_or_else(|| name.into())
 }
 
-/// Where OBS is installed (`FERROUS_OBS_DIR`, else the standard location).
+/// Where OBS is installed (`FERROUS_OBS_DIR`, else the first standard location with an `obs.dll`).
+///
+/// An explicit `FERROUS_OBS_DIR` is returned as given (the host reports a bad one); the standard
+/// locations are only accepted when `bin\64bit\obs.dll` exists. The registry is not consulted: the
+/// keys the OBS installer writes were not verified.
 pub fn obs_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("FERROUS_OBS_DIR") {
         return Some(d.into());
     }
     #[cfg(windows)]
     {
-        let pf = std::env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| "C:\\Program Files".into());
-        let d = pf.join("obs-studio");
-        d.join("bin")
-            .join("64bit")
-            .join("obs.dll")
-            .exists()
-            .then_some(d)
+        find_obs_dir(&|name| std::env::var_os(name), &|p| {
+            p.join("bin").join("64bit").join("obs.dll").exists()
+        })
     }
     #[cfg(not(windows))]
     {
@@ -71,6 +75,97 @@ pub fn obs_dir() -> Option<PathBuf> {
         .find(|p| Path::new(p).exists())
         .map(|_| PathBuf::from("/usr"))
     }
+}
+
+/// The places a Windows OBS install lives, in the order they are tried: the machine-wide install
+/// (`%ProgramFiles%`, `%ProgramW6432%`), a per-user install (`%LOCALAPPDATA%\Programs`,
+/// `%LOCALAPPDATA%`) and the default Steam library. `env` reads one environment variable.
+///
+/// Pure so the order is testable on any machine. Duplicates are removed, order kept.
+pub fn obs_dir_candidates(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    for var in ["ProgramFiles", "ProgramW6432"] {
+        if let Some(v) = env(var) {
+            push(PathBuf::from(v).join("obs-studio"));
+        }
+    }
+    if let Some(v) = env("LOCALAPPDATA") {
+        let v = PathBuf::from(v);
+        push(v.join("Programs").join("obs-studio"));
+        push(v.join("obs-studio"));
+    }
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(v) = env(var) {
+            push(
+                PathBuf::from(v)
+                    .join("Steam")
+                    .join("steamapps")
+                    .join("common")
+                    .join("OBS Studio"),
+            );
+        }
+    }
+    out
+}
+
+/// The first of [`obs_dir_candidates`] for which `has_obs` holds.
+pub fn find_obs_dir(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    has_obs: &dyn Fn(&std::path::Path) -> bool,
+) -> Option<PathBuf> {
+    obs_dir_candidates(env).into_iter().find(|d| has_obs(d))
+}
+
+/// The per-user OBS plugin folder (`%APPDATA%\obs-studio\plugins`; `~/.config/obs-studio/plugins`
+/// off Windows), or `None` when the base variable is not set. The layout inside is
+/// `<name>\bin\64bit\<name>.dll` with data in `<name>\data` (an OBS convention that was not
+/// verified against OBS here; see `user_plugin_dirs`).
+pub fn user_plugins_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    base.map(|b| b.join("obs-studio").join("plugins"))
+}
+
+/// One per-user plugin: where its binaries and its data live.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserPluginDirs {
+    pub name: String,
+    /// `<root>/<name>/bin/64bit`, the folder the host loads modules from.
+    pub bin: PathBuf,
+    /// `<root>/<name>/data`, what the plugin's `obs_module_file` resolves against.
+    pub data: PathBuf,
+}
+
+/// The plugins installed under `root`, sorted by folder name. A folder without `bin/64bit` is not a
+/// plugin and is skipped; a missing `root` is an empty list (most machines have no per-user plugins).
+pub fn user_plugin_dirs(root: &std::path::Path) -> Vec<UserPluginDirs> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut plugins: Vec<UserPluginDirs> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let bin = e.path().join("bin").join("64bit");
+            bin.is_dir().then(|| UserPluginDirs {
+                data: e.path().join("data"),
+                bin,
+                name,
+            })
+        })
+        .collect();
+    plugins.sort_by(|a, b| a.name.cmp(&b.name));
+    plugins
 }
 
 /// How long a command waits for its reply.
@@ -98,6 +193,36 @@ struct Exchange {
     stale: usize,
 }
 
+/// When the host's last video frame arrived, readable without a lock.
+///
+/// `last_ms` is milliseconds since `started`, plus one so that 0 means "no frame yet".
+struct FrameClock {
+    started: Instant,
+    last_ms: AtomicU64,
+}
+
+impl FrameClock {
+    fn new() -> FrameClock {
+        FrameClock {
+            started: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn mark(&self) {
+        let ms = self.started.elapsed().as_millis() as u64 + 1;
+        self.last_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Time since the last frame at `now`; `None` before the first one.
+    fn age(&self, now: Instant) -> Option<Duration> {
+        match self.last_ms.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(now.saturating_duration_since(self.started + Duration::from_millis(ms - 1))),
+        }
+    }
+}
+
 /// A running host process.
 pub struct Host {
     child: Mutex<Child>,
@@ -107,6 +232,10 @@ pub struct Host {
     exchange: Mutex<Exchange>,
     alive: Arc<AtomicBool>,
     pub latest: Arc<Mutex<Option<VideoFrame>>>,
+    /// When the last frame arrived; see [`Host::frame_age`].
+    clock: Arc<FrameClock>,
+    /// libobs's version string from the host's `Ready`; empty until then.
+    version: Mutex<String>,
     /// Identifies this host process among every host Ferrous has started (see [`Reply::Created`]'s
     /// `source_id`). Never reused, so a reply that carries an older epoch cannot be mistaken for this
     /// host's.
@@ -165,8 +294,9 @@ impl Host {
                 })?;
         }
         let latest = Arc::new(Mutex::new(None));
+        let clock = Arc::new(FrameClock::new());
         {
-            let (latest, alive) = (latest.clone(), alive.clone());
+            let (latest, alive, clock) = (latest.clone(), alive.clone(), clock.clone());
             // Non-blocking accept: a host that dies before connecting must not leave this thread
             // blocked in `accept` for the rest of the process (five restarts would leak five).
             listener.set_nonblocking(true)?;
@@ -186,7 +316,7 @@ impl Host {
                         }
                     };
                     let _ = sock.set_nonblocking(false);
-                    media_loop(sock, latest, audio);
+                    media_loop(sock, latest, audio, clock);
                     alive.store(false, Ordering::Relaxed);
                 })?;
         }
@@ -197,11 +327,16 @@ impl Host {
             exchange: Mutex::new(Exchange::default()),
             alive,
             latest,
+            clock,
+            version: Mutex::new(String::new()),
             epoch: HOST_EPOCH.fetch_add(1, Ordering::Relaxed) + 1,
         });
         // The host says hello once libobs is up (loading plugins takes a moment).
         match host.wait_reply(READY_TIMEOUT)? {
-            Reply::Ready { version } => log::info!("OBS plugin host ready (libobs {version})"),
+            Reply::Ready { version } => {
+                log::info!("OBS plugin host ready (libobs {version})");
+                *host.version.lock() = version;
+            }
             Reply::Error { message } => bail!("OBS plugin host: {message}"),
             other => bail!("unexpected reply {other:?}"),
         }
@@ -219,6 +354,22 @@ impl Host {
     /// This host's start epoch (see [`Reply::Created`]'s `source_id`).
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// libobs's version string as the host reported it at `Ready` (for example `30.2.3`).
+    pub fn version(&self) -> String {
+        self.version.lock().clone()
+    }
+
+    /// Time since this host last delivered a video frame; `None` if it never has. Never blocks. A host
+    /// that is alive but not producing pictures shows up here as an age that keeps growing.
+    pub fn frame_age(&self) -> Option<Duration> {
+        self.clock.age(Instant::now())
+    }
+
+    /// Time since this host was started (the clock `frame_age` counts from).
+    pub fn uptime(&self) -> Duration {
+        self.clock.started.elapsed()
     }
 
     fn wait_reply(&self, timeout: Duration) -> anyhow::Result<Reply> {
@@ -318,6 +469,7 @@ fn media_loop(
     mut sock: TcpStream,
     latest: Arc<Mutex<Option<VideoFrame>>>,
     audio: Option<AudioSink>,
+    clock: Arc<FrameClock>,
 ) {
     let _ = sock.set_nodelay(true);
     let mut head = [0u8; MEDIA_HEADER];
@@ -335,6 +487,7 @@ fn media_loop(
         match h.kind {
             KIND_VIDEO if buf.len() == (h.width * h.height * 4) as usize => {
                 *latest.lock() = Some(VideoFrame::new(h.width, h.height, buf));
+                clock.mark();
             }
             KIND_AUDIO => {
                 if let Some(a) = &audio {
@@ -355,6 +508,13 @@ fn media_loop(
 /// Lists installed OBS plugin source and filter types (starts a host briefly).
 pub fn list_types() -> anyhow::Result<(Vec<TypeInfo>, Vec<TypeInfo>)> {
     Host::spawn(None)?.list()
+}
+
+/// [`list_types`] plus the libobs version the host reported.
+pub fn list_types_with_version() -> anyhow::Result<(Vec<TypeInfo>, Vec<TypeInfo>, String)> {
+    let host = Host::spawn(None)?;
+    let (inputs, filters) = host.list()?;
+    Ok((inputs, filters, host.version()))
 }
 
 /// An OBS plugin source running in its own host.
@@ -429,4 +589,93 @@ pub fn registry() -> &'static Mutex<std::collections::HashMap<u64, std::sync::We
     static R: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, std::sync::Weak<Host>>>> =
         std::sync::LazyLock::new(Default::default);
     &R
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unverified here: written without a compiler.
+    use super::*;
+    use std::ffi::OsString;
+
+    fn env_of(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        let pairs: Vec<(&'static str, &'static str)> = pairs.to_vec();
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| OsString::from(*v))
+        }
+    }
+
+    #[test]
+    fn the_machine_wide_install_is_tried_before_a_per_user_one() {
+        let env = env_of(&[("ProgramFiles", "P"), ("LOCALAPPDATA", "L")]);
+        let c = obs_dir_candidates(&env);
+        assert_eq!(c[0], PathBuf::from("P").join("obs-studio"));
+        assert!(c.contains(&PathBuf::from("L").join("Programs").join("obs-studio")));
+        assert!(c.contains(&PathBuf::from("L").join("obs-studio")));
+    }
+
+    #[test]
+    fn the_same_folder_from_two_variables_is_listed_once() {
+        let env = env_of(&[("ProgramFiles", "P"), ("ProgramW6432", "P")]);
+        let c = obs_dir_candidates(&env);
+        assert_eq!(
+            c.iter()
+                .filter(|p| **p == PathBuf::from("P").join("obs-studio"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn no_variables_means_no_candidates() {
+        assert!(obs_dir_candidates(&env_of(&[])).is_empty());
+    }
+
+    #[test]
+    fn a_per_user_install_is_found_when_the_machine_wide_one_is_absent() {
+        let env = env_of(&[("ProgramFiles", "P"), ("LOCALAPPDATA", "L")]);
+        let per_user = PathBuf::from("L").join("Programs").join("obs-studio");
+        let found = find_obs_dir(&env, &|p| p == per_user.as_path());
+        assert_eq!(found, Some(per_user));
+        assert_eq!(find_obs_dir(&env, &|_| false), None);
+    }
+
+    #[test]
+    fn per_user_plugins_are_the_folders_that_have_a_64bit_bin() {
+        let root =
+            std::env::temp_dir().join(format!("ferrous-obs-user-plugins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for name in ["zeta", "alpha"] {
+            std::fs::create_dir_all(root.join(name).join("bin").join("64bit")).unwrap();
+        }
+        // Not a plugin: no bin/64bit. And a stray file at the top level.
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("readme.txt"), b"x").unwrap();
+        let found = user_plugin_dirs(&root);
+        let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "zeta"]);
+        assert_eq!(found[0].bin, root.join("alpha").join("bin").join("64bit"));
+        assert_eq!(found[0].data, root.join("alpha").join("data"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_user_plugin_root_is_an_empty_list() {
+        let nowhere = std::env::temp_dir().join("ferrous-obs-no-such-plugins-dir");
+        assert!(user_plugin_dirs(&nowhere).is_empty());
+    }
+
+    #[test]
+    fn the_frame_clock_has_no_age_until_a_frame_arrives() {
+        let clock = FrameClock::new();
+        assert_eq!(clock.age(Instant::now()), None);
+        clock.mark();
+        let age = clock.age(Instant::now() + Duration::from_secs(7)).unwrap();
+        assert!(
+            age >= Duration::from_secs(6) && age <= Duration::from_secs(8),
+            "{age:?}"
+        );
+    }
 }

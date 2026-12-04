@@ -16,6 +16,7 @@ ferrous-audio.workspace = true
 ferrous-capture.workspace = true
 ferrous-core.workspace = true
 ferrous-engine.workspace = true
+ferrous-obs.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

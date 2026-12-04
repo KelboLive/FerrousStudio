@@ -25,6 +25,7 @@ void ferrous_audio_header_signatures(void) {
     FerrousCode (*snapshot)(FerrousEngine *, FerrousAudioStrip *, uint32_t, uint32_t, uint32_t *,
                             FerrousAudioLevels *) = ferrous_audio_snapshot;
     FerrousCode (*volume)(FerrousEngine *, const char *, float) = ferrous_audio_set_volume;
+    FerrousCode (*balance)(FerrousEngine *, const char *, float) = ferrous_audio_set_balance;
     FerrousCode (*muted)(FerrousEngine *, const char *, uint8_t) = ferrous_audio_set_muted;
     FerrousCode (*tracks)(FerrousEngine *, const char *, uint32_t) = ferrous_audio_set_tracks;
     FerrousCode (*monitor)(FerrousEngine *, const char *, uint8_t) = ferrous_audio_set_monitor;
@@ -37,6 +38,7 @@ void ferrous_audio_header_signatures(void) {
     int modes[] = {FERROUS_AUDIO_MONITOR_OFF, FERROUS_AUDIO_MONITOR_ONLY,
                    FERROUS_AUDIO_MONITOR_AND_OUTPUT};
     (void)count; (void)get; (void)levels; (void)master; (void)snapshot; (void)volume;
-    (void)muted; (void)tracks; (void)monitor; (void)delay; (void)state; (void)devices;
+    (void)balance; (void)muted; (void)tracks; (void)monitor; (void)delay; (void)state;
+    (void)devices;
     (void)kinds; (void)modes;
 }

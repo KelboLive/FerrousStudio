@@ -2295,6 +2295,16 @@ unsafe fn audio_state(handle: *mut FerrousEngine) -> serde_json::Value {
     serde_json::from_str(&json).expect("audio state JSON")
 }
 
+/// One channel row of [`audio_state`] by id.
+fn audio_state_channel<'a>(state: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    state["channels"]
+        .as_array()
+        .expect("channels")
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("no audio channel {id}"))
+}
+
 /// The last error recorded on this thread. The mixer calls report there (like every other cheap
 /// call); `ferrous_engine_last_error` only carries engine-level remembered failures.
 fn audio_error() -> String {
@@ -2448,6 +2458,67 @@ fn audio_solo_and_master_volume_round_trip_and_never_break_state() {
                 FERROUS_AUDIO_DEVICE_OUTPUT,
                 desktop.as_ptr()
             ),
+            FERROUS_E_INVALID
+        );
+    }
+}
+
+/// A channel's balance travels in the slow state JSON (not in the pinned `FerrousAudioChannel`
+/// struct): centred by default, clamped by the live setter, NaN and unknown ids refused.
+#[test]
+fn audio_balance_is_reported_and_clamped_without_breaking_state() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        let desktop = CString::new("desktop").unwrap();
+
+        let before = audio_state(handle);
+        assert_eq!(audio_state_channel(&before, "desktop")["balance"], 0.0);
+
+        // The live setter clamps like the fader (no boost, no sign flip) and is reported.
+        assert_eq!(
+            ferrous_audio_set_balance(handle, desktop.as_ptr(), -0.5),
+            FERROUS_OK
+        );
+        assert_eq!(
+            audio_state_channel(&audio_state(handle), "desktop")["balance"],
+            -0.5
+        );
+        assert_eq!(
+            ferrous_audio_set_balance(handle, desktop.as_ptr(), 9.0),
+            FERROUS_OK
+        );
+        assert_eq!(
+            audio_state_channel(&audio_state(handle), "desktop")["balance"],
+            1.0
+        );
+
+        // NaN is refused and changes nothing; an unknown id is invalid too.
+        assert_eq!(
+            ferrous_audio_set_balance(handle, desktop.as_ptr(), f32::NAN),
+            FERROUS_E_INVALID
+        );
+        assert!(!audio_error().is_empty(), "the refusal says why");
+        assert_eq!(
+            audio_state_channel(&audio_state(handle), "desktop")["balance"],
+            1.0
+        );
+        let nope = CString::new("no-such-channel").unwrap();
+        assert_eq!(
+            ferrous_audio_set_balance(handle, nope.as_ptr(), 0.0),
+            FERROUS_E_INVALID
+        );
+
+        // Nulls are refused, never dereferenced.
+        assert_eq!(
+            ferrous_audio_set_balance(ptr::null_mut(), desktop.as_ptr(), 0.0),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_audio_set_balance(handle, ptr::null(), 0.0),
             FERROUS_E_INVALID
         );
     }

@@ -69,6 +69,10 @@ pub struct TypeInfo {
     /// Has video / audio.
     pub video: bool,
     pub audio: bool,
+    /// libobs's `OBS_SOURCE_*` output flags for the type. Additive: a host that predates the field
+    /// omits it and it reads as 0 ("unknown"), and an older Ferrous ignores it.
+    #[serde(default)]
+    pub output_flags: u32,
 }
 
 /// One entry of a plugin's settings form.

@@ -46,6 +46,19 @@ fn main() {
         ("timeout then a fresh request", timeout_then_fresh),
         ("host dies mid-request", host_dies_mid_request),
         ("Create carries the caller's name", create_carries_name),
+        // The checks below cover the source-type scan. Unverified here (written without a compiler).
+        ("type list: shape and version", types_shape),
+        ("type list: empty", types_empty),
+        ("type list: duplicate names and ids", types_duplicates),
+        (
+            "type list: an old host's error is reported",
+            types_old_host_error,
+        ),
+        (
+            "type list: a host that never answers times out",
+            types_timeout,
+        ),
+        ("type list: a missing host is not_found", types_host_missing),
     ];
     let mut failures = 0usize;
     println!("ferrous-obs: Host::request");
@@ -84,14 +97,36 @@ fn fake_host() {
             continue;
         };
         let reply = match cmd {
-            Command_::List => Reply::Types {
-                inputs: vec![TypeInfo {
-                    id: "test.input".into(),
-                    name: "Test Input".into(),
-                    video: true,
-                    audio: false,
-                }],
-                filters: Vec::new(),
+            Command_::List => match std::env::var("FERROUS_TEST_LIST").as_deref() {
+                // An old or broken host: it answers, but with an error, not a list.
+                Ok("error") => Reply::Error {
+                    message: "bad command: unknown variant `list`".into(),
+                },
+                // A host that takes longer than the request timeout.
+                Ok("slow") => {
+                    std::thread::sleep(Duration::from_millis(10_400));
+                    Reply::Types {
+                        inputs: Vec::new(),
+                        filters: Vec::new(),
+                    }
+                }
+                Ok("empty") => Reply::Types {
+                    inputs: Vec::new(),
+                    filters: Vec::new(),
+                },
+                // Two types that share a display name, and one id repeated.
+                Ok("dups") => Reply::Types {
+                    inputs: vec![
+                        test_type("a.one", "Browser", true),
+                        test_type("a.two", "Browser", true),
+                        test_type("a.one", "Browser again", true),
+                    ],
+                    filters: Vec::new(),
+                },
+                _ => Reply::Types {
+                    inputs: vec![test_type("test.input", "Test Input", true)],
+                    filters: Vec::new(),
+                },
             },
             Command_::Create { name, epoch, .. } => {
                 created_name = name;
@@ -137,6 +172,16 @@ fn fake_host() {
         let _ = out.flush();
     }
     std::process::exit(0);
+}
+
+fn test_type(id: &str, name: &str, video: bool) -> TypeInfo {
+    TypeInfo {
+        id: id.into(),
+        name: name.into(),
+        video,
+        audio: !video,
+        output_flags: if video { 1 } else { 2 },
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -300,6 +345,116 @@ fn create_carries_name() -> Result<(), String> {
         return Err(format!(
             "the default start asked for {got:?}, not {DEFAULT_SOURCE_NAME:?}"
         ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Source-type scan (`ferrous_obs::scan`)
+// ---------------------------------------------------------------------------------------------------
+
+/// Runs `scan()` with the fake host told how to answer `List`. The variable is process-wide and the
+/// checks run one after another, so it is set and cleared around each scan.
+fn scan_with(mode: Option<&str>) -> ferrous_obs::Scan {
+    match mode {
+        Some(m) => std::env::set_var("FERROUS_TEST_LIST", m),
+        None => std::env::remove_var("FERROUS_TEST_LIST"),
+    }
+    let scan = ferrous_obs::scan();
+    std::env::remove_var("FERROUS_TEST_LIST");
+    scan
+}
+
+fn types_shape() -> Result<(), String> {
+    let scan = scan_with(None);
+    if scan.state != ferrous_obs::HostState::Ready {
+        return Err(format!("state {:?}: {:?}", scan.state, scan.message));
+    }
+    if scan.version.as_deref() != Some("30.0.0-test") {
+        return Err(format!("version {:?}", scan.version));
+    }
+    let [t] = scan.types.as_slice() else {
+        return Err(format!("{} types, expected 1", scan.types.len()));
+    };
+    if t.id != "test.input" || !t.video || t.audio || t.output_flags != 1 || t.duplicate_name {
+        return Err(format!("unexpected type {t:?}"));
+    }
+    Ok(())
+}
+
+fn types_empty() -> Result<(), String> {
+    let scan = scan_with(Some("empty"));
+    if scan.state != ferrous_obs::HostState::Ready || !scan.types.is_empty() {
+        return Err(format!("expected ready with no types, got {scan:?}"));
+    }
+    Ok(())
+}
+
+fn types_duplicates() -> Result<(), String> {
+    let scan = scan_with(Some("dups"));
+    if scan.types.len() != 2 {
+        return Err(format!(
+            "expected the repeated id dropped (2 types), got {:?}",
+            scan.types
+        ));
+    }
+    if !scan.types.iter().all(|t| t.duplicate_name) {
+        return Err(format!("the shared name was not marked: {:?}", scan.types));
+    }
+    Ok(())
+}
+
+fn types_old_host_error() -> Result<(), String> {
+    let t = Instant::now();
+    let scan = scan_with(Some("error"));
+    if scan.state != ferrous_obs::HostState::Error
+        || scan.reason != Some(ferrous_obs::Reason::ListFailed)
+    {
+        return Err(format!("expected error/list_failed, got {scan:?}"));
+    }
+    if !scan
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("bad command")
+    {
+        return Err(format!("the host's text was lost: {:?}", scan.message));
+    }
+    if t.elapsed() >= Duration::from_secs(5) {
+        return Err(format!(
+            "an error reply took {:?}: it must not wait for the timeout",
+            t.elapsed()
+        ));
+    }
+    Ok(())
+}
+
+fn types_timeout() -> Result<(), String> {
+    let t = Instant::now();
+    let scan = scan_with(Some("slow"));
+    if scan.state != ferrous_obs::HostState::Error
+        || scan.reason != Some(ferrous_obs::Reason::Timeout)
+    {
+        return Err(format!("expected error/timeout, got {scan:?}"));
+    }
+    if t.elapsed() < Duration::from_secs(10) {
+        return Err(format!("timed out after only {:?}", t.elapsed()));
+    }
+    Ok(())
+}
+
+fn types_host_missing() -> Result<(), String> {
+    let saved = std::env::var_os("FERROUS_OBS_HOST");
+    std::env::set_var("FERROUS_OBS_HOST", "definitely-not-a-real-host-binary");
+    let scan = ferrous_obs::scan();
+    match saved {
+        Some(v) => std::env::set_var("FERROUS_OBS_HOST", v),
+        None => std::env::remove_var("FERROUS_OBS_HOST"),
+    }
+    if scan.state != ferrous_obs::HostState::NotFound
+        || scan.reason != Some(ferrous_obs::Reason::HostMissing)
+    {
+        return Err(format!("expected not_found/host_missing, got {scan:?}"));
     }
     Ok(())
 }
