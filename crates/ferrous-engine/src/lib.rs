@@ -6392,7 +6392,7 @@ fn sync_sources(
                 Ok(res) => {
                     let p = entry.starting.take().expect("checked above");
                     if p.config == *config {
-                        finish_start(entry, item, res, p.channel);
+                        finish_start(entry, item, res, p.channel, &env.events);
                     }
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
@@ -6425,7 +6425,7 @@ fn sync_sources(
             };
             if starts_instantly(config) {
                 let res = ferrous_capture::create_source(config, &ctx);
-                finish_start(entry, item, res, channel);
+                finish_start(entry, item, res, channel, &env.events);
             } else {
                 let (tx, rx) = crossbeam_channel::bounded::<StartResult>(1);
                 let cfg = config.clone();
@@ -6443,7 +6443,7 @@ fn sync_sources(
                             rx,
                         })
                     }
-                    Err(e) => finish_start(entry, item, Err(e.into()), channel),
+                    Err(e) => finish_start(entry, item, Err(e.into()), channel, &env.events),
                 }
             }
         }
@@ -6483,6 +6483,7 @@ fn finish_start(
     item: &ferrous_core::SceneItem,
     res: StartResult,
     channel: Option<Arc<ferrous_audio::AudioChannel>>,
+    events: &Sender<EngineEvent>,
 ) {
     match res {
         Ok(s) => {
@@ -6498,10 +6499,18 @@ fn finish_start(
             entry.audio_applied = None;
         }
         Err(e) => {
-            if entry.error.as_deref() != Some(&e.to_string()) {
-                log::warn!("source {}: {e}", item.id);
+            let text = e.to_string();
+            // One event per new error text: a device that stays missing is retried every 2 s, and
+            // the UI must not receive that flood. The text is exactly what `ferrous_source_info`
+            // returns, so the row chip and the Properties banner cannot disagree.
+            if entry.error.as_deref() != Some(&text) {
+                log::warn!("source {}: {text}", item.id);
+                let _ = events.try_send(EngineEvent::Error(format!(
+                    "{} (source {})",
+                    text, item.id
+                )));
             }
-            entry.error = Some(e.to_string());
+            entry.error = Some(text);
         }
     }
 }

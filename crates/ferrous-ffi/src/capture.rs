@@ -95,12 +95,44 @@ struct MonitorJson {
     primary: bool,
     /// Current refresh rate, or 0 when Windows does not report one.
     refresh_hz: u32,
-    /// Ready to pass to `ferrous_source_add_json`: `{"kind":"display_capture",...}`.
+    /// `DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorDevicePath`: the strongest identity tier, when
+    /// Windows reports one. Also inside `source.display_id`.
+    monitor_path: Option<String>,
+    /// The output adapter's LUID as a decimal string. A string because an i64 LUID does not survive
+    /// a JSON number in JavaScript; `null` when the topology does not report the output.
+    adapter_luid: Option<String>,
+    /// `DISPLAYCONFIG_PATH_TARGET_INFO.id` ("which port"), when reported.
+    target_id: Option<u32>,
+    /// Ready to pass to `ferrous_source_add_json`: `{"kind":"display_capture",...,"display_id":…}`.
     source: Value,
 }
 
-impl From<&MonitorInfo> for MonitorJson {
-    fn from(monitor: &MonitorInfo) -> Self {
+impl MonitorJson {
+    /// Builds one row, reusing the caller's display-topology snapshot (one `QueryDisplayConfig` per
+    /// list instead of one per monitor). The snapshot is matched by GDI device name, exactly as
+    /// [`MonitorInfo::display_id`] does.
+    fn from_monitor(monitor: &MonitorInfo, targets: &[ferrous_capture::DisplayTarget]) -> Self {
+        let target = targets
+            .iter()
+            .find(|t| t.device_name.eq_ignore_ascii_case(&monitor.device_name));
+        let display_id = match target {
+            Some(target) => ferrous_core::DisplayId {
+                path: target.path.clone(),
+                adapter_luid: target.adapter_luid,
+                target_id: target.target_id,
+                device_name: Some(monitor.device_name.clone()),
+            },
+            None => ferrous_core::DisplayId {
+                device_name: Some(monitor.device_name.clone()),
+                ..Default::default()
+            },
+        };
+        let source = ferrous_core::SourceConfig::DisplayCapture {
+            monitor_index: monitor.index,
+            display_id: Some(display_id.clone()),
+            capture_cursor: true,
+            max_fps: 0,
+        };
         Self {
             index: monitor.index,
             id: monitor.id.clone(),
@@ -114,17 +146,30 @@ impl From<&MonitorInfo> for MonitorJson {
             scale: monitor.dpi as f32 / 96.0,
             primary: monitor.primary,
             refresh_hz: monitor.refresh_hz,
-            source: config_value(&monitor.display_source()),
+            monitor_path: display_id.path.clone(),
+            // A string, not a number: an i64 LUID loses precision in JSON/JavaScript.
+            adapter_luid: display_id.adapter_luid.map(|luid| luid.to_string()),
+            target_id: display_id.target_id,
+            source: config_value(&source),
         }
+    }
+}
+
+impl From<&MonitorInfo> for MonitorJson {
+    fn from(monitor: &MonitorInfo) -> Self {
+        Self::from_monitor(monitor, &ferrous_capture::display_targets())
     }
 }
 
 /// Every display, as `{"monitors":[...],"count":N}`.
 ///
-/// `index` is what a display-capture `SourceConfig` stores; `id`/`device_name` are stable across
-/// reordering. Coordinates are physical pixels, so a negative `x` is a monitor left of the
-/// primary one. `source` is a complete `SourceConfig` (`kind: "display_capture"`) the shell can
-/// pass straight to `ferrous_source_add_json`.
+/// `index` is what a display-capture `SourceConfig` stores, and it is positional; `id`/`device_name`
+/// (`\\.\DISPLAY1`) and the stronger `monitor_path`/`adapter_luid`/`target_id` tiers are the stable
+/// identity. Coordinates are physical pixels, so a negative `x` is a monitor left of the primary
+/// one. `source` is a complete `SourceConfig` (`kind: "display_capture"`) carrying the same
+/// `display_id`, ready to pass straight to `ferrous_source_add_json`.
+///
+/// One `QueryDisplayConfig` feeds the whole list (via [`ferrous_capture::display_targets`]).
 ///
 /// # Safety
 /// `handle` must be null or live; `out` must be null or writable for one `char*`.
@@ -138,9 +183,10 @@ pub unsafe extern "C" fn ferrous_capture_monitors_json(
         if let Err(code) = check_handle(handle) {
             return code;
         }
+        let targets = ferrous_capture::display_targets();
         let monitors: Vec<MonitorJson> = ferrous_capture::list_monitors()
             .iter()
-            .map(MonitorJson::from)
+            .map(|monitor| MonitorJson::from_monitor(monitor, &targets))
             .collect();
         let json = MonitorsJson {
             count: monitors.len(),
@@ -246,18 +292,28 @@ struct CamerasJson {
 
 #[derive(Serialize)]
 struct CameraJson {
-    /// The value `SourceConfig::VideoDevice::device` takes (the friendly name).
+    /// A unique key for this row: the Media Foundation device path when the device reports one,
+    /// otherwise the friendly name plus its position. Two identical cameras keep distinct keys.
+    key: String,
+    /// The legacy friendly name `SourceConfig::VideoDevice::device` holds.
     id: String,
     name: String,
-    /// Media Foundation interface path; informational, not accepted by the engine.
+    /// Media Foundation interface path; the stable address a pick stores in
+    /// `SourceConfig::VideoDevice::device_path`.
     device_path: Option<String>,
-    /// Ready for `ferrous_source_add_json` (`kind: "video_device"`).
+    /// Ready for `ferrous_source_add_json` (`kind: "video_device"`, carrying `device_path`).
     source: Value,
 }
 
-impl From<&CameraInfo> for CameraJson {
-    fn from(camera: &CameraInfo) -> Self {
+impl CameraJson {
+    fn new(camera: &CameraInfo, position: usize) -> Self {
+        let key = camera
+            .device_path
+            .clone()
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or_else(|| format!("{}#{position}", camera.id));
         Self {
+            key,
             id: camera.id.clone(),
             name: camera.name.clone(),
             device_path: camera.device_path.clone(),
@@ -266,12 +322,23 @@ impl From<&CameraInfo> for CameraJson {
     }
 }
 
+impl From<&CameraInfo> for CameraJson {
+    /// Test/display convenience: keyed by path when present, name + position 0 otherwise. The
+    /// export uses [`CameraJson::new`] so two same-named cameras stay distinct.
+    fn from(camera: &CameraInfo) -> Self {
+        Self::new(camera, 0)
+    }
+}
+
 /// Video capture devices, as
 /// `{"cameras":[...],"count":N,"limit":64,"truncated":false}`. May legitimately be empty (a
 /// machine without a webcam); callers should treat `count: 0` as "none", not as an error.
 ///
-/// `id` is the friendly name the engine's Media Foundation/FFmpeg path matches
-/// case-insensitively; `source` is a complete `SourceConfig` (`kind: "video_device"`).
+/// `key` identifies the row and is unique even when two identical cameras share a friendly name:
+/// it is the Media Foundation device path when present, otherwise `name#position`. `id` is the
+/// legacy friendly name the engine's Media Foundation/FFmpeg path matches case-insensitively;
+/// `source` is a complete `SourceConfig` (`kind: "video_device"`) carrying both `device` and the
+/// stable `device_path`, so a pick stores the identity as well as the mirror.
 ///
 /// Enumerating devices starts Media Foundation, so call it from a worker thread.
 ///
@@ -292,7 +359,8 @@ pub unsafe extern "C" fn ferrous_capture_cameras_json(
         let cameras: Vec<CameraJson> = all
             .iter()
             .take(MAX_CAPTURE_CAMERAS)
-            .map(CameraJson::from)
+            .enumerate()
+            .map(|(position, camera)| CameraJson::new(camera, position))
             .collect();
         let json = CamerasJson {
             count: cameras.len(),
@@ -318,6 +386,21 @@ struct KindJson {
     /// The serde discriminator (`display_capture`, `video_device`, …), as stored in JSON.
     kind: String,
     label: &'static str,
+    /// The Add Source section this kind belongs to (`Video capture`, `Audio`, …). The catalog's
+    /// declaration order is the menu order inside a section; the shell keeps no kind table.
+    group: &'static str,
+    /// True when the engine can create the kind at all on this platform. Every entry returned is
+    /// creatable; the key exists so a future kind can be listed and disabled instead of hidden.
+    creatable: bool,
+    /// True when the default config will not start (an empty device/window/file address), so the
+    /// shell must open the editor and create only after a valid pick.
+    needs_pick: bool,
+    /// False for `color`/`test_pattern`: no capture permission, no device, no error surface.
+    synthetic: bool,
+    /// True when any field is secret (the editor masks it); the field carries the same flag.
+    secret: bool,
+    /// One sentence for the menu row and the empty state.
+    help: &'static str,
     /// A complete, valid `SourceConfig` with the variant's defaults. `ferrous_source_add_json`
     /// accepts it as `source` as-is.
     #[serde(rename = "default")]
@@ -327,6 +410,16 @@ struct KindJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<&'static str>,
     fields: Vec<FieldJson>,
+}
+
+/// The metadata half of a catalog entry: everything an editor/menu needs that is not a field.
+#[derive(Clone, Copy)]
+struct KindMeta {
+    group: &'static str,
+    creatable: bool,
+    needs_pick: bool,
+    synthetic: bool,
+    help: &'static str,
 }
 
 /// One editable field of a source kind. `type` tells the editor which widget to build; `source`
@@ -343,16 +436,33 @@ struct FieldJson {
     max: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     step: Option<f64>,
+    /// `px`, `fps`, `ms`: appended to the editor's number row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<Vec<&'static str>>,
     /// Where a choice gets its values: `monitors`, `windows`, `cameras`, `audio_inputs`,
-    /// `audio_outputs`, `scenes`, `windows.process_name`, `files`, `plugins`, `obs_plugins`.
+    /// `audio_outputs`, `scenes`, `collection_items`, `windows.process_name`, `files`, `plugins`,
+    /// `obs_plugins`. A `path` field names `files` and carries `accept`.
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'static str>,
+    /// File extensions a path picker should offer (`["png","jpg",…]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accept: Option<Vec<&'static str>>,
+    /// True when the path may also be a URL (`media` streams).
+    #[serde(default, skip_serializing_if = "is_false")]
+    url: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     optional: bool,
+    /// Mask the value in the editor (`link_receiver.pin`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    secret: bool,
+    /// True for the field that names a device: changing it re-opens the capture, and hand-editing
+    /// it invalidates the stored stable id for that device.
+    #[serde(default, skip_serializing_if = "is_false")]
+    address: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<&'static str>,
 }
@@ -370,10 +480,15 @@ impl FieldJson {
             min: None,
             max: None,
             step: None,
+            unit: None,
             default: None,
             options: None,
             source: None,
+            accept: None,
+            url: false,
             optional: false,
+            secret: false,
+            address: false,
             note: None,
         }
     }
@@ -394,6 +509,11 @@ impl FieldJson {
         self
     }
 
+    fn unit(mut self, unit: &'static str) -> Self {
+        self.unit = Some(unit);
+        self
+    }
+
     fn options(mut self, options: &[&'static str]) -> Self {
         self.options = Some(options.to_vec());
         self
@@ -404,8 +524,29 @@ impl FieldJson {
         self
     }
 
+    fn accept(mut self, extensions: &[&'static str]) -> Self {
+        self.accept = Some(extensions.to_vec());
+        self
+    }
+
+    fn url(mut self) -> Self {
+        self.url = true;
+        self
+    }
+
     fn optional(mut self) -> Self {
         self.optional = true;
+        self
+    }
+
+    fn secret(mut self) -> Self {
+        self.secret = true;
+        self
+    }
+
+    /// The field names a device: editing it re-opens the capture and invalidates the stored id.
+    fn address(mut self) -> Self {
+        self.address = true;
         self
     }
 
@@ -482,7 +623,7 @@ fn json_object(name: &'static str, label: &'static str) -> FieldJson {
 macro_rules! source_catalog {
     ($(
         $variant:ident { $($field:ident : $value:expr),* $(,)? }
-        => ($fields:expr, $available:expr, $engine_owned:expr $(, $note:literal)?)
+        => ($fields:expr, $available:expr, $engine_owned:expr, $meta:expr $(, $note:literal)?)
     ),* $(,)?) => {
         /// One representative `SourceConfig` per variant. The match below is what keeps this
         /// honest: adding a `SourceConfig` variant fails to compile here until it has an entry.
@@ -496,11 +637,12 @@ macro_rules! source_catalog {
             }
         }
 
-        fn catalog_meta(config: &SourceConfig) -> (bool, bool, Option<&'static str>) {
+        fn catalog_meta(config: &SourceConfig) -> (bool, bool, KindMeta, Option<&'static str>) {
             match config {
                 $(SourceConfig::$variant { .. } => (
                     $available,
                     $engine_owned,
+                    $meta,
                     None $(.or(Some($note)))?,
                 ),)*
             }
@@ -508,62 +650,62 @@ macro_rules! source_catalog {
     };
 }
 
+// The catalog, grouped in the order Add Source shows it. `group` is the section heading itself,
+// so the shell never holds a kind table; `needs_pick` marks a default that cannot start (an
+// empty device/window/file address) and therefore must open the editor before creating.
 source_catalog! {
     DisplayCapture { monitor_index: 0usize, display_id: None, capture_cursor: true, max_fps: 0u32 } => (
         vec![
-            choice("monitor_index", "Monitor", "monitors", json!(0)),
+            choice("monitor_index", "Monitor", "monitors", json!(0))
+                .address()
+                .note("picked from the enumerated displays; the pick stores the monitor's stable id"),
             boolean("capture_cursor", "Capture cursor", true),
             int("max_fps", "Max FPS", 0.0, 240.0, 0)
+                .unit("fps")
                 .note("0 = automatic (a little above the canvas rate)"),
         ],
-        cfg!(windows), false
+        cfg!(windows), false,
+        KindMeta { group: "Video capture", creatable: true, needs_pick: true, synthetic: false,
+                   help: "Everything on one monitor." }
     ),
     DxgiDisplayCapture { monitor_index: 0usize, display_id: None, capture_cursor: true, max_fps: 0u32 } => (
         vec![
-            choice("monitor_index", "Monitor", "monitors", json!(0)),
+            choice("monitor_index", "Monitor", "monitors", json!(0))
+                .address()
+                .note("picked from the enumerated displays; the pick stores the monitor's stable id"),
             boolean("capture_cursor", "Capture cursor", true)
                 .note("Desktop Duplication does not compose the cursor; parity only"),
-            int("max_fps", "Max FPS", 0.0, 60.0, 0).note("0 = automatic (60 Hz ceiling)"),
+            int("max_fps", "Max FPS", 0.0, 60.0, 0).unit("fps").note("0 = automatic (60 Hz ceiling)"),
         ],
         cfg!(windows), false,
+        KindMeta { group: "Video capture", creatable: true, needs_pick: true, synthetic: false,
+                   help: "Everything on one monitor via Desktop Duplication — prototype, lowest GPU cost." },
         "prototype alternative to display_capture (DXGI Desktop Duplication)"
     ),
     WindowCapture { title_contains: String::new(), window_id: None, capture_cursor: true, max_fps: 0u32 } => (
         vec![
-            choice("title_contains", "Window", "windows", json!("")),
+            choice("title_contains", "Window", "windows", json!(""))
+                .address()
+                .note("picked from the capturable windows; the pick stores the window's handle too"),
             boolean("capture_cursor", "Capture cursor", true),
-            int("max_fps", "Max FPS", 0.0, 240.0, 0).note("0 = automatic"),
+            int("max_fps", "Max FPS", 0.0, 240.0, 0).unit("fps").note("0 = automatic"),
         ],
-        cfg!(windows), false
+        cfg!(windows), false,
+        KindMeta { group: "Video capture", creatable: true, needs_pick: true, synthetic: false,
+                   help: "One application window, even while it sits behind another." }
     ),
     GameCapture { program: String::new(), capture_cursor: true, capture_audio: false, max_fps: 0u32 } => (
         vec![
             choice("program", "Program", "windows.process_name", json!(""))
+                .address()
                 .note("empty = follow the foreground game"),
             boolean("capture_cursor", "Capture cursor", true),
             boolean("capture_audio", "Capture audio", false),
-            int("max_fps", "Max FPS", 0.0, 240.0, 0).note("0 = automatic"),
+            int("max_fps", "Max FPS", 0.0, 240.0, 0).unit("fps").note("0 = automatic"),
         ],
-        cfg!(windows), false
-    ),
-    Image { path: std::path::PathBuf::new() } => (
-        vec![path("path", "Image file")],
-        true, false
-    ),
-    Color { bgra: [0u8, 0, 255, 255], width: 1920u32, height: 1080u32 } => (
-        vec![
-            color("bgra", "Color", [0, 0, 255, 255]),
-            int("width", "Width", 1.0, 16384.0, 1920),
-            int("height", "Height", 1.0, 16384.0, 1080),
-        ],
-        true, false
-    ),
-    TestPattern { width: 1920u32, height: 1080u32 } => (
-        vec![
-            int("width", "Width", 1.0, 16384.0, 1920),
-            int("height", "Height", 1.0, 16384.0, 1080),
-        ],
-        true, false
+        cfg!(windows), false,
+        KindMeta { group: "Video capture", creatable: true, needs_pick: false, synthetic: false,
+                   help: "A game or full-screen app; follows it when it restarts." }
     ),
     VideoDevice {
         device: String::new(),
@@ -573,14 +715,49 @@ source_catalog! {
         audio_device: None
     } => (
         vec![
-            choice("device", "Device", "cameras", json!("")),
+            choice("device", "Device", "cameras", json!("")).address(),
             size("resolution", "Resolution").optional(),
-            int("fps", "Frame rate", 1.0, 240.0, 30).optional(),
+            int("fps", "Frame rate", 1.0, 240.0, 30).unit("fps").optional(),
             choice("audio_device", "Audio device", "audio_inputs", json!(null))
                 .optional()
                 .note("capture-card audio; leave empty for a webcam"),
         ],
-        true, false
+        true, false,
+        KindMeta { group: "Video capture", creatable: true, needs_pick: true, synthetic: false,
+                   help: "A webcam or capture card." }
+    ),
+    ApplicationAudio { process: String::new() } => (
+        vec![
+            choice("process", "Application", "windows.process_name", json!(""))
+                .address()
+                .note("image name such as discord.exe; the app must be running"),
+        ],
+        cfg!(windows), false,
+        KindMeta { group: "Audio", creatable: true, needs_pick: true, synthetic: false,
+                   help: "Audio from one application's windows." }
+    ),
+    Image { path: std::path::PathBuf::new() } => (
+        vec![
+            path("path", "Image file")
+                .address()
+                .accept(&["png", "jpg", "jpeg", "bmp", "gif", "webp", "ico"]),
+        ],
+        true, false,
+        KindMeta { group: "Image, Text, Media", creatable: true, needs_pick: true, synthetic: false,
+                   help: "A still picture from a file." }
+    ),
+    Media { input: String::from(""), looping: false, hw_decode: true } => (
+        vec![
+            path("input", "File or URL")
+                .address()
+                .accept(&["mp4", "mkv", "mov", "webm", "avi", "mp3", "wav", "m4a", "flac"])
+                .url(),
+            boolean("looping", "Loop", false),
+            boolean("hw_decode", "Hardware decode", true),
+        ],
+        true, false,
+        KindMeta { group: "Image, Text, Media", creatable: true, needs_pick: true, synthetic: false,
+                   help: "A video or audio file, or a stream URL." }
     ),
     Text {
         text: String::from("Ferrous Studio"),
@@ -595,89 +772,112 @@ source_catalog! {
     } => (
         vec![
             multiline("text", "Text"),
-            path("from_file", "Text file").optional()
+            path("from_file", "Text file")
+                .optional()
+                .accept(&["txt"])
                 .note("re-read every second; replaces the text above"),
             text("font", "Font").note("file name in the fonts folder or a path; empty = default"),
-            number("size", "Size", 1.0, 512.0, 48.0),
+            number("size", "Size", 1.0, 512.0, 48.0).unit("px"),
             color("bgra", "Color", [255, 255, 255, 255]),
             FieldJson::new("outline", "Outline", "outline")
                 .default_value(json!({"bgra": [0, 0, 0, 255], "width": 0}))
                 .note("colour and width; width 0 = no outline"),
             color("background", "Background", [0, 0, 0, 0]),
             choice_of("align", "Alignment", &["Left", "Center", "Right"], json!("Left")),
-            int("wrap_width", "Wrap width", 0.0, 8192.0, 0).note("0 = no wrapping"),
+            int("wrap_width", "Wrap width", 0.0, 8192.0, 0).unit("px").note("0 = no wrapping"),
         ],
-        true, false
+        true, false,
+        KindMeta { group: "Image, Text, Media", creatable: true, needs_pick: false, synthetic: false,
+                   help: "Text drawn by the CPU: type, file, outline and alignment." }
+    ),
+    Color { bgra: [0u8, 0, 255, 255], width: 1920u32, height: 1080u32 } => (
+        vec![
+            color("bgra", "Color", [0, 0, 255, 255]),
+            int("width", "Width", 1.0, 16384.0, 1920).unit("px"),
+            int("height", "Height", 1.0, 16384.0, 1080).unit("px"),
+        ],
+        true, false,
+        KindMeta { group: "Image, Text, Media", creatable: true, needs_pick: false, synthetic: true,
+                   help: "A solid colour; no capture permission needed." }
+    ),
+    TestPattern { width: 1920u32, height: 1080u32 } => (
+        vec![
+            int("width", "Width", 1.0, 16384.0, 1920).unit("px"),
+            int("height", "Height", 1.0, 16384.0, 1080).unit("px"),
+        ],
+        true, false,
+        KindMeta { group: "Image, Text, Media", creatable: true, needs_pick: false, synthetic: true,
+                   help: "Bars and a clock to prove an output without capture." }
     ),
     Scene { name: String::new() } => (
-        vec![choice("name", "Scene", "scenes", json!(""))],
+        vec![choice("name", "Scene", "scenes", json!("")).address()],
         true, true,
+        KindMeta { group: "Scene elements", creatable: true, needs_pick: true, synthetic: false,
+                   help: "Another scene, composited inside this one." },
         "composed by the engine; must name an existing scene and may not cycle"
     ),
     Clone { source: 0u64 } => (
         vec![
             FieldJson::new("source", "Source item id", "id")
                 .source("collection_items")
+                .address()
                 .default_value(json!(0)),
         ],
         true, true,
+        KindMeta { group: "Scene elements", creatable: true, needs_pick: true, synthetic: false,
+                   help: "Show another source's picture without capturing it again." },
         "composed by the engine; shows another item's picture without capturing it again"
-    ),
-    Browser { url: String::from("https://"), width: 1920u32, height: 1080u32, fps: 30u32, css: String::new() } => (
-        vec![
-            text("url", "URL"),
-            int("width", "Width", 1.0, 16384.0, 1920),
-            int("height", "Height", 1.0, 16384.0, 1080),
-            int("fps", "Frame rate", 0.0, 240.0, 30).note("0 = canvas rate"),
-            multiline("css", "Custom CSS"),
-        ],
-        true, false
-    ),
-    LinkReceiver { sender: String::new(), pin: String::new() } => (
-        vec![
-            text("sender", "Sender").note("discovered sender name or host:port"),
-            text("pin", "PIN").note("empty unless the sender requires one"),
-        ],
-        true, false
     ),
     Plugin { plugin: String::new(), settings: String::from("{}") } => (
         vec![
-            choice("plugin", "Plugin", "plugins", json!("")),
+            choice("plugin", "Plugin", "plugins", json!("")).address(),
             json_object("settings", "Settings"),
         ],
         true, false,
+        KindMeta { group: "Plugins", creatable: true, needs_pick: true, synthetic: false,
+                   help: "A native Ferrous source plugin." },
         "requires a plugin DLL and fails to start when it is missing"
     ),
     ObsPlugin { type_id: String::new(), name: String::new(), settings: String::from("{}") } => (
         vec![
-            choice("type_id", "OBS source type", "obs_plugins", json!("")),
+            choice("type_id", "OBS source type", "obs_plugins", json!("")).address(),
             text("name", "Instance name"),
             json_object("settings", "Settings"),
         ],
         true, false,
+        KindMeta { group: "Plugins", creatable: true, needs_pick: true, synthetic: false,
+                   help: "An OBS source type through the bundled libobs host." },
         "runs on the bundled libobs helper; fails to start when the host is missing"
     ),
-    ApplicationAudio { process: String::new() } => (
+    Browser { url: String::from("https://"), width: 1920u32, height: 1080u32, fps: 30u32, css: String::new() } => (
         vec![
-            choice("process", "Application", "windows.process_name", json!(""))
-                .note("image name such as discord.exe; the app must be running"),
+            text("url", "URL").address().note("the page to render"),
+            int("width", "Width", 1.0, 16384.0, 1920).unit("px"),
+            int("height", "Height", 1.0, 16384.0, 1080).unit("px"),
+            int("fps", "Frame rate", 0.0, 240.0, 30).unit("fps").note("0 = canvas rate"),
+            multiline("css", "Custom CSS"),
         ],
-        cfg!(windows), false
+        true, false,
+        KindMeta { group: "Network", creatable: true, needs_pick: true, synthetic: false,
+                   help: "A web page rendered by WebView2." }
     ),
-    Media { input: String::from(""), looping: false, hw_decode: true } => (
+    LinkReceiver { sender: String::new(), pin: String::new() } => (
         vec![
-            path("input", "File or URL"),
-            boolean("looping", "Loop", false),
-            boolean("hw_decode", "Hardware decode", true),
+            text("sender", "Sender")
+                .address()
+                .note("discovered sender name or host:port"),
+            text("pin", "PIN").secret().note("empty unless the sender requires one"),
         ],
-        true, false
+        true, false,
+        KindMeta { group: "Network", creatable: true, needs_pick: true, synthetic: false,
+                   help: "A picture from another Ferrous instance over the network." }
     ),
 }
 
 fn catalog() -> SourceKindsJson {
     let mut kinds = Vec::new();
     for config in catalog_configs() {
-        let (available, engine_owned, note) = catalog_meta(&config);
+        let (available, engine_owned, meta, note) = catalog_meta(&config);
         if !available {
             continue;
         }
@@ -687,13 +887,21 @@ fn catalog() -> SourceKindsJson {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let fields = catalog_fields(&config);
+        let secret = fields.iter().any(|field| field.secret);
         kinds.push(KindJson {
             kind,
             label: config.kind_label(),
+            group: meta.group,
+            creatable: meta.creatable,
+            needs_pick: meta.needs_pick,
+            synthetic: meta.synthetic,
+            secret,
+            help: meta.help,
             default_config,
             engine_owned,
             note,
-            fields: catalog_fields(&config),
+            fields,
         });
     }
     SourceKindsJson {
@@ -703,13 +911,17 @@ fn catalog() -> SourceKindsJson {
 }
 
 /// Every source kind the engine can create on this platform, as
-/// `{"kinds":[{"kind","label","default","engine_owned","fields":[...]}],"count":N}`.
+/// `{"kinds":[{"kind","label","group","creatable","needs_pick","synthetic","secret","help",
+/// "default","engine_owned","fields":[...]}],"count":N}`.
 ///
 /// The list is derived from `ferrous_core::SourceConfig` (the macro is an exhaustive match), so
 /// a variant the engine cannot run on this platform (display/window/game/application audio off
 /// Windows) is absent rather than offered and then refused. `default` is a complete, valid
-/// `SourceConfig`; `fields` carries `name`, `label`, `type`, optional `min`/`max`/`step`,
-/// `default`, `options` and `source` so a shell can generate an editor without a second table.
+/// `SourceConfig`; `fields` carries `name`, `label`, `type`, optional `min`/`max`/`step`/`unit`,
+/// `default`, `options`, `source`, `accept`/`url` for paths, `optional`, `secret` and `address` so
+/// a shell can generate an editor without a second table. `group` is the Add Source section and
+/// declaration order is the menu order; `needs_pick` means the default will not start, so the
+/// shell must open the editor and create only after a valid pick.
 ///
 /// This call reads no engine state and is cheap; it only validates the handle.
 ///
@@ -748,7 +960,7 @@ mod tests {
         // `catalog_configs` is generated by the macro's exhaustive match; deserialising each
         // default back into a `SourceConfig` proves the JSON discriminator is the real one.
         for config in catalog_configs() {
-            let (available, _, _) = catalog_meta(&config);
+            let (available, _, _, _) = catalog_meta(&config);
             if !available {
                 continue;
             }
@@ -889,6 +1101,41 @@ mod tests {
         assert!(!json.primary);
         assert_eq!(json.source["kind"], "display_capture");
         assert_eq!(json.source["monitor_index"], 2);
+        // The ready source carries the same identity the picker row describes.
+        assert_eq!(json.source["display_id"]["device_name"], r"\\.\DISPLAY3");
+        assert_eq!(json.monitor_path, None, "no topology in this unit test");
+    }
+
+    #[test]
+    fn monitor_json_carries_the_topology_tiers_and_a_string_luid() {
+        let monitor = MonitorInfo {
+            index: 1,
+            id: r"\\.\DISPLAY2".into(),
+            name: "DELL U2720Q".into(),
+            device_name: r"\\.\DISPLAY2".into(),
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            dpi: 96,
+            primary: false,
+            refresh_hz: 60,
+        };
+        let target = ferrous_capture::DisplayTarget {
+            device_name: r"\\.\DISPLAY2".into(),
+            path: Some(r"\\?\DISPLAY#GSM5B7F#5&1".into()),
+            adapter_luid: Some(-0x0000_0001_2345_6789),
+            target_id: Some(4352),
+        };
+        let json = MonitorJson::from_monitor(&monitor, &[target]);
+        assert_eq!(json.monitor_path.as_deref(), Some(r"\\?\DISPLAY#GSM5B7F#5&1"));
+        assert_eq!(json.adapter_luid.as_deref(), Some("-4886718345"));
+        assert_eq!(json.target_id, Some(4352));
+        assert_eq!(json.source["display_id"]["target_id"], 4352);
+        assert_eq!(
+            json.source["display_id"]["path"],
+            r"\\?\DISPLAY#GSM5B7F#5&1"
+        );
     }
 
     #[test]
@@ -921,8 +1168,126 @@ mod tests {
         };
         let json = CameraJson::from(&camera);
         assert_eq!(json.id, "Logitech BRIO");
+        assert_eq!(json.key, r"\\?\usb#vid_046d");
         assert_eq!(json.source["kind"], "video_device");
         assert_eq!(json.source["device"], "Logitech BRIO");
+        assert_eq!(json.source["device_path"], r"\\?\usb#vid_046d");
         assert!(json.source["resolution"].is_null());
+    }
+
+    #[test]
+    fn two_identical_cameras_keep_distinct_keys_and_paths() {
+        let first = CameraInfo {
+            id: "USB Video Device".into(),
+            name: "USB Video Device".into(),
+            device_path: Some(r"\\?\usb#vid_1".into()),
+        };
+        let second = CameraInfo {
+            id: "USB Video Device".into(),
+            name: "USB Video Device".into(),
+            device_path: Some(r"\\?\usb#vid_2".into()),
+        };
+        let a = CameraJson::new(&first, 0);
+        let b = CameraJson::new(&second, 1);
+        assert_eq!(a.id, b.id, "the legacy mirror is the same friendly name");
+        assert_ne!(a.key, b.key, "the row key is the device path");
+        assert_eq!(a.source["device_path"], r"\\?\usb#vid_1");
+        assert_eq!(b.source["device_path"], r"\\?\usb#vid_2");
+        // A device with no path still gets a unique key.
+        let no_path = CameraInfo {
+            id: "Generic".into(),
+            name: "Generic".into(),
+            device_path: None,
+        };
+        assert_eq!(CameraJson::new(&no_path, 3).key, "Generic#3");
+    }
+
+    #[test]
+    fn every_kind_has_the_menu_metadata() {
+        for kind in catalog().kinds {
+            assert!(
+                [
+                    "Video capture",
+                    "Audio",
+                    "Image, Text, Media",
+                    "Scene elements",
+                    "Plugins",
+                    "Network"
+                ]
+                .contains(&kind.group),
+                "{} has group {}",
+                kind.kind,
+                kind.group
+            );
+            assert!(!kind.help.is_empty(), "{} has no help", kind.kind);
+            assert!(kind.creatable, "{} must be creatable", kind.kind);
+            assert_eq!(
+                kind.needs_pick,
+                kind.kind != "color"
+                    && kind.kind != "test_pattern"
+                    && kind.kind != "text"
+                    && kind.kind != "game_capture",
+                "{} needs_pick disagrees with its default",
+                kind.kind
+            );
+            assert_eq!(kind.synthetic, kind.kind == "color" || kind.kind == "test_pattern");
+            // A kind that needs a pick must name an address field or a required field.
+            if kind.needs_pick {
+                assert!(
+                    kind.fields
+                        .iter()
+                        .any(|field| field.address || field.field_type == "path" || field.field_type == "id"),
+                    "{} needs a pick but carries no address field",
+                    kind.kind
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn field_metadata_drives_the_editor() {
+        let kinds = catalog();
+        let image = kinds.kinds.iter().find(|k| k.kind == "image").unwrap();
+        let path = field(image, "path");
+        assert_eq!(path.source, Some("files"));
+        assert!(path.accept.as_ref().is_some_and(|a| a.contains(&"png")));
+        assert!(path.address);
+
+        let media = kinds.kinds.iter().find(|k| k.kind == "media").unwrap();
+        assert!(field(media, "input").url, "a media path may be a URL");
+
+        let display = kinds
+            .kinds
+            .iter()
+            .find(|k| k.kind == "display_capture")
+            .unwrap();
+        assert!(field(display, "monitor_index").address);
+        assert_eq!(field(display, "max_fps").unit, Some("fps"));
+
+        let link = kinds
+            .kinds
+            .iter()
+            .find(|k| k.kind == "link_receiver")
+            .unwrap();
+        assert!(field(link, "pin").secret);
+        assert!(link.secret, "the kind flags that it has a secret field");
+        assert!(field(link, "sender").address);
+    }
+
+    #[test]
+    fn the_outline_default_is_the_shape_the_model_stores() {
+        // E1 in DESIGN-SOURCE-EDITOR: the field widget shows {bgra,width}, the model stores the
+        // pair [bgra,width]. The editor converts by `type`; this pins the conversion target.
+        let wire = json!([[0, 0, 0, 255], 0]);
+        let parsed: SourceConfig = serde_json::from_value(json!({
+            "kind": "text", "text": "x", "from_file": null, "font": "", "size": 48.0,
+            "bgra": [255, 255, 255, 255], "outline": wire,
+            "background": [0, 0, 0, 0], "align": "Left", "wrap_width": 0
+        }))
+        .expect("the wire shape is the model shape");
+        match parsed {
+            SourceConfig::Text { outline, .. } => assert_eq!(outline, ([0, 0, 0, 255], 0)),
+            other => panic!("wrong kind: {other:?}"),
+        }
     }
 }

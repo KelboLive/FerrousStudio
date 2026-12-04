@@ -727,10 +727,13 @@ FerrousCode ferrous_audio_devices_json(char **out);
 /**
  * Every display, as `{"monitors":[...],"count":N}`.
  *
- * `index` is what a display-capture `SourceConfig` stores; `id`/`device_name` are stable across
- * reordering. Coordinates are physical pixels, so a negative `x` is a monitor left of the
- * primary one. `source` is a complete `SourceConfig` (`kind: "display_capture"`) the shell can
- * pass straight to `ferrous_source_add_json`.
+ * `index` is what a display-capture `SourceConfig` stores, and it is positional; `id`/`device_name`
+ * (`\\.\DISPLAY1`) and the stronger `monitor_path`/`adapter_luid`/`target_id` tiers are the stable
+ * identity. Coordinates are physical pixels, so a negative `x` is a monitor left of the primary
+ * one. `source` is a complete `SourceConfig` (`kind: "display_capture"`) carrying the same
+ * `display_id`, ready to pass straight to `ferrous_source_add_json`.
+ *
+ * One `QueryDisplayConfig` feeds the whole list (via [`ferrous_capture::display_targets`]).
  *
  * # Safety
  * `handle` must be null or live; `out` must be null or writable for one `char*`.
@@ -757,8 +760,11 @@ FerrousCode ferrous_capture_windows_json(struct FerrousEngine *handle, char **ou
  * `{"cameras":[...],"count":N,"limit":64,"truncated":false}`. May legitimately be empty (a
  * machine without a webcam); callers should treat `count: 0` as "none", not as an error.
  *
- * `id` is the friendly name the engine's Media Foundation/FFmpeg path matches
- * case-insensitively; `source` is a complete `SourceConfig` (`kind: "video_device"`).
+ * `key` identifies the row and is unique even when two identical cameras share a friendly name:
+ * it is the Media Foundation device path when present, otherwise `name#position`. `id` is the
+ * legacy friendly name the engine's Media Foundation/FFmpeg path matches case-insensitively;
+ * `source` is a complete `SourceConfig` (`kind: "video_device"`) carrying both `device` and the
+ * stable `device_path`, so a pick stores the identity as well as the mirror.
  *
  * Enumerating devices starts Media Foundation, so call it from a worker thread.
  *
@@ -769,13 +775,17 @@ FerrousCode ferrous_capture_cameras_json(struct FerrousEngine *handle, char **ou
 
 /**
  * Every source kind the engine can create on this platform, as
- * `{"kinds":[{"kind","label","default","engine_owned","fields":[...]}],"count":N}`.
+ * `{"kinds":[{"kind","label","group","creatable","needs_pick","synthetic","secret","help",
+ * "default","engine_owned","fields":[...]}],"count":N}`.
  *
  * The list is derived from `ferrous_core::SourceConfig` (the macro is an exhaustive match), so
  * a variant the engine cannot run on this platform (display/window/game/application audio off
  * Windows) is absent rather than offered and then refused. `default` is a complete, valid
- * `SourceConfig`; `fields` carries `name`, `label`, `type`, optional `min`/`max`/`step`,
- * `default`, `options` and `source` so a shell can generate an editor without a second table.
+ * `SourceConfig`; `fields` carries `name`, `label`, `type`, optional `min`/`max`/`step`/`unit`,
+ * `default`, `options`, `source`, `accept`/`url` for paths, `optional`, `secret` and `address` so
+ * a shell can generate an editor without a second table. `group` is the Add Source section and
+ * declaration order is the menu order; `needs_pick` means the default will not start, so the
+ * shell must open the editor and create only after a valid pick.
  *
  * This call reads no engine state and is cheap; it only validates the handle.
  *

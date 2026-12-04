@@ -3160,10 +3160,21 @@ fn capture_probe_and_source_catalog_reach_the_desktop() {
             assert!(monitor["scale"].as_f64().unwrap() >= 1.0);
             assert!(monitor["primary"].is_boolean());
             assert!(monitor["refresh_hz"].as_u64().is_some());
+            // Stable-identity tiers: path/LUID/target may be absent on a virtual display, but the
+            // keys exist and a LUID is a string (an i64 does not survive JSON/JS).
+            assert!(monitor["monitor_path"].is_string() || monitor["monitor_path"].is_null());
+            assert!(monitor["adapter_luid"].is_string() || monitor["adapter_luid"].is_null());
+            assert!(monitor["target_id"].as_u64().is_some() || monitor["target_id"].is_null());
             assert_eq!(monitor["source"]["kind"], "display_capture");
             assert_eq!(
                 monitor["source"]["monitor_index"].as_u64(),
                 Some(index as u64)
+            );
+            let display_id = monitor["source"]["display_id"].as_object();
+            assert!(display_id.is_some(), "the ready source carries display_id");
+            assert_eq!(
+                display_id.unwrap()["device_name"].as_str(),
+                monitor["device_name"].as_str()
             );
         }
 
@@ -3204,11 +3215,26 @@ fn capture_probe_and_source_catalog_reach_the_desktop() {
             let id = camera["id"].as_str().expect("camera id");
             assert!(!id.is_empty());
             assert!(camera["name"].is_string());
+            assert!(!camera["key"].as_str().unwrap_or_default().is_empty());
             assert!(camera["device_path"].is_string() || camera["device_path"].is_null());
             assert_eq!(camera["source"]["kind"], "video_device");
             assert_eq!(camera["source"]["device"], id);
+            assert_eq!(
+                camera["source"]["device_path"].as_str(),
+                camera["device_path"].as_str()
+            );
             assert!(camera["source"]["resolution"].is_null());
         }
+        let camera_keys: Vec<&str> = list
+            .iter()
+            .filter_map(|camera| camera["key"].as_str())
+            .collect();
+        let unique: std::collections::BTreeSet<&str> = camera_keys.iter().copied().collect();
+        assert_eq!(
+            camera_keys.len(),
+            unique.len(),
+            "two cameras must not share a row key"
+        );
 
         // ---- source kinds: every variant the engine can create, with editor fields.
         assert_eq!(ferrous_source_kinds_json(handle, &mut out), FERROUS_OK);
@@ -3252,12 +3278,31 @@ fn capture_probe_and_source_catalog_reach_the_desktop() {
         for kind in list {
             assert!(!kind["label"].as_str().unwrap().is_empty());
             assert_eq!(kind["default"]["kind"], kind["kind"]);
+            assert!(
+                kind["group"].as_str().is_some_and(|group| !group.is_empty()),
+                "{} has no group",
+                kind["kind"]
+            );
+            assert!(
+                kind["help"].as_str().is_some_and(|help| !help.is_empty()),
+                "{} has no help",
+                kind["kind"]
+            );
+            assert!(kind["creatable"].is_boolean());
+            assert!(kind["needs_pick"].is_boolean());
+            assert!(kind["synthetic"].is_boolean());
+            assert!(kind["secret"].is_boolean());
             let fields = kind["fields"].as_array().expect("fields array");
             assert!(!fields.is_empty(), "{} has no fields", kind["kind"]);
             for field in fields {
                 assert!(field["name"].as_str().is_some());
                 assert!(field["label"].as_str().is_some());
                 assert!(field["type"].as_str().is_some());
+                assert!(field["address"].is_boolean() || field["address"].is_null());
+                if field["type"] == "path" {
+                    assert_eq!(field["source"], "files");
+                    assert!(field["accept"].as_array().is_some());
+                }
             }
         }
 
