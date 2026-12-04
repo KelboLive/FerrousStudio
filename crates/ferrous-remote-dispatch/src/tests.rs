@@ -427,6 +427,7 @@ fn scenes_program_and_preview() {
         ok(&h, "GetSceneList", json!({})),
         json!({
             "currentProgramSceneName": "Main", "currentPreviewSceneName": null,
+            "currentPreviewSceneIndex": null,
             "scenes": [
                 { "sceneName": "BRB", "sceneIndex": 0, "sceneUuid": "ferrous-scene-1" },
                 { "sceneName": "Main", "sceneIndex": 1, "sceneUuid": "ferrous-scene-0" },
@@ -435,7 +436,10 @@ fn scenes_program_and_preview() {
     );
     assert_eq!(
         ok(&h, "GetCurrentProgramScene", json!({})),
-        json!({ "sceneName": "Main", "currentProgramSceneName": "Main" })
+        json!({
+            "sceneName": "Main", "currentProgramSceneName": "Main",
+            "currentPreviewSceneName": null, "currentPreviewSceneIndex": null,
+        })
     );
     assert_eq!(
         ok(&h, "SetCurrentProgramScene", json!({ "sceneName": "BRB" })),
@@ -482,6 +486,20 @@ fn studio_mode_round() {
         ok(&h, "GetCurrentPreviewScene", json!({})),
         json!({ "sceneName": "Main", "currentPreviewSceneName": "Main" })
     );
+    // Studio mode starts the preview at the program scene: "Main" is the second row of the
+    // bottom-to-top list, so its index matches `sceneIndex`.
+    assert_eq!(
+        ok(&h, "GetSceneList", json!({}))["currentPreviewSceneIndex"],
+        1
+    );
+    assert_eq!(
+        ok(&h, "GetCurrentProgramScene", json!({}))["currentPreviewSceneName"],
+        "Main"
+    );
+    assert_eq!(
+        ok(&h, "GetCurrentProgramScene", json!({}))["currentPreviewSceneIndex"],
+        1
+    );
     assert_eq!(
         ok(&h, "SetCurrentPreviewScene", json!({ "sceneName": "BRB" })),
         Value::Null
@@ -489,6 +507,10 @@ fn studio_mode_round() {
     assert_eq!(
         ok(&h, "GetSceneList", json!({}))["currentPreviewSceneName"],
         "BRB"
+    );
+    assert_eq!(
+        ok(&h, "GetSceneList", json!({}))["currentPreviewSceneIndex"],
+        0
     );
     assert_eq!(
         ok(&h, "TriggerStudioModeTransition", json!({})),
@@ -518,6 +540,56 @@ fn studio_mode_round() {
         ok(&h, "GetSceneList", json!({}))["currentPreviewSceneName"],
         Value::Null
     );
+    assert_eq!(
+        ok(&h, "GetSceneList", json!({}))["currentPreviewSceneIndex"],
+        Value::Null
+    );
+    assert_eq!(
+        ok(&h, "GetCurrentProgramScene", json!({}))["currentPreviewSceneName"],
+        Value::Null
+    );
+    assert_eq!(
+        ok(&h, "GetCurrentProgramScene", json!({}))["currentPreviewSceneIndex"],
+        Value::Null
+    );
+}
+
+/// The preview fields were added to an existing response, so a client that parses them must get a
+/// value on both requests whenever studio mode has a preview scene, and null (not a missing key)
+/// when it does not. The fake host gives "Main"/"BRB" the indexes 1/0 in the bottom-to-top list.
+#[test]
+fn preview_scene_fields_are_null_off_and_set_on() {
+    let h = Fake::new();
+    for rt in ["GetSceneList", "GetCurrentProgramScene"] {
+        let r = ok(&h, rt, json!({}));
+        assert_eq!(r["currentPreviewSceneName"], Value::Null, "{rt}");
+        assert_eq!(r["currentPreviewSceneIndex"], Value::Null, "{rt}");
+    }
+
+    ok(
+        &h,
+        "SetStudioModeEnabled",
+        json!({ "studioModeEnabled": true }),
+    );
+    for (name, index) in [("Main", 1), ("BRB", 0)] {
+        ok(&h, "SetCurrentPreviewScene", json!({ "sceneName": name }));
+        for rt in ["GetSceneList", "GetCurrentProgramScene"] {
+            let r = ok(&h, rt, json!({}));
+            assert_eq!(r["currentPreviewSceneName"], name, "{rt}");
+            assert_eq!(r["currentPreviewSceneIndex"], index, "{rt}");
+        }
+    }
+
+    ok(
+        &h,
+        "SetStudioModeEnabled",
+        json!({ "studioModeEnabled": false }),
+    );
+    for rt in ["GetSceneList", "GetCurrentProgramScene"] {
+        let r = ok(&h, rt, json!({}));
+        assert_eq!(r["currentPreviewSceneName"], Value::Null, "{rt}");
+        assert_eq!(r["currentPreviewSceneIndex"], Value::Null, "{rt}");
+    }
 }
 
 #[test]
@@ -537,11 +609,63 @@ fn preview_requests_need_studio_mode_before_anything_else_is_checked() {
         ] {
             assert_eq!(
                 err(&h, rt, d),
-                (506, "studio mode is off".to_string()),
+                (506, crate::dispatch::STUDIO_OFF.to_string()),
                 "{rt}"
             );
         }
     }
+    assert!(h.log().is_empty());
+}
+
+/// Pins the studio request mapping while the Qt shell has no studio mode: the preview/transition
+/// trio is refused by the dispatcher with 506 (before any field check), and only
+/// `SetStudioModeEnabled(true)` reaches the host, which refuses it with 205. The comment has to
+/// tell a remote client what to do (wait for studio mode), not just name the state.
+///
+/// This test is meant to fail when studio mode lands (`docs/DESIGN-STUDIO-MODE.md` §7): the 506s
+/// become 100s and `SetStudioModeEnabled(true)` must stop being refused. Update it deliberately.
+#[test]
+fn studio_request_mapping_is_pinned_until_studio_mode_exists() {
+    // 506: the dispatcher's gate, with an actionable comment.
+    let h = Fake::new();
+    for rt in [
+        "GetCurrentPreviewScene",
+        "SetCurrentPreviewScene",
+        "TriggerStudioModeTransition",
+    ] {
+        let (code, comment) = err(&h, rt, json!({ "sceneName": "BRB" }));
+        assert_eq!(code, 506, "{rt}");
+        assert!(comment.starts_with("studio mode is off"), "{rt}: {comment}");
+        assert!(
+            comment.contains("StudioModeStateChanged"),
+            "{rt}: the comment must say what to wait for: {comment}"
+        );
+    }
+
+    // 205: the host refusal for `SetStudioModeEnabled(true)`, passed through unchanged.
+    let refusal = "studio mode is not available in the Ferrous Qt shell";
+    let h = Fake::with(|s| s.action_error = Some(HostError::with_code(205, refusal)));
+    assert_eq!(
+        err(
+            &h,
+            "SetStudioModeEnabled",
+            json!({ "studioModeEnabled": true })
+        ),
+        (205, refusal.to_string())
+    );
+    assert_eq!(h.log(), ["set_studio_mode(true)"]);
+
+    // `false` while already off is a successful no-op, not a 205: the mapping the Qt shell relies
+    // on so an OBS client's startup sequence is not an error.
+    let h = Fake::new();
+    assert_eq!(
+        ok(
+            &h,
+            "SetStudioModeEnabled",
+            json!({ "studioModeEnabled": false })
+        ),
+        Value::Null
+    );
     assert!(h.log().is_empty());
 }
 
@@ -1528,7 +1652,7 @@ fn an_empty_collection_does_not_panic() {
     });
     assert_eq!(
         ok(&h, "GetSceneList", json!({})),
-        json!({ "currentProgramSceneName": null, "currentPreviewSceneName": null, "scenes": [] })
+        json!({ "currentProgramSceneName": null, "currentPreviewSceneName": null, "currentPreviewSceneIndex": null, "scenes": [] })
     );
     assert_eq!(code(&h, "GetCurrentProgramScene", json!({})), 600);
     assert_eq!(
@@ -1698,6 +1822,7 @@ fn volume_unit_conversion_and_its_boundaries() {
 fn all_events() -> Vec<events::Event> {
     vec![
         events::current_program_scene_changed("BRB"),
+        events::current_preview_scene_changed("Main"),
         events::record_state_changed(OutputState::Started, Some("C:/r.mkv")),
         events::stream_state_changed(OutputState::Stopped),
         events::replay_buffer_state_changed(OutputState::Started),
@@ -1716,6 +1841,16 @@ fn event_shapes() {
     assert_eq!(
         e.to_json(),
         json!({ "eventType": "CurrentProgramSceneChanged", "eventIntent": 4, "eventData": { "sceneName": "BRB" } })
+    );
+    let e = events::current_preview_scene_changed("Main");
+    assert_eq!(
+        e.to_json(),
+        json!({ "eventType": "CurrentPreviewSceneChanged", "eventIntent": 4, "eventData": { "sceneName": "Main" } })
+    );
+    assert_eq!(
+        events::current_preview_scene_changed("Main").intent,
+        intent::SCENES,
+        "OBS files the preview-scene event under Scenes, not SceneItems"
     );
     let e = events::record_state_changed(OutputState::Started, Some("C:/r.mkv"));
     assert_eq!(
@@ -1807,6 +1942,7 @@ fn every_event_has_exactly_one_known_intent_bit_and_an_object_payload() {
         table,
         [
             ("CurrentProgramSceneChanged", 4),
+            ("CurrentPreviewSceneChanged", 4),
             ("RecordStateChanged", 64),
             ("StreamStateChanged", 64),
             ("ReplayBufferStateChanged", 64),
@@ -1825,6 +1961,42 @@ fn snap() -> Snapshot {
         program: Some("Main".into()),
         ..Snapshot::default()
     }
+}
+
+#[test]
+fn tracker_emits_the_preview_scene_once_per_change_but_not_on_the_baseline() {
+    let mut t = Tracker::new();
+    // Studio on, with a preview scene already: the baseline emits nothing, exactly as the program
+    // event's baseline does.
+    let mut s = snap();
+    s.studio = true;
+    s.preview = Some("Main".into());
+    assert!(
+        t.observe(s.clone()).is_empty(),
+        "the first look only records"
+    );
+    assert!(t.observe(s.clone()).is_empty());
+    s.preview = Some("BRB".into());
+    assert_eq!(
+        t.observe(s.clone()),
+        [events::current_preview_scene_changed("BRB")]
+    );
+    assert!(t.observe(s.clone()).is_empty(), "one event per change");
+    // A program change is not a preview change (the preview stays where it was).
+    s.program = Some("BRB".into());
+    assert_eq!(
+        t.observe(s.clone()),
+        [events::current_program_scene_changed("BRB")]
+    );
+    // Turning studio mode off takes the preview away: there is no scene to name, so only the
+    // studio-mode event fires.
+    s.studio = false;
+    s.preview = None;
+    assert_eq!(
+        t.observe(s.clone()),
+        [events::studio_mode_state_changed(false)]
+    );
+    assert!(t.observe(s).is_empty());
 }
 
 #[test]
@@ -1892,6 +2064,7 @@ fn tracker_orders_simultaneous_changes_and_can_be_reset() {
     t.observe(snap());
     let now = Snapshot {
         program: Some("BRB".into()),
+        preview: Some("Main".into()),
         recording: true,
         streaming: true,
         replay: true,
@@ -1908,6 +2081,7 @@ fn tracker_orders_simultaneous_changes_and_can_be_reset() {
         names,
         [
             "CurrentProgramSceneChanged",
+            "CurrentPreviewSceneChanged",
             "RecordStateChanged",
             "StreamStateChanged",
             "ReplayBufferStateChanged",
@@ -1943,8 +2117,11 @@ fn tracker_reads_a_host() {
         .map(|e| e.to_json())
         .collect();
     assert_eq!(got[0]["eventData"], json!({ "sceneName": "BRB" }));
-    assert_eq!(got[1]["eventData"]["outputPath"], "C:/rec/new.mkv");
-    assert_eq!(got.len(), 5);
+    // Turning studio mode on starts the preview at the program scene, so both scene events fire.
+    assert_eq!(got[1]["eventType"], "CurrentPreviewSceneChanged");
+    assert_eq!(got[1]["eventData"], json!({ "sceneName": "BRB" }));
+    assert_eq!(got[2]["eventData"]["outputPath"], "C:/rec/new.mkv");
+    assert_eq!(got.len(), 6);
 }
 
 // ---- the JSON host: the shape a C callback table reduces to ---------------------------------------
@@ -2068,7 +2245,7 @@ fn json_host_survives_a_callback_that_returns_garbage_or_fails() {
     assert_eq!(
         dispatch("GetSceneList", &json!({}), &jh),
         Ok(
-            json!({ "currentProgramSceneName": null, "currentPreviewSceneName": null, "scenes": [] })
+            json!({ "currentProgramSceneName": null, "currentPreviewSceneName": null, "currentPreviewSceneIndex": null, "scenes": [] })
         )
     );
     assert_eq!(

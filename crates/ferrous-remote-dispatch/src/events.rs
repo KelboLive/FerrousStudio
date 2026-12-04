@@ -83,6 +83,17 @@ pub fn current_program_scene_changed(scene_name: &str) -> Event {
     )
 }
 
+/// `CurrentPreviewSceneChanged`, intent Scenes (the category OBS uses for preview-scene changes,
+/// not SceneItems). **New**: the egui shell does not emit it. Only meaningful while studio mode is
+/// on: with studio mode off there is no preview scene, so [`Tracker`] never builds one.
+pub fn current_preview_scene_changed(scene_name: &str) -> Event {
+    Event::new(
+        "CurrentPreviewSceneChanged",
+        intent::SCENES,
+        json!({ "sceneName": scene_name }),
+    )
+}
+
 /// `RecordStateChanged`, intent Outputs. egui shell: emitted, with only `STARTED` and `STOPPED`.
 pub fn record_state_changed(state: OutputState, path: Option<&str>) -> Event {
     let mut data = output_data(state);
@@ -160,6 +171,9 @@ pub fn custom_event(data: &Value) -> Event {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub program: Option<String>,
+    /// The preview scene's name. `None` while studio mode is off: there is no preview scene then,
+    /// whatever the host's last remembered index was.
+    pub preview: Option<String>,
     pub recording: bool,
     pub record_path: Option<String>,
     pub streaming: bool,
@@ -176,14 +190,20 @@ impl Snapshot {
             replay_active,
             vcam_active,
         } = host.outputs();
+        let studio = host.studio();
         Self {
             program: host.program_scene(),
+            preview: if studio.enabled {
+                studio.preview.clone()
+            } else {
+                None
+            },
             recording: recording.active,
             record_path: recording.path,
             streaming: streaming.active,
             replay: replay_active,
             vcam: vcam_active,
-            studio: host.studio().enabled,
+            studio: studio.enabled,
         }
     }
 }
@@ -191,8 +211,8 @@ impl Snapshot {
 /// Turns successive [`Snapshot`]s into events, as the egui shell's `tick_remote` does: call
 /// [`observe`](Self::observe) once per UI tick (cheap), and emit what it returns. The first
 /// observation only records the state (no events at start-up). Order of events within one tick:
-/// scene, record, stream, replay buffer, virtual camera, studio mode (the egui shell emits the
-/// first, second, third and last; replay buffer and virtual camera are new).
+/// program scene, preview scene, record, stream, replay buffer, virtual camera, studio mode (the
+/// egui shell emits the program and studio events; the rest are new).
 ///
 /// Stateless events (replay saved, input mute/volume, custom) have no state to compare: build them
 /// with the functions above at the moment they happen.
@@ -230,6 +250,13 @@ impl Tracker {
         if before.program != now.program {
             if let Some(name) = &now.program {
                 out.push(current_program_scene_changed(name));
+            }
+        }
+        // As with the program scene: a preview scene that goes away (studio mode off) has no name
+        // to report, so it emits nothing. The studio event already says the mode changed.
+        if before.preview != now.preview {
+            if let Some(name) = &now.preview {
+                out.push(current_preview_scene_changed(name));
             }
         }
         if before.recording != now.recording {

@@ -63,8 +63,8 @@ type, **205** host failure.
 |---|---|---|---|---|
 | `GetVersion` | `app_version` | | `obsVersion` "30.2.0", `obsWebSocketVersion` "5.5.0", `rpcVersion` 1, `availableRequests`, `supportedImageFormats` [], `platform`, `platformDescription` | |
 | `GetStats` | `stats`, `outputs` | | `activeFps`, `averageFrameRenderTime`, `renderSkippedFrames`, `renderTotalFrames` 0, `outputSkippedFrames`, `outputTotalFrames`, `cpuUsage` 0.0, `memoryUsage` 0.0, `availableDiskSpace` 0.0, `webSocketSessionIncomingMessages` 0, `webSocketSessionOutgoingMessages` 0 | |
-| `GetSceneList` | `scenes`, `program_scene`, `studio` | | `currentProgramSceneName`, `currentPreviewSceneName` (null unless studio mode), `scenes[]` {`sceneName`, `sceneIndex`, `sceneUuid`} bottom-to-top | |
-| `GetCurrentProgramScene` | `program_scene` | | `sceneName`, `currentProgramSceneName` | 600 |
+| `GetSceneList` | `scenes`, `program_scene`, `studio` | | `currentProgramSceneName`, `currentPreviewSceneName` + `currentPreviewSceneIndex` (both null unless studio mode has a preview scene), `scenes[]` {`sceneName`, `sceneIndex`, `sceneUuid`} bottom-to-top | |
+| `GetCurrentProgramScene` | `program_scene`, `scenes`, `studio` | | `sceneName`, `currentProgramSceneName`, plus `currentPreviewSceneName` and `currentPreviewSceneIndex` (both null unless studio mode) | 600 |
 | `SetCurrentProgramScene` | `scenes`, `set_program_scene` | `sceneName` | none | 300, 600 |
 | `GetCurrentPreviewScene` | `studio` | | `sceneName`, `currentPreviewSceneName` | 506 |
 | `SetCurrentPreviewScene` | `studio`, `scenes`, `set_preview_scene` | `sceneName` | none | 506, 300, 600 |
@@ -101,6 +101,10 @@ Order of checks, as in the egui adapter, and tested: the studio gate (506) comes
 check; an input/scene lookup (600) comes before the per-request fields (so a missing input beats a
 missing `inputMuted`); a start of a running output or a stop of an idle one is refused (500/501)
 before the host is called, so a host only sees sensible actions.
+
+The 506 comment (`STUDIO_OFF`) says what a client should do: there is no preview scene until studio
+mode is on, so wait for `StudioModeStateChanged` and retry. The tests pin the three 506s and the
+205 for `SetStudioModeEnabled(true)` on purpose, so implementing studio mode has to update them.
 
 `inputKind` strings: `monitor_capture`, `window_capture`, `game_capture`, `image_source`,
 `color_source_v3`, `ferrous_test_pattern`, `dshow_input`, `ffmpeg_source`,
@@ -153,6 +157,7 @@ one `EventSubscription` bit, as that call requires.
 | Builder | `eventType` | Intent | `eventData` | egui shell |
 |---|---|---|---|---|
 | `current_program_scene_changed(name)` | `CurrentProgramSceneChanged` | Scenes 4 | `{sceneName}` | emits |
+| `current_preview_scene_changed(name)` | `CurrentPreviewSceneChanged` | Scenes 4 | `{sceneName}` | **new** |
 | `record_state_changed(state, path)` | `RecordStateChanged` | Outputs 64 | `{outputActive, outputState, outputPath}` | emits (STARTED/STOPPED) |
 | `stream_state_changed(state)` | `StreamStateChanged` | Outputs 64 | `{outputActive, outputState}` | emits (STARTED/STOPPED) |
 | `replay_buffer_state_changed(state)` | `ReplayBufferStateChanged` | Outputs 64 | `{outputActive, outputState}` | **new** |
@@ -170,9 +175,11 @@ only ever emits STARTED/STOPPED. The "new" events follow the obs-websocket v5 sh
 
 `Tracker` reproduces the egui shell's change detection: call `observe_host(&host)` (or
 `observe(Snapshot)`) once per UI tick, emit the returned events. The first observation emits nothing;
-order within a tick is scene, record, stream, replay buffer, virtual camera, studio mode. Events with
-no state to diff (mute, volume, replay saved, custom) are built at the moment they happen. Call
-`reset()` when the server restarts.
+order within a tick is program scene, preview scene, record, stream, replay buffer, virtual camera,
+studio mode. Events with no state to diff (mute, volume, replay saved, custom) are built at the
+moment they happen. Call `reset()` when the server restarts. `Snapshot::preview` is null while studio
+mode is off, so `CurrentPreviewSceneChanged` only fires while there is a preview scene and never when
+studio mode is turned off (the studio event covers that).
 
 ## Wiring the Qt shell
 

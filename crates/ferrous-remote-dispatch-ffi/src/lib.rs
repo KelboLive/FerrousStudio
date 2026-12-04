@@ -354,8 +354,15 @@ pub unsafe extern "C" fn ferrous_remote_tracker_free(tracker: *mut FerrousRemote
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Mutex;
 
     static MODE: AtomicU8 = AtomicU8::new(0);
+    /// Serialises the tests that write [`MODE`]; the process-wide fake host reads it.
+    static MODE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn mode_guard() -> std::sync::MutexGuard<'static, ()> {
+        MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     unsafe extern "C" fn fake_host(
         _user: *mut c_void,
@@ -388,7 +395,11 @@ mod tests {
                     "\"Main\"".to_string()
                 }
             }
-            "studio" => "{\"enabled\":false,\"preview\":null}".to_string(),
+            "studio" => match MODE.load(Ordering::SeqCst) {
+                3 => "{\"enabled\":true,\"preview\":\"Main\"}".to_string(),
+                4 => "{\"enabled\":true,\"preview\":\"Second\"}".to_string(),
+                _ => "{\"enabled\":false,\"preview\":null}".to_string(),
+            },
             "audio_inputs" => "[]".to_string(),
             "outputs" => "{}".to_string(),
             _ => "null".to_string(),
@@ -472,6 +483,7 @@ mod tests {
 
     #[test]
     fn host_failure_becomes_a_reply_code() {
+        let _guard = mode_guard();
         MODE.store(2, Ordering::SeqCst);
         let call = callback();
         let req = request(
@@ -490,6 +502,7 @@ mod tests {
 
     #[test]
     fn tracker_emits_a_scene_change_after_the_baseline() {
+        let _guard = mode_guard();
         MODE.store(0, Ordering::SeqCst);
         let call = callback();
         let tracker = ferrous_remote_tracker_new();
@@ -514,6 +527,56 @@ mod tests {
         assert!(!list.is_empty(), "a scene change must emit an event");
         assert_eq!(list[0]["eventType"], "CurrentProgramSceneChanged");
         assert_eq!(list[0]["eventData"]["sceneName"], "Second");
+
+        unsafe { ferrous_remote_tracker_free(tracker) };
+        MODE.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn tracker_emits_a_preview_scene_change_after_the_baseline() {
+        let _guard = mode_guard();
+        MODE.store(0, Ordering::SeqCst);
+        let call = callback();
+        let tracker = ferrous_remote_tracker_new();
+        let mut out: *mut c_char = ptr::null_mut();
+        let poll = |out: &mut *mut c_char| {
+            unsafe {
+                assert_eq!(
+                    ferrous_remote_tracker_poll(tracker, &call, out),
+                    FERROUS_DISPATCH_OK
+                );
+            }
+            reply(*out)
+        };
+
+        // The baseline only records: studio off is no preview scene, so nothing is emitted.
+        assert_eq!(poll(&mut out)["events"].as_array().unwrap().len(), 0);
+
+        // Studio mode on starts the preview at the program scene ("Main"): both are new.
+        MODE.store(3, Ordering::SeqCst);
+        let events = poll(&mut out);
+        let list = events["events"].as_array().unwrap();
+        let kinds: Vec<_> = list
+            .iter()
+            .map(|e| e["eventType"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["CurrentPreviewSceneChanged", "StudioModeStateChanged"]
+        );
+        assert_eq!(list[0]["eventIntent"], 4, "preview scene is a Scenes event");
+        assert_eq!(list[0]["eventData"]["sceneName"], "Main");
+
+        // Only the preview moves: exactly one event, not one per poll.
+        MODE.store(4, Ordering::SeqCst);
+        let events = poll(&mut out);
+        let list = events["events"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["eventType"], "CurrentPreviewSceneChanged");
+        assert_eq!(list[0]["eventData"]["sceneName"], "Second");
+
+        let events = poll(&mut out);
+        assert_eq!(events["events"].as_array().unwrap().len(), 0);
 
         unsafe { ferrous_remote_tracker_free(tracker) };
         MODE.store(0, Ordering::SeqCst);

@@ -261,8 +261,8 @@ per-source or application channels the engine creates.
 |---|---|---|---|---|
 | `GetVersion` | none | `obsVersion` `"30.2.0"`, `obsWebSocketVersion` `"5.5.0"`, `rpcVersion` 1, `availableRequests` (the 36 names, §2.5), `supportedImageFormats` `[]`, `platform` `"windows"`, `platformDescription` `"Ferrous Studio 0.2.0"` | `constant`, `version` | none |
 | `GetStats` | none | `activeFps`, `averageFrameRenderTime` (ms), `renderSkippedFrames`, `renderTotalFrames` 0, `outputSkippedFrames`, `outputTotalFrames`, `cpuUsage` 0.0, `memoryUsage` 0.0, `availableDiskSpace` 0.0, `webSocketSessionIncomingMessages` 0, `webSocketSessionOutgoingMessages` 0 | `stats`; output counters summed from `outputs`; rest `constant` | none |
-| `GetSceneList` | none | `currentProgramSceneName` (string or null), `currentPreviewSceneName` (null in the Qt shell), `scenes[]` of `{sceneName, sceneIndex, sceneUuid}` | `collection`, `constant` preview | none |
-| `GetCurrentProgramScene` | none | `sceneName`, `currentProgramSceneName` | `collection` (`current` index) | 600 when the collection is empty |
+| `GetSceneList` | none | `currentProgramSceneName` (string or null), `currentPreviewSceneName` (null in the Qt shell: studio mode is off), `currentPreviewSceneIndex` (the preview scene's `sceneIndex`, null whenever `currentPreviewSceneName` is null), `scenes[]` of `{sceneName, sceneIndex, sceneUuid}` | `collection`, `program_scene`, studio state (§5: a constant with both preview fields null in the Qt shell) | none |
+| `GetCurrentProgramScene` | none | `sceneName`, `currentProgramSceneName`, plus `currentPreviewSceneName` and `currentPreviewSceneIndex` (both null in the Qt shell; additive to OBS's two fields) | `collection` (`current` index), `program_scene`, studio state | 600 when the collection is empty |
 | `GetCurrentPreviewScene` | none | — (always fails in the Qt shell) | `constant` studio off | **506** |
 | `GetStudioModeEnabled` | none | `studioModeEnabled` `false` | `constant` | none |
 | `GetSceneItemList` | `sceneName` | `sceneItems[]` of `{sceneItemId, sceneItemIndex, sourceName, sceneItemEnabled, sceneItemLocked, inputKind, isGroup:false, sourceType}` | `collection` items | 300, 600 |
@@ -281,6 +281,12 @@ Details that are easy to get wrong:
 - `GetSceneList` is ordered **bottom-to-top**: `scenes[0]` is the last row of the Scenes dock
   and has `sceneIndex` 0. `sceneIndex` is the index in this array, not the dock row. Address
   scenes by name.
+- The preview fields are additive and always present: `currentPreviewSceneName` and
+  `currentPreviewSceneIndex` are both null while studio mode is off (there is no preview scene),
+  and `currentPreviewSceneIndex` is the same number the preview scene's `sceneIndex` has in
+  `scenes[]`. A preview name that no longer exists in the collection also reports both as null.
+  `GetCurrentProgramScene` carries the same pair so a client does not have to call `GetSceneList`
+  to learn the preview.
 - `sceneUuid` is `ferrous-scene-<collection index>` — synthetic and unstable (§5).
   `currentProgramSceneUuid` and `currentPreviewSceneUuid` are not sent.
 - `GetSceneItemList` uses collection order (`sceneItemIndex` 0 is the first item in the
@@ -310,9 +316,9 @@ ones; 300/400/600 are checked before the host is called.
 | Request | `requestData` | `responseData` | Effect in the Qt shell | Errors |
 |---|---|---|---|---|
 | `SetCurrentProgramScene` | `sceneName` | none | `ferrous_scene_set_current` (no transition, no studio mode) | 300, 600, 205 |
-| `SetCurrentPreviewScene` | `sceneName` | none | unreachable: refused before the field is read | **506** (then 300/600/205 would apply) |
+| `SetCurrentPreviewScene` | `sceneName` | none | unreachable: the dispatcher's 506 gate refuses before the field is read | **506** (then 300/600/205 would apply) |
 | `SetStudioModeEnabled` | `studioModeEnabled` (bool) | none | `false` is a successful no-op (already false); `true` calls the host, which refuses | 300; **205** for `true` |
-| `TriggerStudioModeTransition` | none | none | unreachable: refused | **506** |
+| `TriggerStudioModeTransition` | none | none | unreachable: refused by the 506 gate | **506** |
 | `SetSceneItemEnabled` | `sceneName`, `sceneItemId` (u64), `sceneItemEnabled` (bool) | none | `ferrous_source_set_visible` | 300, 600, 205 |
 | `SetInputSettings` | `inputName`, `inputSettings` (optional object) | none | `ferrous_source_update_json` on the first item with that name, only when the value changed | 300, 600, 400, 205 |
 | `SetInputMute` | `inputName`, `inputMuted` (bool) | none | `ferrous_audio_set_muted` by mixer channel id | 300, 600, 205 |
@@ -336,6 +342,9 @@ Action details:
   (600) comes before the request's own fields (so a missing name beats a missing boolean); a
   start of a running output (500) or stop of an idle one (501) is refused before the host is
   called. Toggles are never refused on state.
+- The 506 comment tells the client what to do, not just what is wrong: studio mode is off and
+  there is no preview scene yet, so enable it (or wait for someone else to) and retry after
+  `StudioModeStateChanged`. Do not poll these three while studio mode is off.
 - `SetStudioModeEnabled(false)` returns success even though the shell has no studio mode. Only
   `true` fails. `GetStudioModeEnabled` truthfully reports `false`.
 - `SetInputSettings` only changes four source kinds: Text (`text`), Browser (`url`, `css`), Media
@@ -372,7 +381,7 @@ SaveReplayBuffer, BroadcastCustomEvent
 
 | Request | Reply |
 |---|---|
-| `GetCurrentPreviewScene`, `SetCurrentPreviewScene`, `TriggerStudioModeTransition` | **506** `studio mode is off` — these three *are* handled but always refuse in the Qt shell |
+| `GetCurrentPreviewScene`, `SetCurrentPreviewScene`, `TriggerStudioModeTransition` | **506** `studio mode is off: there is no preview scene yet; enable studio mode and wait for StudioModeStateChanged, then retry` — these three *are* handled but always refuse in the Qt shell |
 | `SetStudioModeEnabled` with `true` | **205** `studio mode is not available in the Ferrous Qt shell (there is no preview/program scene pair yet), so set_studio_mode cannot be performed` |
 | Any other type, including `Sleep` outside a batch, `GetVirtualCamStatus`, `TriggerHotkeyByName`, `GetSceneItemTransform` | **204** `<requestType> isn't supported by Ferrous Studio` |
 
@@ -407,7 +416,7 @@ Typical comments, so a client can log something useful:
 | 400 | `` `inputVolumeMul` is out of range `` / `this input's settings can't be changed remotely` / `the request is too large` |
 | 500 | `already recording` / `already streaming` / `replay buffer already running` / `the app did not handle the request` / `the app is busy; try again` / `remote control stopped` |
 | 501 | `not recording` / `not streaming` / `replay buffer not running` (any message for `SaveReplayBuffer`) |
-| 506 | `studio mode is off` |
+| 506 | `studio mode is off: there is no preview scene yet; enable studio mode and wait for StudioModeStateChanged, then retry` |
 | 600 | `scene not found` / `program scene not found` / `preview scene not found` / `scene item not found` / `source not found` / `audio input not found` / `input not found` |
 
 Rule of thumb: **204/300/400/500(output)/501/506/600** mean the request or the studio state was
@@ -431,6 +440,7 @@ This server only ever uses 1, 4, 8, 64 and 1024.
 | Event | Intent | Fires when | Source |
 |---|---|---|---|
 | `CurrentProgramSceneChanged` | Scenes 4 | the tracker sees the program scene name differ from the previous tick; `{sceneName}` | tracker-derived |
+| `CurrentPreviewSceneChanged` | Scenes 4 | the tracker sees the preview scene name differ from the previous tick while studio mode is on; `{sceneName}`. Never fires on the first poll (baseline), and not when studio mode turns off (there is no preview scene to name) | tracker-derived |
 | `RecordStateChanged` | Outputs 64 | recording `active` flips; `{outputActive, outputState, outputPath}` | tracker-derived |
 | `StreamStateChanged` | Outputs 64 | streaming `active` flips; `{outputActive, outputState}` | tracker-derived |
 | `ReplayBufferStateChanged` | Outputs 64 | replay buffer `active` flips; `{outputActive, outputState}` | tracker-derived |
@@ -451,7 +461,8 @@ How the tracker works, and what that means for a client:
 
 - It runs on the shell's 33 ms poll; the first poll after the server starts (or after a reset)
   only records a baseline and emits nothing. Changes are detected against the previous poll.
-  Within one tick the order is scene, record, stream, replay buffer, virtual camera, studio mode.
+  Within one tick the order is program scene, preview scene, record, stream, replay buffer,
+  virtual camera, studio mode.
 - `mixer` and `outputs` are cached for 250 ms, so a derived event can lag the actual change by
   up to about 250 ms plus engine latency.
 - It reports changes made anywhere — the shell's own Scenes/Controls docks as well as remote
@@ -459,8 +470,9 @@ How the tracker works, and what that means for a client:
 - Events are queued per client (256 entries); a slow client **drops** events, it is not
   disconnected. Events emitted before a client identifies are discarded, so identify before
   changing anything.
-- `StudioModeStateChanged` is unreachable because `studio.enabled` is always false; do not wait
-  for it. There are no Transitions, SceneItems or SceneList events.
+- `StudioModeStateChanged` and `CurrentPreviewSceneChanged` are unreachable until the shell reports
+  studio mode on, because `studio.enabled` is always false; do not wait for them. There are no
+  Transitions, SceneItems or SceneList events.
 - If a client misses events (reconnect, overflow, app restart), re-read `GetSceneList`,
   `GetRecordStatus`, `GetStreamStatus` and `GetReplayBufferStatus`; there is no replay or
   sequence number.
@@ -608,6 +620,7 @@ every intent. The `//` lines are direction markers, not wire data.
   "requestStatus":{"result":true,"code":100},
   "responseData":{
     "currentProgramSceneName":"Main","currentPreviewSceneName":null,
+    "currentPreviewSceneIndex":null,
     "scenes":[
       {"sceneName":"BRB","sceneIndex":0,"sceneUuid":"ferrous-scene-1"},
       {"sceneName":"Main","sceneIndex":1,"sceneUuid":"ferrous-scene-0"}]}}}

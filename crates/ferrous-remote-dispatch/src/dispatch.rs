@@ -6,7 +6,7 @@ use ferrous_remote::{status, Reply};
 use serde_json::{json, Value};
 
 use crate::convert::{db_to_mul, mul_to_db, sane_mul};
-use crate::host::{Host, HostError, HostResult, Scene};
+use crate::host::{Host, HostError, HostResult, Scene, Studio};
 
 type Fail = (u16, String);
 
@@ -54,6 +54,14 @@ pub const REQUESTS: &[&str] = &[
 /// `ferrous_remote_ffi` refuses a `comment` longer than this many characters, which would leave the
 /// call pending until its 5 s budget ends.
 const MAX_COMMENT_CHARS: usize = 1024;
+
+/// The 506 answer for the three preview/transition requests. It names the state *and* what to do
+/// about it: a client cannot reach a preview scene until studio mode is on, so the only correct
+/// reaction is to wait for `StudioModeStateChanged` and retry. When studio mode lands
+/// (`docs/DESIGN-STUDIO-MODE.md`) these become 100s and the tests that pin this text change with
+/// them, deliberately.
+pub(crate) const STUDIO_OFF: &str = "studio mode is off: there is no preview scene yet; enable \
+     studio mode and wait for StudioModeStateChanged, then retry";
 
 static NULL: Value = Value::Null;
 
@@ -129,6 +137,18 @@ fn find_scene<'a>(scenes: &'a [Scene], name: &str) -> Option<&'a Scene> {
     scenes.iter().find(|s| s.name == name)
 }
 
+/// The preview scene's name and its index in the bottom-to-top `GetSceneList` array, or `None`.
+///
+/// `None` has three causes, all reported as null: studio mode is off (there is no preview scene),
+/// the host reports no preview while studio mode is on, or the preview name is not in the
+/// collection. The index is the same number the scene's own `sceneIndex` would be, so a client can
+/// look the scene up in `scenes[]` without scanning names.
+fn preview_scene<'a>(scenes: &[Scene], studio: &'a Studio) -> Option<(&'a str, usize)> {
+    let name = studio.preview.as_deref().filter(|_| studio.enabled)?;
+    let position = scenes.iter().position(|s| s.name == name)?;
+    Some((name, scenes.len() - 1 - position))
+}
+
 /// `HH:MM:SS` of whole seconds, as the egui shell's `fmt_duration`.
 fn timecode(elapsed_ms: u64) -> String {
     let s = elapsed_ms / 1000;
@@ -195,10 +215,11 @@ fn handle(rt: &str, d: &Value, host: &dyn Host) -> Reply {
                 })
                 .collect();
             let studio = host.studio();
-            let preview = if studio.enabled { studio.preview } else { None };
+            let preview = preview_scene(&scenes, &studio);
             Ok(json!({
                 "currentProgramSceneName": host.program_scene(),
-                "currentPreviewSceneName": preview,
+                "currentPreviewSceneName": preview.map(|(name, _)| name),
+                "currentPreviewSceneIndex": preview.map(|(_, index)| index),
                 "scenes": list,
             }))
         }
@@ -206,7 +227,17 @@ fn handle(rt: &str, d: &Value, host: &dyn Host) -> Reply {
             let name = host
                 .program_scene()
                 .ok_or_else(|| not_found("program scene"))?;
-            Ok(json!({ "sceneName": name, "currentProgramSceneName": name }))
+            // The preview fields are additive (OBS's response has only the program's): a client
+            // that parses them gets null/null until studio mode is on, not a missing key.
+            let studio = host.studio();
+            let scenes = host.scenes();
+            let preview = preview_scene(&scenes, &studio);
+            Ok(json!({
+                "sceneName": name,
+                "currentProgramSceneName": name,
+                "currentPreviewSceneName": preview.map(|(name, _)| name),
+                "currentPreviewSceneIndex": preview.map(|(_, index)| index),
+            }))
         }
         "SetCurrentProgramScene" => {
             let name = str_field(d, "sceneName")?;
@@ -217,7 +248,7 @@ fn handle(rt: &str, d: &Value, host: &dyn Host) -> Reply {
         "GetCurrentPreviewScene" | "SetCurrentPreviewScene" | "TriggerStudioModeTransition"
             if !host.studio().enabled =>
         {
-            Err((status::STUDIO_MODE_NOT_ACTIVE, "studio mode is off".into()))
+            Err((status::STUDIO_MODE_NOT_ACTIVE, STUDIO_OFF.into()))
         }
         "GetCurrentPreviewScene" => {
             let name = host
