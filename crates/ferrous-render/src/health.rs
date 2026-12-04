@@ -39,6 +39,8 @@ pub struct DeviceHealth {
     force_pending: AtomicBool,
     report: Mutex<Option<LossReport>>,
     taken: AtomicBool,
+    /// Errors that arrived after the loss was recorded and were logged instead of acted on.
+    suppressed: AtomicU64,
 }
 
 impl DeviceHealth {
@@ -49,7 +51,18 @@ impl DeviceHealth {
             force_pending: AtomicBool::new(false),
             report: Mutex::new(None),
             taken: AtomicBool::new(false),
+            suppressed: AtomicU64::new(0),
         })
+    }
+
+    /// Counts an error that arrived after the loss; returns how many there have been including this one.
+    pub fn note_suppressed(&self) -> u64 {
+        self.suppressed.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Errors seen (and ignored) after the loss was recorded.
+    pub fn suppressed(&self) -> u64 {
+        self.suppressed.load(Ordering::Relaxed)
     }
 
     /// A process-unique id, so a callback from a retired device is never mistaken for the new one's.
@@ -178,17 +191,114 @@ pub(crate) fn install(device: &wgpu::Device, lent: bool) -> Arc<DeviceHealth> {
     if !lent {
         let on_error = health.clone();
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-            let text = error.to_string();
-            if is_device_removal(&text) {
-                log::error!("GPU device removed: {text}");
-                on_error.record(LossKind::ErrorText, text);
-            } else {
-                log::error!("Handling wgpu errors as fatal by default");
-                panic!("wgpu error: {text}\n");
-            }
+            handle_uncaptured(&on_error, &error.to_string());
         }));
     }
     health
+}
+
+/// What the uncaptured-error handler decided for one error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorAction {
+    /// The text names a removed device and no loss was recorded yet: it is now.
+    Recorded,
+    /// A loss was already recorded, so this error is its consequence (a buffer or texture the dead
+    /// device destroyed, a submit it refused): counted and logged, nothing else.
+    Suppressed,
+    /// No loss is recorded and the text is not a removal: a real bug, fatal as wgpu's default.
+    Fatal,
+}
+
+/// The decision, without the side effects of logging or panicking, so it can be tested.
+///
+/// The loss check comes first and is the only thing that turns "destroyed" errors into noise: the same
+/// text with no loss recorded is still [`ErrorAction::Fatal`], so a use-after-destroy bug on a healthy
+/// device is not hidden.
+pub fn classify_uncaptured(health: &DeviceHealth, text: &str) -> ErrorAction {
+    if health.is_lost() {
+        health.note_suppressed();
+        ErrorAction::Suppressed
+    } else if is_device_removal(text) {
+        // `record` can lose a race with the lost callback on another thread; either way it is a loss.
+        health.record(LossKind::ErrorText, text);
+        ErrorAction::Recorded
+    } else {
+        ErrorAction::Fatal
+    }
+}
+
+/// The handler body: never panics once a loss is recorded.
+pub(crate) fn handle_uncaptured(health: &DeviceHealth, text: &str) {
+    match classify_uncaptured(health, text) {
+        ErrorAction::Recorded => log::error!("GPU device removed: {text}"),
+        ErrorAction::Suppressed => {
+            let n = health.suppressed();
+            // The first few, then rarely: a dead device can produce an error per call.
+            if n <= 3 || n.is_power_of_two() {
+                log::warn!("GPU error after the device was lost (#{n}, ignored): {text}");
+            }
+        }
+        ErrorAction::Fatal => {
+            log::error!("Handling wgpu errors as fatal by default");
+            panic!("wgpu error: {text}\n");
+        }
+    }
+}
+
+/// What the render loop asks of a device, so the guard below can be tested with a fake.
+///
+/// Stage 1 of M2 only needs the debug hook's destroy.
+pub trait DeviceOps {
+    /// Destroys the device on purpose and records the loss before returning.
+    fn force_loss(&self);
+}
+
+/// The render loop's per-frame view of device health: holds the loop once a loss is recorded, fires
+/// the debug hook, and hands out the one loss report.
+///
+/// Once [`LossGuard::is_held`] is true the loop must do no GPU work at all (no record, submit, map,
+/// unmap, poll or wait). That is the whole contract; stage 2 replaces "held" with "rebuilding".
+pub struct LossGuard {
+    health: Option<Arc<DeviceHealth>>,
+    force: Option<ForceLoss>,
+    frames: u64,
+}
+
+impl LossGuard {
+    pub fn new(health: Option<Arc<DeviceHealth>>, force: Option<ForceLoss>) -> Self {
+        Self {
+            health,
+            force,
+            frames: 0,
+        }
+    }
+
+    /// True once a loss is recorded. One atomic load; check it before any GPU work in the frame.
+    pub fn is_held(&self) -> bool {
+        self.health.as_ref().is_some_and(|h| h.is_lost())
+    }
+
+    /// Call once at the end of a frame that did GPU work. Counts it; when the debug hook says this is
+    /// the frame, destroys the device through `ops` (which records the loss before returning); then
+    /// returns the loss report the first time there is one. The caller publishes it before anything
+    /// else, then skips the rest of the frame.
+    pub fn end_frame(&mut self, ops: &impl DeviceOps) -> Option<LossReport> {
+        self.frames += 1;
+        if !self.is_held() && self.force.is_some_and(|f| f.fires_on(self.frames)) {
+            log::warn!(
+                "FERROUS_FORCE_DEVICE_LOSS: destroying the GPU device on frame {}",
+                self.frames
+            );
+            ops.force_loss();
+        }
+        self.take_report()
+    }
+
+    /// The loss report, the first time there is one. A loss that arrived between frames (a callback on
+    /// another thread) is reported from the held iteration through this.
+    pub fn take_report(&self) -> Option<LossReport> {
+        self.health.as_ref()?.take_new_report()
+    }
 }
 
 #[cfg(test)]
@@ -312,5 +422,147 @@ mod tests {
         assert_eq!(r.kind, LossKind::DeviceLost);
         assert!(r.detail.starts_with("Destroyed"), "{}", r.detail);
         assert!(r.forced);
+        // What the engine hit: the next call on the destroyed device. It must not panic.
+        let b = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview"),
+            size: 64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        b.unmap();
+        let _ = device.poll(wgpu::PollType::Poll);
+    }
+
+    const DESTROYED: &str =
+        "Validation Error\nCaused by:\n  In Buffer::buffer_unmap\n    Buffer with 'preview' label has been destroyed";
+
+    #[test]
+    fn a_destroyed_resource_error_after_a_recorded_loss_does_not_panic() {
+        let h = DeviceHealth::new();
+        assert!(h.record(LossKind::DeviceLost, "Destroyed: test"));
+        assert_eq!(classify_uncaptured(&h, DESTROYED), ErrorAction::Suppressed);
+        for _ in 0..10 {
+            handle_uncaptured(&h, DESTROYED); // would panic if it reached the fatal branch
+        }
+        assert_eq!(h.suppressed(), 11);
+        // the recorded loss is untouched
+        assert_eq!(h.report().unwrap().kind, LossKind::DeviceLost);
+    }
+
+    #[test]
+    fn the_same_error_without_a_loss_is_still_fatal() {
+        let h = DeviceHealth::new();
+        assert_eq!(classify_uncaptured(&h, DESTROYED), ErrorAction::Fatal);
+        assert!(!h.is_lost());
+        assert_eq!(h.suppressed(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "wgpu error")]
+    fn the_handler_still_panics_on_a_healthy_device() {
+        handle_uncaptured(&DeviceHealth::new(), DESTROYED);
+    }
+
+    #[test]
+    fn a_removal_error_is_recorded_once_and_later_errors_are_suppressed() {
+        let h = DeviceHealth::new();
+        assert_eq!(
+            classify_uncaptured(&h, "DXGI_ERROR_DEVICE_REMOVED"),
+            ErrorAction::Recorded
+        );
+        assert_eq!(
+            classify_uncaptured(&h, "DXGI_ERROR_DEVICE_REMOVED"),
+            ErrorAction::Suppressed
+        );
+        assert_eq!(h.report().unwrap().kind, LossKind::ErrorText);
+    }
+
+    /// A fake device that counts every call the "loop" makes on it.
+    struct Fake {
+        health: Arc<DeviceHealth>,
+        calls: std::cell::Cell<u32>,
+        destroys: std::cell::Cell<u32>,
+    }
+
+    impl Fake {
+        /// One frame of GPU work.
+        fn work(&self) {
+            self.calls.set(self.calls.get() + 1);
+        }
+    }
+
+    impl DeviceOps for Fake {
+        fn force_loss(&self) {
+            self.destroys.set(self.destroys.get() + 1);
+            self.health.expect_forced();
+            self.health
+                .record(LossKind::DeviceLost, "Destroyed: forced");
+        }
+    }
+
+    /// The loop shape the engine uses: gate at the top, work, then `end_frame`; on a report, publish
+    /// and skip the rest of the frame.
+    fn run(frames: u32, guard: &mut LossGuard, fake: &Fake) -> Vec<LossReport> {
+        let mut reports = Vec::new();
+        for _ in 0..frames {
+            if guard.is_held() {
+                reports.extend(guard.take_report());
+                continue;
+            }
+            fake.work();
+            if let Some(r) = guard.end_frame(fake) {
+                reports.push(r);
+                continue;
+            }
+        }
+        reports
+    }
+
+    #[test]
+    fn after_a_loss_the_loop_makes_no_device_calls() {
+        let health = DeviceHealth::new();
+        let fake = Fake {
+            health: health.clone(),
+            calls: Default::default(),
+            destroys: Default::default(),
+        };
+        let mut guard = LossGuard::new(Some(health), ForceLoss::parse("60"));
+        let reports = run(1000, &mut guard, &fake);
+        assert_eq!(fake.calls.get(), 60, "work on frames 1..=60 only");
+        assert_eq!(fake.destroys.get(), 1);
+        assert_eq!(reports.len(), 1, "exactly one report");
+        assert!(reports[0].forced);
+        assert!(!reports[0].detail.is_empty());
+        assert!(guard.is_held());
+    }
+
+    #[test]
+    fn a_loss_from_a_callback_holds_the_loop_on_the_next_frame() {
+        let health = DeviceHealth::new();
+        let fake = Fake {
+            health: health.clone(),
+            calls: Default::default(),
+            destroys: Default::default(),
+        };
+        let mut guard = LossGuard::new(Some(health.clone()), None);
+        let mut reports = run(10, &mut guard, &fake);
+        health.record(LossKind::DeviceLost, "Unknown: driver reset"); // another thread, between frames
+        reports.extend(run(10, &mut guard, &fake));
+        assert_eq!(fake.calls.get(), 10, "no work after the loss");
+        assert_eq!(fake.destroys.get(), 0);
+        assert_eq!(reports.len(), 1, "reported from the held iteration, once");
+        assert!(!reports[0].forced);
+    }
+
+    #[test]
+    fn a_cpu_renderer_has_nothing_to_lose() {
+        let mut guard = LossGuard::new(None, ForceLoss::parse("1"));
+        assert!(!guard.is_held());
+        struct Never;
+        impl DeviceOps for Never {
+            fn force_loss(&self) {}
+        }
+        assert!(guard.end_frame(&Never).is_none());
+        assert!(!guard.is_held());
     }
 }

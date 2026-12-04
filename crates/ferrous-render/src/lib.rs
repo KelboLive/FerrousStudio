@@ -22,7 +22,10 @@ pub use gpu::{
     share_window_device, EncoderAttachment, EncoderGroupKey, EncoderGroupOptions,
     EncoderSlotFormat, GpuCompositor, PipelineCounters,
 };
-pub use health::{is_device_removal, DeviceHealth, ForceLoss, LossKind, LossReport};
+pub use health::{
+    classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
+    LossGuard, LossKind, LossReport,
+};
 pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime};
 pub use wgpu;
 
@@ -136,6 +139,12 @@ fn baked_layers<'a>(layers: &[Layer<'a>], baked: &'a [Option<VideoFrame>]) -> Ve
 pub enum Backend {
     Cpu(Compositor),
     Gpu(Box<GpuCompositor>),
+}
+
+impl DeviceOps for Renderer {
+    fn force_loss(&self) {
+        self.force_device_loss();
+    }
 }
 
 impl Renderer {

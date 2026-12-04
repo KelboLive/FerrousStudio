@@ -2874,6 +2874,13 @@ impl GpuCompositor {
     pub fn force_device_loss(&self) {
         self.health.expect_forced();
         self.device.destroy();
+        // wgpu fires the lost callback for `destroy()`, but not necessarily before this returns. The
+        // loop must see the loss before it makes another device call, so record it here too (the first
+        // record wins, so a callback that already ran is not overwritten).
+        self.health.record(
+            crate::health::LossKind::DeviceLost,
+            "Destroyed: forced by FERROUS_FORCE_DEVICE_LOSS",
+        );
     }
 
     pub fn size(&self) -> (u32, u32) {

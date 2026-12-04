@@ -3205,9 +3205,10 @@ fn render_loop(
     ferrous_output::set_gpu_nv12(on_gpu);
     // M2 stage 1: the GPU device's loss record, read once per frame (one atomic load), and the debug
     // hook that destroys the device on a chosen frame (debug builds only; see `ForceLoss`).
-    let device_health = compositor.device_health();
-    let force_loss = ferrous_render::ForceLoss::from_env();
-    let mut rendered_frames = 0u64;
+    let mut loss_guard = ferrous_render::LossGuard::new(
+        compositor.device_health(),
+        ferrous_render::ForceLoss::from_env(),
+    );
     compositor.set_nv12(on_gpu);
     // Read GPU results a frame late instead of waiting for them (always: waiting only adds stalls).
     let pipelined_readback = on_gpu;
@@ -3306,6 +3307,29 @@ fn render_loop(
     let mut applied_shared: Option<SharedPreviewConfig> = None;
 
     while !shared.stop.load(Ordering::Relaxed) {
+        // A lost GPU device: no GPU work of any kind from here on (no record, submit, map, unmap, poll
+        // or wait; the first call on a dead device is what used to panic). The loss is published before
+        // anything else, and the loop only keeps its clock and the status alive until stage 2 rebuilds.
+        if loss_guard.is_held() {
+            if let Some(report) = loss_guard.take_report() {
+                publish_device_loss(&shared, report);
+            }
+            let now = Instant::now();
+            if next > now {
+                thread::sleep(next - now);
+            } else {
+                next = now;
+            }
+            next += period;
+            // `fps` counts loop ticks here: nothing is rendered or published while the device is lost.
+            fps_window.1 += 1;
+            if fps_window.0.elapsed() >= Duration::from_secs(1) {
+                shared.status.lock().fps =
+                    fps_window.1 as f32 / fps_window.0.elapsed().as_secs_f32();
+                fps_window = (Instant::now(), 0);
+            }
+            continue;
+        }
         // GPU pass timestamps are collected only while a stats consumer wants them (P1-4). The
         // engine flag is one atomic load per frame; the compositor is toggled only when it changes
         // and does no query resolve/copy/map at all while off.
@@ -4468,32 +4492,12 @@ fn render_loop(
                 let _ = shared.events.try_send(EngineEvent::Error(msg.into()));
             }
         }
-        rendered_frames += 1;
-        if force_loss.is_some_and(|f| f.fires_on(rendered_frames)) {
-            log::warn!(
-                "FERROUS_FORCE_DEVICE_LOSS: destroying the GPU device on frame {rendered_frames}"
-            );
-            compositor.force_device_loss();
-        }
-        if let Some(report) = device_health.as_ref().and_then(|h| h.take_new_report()) {
-            log::error!("GPU device lost ({:?}): {}", report.kind, report.detail);
-            let msg = if report.forced {
-                format!(
-                    "Test: the GPU device was destroyed on purpose (FERROUS_FORCE_DEVICE_LOSS). {}",
-                    report.detail
-                )
-            } else {
-                format!(
-                    "The GPU device was lost ({}). Ferrous Studio does not rebuild the GPU yet: restart it, and update your graphics driver if this repeats.",
-                    report.detail
-                )
-            };
-            {
-                let mut st = shared.status.lock();
-                st.gpu_device_lost = true;
-                st.gpu_loss_reason = Some(report.detail);
-            }
-            let _ = shared.events.try_send(EngineEvent::Error(msg));
+        // M2 stage 1: count the frame, fire the debug hook (which records the loss before it returns)
+        // and publish any loss before another device call. On a loss the rest of this frame is skipped;
+        // the next iteration is held at the top of the loop.
+        if let Some(report) = loss_guard.end_frame(&compositor) {
+            publish_device_loss(&shared, report);
+            continue;
         }
         fps_window.1 += 1;
         if fps_window.0.elapsed() >= Duration::from_secs(1) {
@@ -4511,6 +4515,28 @@ fn render_loop(
             fps_window = (Instant::now(), 0);
         }
     }
+}
+
+/// Records a GPU device loss in the status and raises the one event for it. Touches no GPU state.
+fn publish_device_loss(shared: &Shared, report: ferrous_render::LossReport) {
+    log::error!("GPU device lost ({:?}): {}", report.kind, report.detail);
+    let msg = if report.forced {
+        format!(
+            "Test: the GPU device was destroyed on purpose (FERROUS_FORCE_DEVICE_LOSS). {}",
+            report.detail
+        )
+    } else {
+        format!(
+            "The GPU device was lost ({}). Ferrous Studio does not rebuild the GPU yet: restart it, and update your graphics driver if this repeats.",
+            report.detail
+        )
+    };
+    {
+        let mut st = shared.status.lock();
+        st.gpu_device_lost = true;
+        st.gpu_loss_reason = Some(report.detail);
+    }
+    let _ = shared.events.try_send(EngineEvent::Error(msg));
 }
 
 struct ActiveLink {
