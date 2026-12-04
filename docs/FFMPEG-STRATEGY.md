@@ -37,8 +37,8 @@ packaged app finds it at the last step and records. A clean machine has no last 
 **Why the script stages none of it.** `package-qt.ps1` stages exactly what `windeployqt` does not
 know about (`docs/QT-PACKAGING.md:54-73`); FFmpeg was left as an owner decision
 (`docs/BETA-RELEASE.md:118-119, 457-459`), and the tree records no further rationale. The three costs
-that decision trades are measurable: **size** (+165.0 MiB staged, zip 98.5 → 168.3 MB, installer
-61.2 → 106.6 MB), **licence** (redistributing a GPLv3 binary: licence text, source offer, notices
+that decision trades are measurable: **size** (+165.0 MiB staged, zip 98.5 to 161.5 MB, installer
+61.2 to 114.2 MB, both actual from the first packaged build on 2026-12-04), **licence** (redistributing a GPLv3 binary: licence text, source offer, notices
 entry — `THIRD-PARTY-NOTICES.md` has no FFmpeg section today), and **support** (two FFmpeg builds in
 the field once a user can override the bundled one).
 
@@ -62,7 +62,7 @@ source URLs.
 
 | | **A. Bundle** `ffmpeg.exe` | **B. Require / link** an installed FFmpeg | **C. First-run blocked download** |
 |---|---|---|---|
-| Payload delta | +165.0 MiB staged (204.9 → 369.9 MiB); zip 98.5 → **168.3 MB** (measured: existing zip + a `CompressionLevel.Optimal` entry for the same binary = 69.8 MB); installer 61.2 → **≈106.6 MB** (proxy: +45.4 MB LZMA2) | 0 | 0 in the payload; ≈66.6 MiB deflate for the binary alone. The upstream zip (also holds ffprobe/ffplay) is **not measured** |
+| Payload delta | +165.0 MiB staged (204.9 to 369.9 MiB); zip 98.5 to **161.5 MB actual** (predicted 168.3 from a 69.8 MB deflate entry); installer 61.2 to **114.2 MB actual** (predicted 106.6 from a 45.4 MB LZMA2 proxy) | 0 | 0 in the payload; about 66.6 MiB deflate for the binary alone. The upstream zip (also holds ffprobe/ffplay) is **not measured** |
 | Licence | We **redistribute** a GPLv3 binary. Nothing links it — the engine runs it as a child process and writes frames into its stdin — so the duties are about conveying the binary, not about Ferrous's own licence. Ferrous is already GPL-3.0-or-later, so there is no conflict (and even a combined work would be compatible). Duties: ship `LICENSE.txt`, keep the source offer (`FFMPEG_SOURCE.md`, GPLv3 §6), add an FFmpeg section to `THIRD-PARTY-NOTICES.md`. The GPL build is effectively forced: an LGPL build cannot include `libx264`, which the app requires and defaults to, so it would need a code change first | None for us — the user obtains and installs it | We do not redistribute, but we select and hash-verify it and cause a new outbound connection: the consent dialog must link the licence and source, and `PRIVACY.md` must list it. `PRIVACY.md` is not in the Qt payload today |
 | First run | Nothing to do; works offline; record/stream succeed immediately | First record/stream fails exactly as today; recovery is manual | Blocking consent + download before the first record; offline, proxy or captive portal means no recording at all |
 | Support burden | Lowest after packaging: one pinned build, one version to triage | Highest: "recording doesn't work" is usually "no FFmpeg", and the user's build may lack x264/aac/NVENC or drift after an update | High: downloader, retry/resume UI, proxy/offline messaging, a hash bump per release, and a second storage location (see below) |

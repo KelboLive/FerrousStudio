@@ -156,7 +156,7 @@ performance claim in the release note needs a clean run here (or the measured be
   clean machine has no fallback.
 - The payload now ships **`ffmpeg.exe`** beside `ferrous_qt.exe` (option A accepted 2026-12-04;
   [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md)). The binary is 165.0 MiB; the staged payload is
-  369.9 MiB, the zip 168.3 MB (from 98.5 MB) and the installer 106.6 MB (from 61.2 MB).
+369.9 MiB, the zip 161.5 MB (from 98.5 MB) and the installer 114.2 MB (from 61.2 MB), all measured from the first packaged build.
   `ffprobe.exe` is not shipped. **Still open and not fixed:** pre-flight never runs at launch and
   Start is not gated, so a missing or quarantined binary is discovered only after Record or Stream
   is pressed. Say so before the RC, not after.
@@ -590,7 +590,7 @@ the two disagree, fix both in the same commit. A report that matches a fixed row
 4. **FFmpeg — decided; one open sub-choice.** The owner accepted option A on 2026-12-04: bundle
    the pinned `ffmpeg.exe` from [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md). Packaging, the installer
    guard, the licence staging and the parity check implement it; the binary is 165.0 MiB, the zip
-   98.5 → 168.3 MB and the installer 61.2 → 106.6 MB. **The gap is separate and still open:**
+98.5 to 161.5 MB and the installer 61.2 to 114.2 MB (actual). **The gap is separate and still open:**
    pre-flight never runs at launch and Start is not gated, so a missing or quarantined binary
    surfaces only after Record or Stream is pressed (`FFMPEG-STRATEGY.md` §4). That is a code change,
    not a packaging decision, and it is not fixed here. Open sub-choice: sign the third-party binary
