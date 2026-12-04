@@ -223,3 +223,100 @@ A skip is not a pass. If the matrix reports a source unavailable, the release no
 - **Pointer injection is synthetic.** It uses relative `SendInput`, not a physical mouse; some protected/elevated apps ignore it. If the cursor does not move, the script stops and prints the manual steps.
 - **A debug build does not write `ferrous-studio.log`.** Use a release build, or `-RedirectStderr` with the matrix. Never redirect stderr over a release build's own log.
 - **A/V delta is a duration check, not a lip-sync check.** For perceptual sync, play the file at a known marker and confirm the tone/visual alignment; the soak's generated 440 Hz tone is there for that follow-up.
+## Beta hardware validation day (Qt shell)
+
+One session at the PC; none of this can be automated. Run it against the **packaged** build
+(`tools/package-qt.ps1`) and record the exe SHA-256 with the results.
+
+### Before you start
+
+- Note: commit, exe SHA-256, CPU/GPU/driver, Windows build, display modes (SDR/HDR, Hz, DPI),
+  audio devices, and any injector running (Discord, Steam, RTSS) — overlays change capture cost.
+- Evidence flags per block: `FERROUS_STARTUP_LOG=1` for launch, `FERROUS_PERF_LOG=1` and
+  `FERROUS_GPU_STATS=1` for active measurements, `FERROUS_CAPTURE_STATS=1` for capture. Do not
+  leave all of them on for benchmark runs.
+- Keep the temp config and logs; see *Evidence* below.
+
+### 1. Launch and idle (10 min)
+
+`pwsh -File tools/gpu-probe.ps1 -Launch`, then leave the shell idle with the preview on.
+
+- Startup marks inside `docs/STARTUP-UI-BUDGET.md`; no `ERROR` in the log.
+- Idle redraws and GPU use inside the budget; the Stats dock, when open, shows a live sample.
+- Pass: budgets met; idle returns after the pointer stops.
+
+### 2. Preview and layout (5 min)
+
+Move and resize every dock, float and re-dock Preview, split and tab groups, switch scenes,
+drag sources, open the browser and VST3 docks.
+
+- Preview stays near 60 fps; no airspace glitches when a menu/popup opens over a native child
+  window; zero QML warnings in the log.
+- Pass: no stall over 100 ms, no lost preview after a floating/docked change.
+
+### 3. Stream + record in-game (10 min)
+
+Stream to a private ingest (or a local RTMP sink), record to disk, play the game in borderless
+fullscreen.
+
+- Stats: one encoder group, two sessions when profiles differ, zero encoder drops.
+- Recording plays end to end; A/V delta within the soak threshold.
+- Pass: 60 fps for both outputs; no unexplained `skipped_frames`.
+
+### 4. Capture paths
+
+Exercise, one at a time: WGC window, WGC display, DXGI display, then alt-tab to a minimized game.
+
+- Record for each: does the source recover, and how long; does the placeholder appear.
+- Pass: recovery within 5 s and the output keeps advancing; a failure is written down with the
+  path used, not just "black screen".
+
+### 5. Display and DPI changes
+
+Toggle SDR↔HDR on the monitor while previewing; switch 144→240 Hz; set 150 % DPI and move the
+window between monitors.
+
+- Pass: no crash or hang; preview recovers or the limitation is recorded. HDR output is out of
+  scope and stays a finding, not a regression.
+
+### 6. Sleep/wake and device loss
+
+Sleep 30 s mid-preview, wake; unplug and replug the display; if comfortable, disable/enable the
+GPU in Device Manager.
+
+- M2 (device-loss rebuild) is **not implemented**: a GPU reset is expected to require a restart.
+  Record exactly what happens — freeze, slate, error dialog, recovery after restart — so M2 has a
+  baseline. No crash or hang is acceptable.
+
+### 7. Plugin host kill (M1)
+
+With a plugin source in the scene, kill `ferrous-obs-host.exe` during record+stream.
+
+- Pass: last frame holds up to 5 s, a new host starts within 5 s, stream and recording keep
+  advancing, the event log shows the attempt, no orphan host processes remain.
+
+### 8. Soak (30 min)
+
+`pwsh -File tools/soak-av.ps1 -Seconds 1800 ...` with preview open, streaming and recording.
+
+- Pass: frames written equals frames expected, `|A/V delta| < 0.5 s`, VRAM and process memory flat,
+  GPU stable, no encoder drops beyond the documented backpressure.
+
+### Evidence to send
+
+1. Diagnostics bundle from Help → *Save diagnostics…* (it contains the redacted settings, log tail
+   and versions; never the stream key).
+2. The soak report/summary and capture CSV from `%TEMP%`, the exe SHA-256, and screenshots of any
+   failure.
+3. A line per block: pass, or what failed with the exact source/path used. **A skip is not a pass.**
+
+### Known limits to record rather than fix on the day
+
+- **M2 device loss** is not implemented; GPU reset recovery is a restart.
+- **HDR / 10-bit** is out of scope pending a product decision.
+- **KDDW**: no tab reordering (QML `moveTabTo` is a no-op) and no side bars (crash); the shell
+  validates and rolls back layout restores.
+- **Exclusive fullscreen** may show a short black frame on WGC switch; DXGI is the documented
+  fallback.
+- **Mixed DPI** with native child windows (browser, VST3 editor) is the highest-risk visual case;
+  screenshot it if anything clips.
