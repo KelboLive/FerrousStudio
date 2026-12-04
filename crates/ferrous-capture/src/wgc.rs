@@ -19,6 +19,7 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::System::DispatcherQueueController;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, RoInitialize, RoUninitialize,
@@ -925,6 +926,32 @@ fn setup_session(
     })
 }
 
+/// Keeps the process MTA alive for as long as the process runs.
+///
+/// WinRT needs a live multithreaded apartment, not just an initialised thread: the `windows` crate
+/// caches activation factories in process-wide statics (WGC's feature probes go through
+/// `ApiInformation::IsPropertyPresent`, whose static factory comes from `WinTypes.dll`). Those
+/// cached factories belong to the MTA, and `WinTypes.dll` is unloaded when the last thread leaves
+/// it. A capture thread's balanced `RoUninitialize` was therefore enough to unload the DLL and
+/// leave the cached factory pointing at an unmapped vtable: the *next* capture (a restarted source,
+/// or a second engine in the same process) called through it and took an access violation at
+/// `is_cursor_settings_supported`.
+///
+/// One usage cookie per process, deliberately never decremented (the process exit releases it)
+/// keeps the apartment, and with it the factories the `windows` crate has already cached, alive
+/// across every capture thread. A capture thread still calls `RoInitialize`/`RoUninitialize` for
+/// its own balance; this only stops the *apartment* from dying with it.
+fn keep_mta_alive() {
+    static MTA: std::sync::Once = std::sync::Once::new();
+    MTA.call_once(|| {
+        // SAFETY: a plain process-wide COM usage count. The cookie is intentionally dropped: the
+        // count must stay raised for the life of the process.
+        if let Err(e) = unsafe { CoIncrementMTAUsage() } {
+            log::warn!("WinRT: could not keep the MTA alive: {e}");
+        }
+    });
+}
+
 fn capture_thread(
     item: CaptureSource,
     shared: Shared,
@@ -933,6 +960,9 @@ fn capture_thread(
     ready: std::sync::mpsc::SyncSender<Result<u32, String>>,
     stop: Arc<AtomicBool>,
 ) {
+    // Before the apartment is entered: the process-wide factories already cached by the `windows`
+    // crate must survive this thread leaving again (see [`keep_mta_alive`]).
+    keep_mta_alive();
     // SAFETY: initialises the WinRT apartment for this thread; uninitialised at the end. S_FALSE
     // means the apartment was already initialised (still usable).
     let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
@@ -942,8 +972,8 @@ fn capture_thread(
             return;
         }
     }
-    let mut session = match setup_session(item, &shared, refresh_hz, capture_cursor) {
-        Ok(s) => s,
+    let (thread_id, mut session) = match setup_session(item, &shared, refresh_hz, capture_cursor) {
+        Ok(s) => (s.thread_id, s),
         Err(e) => {
             let _ = ready.send(Err(format!("{e:#}")));
             // SAFETY: balances the successful RoInitialize above.
@@ -951,7 +981,6 @@ fn capture_thread(
             return;
         }
     };
-    let thread_id = session.thread_id;
     // Force the thread's message queue to exist before the caller can post WM_QUIT.
     // SAFETY: a plain peek; the queue is created for this thread as a side effect.
     unsafe {
@@ -960,6 +989,10 @@ fn capture_thread(
     }
     if ready.send(Ok(thread_id)).is_err() {
         session.close();
+        // Release the WinRT session objects while the thread's apartment is still initialised
+        // (their releases must not outlive `RoUninitialize`).
+        drop(session);
+        // SAFETY: balances RoInitialize above.
         unsafe { RoUninitialize() };
         return;
     }
@@ -980,6 +1013,9 @@ fn capture_thread(
         }
     }
     session.close();
+    // Release the capture pool, session, item and dispatcher controller while this thread's
+    // apartment is still initialised. `RoUninitialize` must be the last WinRT call on the thread.
+    drop(session);
     shared.alive.store(false, Ordering::Relaxed);
     // SAFETY: balances RoInitialize above.
     unsafe { RoUninitialize() };
@@ -1752,6 +1788,33 @@ mod tests {
         assert_eq!(frame_gap(60, 30), secs(30));
         assert_eq!(frame_gap(0, 144), secs(144));
         assert_eq!(frame_gap(0, 0), std::time::Duration::ZERO);
+    }
+
+    /// Regression: a capture thread leaving the MTA must not invalidate the activation factories
+    /// the `windows` crate caches process-wide. Without [`keep_mta_alive`], the first probe below
+    /// unloads `WinTypes.dll` (where the cached `ApiInformation` factory's vtable lives) when it
+    /// calls `RoUninitialize`; the second probe then calls into the unloaded DLL (0xC0000005).
+    #[test]
+    fn the_api_information_factory_survives_capture_threads_leaving_the_mta() {
+        fn capture_like_probe() -> bool {
+            keep_mta_alive();
+            // SAFETY: initialises this thread's apartment; balanced below, exactly as
+            // `capture_thread` does. S_FALSE (already initialised) is not a failure.
+            let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            if let Err(e) = &initialized {
+                assert_eq!(e.code(), HRESULT(1), "RoInitialize failed: {e}");
+            }
+            let supported = GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false);
+            // SAFETY: balances the RoInitialize above.
+            unsafe { RoUninitialize() };
+            supported
+        }
+        let first = capture_like_probe();
+        let second = capture_like_probe();
+        assert_eq!(
+            first, second,
+            "the feature probe must use the same cached factory on both capture threads"
+        );
     }
 
     /// The rate the OS delivers for `interval` on `refresh_hz`: delivery lands on refresh
