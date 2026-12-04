@@ -30,6 +30,7 @@ members = [
     "crates/ferrous-templates-ffi",
     "crates/ferrous-streamservices-ffi",
     "crates/ferrous-vertical-ffi",
+    "crates/ferrous-loudness-ffi",
     "crates/ferrous-link",
     "crates/ferrous-matte",
     "crates/ferrous-sysmon",

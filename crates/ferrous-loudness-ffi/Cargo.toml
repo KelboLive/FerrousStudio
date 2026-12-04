@@ -1,0 +1,20 @@
+[package]
+name = "ferrous-loudness-ffi"
+description = "EBU R128 / ITU-R BS.1770-4 loudness analysis and gain advice (C ABI; pure DSP on caller PCM, no devices, no files, no clock)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_loudness_ffi"
+# cdylib: the Qt shell loads ferrous_loudness_ffi.dll. staticlib/rlib keep the crate linkable from
+# Rust tests and from a future fully static shell.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# Pure DSP: the filters, the gating and the oversampling are implemented in this crate so every
+# number can be audited. No DSP crate.
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
