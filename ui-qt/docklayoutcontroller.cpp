@@ -32,11 +32,11 @@
 namespace {
 
 constexpr const char *kSchema = "ferrous.dock-layout";
-// v9: the Multiview panel (`multiview`) joins the workspace as a closed tab in
-// the bottom-right group; the manifest is now fifteen ids. A v8 (or older) file
+// v10: the Vertical canvas editor (`vertical`) joins the workspace as a closed
+// tab beside Multiview; the manifest is now sixteen ids. A v9 (or older) file
 // cannot name the new dock, so it is refused before LayoutSaver sees it and the
 // default layout wins.
-constexpr int kSchemaVersion = 9;
+constexpr int kSchemaVersion = 10;
 constexpr const char *kMainWindowName = "FerrousMain";
 
 QString kddwVersion()
@@ -76,6 +76,8 @@ QString dockTitle(const QString &name)
         return QStringLiteral("Filters");
     if (name == QStringLiteral("multiview"))
         return QStringLiteral("Multiview");
+    if (name == QStringLiteral("vertical"))
+        return QStringLiteral("Vertical");
     return name;
 }
 
@@ -109,7 +111,7 @@ QStringList DockLayoutController::panelNames()
              QStringLiteral("browser"), QStringLiteral("soundboard"),
              QStringLiteral("tiktok"), QStringLiteral("tiktok-chat"),
              QStringLiteral("vst3"), QStringLiteral("filters"),
-             QStringLiteral("multiview") };
+             QStringLiteral("multiview"), QStringLiteral("vertical") };
 }
 
 QString DockLayoutController::panelTitle(const QString &name)
@@ -331,10 +333,10 @@ bool DockLayoutController::validateEnvelope(const QJsonObject &envelope, QString
             return false;
     }
 
-    // The Ferrous manifest is canonical: all fourteen panels must be present and
+    // The Ferrous manifest is canonical: all sixteen panels must be present and
     // uniquely described. Closed-by-default docks (Browser, Soundboard, TikTok
-    // LIVE, TikTok LIVE Chat) still appear with `open: false`; that is the
-    // closed-dock entry for this schema.
+    // LIVE, TikTok LIVE Chat, Multiview, Vertical) still appear with
+    // `open: false`; that is the closed-dock entry for this schema.
     const QJsonArray panels = envelope.value("workspace").toObject().value("panels").toArray();
     if (panels.size() != manifest.size())
         return fail(QStringLiteral("workspace manifest has %1 panels, expected %2")

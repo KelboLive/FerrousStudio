@@ -9,12 +9,12 @@
     repeatable: build ui-qt with the documented CMake/Ninja setup, run
     windeployqt, stage the pieces windeployqt does not know about (KDDockWidgets
     runtime + QML module, ferrous_ffi.dll, the TikTok, VST3, auto-tune,
-    config, OBS import, pre-flight, diagnostics and multiview FFI DLLs, licences,
+    config, OBS import, pre-flight, diagnostics, multiview and vertical FFI DLLs, licences,
     notices), launch the staged exe from a temporary
     clean profile, and only then zip the result.
 
     The Rust FFI DLLs are not built here. Run
-    `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi -p ferrous-filters-ffi -p ferrous-multiview-ffi -p ferrous-hotkeys-ffi`
+    `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi -p ferrous-filters-ffi -p ferrous-multiview-ffi -p ferrous-vertical-ffi -p ferrous-hotkeys-ffi`
     (or use -SkipBuild with an existing ui-qt build) before packaging.
 
 .PARAMETER BuildDir
@@ -504,6 +504,7 @@ function Invoke-StagedLaunchCheck {
     $diagnosticsFfi = Join-Path $StagingDir 'ferrous_diagnostics_ffi.dll'
     $filtersFfi = Join-Path $StagingDir 'ferrous_filters_ffi.dll'
     $multiviewFfi = Join-Path $StagingDir 'ferrous_multiview_ffi.dll'
+    $verticalFfi = Join-Path $StagingDir 'ferrous_vertical_ffi.dll'
 $hotkeysFfi = Join-Path $StagingDir 'ferrous_hotkeys_ffi.dll'
     $webViewLoader = Join-Path $StagingDir 'WebView2Loader.dll'
     $kddwDll = Join-Path $StagingDir 'kddockwidgets-qt62.dll'
@@ -514,7 +515,8 @@ $hotkeysFfi = Join-Path $StagingDir 'ferrous_hotkeys_ffi.dll'
         'FERROUS_VST3_DLL', 'FERROUS_VST3_PATHS', 'FERROUS_AUTOTUNE_DLL',
         'FERROUS_CONFIG_DLL', 'FERROUS_CONFIG_DIR',
         'FERROUS_OBSIMPORT_DLL', 'FERROUS_PREFLIGHT_DLL', 'FERROUS_DIAGNOSTICS_DLL',
-        'FERROUS_FILTERS_DLL', 'FERROUS_MULTIVIEW_DLL', 'FERROUS_HOTKEYS_DLL',
+        'FERROUS_FILTERS_DLL', 'FERROUS_MULTIVIEW_DLL', 'FERROUS_VERTICAL_DLL',
+        'FERROUS_HOTKEYS_DLL',
         'QT_ASSUME_STDERR_HAS_CONSOLE', 'QML_IMPORT_TRACE',
         'QML_IMPORT_PATH', 'QML2_IMPORT_PATH'
     )
@@ -707,6 +709,16 @@ $hotkeysFfi = Join-Path $StagingDir 'ferrous_hotkeys_ffi.dll'
                 "$($hotkeysModule.FileName) (expected $hotkeysFfi)")
         }
 
+        $verticalModule = $modules | Where-Object { $_.ModuleName -ieq 'ferrous_vertical_ffi.dll' } | Select-Object -First 1
+        if (-not $verticalModule) {
+            throw 'ferrous_vertical_ffi.dll was not loaded by the staged process.'
+        }
+        if (-not [string]::Equals([IO.Path]::GetFullPath($verticalModule.FileName),
+                [IO.Path]::GetFullPath($verticalFfi), [StringComparison]::OrdinalIgnoreCase)) {
+            throw ("ferrous_vertical_ffi.dll loaded from the wrong location: " +
+                "$($verticalModule.FileName) (expected $verticalFfi)")
+        }
+
         $webViewModule = $modules | Where-Object { $_.ModuleName -ieq 'WebView2Loader.dll' } | Select-Object -First 1
         if (-not $webViewModule) {
             throw 'WebView2Loader.dll was not loaded by the staged process.'
@@ -771,6 +783,9 @@ $hotkeysFfi = Join-Path $StagingDir 'ferrous_hotkeys_ffi.dll'
         if ($log -notmatch [regex]::Escape($hotkeysFfi)) {
             throw "Qt log does not reference the staged ferrous_hotkeys_ffi.dll: $hotkeysFfi"
         }
+        if ($log -notmatch [regex]::Escape($verticalFfi)) {
+            throw "Qt log does not reference the staged ferrous_vertical_ffi.dll: $verticalFfi"
+        }
 
         # This dev build's executable still contains the compile-time
         # KDDW_QML_IMPORT_DIR fallback. Record which qmldir actually won so the
@@ -801,6 +816,7 @@ $hotkeysFfi = Join-Path $StagingDir 'ferrous_hotkeys_ffi.dll'
             "ferrous_filters_ffi.dll=$($filtersModule.FileName)",
             "ferrous_multiview_ffi.dll=$($multiviewModule.FileName)",
             "ferrous_hotkeys_ffi.dll=$($hotkeysModule.FileName)",
+            "ferrous_vertical_ffi.dll=$($verticalModule.FileName)",
             "WebView2Loader.dll=$($webViewModule.FileName)",
             "kddw_qml_qmldir=$kddwQmlFrom",
             "staging=$StagingDir",
@@ -903,8 +919,10 @@ Assert-PathExists $diagnosticsFfiDll 'ferrous_diagnostics_ffi.dll (run cargo bui
 $filtersFfiDll = Join-Path $RepoRoot 'target\release\ferrous_filters_ffi.dll'
 Assert-PathExists $filtersFfiDll 'ferrous_filters_ffi.dll (run cargo build --release -p ferrous-filters-ffi)'
 $multiviewFfiDll = Join-Path $RepoRoot 'target\release\ferrous_multiview_ffi.dll'
+$verticalFfiDll = Join-Path $RepoRoot 'target\release\ferrous_vertical_ffi.dll'
 $hotkeysFfiDll = Join-Path $RepoRoot 'target\release\ferrous_hotkeys_ffi.dll'
 Assert-PathExists $multiviewFfiDll 'ferrous_multiview_ffi.dll (run cargo build --release -p ferrous-multiview-ffi)'
+Assert-PathExists $verticalFfiDll 'ferrous_vertical_ffi.dll (run cargo build --release -p ferrous-vertical-ffi)'
 Assert-PathExists $hotkeysFfiDll 'ferrous_hotkeys_ffi.dll (run cargo build --release -p ferrous-hotkeys-ffi)'
 # WebView2Loader is a load-time import of ferrous_qt.exe. CMake copies it into
 # the build directory; windeployqt does not know about it, so stage it here.
@@ -997,6 +1015,9 @@ Copy-Item -LiteralPath $filtersFfiDll -Destination (Join-Path $Staging 'ferrous_
 # Staged for the Multiview panel. The bridge loads it at startup, so the
 # packaged-process assertion sees it even though the dock is closed by default.
 Copy-Item -LiteralPath $multiviewFfiDll -Destination (Join-Path $Staging 'ferrous_multiview_ffi.dll') -Force
+# Staged for the Vertical canvas editor. The bridge loads it at startup, so the
+# packaged-process assertion sees it even though the dock is closed by default.
+Copy-Item -LiteralPath $verticalFfiDll -Destination (Join-Path $Staging 'ferrous_vertical_ffi.dll') -Force
 # Staged for global hotkeys; the bridge loads it at startup and registers defaults.
 Copy-Item -LiteralPath $hotkeysFfiDll -Destination (Join-Path $Staging 'ferrous_hotkeys_ffi.dll') -Force
 Copy-Item -LiteralPath $webView2Loader -Destination (Join-Path $Staging 'WebView2Loader.dll') -Force
@@ -1035,6 +1056,7 @@ Assert-StagedFile $Staging 'ferrous_preflight_ffi.dll' 'ferrous_preflight_ffi.dl
 Assert-StagedFile $Staging 'ferrous_diagnostics_ffi.dll' 'ferrous_diagnostics_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_filters_ffi.dll' 'ferrous_filters_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_multiview_ffi.dll' 'ferrous_multiview_ffi.dll'
+Assert-StagedFile $Staging 'ferrous_vertical_ffi.dll' 'ferrous_vertical_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_hotkeys_ffi.dll' 'ferrous_hotkeys_ffi.dll'
 Assert-StagedFile $Staging 'WebView2Loader.dll' 'WebView2Loader.dll'
 Assert-StagedFile $Staging 'kddockwidgets-qt62.dll' 'kddockwidgets-qt62.dll'

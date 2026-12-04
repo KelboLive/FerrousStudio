@@ -13,7 +13,7 @@ import com.kdab.dockwidgets 2.0 as KDDW
 //
 // KDDW panel ids are the stable manifest used by docklayoutcontroller.*:
 //   scenes, sources, preview, controls, properties, mixer, stats, performance,
-//   browser, soundboard, tiktok, tiktok-chat, vst3, filters, multiview
+//   browser, soundboard, tiktok, tiktok-chat, vst3, filters, multiview, vertical
 //
 // The Browser dock (Custom Browser Dock in the egui app) is a WebView2 child
 // HWND over browserArea. It is declared but closed in the default layout and
@@ -97,6 +97,8 @@ ApplicationWindow {
     property int verifyHotkeyId: 0
     property int verifyHotkeyReplayId: 0
     property string verifyHotkeySceneBefore: ""
+    // --verify vertical canvas: the scene item whose placement is moved/applied.
+    property real verifyVerticalId: 0
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
     // View → Browser reflects the Browser dock's KDDW open state.
@@ -109,6 +111,8 @@ ApplicationWindow {
     readonly property bool vst3Open: vst3Dw.isOpen
     readonly property bool filtersOpen: filtersDw.isOpen
     readonly property bool multiviewOpen: multiviewDw.isOpen
+    // View → Vertical canvas reflects the Vertical dock's KDDW open state.
+    readonly property bool verticalOpen: verticalDw.isOpen
     property bool viewMenuOpen: false
 
     // Native WebView2 airspace guard: in-scene QML cannot draw over the child
@@ -220,6 +224,11 @@ ApplicationWindow {
         // geometry only; View → Multiview / projectors dock reopens it.
         statsDw.addDockWidgetAsTab(multiviewDw);
         multiviewDw.close();
+        // Vertical canvas editor: closed by default, beside Multiview in the
+        // bottom-right group. It edits the scene's `vertical` placements and
+        // previews them schematically; View → Vertical canvas reopens it.
+        statsDw.addDockWidgetAsTab(verticalDw);
+        verticalDw.close();
     }
 
     // KDDW's nested bottom split can collapse the left/right column to the
@@ -601,6 +610,7 @@ ApplicationWindow {
             vst3Open: root.vst3Open
             filtersOpen: root.filtersOpen
             multiviewOpen: root.multiviewOpen
+            verticalOpen: root.verticalOpen
             onNativeFallbackToggled: function (value) {
                 root.nativeFallback = value
             }
@@ -653,6 +663,15 @@ ApplicationWindow {
                 else {
                     multiviewDw.open()
                     dockLayout.activatePanel("multiview")
+                }
+            }
+            onVerticalToggleRequested: {
+                if (verticalDw.isOpen)
+                    verticalDw.close()
+                else {
+                    verticalDw.open()
+                    dockLayout.activatePanel("vertical")
+                    verticalBridge.reload()
                 }
             }
             onSaveLayoutRequested: dockLayout.save()
@@ -864,6 +883,26 @@ ApplicationWindow {
 
                 MultiviewPanel {
                     id: multiviewPanel
+                }
+            }
+
+            KDDW.DockWidget {
+                id: verticalDw
+                uniqueName: "vertical"
+                title: "Vertical"
+                objectName: "dw-vertical"
+
+                VerticalPanel {
+                    id: verticalPanel
+
+                    // Plan the first time the dock becomes visible (the engine
+                    // starts async). A plan already loaded is kept: reopening
+                    // the dock must not discard local edits; scene switches are
+                    // followed by the bridge itself.
+                    onVisibleChanged: {
+                        if (visible && verticalBridge.sceneIndex < 0)
+                            verticalBridge.reload()
+                    }
                 }
             }
         }
@@ -3354,6 +3393,207 @@ ApplicationWindow {
                 console.log("[verify] hotkeys verify report:", hotkeysBridge.verifyReport())
                 break
             case 184:
+                // ---- Vertical canvas editor: plan, edit, validate, apply ----
+                // A dedicated two-source scene keeps the evidence deterministic:
+                // a test pattern (a graphic, placed as the background) below a
+                // display capture (the main picture). Both get a visible
+                // placement in `fit` mode.
+                dockLayout.dockPanel("mixer")
+                engineBridge.addScene("Vertical Verify")
+                {
+                    const fixture = engineBridge.scenes.length - 1
+                    engineBridge.setActiveScene(fixture)
+                    engineBridge.addSource("test_pattern", "Vertical Bars")
+                    engineBridge.addSource("display_capture", "Vertical Screen")
+                    engineBridge.refreshCollection()
+                    console.log("[verify] vertical fixture:", engineBridge.activeSceneName,
+                                "| scene:", fixture,
+                                "| sources:", engineBridge.sources.length,
+                                "|", engineBridge.collectionStatus)
+                }
+                console.log("[verify] vertical bridge:", verticalBridge.available,
+                            "|", verticalBridge.report())
+                console.log("[verify] vertical presets:",
+                            verticalBridge.canvasPresets.map(function (preset) {
+                                return preset.id + "=" + preset.width + "x" + preset.height
+                            }).join(", "))
+                console.log("[verify] vertical plan:", verticalBridge.reload(),
+                            "|", verticalBridge.report())
+                console.log("[verify] vertical rows:",
+                            verticalBridge.placements.map(function (row) {
+                                return row.name + " " + Math.round(row.width) + "x"
+                                       + Math.round(row.height) + " @"
+                                       + Math.round(row.x) + "," + Math.round(row.y)
+                                       + " " + row.role + "/" + row.behaviour
+                                       + (row.hasSize ? "" : " (no size)")
+                            }).join(" ; "))
+                break
+            case 185:
+                // Change a placement: only that row is dirty, Apply becomes live.
+                {
+                    const rows = verticalBridge.placements
+                    root.verifyVerticalId = rows.length > 1 ? rows[1].itemId
+                                                            : (rows.length > 0 ? rows[0].itemId : 0)
+                    const before = JSON.parse(verticalBridge.placementJson(
+                                                  root.verifyVerticalId))
+                    console.log("[verify] vertical move target:", root.verifyVerticalId,
+                                "| before:", before.transform.x, before.transform.y,
+                                "| dirty:", verticalBridge.dirty)
+                    console.log("[verify] vertical move:",
+                                verticalBridge.setPlacementPosition(root.verifyVerticalId,
+                                                                    80, 240),
+                                "| dirty:", verticalBridge.dirty,
+                                "| dirty rows:", verticalBridge.placements.filter(
+                                    function (row) { return row.dirty }).length,
+                                "| canApply:", verticalBridge.canApply)
+                    console.log("[verify] vertical moved placement:",
+                                verticalBridge.placementJson(root.verifyVerticalId))
+                }
+                break
+            case 186:
+                // Invalid placements: outside the canvas is the crate's warning
+                // (with the source name); a zero scale is an error with its path.
+                verticalBridge.setPlacementPosition(root.verifyVerticalId, -5000, -5000)
+                console.log("[verify] vertical outside warnings:",
+                            JSON.stringify(verticalBridge.warnings))
+                console.log("[verify] vertical outside valid:", verticalBridge.valid,
+                            "| warnings:", verticalBridge.warningCount,
+                            "| canApply:", verticalBridge.canApply)
+                verticalBridge.setPlacementScale(root.verifyVerticalId, 0, 0)
+                console.log("[verify] vertical invalid errors:",
+                            JSON.stringify(verticalBridge.errors))
+                console.log("[verify] vertical invalid valid:", verticalBridge.valid,
+                            "| errors:", verticalBridge.errorCount,
+                            "| canApply:", verticalBridge.canApply)
+                console.log("[verify] vertical invalid apply:", verticalBridge.apply(),
+                            "|", verticalBridge.applyStatus)
+                break
+            case 187:
+                // Preset switch changes the canvas (and re-plans); then a final
+                // edit for the Apply round-trip.
+                {
+                    const before = verticalBridge.canvasWidth + "x"
+                                   + verticalBridge.canvasHeight
+                    console.log("[verify] vertical preset square:",
+                                verticalBridge.setPreset("1x1-1080"),
+                                "|", verticalBridge.canvasWidth + "x"
+                                     + verticalBridge.canvasHeight,
+                                "| safe:", verticalBridge.safeTop + "/"
+                                          + verticalBridge.safeBottom,
+                                "| placements:", verticalBridge.placementCount)
+                    console.log("[verify] vertical preset square changed:",
+                                before !== verticalBridge.canvasWidth + "x"
+                                           + verticalBridge.canvasHeight)
+                    console.log("[verify] vertical preset portrait:",
+                                verticalBridge.setPreset("9x16-1080"),
+                                "|", verticalBridge.canvasWidth + "x"
+                                     + verticalBridge.canvasHeight,
+                                "| safe:", verticalBridge.safeTop + "/"
+                                          + verticalBridge.safeBottom)
+                    verticalBridge.setMode("fill")
+                    console.log("[verify] vertical mode fill:", verticalBridge.mode,
+                                "|", verticalBridge.placements.map(function (row) {
+                                    return row.name + "/" + row.behaviour
+                                }).join(" ; "))
+                    verticalBridge.setMode("fit")
+                    console.log("[verify] vertical mode back:", verticalBridge.mode,
+                                "|", verticalBridge.report())
+                    verticalBridge.setPlacementPosition(root.verifyVerticalId, 40, 220)
+                    verticalBridge.setPlacementScale(root.verifyVerticalId, 0.5, 0.5)
+                    console.log("[verify] vertical reset to mode:", verticalBridge.resetToMode(),
+                                "|", verticalBridge.placementJson(root.verifyVerticalId))
+                    console.log("[verify] vertical reset source:",
+                                verticalBridge.resetPlacement(root.verifyVerticalId),
+                                "|", verticalBridge.placementJson(root.verifyVerticalId))
+                    verticalBridge.setPlacementPosition(root.verifyVerticalId, 40, 220)
+                    verticalBridge.setPlacementScale(root.verifyVerticalId, 0.5, 0.5)
+                    console.log("[verify] vertical dirty before apply:",
+                                verticalBridge.dirty,
+                                "| placement:", verticalBridge.placementJson(
+                                                  root.verifyVerticalId))
+                    if (!verticalDw.isOpen)
+                        verticalDw.open()
+                    dockLayout.activatePanel("vertical")
+                    if (!dockLayout.floatPanel("vertical", 900, 900))
+                        console.warn("[verify] float vertical failed:", dockLayout.lastError)
+                }
+                break
+            case 188:
+                // Screenshot with the dirty placement, then Apply and confirm the
+                // collection the engine reads back.
+                dockLayout.captureFloating(verifyDir + "/91-vertical-graphite.png")
+                dockLayout.captureRoot(verifyDir + "/91b-vertical-graphite-root.png")
+                console.log("[verify] vertical apply:", verticalBridge.apply(),
+                            "|", verticalBridge.applyStatus)
+                console.log("[verify] vertical collection refresh:",
+                            engineBridge.refreshCollection(),
+                            "|", engineBridge.collectionStatus)
+                console.log("[verify] vertical persisted:",
+                            verticalBridge.persistedPlacementJson(root.verifyVerticalId))
+                console.log("[verify] vertical dirty after apply:", verticalBridge.dirty,
+                            "|", verticalBridge.report())
+                {
+                    const collection = JSON.parse(engineBridge.collectionJson)
+                    const scene = collection.scenes[collection.current]
+                    const entries = scene.vertical || []
+                    console.log("[verify] vertical scene array:", scene.name,
+                                "| entries:", entries.length,
+                                "| ids:", JSON.stringify(entries.map(function (entry) {
+                                    return entry.item_id
+                                })))
+                    console.log("[verify] vertical scene first placement:",
+                                entries.length > 0 ? JSON.stringify(entries[0]) : "none")
+                }
+                break
+            case 189:
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                break
+            case 190:
+                dockLayout.captureFloating(verifyDir + "/92-vertical-glass.png")
+                dockLayout.captureRoot(verifyDir + "/92b-vertical-glass-root.png")
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 191:
+                dockLayout.captureFloating(verifyDir + "/93-vertical-broadcast.png")
+                dockLayout.captureRoot(verifyDir + "/93b-vertical-broadcast-root.png")
+                Theme.style = Theme.Style.Graphite
+                break
+            case 192:
+                // Revert discards the local edit; the dock closes and reopens.
+                verticalBridge.setPlacementPosition(root.verifyVerticalId, 5, 5)
+                console.log("[verify] vertical revert dirty:", verticalBridge.dirty,
+                            "| reverted:", verticalBridge.reload(),
+                            "| dirty after:", verticalBridge.dirty,
+                            "| placement:", verticalBridge.placementJson(
+                                               root.verifyVerticalId))
+                if (verticalDw.isOpen)
+                    verticalDw.close()
+                console.log("[verify] vertical dock closed:", !verticalDw.isOpen,
+                            "| panel visible:", verticalPanel.visible)
+                verticalDw.open()
+                dockLayout.activatePanel("vertical")
+                console.log("[verify] vertical dock reopened:", verticalDw.isOpen,
+                            "| panel visible:", verticalPanel.visible)
+                console.log("[verify] vertical final:", verticalBridge.report())
+                {
+                    // Remove the fixture scene and return to the first scene.
+                    const collection = JSON.parse(engineBridge.collectionJson)
+                    const scenes = collection.scenes || []
+                    var fixtureIndex = -1
+                    for (var i = 0; i < scenes.length; ++i) {
+                        if (scenes[i].name === "Vertical Verify")
+                            fixtureIndex = i
+                    }
+                    if (fixtureIndex >= 0) {
+                        if (engineBridge.activeSceneName === "Vertical Verify")
+                            engineBridge.setActiveScene(0)
+                        console.log("[verify] vertical fixture removed:",
+                                    engineBridge.removeScene(fixtureIndex))
+                    }
+                }
+                break
+            case 193:
                 console.log("[verify] mixer final:", mixerBridge.statusText,
                             "|", mixerBridge.loudnessReport(),
                             "| devices:", mixerBridge.selectedDevicesJson())
@@ -3364,6 +3604,7 @@ ApplicationWindow {
                             "| diagnostics:", diagnosticsBridge.available,
                             "| filters:", filtersBridge.available,
                             "| multiview:", multiviewBridge.available,
+                            "| vertical:", verticalBridge.available,
                             "| hotkeys:", hotkeysBridge.available)
                 verifyTimer.stop()
                 Qt.quit()
@@ -3528,6 +3769,14 @@ ApplicationWindow {
                             multiviewDw.isOpen, "| tiles:", multiviewBridge.tileCount,
                             "| projectors:", multiviewBridge.projectorCount,
                             "| valid:", multiviewBridge.valid)
+                verticalBridge.reload()
+                console.log(verifyBadMode ? "[verify-bad] vertical:"
+                                          : "[verify-restore] vertical:",
+                            verticalDw.isOpen, "| preset:", verticalBridge.presetId,
+                            "| canvas:", verticalBridge.canvasWidth + "x"
+                                        + verticalBridge.canvasHeight,
+                            "| placements:", verticalBridge.placementCount,
+                            "|", verticalBridge.report())
                 restoreVerifyTimer.stop()
                 Qt.quit()
                 break

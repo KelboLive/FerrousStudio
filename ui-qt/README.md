@@ -21,7 +21,10 @@ the 4×4 pad grid and inline pad editor, and the closed-by-default **TikTok
 LIVE** / **TikTok LIVE Chat** docks (View → …) that talk to the headless TikTok
 service through `ferrous_tiktok_ffi.dll`, and the closed-by-default **Multiview**
 dock (View → Multiview / projectors dock) that edits and previews the
-multiview/projector configuration from `ferrous_multiview_ffi.dll`. The **VST3**
+multiview/projector configuration from `ferrous_multiview_ffi.dll`, and the
+closed-by-default **Vertical** dock (View → Vertical canvas dock) that plans,
+edits and validates the scene's vertical placements with
+`ferrous_vertical_ffi.dll`. The **VST3**
 tab in the Properties group hosts a plugin through `ferrous_vst3_ffi.dll` (scan,
 parameters, programs, state and the plugin's own editor in a native child window).
 Panels can be tabbed together, floated into real native windows, split arbitrarily,
@@ -261,6 +264,16 @@ checks the loaded module path and the Qt log reference. The header
 `crates/ferrous-multiview-ffi/include/ferrous_multiview.h` is committed, so no
 Rust toolchain is needed to compile the shell.
 
+The Vertical canvas dock needs `ferrous_vertical_ffi.dll` beside the exe (same
+`QLibrary` startup load; a missing copy disables only that dock):
+
+```bat
+cargo build --release -p ferrous-vertical-ffi
+copy /Y target\release\ferrous_vertical_ffi.dll ui-qt\build\
+```
+
+`crates/ferrous-vertical-ffi/include/ferrous_vertical.h` is committed.
+
 ## Deploy and run
 
 ```bat
@@ -308,7 +321,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 
 ## Docking (KDDockWidgets 2.5.1)
 
-`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and fifteen
+`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and sixteen
 `KDDW.DockWidget`s. The stable panel manifest is:
 
 | id | title | default position | content |
@@ -328,6 +341,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `tiktok` | TikTok LIVE | **closed** tab in Controls; View → TikTok LIVE | `TikTokDock` (sign-in, title/category/mature, Go Live) |
 | `tiktok-chat` | TikTok LIVE Chat | **closed** tab in the bottom-right group; View → TikTok LIVE Chat | `TikTokChatDock` (room feed + live numbers) |
 | `multiview` | Multiview | **closed** tab in the bottom-right group; View → Multiview / projectors dock | `MultiviewPanel` (geometry preview, tiles, grid/labels/safe-area, projector targets) |
+| `vertical` | Vertical | **closed** tab in the bottom-right group; View → Vertical canvas dock | `VerticalPanel` (scene plan, schematic canvas, presets/mode, safe area, per-source placements, Apply/Revert) |
 
 The default layout is built in `Main.qml::buildDefaultLayout()` with
 `addDockWidget`/`addDockWidgetAsTab`:
@@ -346,6 +360,7 @@ soundboard: a closed tab in the bottom-right group, not visible until View → S
 tiktok: a closed tab in the Controls group, not visible until View → TikTok LIVE
 tiktok-chat: a closed tab in the bottom-right group, not visible until View → TikTok LIVE Chat
 multiview: a closed tab in the bottom-right group, not visible until View → Multiview / projectors dock
+vertical: a closed tab in the same group, not visible until View → Vertical canvas dock
 ```
 
 KDDW 2.5.1 can collapse a nested `OnBottom` split to the guest's minimum width
@@ -368,7 +383,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 ```json
 {
   "schema": "ferrous.dock-layout",
-  "schemaVersion": 9,
+  "schemaVersion": 10,
   "app": "FerrousStudio",
   "kddwVersion": "2.5.1",
   "qtVersion": "6.8.3",
@@ -434,6 +449,11 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   older) envelope cannot name the new dock, so it is refused before restore and
   the default layout is kept. **View → Multiview / projectors dock** reopens it.
   The validator, snapshot/rollback and default-layout fallback are unchanged.
+- **Schema v10**: the manifest grew to sixteen panels with `vertical` (Vertical
+  canvas), a closed tab beside Multiview in the bottom-right group. A v9 (or
+  older) envelope cannot name the new dock, so it is refused before restore and
+  the default layout is kept. **View → Vertical canvas dock** reopens it. The
+  validator, snapshot/rollback and default-layout fallback are unchanged.
 - **Atomic write**: `QSaveFile`; `layoutVersion` increments on every save.
 - **Save/load timing**: normal runs save on `aboutToQuit`; evidence runs save
   explicitly at the point they want captured. `--verify` does not auto-save on
@@ -442,7 +462,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   (`2.5.1`), `serializationVersion == 3`, main window `FerrousMain`, the
   `allDockWidgets` set equals the panel manifest, no duplicate/unknown ids in
   frames or closed docks, valid `currentTabIndex`, and the workspace manifest
-  contains exactly the fifteen known panel ids. Unknown ids are refused before
+  contains exactly the sixteen known panel ids. Unknown ids are refused before
   `restoreLayout()` is called.
 - **Defensive restore / rollback**: `LayoutSaver::restoreLayout()` is not
   transactional in 2.5.1. The adapter snapshots the current layout first,
@@ -927,7 +947,7 @@ layout): pairwise non-overlap, every tile inside the canvas, equal tile sizes,
 `dest_rect`/`label_rect` inside their tile. Tile pixel sizes follow the preview
 canvas, so the `200x…` numbers above change with the dock size; the invariants
 do not. `--verify-restore` logs the restored `multiview` dock state from the
-schema-v9 envelope.
+schema-v10 envelope.
 
 The config document lives in memory for this pass (reloaded from
 `ferrous_multiview_config_json` at startup); persisting it to a user file lands
@@ -947,6 +967,180 @@ with the P1-6 renderer, which is the first consumer that needs it across runs.
 - GPU-budget evidence: `GPU-BUDGET.md` classifies an extra composition pass as
   needs-proof, so P1-6 lands with render-bench and `gpu-probe` numbers before
   the panel's "renderer available" state can be turned on.
+
+## Vertical canvas editor
+
+The **`vertical`** dock (title **Vertical**, objectName `dw-vertical`) is a
+closed tab beside Multiview in the bottom-right Stats/Performance group,
+reopened from **View → Vertical canvas dock**. It is a pure QML panel: no native
+child HWND, no KDDW dock of its own beyond the tab, no engine handle of its own.
+
+> **The canvas is a schematic preview.** It draws each source's placement box
+> (x/y/scale/rotation, crop-aware) and the advisory safe-area bands, labelled per
+> source. The shell does not draw or open a live vertical frame. The engine is
+> the renderer and reads the same `vertical` placements after Apply, so the
+> preview and the output cannot disagree about geometry; nothing here claims a
+> live vertical render.
+
+`VerticalPanel.qml` is the dock; `verticalbridge.{h,cpp}` is the data layer over
+`crates/ferrous-vertical-ffi` (header `crates/ferrous-vertical-ffi/include/ferrous_vertical.h`).
+The library is pure data and integer math, so the panel plans and validates
+without a running engine; Apply needs the engine.
+
+| File | Role |
+|---|---|
+| `verticalbridge.h/.cpp` | loads `ferrous_vertical_ffi.dll`, owns presets, the plan, the edited placements, validation, Apply and the read-back |
+| `VerticalPanel.qml` | 9:16 canvas preview, preset/mode selectors, safe-area toggle, per-source list (canvas drag, x/y/scale/rotation/crop, visibility, per-source default), validation list, Apply/Revert |
+
+### Build and payload
+
+```powershell
+cargo build --release -p ferrous-vertical-ffi   # ferrous_vertical_ffi.dll
+cmake --build ui-qt\build                       # copies it next to the exe
+pwsh -File tools/package-qt.ps1                 # stages + asserts it
+```
+
+CMake copies `target\release\ferrous_vertical_ffi.dll` next to `ferrous_qt.exe`.
+`package-qt.ps1` requires, stages and asserts the DLL (present and non-empty),
+asserts the staged process loaded it **from the staging folder**, and asserts the
+Qt log names the staged path — the same pattern as the other FFI DLLs. The
+bridge loads it at startup even while the dock is closed, so the packaged-process
+check sees it.
+
+### DLL lookup, ABI and exports
+
+Lookup order: `FERROUS_VERTICAL_DLL` (file or directory),
+`<exe>\ferrous_vertical_ffi.dll`,
+`<exe>\..\..\target\release\ferrous_vertical_ffi.dll`, the debug tree, then
+`<cwd>\target\release`. The ABI must be `0x00010000`. A missing or incomplete DLL
+is not fatal: `available` is false, the panel shows the tried paths and the cargo
+command, and the rest of the shell is unchanged.
+
+| Export | Use |
+|---|---|
+| `ferrous_vertical_abi_version` / `_version_string` | load check and header |
+| `ferrous_vertical_presets_json` | canvas presets and their advisory safe areas; the preset selector |
+| `ferrous_vertical_plan_json(scene, w, h)` | the editor's starting point: existing placements kept, the rest defaulted |
+| `ferrous_vertical_defaults_json(scene, w, h, mode)` | **Reset to mode** and the per-source **Default** |
+| `ferrous_vertical_validate_json(scene, w, h)` | `{ok, errors[{path,code,message}], warnings[…,source]}` after every edit |
+| `ferrous_vertical_last_error` / `_string_free` | FFI failures and release of every Rust string |
+
+### Persistence (verified)
+
+`ferrous_core::scene::Scene` owns `vertical: Vec<VerticalPlacement>` — a
+**per-scene** array of `{ item_id, visible, transform }`
+(`crates/ferrous-core/src/scene.rs`, `#[serde(default, skip_serializing_if =
+"Vec::is_empty")]`). There is no per-item vertical setter in the FFI; the array
+is a scene field, so Apply:
+
+1. reads the engine's authoritative collection
+   (`ferrous_engine_collection_json`, the same document `EngineBridge` holds);
+2. replaces the active scene's `vertical` array with the edited placements
+   (empty → the key is removed, which restores the automatic layout);
+3. writes the whole collection once through
+   `ferrous_engine_set_collection` (`EngineBridge::setCollectionJson`);
+4. **re-reads** the collection and compares every placement (`item_id`,
+   `visible`, `x`, `y`, `scale_x`, `scale_y`, `rotation`, `opacity`, `crop`)
+   with an f32-aware tolerance before reporting success.
+
+Apply is refused when validation reports an error, when the active scene changed
+since the plan was built, and when the engine or the export is missing. A write
+the engine queues is reported as queued (the edits stay dirty). A read-back that
+disagrees is reported as **not saved**; the local edits are kept and the scene is
+not claimed to be updated.
+
+Dirty tracking compares the current array with the array the editor opened with;
+the panel's chip, each row's accent border and the Apply button follow it.
+Revert re-plans from the collection (the local edits are discarded); Reset to
+mode re-runs `defaults_json` and deliberately marks the editor dirty.
+
+### Canvas, mode and safe area
+
+- Presets come from `ferrous_vertical_presets_json`: 9:16 at 1080×1920 and
+  720×1280, 1:1 at 1080×1080, 4:5 at 1080×1350. A custom size is clamped to
+  144…16384 and rounded to even. **The preset is the canvas the editor plans
+  for**; the output canvas size is the shell's Settings → Video (the crate does
+  not store it), and the panel says so.
+- The mode (`fit`, `fill`, `stretch`, `centre`) is the crate's mapping for
+  sources without a placement; switching it re-plans (placements the scene
+  already has are kept).
+- The safe-area bands are `safe_area.top/bottom` from the plan, straight from
+  the crate (advisory: 220 px top / 420 px bottom at 1080×1920, scaled with the
+  height, none on non-portrait canvases). The overlay is a toggle.
+- Per source: drag on the canvas (committed on release), x/y, uniform scale,
+  rotation, crop (left/top/right/bottom, source pixels), visibility and
+  **Default** (that source's `defaults_json` placement).
+
+### Offline evidence
+
+`--verify` cases 184–192 create a two-source scene (`Vertical Bars` test pattern
+under `Vertical Screen` display capture), plan, edit, validate and apply, then
+capture the dock in three themes. Exit 0, zero QML warnings:
+
+```text
+qml: [verify] vertical bridge: true | {"abi":"0x00010000","available":true,
+      "canvas":[1080,1920],"placements":0,…,"valid":true}
+qml: [verify] vertical presets: 9x16-1080=1080x1920, 9x16-720=720x1280,
+      1x1-1080=1080x1080, 4x5-1080=1080x1350
+qml: [verify] vertical rows: Vertical Bars 3413x1920 @-1167,0 graphic/covered ;
+      Vertical Screen 1080x608 @0,656 capture/contained
+qml: [verify] vertical move: true | dirty: true | dirty rows: 1 | canApply: true
+qml: [verify] vertical outside warnings: [{"code":"outside_canvas",
+      "message":"\"Vertical Screen\" is entirely outside the 1080x1920 canvas",
+      "path":"scene.items[1]","source":"Vertical Screen"}]
+qml: [verify] vertical invalid errors: [{"code":"scale","message":"\"Vertical
+      Screen\" has a zero or non-finite scale",
+      "path":"scene.vertical[1].transform.scale_x"}]
+qml: [verify] vertical invalid apply: false | apply blocked: fix the 1 validation error(s) first
+qml: [verify] vertical preset square: true | 1080x1080 | safe: 0/0
+qml: [verify] vertical preset portrait: true | 1080x1920 | safe: 220/420
+qml: [verify] vertical mode fill: fill | Vertical Bars/covered ; Vertical Screen/covered
+qml: [verify] vertical reset to mode: true | {"item_id":8,…,"x":0,"y":656.25}
+qml: [verify] vertical reset source: true | {"item_id":8,…,"x":0,"y":656.25}
+qml: [verify] vertical apply: true | applied 2 placement(s) to scene 'Vertical Verify'
+qml: [verify] vertical persisted: {"item_id":8,"transform":{"crop":[0,0,0,0],
+      "opacity":1,"scale_x":0.5,"scale_y":0.5,"x":40,"y":220},"visible":true}
+qml: [verify] vertical scene array: Vertical Verify | entries: 2 | ids: [7,8]
+qml: [verify] vertical revert dirty: true | reverted: true | dirty after: false
+qml: [verify] vertical dock closed: true | panel visible: false
+qml: [verify] vertical dock reopened: true | panel visible: true
+```
+
+Screenshots (`ui-qt\build\verify\`):
+
+| File | Shows |
+|---|---|
+| `91-vertical-graphite.png` | Floating Vertical dock (900×900): schematic 9:16 canvas, safe-area bands, placement boxes/labels, dirty row (`Vertical Screen` moved), preset/mode selectors, per-source fields, Apply live |
+| `91b-vertical-graphite-root.png` | The same dock in the workspace |
+| `92-vertical-glass.png` / `92b-…-root.png` | Studio Glass |
+| `93-vertical-broadcast.png` / `93b-…-root.png` | Broadcast |
+
+`--verify-restore` (schema-v10 envelope) logs the restored workspace containing
+the closed `vertical` panel and re-plans the restored scene:
+
+```text
+qml: [verify-restore] vertical: false | preset: 9x16-1080 | canvas: 1080x1920
+      | placements: 1 | {"available":true,…,"valid":true}
+```
+
+### What a real vertical render still needs
+
+- A live vertical preview texture. The engine already composes a vertical
+  canvas (`Engine::window_vertical_preview`, `ferrous_preview_set_config`'s
+  `vertical` flag), but the shell's shared-preview ring
+  (`ferrous_preview_shared_*`) publishes the program canvas only, and
+  `SharedPreviewController` requests one ring. Wiring a second ring or a vertical
+  slot would let the panel show pixels instead of boxes; until then the panel
+  stays labelled schematic.
+- The vertical canvas size is Settings → Video (`video.vertical`); the editor's
+  preset is not written back to it. A product decision is needed on whether
+  choosing a preset should also change the output canvas.
+- Per-source handles (8-point resize, rotate, snap, modifiers) matching the egui
+  canvas editor; this pass edits the same fields numerically and by drag.
+- The crate names the remaining gaps: per-item native sizes for images, text,
+  nested scenes and clones (the panel passes what `ferrous_source_info` reports
+  and the plan marks the rest `assumed_size`), and a per-item "fit" mode that
+  survives later edits (a core field, not invented here).
 
 ## Preview paths
 
@@ -1552,8 +1746,9 @@ tab of the **Properties** group. The default layout keeps Properties current;
 **View → VST3 plugin dock** closes/reopens it. Adding this panel bumped the dock
 envelope to **schema v6** (thirteen panels); the engine-backed Controls/Mixer
 step bumped it again to **schema v7** (same manifest, new generation), the
-Filters tab to **schema v8** (fourteen panels), and the Multiview dock to
-**schema v9** (fifteen panels).
+Filters tab to **schema v8** (fourteen panels), the Multiview dock to
+**schema v9** (fifteen panels), and the Vertical canvas dock to **schema v10**
+(sixteen panels).
 
 `Vst3Panel.qml` owns the picker/scan UI, the parameter list, the program
 selector, state save/load and the editor placeholder. The C++ side is split in
@@ -3413,7 +3608,7 @@ ui-qt/
   tiktokchatmodel.h/.cpp   bounded QAbstractListModel (400 rows) for the room feed
   Theme.qml                pragma Singleton, three palettes, glass levels, tokens
   GlassBackdrop.qml        cached Canvas bg + 3 static Glass blobs
-  Main.qml                 1440x860 window, KDDW DockingArea + fifteen docks, default layout,
+  Main.qml                 1440x860 window, KDDW DockingArea + sixteen docks, default layout,
                            save/restore/reset, preview-mode switch, verify runs
   Toolbar.qml              brand, scene, theme/glass, layout save/restore/reset, chips
   ScenesPanel.qml          engine scene list, add/remove/rename/drag-reorder
@@ -3443,6 +3638,10 @@ ui-qt/
                            color/enum/rgb, min/max/step/unit, advanced)
   filtersbridge.h/.cpp     ferrous_filters_ffi.dll binding: schema, local chains,
                            chain ops, validation, one-update Apply, preset store
+  VerticalPanel.qml        Vertical dock: schematic 9:16 canvas, preset/mode,
+                           safe-area bands, per-source placement list, Apply/Revert
+  verticalbridge.h/.cpp    ferrous_vertical_ffi.dll binding: presets, plan, local
+                           placements + dirty, validation, collection Apply + read-back
   ControlsPanel.qml        right dock: record/stream/replay/vcam, pending chips,
                            masked stream session; ParamRow/TabBtn are unused now
   controlsbridge.h/.cpp    output ABI state machine, 4 Hz snapshot, event pump

@@ -18,6 +18,7 @@ Rectangle {
     property bool vst3Open: false
     property bool filtersOpen: false
     property bool multiviewOpen: false
+    property bool verticalOpen: false
 
     signal nativeFallbackToggled(bool value)
     signal browserToggleRequested()
@@ -27,6 +28,7 @@ Rectangle {
     signal vst3ToggleRequested()
     signal filtersToggleRequested()
     signal multiviewToggleRequested()
+    signal verticalToggleRequested()
     signal menuOpenChanged(bool open)
     signal saveLayoutRequested()
     signal restoreLayoutRequested()
@@ -361,6 +363,13 @@ Rectangle {
                     checkable: true
                     checked: root.multiviewOpen
                     onTriggered: root.multiviewToggleRequested()
+                }
+
+                MenuItem {
+                    text: "Vertical canvas dock"
+                    checkable: true
+                    checked: root.verticalOpen
+                    onTriggered: root.verticalToggleRequested()
                 }
 
                 MenuSeparator { }

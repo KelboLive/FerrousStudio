@@ -15,6 +15,7 @@
 #include "soundboardstore.h"
 #include "statsbridge.h"
 #include "tiktokbridge.h"
+#include "verticalbridge.h"
 #include "vst3bridge.h"
 #include "webviewhost.h"
 
@@ -457,6 +458,21 @@ int main(int argc, char *argv[])
         qInfo().noquote() << "multiview detail:"
                           << multiview.detail().split(QLatin1Char('\n')).constFirst();
 
+    // Vertical canvas editor (ferrous_vertical_ffi.dll): presets, the scene's
+    // plan and validation. The bridge loads the DLL at startup (the packaged
+    // launch check expects it) and plans once the engine is ready. It writes
+    // placements only through Apply, as one ferrous_engine_set_collection call.
+    VerticalBridge vertical(&bridge);
+    qInfo().noquote() << "vertical:" << (vertical.available() ? "available" : "unavailable")
+                      << "| path:" << vertical.libraryPath()
+                      << "| ABI:" << vertical.abiVersion()
+                      << "| version:" << vertical.versionString()
+                      << "| presets:" << vertical.canvasPresets().size()
+                      << "| canvas:" << vertical.canvasWidth() << "x" << vertical.canvasHeight();
+    if (!vertical.available())
+        qInfo().noquote() << "vertical detail:"
+                          << vertical.detail().split(QLatin1Char('\n')).constFirst();
+
     QQmlApplicationEngine qml;
 
     // KDDockWidgets' shared QtQuick build ships the com/kdab/dockwidgets QML
@@ -515,6 +531,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("diagnosticsBridge"), &diagnostics);
     qml.rootContext()->setContextProperty(QStringLiteral("filtersBridge"), &filters);
     qml.rootContext()->setContextProperty(QStringLiteral("multiviewBridge"), &multiview);
+    qml.rootContext()->setContextProperty(QStringLiteral("verticalBridge"), &vertical);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
                                           verifyRestoreMode);

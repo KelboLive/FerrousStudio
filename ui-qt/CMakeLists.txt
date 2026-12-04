@@ -87,6 +87,8 @@ qt_add_executable(ferrous_qt
     mixerbridge.cpp
     multiviewbridge.h
     multiviewbridge.cpp
+    verticalbridge.h
+    verticalbridge.cpp
     statsbridge.h
     statsbridge.cpp
     tiktokchatmodel.h
@@ -128,6 +130,7 @@ set(FERROUS_QML_FILES
     ControlsPanel.qml
     MixerPanel.qml
     MultiviewPanel.qml
+    VerticalPanel.qml
     SetupDialog.qml
     SettingsDialog.qml
     ObsImportDialog.qml
@@ -183,6 +186,7 @@ target_include_directories(ferrous_qt PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-filters-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-hotkeys-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-multiview-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-vertical-ffi/include"
 )
 
 target_link_libraries(ferrous_qt PRIVATE
@@ -443,6 +447,25 @@ else()
     message(WARNING
         "ferrous_multiview_ffi.dll not built: the Multiview panel will report "
         "'Multiview bridge unavailable'. Run cargo build --release -p ferrous-multiview-ffi.")
+endif()
+
+# Vertical canvas editor (ferrous_vertical_ffi.dll): presets, plan, validation.
+# Loaded with QLibrary at startup so the packaged-process check sees it; a
+# missing DLL only disables the Vertical panel.
+set(FERROUS_VERTICAL_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_vertical_ffi.dll")
+if(EXISTS "${FERROUS_VERTICAL_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_VERTICAL_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_vertical_ffi.dll"
+        COMMENT "Copying ferrous_vertical_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_vertical_ffi.dll not built: the Vertical panel will report "
+        "'Vertical bridge unavailable'. Run cargo build --release -p ferrous-vertical-ffi.")
 endif()
 
 # Development-only VST3 bundle: the workspace's test effect is built by
