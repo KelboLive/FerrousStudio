@@ -1,6 +1,6 @@
 //! Audio: WASAPI desktop loopback + microphone capture, resampling to 48 kHz
 //! stereo, mixing with per-channel gain/mute/solo, a master gain, peak metering,
-//! and fan-out of 10 ms chunks to every active output.
+//! EBU R 128 loudness metering (`loudness`), and fan-out of 10 ms chunks to every active output.
 //!
 //! # Solo
 //! Solo is **global and per channel**, not per track: while any channel is soloed, every channel
@@ -24,6 +24,7 @@
 
 pub mod filters;
 pub mod goxlr;
+pub mod loudness;
 mod resample;
 pub mod soundboard;
 
@@ -39,6 +40,8 @@ use crossbeam_channel::{Receiver, Sender};
 use ferrous_core::AudioSettings;
 use parking_lot::Mutex;
 
+use loudness::LoudnessTap;
+pub use loudness::{Loudness, LoudnessSnapshot, MASTER_SLOT, SILENCE_FLOOR_LUFS};
 pub use resample::LinearResampler;
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -362,6 +365,8 @@ pub struct Mixer {
     devices: Mutex<SelectedDevices>,
     /// Commands for the thread that owns the cpal streams; `None` until an engine starts.
     device_tx: Mutex<Option<Sender<DeviceCommand>>>,
+    /// EBU R 128 metering of every track and the master (see [`loudness`]).
+    loudness: LoudnessTap,
 }
 
 impl Default for Mixer {
@@ -373,6 +378,7 @@ impl Default for Mixer {
             master_volume: AtomicF32::new(1.0),
             devices: Mutex::default(),
             device_tx: Mutex::default(),
+            loudness: LoudnessTap::default(),
         }
     }
 }
@@ -413,6 +419,78 @@ impl Mixer {
         if !volume.is_nan() {
             self.master_volume.set(volume.clamp(0.0, 2.0));
         }
+    }
+
+    /// EBU R 128 loudness of every track and of the master, as of the last publish.
+    ///
+    /// This is a snapshot of atomics: it never blocks the mixer and never waits for the analysis
+    /// thread. Poll it at **1-4 Hz**: the reading is recomputed every 250 ms while the programme is
+    /// under an hour old, and less often as the history grows (see the [`loudness`] module docs);
+    /// `updated_ms` says how old the numbers are.
+    ///
+    /// The master slot is the stream track (track 1) after the master fader, the same signal as
+    /// [`Mixer::master_peak`]. A track nobody mixes is not fed, so its reading goes stale rather
+    /// than reading silence: compare `updated_ms` with [`Mixer::loudness_clock_ms`] to tell.
+    /// `None` means "below the -70 LUFS absolute gate or not enough audio", never -inf.
+    pub fn loudness(&self) -> Loudness {
+        self.loudness.report()
+    }
+
+    /// One track's reading (0-based; out of range is an empty reading).
+    pub fn track_loudness(&self, track: usize) -> LoudnessSnapshot {
+        self.loudness.snapshot(track)
+    }
+
+    /// The master reading: track 1 after the master fader. See [`Mixer::loudness`].
+    pub fn master_loudness(&self) -> LoudnessSnapshot {
+        self.loudness.snapshot(MASTER_SLOT)
+    }
+
+    /// Clears the integrated, short-term, peak and loudness-range windows of every track and the
+    /// master. Takes effect on the analysis thread within one 10 ms tick while audio is flowing
+    /// (within one publish interval when it is not); reading `None` from then on means "nothing
+    /// measured since the reset".
+    pub fn reset_loudness(&self) {
+        self.loudness.reset();
+    }
+
+    /// Whether the mix tick feeds the loudness meter (default on). Off costs one atomic load per
+    /// tick and leaves the last reading in place.
+    pub fn loudness_enabled(&self) -> bool {
+        self.loudness.enabled()
+    }
+
+    /// See [`Mixer::loudness_enabled`].
+    pub fn set_loudness_enabled(&self, on: bool) {
+        self.loudness.set_enabled(on);
+    }
+
+    /// Chunks the meter never analysed (the analysis thread fell behind, or the meter was off).
+    /// A healthy session keeps this at 0.
+    pub fn loudness_dropped_chunks(&self) -> u64 {
+        self.loudness.dropped()
+    }
+
+    /// The meter's monotonic clock, in milliseconds. `updated_ms` in a [`LoudnessSnapshot`] is on
+    /// the same clock, so `clock - updated_ms` is the age of that reading.
+    pub fn loudness_clock_ms(&self) -> u64 {
+        self.loudness.clock_ms()
+    }
+
+    /// Starts the loudness analysis thread (the engine does this at startup).
+    pub(crate) fn start_loudness(&self) {
+        self.loudness.start();
+    }
+
+    /// Stops and joins the loudness analysis thread.
+    pub(crate) fn stop_loudness(&self) {
+        self.loudness.shutdown();
+    }
+
+    /// Chunks waiting for the analysis thread (tests: proves what a mix tick fed).
+    #[cfg(test)]
+    pub(crate) fn loudness_queued(&self) -> usize {
+        self.loudness.queued()
     }
 
     /// The devices the engine is capturing from right now.
@@ -622,6 +700,9 @@ impl AudioEngine {
                 .spawn(move || mix_loop(stop, mixer, subs, mon))
                 .expect("spawn audio mixer thread")
         };
+        // The loudness meter analyses on its own thread, so a slow gating pass can never delay a
+        // mix tick (see `loudness.rs`).
+        mixer.start_loudness();
 
         Self {
             mixer,
@@ -649,6 +730,9 @@ impl Drop for AudioEngine {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        // The mixer may outlive the engine (it is shared with the output side), so stop the
+        // analysis thread explicitly instead of waiting for the last `Arc` to drop.
+        self.mixer.stop_loudness();
     }
 }
 
@@ -871,6 +955,21 @@ impl MixPass {
         mixer.master_levels.feed(&self.chunks[0][..]);
         decay(&mixer.master_peak[0], peaks[0]);
         decay(&mixer.master_peak[1], peaks[1]);
+        // Loudness taps last, on the finished chunks: they copy (never modify) the samples the
+        // outputs are about to get, so metering cannot change what is heard. One unsolicited
+        // atomic load when the meter is off.
+        if mixer.loudness_enabled() {
+            for (t, chunk) in self.chunks.iter().enumerate() {
+                if wanted & (1 << t) != 0 && chunk.len() == n {
+                    mixer.loudness.feed(t, chunk);
+                }
+            }
+            // The master is the stream track after the master fader, exactly what
+            // `master_levels`/`master_peak` already meter.
+            if self.chunks[0].len() == n {
+                mixer.loudness.feed(MASTER_SLOT, &self.chunks[0]);
+            }
+        }
         any_monitor
     }
 }

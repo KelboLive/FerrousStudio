@@ -8,6 +8,10 @@ license.workspace = true
 [dependencies]
 ferrous-plugins.workspace = true
 ferrous-core.workspace = true
+# The R128 analyzer is a plain Rust library as well as a C ABI (`crate-type` lists rlib), so the
+# loudness tap in `loudness.rs` uses it directly and never goes through the C ABI. Path dependency
+# because the workspace dependency table is owned by the FFI task.
+ferrous-loudness-ffi = { path = "../ferrous-loudness-ffi" }
 anyhow.workspace = true
 log.workspace = true
 parking_lot.workspace = true

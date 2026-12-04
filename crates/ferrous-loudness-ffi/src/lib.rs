@@ -18,7 +18,9 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-mod analyzer;
+// The analyzer is public for Rust callers (the mixer meters the live mix with it, in
+// `ferrous-audio`); its C ABI (`ferrous_loudness_*`) is unchanged.
+pub mod analyzer;
 mod dsp;
 mod error;
 mod strings;
@@ -30,7 +32,7 @@ use std::cell::RefCell;
 use std::ffi::c_char;
 use std::sync::{Mutex, MutexGuard};
 
-use analyzer::{Analyzer, PushError};
+pub use analyzer::{Analyzer, Measurement, PushError};
 use error::*;
 use strings::write_string;
 
