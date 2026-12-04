@@ -2,6 +2,10 @@
  * include/ferrous_diagnostics.h by exact signature, then a real run through the library. The run
  * writes one bundle into ./fdiag_smoke_out and deletes it again. */
 #define _POSIX_C_SOURCE 200809L
+#ifdef _WIN32
+/* MSVC marks fopen as deprecated under /W4 /WX; the smoke test only reads the archive. */
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <stdio.h>
 #include <string.h>
 #ifdef _WIN32

@@ -1,5 +1,8 @@
 // Compiled as C++17 by tests/header.rs and tests/header/check.bat. Writes one bundle into
 // ./fdiag_smoke_out and deletes it again.
+#ifdef _WIN32
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <cstdio>
 #include <cstring>
 #include <string>
