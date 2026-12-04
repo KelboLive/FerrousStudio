@@ -26,6 +26,7 @@ members = [
     "crates/ferrous-hotkeys-ffi",
     "crates/ferrous-multiview-ffi",
     "crates/ferrous-update-ffi",
+    "crates/ferrous-chatrules-ffi",
     "crates/ferrous-link",
     "crates/ferrous-matte",
     "crates/ferrous-sysmon",
