@@ -11,8 +11,13 @@ use wgpu::util::DeviceExt;
 use crate::filters::GpuFilter;
 use crate::matte::Mask;
 
+/// Longest built-in chain fused into one pass (keep in sync with `array<Op, 8>` in [`SHADER`]).
+/// Longer chains are split into chunks; a scroll is a barrier (it changes which source pixel each
+/// output pixel reads, so it cannot join a pointwise run).
+const MAX_FUSED: usize = 8;
+
 const SHADER: &str = r#"
-struct P {
+struct Op {
     ints: vec4<i32>,   // x = kind, y/z = scroll offset, w = LUT size
     f0: vec4<f32>,
     f1: vec4<f32>,
@@ -20,7 +25,11 @@ struct P {
     m1: vec4<f32>,
     m2: vec4<f32>,
 };
-@group(0) @binding(0) var<uniform> p: P;
+struct P {
+    count: vec4<u32>,  // x = ops in this pass
+    ops: array<Op, 8>,
+};
+@group(0) @binding(0) var<storage, read> p: P;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var lut: texture_3d<f32>;
 @group(0) @binding(3) var mask: texture_2d<f32>;
@@ -34,10 +43,18 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 fn luma(c: vec3<f32>) -> f32 { return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b; }
 
+// One intermediate is an 8-bit BGRA target, so a fused chain must round after each op exactly like
+// the separate passes do. D3D float -> UNORM rounds half up (`floor(x * 255 + 0.5)`); WGSL's
+// `round()` differs on ties, which left nine bytes one level off in the parity test. Without the
+// quantisation a three-filter chain drifts from the per-pass result.
+fn q8(v: vec4<f32>) -> vec4<f32> {
+    return floor(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5) / 255.0;
+}
+
 fn lut_at(r: i32, g: i32, b: i32) -> vec3<f32> { return textureLoad(lut, vec3<i32>(r, g, b), 0).rgb; }
 
-fn lut_sample(c: vec3<f32>) -> vec3<f32> {
-    let n = p.ints.w - 1;
+fn lut_sample(c: vec3<f32>, op: Op) -> vec3<f32> {
+    let n = op.ints.w - 1;
     let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * f32(n);
     let i = min(vec3<i32>(floor(x)), vec3<i32>(n - 1));
     let f = x - vec3<f32>(i);
@@ -54,54 +71,58 @@ fn mask_at(x: i32, y: i32) -> f32 { return textureLoad(mask, vec2<i32>(x, y), 0)
 fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let ip = vec2<i32>(frag.xy);
     let dims = vec2<i32>(textureDimensions(src));
-    let kind = p.ints.x;
     var px = textureLoad(src, ip, 0);
-    if (kind == 0) {
-        // Chroma key (OBS's maths): distance in the Cb/Cr plane from the key colour.
-        let y = luma(px.rgb);
-        let cb = (px.b - y) / 1.8556;
-        let cr = (px.r - y) / 1.5748;
-        let base = length(vec2<f32>(cb - p.f0.x, cr - p.f0.y)) - p.f0.z;
-        let alpha = pow(clamp(base / p.f0.w, 0.0, 1.0), 1.5);
-        let spill = pow(clamp(base / p.f1.x, 0.0, 1.0), 1.5);
-        let grey = clamp(y, 0.0, 1.0);
-        return vec4<f32>(grey + (px.rgb - vec3<f32>(grey)) * spill, px.a * alpha);
-    } else if (kind == 1) {
-        // Colour correction: tone curve, hue rotation, saturation, opacity.
-        var v = pow(px.rgb, vec3<f32>(p.f0.x));
-        v = clamp((v - vec3<f32>(0.5)) * p.f0.y + vec3<f32>(0.5 + p.f0.z), vec3<f32>(0.0), vec3<f32>(1.0));
-        if (p.f1.y < 0.5) {
-            v = vec3<f32>(dot(p.m0.xyz, v), dot(p.m1.xyz, v), dot(p.m2.xyz, v));
+    for (var i: u32 = 0u; i < p.count.x; i = i + 1u) {
+        let op = p.ops[i];
+        let kind = op.ints.x;
+        if (kind == 0) {
+            // Chroma key (OBS's maths): distance in the Cb/Cr plane from the key colour.
+            let y = luma(px.rgb);
+            let cb = (px.b - y) / 1.8556;
+            let cr = (px.r - y) / 1.5748;
+            let base = length(vec2<f32>(cb - op.f0.x, cr - op.f0.y)) - op.f0.z;
+            let alpha = pow(clamp(base / op.f0.w, 0.0, 1.0), 1.5);
+            let spill = pow(clamp(base / op.f1.x, 0.0, 1.0), 1.5);
+            let grey = clamp(y, 0.0, 1.0);
+            px = q8(vec4<f32>(grey + (px.rgb - vec3<f32>(grey)) * spill, px.a * alpha));
+        } else if (kind == 1) {
+            // Colour correction: tone curve, hue rotation, saturation, opacity.
+            var v = pow(px.rgb, vec3<f32>(op.f0.x));
+            v = clamp((v - vec3<f32>(0.5)) * op.f0.y + vec3<f32>(0.5 + op.f0.z), vec3<f32>(0.0), vec3<f32>(1.0));
+            if (op.f1.y < 0.5) {
+                v = vec3<f32>(dot(op.m0.xyz, v), dot(op.m1.xyz, v), dot(op.m2.xyz, v));
+            }
+            let y = luma(v);
+            v = clamp(vec3<f32>(y) + (v - vec3<f32>(y)) * op.f0.w, vec3<f32>(0.0), vec3<f32>(1.0));
+            px = q8(vec4<f32>(v, px.a * clamp(op.f1.x, 0.0, 1.0)));
+        } else if (kind == 2) {
+            // Scroll with wrap-around. Always alone in its pass (see `MAX_FUSED`).
+            let s = vec2<i32>((ip.x - op.ints.y) % dims.x + dims.x, (ip.y - op.ints.z) % dims.y + dims.y) % dims;
+            px = textureLoad(src, s, 0);
+        } else if (kind == 3) {
+            let o = lut_sample(px.rgb, op);
+            let v = clamp(px.rgb + (o - px.rgb) * op.f0.x, vec3<f32>(0.0), vec3<f32>(1.0));
+            px = q8(vec4<f32>(v, px.a));
+        } else {
+            // Person mask, upsampled bilinearly, sharpened around a threshold.
+            let size = f32(textureDimensions(mask).x);
+            let hi_i = i32(size) - 1;
+            let fx = clamp((f32(ip.x) + 0.5) / f32(dims.x) * size - 0.5, 0.0, size - 1.0);
+            let fy = clamp((f32(ip.y) + 0.5) / f32(dims.y) * size - 0.5, 0.0, size - 1.0);
+            let x0 = i32(floor(fx));
+            let y0 = i32(floor(fy));
+            let x1 = min(x0 + 1, hi_i);
+            let y1 = min(y0 + 1, hi_i);
+            let tx = fx - f32(x0);
+            let ty = fy - f32(y0);
+            let top = mix(mask_at(x0, y0), mask_at(x1, y0), tx);
+            let bot = mix(mask_at(x0, y1), mask_at(x1, y1), tx);
+            let t = clamp((mix(top, bot, ty) - op.f0.x) / (op.f0.y - op.f0.x), 0.0, 1.0);
+            let m = t * t * (3.0 - 2.0 * t);
+            px = q8(vec4<f32>(px.rgb, px.a * m));
         }
-        let y = luma(v);
-        v = clamp(vec3<f32>(y) + (v - vec3<f32>(y)) * p.f0.w, vec3<f32>(0.0), vec3<f32>(1.0));
-        return vec4<f32>(v, px.a * clamp(p.f1.x, 0.0, 1.0));
-    } else if (kind == 2) {
-        // Scroll with wrap-around.
-        let s = vec2<i32>((ip.x - p.ints.y) % dims.x + dims.x, (ip.y - p.ints.z) % dims.y + dims.y) % dims;
-        return textureLoad(src, s, 0);
-    } else if (kind == 3) {
-        let o = lut_sample(px.rgb);
-        let v = clamp(px.rgb + (o - px.rgb) * p.f0.x, vec3<f32>(0.0), vec3<f32>(1.0));
-        return vec4<f32>(v, px.a);
-    } else {
-        // Person mask, upsampled bilinearly, sharpened around a threshold.
-        let size = f32(textureDimensions(mask).x);
-        let hi_i = i32(size) - 1;
-        let fx = clamp((f32(ip.x) + 0.5) / f32(dims.x) * size - 0.5, 0.0, size - 1.0);
-        let fy = clamp((f32(ip.y) + 0.5) / f32(dims.y) * size - 0.5, 0.0, size - 1.0);
-        let x0 = i32(floor(fx));
-        let y0 = i32(floor(fy));
-        let x1 = min(x0 + 1, hi_i);
-        let y1 = min(y0 + 1, hi_i);
-        let tx = fx - f32(x0);
-        let ty = fy - f32(y0);
-        let top = mix(mask_at(x0, y0), mask_at(x1, y0), tx);
-        let bot = mix(mask_at(x0, y1), mask_at(x1, y1), tx);
-        let t = clamp((mix(top, bot, ty) - p.f0.x) / (p.f0.y - p.f0.x), 0.0, 1.0);
-        let m = t * t * (3.0 - 2.0 * t);
-        return vec4<f32>(px.rgb, px.a * m);
     }
+    return px;
 }
 "#;
 
@@ -114,6 +135,25 @@ struct Params {
     m0: [f32; 4],
     m1: [f32; 4],
     m2: [f32; 4],
+}
+
+/// The ops fused into one pass plus the count. The array stride of [`Params`] is already 16-byte
+/// aligned (six `vec4`s), so the Rust layout matches WGSL's storage-buffer layout exactly.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FusedParams {
+    count: [u32; 4],
+    ops: [Params; MAX_FUSED],
+}
+
+impl FusedParams {
+    fn new(ops: &[Params]) -> Self {
+        debug_assert!(ops.len() <= MAX_FUSED);
+        let mut p = Self::zeroed();
+        p.count[0] = ops.len() as u32;
+        p.ops[..ops.len()].copy_from_slice(ops);
+        p
+    }
 }
 
 type Target = ((u32, u32), wgpu::Texture, wgpu::TextureView);
@@ -131,6 +171,9 @@ pub(crate) struct Fx {
     free: Vec<Target>,
     /// Targets handed out for the frame being prepared; they go back to `free` on the next frame.
     used: Vec<Target>,
+    /// B5: fuse consecutive pointwise filters into one pass. The compositor keeps this in sync with
+    /// its own `fx_fusion` (so `FERROUS_NO_FILTER_FUSION=1` gives the per-pass reference).
+    fusion: bool,
 }
 
 fn target_usage() -> wgpu::TextureUsages {
@@ -138,7 +181,7 @@ fn target_usage() -> wgpu::TextureUsages {
 }
 
 impl Fx {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, fusion: bool) -> Self {
         let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -156,9 +199,11 @@ impl Fx {
                 entry(
                     0,
                     wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
-                        min_binding_size: None,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<FusedParams>() as u64
+                        ),
                     },
                 ),
                 entry(1, tex(wgpu::TextureViewDimension::D2)),
@@ -250,7 +295,13 @@ impl Fx {
             mask: None,
             free: Vec::new(),
             used: Vec::new(),
+            fusion,
         }
+    }
+
+    /// Enables or disables filter fusion for the next [`Fx::run`].
+    pub(crate) fn set_fusion(&mut self, on: bool) {
+        self.fusion = on;
     }
 
     /// Call once per frame before any [`Fx::run`]: last frame's targets are free again, and LUTs
@@ -441,8 +492,59 @@ impl Fx {
         p
     }
 
-    /// Runs `ops` over `src` (size `size`), returning the final texture view. Each step draws into a
-    /// fresh or recycled target; the encoder is the caller's.
+    /// Splits `ops` into passes: consecutive pointwise filters fuse into one pass (B5), a scroll is
+    /// its own pass, and identity steps are skipped entirely. A group may hold at most one LUT and
+    /// one mask texture because the shader binds one of each per pass; a conflicting LUT/mask starts
+    /// a new group, so a chain with several distinct LUTs still runs every op in order.
+    fn groups<'a>(&self, ops: &'a [GpuFilter], size: (u32, u32)) -> Vec<Vec<&'a GpuFilter>> {
+        let fuse = self.fusion;
+        let mut groups: Vec<Vec<&GpuFilter>> = Vec::new();
+        let mut cur: Vec<&GpuFilter> = Vec::new();
+        let mut cur_lut: Option<usize> = None;
+        let mut cur_mask: Option<u64> = None;
+        for op in ops {
+            if op.is_identity(size) {
+                continue;
+            }
+            let lut = match op {
+                GpuFilter::Lut { lut, .. } => Some(Arc::as_ptr(lut) as usize),
+                _ => None,
+            };
+            let mask = match op {
+                GpuFilter::Matte { mask, .. } => Some(mask.version),
+                _ => None,
+            };
+            // A scroll changes which source pixel every output pixel reads, so it never joins a
+            // pointwise run; a LUT/mask change needs its own bind group; `MAX_FUSED` bounds the UBO.
+            let barrier = matches!(op, GpuFilter::Scroll { .. });
+            let conflict = !fuse
+                || barrier
+                || cur.len() >= MAX_FUSED
+                || lut.is_some_and(|k| cur_lut.is_some_and(|c| c != k))
+                || mask.is_some_and(|v| cur_mask.is_some_and(|c| c != v));
+            if conflict && !cur.is_empty() {
+                groups.push(std::mem::take(&mut cur));
+                cur_lut = None;
+                cur_mask = None;
+            }
+            cur_lut = cur_lut.or(lut);
+            cur_mask = cur_mask.or(mask);
+            cur.push(op);
+            if barrier || !fuse {
+                groups.push(std::mem::take(&mut cur));
+                cur_lut = None;
+                cur_mask = None;
+            }
+        }
+        if !cur.is_empty() {
+            groups.push(cur);
+        }
+        groups
+    }
+
+    /// Runs `ops` over `src` (size `size`), returning the final texture view and the number of
+    /// passes actually drawn (fewer than `ops.len()` when steps are identity or fused). Each pass
+    /// draws into a fresh or recycled target; the encoder is the caller's.
     pub(crate) fn run(
         &mut self,
         device: &wgpu::Device,
@@ -451,23 +553,34 @@ impl Fx {
         src: &wgpu::TextureView,
         size: (u32, u32),
         ops: &[GpuFilter],
-    ) -> wgpu::TextureView {
+    ) -> (wgpu::TextureView, u64) {
+        let groups = self.groups(ops, size);
         let mut cur = src.clone();
-        for op in ops {
-            let params = Self::params(op, size);
+        let mut passes = 0u64;
+        for group in &groups {
+            let params: Vec<Params> = group.iter().map(|op| Self::params(op, size)).collect();
+            let fused = FusedParams::new(&params);
+            // Only the first LUT/mask in a group is bound; the grouping above guarantees every op
+            // in the group uses it.
+            let lut = group
+                .iter()
+                .find_map(|op| match op {
+                    GpuFilter::Lut { lut, .. } => Some(self.lut_view(device, queue, lut)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| self.dummy_lut.clone());
+            let mask = group
+                .iter()
+                .find_map(|op| match op {
+                    GpuFilter::Matte { mask, .. } => Some(self.mask_view(device, queue, mask)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| self.dummy_mask.clone());
             let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("fx params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
+                contents: bytemuck::bytes_of(&fused),
+                usage: wgpu::BufferUsages::STORAGE,
             });
-            let lut = match op {
-                GpuFilter::Lut { lut, .. } => self.lut_view(device, queue, lut),
-                _ => self.dummy_lut.clone(),
-            };
-            let mask = match op {
-                GpuFilter::Matte { mask, .. } => self.mask_view(device, queue, mask),
-                _ => self.dummy_mask.clone(),
-            };
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("fx"),
                 layout: &self.layout,
@@ -499,7 +612,9 @@ impl Fx {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            // The full-screen triangle writes every pixel, so loading the recycled
+                            // target (instead of clearing it) cannot show and saves the fill.
+                            load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -513,7 +628,8 @@ impl Fx {
                 pass.draw(0..3, 0..1);
             }
             cur = out;
+            passes += 1;
         }
-        cur
+        (cur, passes)
     }
 }

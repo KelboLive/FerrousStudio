@@ -342,6 +342,38 @@ impl PartialEq for GpuFilter {
 }
 
 impl GpuFilter {
+    /// True when this step leaves every pixel exactly as it found it, so running it is pure cost
+    /// (the defaults of an untouched filter). `size` is the source size: a scroll that wraps a whole
+    /// frame is a no-op as well.
+    pub fn is_identity(&self, size: (u32, u32)) -> bool {
+        match self {
+            GpuFilter::ChromaKey { .. } => false,
+            GpuFilter::ColorCorrection {
+                gamma,
+                contrast,
+                brightness,
+                saturation,
+                hue_shift,
+                opacity,
+            } => {
+                *gamma == 0.0
+                    && *contrast == 0.0
+                    && *brightness == 0.0
+                    && *saturation == 0.0
+                    && hue_shift.abs() < 0.01
+                    && *opacity == 1.0
+            }
+            GpuFilter::Scroll { dx, dy } => {
+                let w = size.0.max(1) as i64;
+                let h = size.1.max(1) as i64;
+                (dx.round() as i64).rem_euclid(w) == 0 && (dy.round() as i64).rem_euclid(h) == 0
+            }
+            // The shader clamps the amount to 0..1, so a non-positive amount is a pure copy.
+            GpuFilter::Lut { amount, .. } => *amount <= 0.0,
+            GpuFilter::Matte { .. } => false,
+        }
+    }
+
     /// The CPU version of this step (used when there is no GPU compositor).
     pub fn apply_cpu(&self, frame: &VideoFrame) -> VideoFrame {
         match self {
@@ -553,6 +585,8 @@ impl VideoFilterChain {
                 VideoFilter::Plugin { .. } => unreachable!("plugin chains return early"),
             }
         }
+        // Defaults cost nothing: an identity step is dropped before it can be a prefix key or a pass.
+        plan.retain(|f| !f.is_identity((frame.width, frame.height)));
         Some((plan, err))
     }
 
@@ -687,6 +721,36 @@ mod tests {
 
     fn px(f: &VideoFrame, i: usize) -> [u8; 4] {
         f.data[i * 4..i * 4 + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn plan_drops_identity_defaults_but_keeps_real_filters() {
+        let f = VideoFrame::solid(8, 8, [10, 20, 30, 255]);
+        let identity = VideoFilter::ColorCorrection {
+            gamma: 0.0,
+            contrast: 0.0,
+            brightness: 0.0,
+            saturation: 0.0,
+            hue_shift: 0.0,
+            opacity: 1.0,
+        };
+        let mut chain = VideoFilterChain::default();
+        let identity = vec![ferrous_core::filters::Filter::new(identity)];
+        let (plan, err) = chain.plan(&f, &identity).expect("no plugin step");
+        assert!(err.is_none());
+        assert!(plan.is_empty(), "an untouched filter costs no pass");
+
+        let real = VideoFilter::ColorCorrection {
+            gamma: 0.2,
+            contrast: 0.0,
+            brightness: 0.0,
+            saturation: 0.0,
+            hue_shift: 0.0,
+            opacity: 1.0,
+        };
+        let real = vec![ferrous_core::filters::Filter::new(real)];
+        let (plan, _) = chain.plan(&f, &real).expect("no plugin step");
+        assert_eq!(plan.len(), 1, "a real correction still runs");
     }
 
     #[test]

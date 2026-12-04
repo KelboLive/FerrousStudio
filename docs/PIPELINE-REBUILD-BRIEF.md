@@ -377,7 +377,20 @@ one-line Result.
   unchanged.
 - **Verify:** static 10-minute recording; copy counter; `repeats`/`skipped` stats.
 
-#### [ ] P1-3 — Filter pass overhead
+#### [x] P1-3 — Filter pass overhead
+
+> **Result:** built-in chains now fuse into one pass (B5): a 3-filter chain runs **1.00 pass/frame**
+> instead of 3.00 in `render_bench filters`, and a 1080p timing harness measures **0.151 → 0.081
+> ms/frame (−47 %)** for the same colour + chroma + LUT chain. Identity/default steps cost no pass
+> (a defaults-only chain composes with 0.00 filter passes and byte-identical output). Fused output
+> is **byte-identical** to the per-pass path (new test compares both paths on 24,576 bytes, 0
+> differ; the shader rounds to 8-bit after each op exactly like the intermediate targets). Compose
+> GPU time is unchanged at 0.01 ms, engine work 1.13 → 1.10 ms in the same binary (within noise);
+> no extra copies or read-backs. A scroll is a fusion barrier and a second distinct LUT/mask starts
+> a new pass, so long chains fall back cleanly. `FERROUS_NO_FILTER_FUSION=1` restores the per-pass
+> reference. Deferred: the persistent dynamic-offset UBO/bind-group cache, dimensions in the
+> uniform and spare-pool trimming; fusing removed most of the per-filter UBO/bind-group churn and
+> the redundant clear.
 
 - **Why:** per-filter uniform buffer + bind group allocation per frame; `textureDimensions()` per
   tap; redundant clears; untrimmed spare pools.
@@ -720,7 +733,7 @@ Environment:
 | P0-6 compose at output res | done | e015379 | 4K canvas → 1080p compose when encoder-only: tile work 8160→2040 (−75 %), compose GPU ~20 % lower, no lagged frames; 640×360→320×180 e2e composes 320×180 with 60 tiles. Parity Auto/Area mean 0.003/max 1, Bilinear 0.078/2, SSIM 1.00000. Base fallback for shared ring/studio/transitions/vcam/Link/nested/in-process encoders/cross-aspect. |
 | P1-1 scale+convert | done | 3555e10 | Output scaling fused into the NV12 Y/UV pass; gate accepts smaller same-aspect targets, engine plans one NV12 size per frame (Scaled/Canvas/Off). 4K to 1080p NVENC: compose GPU 7.50/12.0 % to 2.60/3.0 %, engine work 10.27 to 1.15 ms/frame, BGRA read-backs 1.00 to 0.00, 60 fps, SSIM 0.999546. Default (Auto/Bilinear) pixel-identical; new bgra_readbacks counter. Also fixed a latent vertical-canvas pixel-less-frame stall. |
 | P1-2 repeat/no-copy | done | af35c85 | Static frames re-submit the same immutable NV12 input with a separate bitstream ring; 10-minute static run: 0 NV12 copies, 0 skipped ticks, one packet per tick. Hardware test is `#[ignore]`. |
-| P1-3 filter overhead | open | | |
+| P1-3 filter overhead | done | | Built-in pointwise chains fuse into one pass (colour/chroma/LUT in the bench): filter passes 3.00 → 1.00/frame, 1080p chain GPU time 0.151 → 0.081 ms/frame (−47 %), byte-identical parity; identity defaults cost 0 passes; `FERROUS_NO_FILTER_FUSION=1` keeps the per-pass reference. |
 | P1-4 timestamps/env/stale | open | | |
 | P1-5 nested scenes GPU | open | | |
 | P1-6 aux/studio/vertical | open | | |

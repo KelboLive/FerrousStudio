@@ -2282,6 +2282,9 @@ pub struct GpuCompositor {
     /// Video filter passes (chroma key, colour, scroll, LUT, background mask).
     /// Created the first time a layer has filters, so a driver problem with these shaders can't stop startup.
     fx: Option<Fx>,
+    /// B5: run consecutive built-in filters in one pass. `FERROUS_NO_FILTER_FUSION=1` forces the
+    /// old one-pass-per-filter path (the reference the parity test compares against).
+    fx_fusion: bool,
     adapter_name: String,
     software: bool,
     /// Timestamp queries around the compositing pass, when supported.
@@ -2654,6 +2657,7 @@ impl GpuCompositor {
             yuv: None,
             spare_yuv: Vec::new(),
             fx: None,
+            fx_fusion: std::env::var_os("FERROUS_NO_FILTER_FUSION").is_none(),
             adapter_name,
             software,
             timing,
@@ -3679,7 +3683,7 @@ impl GpuCompositor {
             .collect();
         if self.fx.is_none() && order.iter().any(|&i| !layers[i].filters.is_empty()) {
             log::info!("GPU filters: compiling shaders");
-            self.fx = Some(Fx::new(&self.device, &self.queue));
+            self.fx = Some(Fx::new(&self.device, &self.queue, self.fx_fusion));
             log::info!("GPU filters: ready");
         }
         if let Some(fx) = self.fx.as_mut() {
@@ -3695,10 +3699,6 @@ impl GpuCompositor {
                 if l.filters.is_empty() {
                     return Some(src);
                 }
-                // `fx.run` draws one pass per filter; only count them when the filter pipeline exists.
-                if self.fx.is_some() {
-                    filter_passes += l.filters.len() as u64;
-                }
                 let enc = fx_encoder.get_or_insert_with(|| {
                     self.device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3706,14 +3706,21 @@ impl GpuCompositor {
                         })
                 });
                 Some(match self.fx.as_mut() {
-                    Some(fx) => fx.run(
-                        &self.device,
-                        &self.queue,
-                        enc,
-                        &src,
-                        (l.frame.width, l.frame.height),
-                        l.filters,
-                    ),
+                    Some(fx) => {
+                        // Identity steps are skipped and pointwise chains fuse, so the counter
+                        // follows the passes actually drawn, not the number of filters configured.
+                        fx.set_fusion(self.fx_fusion);
+                        let (view, passes) = fx.run(
+                            &self.device,
+                            &self.queue,
+                            enc,
+                            &src,
+                            (l.frame.width, l.frame.height),
+                            l.filters,
+                        );
+                        filter_passes += passes;
+                        view
+                    }
                     None => src,
                 })
             })
@@ -6490,6 +6497,213 @@ mod tests {
         let mut reversed = chain;
         reversed.reverse();
         check_filters(reversed, 10);
+    }
+
+    #[test]
+    fn fused_filter_chain_is_byte_identical_to_per_pass() {
+        let Some(mut g) = gpu(96, 64) else { return };
+        let f = varied(96, 64);
+        // A tinting 3x3x3 cube, so the LUT pass is real and non-identity.
+        let mut text = String::from("LUT_3D_SIZE 3\n");
+        for b in 0..3 {
+            for g_ in 0..3 {
+                for r in 0..3 {
+                    let (r, g_, b) = (r as f32 / 2.0, g_ as f32 / 2.0, b as f32 / 2.0);
+                    text.push_str(&format!(
+                        "{} {} {}\n",
+                        (g_ * 0.8 + 0.1).min(1.0),
+                        (b * 0.9).min(1.0),
+                        (r * 0.5 + 0.3).min(1.0)
+                    ));
+                }
+            }
+        }
+        let lut = Arc::new(crate::filters::Lut3d::parse(&text).unwrap());
+        let chain = [
+            GpuFilter::ColorCorrection {
+                gamma: 0.2,
+                contrast: 0.1,
+                brightness: 0.05,
+                saturation: 0.3,
+                hue_shift: 25.0,
+                opacity: 0.9,
+            },
+            GpuFilter::ChromaKey {
+                key_rgb: [0, 255, 0],
+                similarity: 400,
+                smoothness: 80,
+                spill: 100,
+            },
+            GpuFilter::Lut {
+                lut: lut.clone(),
+                amount: 0.7,
+            },
+        ];
+        let layer_for = || Layer {
+            frame: &f,
+            transform: Transform::default(),
+            filters: &chain,
+        };
+        // Caching would hide the filter path on the second call.
+        g.prefix_enabled = false;
+        g.damage_enabled = false;
+        g.fx_fusion = false;
+        let per_pass = g.compose_into(&[layer_for()], Vec::new(), false);
+        let unfused = g.take_pipeline_counters().filter_passes;
+        g.fx_fusion = true;
+        let fused = g.compose_into(&[layer_for()], Vec::new(), false);
+        let passes = g.take_pipeline_counters().filter_passes;
+        assert_eq!(unfused, 3, "one pass per filter with fusion off");
+        assert_eq!(passes, 1, "the whole pointwise chain is one pass");
+        let diffs = fused
+            .data
+            .iter()
+            .zip(per_pass.data.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        let worst = fused
+            .data
+            .iter()
+            .zip(per_pass.data.iter())
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            (diffs, worst),
+            (0, 0),
+            "fusion changed pixels ({diffs} bytes differ, max {worst})"
+        );
+    }
+
+    #[test]
+    fn identity_filters_run_no_pass_and_match_the_plain_layer() {
+        let Some(mut g) = gpu(96, 64) else { return };
+        let f = varied(96, 64);
+        let identity_lut = {
+            let mut text = String::from("LUT_3D_SIZE 2\n");
+            for b in 0..2 {
+                for g_ in 0..2 {
+                    for r in 0..2 {
+                        text.push_str(&format!("{r} {g_} {b}\n"));
+                    }
+                }
+            }
+            Arc::new(crate::filters::Lut3d::parse(&text).unwrap())
+        };
+        // Every default that costs a pass when untouched, in one chain.
+        let chain = [
+            GpuFilter::ColorCorrection {
+                gamma: 0.0,
+                contrast: 0.0,
+                brightness: 0.0,
+                saturation: 0.0,
+                hue_shift: 0.0,
+                opacity: 1.0,
+            },
+            GpuFilter::Scroll { dx: 0.0, dy: 0.0 },
+            GpuFilter::Lut {
+                lut: identity_lut,
+                amount: 0.0,
+            },
+        ];
+        g.prefix_enabled = false;
+        g.damage_enabled = false;
+        let filtered = g.compose_into(
+            &[Layer {
+                frame: &f,
+                transform: Transform::default(),
+                filters: &chain,
+            }],
+            Vec::new(),
+            false,
+        );
+        let passes = g.take_pipeline_counters().filter_passes;
+        let plain = g.compose_into(&[layer(&f)], Vec::new(), false);
+        assert_eq!(passes, 0, "identity filters cost no pass");
+        assert_eq!(filtered.data, plain.data, "identity filters changed pixels");
+    }
+
+    /// P1-3 evidence (ignored: it measures, it does not assert pixels): GPU throughput of the same
+    /// three-filter chain as three full-screen passes vs one fused pass at 1080p. Run with
+    /// `cargo test -p ferrous-render --lib -- --ignored --nocapture filter_chain_gpu_time`.
+    #[test]
+    #[ignore = "GPU timing evidence; run explicitly with --ignored --nocapture"]
+    fn filter_chain_gpu_time_three_passes_vs_fused() {
+        let Some(mut g) = gpu(1920, 1080) else { return };
+        let f = varied(1920, 1080);
+        let key = g.texture_for(&f);
+        let src = g.view_for(key);
+        let mut text = String::from("LUT_3D_SIZE 3\n");
+        for b in 0..3 {
+            for g_ in 0..3 {
+                for r in 0..3 {
+                    let (r, g_, b) = (r as f32 / 2.0, g_ as f32 / 2.0, b as f32 / 2.0);
+                    text.push_str(&format!(
+                        "{} {} {}\n",
+                        (g_ * 0.8 + 0.1).min(1.0),
+                        (b * 0.9).min(1.0),
+                        (r * 0.5 + 0.3).min(1.0)
+                    ));
+                }
+            }
+        }
+        let lut = Arc::new(crate::filters::Lut3d::parse(&text).unwrap());
+        let chain = [
+            GpuFilter::ColorCorrection {
+                gamma: 0.2,
+                contrast: 0.1,
+                brightness: 0.05,
+                saturation: 0.3,
+                hue_shift: 25.0,
+                opacity: 0.9,
+            },
+            GpuFilter::ChromaKey {
+                key_rgb: [0, 255, 0],
+                similarity: 400,
+                smoothness: 80,
+                spill: 100,
+            },
+            GpuFilter::Lut {
+                lut: lut.clone(),
+                amount: 0.7,
+            },
+        ];
+        let live = [Arc::as_ptr(&lut) as usize];
+        let mut fx = Fx::new(&g.device, &g.queue, false);
+        let bench = |fx: &mut Fx, fuse: bool| -> f32 {
+            fx.set_fusion(fuse);
+            let frames = 200u32;
+            // Let the driver settle and the target pool warm up.
+            for _ in 0..20 {
+                fx.begin_frame(&live);
+                let mut enc = g
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                let _ = fx.run(&g.device, &g.queue, &mut enc, &src, (1920, 1080), &chain);
+                g.queue.submit([enc.finish()]);
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..frames {
+                fx.begin_frame(&live);
+                let mut enc = g
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                let _ = fx.run(&g.device, &g.queue, &mut enc, &src, (1920, 1080), &chain);
+                g.queue.submit([enc.finish()]);
+            }
+            let _ = g.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(30)),
+            });
+            start.elapsed().as_secs_f32() * 1000.0 / frames as f32
+        };
+        let per_pass = bench(&mut fx, false);
+        let fused = bench(&mut fx, true);
+        eprintln!(
+            "1080p 3-filter chain: 3 passes {per_pass:.3} ms/frame, fused 1 pass {fused:.3} ms/frame \
+             ({:.0}% lower)",
+            (1.0 - fused / per_pass) * 100.0
+        );
     }
 
     #[test]

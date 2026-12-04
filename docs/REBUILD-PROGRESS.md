@@ -113,7 +113,8 @@ still marked open); this page follows the commits and code comments.
 | Qt remaining panels | Stats/Performance (ABI ready), filters/presets, Link/audio, projector/multiview, vertical canvas, the rest of Setup (benchmark, pre-flight, wizard). | None yet. |
 
 ## Next queue (dependency order)
-1. **Finish P1.** P1-4 is done (`36ea7d7`); next P1-1 scale+convert and P1-3 filter overhead,
+1. **Finish P1.** P1-4 is done (`36ea7d7`), P1-3 filter fusion is done (one pass for a
+   pointwise chain, identity steps free, byte-identical parity); next P1-1 scale+convert,
    each measured against the pipeline budget gate. P1-5/P1-7 stay deferred by the GPU budget.
 2. **Output lifecycle follow-ups — closed.** All seven hooks the output ABI used to approximate are
    now resolved; the last two (`Control` lifetime across an apply, and the virtual-camera
