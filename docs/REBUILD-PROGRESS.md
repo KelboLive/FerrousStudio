@@ -133,7 +133,7 @@ still marked open); this page follows the commits and code comments.
    pass. Filters, Stats/Performance and the vertical canvas are done (`9251107`, `d9152ba`,
    `776cd2a`).
 4. **Remote control gaps:** `wss://`/TLS, Studio Mode (the shell has no preview/program pair, so
-   those requests answer 205), virtual-camera request types, and the request types the dispatcher
+   in the Qt shell `GetCurrentPreviewScene`/`SetCurrentPreviewScene`/`TriggerStudioModeTransition` answer 506 and `SetStudioModeEnabled(true)` answers 205; see `docs/REMOTE-PROTOCOL.md`), virtual-camera request types, and the request types the dispatcher
    does not own yet (filters, transforms, media transport, scene-item order).
 5. **M2 device loss.** Stage 0 done: `docs/DEVICE-OWNERSHIP.md` (ownership, epoch = shared-preview
    generation, detection, rebuild sequence, five staged steps). Finding: `WINDOW_DEVICE` is lent only
