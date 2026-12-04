@@ -345,7 +345,7 @@ fn nested_cycles(c: &SceneCollection) -> Vec<String> {
         })
         .collect();
     let mut out = Vec::new();
-    for start in 0..edges.len() {
+    for (start, _first) in edges.iter().enumerate() {
         let mut stack = vec![start];
         let mut seen = BTreeSet::new();
         let mut cyc = false;

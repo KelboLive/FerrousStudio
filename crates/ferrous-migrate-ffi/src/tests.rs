@@ -928,7 +928,7 @@ fn abi_end_to_end_against_a_config_folder() {
     }
     // Only the file this test wrote was added.
     let mut after = snapshot(&d);
-    after.retain(|(p, _, _)| p != "elsewhere/l.ron");
+    after.retain(|(p, _, _)| p.replace("\\", "/") != "elsewhere/l.ron");
     assert_eq!(after, before);
     std::env::remove_var("FERROUS_CONFIG_DIR");
 }
