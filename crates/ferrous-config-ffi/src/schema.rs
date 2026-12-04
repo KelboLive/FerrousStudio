@@ -611,6 +611,11 @@ fn build_tabs() -> Vec<Tab> {
                                 .collect(),
                         )
                         .kw("mkv mp4 mov container"),
+                    Field::new("record.join_recovered_segments", "Join recovered segments", Kind::Bool)
+                        .help(
+                            "After a GPU/encoder failure the recording continues in a new segment. Join them into one (joined) file when recording stops; the segments are kept.",
+                        )
+                        .kw("recover join concat segment"),
                 ],
             },
             Group {
