@@ -148,9 +148,10 @@ still marked open); this page follows the commits and code comments.
 ## Decisions pending
 
 - **FFmpeg in the Qt payload.** `docs/FFMPEG-STRATEGY.md` measures bundle / require / first-run
-  download (ffmpeg only: +165 MiB staged, zip about 98.5 to 166 MB, installer about 61 to 111 MB) and
-  recommends bundling the pinned GPL build without ffprobe. Needs the owner's signature; packaging
-  is unchanged.
+  download (ffmpeg only: +165.0 MiB staged, zip 98.5 to 168.3 MB, installer 61.2 to 106.6 MB) and
+  recommends bundling the pinned GPL build without ffprobe. It also documents the real gap: nothing
+  runs pre-flight at launch and nothing gates Start, so a missing FFmpeg is only discovered after the
+  user presses Record. Needs the owner's signature; packaging is unchanged.
 - **GPU budget as an absolute rule.** `GPU-BUDGET.md` says binding and already rejects
   P1-5, P1-7, B8 and B9; confirm that it stays absolute (including the "needs proof" list)
   rather than case-by-case, because it blocks those tasks.
