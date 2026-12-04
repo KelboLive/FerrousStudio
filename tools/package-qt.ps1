@@ -810,7 +810,18 @@ $hotkeysFfi = Join-Path $StagingDir 'ferrous_hotkeys_ffi.dll'
         if (-not (Test-Path -LiteralPath $stderrPath)) {
             throw "Qt stderr log was not created: $stderrPath"
         }
-        $log = Get-Content -LiteralPath $stderrPath -Raw
+        # The process-alive window above is enough to catch a crash, but a cold first launch
+        # (Defender scanning ~370 MB just written by windeployqt) can take far longer than six
+        # seconds to print the KDDW import line. Wait for the line instead of sampling once.
+        $logDeadline = (Get-Date).AddSeconds(60)
+        do {
+            $log = Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue
+            if ($log -match 'KDDW import paths:' -or $process.HasExited) {
+                break
+            }
+            Start-Sleep -Milliseconds 250
+        } while ((Get-Date) -lt $logDeadline)
+        if ($null -eq $log) { $log = '' }
         $stagingSlash = $StagingDir -replace '\\', '/'
 
         if ($log -notmatch 'KDDW import paths:') {
