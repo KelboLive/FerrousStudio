@@ -7,6 +7,7 @@ install or build it. The documents here go deeper.
 |---|---|
 | [GUIDE.md](GUIDE.md) | The practical user guide: first run, sources, audio, recording, streaming, the vertical canvas, Ferrous Link, Soundboard/TikTok docks and troubleshooting. |
 | [USER-GUIDE.md](USER-GUIDE.md) | The Qt shell (beta) user guide: installer vs portable, first run, recording, streaming, scenes/sources/filters, audio, docks, setup/pre-flight/diagnostics, troubleshooting and file locations. |
+| [KNOWN-ISSUES.md](KNOWN-ISSUES.md) | The Qt beta's known issues: what is fixed and worth retesting, limitations by area with workarounds, what is by design, how to report, and the triage/hotfix rule. |
 | [PLUGINS.md](PLUGINS.md) | The native C-ABI plugin format: sources, filters, the host and the example plugin. |
 | [OBS_PLUGIN_BRIDGE.md](OBS_PLUGIN_BRIDGE.md) | Running OBS plugin sources through the real `libobs`, and what is and isn't supported yet. |
 | [LINK_THREAT_MODEL.md](LINK_THREAT_MODEL.md) | What Ferrous Link protects, the attacks considered, the remaining weaknesses and the tests that verify the fixes. |
