@@ -1325,11 +1325,21 @@ FerrousCode ferrous_source_info(struct FerrousEngine *handle, uint64_t id, uint3
 /**
  * Asks the engine to retry a source whose plugin host gave up (M1 recovery).
  *
- * Returns `FERROUS_OK` when the request was queued, `FERROUS_E_INVALID` when the id is not a
- * source in the live scene, and the usual lifecycle codes when the engine is not running. The
- * retry itself happens on the engine's own thread; poll `ferrous_source_info` (its `out_error`
- * carries "attempt N/5") or the event queue for the outcome. Safe to call repeatedly: a retry
- * while the host is already starting/running is a no-op that still returns `FERROUS_OK`.
+ * `Engine::retry_source` only records the request; the source's own worker acts on it when it is
+ * in `Failed` or backing off, and deliberately ignores it while starting or running. This is
+ * therefore a *request*, not a state change: **any known id returns `FERROUS_OK`**, including a
+ * healthy source for which the retry is a no-op. That is the engine's semantics (the worker's
+ * serve loop consumes and discards a retry), so a UI toggle can call it without first polling
+ * whether the source is failed; `ferrous_source_info` says whether there was anything to retry.
+ *
+ * An id that is not a source on any scene returns `FERROUS_E_INVALID` with a message naming the
+ * id, and the handle keeps its previous state. Engine availability follows the other source
+ * calls: `FERROUS_E_AGAIN` while an async start is in flight, `FERROUS_E_BUSY` while a
+ * synchronous command owns the engine (this call never waits), and `FERROUS_E_NOT_RUNNING`
+ * after a failed start. A null handle is `FERROUS_E_INVALID`, like the neighbouring calls.
+ *
+ * The retry itself happens on the engine's own thread; poll `ferrous_source_info` (its
+ * `out_error` carries "attempt N/5") or the event queue for the outcome.
  *
  * # Safety
  * `handle` must be live.

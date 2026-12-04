@@ -145,6 +145,7 @@ inside the engine.
 | `ferrous_source_move(handle, id, scene, index)` | Move/reorder by stable id. |
 | `ferrous_source_set_visible(handle, id, visible)` | Show or hide a source. |
 | `ferrous_source_info(handle, id, &w, &h, &error)` | Read native size and last source error. |
+| `ferrous_source_retry(handle, id)` | Ask a failed plugin host to restart; `FERROUS_OK` for any known id (a healthy source ignores it). |
 
 **Ids and indices.** Scene indices are positions in `SceneCollection::scenes` and change when a
 scene is moved or removed. Source ids are the model's stable `u64` `SceneItem::id` values: adding
@@ -644,8 +645,8 @@ Implemented against the real `ferrous_engine::Engine`:
 - source CRUD (`ferrous_source_add_json`, `_update_json`, `_remove`, `_move`, `_set_visible`,
   `_info`, `_retry`) with model-stable `u64` ids, partial transform/crop/opacity updates, and the
   same synchronous `set_scenes` publication. `_retry` is the M1 plugin-host recovery hook: it
-  queues a restart after the host gave up (5 attempts), and `_info`'s `out_error` carries
-  "attempt N/5";
+  queues a restart after the host gave up (5 attempts) and returns `FERROUS_OK` for any known id
+  (a healthy source ignores the request), and `_info`'s `out_error` carries "attempt N/5";
 - `ferrous_engine_settings_json`, `ferrous_engine_collection_json`,
   `ferrous_engine_scene_count`, `ferrous_engine_status_json` (includes `state`/`ready`),
   `ferrous_engine_stats_json` (the Stats/Performance dock: GPU time/wait/stalls, the

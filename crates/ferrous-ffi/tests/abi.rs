@@ -901,6 +901,54 @@ fn source_crud_round_trips_configs_ids_and_collection_json() {
     }
 }
 
+/// M1 recovery: `ferrous_source_retry` is a request, not a state change. A healthy source accepts
+/// it as a no-op (`FERROUS_OK`), an unknown id is rejected with a message naming the id, and a
+/// null handle is rejected like the neighbouring source calls.
+///
+/// The source calls report through `ferrous_engine_last_error` / `ferrous_last_error`; the
+/// implemented ABI has no `FerrousError*` out-parameter, so there is no `err` pointer to null.
+#[test]
+fn source_retry_accepts_healthy_ids_and_names_unknown_ones() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+        let before = collection_value(handle);
+        let id = before["scenes"][0]["items"][0]["id"]
+            .as_u64()
+            .expect("the default source id");
+
+        // Healthy source: the engine records the request, the source's worker ignores it while it
+        // is running, and the call still succeeds. This is the chosen semantics (a UI Retry button
+        // need not poll `source_info` first).
+        assert_eq!(ferrous_source_retry(handle, id), FERROUS_OK);
+        assert_eq!(
+            collection_value(handle),
+            before,
+            "a retry request never edits the collection"
+        );
+
+        // Null handle: same handling as `ferrous_source_set_visible` / `ferrous_source_info`.
+        assert_eq!(ferrous_source_retry(ptr::null_mut(), id), FERROUS_E_INVALID);
+
+        // Unknown id: INVALID, and the remembered message names the id.
+        let unknown = id + 10_000;
+        assert_eq!(ferrous_source_retry(handle, unknown), FERROUS_E_INVALID);
+        let message = handle_error(handle);
+        assert!(
+            message.contains(&unknown.to_string()),
+            "the message must name the id; got {message:?}"
+        );
+        assert_eq!(
+            collection_value(handle),
+            before,
+            "an unknown id changes nothing"
+        );
+    }
+}
+
 /// A raw handle sent to the polling thread. `FerrousEngine` is documented `Send + Sync`; the
 /// pointer is only used while the main test thread keeps the handle alive.
 struct SendHandle(*mut FerrousEngine);
