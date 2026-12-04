@@ -41,7 +41,10 @@ still marked open); this page follows the commits and code comments.
 | P0-2 encoder groups | `a2eab59` | Identical outputs share one canvas→slot copy and one NVENC session; a differing profile keeps its own session on the shared ring. Two consumers = 1 copy/frame instead of 2, byte-identical packets; D1-B direct compose behind `FERROUS_ENCODER_SLOT_SHARED=1` (0 copies, 0.966 ms/compose). |
 | P0-6 output-res compose | `e015379` | Encoder-only canvases compose at the output size; 4K→1080p tile work 8160→2040, compose GPU −20 %, SSIM 1.00000. The base path is kept when a preview or projector is due. |
 | B1 shared conversion ring | `5be7f4d` | One BGRA→NV12 video-processor blit per group feeds an NV12 ring that every session in the group encodes from, each on its own D3D11 device via NT handles (two sessions on one device returns `NV_ENC_ERR_INVALID_DEVICE`). Stream+record at 640×360: 2 conversions / 2 copies / 6 BGRA / 12 NV12 → 1 / 1 / 3 / 10; at 1080p ≈106→68 MB encoder VRAM and one full-frame NV12 write removed. Bounded: 100 ms slot wait, then drop + session repeat; the render thread never waits. Only a different output size/colour/adapter still needs its own ring. |
-| P2-1 encoder profiles | `b878947` | Record/live/replay profiles applied at construction (look-ahead 8/multipass/12-slot pool for file, 0/off/4-slot for live and replay), replay GOP capped at the segment. Measured: different profiles = one conversion group + two sessions, 20 conversions for 20 frames, 0 drops, shared ring (`Arc::ptr_eq`); identical = one session, byte-identical packets. Defaults' slot/VRAM cost unchanged; replay frees 8 slots (−23.7 MiB at 1080p); a CBR/CQP recording now gets the documented record look-ahead. First packet 24.6→26.9 ms record, 10.7→11.0 ms live (noise). One log line per session. |\n| P1-4 timestamp gating | `36ea7d7` | Query resolve/copy/map/read only while a stats consumer is active; `FERROUS_GPU_STATS`/`FERROUS_PERF_LOG` cached at startup; new `timestamp_resolves`/`timestamp_reads` counters; pending submission older than 250 ms dropped. Measured 0 resolves/reads per frame when off (1–2 per compositor when on), no wall/compose regression. |\n| Tooling: gate, soak, scenes | `390dde0`, `2f9f51e`, `0a1dcd3` | `pipeline-budget.ps1` regression gate, A/V soak + capture matrix scripts, bench scenes `static`/`filters`/`encode` for the B3/B4 counters. The gate's baseline still needs the new scenes. |
+| OBS import ABI | `2676aa5`, `b8676d4` | `ferrous-obsimport-ffi` over `ferrous_core::import_obs`: detect/scan, import file or pasted JSON into a `set_collection`-ready document plus a report that enumerates unsupported items instead of dropping them, and profile apply returning a full settings document. 27 tests; the no-OBS case is asserted through an explicit `scan` root so it does not depend on the developer machine. |
+| P2-1 encoder profiles | `b878947` | Record/live/replay profiles applied at construction (look-ahead 8/multipass/12-slot pool for file, 0/off/4-slot for live and replay), replay GOP capped at the segment. Measured: different profiles = one conversion group + two sessions, 20 conversions for 20 frames, 0 drops, shared ring (`Arc::ptr_eq`); identical = one session, byte-identical packets. Defaults' slot/VRAM cost unchanged; replay frees 8 slots (−23.7 MiB at 1080p); a CBR/CQP recording now gets the documented record look-ahead. First packet 24.6→26.9 ms record, 10.7→11.0 ms live (noise). One log line per session. |
+| P1-4 timestamp gating | `36ea7d7` | Query resolve/copy/map/read only while a stats consumer is active; `FERROUS_GPU_STATS`/`FERROUS_PERF_LOG` cached at startup; new `timestamp_resolves`/`timestamp_reads` counters; pending submission older than 250 ms dropped. Measured 0 resolves/reads per frame when off (1–2 per compositor when on), no wall/compose regression. |
+| Tooling: gate, soak, scenes | `390dde0`, `2f9f51e`, `0a1dcd3` | `pipeline-budget.ps1` regression gate, A/V soak + capture matrix scripts, bench scenes `static`/`filters`/`encode` for the B3/B4 counters. The gate's baseline still needs the new scenes. |
 
 ### Qt shell
 
@@ -81,19 +84,15 @@ still marked open); this page follows the commits and code comments.
 | Area | Scope | Uncommitted |
 |---|---|---|
 | Qt Settings window | 8 tabs generated from `ferrous.config.schema/1`, search, validation on the full document, presets, masked secrets, `apply_settings_async`. Agent working. | `ui-qt/**`, `tools/package-qt.ps1`. |
-| P1-4 timestamp gating | Resolve/copy/map only while a stats consumer is active, cache the env flag, drop stale pending frames after idle. Must reduce GPU work. Agent working. | `crates/ferrous-render/src/gpu.rs`, small engine wiring. |
-| P2-1 encoder profiles | Apply record/live/replay target profiles at construction, keep B1 grouping honest, once-per-session latency log. Agent working. | `crates/ferrous-nvenc/**`, small engine wiring. |
-| OBS import ABI | New `ferrous-obsimport-ffi` over `ferrous_core::import_obs` (detect/scan/import/profile) for the Qt wizard. Claude working in its own worktree. | None in this tree yet. |
 | Pipeline budget baseline | Add the new `static`/`filters`/`encode` scenes to `pipeline-budget.ps1` and record a baseline now that B1 settled the counters. Runs once the machine is quiet. | `tools/pipeline-budget.ps1`, `docs/PIPELINE-BUDGET.md`. |
 | Qt remaining panels | Stats/Performance (ABI ready), filters/presets, Link/audio, projector/multiview, vertical canvas, the rest of Setup (benchmark, pre-flight, wizard). | None yet. |
 
 ## Next queue (dependency order)
-1. **Finish P1.** P1-4 (timestamp gating) is in flight; then P1-1 scale+convert and P1-3 filter
-   overhead, each measured against the pipeline budget gate. P1-5/P1-7 stay deferred by the GPU
-   budget.
-2. **P2-1 encoder profiles** (in flight) closes the last structural item: once applied at
-   construction, the stream+record split is honest and the B1 group sharing is exercised by the
-   hardware tests.
+1. **Finish P1.** P1-4 is done (36ea7d7); next P1-1 scale+convert and P1-3 filter overhead,
+   each measured against the pipeline budget gate. P1-5/P1-7 stay deferred by the GPU budget.
+2. **Output lifecycle completion.** The seven engine hooks the output ABI still approximates
+   (completion signal on stop, replay/vcam status, byte counters, cancellable starts, per-
+   destination stream reports). Needs errous-engine and errous-ffi free.
 3. **Qt Settings and Stats/Performance** (Settings in flight; the stats ABI is ready). Then the
    rest of Setup (benchmark, pre-flight, wizard), filters/presets and Link/audio.
 4. **Vertical canvas + projector/multiview.** Needs `ferrous-engine` and `ui-qt` free.
