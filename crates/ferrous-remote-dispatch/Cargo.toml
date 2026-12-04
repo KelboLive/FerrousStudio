@@ -1,0 +1,16 @@
+[package]
+name = "ferrous-remote-dispatch"
+description = "obs-websocket request dispatcher and event builders for the Ferrous remote-control server (portable, no engine)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ferrous-core.workspace = true
+ferrous-remote.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tungstenite.workspace = true
+crossbeam-channel.workspace = true
