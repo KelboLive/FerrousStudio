@@ -115,24 +115,23 @@ egui data.
 
 ## Uninstall and user-data cleanup
 
-The uninstaller keeps the shipping installer's semantics:
+The uninstaller shows a **six-choice data dialog**; the authoritative path table lives in
+`docs/QT-PACKAGING.md` (this section summarizes it).
 
-- Interactive uninstall asks whether to remove user data.
-  - **Yes** deletes the Qt preview's dock layout/settings, local Qt data
-    folders and its `%TEMP%` settings document.
-  - **No** keeps them for a future install.
-- Silent uninstall keeps data by default. Pass `/CLEAN=1` to remove it:
-  `unins000.exe /VERYSILENT /CLEAN=1`.
-- Deleted when requested:
-  - `%APPDATA%\Ferrous\Ferrous Studio Qt Shell` (contains
-    `dock-layout.json`);
-  - `%LOCALAPPDATA%\Ferrous\Ferrous Studio Qt Shell` (created by Qt, currently
-    empty; future caches);
-  - `%TEMP%\ferrous-qt-shell-settings.json`.
-- Never deleted: anything under the user's **Videos** folder (recordings), the
-  classic app's data (`%APPDATA%\Ferrous Studio`,
-  `%LOCALAPPDATA%\Ferrous Studio`, `%APPDATA%\Ferrous\data`), or the shared
-  `%APPDATA%\Ferrous` parent.
+| Choice | Default | Removes |
+|---|---|---|
+| Settings, profiles and dock layout | keep | Qt shell layout/settings key |
+| Sign-in state | keep | TikTok session and VST3 state files |
+| Presets and templates | keep | settings/filter preset files |
+| Caches | remove | WebView2 profile, Qt local data, VST3 cache |
+| Logs and crash reports | remove | engine log, native crash dumps |
+| Temporary scratch | remove | `%TEMP%\ferrous-qt-*`, autotune temp |
+
+`Cancel uninstall` aborts before anything is removed. Silent uninstall keeps data by default
+(`/VERYSILENT`); `/CLEAN=1` removes the enumerated paths.
+
+**Never deleted:** any recording folder, `record.folder`, replay clips, or anything under the
+user's Videos folder; the classic app's data, or the shared %APPDATA%\\Ferrous parent.
 
 ## Visual C++ runtime
 
