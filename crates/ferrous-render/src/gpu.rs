@@ -2377,6 +2377,30 @@ impl Drop for GpuCompositor {
     }
 }
 
+/// One wgpu instance/device creation at a time in tests.
+///
+/// Every test builds its own D3D12 device, and in a debug build wgpu turns the D3D12 debug layer on
+/// for every `wgpu::Instance` it creates. That layer is process-global and is documented to be
+/// enabled *before* any device exists: enabling it on one thread while another thread is inside
+/// `D3D12CreateDevice` (or creating a descriptor heap) leaves that device's layer half-registered,
+/// and it then rejects valid descriptor handles with
+/// `CreateUnorderedAccessView: ... does not refer to a location in a descriptor heap` and raises the
+/// layer's fatal `0x87D` break. That break is not a Rust panic: the process dies immediately with
+/// exit code `0x87D` (seen only in parallel runs, never with `--test-threads=1`).
+///
+/// This lock covers instance/device creation only -- a few milliseconds per test -- so composition,
+/// read-back and the rest of the suite still run in parallel. It is test-only: the app creates its
+/// compositor devices from one thread.
+#[cfg(test)]
+static DEVICE_CREATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+fn device_creation_lock() -> std::sync::MutexGuard<'static, ()> {
+    DEVICE_CREATION_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl GpuCompositor {
     /// True for CPU rasterisers (llvmpipe, WARP), which are slower than our
     /// own CPU compositor.
@@ -2385,6 +2409,9 @@ impl GpuCompositor {
     }
 
     pub fn new(width: u32, height: u32) -> anyhow::Result<Self> {
+        // Tests create devices on many threads at once; see `DEVICE_CREATION_LOCK`.
+        #[cfg(test)]
+        let _creating = device_creation_lock();
         // GPU-resident capture and in-process encoding both work through D3D12 (as OBS's own renderer
         // works through Direct3D), so on Windows ask for it first and take whatever else is there if it
         // isn't (the engine then uses CPU frames and FFmpeg's encoders). `WGPU_BACKEND` still overrides.
@@ -7241,6 +7268,14 @@ mod tests {
         }
     }
 
+    /// P1-4 gives `compose_pipelined` a stale branch: a pending frame older than `PENDING_STALE_AFTER`
+    /// is dropped and the *current* frame is returned, so the first frame after an idle pause is the
+    /// new one. Two compositors fed the same frames stay in lockstep only while they cross that
+    /// threshold together; on a loaded machine one can drain while the other does not, and the pair
+    /// is then a frame apart for one iteration. Comparing those frames to each other made the test
+    /// fail forever once that happened, so this compares only frames where both returned the same
+    /// generation (their `is_current` flags agree). The stale branch is forced twice, and the
+    /// one-sided drain once, so both paths are covered even on an idle machine.
     #[test]
     fn damage_tiles_agree_with_full_compose_under_pipelining() {
         let _serial = prefix_test_lock();
@@ -7251,15 +7286,89 @@ mod tests {
         let (bg, logo, bar, boxes) = damage_frames();
         let filter = damage_bg_filter();
         let bgf = std::slice::from_ref(&filter);
+        let idle =
+            || std::time::Instant::now() - PENDING_STALE_AFTER - std::time::Duration::from_secs(1);
+        let mut compared = 0usize;
+        let mut stale = 0usize;
+        let mut split_seen = false;
+        let mut natural_skips = 0usize;
         for i in 0..24 {
             let b = &boxes[i % boxes.len()];
             let x = 40.0 + ((i * 47) % 480) as f32;
             let y = 150.0 + ((i * 13) % 200) as f32;
             let layers = damage_set(&bg, bgf, &logo, &bar, b, x, y);
-            let (tiled, _) = on.compose_pipelined(&layers, Vec::new(), false);
-            let (full, _) = off.compose_pipelined(&layers, Vec::new(), false);
-            assert_eq!(tiled.data, full.data, "pipelined frame {i} differs");
+            // Frames 8 and 16: both compositors sat idle past the threshold, so both drop the frame
+            // in flight and hand back the current one. Frame 20: only the reference compositor
+            // drained, the exact split the scheduling gap used to produce (the other one is stamped
+            // fresh so this is deterministic).
+            let forced_stale = i == 8 || i == 16;
+            let forced_split = i == 20;
+            if forced_stale {
+                on.pending_since = Some(idle());
+                off.pending_since = Some(idle());
+            } else if forced_split {
+                on.pending_since = Some(std::time::Instant::now());
+                off.pending_since = Some(idle());
+            }
+            let (tiled, tiled_current) = on.compose_pipelined(&layers, Vec::new(), false);
+            let (full, full_current) = off.compose_pipelined(&layers, Vec::new(), false);
+            if forced_stale {
+                assert!(
+                    tiled_current && full_current,
+                    "frame {i}: a pending frame older than the threshold must be dropped"
+                );
+                stale += 1;
+            }
+            if forced_split {
+                assert!(
+                    !tiled_current && full_current,
+                    "frame {i}: only the compositor past the threshold drops its pending frame"
+                );
+            }
+            if tiled_current != full_current {
+                // One compositor crossed the threshold and the other did not. Their next frames
+                // line up again (both hand back this frame), so there is nothing to compare here.
+                if forced_split {
+                    split_seen = true;
+                } else {
+                    natural_skips += 1;
+                }
+                eprintln!("frame {i}: compositors took different pipelining paths; not compared");
+                continue;
+            }
+            if let Some(first) = tiled
+                .data
+                .iter()
+                .zip(full.data.iter())
+                .position(|(a, b)| a != b)
+            {
+                let differing = tiled
+                    .data
+                    .iter()
+                    .zip(full.data.iter())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                let end = (first + 4).min(tiled.data.len());
+                panic!(
+                    "pipelined frame {i} differs at byte {first} ({differing} bytes differ): \
+                     tiled {:?} vs full {:?}, both returned their current frame: {tiled_current}",
+                    &tiled.data[first..end],
+                    &full.data[first..end],
+                );
+            }
+            compared += 1;
         }
+        assert_eq!(stale, 2, "the stale branch must have been exercised");
+        assert!(split_seen, "the one-sided drain must have been exercised");
+        assert!(
+            compared >= 18,
+            "too few same-generation frames compared: {compared} of 24 ({natural_skips} natural skips)"
+        );
+        let counters = on.take_pipeline_counters();
+        assert!(
+            counters.damage_tile_frames > 0,
+            "the tiled compositor never entered tile mode: {counters:?}"
+        );
     }
 
     #[test]
@@ -8163,6 +8272,45 @@ mod shared_preview_tests {
         }
     }
 
+    /// This test's own DX12 device, created under [`device_creation_lock`](super::device_creation_lock).
+    ///
+    /// The lock matters: in a debug build wgpu enables the process-global D3D12 debug layer for
+    /// every instance, and a device created while another test is enabling it gets a half-registered
+    /// layer that rejects valid descriptor handles and aborts the process with `0x87D`.
+    fn preview_test_device(label: &str) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+        let _creating = super::device_creation_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            flags: wgpu::InstanceFlags::debugging(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                ..Default::default()
+            })) {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    eprintln!("skip shared preview test: no DX12 adapter ({error})");
+                    return None;
+                }
+            };
+        let (device, queue) =
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some(label),
+                ..Default::default()
+            })) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("skip shared preview test: no DX12 device ({error})");
+                    return None;
+                }
+            };
+        Some((adapter, device, queue))
+    }
+
     struct D3d11Readback {
         _device: ID3D11Device,
         context: ID3D11DeviceContext,
@@ -8294,35 +8442,10 @@ mod shared_preview_tests {
 
     #[test]
     fn shared_canvas_matches_the_compositor_readback_and_the_known_pattern() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12,
-            flags: wgpu::InstanceFlags::debugging(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter =
-            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                ..Default::default()
-            })) {
-                Ok(adapter) => adapter,
-                Err(error) => {
-                    eprintln!("skip shared preview test: no DX12 adapter ({error})");
-                    return;
-                }
-            };
-        let (device, queue) =
-            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("ferrous-shared-preview-test"),
-                ..Default::default()
-            })) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    eprintln!("skip shared preview test: no DX12 device ({error})");
-                    return;
-                }
-            };
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-shared-preview-test")
+        else {
+            return;
+        };
         let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
         {
             Ok(compositor) => compositor,
@@ -8484,35 +8607,9 @@ mod shared_preview_tests {
     /// byte, including every pixel in the untouched tiles.
     #[test]
     fn shared_canvas_matches_tile_composition() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12,
-            flags: wgpu::InstanceFlags::debugging(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter =
-            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                ..Default::default()
-            })) {
-                Ok(adapter) => adapter,
-                Err(error) => {
-                    eprintln!("skip shared preview test: no DX12 adapter ({error})");
-                    return;
-                }
-            };
-        let (device, queue) =
-            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("ferrous-shared-tile-test"),
-                ..Default::default()
-            })) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    eprintln!("skip shared preview test: no DX12 device ({error})");
-                    return;
-                }
-            };
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-shared-tile-test") else {
+            return;
+        };
         let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
         {
             Ok(compositor) => compositor,
@@ -8590,35 +8687,10 @@ mod shared_preview_tests {
     /// Signalling free then lets the queued frame complete and the slot is reused with new values.
     #[test]
     fn shared_preview_reuse_waits_for_the_consumer_free_value() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12,
-            flags: wgpu::InstanceFlags::debugging(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter =
-            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                ..Default::default()
-            })) {
-                Ok(adapter) => adapter,
-                Err(error) => {
-                    eprintln!("skip shared preview test: no DX12 adapter ({error})");
-                    return;
-                }
-            };
-        let (device, queue) =
-            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("ferrous-shared-fence-test"),
-                ..Default::default()
-            })) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    eprintln!("skip shared preview test: no DX12 device ({error})");
-                    return;
-                }
-            };
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-shared-fence-test")
+        else {
+            return;
+        };
         let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
         {
             Ok(compositor) => compositor,
