@@ -33,6 +33,7 @@ members = [
     "crates/ferrous-loudness-ffi",
     "crates/ferrous-scenecheck-ffi",
     "crates/ferrous-watchdog-ffi",
+    "crates/ferrous-automation-ffi",
     "crates/ferrous-link",
     "crates/ferrous-matte",
     "crates/ferrous-sysmon",

@@ -1824,12 +1824,22 @@ dependencies = [
  "cpal",
  "crossbeam-channel",
  "ferrous-core",
+ "ferrous-loudness-ffi",
  "ferrous-plugins",
  "ferrous-vst3",
  "log",
  "nnnoiseless",
  "parking_lot",
  "windows",
+]
+
+[[package]]
+name = "ferrous-automation-ffi"
+version = "1.1.6"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

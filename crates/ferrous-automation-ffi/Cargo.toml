@@ -1,0 +1,19 @@
+[package]
+name = "ferrous-automation-ffi"
+description = "Timed and event-driven automation rules for the Qt shell: a deterministic evaluator over a rule document, an event and the shell's state (C ABI; no engine, no clock, no I/O)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_automation_ffi"
+# cdylib: the Qt shell loads ferrous_automation_ffi.dll. staticlib/rlib keep the crate linkable from
+# Rust tests and from a future fully static shell.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# Pure logic over events the shell already has: no engine, no clock reads, no ferrous-core, no I/O,
+# so it builds and tests on any OS.
+[dependencies]
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
