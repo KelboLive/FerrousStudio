@@ -37,8 +37,8 @@ Popup {
 
     parent: Overlay.overlay
     anchors.centerIn: parent
-    width: 720
-    height: 590
+    width: Math.max(560, Math.min(720, (parent ? parent.width : 720) - 48))
+    height: Math.max(420, Math.min(590, (parent ? parent.height : 590) - 48))
     modal: true
     dim: true
     focus: true
@@ -68,6 +68,22 @@ Popup {
 
     function closeDialog() {
         close()
+    }
+
+    // --verify a11y case: focus a rail tab through the keyboard reason and
+    // report whether the 2 px ring is on. `index` counts the schema tabs, then
+    // "Remote control" at the end.
+    function focusRailButton(index) {
+        const count = railRepeater.count
+        const item = index < count ? railRepeater.itemAt(index) : remoteRailButton
+        if (!item)
+            return false
+        item.forceActiveFocus(Qt.TabFocusReason)
+        return item.visualFocus
+    }
+
+    function railButtonCount() {
+        return railRepeater.count + 1
     }
 
     function tabForId(id) {
@@ -441,6 +457,7 @@ Popup {
                         spacing: 2
 
                         Repeater {
+                            id: railRepeater
                             model: configBridge.tabs
 
                             FerrousButton {
@@ -451,6 +468,11 @@ Popup {
                                 text: modelData.label
                                 compact: true
                                 selected: settingsDialog.activeTabId === modelData.id
+                                // NVDA: the rail is a tab list, and the current
+                                // tab is reported as selected.
+                                Accessible.role: Accessible.PageTab
+                                Accessible.name: modelData.label
+                                Accessible.selected: settingsDialog.activeTabId === modelData.id
                                 onClicked: settingsDialog.selectTab(modelData.id)
                             }
                         }
@@ -459,11 +481,15 @@ Popup {
                         // server state and a masked password field the generic
                         // SettingsField renderer cannot express.
                         FerrousButton {
+                            id: remoteRailButton
                             width: parent.width
                             height: 32
                             text: "Remote control"
                             compact: true
                             selected: settingsDialog.remoteTab
+                            Accessible.role: Accessible.PageTab
+                            Accessible.name: qsTr("Remote control")
+                            Accessible.selected: settingsDialog.remoteTab
                             onClicked: settingsDialog.selectTab("remote")
                         }
                     }

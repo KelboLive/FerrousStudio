@@ -1258,6 +1258,45 @@ hits a known crash class.
 9. `ui-qt/Toolbar.qml:201-218` — show the `1`/`2`/`3` accelerators in the theme buttons'
    tooltips so the shortcut set is discoverable.
 
+### Status — 2026-12-04 (commit-less working tree; another agent commits)
+
+Landed and verified by `ferrous_qt.exe --verify` (exit 0, zero QML warnings, 0 contrast
+failures): P1 #1 (focus ring in `FerrousButton`, 2 px `Theme.text`, `visualFocus`),
+#7 (`Math.round` placeholder + `\d+\.\d+` literal lint printed by the CMake verify step),
+#8 (`faint` → `#7b8798`/`#96849f`/`#8a8a95`; 5.11/4.59, 5.30/4.59, 5.39/4.87 panel/surface),
+#9 (Broadcast `onAccentInk` → `#1a0000` = 5.67:1; danger ink `#120306` = 5.15:1),
+#10 (selected label `Theme.text` on `accentSoft` = 9.89/9.64/13.33), #11 (main window and
+the six dialogs clamp to `Screen.desktopAvailable*`), #3/#4 (Mixer device lists and the OBS
+collection/profile lists are focusable lists with a current row, ring and Enter/Space),
+#6 (Scenes/Sources lists are Tab stops with Up/Down/Home/End selection, Enter/F2 rename,
+Del delete, Space visibility in Sources, 2 px ring on the current row only while focused).
+P2 #1 (Settings rail `PageTab` + `selected`) and #8's icon buttons (`Add/Remove/Rename`,
+`Mute/Solo/Monitor`, glass `S/L/F`) also landed.
+
+One latent bug surfaced while verifying #9: a root-level QML property named `onAccentInk`
+is parsed as a signal handler and its binding is silently dropped, so `Theme.onAccentInk`
+had been **black** in all three themes (the palette tokens were never reached). The
+resolved token is now `Theme.accentInk` (bound to `active.onAccentInk`), which is the value
+the component already read as `accentInk`, so the intent of the palette is finally what
+renders: 7.78 / 7.13 / 5.67 on the accent fills. The `qt-theme-spike` copy of Theme.qml
+has the same shape and was left untouched (out of scope).
+
+KDDW chrome (§1.5 item 1 only): `Ctrl+W` / `Ctrl+Shift+W` plus View → "Close/Float focused
+dock" act on the focused dock and park focus on the toolbar's View button. The dock is
+resolved as `DockWidget.isFocused`, then the dock whose panel rect contains the window's
+active-focus item, then `DockLayoutController.lastActivated` (new property, set by
+`activatePanel`) — KDDW can drop its group focus after a QML popup closes. The patched
+`TitleBarButton.qml`/`TitleBar.qml` is **deferred**: staging a KDDW QML override would have
+to track 2.5.1's title bar, and the app-side route closes and floats from the keyboard
+without it. Dock maximise stays mouse-only (no QML API in 2.5.1).
+
+Not verified: any NVDA/Narrator announcement (no screen reader in this session — every
+`Accessible.*` addition is shape-only until §10.2 runs); a live keyboard device switch in
+the evidence run (this machine's engine cannot reopen the original "system default"
+device, so the switch would not be reversible — the handler, row resolution and bounds
+guard are logged, and the FFI call itself is covered by the failed-switch case); the
+mixer device list's real 125 % geometry (no 1366×768 panel here).
+
 ---
 
 ## 12. Files touched by this audit

@@ -36,6 +36,7 @@
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QScreen>
 #include <QSGRendererInterface>
 #include <QStandardPaths>
 
@@ -586,7 +587,16 @@ int main(int argc, char *argv[])
     }
 
     if (auto *window = qobject_cast<QQuickWindow *>(qml.rootObjects().constFirst())) {
-        window->resize(1440, 860);
+        // Fit the default window to the screen's available logical area. A
+        // 1366x768 panel at 125 % is 1092x614 logical px; the old fixed
+        // 1440x860 window put the status bar and the bottom splitter off-screen.
+        QSize startupSize(1440, 860);
+        if (const QScreen *screen = window->screen()) {
+            const QRect available = screen->availableGeometry();
+            startupSize.setWidth(qMin(startupSize.width(), qMax(720, available.width() - 80)));
+            startupSize.setHeight(qMin(startupSize.height(), qMax(480, available.height() - 80)));
+        }
+        window->resize(startupSize);
         // RegisterHotKey targets the main window; WM_HOTKEY is then delivered
         // to it and consumed by HotkeysBridge's native event filter.
         hotkeys.setWindow(window);

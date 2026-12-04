@@ -58,7 +58,9 @@ QtObject {
         readonly property color border: "#242b36"
         readonly property color text: "#e9edf4"
         readonly property color muted: "#8b95a7"
-        readonly property color faint: "#5d6879"
+        // Raised from #5d6879 (3.30 panel / 2.97 surface) so captions clear AA:
+        // 5.11 on panel, 4.59 on surface, 5.46 on bg. Still below `muted`.
+        readonly property color faint: "#7b8798"
         readonly property color accent: "#6aa7ff"
         readonly property color accent2: "#a78bfa"
         readonly property color onAccentInk: "#07101f"
@@ -83,7 +85,8 @@ QtObject {
         readonly property color border: Qt.rgba(185 / 255, 167 / 255, 255 / 255, 43 / 255)
         readonly property color text: "#f1ecff"
         readonly property color muted: "#b4a7d1"
-        readonly property color faint: "#8b7aa9"
+        // Raised from #8b7aa9 (4.74 panel / 4.10 surface): 5.30 / 4.59 / 5.95.
+        readonly property color faint: "#96849f"
         readonly property color accent: "#c084fc"
         readonly property color accent2: "#5eead4"
         readonly property color onAccentInk: "#170a2b"
@@ -113,10 +116,13 @@ QtObject {
         readonly property color border: "#2d2d34"
         readonly property color text: "#ffffff"
         readonly property color muted: "#9c9ca6"
-        readonly property color faint: "#6a6a74"
+        // Raised from #6a6a74 (3.44 panel / 3.11 surface): 5.39 / 4.87 / 5.80.
+        readonly property color faint: "#8a8a95"
         readonly property color accent: "#ff3b30"
         readonly property color accent2: "#ff8a3d"
-        readonly property color onAccentInk: "#ffffff"
+        // Dark ink on the tally red: #1a0000 on #ff3b30 is 5.67:1. White was
+        // 3.55:1, which failed AA on every accent button in this theme.
+        readonly property color onAccentInk: "#1a0000"
         readonly property var blobs: []
         readonly property real radius: 6
         readonly property real radiusSm: 4
@@ -171,6 +177,33 @@ QtObject {
         return l > 150 ? "#000000" : "#ffffff"
     }
 
+    // ------------------------------------------------------- contrast helpers
+    // WCAG 2.1 relative luminance / contrast ratio. Used by the --verify a11y
+    // cases to check the palette rather than trusting the audit's numbers.
+    function channelLuminance(v) {
+        return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
+    }
+
+    function relativeLuminance(c) {
+        return 0.2126 * channelLuminance(c.r)
+                + 0.7152 * channelLuminance(c.g)
+                + 0.0722 * channelLuminance(c.b)
+    }
+
+    function contrastRatio(c1, c2) {
+        const a = relativeLuminance(c1)
+        const b = relativeLuminance(c2)
+        return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+    }
+
+    // Flatten a translucent fill (e.g. accentSoft) over an opaque background.
+    function composite(fg, bg) {
+        return Qt.rgba(fg.r * fg.a + bg.r * (1 - fg.a),
+                       fg.g * fg.a + bg.g * (1 - fg.a),
+                       fg.b * fg.a + bg.b * (1 - fg.a),
+                       1)
+    }
+
     function setStyleByName(name) {
         const n = ("" + name).toLowerCase()
         if (n === "glass" || n === "studio glass" || n === "studioglass")
@@ -202,7 +235,15 @@ QtObject {
     // high contrast lightens the accent by 25 % in gamma space.
     readonly property color accent: highContrast ? lerp(active.accent, Qt.rgba(1, 1, 1, 1), 0.25) : active.accent
     readonly property color accent2: active.accent2
-    readonly property color onAccentInk: highContrast ? inkOn(accent) : active.onAccentInk
+    // Resolved ink for text on the accent/danger fills.
+    //
+    // Do NOT rename this back to `onAccentInk`: QML parses a root-level
+    // `onXxx` property as a signal handler and silently drops its binding, so
+    // `Theme.onAccentInk` stayed black for every theme (found while adding the
+    // a11y contrast check; qml.exe 6.8.3 reproduces it outside the app). The
+    // palette objects keep the token name and `accentInk` is the single
+    // resolved value every component reads.
+    readonly property color accentInk: highContrast ? inkOn(accent) : active.onAccentInk
 
     // The three static Glass glows, in paint order. Empty on the flat shells.
     readonly property var blobs: active.blobs
@@ -263,7 +304,6 @@ QtObject {
     // new tokens, so the parity values above stay authoritative.
     readonly property color hover: hoverSurface
     readonly property color pressed: pressedSurface
-    readonly property color accentInk: onAccentInk
     readonly property bool glass: glassy
     readonly property int animMs: 90
     readonly property color meter: "#46c97a"

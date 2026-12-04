@@ -22,8 +22,8 @@ Popup {
 
     parent: Overlay.overlay
     anchors.centerIn: parent
-    width: 940
-    height: 720
+    width: Math.max(560, Math.min(940, (parent ? parent.width : 940) - 48))
+    height: Math.max(420, Math.min(720, (parent ? parent.height : 720) - 48))
     modal: true
     dim: true
     focus: true
@@ -115,6 +115,11 @@ Popup {
                 obsDialog.selectedProfile = 0
                 profileList.currentIndex = 0
             }
+            // Re-sync the collection row after a scan/selection change unless
+            // the keyboard owns it (arrow navigation sets it directly).
+            if (!collectionList.activeFocus
+                    && collectionList.currentIndex !== obsImportBridge.collectionIndex)
+                collectionList.currentIndex = obsImportBridge.collectionIndex
         }
     }
 
@@ -287,6 +292,15 @@ Popup {
                         currentIndex: obsImportBridge.collectionIndex
                         boundsBehavior: Flickable.StopAtBounds
 
+                        // Keyboard path: Tab reaches the list, arrows move the
+                        // row, Enter previews it (the same call the rows use).
+                        activeFocusOnTab: true
+                        keyNavigationEnabled: true
+                        Accessible.role: Accessible.List
+                        Accessible.name: qsTr("OBS scene collections")
+                        Keys.onReturnPressed: obsImportBridge.selectCollection(currentIndex)
+                        Keys.onEnterPressed: obsImportBridge.selectCollection(currentIndex)
+
                         delegate: Rectangle {
                             width: collectionList.width
                             height: 44
@@ -294,7 +308,8 @@ Popup {
                             color: ListView.isCurrentItem ? Theme.accentSoft
                                                           : (collectionHover.hovered
                                                              ? Theme.hover : "transparent")
-                            border.width: 1
+                            border.width: ListView.isCurrentItem
+                                          ? (collectionList.activeFocus ? 2 : 1) : 0
                             border.color: ListView.isCurrentItem ? Theme.accent
                                                                  : "transparent"
 
@@ -328,9 +343,12 @@ Popup {
                                 }
                             }
 
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: obsImportBridge.selectCollection(index)
+                            TapHandler {
+                                onTapped: {
+                                    collectionList.currentIndex = index
+                                    collectionList.forceActiveFocus()
+                                    obsImportBridge.selectCollection(index)
+                                }
                             }
                         }
                     }
@@ -356,11 +374,27 @@ Popup {
                         currentIndex: obsDialog.selectedProfile
                         boundsBehavior: Flickable.StopAtBounds
 
+                        // Keyboard path: arrows choose, Enter re-applies the
+                        // same choice the mouse makes (cheap property write).
+                        activeFocusOnTab: true
+                        keyNavigationEnabled: true
+                        Accessible.role: Accessible.List
+                        Accessible.name: qsTr("OBS profile")
+                        onCurrentIndexChanged: {
+                            if (currentIndex >= 0)
+                                obsDialog.selectedProfile = currentIndex
+                        }
+                        Keys.onReturnPressed: obsDialog.selectedProfile = currentIndex
+                        Keys.onEnterPressed: obsDialog.selectedProfile = currentIndex
+
                         delegate: Rectangle {
                             width: profileList.width
                             height: 28
                             radius: Theme.radiusSm
                             color: ListView.isCurrentItem ? Theme.accentSoft : "transparent"
+                            border.width: ListView.isCurrentItem
+                                          && profileList.activeFocus ? 2 : 0
+                            border.color: Theme.text
 
                             Text {
                                 anchors.left: parent.left
@@ -369,17 +403,17 @@ Popup {
                                 anchors.rightMargin: 8
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: modelData.name
-                                color: Theme.text
+                                color: ListView.isCurrentItem ? Theme.text : Theme.muted
                                 font.family: Theme.uiFont
                                 font.pixelSize: 10
                                 elide: Text.ElideRight
                             }
 
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: {
-                                    obsDialog.selectedProfile = index
+                            TapHandler {
+                                onTapped: {
                                     profileList.currentIndex = index
+                                    profileList.forceActiveFocus()
+                                    obsDialog.selectedProfile = index
                                 }
                             }
                         }

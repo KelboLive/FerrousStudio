@@ -12,7 +12,62 @@ Rectangle {
     property real selectedSourceId: -1
     property int selectedIndex: -1
 
+    // Keyboard surface: the ListView owns focus and arrow navigation. Also
+    // read by the --verify a11y cases.
+    property alias listView: sources
+
     signal sourceSelected(real sourceId)
+
+    // Up/Down are handled here (and accepted) for the same reason as the Scenes
+    // list: a collection rebuild resets ListView.currentIndex, so selection is
+    // driven by the key handler, not by onCurrentIndexChanged.
+    // keyNavigationEnabled stays on for any key this handler does not consume.
+    function moveSelection(delta) {
+        if (sources.count === 0)
+            return
+        const from = sources.currentIndex < 0 ? 0 : sources.currentIndex
+        sources.currentIndex = Math.max(0, Math.min(sources.count - 1, from + delta))
+        root.selectIndex(sources.currentIndex)
+    }
+
+    function handleListKey(event) {
+        if (event.key === Qt.Key_Down) {
+            root.moveSelection(1)
+            event.accepted = true
+        } else if (event.key === Qt.Key_Up) {
+            root.moveSelection(-1)
+            event.accepted = true
+        } else if (event.key === Qt.Key_Home) {
+            sources.currentIndex = 0
+            root.selectIndex(0)
+            event.accepted = true
+        } else if (event.key === Qt.Key_End) {
+            sources.currentIndex = sources.count - 1
+            root.selectIndex(sources.currentIndex)
+            event.accepted = true
+        } else if (event.key === Qt.Key_F2 || event.key === Qt.Key_Return
+                || event.key === Qt.Key_Enter) {
+            root.beginRenameSelected()
+            event.accepted = true
+        } else if (event.key === Qt.Key_Delete) {
+            root.removeSelected()
+            event.accepted = true
+        } else if (event.key === Qt.Key_Space) {
+            root.toggleSelectedVisibility()
+            event.accepted = true
+        }
+    }
+
+    // --verify helper: move the current row exactly as an arrow key does.
+    function stepSelection(delta) {
+        root.moveSelection(delta)
+        return sources.currentIndex
+    }
+
+    function focusList(reason) {
+        sources.forceActiveFocus(reason === undefined ? Qt.TabFocusReason : reason)
+        return sources.activeFocus
+    }
 
     function indexOfId(id) {
         for (let i = 0; i < engineBridge.sources.length; ++i) {
@@ -142,6 +197,7 @@ Rectangle {
                 Layout.preferredWidth: 24
                 text: "+"
                 compact: true
+                Accessible.name: qsTr("Add source")
                 onClicked: {
                     const point = addButton.mapToItem(root, 0, addButton.height + 2)
                     addMenu.x = point.x - 150
@@ -155,6 +211,7 @@ Rectangle {
                 text: "−"
                 compact: true
                 enabled: engineBridge.sources.length > 0
+                Accessible.name: qsTr("Remove source")
                 onClicked: root.removeSelected()
             }
 
@@ -163,6 +220,7 @@ Rectangle {
                 text: "✎"
                 compact: true
                 enabled: engineBridge.sources.length > 0
+                Accessible.name: qsTr("Rename source")
                 onClicked: root.beginRenameSelected()
             }
         }
@@ -182,6 +240,15 @@ Rectangle {
             model: engineBridge.sources
             boundsBehavior: Flickable.StopAtBounds
 
+            // Keyboard: the list is the Tab stop; Up/Down/Home/End select
+            // through root.handleListKey (same path a click uses). No
+            // `focus: true`: the dock must not claim focus at construction.
+            activeFocusOnTab: true
+            keyNavigationEnabled: true
+            Keys.onPressed: function (event) { root.handleListKey(event) }
+            Accessible.role: Accessible.List
+            Accessible.name: qsTr("Sources, %1 items").arg(engineBridge.sources.length)
+
             delegate: SourceRow {
                 width: sources.width
                 sourceId: Number(modelData.id)
@@ -190,9 +257,13 @@ Rectangle {
                 sourceVisible: modelData.visible === true
                 locked: modelData.locked === true
                 selected: Number(modelData.id) === Number(root.selectedSourceId)
+                keyboardCurrent: ListView.isCurrentItem && sources.activeFocus
                 rowIndex: index
                 rowCount: engineBridge.sources.length
-                onClicked: root.selectIndex(index)
+                onClicked: {
+                    sources.forceActiveFocus()
+                    root.selectIndex(index)
+                }
                 onDoubleClicked: {
                     root.selectIndex(index)
                     root.beginRenameSelected()
@@ -272,17 +343,12 @@ Rectangle {
         onSubmitted: function (name) { root.applyRename(name) }
     }
 
-    Keys.onPressed: function (event) {
-        if (event.key === Qt.Key_F2) {
-            root.beginRenameSelected()
-            event.accepted = true
-        } else if (event.key === Qt.Key_Delete) {
-            root.removeSelected()
-            event.accepted = true
-        }
+    // Mirror an outside selection change (add/remove, Properties pick) into the
+    // list. Never selects from here, so a model rebuild cannot re-select row 0.
+    onSelectedIndexChanged: {
+        if (sources.currentIndex !== root.selectedIndex)
+            sources.currentIndex = root.selectedIndex
     }
-
-    focus: true
 
     Connections {
         target: engineBridge
@@ -296,6 +362,9 @@ Rectangle {
                     root.selectedIndex = found
                 }
             }
+            // A rebuild resets ListView.currentIndex; restore the cursor.
+            if (sources.currentIndex !== root.selectedIndex)
+                sources.currentIndex = root.selectedIndex
         }
     }
 }

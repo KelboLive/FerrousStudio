@@ -31,11 +31,18 @@ Button {
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
         color: {
-            if (control.accent || control.danger)
+            // Keyboard focus is signalled by the 2 px ring below; the label goes
+            // to full text contrast in every non-filled state so the ring never
+            // relies on colour alone.
+            if (control.visualFocus && !(control.accent || control.danger))
+                return Theme.text;
+            // Dark ink on the red accent/danger fills: AA in all three themes
+            // (Broadcast's white on #ff3b30 was 3.55:1).
+            if (control.danger)
+                return "#120306";
+            if (control.accent)
                 return Theme.accentInk;
-            if (control.selected)
-                return Theme.accent;
-            if (control.checked)
+            if (control.selected || control.checked)
                 return Theme.text;
             return hover.hovered ? Theme.text : Theme.muted;
         }
@@ -67,8 +74,12 @@ Button {
                 return Theme.hover;
             return Theme.surface;
         }
-        border.width: 1
+        // 2 px keyboard ring. The background is anchored to the control, so the
+        // width change cannot move the layout (no padding change).
+        border.width: control.visualFocus ? 2 : 1
         border.color: {
+            if (control.visualFocus)
+                return (control.accent || control.danger) ? Theme.accentInk : Theme.text;
             if (control.accent || control.danger)
                 return "transparent";
             if (control.selected || control.checked || hover.hovered)

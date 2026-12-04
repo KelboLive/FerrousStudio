@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Window
 import com.kdab.dockwidgets 2.0 as KDDW
 
 // Ferrous Studio Qt shell — connected vertical slice with KDDockWidgets.
@@ -34,10 +35,16 @@ import com.kdab.dockwidgets 2.0 as KDDW
 ApplicationWindow {
     id: root
 
-    width: 1440
-    height: 860
-    minimumWidth: 1100
-    minimumHeight: 700
+    // Default size fits the screen's *logical* available area. A 1366x768
+    // laptop at 125 % only has 1092x614 logical px, which used to be smaller
+    // than the old 1100x700 minimum. Screen.* is already device independent in
+    // Qt 6, so there is no second /devicePixelRatio here.
+    width: Math.min(1440, Math.max(800, Screen.desktopAvailableWidth - 80))
+    height: Math.min(860, Math.max(520, Screen.desktopAvailableHeight - 80))
+    // Preferred 1100x700, but never larger than the screen: a 1366x768 panel at
+    // 125 % only offers 1092x614 logical px.
+    minimumWidth: Math.max(720, Math.min(1100, Screen.desktopAvailableWidth - 32))
+    minimumHeight: Math.max(480, Math.min(700, Screen.desktopAvailableHeight - 32))
     visible: true
     title: "Ferrous Studio — Qt Shell"
     color: Theme.bg
@@ -574,6 +581,123 @@ ApplicationWindow {
         onActivated: settingsDialog.openDialog()
     }
 
+    // ---------------------------------------------------------- dock keyboard
+    // KDDockWidgets 2.5.1's title-bar buttons are Rectangle+MouseArea: no Tab
+    // stop, no Keys, no Accessible. Shipping a patched KDDW QML module is the
+    // fragile alternative, so the app owns the keyboard route here: act on the
+    // dock that currently holds focus (DockWidget.isFocused). Maximise has no
+    // QML API in 2.5.1 and stays mouse-only; see docs/A11Y-AUDIT.md §1.5.
+    readonly property var dockWidgets: [
+        scenesDw, sourcesDw, previewDw, controlsDw, propertiesDw, mixerDw,
+        statsDw, performanceDw, browserDw, soundboardDw, tiktokDw, tiktokChatDw,
+        vst3Dw, filtersDw, multiviewDw, verticalDw
+    ]
+
+    // True when the window's active focus item lies inside the dock's rect.
+    // KDDW's `isFocused` can lag a pure QML focus change (no title-bar event),
+    // so this is the fallback that keeps Ctrl+W usable from a panel.
+    function dockContainsFocus(dw) {
+        const panel = root.panelForDock(dw)
+        const item = root.activeFocusItem
+        // mapToItem across windows (a floating dock) is not meaningful.
+        if (!item || !panel || !dw.isOpen || dw.isFloating)
+            return false
+        const point = item.mapToItem(panel, 0, 0)
+        return point.x >= 0 && point.y >= 0
+                && point.x < panel.width && point.y < panel.height
+    }
+
+    function panelForDock(dw) {
+        if (!dw)
+            return null
+        switch (dw.uniqueName) {
+        case "scenes": return scenesPanel
+        case "sources": return sourcesPanel
+        case "preview": return previewPanel
+        case "controls": return controlsPanel
+        case "properties": return propertiesPanel
+        case "mixer": return mixerPanel
+        case "stats": return statsPanel
+        case "performance": return performancePanel
+        case "vst3": return vst3Panel
+        case "filters": return filtersPanel
+        case "multiview": return multiviewPanel
+        case "vertical": return verticalPanel
+        case "browser": return browserPanel
+        case "soundboard": return soundboardPanel
+        case "tiktok": return tiktokPanel
+        case "tiktok-chat": return tiktokChatPanel
+        default: return null
+        }
+    }
+
+    function focusedDockWidget() {
+        for (let i = 0; i < dockWidgets.length; ++i) {
+            const dw = dockWidgets[i]
+            if (dw && dw.isOpen && dw.isFocused)
+                return dw
+        }
+        for (let i = 0; i < dockWidgets.length; ++i) {
+            const dw = dockWidgets[i]
+            if (dockContainsFocus(dw))
+                return dw
+        }
+        // Last panel made current from the View menu / keyboard. KDDW can drop
+        // its group focus after a QML popup closes, so keep the command usable.
+        for (let i = 0; i < dockWidgets.length; ++i) {
+            const dw = dockWidgets[i]
+            if (dw && dw.isOpen && dw.uniqueName === dockLayout.lastActivated)
+                return dw
+        }
+        return null
+    }
+
+    function focusedDockId() {
+        const dw = focusedDockWidget()
+        return dw ? dw.uniqueName : ""
+    }
+
+    // Closes the focused dock, then parks focus on the always-visible View
+    // button so a keyboard user never ends up with activeFocusItem === null
+    // (audit §2.5).
+    function closeFocusedDock() {
+        const dw = focusedDockWidget()
+        if (!dw)
+            return ""
+        const id = dw.uniqueName
+        dw.close()
+        toolbar.focusViewButton()
+        return id
+    }
+
+    function floatFocusedDock() {
+        const dw = focusedDockWidget()
+        if (!dw)
+            return ""
+        const id = dw.uniqueName
+        dw.isFloating = true
+        return id
+    }
+
+    Shortcut {
+        sequence: "Ctrl+W"
+        context: Qt.ApplicationShortcut
+        onActivated: {
+            const id = root.closeFocusedDock()
+            if (id !== "")
+                console.log("[dock] keyboard close:", id)
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+W"
+        context: Qt.ApplicationShortcut
+        onActivated: {
+            const id = root.floatFocusedDock()
+            if (id !== "")
+                console.log("[dock] keyboard float:", id)
+        }
+    }
+
     // Real compositor readout for the toolbar chip. The shell is event-driven,
     // so the value falls back to "UI idle" when nothing is repainting.
     Connections {
@@ -699,6 +823,8 @@ ApplicationWindow {
             onObsImportRequested: obsImportDialog.openDialog()
             onPreflightRequested: preflightDialog.openDialog()
             onDiagnosticsRequested: diagnosticsDialog.openDialog()
+            onCloseDockRequested: root.closeFocusedDock()
+            onFloatDockRequested: root.floatFocusedDock()
         }
 
         // KDDockWidgets owns this area: tabs, floating native windows, nested
@@ -4071,6 +4197,282 @@ ApplicationWindow {
                 firstRunDialog.closeDialog()
                 break
             case 216:
+                // ---- A11y (docs/A11Y-AUDIT.md §11 P1) -------------------------
+                // Palette contrast is recomputed here from the live Theme
+                // tokens (WCAG 2.1), so a palette edit cannot silently regress
+                // AA. Each row must clear 4.5:1.
+                {
+                    const savedStyle = Theme.style
+                    const styles = [Theme.Style.Graphite, Theme.Style.Glass,
+                                    Theme.Style.Broadcast]
+                    let failures = 0
+                    for (let s = 0; s < styles.length; ++s) {
+                        Theme.style = styles[s]
+                        Theme.glassLevel = 2
+                        const faintPanel = Theme.contrastRatio(Theme.faint, Theme.panel)
+                        const faintSurface = Theme.contrastRatio(Theme.faint, Theme.surface)
+                        const faintBg = Theme.contrastRatio(Theme.faint, Theme.bg)
+                        const inkOnAccent = Theme.contrastRatio(Theme.accentInk,
+                                                                Theme.accent)
+                        const dangerInk = Qt.rgba(0x12 / 255, 0x03 / 255, 0x06 / 255, 1)
+                        const inkOnDanger = Theme.contrastRatio(dangerInk, Theme.rec)
+                        const selectedSurface = Theme.contrastRatio(
+                                    Theme.text, Theme.composite(Theme.accentSoft,
+                                                                Theme.surface))
+                        const selectedPanel = Theme.contrastRatio(
+                                    Theme.text, Theme.composite(Theme.accentSoft,
+                                                                Theme.panel))
+                        console.log("[verify] a11y contrast", Theme.themeName + ":",
+                                    "faint panel", faintPanel.toFixed(2),
+                                    "surface", faintSurface.toFixed(2),
+                                    "bg", faintBg.toFixed(2),
+                                    "| ink", Theme.accentInk, "on accent",
+                                    Theme.accent, "=", inkOnAccent.toFixed(2),
+                                    "| ink/rec", inkOnDanger.toFixed(2),
+                                    "| selected text surface",
+                                    selectedSurface.toFixed(2),
+                                    "panel", selectedPanel.toFixed(2))
+                        if (faintPanel < 4.5 || faintSurface < 4.5 || inkOnAccent < 4.5
+                                || inkOnDanger < 4.5 || selectedSurface < 4.5
+                                || selectedPanel < 4.5)
+                            failures += 1
+                    }
+                    Theme.style = savedStyle
+                    Theme.glassLevel = 2
+                    console.log("[verify] a11y contrast failures:", failures,
+                                "| expected 0 |", Theme.themeName)
+                }
+                {
+                    // The placeholder pixelSize is computed from the dock width
+                    // and must be an integer (6.8.3 drops fractions silently).
+                    const px = previewPanel.placeholderPixelSize()
+                    console.log("[verify] a11y preview placeholder pixelSize:", px,
+                                "| integer:", Math.abs(px - Math.round(px)) < 1e-6,
+                                "| visible:", previewPanel.placeholderVisible())
+                }
+                // The window must be the active window, otherwise Qt clears
+                // activeFocus; requestActivate() lands on the next tick, so the
+                // focus/capture pairs below each get their own case.
+                console.log("[verify] a11y window active:", root.active,
+                            "| focus item:",
+                            root.activeFocusItem ? root.activeFocusItem.toString() : "null")
+                console.log("[verify] a11y window geometry:", root.width + "x" + root.height,
+                            "| minimum:", root.minimumWidth + "x" + root.minimumHeight,
+                            "| screen logical:", Screen.desktopAvailableWidth + "x"
+                                                + Screen.desktopAvailableHeight,
+                            "| dpr:", Screen.devicePixelRatio)
+                root.requestActivate()
+                break
+            case 217:
+                console.log("[verify] a11y window active after request:", root.active)
+                console.log("[verify] a11y toolbar focus graphite:",
+                            toolbar.focusThemeButton(0),
+                            "| active:", toolbar.themeButtons()[0].activeFocus,
+                            "| visualFocus:", toolbar.themeButtons()[0].visualFocus,
+                            "| ring px:", toolbar.themeButtonRingWidth(0),
+                            "| style:", Theme.themeName)
+                break
+            case 218:
+                dockLayout.captureRoot(verifyDir + "/101-a11y-toolbar-focus-graphite.png")
+                settingsDialog.openDialog()
+                break
+            case 219:
+                console.log("[verify] a11y settings rail:", settingsDialog.visible,
+                            "| focus ring:", settingsDialog.focusRailButton(0),
+                            "| tabs:", settingsDialog.railButtonCount())
+                break
+            case 220:
+                dockLayout.captureRoot(verifyDir + "/102-a11y-settings-rail-graphite.png")
+                settingsDialog.closeDialog()
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                break
+            case 221:
+                console.log("[verify] a11y toolbar focus glass:",
+                            toolbar.focusThemeButton(1),
+                            "| visualFocus:", toolbar.themeButtons()[1].visualFocus,
+                            "| ring px:", toolbar.themeButtonRingWidth(1))
+                break
+            case 222:
+                dockLayout.captureRoot(verifyDir + "/103-a11y-toolbar-focus-glass.png")
+                settingsDialog.openDialog()
+                break
+            case 223:
+                console.log("[verify] a11y settings rail glass:",
+                            settingsDialog.focusRailButton(1),
+                            "| style:", Theme.themeName)
+                break
+            case 224:
+                dockLayout.captureRoot(verifyDir + "/104-a11y-settings-rail-glass.png")
+                settingsDialog.closeDialog()
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 225:
+                console.log("[verify] a11y toolbar focus broadcast:",
+                            toolbar.focusThemeButton(2),
+                            "| visualFocus:", toolbar.themeButtons()[2].visualFocus,
+                            "| ring px:", toolbar.themeButtonRingWidth(2))
+                break
+            case 226:
+                dockLayout.captureRoot(verifyDir + "/105-a11y-toolbar-focus-broadcast.png")
+                settingsDialog.openDialog()
+                break
+            case 227:
+                console.log("[verify] a11y settings rail broadcast:",
+                            settingsDialog.focusRailButton(2),
+                            "| style:", Theme.themeName)
+                break
+            case 228:
+                dockLayout.captureRoot(verifyDir + "/106-a11y-settings-rail-broadcast.png")
+                settingsDialog.closeDialog()
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                dockLayout.activatePanel("scenes")
+                break
+            case 229:
+                // Arrow-key selection: stepSelection() is the handler the keys
+                // call, and the list -> panel -> engine path must follow.
+                console.log("[verify] a11y sources:", engineBridge.sources.length,
+                            "| current:", sourcesPanel.listView.currentIndex,
+                            "| list focus:", sourcesPanel.focusList(),
+                            "| activeFocus:", sourcesPanel.listView.activeFocus,
+                            "| selected panel index:", sourcesPanel.selectedIndex)
+                if (engineBridge.sources.length > 0)
+                    console.log("[verify] a11y source step +1 ->",
+                                sourcesPanel.stepSelection(1),
+                                "| selected:", sourcesPanel.selectedIndex,
+                                "| id:", sourcesPanel.selectedSourceId)
+                console.log("[verify] a11y scenes:", engineBridge.sceneCount,
+                            "| model:", engineBridge.scenes.length,
+                            "| view count:", scenesPanel.listView.count,
+                            "| active before:", engineBridge.activeScene,
+                            "| current:", scenesPanel.listView.currentIndex,
+                            "| list focus:", scenesPanel.focusList(),
+                            "| activeFocus:", scenesPanel.listView.activeFocus)
+                {
+                    const next = scenesPanel.stepSelection(1)
+                    console.log("[verify] a11y scene step +1 ->", next,
+                                "| selectedIndex:", scenesPanel.selectedIndex,
+                                "| active:", engineBridge.activeScene,
+                                "|", engineBridge.activeSceneName,
+                                "| ring:", scenesPanel.listView.activeFocus
+                                          && scenesPanel.listView.currentIndex >= 0)
+                }
+                break
+            case 230:
+                dockLayout.captureRoot(verifyDir + "/107-a11y-scene-row-graphite.png")
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                scenesPanel.focusList()
+                break
+            case 231:
+                dockLayout.captureRoot(verifyDir + "/108-a11y-scene-row-glass.png")
+                Theme.style = Theme.Style.Broadcast
+                scenesPanel.focusList()
+                break
+            case 232:
+                dockLayout.captureRoot(verifyDir + "/109-a11y-scene-row-broadcast.png")
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                dockLayout.activatePanel("mixer")
+                mixerPanel.openDevicesPopup()
+                break
+            case 233:
+                // Keyboard device lists: both are Tab stops with a current row
+                // and a ring. Enter/Space run activateDevice(), the same call
+                // the mouse rows make.
+                mixerPanel.outputDeviceListRef.forceActiveFocus(Qt.TabFocusReason)
+                console.log("[verify] a11y mixer devices: open:", mixerPanel.devicesOpen,
+                            "| out rows:", mixerPanel.outputDeviceListRef.count,
+                            "| in rows:", mixerPanel.inputDeviceListRef.count,
+                            "| focus:", mixerPanel.outputDeviceListRef.activeFocus,
+                            "| current:", mixerPanel.outputDeviceListRef.currentIndex,
+                            "| selected index:", mixerPanel.selectedDesktopIndex(),
+                            "| rejected low/high:",
+                            mixerPanel.activateDevice("desktop", -1),
+                            mixerPanel.activateDevice("desktop",
+                                                      mixerPanel.outputDeviceListRef.count))
+                {
+                    // Enter/Space run activateDevice(), the same call the mouse
+                    // rows make. A *live* switch is deliberately not attempted
+                    // here: this machine's engine cannot reopen the original
+                    // "system default" device (it reports "could not open system
+                    // default"), so a keyboard switch would not be reversible.
+                    // The FFI call itself is already exercised by the
+                    // failed-switch case above; this logs the row resolution and
+                    // the bounds guard on the keyboard path.
+                    const idx = mixerPanel.selectedDesktopIndex()
+                    const row = idx >= 0 ? idx
+                                         : (mixerPanel.outputDeviceListRef.count > 0
+                                            ? 0 : -1)
+                    console.log("[verify] a11y keyboard device target:", row,
+                                "| selected:", idx,
+                                "| reversible:", idx >= 0,
+                                "| out-of-range rejected:",
+                                !mixerPanel.activateDevice("desktop", -1)
+                                && !mixerPanel.activateDevice(
+                                    "desktop", mixerPanel.outputDeviceListRef.count))
+                }
+                break
+            case 234:
+                dockLayout.captureRoot(verifyDir + "/110-a11y-mixer-devices-graphite.png")
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                mixerPanel.outputDeviceListRef.forceActiveFocus(Qt.TabFocusReason)
+                break
+            case 235:
+                dockLayout.captureRoot(verifyDir + "/111-a11y-mixer-devices-glass.png")
+                Theme.style = Theme.Style.Broadcast
+                mixerPanel.outputDeviceListRef.forceActiveFocus(Qt.TabFocusReason)
+                break
+            case 236:
+                dockLayout.captureRoot(verifyDir + "/112-a11y-mixer-devices-broadcast.png")
+                mixerPanel.closeDevicesPopup()
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                dockLayout.activatePanel("scenes")
+                scenesPanel.focusList()
+                root.verifyWaitTicks = 0
+                break
+            case 238:
+                // KDDW keyboard route: `DockWidget.isFocused` resolves the dock
+                // that holds focus, and Ctrl+W/Ctrl+Shift+W act on it. Close and
+                // reopen the Scenes dock so the layout ends as it started.
+                // KDDW's group focus can lag the QML focus by a tick, so retry.
+                dockLayout.activatePanel("scenes")
+                scenesPanel.focusList()
+                if (root.focusedDockId() !== "scenes" && root.verifyWaitTicks < 5) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 237
+                    break
+                }
+                console.log("[verify] a11y dock focus:", root.focusedDockId(),
+                            "| scenes focused:", scenesDw.isFocused,
+                            "| list focus:", scenesPanel.listView.activeFocus)
+                if (scenesDw.isOpen && root.focusedDockId() === "scenes") {
+                    console.log("[verify] a11y keyboard close dock:",
+                                root.closeFocusedDock(),
+                                "| scenes open:", scenesDw.isOpen,
+                                "| focus landed:",
+                                root.activeFocusItem
+                                ? root.activeFocusItem.toString() : "null")
+                    scenesDw.open()
+                    console.log("[verify] a11y dock reopened:", scenesDw.isOpen)
+                } else {
+                    console.log("[verify] a11y keyboard close dock skipped:",
+                                "no focused dock resolved")
+                }
+                break
+            case 239:
+                // Re-activate one tick later: KDDW creates the group/tab bar on
+                // the next layout pass after a reopen.
+                console.log("[verify] a11y dock re-activated:",
+                            dockLayout.activatePanel("scenes"),
+                            "| scenes open:", scenesDw.isOpen,
+                            "| last activated:", dockLayout.lastActivated,
+                            "| theme:", Theme.themeName)
+                break
+            case 240:
                 console.log("[verify] migrate final:", migrateBridge.verifyReport())
                 console.log("[verify] migrate final done:",
                             migrateBridge.reloadDone(),

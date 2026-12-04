@@ -38,6 +38,10 @@ Rectangle {
     signal obsImportRequested()
     signal preflightRequested()
     signal diagnosticsRequested()
+    // KDDW keyboard route (Ctrl+W / Ctrl+Shift+W in Main.qml). The menu items
+    // make the shortcut discoverable; the title-bar X stays mouse-only in 2.5.1.
+    signal closeDockRequested()
+    signal floatDockRequested()
 
     function openViewMenu() {
         viewMenu.open()
@@ -45,6 +49,33 @@ Rectangle {
 
     function closeViewMenu() {
         viewMenu.close()
+    }
+
+    // Park keyboard focus on a visible toolbar control (used after a dock is
+    // closed from the keyboard).
+    function focusViewButton() {
+        viewButton.forceActiveFocus(Qt.TabFocusReason)
+        return viewButton.visualFocus
+    }
+
+    // --verify a11y cases: focus a theme button through the keyboard reason and
+    // report the 2 px focus ring. `index`: 0 Graphite, 1 Studio Glass,
+    // 2 Broadcast.
+    function themeButtons() {
+        return [graphiteThemeButton, glassThemeButton, broadcastThemeButton]
+    }
+
+    function focusThemeButton(index) {
+        const buttons = themeButtons()
+        const button = buttons[Math.max(0, Math.min(buttons.length - 1, index))]
+        button.forceActiveFocus(Qt.TabFocusReason)
+        return button.visualFocus
+    }
+
+    function themeButtonRingWidth(index) {
+        const buttons = themeButtons()
+        const button = buttons[Math.max(0, Math.min(buttons.length - 1, index))]
+        return button.background.border.width
     }
 
     implicitHeight: 54
@@ -199,18 +230,21 @@ Rectangle {
             }
 
             FerrousButton {
+                id: graphiteThemeButton
                 text: "Graphite"
                 compact: true
                 selected: Theme.style === Theme.Style.Graphite
                 onClicked: Theme.style = Theme.Style.Graphite
             }
             FerrousButton {
+                id: glassThemeButton
                 text: "Studio Glass"
                 compact: true
                 selected: Theme.style === Theme.Style.Glass
                 onClicked: Theme.style = Theme.Style.Glass
             }
             FerrousButton {
+                id: broadcastThemeButton
                 text: "Broadcast"
                 compact: true
                 selected: Theme.style === Theme.Style.Broadcast
@@ -235,6 +269,7 @@ Rectangle {
                     compact: true
                     implicitWidth: 22
                     selected: Theme.glassLevel === 0
+                    Accessible.name: qsTr("Glass: solid panels")
                     onClicked: Theme.glassLevel = 0
                 }
                 FerrousButton {
@@ -242,6 +277,7 @@ Rectangle {
                     compact: true
                     implicitWidth: 22
                     selected: Theme.glassLevel === 1
+                    Accessible.name: qsTr("Glass: light")
                     onClicked: Theme.glassLevel = 1
                 }
                 FerrousButton {
@@ -249,6 +285,7 @@ Rectangle {
                     compact: true
                     implicitWidth: 22
                     selected: Theme.glassLevel === 2
+                    Accessible.name: qsTr("Glass: full")
                     onClicked: Theme.glassLevel = 2
                 }
             }
@@ -370,6 +407,20 @@ Rectangle {
                     checkable: true
                     checked: root.verticalOpen
                     onTriggered: root.verticalToggleRequested()
+                }
+
+                MenuSeparator { }
+
+                // KDDW 2.5.1 title-bar buttons are Rectangle+MouseArea (no Tab
+                // stop), so the dock commands live here and on the shortcuts.
+                MenuItem {
+                    text: "Close focused dock (Ctrl+W)"
+                    onTriggered: root.closeDockRequested()
+                }
+
+                MenuItem {
+                    text: "Float focused dock (Ctrl+Shift+W)"
+                    onTriggered: root.floatDockRequested()
                 }
 
                 MenuSeparator { }

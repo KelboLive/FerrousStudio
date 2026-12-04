@@ -27,6 +27,11 @@ Rectangle {
     function openOverlayCombo() { overlayCombo.popup.open() }
     function closeOverlayCombo() { overlayCombo.popup.close() }
 
+    // --verify a11y case: the placeholder's computed pixelSize must be an
+    // integer (Qt 6.8.3 drops fractional sizes silently).
+    function placeholderPixelSize() { return placeholderText.font.pixelSize }
+    function placeholderVisible() { return placeholderText.visible }
+
     color: Theme.panelFill
     radius: Theme.radius
     border.width: 1
@@ -165,6 +170,7 @@ Rectangle {
                 }
 
                 Text {
+                    id: placeholderText
                     anchors.centerIn: parent
                     visible: root.nativeFallback ? !previewBridge.active
                                                  : !sharedPreview.active
@@ -172,7 +178,11 @@ Rectangle {
                                               : sharedPreview.pathText
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: Math.max(20, Math.min(38, previewArea.width / 18))
+                    // Qt 6.8.3 silently drops fractional `font.pixelSize`; the
+                    // dock width makes this value fractional, so round it (the
+                    // a11y lint in CMakeLists.txt guards the class).
+                    font.pixelSize: Math.round(Math.max(20, Math.min(38,
+                                                                     previewArea.width / 18)))
                     font.bold: true
                     font.letterSpacing: 4
                     opacity: 0.7

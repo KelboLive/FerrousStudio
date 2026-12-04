@@ -11,6 +11,9 @@ Item {
     property string label: ""
     property string meta: ""
     property bool selected: false
+    // True only when this row is the current item AND the list has active
+    // focus; renders a 2 px ring without touching the layout.
+    property bool keyboardCurrent: false
     property bool live: false
     property int rowIndex: 0
     property int rowCount: 0
@@ -19,6 +22,11 @@ Item {
 
     implicitHeight: 30
     z: dragOffset !== 0 ? 100 : 0
+
+    Accessible.role: Accessible.ListItem
+    Accessible.name: row.label + (row.meta !== "" ? ", " + row.meta : "")
+    Accessible.selected: row.selected
+    Accessible.description: row.live ? qsTr("live scene") : ""
 
     signal clicked()
     signal doubleClicked()
@@ -33,8 +41,8 @@ Item {
         radius: Theme.radiusSm
         color: row.selected ? Theme.accentSoft
                             : hover.hovered ? Theme.hover : "transparent"
-        border.width: row.selected ? 1 : 0
-        border.color: Theme.accentDim
+        border.width: row.keyboardCurrent ? 2 : (row.selected ? 1 : 0)
+        border.color: row.keyboardCurrent ? Theme.text : Theme.accentDim
         opacity: row.dragOffset !== 0 ? 0.85 : 1
         Behavior on color { ColorAnimation { duration: Theme.animMs } }
     }

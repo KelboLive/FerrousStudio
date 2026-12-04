@@ -61,7 +61,9 @@ The shell still starts and renders without the DLL: the engine chip reports
 `engine: not built`, the preview keeps rendering its local shared texture, and
 every other control works.
 
-- Window: 1440 × 860 (min 1100 × 700), Qt **6.8.3 msvc2022_64**, Release.
+- Window: 1440 × 860 (min 1100 × 700), both clamped to the screen's available
+  logical area so a 1366×768 panel at 125 % (1092×614) fits; Qt **6.8.3
+  msvc2022_64**, Release.
 - Renderer: QRhi **Direct3D11**, set explicitly before the first window.
 - Theme: `Theme.qml` singleton copied from the theme spike (Graphite, Studio
   Glass, Broadcast; glass levels 0/1/2; exact `theme.rs` tokens) plus

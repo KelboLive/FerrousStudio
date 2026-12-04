@@ -34,6 +34,10 @@ class DockLayoutController : public QObject
     Q_PROPERTY(bool available READ available NOTIFY availableChanged)
     Q_PROPERTY(int layoutVersion READ layoutVersion NOTIFY layoutVersionChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY statusTextChanged)
+    // Last panel made current through activatePanel() (View menu, keyboard
+    // commands, verify). Used by the app-side dock keyboard route as a fallback
+    // when KDDW reports no focused dock.
+    Q_PROPERTY(QString lastActivated READ lastActivated NOTIFY lastActivatedChanged)
 
 public:
     explicit DockLayoutController(QObject *parent = nullptr);
@@ -48,6 +52,7 @@ public:
     bool available() const;
     int layoutVersion() const { return m_layoutVersion; }
     QString lastError() const { return m_lastError; }
+    QString lastActivated() const { return m_lastActivated; }
 
     void setStoragePath(const QString &path);
 
@@ -94,6 +99,7 @@ signals:
     void statusTextChanged();
     void availableChanged();
     void layoutVersionChanged();
+    void lastActivatedChanged();
 
 private:
     QJsonObject buildEnvelope() const;
@@ -108,6 +114,7 @@ private:
     QString m_storagePath;
     QString m_statusText = QStringLiteral("no layout loaded");
     QString m_lastError;
+    QString m_lastActivated;
     int m_layoutVersion = 0;
     QByteArray m_defaultLayout;
     bool m_restoreAttempted = false;

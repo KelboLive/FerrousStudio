@@ -735,6 +735,8 @@ bool DockLayoutController::activatePanel(const QString &name)
                 continue;
             group->setCurrentTabIndex(index);
             group->setCurrentDockWidget(dock);
+            m_lastActivated = name;
+            emit lastActivatedChanged();
             qInfo().noquote() << "[layout] activated panel" << name << "tab" << index
                               << "group current" << group->currentIndex();
             return dock->isCurrentTab();

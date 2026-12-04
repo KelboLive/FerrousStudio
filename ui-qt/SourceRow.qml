@@ -13,6 +13,8 @@ Item {
     property bool sourceVisible: true
     property bool locked: false
     property bool selected: false
+    // Keyboard focus ring flag (current item + list active focus).
+    property bool keyboardCurrent: false
     property int rowIndex: 0
     property int rowCount: 0
     property real dragOffset: 0
@@ -20,6 +22,12 @@ Item {
 
     implicitHeight: 28
     z: dragOffset !== 0 ? 100 : 0
+
+    Accessible.role: Accessible.ListItem
+    Accessible.name: row.label + (row.kindLabel !== "" ? ", " + row.kindLabel : "")
+    Accessible.description: (row.sourceVisible ? qsTr("visible") : qsTr("hidden"))
+                            + (row.locked ? qsTr(", locked") : "")
+    Accessible.selected: row.selected
 
     signal clicked()
     signal doubleClicked()
@@ -35,8 +43,8 @@ Item {
         radius: Theme.radiusSm
         color: row.selected ? Theme.accentSoft
                             : hover.hovered ? Theme.hover : "transparent"
-        border.width: row.selected ? 1 : 0
-        border.color: Theme.accentDim
+        border.width: row.keyboardCurrent ? 2 : (row.selected ? 1 : 0)
+        border.color: row.keyboardCurrent ? Theme.text : Theme.accentDim
         opacity: row.dragOffset !== 0 ? 0.85 : 1
         Behavior on color { ColorAnimation { duration: Theme.animMs } }
     }

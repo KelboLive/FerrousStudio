@@ -284,6 +284,8 @@ Item {
                 rightPadding: 2
                 checkable: false
                 danger: root.muted
+                Accessible.name: root.muted ? qsTr("Unmute %1").arg(root.label)
+                                            : qsTr("Mute %1").arg(root.label)
                 onClicked: root.muteToggled()
                 ToolTip.visible: muteHover.hovered
                 ToolTip.text: root.muted ? "Unmute " + root.label : "Mute " + root.label
@@ -299,6 +301,9 @@ Item {
                 leftPadding: 2
                 rightPadding: 2
                 selected: root.solo
+                Accessible.name: root.solo ? qsTr("Un-solo %1").arg(root.label)
+                                           : qsTr("Solo %1").arg(root.label)
+                Accessible.description: qsTr("Solo silences every channel that is not soloed")
                 onClicked: root.soloToggled(!root.solo)
                 ToolTip.visible: soloHover.hovered
                 ToolTip.text: root.solo
@@ -317,6 +322,9 @@ Item {
                 leftPadding: 3
                 rightPadding: 3
                 selected: root.monitor !== 0
+                Accessible.name: qsTr("Monitor %1").arg(root.label)
+                Accessible.description: qsTr("Monitoring: %1. Off, monitor only, monitor and output.")
+                                        .arg(root.monitorLabel)
                 onClicked: root.monitorCycled()
                 ToolTip.visible: monitorHover.hovered
                 ToolTip.text: "Monitoring: " + root.monitorLabel

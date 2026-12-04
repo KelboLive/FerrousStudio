@@ -22,6 +22,59 @@ Rectangle {
     border.width: 1
     border.color: Theme.lineSoft
 
+    // Index of `selected` in a QStringList-backed model (or -1).
+    function deviceIndex(list, selected) {
+        for (let i = 0; i < list.length; ++i) {
+            if (list[i] === selected)
+                return i
+        }
+        return -1
+    }
+
+    // Keep the current row on the engine's device without fighting the
+    // keyboard: while the list has focus the arrows own currentIndex.
+    function syncDeviceSelection() {
+        if (!outputDeviceList.activeFocus) {
+            const i = root.deviceIndex(mixerBridge.outputDevices,
+                                       mixerBridge.selectedDesktopDevice)
+            if (i >= 0 && outputDeviceList.currentIndex !== i)
+                outputDeviceList.currentIndex = i
+        }
+        if (!inputDeviceList.activeFocus) {
+            const j = root.deviceIndex(mixerBridge.inputDevices,
+                                       mixerBridge.selectedMicDevice)
+            if (j >= 0 && inputDeviceList.currentIndex !== j)
+                inputDeviceList.currentIndex = j
+        }
+    }
+
+    // --verify helpers (the same path the keys use).
+    function activateDevice(kind, index) {
+        const list = kind === "mic" ? mixerBridge.inputDevices : mixerBridge.outputDevices
+        if (index < 0 || index >= list.length)
+            return false
+        mixerBridge.setDevice(kind, list[index])
+        return true
+    }
+
+    function selectedDesktopIndex() {
+        return root.deviceIndex(mixerBridge.outputDevices,
+                                mixerBridge.selectedDesktopDevice)
+    }
+
+    function openDevicesPopup() {
+        devicesPopup.open()
+    }
+
+    function closeDevicesPopup() {
+        devicesPopup.close()
+    }
+
+    readonly property bool devicesOpen: devicesPopup.opened
+
+    readonly property alias outputDeviceListRef: outputDeviceList
+    readonly property alias inputDeviceListRef: inputDeviceList
+
     function meterFraction(linear) {
         if (linear <= 0.000001)
             return 0
@@ -529,6 +582,14 @@ Rectangle {
         padding: 10
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
+        // Keyboard entry: opening the device list puts focus on the output
+        // rows so arrows/Enter work immediately (mouse opens keep the ring
+        // off, because forceActiveFocus uses the "other" reason).
+        onOpened: {
+            root.syncDeviceSelection()
+            outputDeviceList.forceActiveFocus()
+        }
+
         background: Rectangle {
             color: Theme.panelFill
             radius: Theme.radius
@@ -625,16 +686,35 @@ Rectangle {
             }
 
             ListView {
+                id: outputDeviceList
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
                 model: mixerBridge.outputDevices
+
+                // Keyboard surface: the list is a Tab stop, arrows move the
+                // current row, Enter/Space switch. The ring shows only for
+                // keyboard focus.
+                activeFocusOnTab: true
+                keyNavigationEnabled: true
+                Accessible.role: Accessible.List
+                Accessible.name: qsTr("Desktop audio output device")
+                Accessible.description: qsTr("Use the arrow keys and Enter to switch output")
+                Keys.onReturnPressed: root.activateDevice("desktop", currentIndex)
+                Keys.onEnterPressed: root.activateDevice("desktop", currentIndex)
+                Keys.onSpacePressed: root.activateDevice("desktop", currentIndex)
+
+                onCountChanged: root.syncDeviceSelection()
+
                 delegate: Rectangle {
                     required property string modelData
                     width: ListView.view.width
                     height: 20
                     radius: Theme.radiusSm
                     color: tap.hovered ? Theme.hover : "transparent"
+                    border.width: ListView.isCurrentItem && outputDeviceList.activeFocus
+                                  ? 2 : 0
+                    border.color: Theme.text
 
                     Text {
                         anchors.fill: parent
@@ -653,7 +733,10 @@ Rectangle {
 
                     TapHandler {
                         enabled: mixerBridge.deviceFfiAvailable && !mixerBridge.devicePending
-                        onTapped: mixerBridge.setDevice("desktop", modelData)
+                        onTapped: {
+                            outputDeviceList.currentIndex = index
+                            mixerBridge.setDevice("desktop", modelData)
+                        }
                     }
                 }
             }
@@ -681,16 +764,32 @@ Rectangle {
             }
 
             ListView {
+                id: inputDeviceList
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
                 model: mixerBridge.inputDevices
+
+                activeFocusOnTab: true
+                keyNavigationEnabled: true
+                Accessible.role: Accessible.List
+                Accessible.name: qsTr("Microphone input device")
+                Accessible.description: qsTr("Use the arrow keys and Enter to switch input")
+                Keys.onReturnPressed: root.activateDevice("mic", currentIndex)
+                Keys.onEnterPressed: root.activateDevice("mic", currentIndex)
+                Keys.onSpacePressed: root.activateDevice("mic", currentIndex)
+
+                onCountChanged: root.syncDeviceSelection()
+
                 delegate: Rectangle {
                     required property string modelData
                     width: ListView.view.width
                     height: 20
                     radius: Theme.radiusSm
                     color: tap.hovered ? Theme.hover : "transparent"
+                    border.width: ListView.isCurrentItem && inputDeviceList.activeFocus
+                                  ? 2 : 0
+                    border.color: Theme.text
 
                     Text {
                         anchors.fill: parent
@@ -709,7 +808,10 @@ Rectangle {
 
                     TapHandler {
                         enabled: mixerBridge.deviceFfiAvailable && !mixerBridge.devicePending
-                        onTapped: mixerBridge.setDevice("mic", modelData)
+                        onTapped: {
+                            inputDeviceList.currentIndex = index
+                            mixerBridge.setDevice("mic", modelData)
+                        }
                     }
                 }
             }
@@ -728,6 +830,17 @@ Rectangle {
                 font.pixelSize: 9
                 wrapMode: Text.WordWrap
             }
+        }
+    }
+
+    // The engine's selected device can change under the popup (2 Hz state
+    // JSON, or a switch completing). Keep the current row in sync while the
+    // list does not own the keyboard.
+    Connections {
+        target: mixerBridge
+        function onStateChanged() {
+            if (devicesPopup.opened)
+                root.syncDeviceSelection()
         }
     }
 }

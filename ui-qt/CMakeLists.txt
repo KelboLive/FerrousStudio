@@ -224,6 +224,29 @@ target_compile_definitions(ferrous_qt PRIVATE
     QT_QML_IMPORT_DIR="${QT_QML_IMPORT_DIR}"
 )
 
+# ---------------------------------------------------------------- a11y lint
+# Qt 6.8.3 silently drops a fractional `font.pixelSize` (qml.exe). The shell
+# had exactly one computed site (PreviewPanel placeholder, now Math.round).
+# This is a *report*, not a gate: it prints the count of literal fractions so a
+# regression is visible in the build/verify output without failing the build.
+file(GLOB A11Y_QML_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.qml")
+set(A11Y_FRACTIONAL_PIXELS 0)
+foreach(a11y_qml IN LISTS A11Y_QML_SOURCES)
+    file(READ "${a11y_qml}" a11y_qml_text)
+    string(REGEX MATCHALL "font\\.pixelSize[ \t]*:[ \t]*[0-9]+\\.[0-9]+"
+           a11y_hits "${a11y_qml_text}")
+    list(LENGTH a11y_hits a11y_hit_count)
+    if(a11y_hit_count GREATER 0)
+        get_filename_component(a11y_qml_name "${a11y_qml}" NAME)
+        message(WARNING "a11y lint: ${a11y_qml_name} has ${a11y_hit_count} "
+                        "literal fractional font.pixelSize (expected 0)")
+        math(EXPR A11Y_FRACTIONAL_PIXELS
+             "${A11Y_FRACTIONAL_PIXELS} + ${a11y_hit_count}")
+    endif()
+endforeach()
+message(STATUS "a11y lint: fractional font.pixelSize literals in ui-qt/*.qml: "
+               "${A11Y_FRACTIONAL_PIXELS} (expected 0)")
+
 # Stage the native/runtime payload beside the exe: the WebView2 loader, the
 # bundled browser home page, KDDW's runtime and its QML module. The install
 # rules for a shared QtQuick build omit com/kdab/dockwidgets, so a deployed
@@ -264,6 +287,14 @@ if(WIN32)
             "${KDDW_QML_IMPORT_DIR}. Set it to the KDDW build tree or an "
             "installed module directory.")
     endif()
+    # Repeat the a11y lint in the build output, so `cmake --build` shows it
+    # even when the configure step did not rerun. Never fails the build.
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E echo
+            "a11y lint: fractional font.pixelSize literals:${A11Y_FRACTIONAL_PIXELS}"
+            "(expected 0)"
+        VERBATIM
+    )
 endif()
 
 # Make the runtime staging self-contained when the FFI has already been built.

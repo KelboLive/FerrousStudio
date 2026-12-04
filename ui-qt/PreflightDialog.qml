@@ -17,8 +17,8 @@ Popup {
 
     parent: Overlay.overlay
     anchors.centerIn: parent
-    width: 900
-    height: 620
+    width: Math.max(560, Math.min(900, (parent ? parent.width : 900) - 48))
+    height: Math.max(420, Math.min(620, (parent ? parent.height : 620) - 48))
     modal: true
     dim: true
     focus: true
