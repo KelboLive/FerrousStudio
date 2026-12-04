@@ -2883,6 +2883,13 @@ impl GpuCompositor {
         );
     }
 
+    /// True when this compositor draws on the device the shell lent it (`share_window_device`), not on
+    /// one of its own. A loss then also kills the shell's device: the engine must stop lending it
+    /// before it builds the replacement.
+    pub fn uses_window_device(&self) -> bool {
+        self.on_window
+    }
+
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }

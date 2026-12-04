@@ -154,7 +154,7 @@ frames after N, for the 10-cycle run.
 | --- | --- | --- | --- |
 | 0 | this note | — | reviewed |
 | 1 | `DeviceHealth`, lost-callback and uncaptured-error handler on every compositor device, `GetDeviceRemovedReason` probe, `FERROUS_FORCE_DEVICE_LOSS`, status/stats fields, `GpuReset` event; **no rebuild yet** | Rust only | unit tests on the state machine; on the PC, the hook fires the callback on frame N, the event arrives, the loop keeps running on a dead device without panicking or blocking (frame time unchanged within noise) |
-| 2 | rebuild path in the render loop, epoch publish, ring regeneration, device-bound state cleared | Rust only | 10 forced cycles: VRAM (`gpu-probe.ps1`) and handle count (Process Explorer / `Get-Process`.HandleCount) return to the pre-test baseline ±2 %; epoch increments by one per cycle; preview generation increments |
+| 2 | rebuild path in the render loop, epoch publish, ring regeneration, device-bound state cleared (**on `m2/stage2`; see §10**) | Rust only | 10 forced cycles: VRAM (`gpu-probe.ps1`) and handle count (Process Explorer / `Get-Process`.HandleCount) return to the pre-test baseline ±2 %; epoch increments by one per cycle; preview generation increments |
 | 3 | outputs: zero-copy restart with forced IDR, Link keyframes, CPU repeat/fallback; M3 decision applied | owner decision on segments | recording continues or rolls a new, valid segment (`ffprobe`); stream stays up or reconnects within the existing backoff |
 | 4 | FFI: epoch in stats JSON, busy code during recovery; header regenerated | Rust + `check.bat` | `ferrous-ffi` ABI tests; header compiles as C11/C++17 |
 | 5 | Qt: banner and re-open of the new generation | **`ui-qt` lock released** | `--verify` exit 0, zero QML warnings; preview re-opens after each of 10 forced cycles |
@@ -168,8 +168,9 @@ the compositor's LUID; the CPU compositor remains the fallback.
 - **Only one lost-callback and one uncaptured-error handler per wgpu device.** On the lent window device
   the handlers belong to egui_wgpu/eframe; installing ours replaces theirs. Stage 1 chains: our handler
   stores the loss and then calls the previous behaviour (the existing resize filter + panic policy).
-- **`FnOnce` callback:** it fires once per device, so after a rebuild the new device gets a new callback;
-  stale callbacks from a retired device must be ignored by comparing a per-device id, not by clearing.
+- **One callback slot per device:** the callback is `Fn`, set per device, so after a rebuild the new device gets
+  a new callback and the old device's is dropped with it; `DeviceHealth::id` tells them apart if a late call
+  arrives from a retired device.
 - **D3D12 debug layer:** `DEVICE_CREATION_LOCK` documents that device creation races the debug layer in
   tests. A rebuild happens on the render thread while capture threads may create D3D11 devices; the
   debug layer is process-global, so stage 2 must be run in a debug build at least once to catch this.
@@ -204,3 +205,55 @@ Written and compile-checked in a Linux sandbox against wgpu 30.0.2 and the `x86_
   once, `gpu_device_lost` turns true, and the loop neither panics nor stalls. What wgpu reports for calls
   on a destroyed device is the open question: any error text that does not match `is_device_removal` still
   panics in the owned-device handler, which would show up as a crash here and tell us what to add.
+
+## 10. Stage 2: the rebuild (branch `m2/stage2`)
+
+Decisions taken for this stage (owner, 2026-12-04):
+
+- **Any compositor device loss rebuilds both renderers** (program and vertical) and bumps the epoch once,
+  so "one epoch means everything you opened is dead" stays true. The loop watches both devices.
+- **CPU fallback:** creation fails (including "only a software adapter"), or the device is lost more than 3
+  times within 30 s (`RebuildPolicy`) -> `Renderer::new(.., prefer_gpu = false)` for both canvases, for the
+  rest of the session. The epoch still bumps.
+- **Recording across a rebuild** is M3's policy (new segment, never overwrite, restart with backoff). Stage 3
+  wires zero-copy outputs to the new epoch; stage 2 adds no second restart mechanism.
+
+How it works:
+
+1. `LossGuard` (health.rs) is checked at the top of every loop iteration (one atomic load per device). While
+   any watched device is lost the loop makes no call on it.
+2. In that held iteration, between two frames: publish the loss (`gpu_device_lost`, `gpu_recovering`, one
+   `Error` event), ask `RebuildPolicy` for GPU or CPU, `rebuild_compositors` (stop lending the window device
+   if the compositor used it; drop both old renderers, which retires the shared-preview ring into
+   `RETIRED_SHARED_RINGS` and releases the device-bound state; build the new ones from the old base sizes),
+   `probe_compositor` (the same helper the start uses: renderer description, shared-preview support,
+   `set_gpu_capture`, `set_gpu_frames`, `set_gpu_nv12`, `set_nv12`), re-arm the guard on the new devices,
+   `applied_shared = None`, bump the epoch, publish the recovered event, `continue`.
+3. Every other setter the loop applies to the compositor (`set_bgra`, `set_pipelined`, `set_preview_width`,
+   `set_nv12_size/filter`, `set_canvas_size`, `set_encode_pts`, shared-preview live, transitions) is already
+   applied each frame from the loop's own state, so the new compositor picks them up on the next frame:
+   there is one path, and the rebuild has no list of setters to keep in step.
+4. Nothing waits: the old ring is retired, never waited for; there is no sleep in the held or rebuild path.
+
+Differences from the design above, and why:
+
+- **Epoch** is `EngineStatus.gpu_epoch`, its own counter (1 at start, +1 per rebuild), not numerically equal
+  to the ring generation: the generation also moves on ordinary preview toggles and resizes, so equality
+  could not hold. A rebuild always advances both; the Qt side keeps re-opening on a generation change.
+- **Events** are `Error` (loss; CPU fallback) and `Info` (rebuilt) with stable wording, plus status fields
+  `gpu_epoch`, `gpu_recovering`, `gpu_resets`, `gpu_cpu_fallback`. Typed `GpuReset`/`GpuRecovered` variants
+  would break the exhaustive match in `ferrous-ffi/src/events.rs`, which is stage 4's.
+- `gpu_device_lost` is now true from the loss until the rebuild has finished (it was "until restart" in
+  stage 1).
+- The 3-in-30 s rule would trip during ten forced cycles closer than ~10 s, so debug builds read
+  `FERROUS_REBUILD_STORM=<seconds>,<max>` (the probe sets `1,3` unless given).
+
+Probe: `FERROUS_FORCE_DEVICE_LOSS=N,M cargo run -p ferrous-engine --example device_loss_probe` runs
+`PROBE_CYCLES` (default 10) forced cycles with the shared preview on and checks, per cycle, that the epoch
+moves by exactly one, the ring generation advances, the engine is neither lost nor recovering nor on the CPU,
+and frames keep flowing; and, over the run, one loss event and one rebuilt event per cycle. It prints
+`PROBE-BASELINE` / `PROBE-AFTER` with the pid and pauses `PROBE_HOLD_SECS` (15) for VRAM and handle sampling.
+
+Not in stage 2: outputs (stage 3), FFI/stats JSON (stage 4), Qt (stage 5), `GetDeviceRemovedReason` and NVENC
+error classification (still stage 1 follow-ups), and health tracking of the lent window device's own error
+handler (the egui shell keeps its panic-on-error policy).

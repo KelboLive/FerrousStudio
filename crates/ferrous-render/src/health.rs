@@ -259,7 +259,9 @@ pub trait DeviceOps {
 /// Once [`LossGuard::is_held`] is true the loop must do no GPU work at all (no record, submit, map,
 /// unmap, poll or wait). That is the whole contract; stage 2 replaces "held" with "rebuilding".
 pub struct LossGuard {
-    health: Option<Arc<DeviceHealth>>,
+    /// Every compositor device the loop depends on (the program canvas and, when configured, the
+    /// vertical one). A loss on any of them holds the loop and, from stage 2, rebuilds all of them.
+    health: Vec<Arc<DeviceHealth>>,
     force: Option<ForceLoss>,
     frames: u64,
 }
@@ -267,15 +269,22 @@ pub struct LossGuard {
 impl LossGuard {
     pub fn new(health: Option<Arc<DeviceHealth>>, force: Option<ForceLoss>) -> Self {
         Self {
-            health,
+            health: health.into_iter().collect(),
             force,
             frames: 0,
         }
     }
 
-    /// True once a loss is recorded. One atomic load; check it before any GPU work in the frame.
+    /// Watches these devices from now on, in place of the previous set (after a rebuild). The frame
+    /// count is kept, so `FERROUS_FORCE_DEVICE_LOSS=N,M` keeps its rhythm across rebuilds.
+    pub fn set_health(&mut self, health: impl IntoIterator<Item = Arc<DeviceHealth>>) {
+        self.health = health.into_iter().collect();
+    }
+
+    /// True once a loss is recorded on any watched device. One atomic load each; check it before any
+    /// GPU work in the frame.
     pub fn is_held(&self) -> bool {
-        self.health.as_ref().is_some_and(|h| h.is_lost())
+        self.health.iter().any(|h| h.is_lost())
     }
 
     /// Call once at the end of a frame that did GPU work. Counts it; when the debug hook says this is
@@ -297,7 +306,90 @@ impl LossGuard {
     /// The loss report, the first time there is one. A loss that arrived between frames (a callback on
     /// another thread) is reported from the held iteration through this.
     pub fn take_report(&self) -> Option<LossReport> {
-        self.health.as_ref()?.take_new_report()
+        self.health.iter().find_map(|h| h.take_new_report())
+    }
+}
+
+/// What a rebuild after a loss builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebuildPlan {
+    /// A new GPU compositor.
+    Gpu,
+    /// The CPU compositor: the device keeps getting lost, so stop trusting it for this session.
+    Cpu,
+}
+
+/// Decides, per loss, whether to rebuild on the GPU again or give up on it.
+///
+/// More than `max` losses inside `window` means the device (or its driver) is not coming back, so the
+/// loop falls back to the CPU compositor and stays there. A failed GPU creation falls back by itself
+/// (`Renderer::new` returns the CPU backend), so that case needs no entry here.
+#[derive(Clone, Debug)]
+pub struct RebuildPolicy {
+    window: std::time::Duration,
+    max: usize,
+    losses: std::collections::VecDeque<std::time::Instant>,
+    cpu: bool,
+}
+
+impl RebuildPolicy {
+    /// More than 3 losses within 30 s.
+    pub const DEFAULT_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+    pub const DEFAULT_MAX: usize = 3;
+
+    pub fn new(window: std::time::Duration, max: usize) -> Self {
+        Self {
+            window,
+            max,
+            losses: Default::default(),
+            cpu: false,
+        }
+    }
+
+    /// The defaults; debug builds also read `FERROUS_REBUILD_STORM=<seconds>,<max>` so a forced-loss
+    /// run of many cycles does not trip the fallback. A release build never reads it.
+    pub fn from_env() -> Self {
+        let custom = if cfg!(debug_assertions) {
+            std::env::var("FERROUS_REBUILD_STORM")
+                .ok()
+                .and_then(|v| Self::parse(&v))
+        } else {
+            None
+        };
+        custom.unwrap_or_else(|| Self::new(Self::DEFAULT_WINDOW, Self::DEFAULT_MAX))
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let (secs, max) = text.split_once(',')?;
+        let secs: u64 = secs.trim().parse().ok()?;
+        let max: usize = max.trim().parse().ok()?;
+        Some(Self::new(std::time::Duration::from_secs(secs), max))
+    }
+
+    /// Records a loss at `now` and says what to build.
+    pub fn on_loss(&mut self, now: std::time::Instant) -> RebuildPlan {
+        if self.cpu {
+            return RebuildPlan::Cpu;
+        }
+        self.losses.push_back(now);
+        while self
+            .losses
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > self.window)
+        {
+            self.losses.pop_front();
+        }
+        if self.losses.len() > self.max {
+            self.cpu = true;
+            RebuildPlan::Cpu
+        } else {
+            RebuildPlan::Gpu
+        }
+    }
+
+    /// True once the policy has given up on the GPU.
+    pub fn is_cpu(&self) -> bool {
+        self.cpu
     }
 }
 
@@ -564,5 +656,129 @@ mod tests {
         }
         assert!(guard.end_frame(&Never).is_none());
         assert!(!guard.is_held());
+    }
+
+    #[test]
+    fn a_loss_on_any_watched_device_holds_the_loop() {
+        let (a, b) = (DeviceHealth::new(), DeviceHealth::new());
+        let mut guard = LossGuard::new(Some(a.clone()), None);
+        guard.set_health([a.clone(), b.clone()]);
+        assert!(!guard.is_held());
+        b.record(LossKind::DeviceLost, "Unknown: the vertical device");
+        assert!(guard.is_held());
+        let r = guard.take_report().expect("report");
+        assert_eq!(r.detail, "Unknown: the vertical device");
+        assert!(guard.take_report().is_none(), "once");
+        // A rebuild installs fresh devices and releases the hold.
+        guard.set_health([DeviceHealth::new(), DeviceHealth::new()]);
+        assert!(!guard.is_held());
+    }
+
+    #[test]
+    fn ten_forced_cycles_bump_once_each_and_make_no_calls_on_dead_devices() {
+        // The engine's loop shape, with a rebuild in the held iteration.
+        struct Dev {
+            health: Arc<DeviceHealth>,
+            calls: std::cell::Cell<u32>,
+        }
+        struct Ops<'a>(&'a Dev);
+        impl DeviceOps for Ops<'_> {
+            fn force_loss(&self) {
+                self.0.health.expect_forced();
+                self.0
+                    .health
+                    .record(LossKind::DeviceLost, "Destroyed: forced");
+            }
+        }
+        let mut dev = Dev {
+            health: DeviceHealth::new(),
+            calls: Default::default(),
+        };
+        let mut guard = LossGuard::new(Some(dev.health.clone()), ForceLoss::parse("5,12"));
+        let mut policy = RebuildPolicy::new(std::time::Duration::from_secs(30), 3);
+        let t0 = std::time::Instant::now();
+        let (mut epoch, mut dead_calls, mut rebuilds) = (1u64, 0u32, 0u32);
+        let mut dead_ids = vec![];
+        for tick in 0..1000u32 {
+            if guard.is_held() {
+                let _ = guard.take_report();
+                // spaced like a real run: far enough apart not to look like a storm
+                let plan =
+                    policy.on_loss(t0 + std::time::Duration::from_secs(40 * rebuilds as u64));
+                assert_eq!(plan, RebuildPlan::Gpu);
+                dead_ids.push(dev.health.id());
+                dev = Dev {
+                    health: DeviceHealth::new(),
+                    calls: Default::default(),
+                };
+                guard.set_health([dev.health.clone()]);
+                epoch += 1;
+                rebuilds += 1;
+                continue;
+            }
+            if dead_ids.contains(&dev.health.id()) {
+                dead_calls += 1;
+            }
+            dev.calls.set(dev.calls.get() + 1);
+            let _ = guard.end_frame(&Ops(&dev));
+            let _ = tick;
+            if rebuilds == 10 {
+                break;
+            }
+        }
+        assert_eq!(rebuilds, 10);
+        assert_eq!(epoch, 11, "one bump per cycle");
+        assert_eq!(dead_calls, 0);
+        dead_ids.sort_unstable();
+        dead_ids.dedup();
+        assert_eq!(dead_ids.len(), 10, "ten different devices were retired");
+    }
+
+    #[test]
+    fn four_losses_inside_the_window_fall_back_to_the_cpu() {
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        let mut p = RebuildPolicy::new(s(30), 3);
+        assert_eq!(p.on_loss(t0), RebuildPlan::Gpu);
+        assert_eq!(p.on_loss(t0 + s(5)), RebuildPlan::Gpu);
+        assert_eq!(p.on_loss(t0 + s(10)), RebuildPlan::Gpu);
+        assert!(!p.is_cpu());
+        assert_eq!(
+            p.on_loss(t0 + s(15)),
+            RebuildPlan::Cpu,
+            "the fourth within 30 s"
+        );
+        assert!(p.is_cpu());
+        assert_eq!(
+            p.on_loss(t0 + s(500)),
+            RebuildPlan::Cpu,
+            "and it stays there"
+        );
+    }
+
+    #[test]
+    fn losses_outside_the_window_do_not_add_up() {
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        let mut p = RebuildPolicy::new(s(30), 3);
+        for i in 0..20 {
+            assert_eq!(p.on_loss(t0 + s(31 * i)), RebuildPlan::Gpu, "loss {i}");
+        }
+        // three in quick succession are still fine; the fourth is not
+        let mut q = RebuildPolicy::new(s(30), 3);
+        for i in 0..3 {
+            assert_eq!(q.on_loss(t0 + s(i)), RebuildPlan::Gpu);
+        }
+        assert_eq!(q.on_loss(t0 + s(29)), RebuildPlan::Cpu);
+    }
+
+    #[test]
+    fn the_storm_setting_parses_strictly() {
+        let p = RebuildPolicy::parse(" 2 , 9 ").unwrap();
+        assert_eq!(p.max, 9);
+        assert_eq!(p.window, std::time::Duration::from_secs(2));
+        for bad in ["", "5", "5,", ",5", "a,b", "5,6,7", "-1,2"] {
+            assert!(RebuildPolicy::parse(bad).is_none(), "{bad:?}");
+        }
     }
 }

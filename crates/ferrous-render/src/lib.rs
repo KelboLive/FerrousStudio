@@ -24,7 +24,7 @@ pub use gpu::{
 };
 pub use health::{
     classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
-    LossGuard, LossKind, LossReport,
+    LossGuard, LossKind, LossReport, RebuildPlan, RebuildPolicy,
 };
 pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime};
 pub use wgpu;
@@ -681,6 +681,12 @@ impl Renderer {
             Backend::Gpu(g) => Some(g.device_health().clone()),
             Backend::Cpu(_) => None,
         }
+    }
+
+    /// True when the GPU compositor draws on the window device the shell lent (see
+    /// [`share_window_device`]); false on its own device and on the CPU path.
+    pub fn uses_window_device(&self) -> bool {
+        matches!(&self.backend, Backend::Gpu(g) if g.uses_window_device())
     }
 
     /// Debug hook: destroys the GPU device on purpose (no effect on the CPU path).

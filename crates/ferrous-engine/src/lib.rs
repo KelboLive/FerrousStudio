@@ -571,6 +571,16 @@ pub struct EngineStatus {
     pub gpu_device_lost: bool,
     /// What was recorded when it was lost (wgpu's reason and message, or the error text).
     pub gpu_loss_reason: Option<String>,
+    /// The device epoch: 1 at start, +1 for every compositor rebuild after a loss. Everything opened
+    /// from the compositor's device under an earlier epoch (shared textures, fences, encoder groups)
+    /// is dead once this moves.
+    pub gpu_epoch: u64,
+    /// A loss is recorded and the rebuild has not finished (`gpu_device_lost` is true meanwhile).
+    pub gpu_recovering: bool,
+    /// Compositor rebuilds since start.
+    pub gpu_resets: u64,
+    /// The rebuilds gave up on the GPU: the CPU compositor is in use until restart.
+    pub gpu_cpu_fallback: bool,
     /// Pipeline work counters accumulated since startup (see `ferrous_render::PipelineCounters`).
     pub pipeline: PipelineCounters,
     /// Number of frames `pipeline` covers: divide a counter by it for a per-frame figure.
@@ -3277,50 +3287,18 @@ fn render_loop(
             "GPU compositor unavailable, using CPU: {e}"
         )));
     }
-    let renderer = compositor.describe();
-    log::info!("renderer: {renderer}");
-    shared.status.lock().renderer = renderer;
-    let shared_support = match compositor.shared_preview_supported() {
-        Ok(()) => SharedPreviewSupport {
-            supported: true,
-            reason: None,
-        },
-        Err(reason) => {
-            log::info!("shared preview unavailable: {reason}");
-            SharedPreviewSupport {
-                supported: false,
-                reason: Some(reason),
-            }
-        }
-    };
-    *shared.shared_preview_support.lock() = shared_support;
-    // Windows capture keeps frames on the GPU whenever this compositor can draw them (a DX12
-    // compositor on the capture's GPU); otherwise captures make CPU frames only, not both.
-    let mut gpu_capture = compositor.takes_gpu_frames();
-    ferrous_capture::set_gpu_capture(gpu_capture);
-    // Link pictures stay on the GPU when asked for and this compositor can draw shared textures.
-    let mut gpu_link = video.gpu_link_frames && gpu_capture;
-    ferrous_link::set_gpu_frames(if gpu_link {
-        compositor.adapter_luid()
-    } else {
-        None
-    });
+    let CompositorProbe {
+        mut gpu_capture,
+        mut gpu_link,
+        mut on_gpu,
+    } = probe_compositor(&shared, &video, &mut compositor);
     // GPU path: have it convert to NV12 for encoders (when one will use it)
     // and read results back a frame late instead of waiting on the GPU.
     if video.gpu_priority {
         raise_gpu_priority();
     }
-    let on_gpu = compositor.is_gpu();
-    ferrous_output::set_gpu_nv12(on_gpu);
-    // M2 stage 1: the GPU device's loss record, read once per frame (one atomic load), and the debug
-    // hook that destroys the device on a chosen frame (debug builds only; see `ForceLoss`).
-    let mut loss_guard = ferrous_render::LossGuard::new(
-        compositor.device_health(),
-        ferrous_render::ForceLoss::from_env(),
-    );
-    compositor.set_nv12(on_gpu);
     // Read GPU results a frame late instead of waiting for them (always: waiting only adds stalls).
-    let pipelined_readback = on_gpu;
+    let mut pipelined_readback = on_gpu;
     let mut vertical: Option<((u32, u32), Renderer)> = video.vertical.map(|(w, h)| {
         let (w, h) = (w & !1, h & !1);
         (
@@ -3328,6 +3306,15 @@ fn render_loop(
             Renderer::new(w, h, video.renderer != ferrous_core::RendererMode::Cpu).0,
         )
     });
+    // M2: the loss record of every compositor device (program and vertical), read once per frame (one
+    // atomic load each), the debug hook that destroys the program device on a chosen frame (debug
+    // builds only; see `ForceLoss`) and the rule for when to stop rebuilding on the GPU.
+    let mut loss_guard =
+        ferrous_render::LossGuard::new(None, ferrous_render::ForceLoss::from_env());
+    loss_guard.set_health(device_healths(&compositor, &vertical));
+    let mut rebuild_policy = ferrous_render::RebuildPolicy::from_env();
+    let mut gpu_epoch = 1u64;
+    shared.status.lock().gpu_epoch = gpu_epoch;
     let mut cache: HashMap<u64, CachedSource> = HashMap::new();
     let env = SourceEnv {
         fps,
@@ -3416,27 +3403,39 @@ fn render_loop(
     let mut applied_shared: Option<SharedPreviewConfig> = None;
 
     while !shared.stop.load(Ordering::Relaxed) {
-        // A lost GPU device: no GPU work of any kind from here on (no record, submit, map, unmap, poll
-        // or wait; the first call on a dead device is what used to panic). The loss is published before
-        // anything else, and the loop only keeps its clock and the status alive until stage 2 rebuilds.
+        // A lost GPU device: no GPU work of any kind on it from here on (no record, submit, map, unmap,
+        // poll or wait; the first call on a dead device is what used to panic). The loss is published
+        // first, then, between two frames, both compositors are rebuilt (M2 stage 2).
         if loss_guard.is_held() {
             if let Some(report) = loss_guard.take_report() {
                 publish_device_loss(&shared, report);
             }
-            let now = Instant::now();
-            if next > now {
-                thread::sleep(next - now);
-            } else {
-                next = now;
+            let started = Instant::now();
+            let plan = rebuild_policy.on_loss(started);
+            let prefer_gpu = plan == ferrous_render::RebuildPlan::Gpu
+                && video.renderer != ferrous_core::RendererMode::Cpu;
+            let gpu_error = rebuild_compositors(&mut compositor, &mut vertical, prefer_gpu);
+            // The capability answers can change with a new adapter, so ask again (the same helper the
+            // start used).
+            let probe = probe_compositor(&shared, &video, &mut compositor);
+            (gpu_capture, gpu_link, on_gpu) = (probe.gpu_capture, probe.gpu_link, probe.on_gpu);
+            pipelined_readback = on_gpu;
+            loss_guard.set_health(device_healths(&compositor, &vertical));
+            // The shared-preview ring went to the retired list with the old compositor; the next frame
+            // creates a new one (a new generation) if it is still wanted.
+            applied_shared = None;
+            compositor.force_next_draw();
+            if let Some((_, vr)) = vertical.as_mut() {
+                vr.force_next_draw();
             }
-            next += period;
-            // `fps` counts loop ticks here: nothing is rendered or published while the device is lost.
-            fps_window.1 += 1;
-            if fps_window.0.elapsed() >= Duration::from_secs(1) {
-                shared.status.lock().fps =
-                    fps_window.1 as f32 / fps_window.0.elapsed().as_secs_f32();
-                fps_window = (Instant::now(), 0);
-            }
+            gpu_epoch += 1;
+            publish_gpu_recovered(
+                &shared,
+                gpu_epoch,
+                started.elapsed(),
+                !compositor.is_gpu(),
+                gpu_error,
+            );
             continue;
         }
         // GPU pass timestamps are collected only while a stats consumer wants them (P1-4). The
@@ -4626,7 +4625,8 @@ fn render_loop(
     }
 }
 
-/// Records a GPU device loss in the status and raises the one event for it. Touches no GPU state.
+/// Records a GPU device loss in the status and raises the one event for it (the `GpuReset` of the
+/// design; a typed `EngineEvent` variant arrives with the FFI in stage 4). Touches no GPU state.
 fn publish_device_loss(shared: &Shared, report: ferrous_render::LossReport) {
     log::error!("GPU device lost ({:?}): {}", report.kind, report.detail);
     let msg = if report.forced {
@@ -4636,16 +4636,150 @@ fn publish_device_loss(shared: &Shared, report: ferrous_render::LossReport) {
         )
     } else {
         format!(
-            "The GPU device was lost ({}). Ferrous Studio does not rebuild the GPU yet: restart it, and update your graphics driver if this repeats.",
+            "The GPU device was lost ({}). Rebuilding the GPU compositor.",
             report.detail
         )
     };
     {
         let mut st = shared.status.lock();
         st.gpu_device_lost = true;
+        st.gpu_recovering = true;
         st.gpu_loss_reason = Some(report.detail);
     }
     let _ = shared.events.try_send(EngineEvent::Error(msg));
+}
+
+/// What a rebuild is told about the new compositor, and what the loop keeps from it.
+struct CompositorProbe {
+    gpu_capture: bool,
+    gpu_link: bool,
+    on_gpu: bool,
+}
+
+/// The questions asked of a compositor once it exists: what it is, whether it can share a preview,
+/// whether captures and Link may keep frames on its GPU, whether encoders may take NV12 from it. Run at
+/// start and again after every rebuild, because a new adapter can answer differently.
+fn probe_compositor(
+    shared: &Shared,
+    video: &ferrous_core::VideoSettings,
+    compositor: &mut Renderer,
+) -> CompositorProbe {
+    let renderer = compositor.describe();
+    log::info!("renderer: {renderer}");
+    shared.status.lock().renderer = renderer;
+    let shared_support = match compositor.shared_preview_supported() {
+        Ok(()) => SharedPreviewSupport {
+            supported: true,
+            reason: None,
+        },
+        Err(reason) => {
+            log::info!("shared preview unavailable: {reason}");
+            SharedPreviewSupport {
+                supported: false,
+                reason: Some(reason),
+            }
+        }
+    };
+    *shared.shared_preview_support.lock() = shared_support;
+    // Windows capture keeps frames on the GPU whenever this compositor can draw them (a DX12
+    // compositor on the capture's GPU); otherwise captures make CPU frames only, not both.
+    let gpu_capture = compositor.takes_gpu_frames();
+    ferrous_capture::set_gpu_capture(gpu_capture);
+    // Link pictures stay on the GPU when asked for and this compositor can draw shared textures.
+    let gpu_link = video.gpu_link_frames && gpu_capture;
+    ferrous_link::set_gpu_frames(if gpu_link {
+        compositor.adapter_luid()
+    } else {
+        None
+    });
+    let on_gpu = compositor.is_gpu();
+    ferrous_output::set_gpu_nv12(on_gpu);
+    compositor.set_nv12(on_gpu);
+    CompositorProbe {
+        gpu_capture,
+        gpu_link,
+        on_gpu,
+    }
+}
+
+/// The loss records of the program compositor and, when there is one, the vertical compositor.
+fn device_healths(
+    compositor: &Renderer,
+    vertical: &Option<((u32, u32), Renderer)>,
+) -> Vec<Arc<ferrous_render::DeviceHealth>> {
+    compositor
+        .device_health()
+        .into_iter()
+        .chain(vertical.iter().filter_map(|(_, vr)| vr.device_health()))
+        .collect()
+}
+
+/// Replaces both compositors after a device loss (a loss on either rebuilds both, so one epoch means
+/// everything opened from the old devices is dead). The old ones are dropped first, which retires the
+/// shared-preview ring into the process-wide keeper and releases the device-bound state (shared
+/// textures, fences, read-back caches, encoder groups, NVENC sessions); nothing waits on a consumer's
+/// lease. Returns why the GPU could not be used, when it could not.
+fn rebuild_compositors(
+    compositor: &mut Renderer,
+    vertical: &mut Option<((u32, u32), Renderer)>,
+    prefer_gpu: bool,
+) -> Option<String> {
+    // The shell's own device is dead too when the compositor drew on it: stop lending it.
+    if compositor.uses_window_device() {
+        ferrous_render::share_window_device(None);
+    }
+    let (w, h) = compositor.base_size();
+    drop(std::mem::replace(compositor, Renderer::new(w, h, false).0));
+    if let Some((size, vr)) = vertical.as_mut() {
+        drop(std::mem::replace(
+            vr,
+            Renderer::new(size.0, size.1, false).0,
+        ));
+    }
+    let (new, gpu_error) = Renderer::new(w, h, prefer_gpu);
+    *compositor = new;
+    if let Some((size, vr)) = vertical.as_mut() {
+        *vr = Renderer::new(size.0, size.1, prefer_gpu).0;
+    }
+    gpu_error
+}
+
+/// The rebuild is finished: bumps the epoch in the status and raises the one event for it (the
+/// `GpuRecovered { cpu_fallback }` of the design).
+fn publish_gpu_recovered(
+    shared: &Shared,
+    epoch: u64,
+    took: Duration,
+    cpu_fallback: bool,
+    gpu_error: Option<String>,
+) {
+    {
+        let mut st = shared.status.lock();
+        st.gpu_epoch = epoch;
+        st.gpu_resets += 1;
+        st.gpu_device_lost = false;
+        st.gpu_recovering = false;
+        st.gpu_cpu_fallback = cpu_fallback;
+    }
+    log::info!(
+        "GPU compositor rebuilt in {} ms: epoch {epoch}, cpu_fallback={cpu_fallback}",
+        took.as_millis()
+    );
+    let event = if cpu_fallback {
+        let why = gpu_error.map_or_else(
+            || "the GPU keeps being lost".to_string(),
+            |e| format!("the GPU could not be created again: {e}"),
+        );
+        EngineEvent::Error(format!(
+            "Ferrous Studio is using the CPU compositor now ({why}). Restart it and update your graphics driver to get the GPU back."
+        ))
+    } else {
+        EngineEvent::Info(format!(
+            "The GPU compositor was rebuilt in {} ms.",
+            took.as_millis()
+        ))
+    };
+    let _ = shared.events.try_send(event);
 }
 
 struct ActiveLink {
