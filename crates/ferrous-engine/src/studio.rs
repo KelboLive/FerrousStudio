@@ -526,10 +526,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn availability_is_off_in_this_build() {
-        // The forced override is read from the environment, which tests must not set: this
-        // asserts only the constant that release builds use.
-        assert!(!STUDIO_PREVIEW_PUBLISHED);
-    }
+    // `STUDIO_PREVIEW_PUBLISHED` is the build-time half of availability; the runtime bit is
+    // `Shared::studio_preview_ring`. A test asserting a constant is an assertion on a constant,
+    // so the check is a compile-time one instead.
+    const _: () = assert!(!STUDIO_PREVIEW_PUBLISHED);
 }

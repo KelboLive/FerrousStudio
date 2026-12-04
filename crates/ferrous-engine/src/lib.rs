@@ -2032,7 +2032,7 @@ impl Engine {
         let changes = {
             let scenes = self.shared.scenes.lock();
             let mut studio = self.shared.studio.lock();
-            let changes = change(&mut studio, &**scenes)?;
+            let changes = change(&mut studio, &scenes)?;
             *self.shared.studio_scene.lock() = studio.index_in(&scenes);
             changes
         };
