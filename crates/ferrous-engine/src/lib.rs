@@ -6501,11 +6501,19 @@ fn finish_start(
         Err(e) => {
             let text = e.to_string();
             // Only a change of text is reported: the 2 s retry of a missing device must not raise
-            // one event per attempt. The text is `ferrous_source_info`'s, verbatim, so the row chip
-            // and the Properties banner cannot disagree.
+            // one event per attempt. The text stays `ferrous_source_info`'s, prefixed with the
+            // source name so a toast says which one. Plugin hosts already report "attempt N/5"
+            // through their own notice channel, so a failing plugin is not duplicated here.
             if entry.error.as_deref() != Some(text.as_str()) {
                 log::warn!("source {}: {e}", item.id);
-                let _ = events.try_send(EngineEvent::Error(text.clone()));
+                let plugin = matches!(
+                    item.source,
+                    ferrous_core::SourceConfig::Plugin { .. }
+                        | ferrous_core::SourceConfig::ObsPlugin { .. }
+                );
+                if !plugin {
+                    let _ = events.try_send(EngineEvent::Error(format!("{}: {text}", item.name)));
+                }
             }
             entry.error = Some(text);
         }

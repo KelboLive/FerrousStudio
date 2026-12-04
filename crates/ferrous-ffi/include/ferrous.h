@@ -761,10 +761,12 @@ FerrousCode ferrous_capture_windows_json(struct FerrousEngine *handle, char **ou
  * machine without a webcam); callers should treat `count: 0` as "none", not as an error.
  *
  * `key` identifies the row and is unique even when two identical cameras share a friendly name:
- * it is the Media Foundation device path when present, otherwise `name#position`. `id` is the
- * legacy friendly name the engine's Media Foundation/FFmpeg path matches case-insensitively;
- * `source` is a complete `SourceConfig` (`kind: "video_device"`) carrying both `device` and the
- * stable `device_path`, so a pick stores the identity as well as the mirror.
+ * it is the Media Foundation device path when present, otherwise `index:N`. `index` is the row's
+ * position and `duplicate_name` says the list has another camera with the same friendly name (the
+ * picker shows the path suffix). `id` is the legacy friendly name the engine's Media Foundation/
+ * FFmpeg path matches case-insensitively; `source` is a complete `SourceConfig`
+ * (`kind: "video_device"`) carrying both `device` and the stable `device_path`, so a pick stores
+ * the identity as well as the mirror.
  *
  * Enumerating devices starts Media Foundation, so call it from a worker thread.
  *
@@ -775,17 +777,18 @@ FerrousCode ferrous_capture_cameras_json(struct FerrousEngine *handle, char **ou
 
 /**
  * Every source kind the engine can create on this platform, as
- * `{"kinds":[{"kind","label","group","creatable","needs_pick","synthetic","secret","help",
- * "default","engine_owned","fields":[...]}],"count":N}`.
+ * `{"kinds":[{"kind","label","group","group_label","synthetic","creatable","needs_pick",
+ * "help","default","engine_owned","fields":[...]}],"count":N}`.
  *
  * The list is derived from `ferrous_core::SourceConfig` (the macro is an exhaustive match), so
  * a variant the engine cannot run on this platform (display/window/game/application audio off
  * Windows) is absent rather than offered and then refused. `default` is a complete, valid
  * `SourceConfig`; `fields` carries `name`, `label`, `type`, optional `min`/`max`/`step`/`unit`,
- * `default`, `options`, `source`, `accept`/`url` for paths, `optional`, `secret` and `address` so
- * a shell can generate an editor without a second table. `group` is the Add Source section and
- * declaration order is the menu order; `needs_pick` means the default will not start, so the
- * shell must open the editor and create only after a valid pick.
+ * `default`, `options`, `source`, `accept`/`url` for paths, `optional`, `secret`, `address` and
+ * `id_field` so a shell can generate an editor without a second table. `group`/`group_label` are
+ * the Add Source section key and title (sections follow the order of their first kind);
+ * `creatable` is `immediate` or `pick-first`, and `needs_pick` names the fields a pick-first kind
+ * must fill before it can be created.
  *
  * This call reads no engine state and is cheap; it only validates the handle.
  *

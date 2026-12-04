@@ -402,19 +402,18 @@ struct KindJson {
     /// The serde discriminator (`display_capture`, `video_device`, …), as stored in JSON.
     kind: String,
     label: &'static str,
-    /// The Add Source section this kind belongs to (`Video capture`, `Audio`, …). The catalog's
-    /// declaration order is the menu order inside a section; the shell keeps no kind table.
+    /// The Add Source section key (`video`, `audio`, `image_text_media`, `scene`, `network`,
+    /// `plugins`). Sections appear in the order their first kind appears in `kinds`.
     group: &'static str,
-    /// True when the engine can create the kind at all on this platform. Every entry returned is
-    /// creatable; the key exists so a future kind can be listed and disabled instead of hidden.
-    creatable: bool,
-    /// True when the default config will not start (an empty device/window/file address), so the
-    /// shell must open the editor and create only after a valid pick.
-    needs_pick: bool,
-    /// False for `color`/`test_pattern`: no capture permission, no device, no error surface.
+    /// The section's title, so the shell holds no title table.
+    group_label: &'static str,
+    /// `color`/`test_pattern`: cannot fail, need no permission and always have a size.
     synthetic: bool,
-    /// True when any field is secret (the editor masks it); the field carries the same flag.
-    secret: bool,
+    /// `immediate`: add `default` as it is. `pick-first`: never create from `default`; open the
+    /// picker/editor and create only after the `needs_pick` fields are non-empty.
+    creatable: &'static str,
+    /// Field names that must be non-empty before a `pick-first` kind may be created.
+    needs_pick: Vec<&'static str>,
     /// One sentence for the menu row and the empty state.
     help: &'static str,
     /// A complete, valid `SourceConfig` with the variant's defaults. `ferrous_source_add_json`
@@ -428,13 +427,14 @@ struct KindJson {
     fields: Vec<FieldJson>,
 }
 
-/// The metadata half of a catalog entry: everything an editor/menu needs that is not a field.
+/// The shell-facing metadata of one kind: where it appears, how it is created, what it needs.
 #[derive(Clone, Copy)]
-struct KindMeta {
+struct KindUi {
     group: &'static str,
-    creatable: bool,
-    needs_pick: bool,
+    group_label: &'static str,
     synthetic: bool,
+    creatable: &'static str,
+    needs_pick: &'static [&'static str],
     help: &'static str,
 }
 
@@ -452,7 +452,7 @@ struct FieldJson {
     max: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     step: Option<f64>,
-    /// `px`, `fps`, `ms`: appended to the editor's number row.
+    /// `px`, `fps`: appended to the editor's number row. Additive to the plan's field set.
     #[serde(skip_serializing_if = "Option::is_none")]
     unit: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -467,7 +467,7 @@ struct FieldJson {
     /// File extensions a path picker should offer (`["png","jpg",…]`).
     #[serde(skip_serializing_if = "Option::is_none")]
     accept: Option<Vec<&'static str>>,
-    /// True when the path may also be a URL (`media` streams).
+    /// True when the path may also be a URL (`media` streams). Additive to the plan's field set.
     #[serde(default, skip_serializing_if = "is_false")]
     url: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -475,10 +475,14 @@ struct FieldJson {
     /// Mask the value in the editor (`link_receiver.pin`).
     #[serde(default, skip_serializing_if = "is_false")]
     secret: bool,
-    /// True for the field that names a device: changing it re-opens the capture, and hand-editing
-    /// it invalidates the stored stable id for that device.
+    /// True when the value names a device, file or target: changing it re-opens the capture, and a
+    /// hand edit must clear the identity key.
     #[serde(default, skip_serializing_if = "is_false")]
     address: bool,
+    /// The stable-id key that rides in the same `source` object (`display_id`, `window_id`,
+    /// `device_path`). A hand edit of the field clears it, or the id would win at resolve time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_field: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<&'static str>,
 }
@@ -505,6 +509,7 @@ impl FieldJson {
             optional: false,
             secret: false,
             address: false,
+            id_field: None,
             note: None,
         }
     }
@@ -563,6 +568,14 @@ impl FieldJson {
     /// The field names a device: editing it re-opens the capture and invalidates the stored id.
     fn address(mut self) -> Self {
         self.address = true;
+        self
+    }
+
+    /// The stable-id key this field mirrors (`display_id`, `window_id`, `device_path`). A hand
+    /// edit removes it; a picker writes the whole `source` (id + mirror) instead.
+    fn identity(mut self, key: &'static str) -> Self {
+        self.address = true;
+        self.id_field = Some(key);
         self
     }
 
@@ -639,7 +652,7 @@ fn json_object(name: &'static str, label: &'static str) -> FieldJson {
 macro_rules! source_catalog {
     ($(
         $variant:ident { $($field:ident : $value:expr),* $(,)? }
-        => ($fields:expr, $available:expr, $engine_owned:expr, $meta:expr $(, $note:literal)?)
+        => ($fields:expr, $available:expr, $engine_owned:expr, $ui:expr $(, $note:literal)?)
     ),* $(,)?) => {
         /// One representative `SourceConfig` per variant. The match below is what keeps this
         /// honest: adding a `SourceConfig` variant fails to compile here until it has an entry.
@@ -653,12 +666,12 @@ macro_rules! source_catalog {
             }
         }
 
-        fn catalog_meta(config: &SourceConfig) -> (bool, bool, KindMeta, Option<&'static str>) {
+        fn catalog_meta(config: &SourceConfig) -> (bool, bool, KindUi, Option<&'static str>) {
             match config {
                 $(SourceConfig::$variant { .. } => (
                     $available,
                     $engine_owned,
-                    $meta,
+                    $ui,
                     None $(.or(Some($note)))?,
                 ),)*
             }
@@ -666,14 +679,14 @@ macro_rules! source_catalog {
     };
 }
 
-// The catalog, grouped in the order Add Source shows it. `group` is the section heading itself,
-// so the shell never holds a kind table; `needs_pick` marks a default that cannot start (an
-// empty device/window/file address) and therefore must open the editor before creating.
+// The catalog, grouped in the order Add Source shows it. `group`/`group_label` are the section key
+// and title, so the shell holds no kind table; `creatable` says whether the default can be added
+// as-is, and `needs_pick` names the fields a pick-first kind must fill first.
 source_catalog! {
     DisplayCapture { monitor_index: 0usize, display_id: None, capture_cursor: true, max_fps: 0u32 } => (
         vec![
             choice("monitor_index", "Monitor", "monitors", json!(0))
-                .address()
+                .identity("display_id")
                 .note("picked from the enumerated displays; the pick stores the monitor's stable id"),
             boolean("capture_cursor", "Capture cursor", true),
             int("max_fps", "Max FPS", 0.0, 240.0, 0)
@@ -681,34 +694,37 @@ source_catalog! {
                 .note("0 = automatic (a little above the canvas rate)"),
         ],
         cfg!(windows), false,
-        KindMeta { group: "Video capture", creatable: true, needs_pick: true, synthetic: false,
-                   help: "Everything on one monitor." }
+        KindUi { group: "video", group_label: "Video capture", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["monitor_index"],
+                 help: "Everything on one monitor." }
     ),
     DxgiDisplayCapture { monitor_index: 0usize, display_id: None, capture_cursor: true, max_fps: 0u32 } => (
         vec![
             choice("monitor_index", "Monitor", "monitors", json!(0))
-                .address()
+                .identity("display_id")
                 .note("picked from the enumerated displays; the pick stores the monitor's stable id"),
             boolean("capture_cursor", "Capture cursor", true)
                 .note("Desktop Duplication does not compose the cursor; parity only"),
             int("max_fps", "Max FPS", 0.0, 60.0, 0).unit("fps").note("0 = automatic (60 Hz ceiling)"),
         ],
         cfg!(windows), false,
-        KindMeta { group: "Video capture", creatable: true, needs_pick: true, synthetic: false,
-                   help: "Everything on one monitor via Desktop Duplication — prototype, lowest GPU cost." },
+        KindUi { group: "video", group_label: "Video capture", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["monitor_index"],
+                 help: "Everything on one monitor via Desktop Duplication — prototype, lowest GPU cost." },
         "prototype alternative to display_capture (DXGI Desktop Duplication)"
     ),
     WindowCapture { title_contains: String::new(), window_id: None, capture_cursor: true, max_fps: 0u32 } => (
         vec![
             choice("title_contains", "Window", "windows", json!(""))
-                .address()
+                .identity("window_id")
                 .note("picked from the capturable windows; the pick stores the window's handle too"),
             boolean("capture_cursor", "Capture cursor", true),
             int("max_fps", "Max FPS", 0.0, 240.0, 0).unit("fps").note("0 = automatic"),
         ],
         cfg!(windows), false,
-        KindMeta { group: "Video capture", creatable: true, needs_pick: true, synthetic: false,
-                   help: "One application window, even while it sits behind another." }
+        KindUi { group: "video", group_label: "Video capture", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["title_contains"],
+                 help: "One application window, even while it sits behind another." }
     ),
     GameCapture { program: String::new(), capture_cursor: true, capture_audio: false, max_fps: 0u32 } => (
         vec![
@@ -720,8 +736,9 @@ source_catalog! {
             int("max_fps", "Max FPS", 0.0, 240.0, 0).unit("fps").note("0 = automatic"),
         ],
         cfg!(windows), false,
-        KindMeta { group: "Video capture", creatable: true, needs_pick: false, synthetic: false,
-                   help: "A game or full-screen app; follows it when it restarts." }
+        KindUi { group: "video", group_label: "Video capture", synthetic: false,
+                 creatable: "immediate", needs_pick: &[],
+                 help: "A game or full-screen app; follows it when it restarts." }
     ),
     VideoDevice {
         device: String::new(),
@@ -731,7 +748,7 @@ source_catalog! {
         audio_device: None
     } => (
         vec![
-            choice("device", "Device", "cameras", json!("")).address(),
+            choice("device", "Device", "cameras", json!("")).identity("device_path"),
             size("resolution", "Resolution").optional(),
             int("fps", "Frame rate", 1.0, 240.0, 30).unit("fps").optional(),
             choice("audio_device", "Audio device", "audio_inputs", json!(null))
@@ -739,8 +756,9 @@ source_catalog! {
                 .note("capture-card audio; leave empty for a webcam"),
         ],
         true, false,
-        KindMeta { group: "Video capture", creatable: true, needs_pick: true, synthetic: false,
-                   help: "A webcam or capture card." }
+        KindUi { group: "video", group_label: "Video capture", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["device"],
+                 help: "A webcam or capture card." }
     ),
     ApplicationAudio { process: String::new() } => (
         vec![
@@ -749,8 +767,9 @@ source_catalog! {
                 .note("image name such as discord.exe; the app must be running"),
         ],
         cfg!(windows), false,
-        KindMeta { group: "Audio", creatable: true, needs_pick: true, synthetic: false,
-                   help: "Audio from one application's windows." }
+        KindUi { group: "audio", group_label: "Audio", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["process"],
+                 help: "Audio from one application's windows." }
     ),
     Image { path: std::path::PathBuf::new() } => (
         vec![
@@ -759,8 +778,9 @@ source_catalog! {
                 .accept(&["png", "jpg", "jpeg", "bmp", "gif", "webp", "ico"]),
         ],
         true, false,
-        KindMeta { group: "Image, Text, Media", creatable: true, needs_pick: true, synthetic: false,
-                   help: "A still picture from a file." }
+        KindUi { group: "image_text_media", group_label: "Image, text, media", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["path"],
+                 help: "A still picture from a file." }
     ),
     Media { input: String::from(""), looping: false, hw_decode: true } => (
         vec![
@@ -772,8 +792,9 @@ source_catalog! {
             boolean("hw_decode", "Hardware decode", true),
         ],
         true, false,
-        KindMeta { group: "Image, Text, Media", creatable: true, needs_pick: true, synthetic: false,
-                   help: "A video or audio file, or a stream URL." }
+        KindUi { group: "image_text_media", group_label: "Image, text, media", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["input"],
+                 help: "A video or audio file, or a stream URL." }
     ),
     Text {
         text: String::from("Ferrous Studio"),
@@ -803,8 +824,9 @@ source_catalog! {
             int("wrap_width", "Wrap width", 0.0, 8192.0, 0).unit("px").note("0 = no wrapping"),
         ],
         true, false,
-        KindMeta { group: "Image, Text, Media", creatable: true, needs_pick: false, synthetic: false,
-                   help: "Text drawn by the CPU: type, file, outline and alignment." }
+        KindUi { group: "image_text_media", group_label: "Image, text, media", synthetic: false,
+                 creatable: "immediate", needs_pick: &[],
+                 help: "Text drawn by the CPU: type, file, outline and alignment." }
     ),
     Color { bgra: [0u8, 0, 255, 255], width: 1920u32, height: 1080u32 } => (
         vec![
@@ -813,8 +835,9 @@ source_catalog! {
             int("height", "Height", 1.0, 16384.0, 1080).unit("px"),
         ],
         true, false,
-        KindMeta { group: "Image, Text, Media", creatable: true, needs_pick: false, synthetic: true,
-                   help: "A solid colour; no capture permission needed." }
+        KindUi { group: "image_text_media", group_label: "Image, text, media", synthetic: true,
+                 creatable: "immediate", needs_pick: &[],
+                 help: "A solid colour; no capture permission needed." }
     ),
     TestPattern { width: 1920u32, height: 1080u32 } => (
         vec![
@@ -822,14 +845,16 @@ source_catalog! {
             int("height", "Height", 1.0, 16384.0, 1080).unit("px"),
         ],
         true, false,
-        KindMeta { group: "Image, Text, Media", creatable: true, needs_pick: false, synthetic: true,
-                   help: "Bars and a clock to prove an output without capture." }
+        KindUi { group: "image_text_media", group_label: "Image, text, media", synthetic: true,
+                 creatable: "immediate", needs_pick: &[],
+                 help: "A test picture to check an output or a recording without capturing anything." }
     ),
     Scene { name: String::new() } => (
         vec![choice("name", "Scene", "scenes", json!("")).address()],
         true, true,
-        KindMeta { group: "Scene elements", creatable: true, needs_pick: true, synthetic: false,
-                   help: "Another scene, composited inside this one." },
+        KindUi { group: "scene", group_label: "Scene elements", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["name"],
+                 help: "Another scene, composited inside this one." },
         "composed by the engine; must name an existing scene and may not cycle"
     ),
     Clone { source: 0u64 } => (
@@ -840,8 +865,9 @@ source_catalog! {
                 .default_value(json!(0)),
         ],
         true, true,
-        KindMeta { group: "Scene elements", creatable: true, needs_pick: true, synthetic: false,
-                   help: "Show another source's picture without capturing it again." },
+        KindUi { group: "scene", group_label: "Scene elements", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["source"],
+                 help: "Show another source's picture without capturing it again." },
         "composed by the engine; shows another item's picture without capturing it again"
     ),
     Plugin { plugin: String::new(), settings: String::from("{}") } => (
@@ -850,8 +876,9 @@ source_catalog! {
             json_object("settings", "Settings"),
         ],
         true, false,
-        KindMeta { group: "Plugins", creatable: true, needs_pick: true, synthetic: false,
-                   help: "A native Ferrous source plugin." },
+        KindUi { group: "plugins", group_label: "Plugins", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["plugin"],
+                 help: "A native Ferrous source plugin." },
         "requires a plugin DLL and fails to start when it is missing"
     ),
     ObsPlugin { type_id: String::new(), name: String::new(), settings: String::from("{}") } => (
@@ -861,8 +888,9 @@ source_catalog! {
             json_object("settings", "Settings"),
         ],
         true, false,
-        KindMeta { group: "Plugins", creatable: true, needs_pick: true, synthetic: false,
-                   help: "An OBS source type through the bundled libobs host." },
+        KindUi { group: "plugins", group_label: "Plugins", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["type_id"],
+                 help: "An OBS source type through the bundled libobs host." },
         "runs on the bundled libobs helper; fails to start when the host is missing"
     ),
     Browser { url: String::from("https://"), width: 1920u32, height: 1080u32, fps: 30u32, css: String::new() } => (
@@ -874,8 +902,9 @@ source_catalog! {
             multiline("css", "Custom CSS"),
         ],
         true, false,
-        KindMeta { group: "Network", creatable: true, needs_pick: true, synthetic: false,
-                   help: "A web page rendered by WebView2." }
+        KindUi { group: "network", group_label: "Network", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["url"],
+                 help: "A web page rendered by WebView2." }
     ),
     LinkReceiver { sender: String::new(), pin: String::new() } => (
         vec![
@@ -885,15 +914,15 @@ source_catalog! {
             text("pin", "PIN").secret().note("empty unless the sender requires one"),
         ],
         true, false,
-        KindMeta { group: "Network", creatable: true, needs_pick: true, synthetic: false,
-                   help: "A picture from another Ferrous instance over the network." }
+        KindUi { group: "network", group_label: "Network", synthetic: false,
+                 creatable: "pick-first", needs_pick: &["sender"],
+                 help: "A picture from another Ferrous instance over the network." }
     ),
 }
-
 fn catalog() -> SourceKindsJson {
     let mut kinds = Vec::new();
     for config in catalog_configs() {
-        let (available, engine_owned, meta, note) = catalog_meta(&config);
+        let (available, engine_owned, ui, note) = catalog_meta(&config);
         if !available {
             continue;
         }
@@ -903,21 +932,19 @@ fn catalog() -> SourceKindsJson {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let fields = catalog_fields(&config);
-        let secret = fields.iter().any(|field| field.secret);
         kinds.push(KindJson {
             kind,
             label: config.kind_label(),
-            group: meta.group,
-            creatable: meta.creatable,
-            needs_pick: meta.needs_pick,
-            synthetic: meta.synthetic,
-            secret,
-            help: meta.help,
+            group: ui.group,
+            group_label: ui.group_label,
+            synthetic: ui.synthetic,
+            creatable: ui.creatable,
+            needs_pick: ui.needs_pick.to_vec(),
+            help: ui.help,
             default_config,
             engine_owned,
             note,
-            fields,
+            fields: catalog_fields(&config),
         });
     }
     SourceKindsJson {
@@ -927,17 +954,18 @@ fn catalog() -> SourceKindsJson {
 }
 
 /// Every source kind the engine can create on this platform, as
-/// `{"kinds":[{"kind","label","group","creatable","needs_pick","synthetic","secret","help",
-/// "default","engine_owned","fields":[...]}],"count":N}`.
+/// `{"kinds":[{"kind","label","group","group_label","synthetic","creatable","needs_pick",
+/// "help","default","engine_owned","fields":[...]}],"count":N}`.
 ///
 /// The list is derived from `ferrous_core::SourceConfig` (the macro is an exhaustive match), so
 /// a variant the engine cannot run on this platform (display/window/game/application audio off
 /// Windows) is absent rather than offered and then refused. `default` is a complete, valid
 /// `SourceConfig`; `fields` carries `name`, `label`, `type`, optional `min`/`max`/`step`/`unit`,
-/// `default`, `options`, `source`, `accept`/`url` for paths, `optional`, `secret` and `address` so
-/// a shell can generate an editor without a second table. `group` is the Add Source section and
-/// declaration order is the menu order; `needs_pick` means the default will not start, so the
-/// shell must open the editor and create only after a valid pick.
+/// `default`, `options`, `source`, `accept`/`url` for paths, `optional`, `secret`, `address` and
+/// `id_field` so a shell can generate an editor without a second table. `group`/`group_label` are
+/// the Add Source section key and title (sections follow the order of their first kind);
+/// `creatable` is `immediate` or `pick-first`, and `needs_pick` names the fields a pick-first kind
+/// must fill before it can be created.
 ///
 /// This call reads no engine state and is cheap; it only validates the handle.
 ///
@@ -1230,78 +1258,165 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_has_the_menu_metadata() {
+    fn every_kind_has_group_help_and_a_valid_creatable() {
         for kind in catalog().kinds {
             assert!(
                 [
-                    "Video capture",
-                    "Audio",
-                    "Image, Text, Media",
-                    "Scene elements",
-                    "Plugins",
-                    "Network"
+                    "video",
+                    "audio",
+                    "image_text_media",
+                    "scene",
+                    "plugins",
+                    "network"
                 ]
                 .contains(&kind.group),
                 "{} has group {}",
                 kind.kind,
                 kind.group
             );
-            assert!(!kind.help.is_empty(), "{} has no help", kind.kind);
-            assert!(kind.creatable, "{} must be creatable", kind.kind);
-            assert_eq!(
-                kind.needs_pick,
-                kind.kind != "color"
-                    && kind.kind != "test_pattern"
-                    && kind.kind != "text"
-                    && kind.kind != "game_capture",
-                "{} needs_pick disagrees with its default",
+            assert!(
+                !kind.group_label.is_empty(),
+                "{} has no group title",
                 kind.kind
+            );
+            assert!(!kind.help.is_empty(), "{} has no help", kind.kind);
+            assert!(
+                kind.creatable == "immediate" || kind.creatable == "pick-first",
+                "{} has creatable {}",
+                kind.kind,
+                kind.creatable
             );
             assert_eq!(
                 kind.synthetic,
                 kind.kind == "color" || kind.kind == "test_pattern"
             );
-            // A kind that needs a pick must name an address field or a required field.
-            if kind.needs_pick {
-                assert!(
-                    kind.fields.iter().any(|field| field.address
-                        || field.field_type == "path"
-                        || field.field_type == "id"),
-                    "{} needs a pick but carries no address field",
-                    kind.kind
-                );
+            if kind.creatable == "immediate" {
+                assert!(kind.needs_pick.is_empty(), "{}", kind.kind);
+            } else {
+                assert!(!kind.needs_pick.is_empty(), "{}", kind.kind);
             }
         }
     }
 
     #[test]
-    fn field_metadata_drives_the_editor() {
+    fn needs_pick_names_real_fields_and_creation_style_is_pinned() {
         let kinds = catalog();
-        let image = kinds.kinds.iter().find(|k| k.kind == "image").unwrap();
-        let path = field(image, "path");
-        assert_eq!(path.source, Some("files"));
-        assert!(path.accept.as_ref().is_some_and(|a| a.contains(&"png")));
-        assert!(path.address);
+        for kind in &kinds.kinds {
+            for name in &kind.needs_pick {
+                assert!(
+                    kind.fields.iter().any(|field| field.name == *name),
+                    "{} needs {name}, which it does not describe",
+                    kind.kind
+                );
+            }
+        }
+        let creatable = |kind: &str| {
+            kinds
+                .kinds
+                .iter()
+                .find(|k| k.kind == kind)
+                .unwrap_or_else(|| panic!("{kind} missing"))
+                .creatable
+        };
+        for kind in [
+            "display_capture",
+            "dxgi_display_capture",
+            "window_capture",
+            "video_device",
+            "image",
+            "media",
+            "scene",
+            "clone",
+            "browser",
+            "link_receiver",
+            "plugin",
+            "obs_plugin",
+            "application_audio",
+        ] {
+            assert_eq!(creatable(kind), "pick-first", "{kind}");
+        }
+        for kind in ["color", "test_pattern", "text", "game_capture"] {
+            assert_eq!(creatable(kind), "immediate", "{kind}");
+        }
+    }
 
-        let media = kinds.kinds.iter().find(|k| k.kind == "media").unwrap();
-        assert!(field(media, "input").url, "a media path may be a URL");
+    #[test]
+    fn groups_keep_catalog_order_and_have_one_title() {
+        let kinds = catalog();
+        let mut order: Vec<(&str, &str)> = Vec::new();
+        for kind in &kinds.kinds {
+            match order.last() {
+                Some((key, title)) if *key == kind.group => assert_eq!(*title, kind.group_label),
+                _ => order.push((kind.group, kind.group_label)),
+            }
+        }
+        assert_eq!(
+            order,
+            [
+                ("video", "Video capture"),
+                ("audio", "Audio"),
+                ("image_text_media", "Image, text, media"),
+                ("scene", "Scene elements"),
+                ("plugins", "Plugins"),
+                ("network", "Network"),
+            ]
+        );
+    }
 
-        let display = kinds
-            .kinds
-            .iter()
-            .find(|k| k.kind == "display_capture")
-            .unwrap();
-        assert!(field(display, "monitor_index").address);
-        assert_eq!(field(display, "max_fps").unit, Some("fps"));
+    #[test]
+    fn address_fields_pair_with_the_stable_id() {
+        let kinds = catalog();
+        let identity = |kind: &str, field_name: &str| {
+            kinds
+                .kinds
+                .iter()
+                .find(|k| k.kind == kind)
+                .map(|k| field(k, field_name).id_field)
+                .unwrap_or_else(|| panic!("{kind} missing"))
+        };
+        assert_eq!(
+            identity("display_capture", "monitor_index"),
+            Some("display_id")
+        );
+        assert_eq!(
+            identity("dxgi_display_capture", "monitor_index"),
+            Some("display_id")
+        );
+        assert_eq!(
+            identity("window_capture", "title_contains"),
+            Some("window_id")
+        );
+        assert_eq!(identity("video_device", "device"), Some("device_path"));
+        // An address with no stable id still restarts the capture; it pairs with nothing.
+        assert_eq!(identity("image", "path"), None);
+        assert!(
+            field(
+                kinds.kinds.iter().find(|k| k.kind == "image").unwrap(),
+                "path"
+            )
+            .address
+        );
+    }
 
+    #[test]
+    fn secret_and_accept_are_carried() {
+        let kinds = catalog();
         let link = kinds
             .kinds
             .iter()
             .find(|k| k.kind == "link_receiver")
             .unwrap();
         assert!(field(link, "pin").secret);
-        assert!(link.secret, "the kind flags that it has a secret field");
-        assert!(field(link, "sender").address);
+        let image = kinds.kinds.iter().find(|k| k.kind == "image").unwrap();
+        assert_eq!(
+            field(image, "path").accept.as_deref(),
+            Some(&["png", "jpg", "jpeg", "bmp", "gif", "webp", "ico"][..])
+        );
+        let text = kinds.kinds.iter().find(|k| k.kind == "text").unwrap();
+        assert_eq!(
+            field(text, "from_file").accept.as_deref(),
+            Some(&["txt"][..])
+        );
     }
 
     #[test]

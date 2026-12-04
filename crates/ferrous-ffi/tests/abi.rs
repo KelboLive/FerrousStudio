@@ -3216,6 +3216,8 @@ fn capture_probe_and_source_catalog_reach_the_desktop() {
             assert!(!id.is_empty());
             assert!(camera["name"].is_string());
             assert!(!camera["key"].as_str().unwrap_or_default().is_empty());
+            assert!(camera["index"].as_u64().is_some());
+            assert!(camera["duplicate_name"].is_boolean());
             assert!(camera["device_path"].is_string() || camera["device_path"].is_null());
             assert_eq!(camera["source"]["kind"], "video_device");
             assert_eq!(camera["source"]["device"], id);
@@ -3286,14 +3288,23 @@ fn capture_probe_and_source_catalog_reach_the_desktop() {
                 kind["kind"]
             );
             assert!(
+                kind["group_label"]
+                    .as_str()
+                    .is_some_and(|title| !title.is_empty()),
+                "{} has no group title",
+                kind["kind"]
+            );
+            assert!(
                 kind["help"].as_str().is_some_and(|help| !help.is_empty()),
                 "{} has no help",
                 kind["kind"]
             );
-            assert!(kind["creatable"].is_boolean());
-            assert!(kind["needs_pick"].is_boolean());
             assert!(kind["synthetic"].is_boolean());
-            assert!(kind["secret"].is_boolean());
+            assert!(matches!(
+                kind["creatable"].as_str(),
+                Some("immediate") | Some("pick-first")
+            ));
+            assert!(kind["needs_pick"].is_array());
             let fields = kind["fields"].as_array().expect("fields array");
             assert!(!fields.is_empty(), "{} has no fields", kind["kind"]);
             for field in fields {
