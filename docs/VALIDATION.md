@@ -9,6 +9,19 @@ Two repeatable checks for the hardware validation queue:
 
 They reuse the existing diagnostics: `tools/gpu-watch.ps1`, `tools/gpu-probe.ps1`, `FERROUS_PERF_LOG`, and `FERROUS_CAPTURE_STATS`. They are not a replacement for in-game PresentMon frame-time runs or a human visual check.
 
+## Workspace tests (release gate)
+
+`cargo test --workspace` is the normal command and `tools/test-workspace.ps1` runs the same
+tests, one `cargo test` per package with its own log, duration and timeout. It exists because
+the shared `target` lock makes one whole-workspace invocation silent for ~20 minutes on this
+machine, and because a single hung test otherwise kills the run without naming the package.
+`-Package a,b` narrows it, `-NoBuild` skips the upfront build, `-TimeoutSeconds` defaults to
+900. The summary lands in `<OutDir>\summary.csv` (default `%TEMP%\ferrous-workspace-sweep`).
+
+Last full sweep (2026-12-04, HEAD `1daf3a8`): **1,471 passed, 0 failed, 28 ignored, 20.0 min**
+across 49 packages. The four slow ones are the e2e suites: `ferrous-engine` 189 s,
+`ferrous` 179 s, `ferrous-ffi` 169 s, `ferrous-capture` 81 s.
+
 ## Safety and isolation
 
 Both scripts:
