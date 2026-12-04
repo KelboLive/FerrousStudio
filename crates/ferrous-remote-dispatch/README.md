@@ -45,6 +45,20 @@ host may answer from cache; the dispatcher calls them freely, a few per request.
 | `set_recording(on)` / `set_streaming(on)` / `set_replay_buffer(on)` | action | `perform(Toggle…)`; see "answers that are not facts" |
 | `save_replay()` | action | `engine.save_replay()` |
 | `broadcast_custom_event(&Value)` | action | `server.emit("CustomEvent", GENERAL, data)` |
+| `current_transition()` | read, default `None` | `SceneCollection::transition` (kind and `duration_ms`) |
+| `set_scene_item_transform(scene, id, &patch)` | action, default 205 | `ferrous_source_update_json(id, {"transform": patch})` |
+| `set_item_audio(scene, id, &patch)` | action, default 205 | `ferrous_source_update_json(id, patch)`: `audio_volume`, `audio_muted`, `audio_tracks` |
+| `set_item_filters(scene, id, chain, &filters)` | action, default 205 | `ferrous_source_update_json(id, {"video_filters" or "audio_filters": [...]})` (the whole chain) |
+| `set_transition(&Transition)` | action, default 205 | `ferrous_transition_set_json` (collection transition) |
+| `stop_all_sounds()` | action, default 205 | the soundboard's stop-all (`HotkeyAction::StopAllSounds`) |
+
+The six methods in the last block have defaults, so a host written before them compiles and answers
+the original 36 requests unchanged; the new requests that need them answer 205 (`the host doesn't
+report ...` / `this host does not support ...`) rather than a made-up value. `Item` also gained
+optional detail (`transform`, `source_size`, `audio_volume`, `audio_muted`, `audio_tracks`,
+`video_filters`, `audio_filters`): the names of `ferrous_core::SceneItem`'s fields, so the engine's
+collection JSON fills them with no mapping. A value of the wrong shape reads as "not reported" and
+never makes the scene list fail.
 
 Failures: `HostError { code, message }`; `HostError::new(msg)` is a 205, `with_code` any 101 to 999
 (else 205). There is **no** virtual-camera, hotkey or source-list method: `app/remote.rs` handles no
@@ -53,7 +67,7 @@ request that needs one (its `GetInputList` is built from `scenes()` + `audio_inp
 
 ## Request table
 
-36 types, the same list `GetVersion` reports as `availableRequests` (`REQUESTS`). Fields are
+49 types (the egui shell's 36, then 13 added for Stream Deck / Touch Portal), the same list `GetVersion` reports as `availableRequests` (`REQUESTS`). Fields are
 `requestData` in, `responseData` out; "none" means success with no `responseData`. Errors: **300**
 missing field *or wrong type* (the egui adapter does not distinguish), **400** invalid field, **500**
 output already running, **501** not running, **506** studio mode off, **600** not found, **204** unknown
@@ -93,6 +107,50 @@ type, **205** host failure.
 | `StartReplayBuffer` / `StopReplayBuffer` / `ToggleReplayBuffer` | `outputs`, `set_replay_buffer` | | none / none / `outputActive` | 500 / 501 / |
 | `SaveReplayBuffer` | `save_replay` | | none | 501 (any host failure) |
 | `BroadcastCustomEvent` | `broadcast_custom_event` | `eventData` | none | host error |
+| `GetSceneItemTransform` | `scenes` | `sceneName`, `sceneItemId` | `sceneItemTransform` {`positionX`, `positionY`, `rotation`, `scaleX`, `scaleY`, `cropLeft`, `cropTop`, `cropRight`, `cropBottom`, `sourceWidth`, `sourceHeight`, `width`, `height`, `alignment` 5, `boundsType` `OBS_BOUNDS_NONE`, `boundsAlignment` 0, `boundsWidth` 1.0, `boundsHeight` 1.0} | 300, 600, 205 (host reports no transforms) |
+| `SetSceneItemTransform` | `scenes`, `set_scene_item_transform` | `sceneName`, `sceneItemId`, `sceneItemTransform` (any of the settable fields) | none | 300, 600, 400, 205 |
+| `GetSceneTransitionList` | `current_transition` | | `currentSceneTransitionName`, `...Uuid`, `...Kind`, `transitions[]` {`transitionName`, `transitionUuid`, `transitionKind`, `transitionFixed`, `transitionConfigurable`} | 205 |
+| `GetCurrentSceneTransition` | `current_transition` | | `transitionName`, `transitionUuid`, `transitionKind`, `transitionFixed`, `transitionConfigurable`, `transitionDuration` (null for a cut), `transitionSettings` | 205 |
+| `SetCurrentSceneTransition` | `current_transition`, `set_transition` | `transitionName` | none | 300, 600, 205 |
+| `SetCurrentSceneTransitionDuration` | `current_transition`, `set_transition` | `transitionDuration` (ms, 50 to 20000) | none | 300, 400, 205 |
+| `GetInputAudioTracks` | `scenes` | `inputName` | `inputAudioTracks` {"1".."6": bool} | 300, 600 |
+| `SetInputAudioTracks` | `scenes`, `set_item_audio` | `inputName`, `inputAudioTracks` (any subset of "1".."6") | none | 300, 600, 400, 205 |
+| `GetSourceFilterList` | `scenes` | `sourceName` | `filters[]` {`filterEnabled`, `filterIndex`, `filterKind`, `filterName`, `filterSettings`} | 300, 600 |
+| `SetSourceFilterEnabled` | `scenes`, `set_item_filters` | `sourceName`, `filterName`, `filterEnabled` | none | 300, 600, 205 |
+| `SetSourceFilterSettings` | `scenes`, `set_item_filters` | `sourceName`, `filterName`, `filterSettings` (`overlay` true or absent) | none | 300, 600, 400, 205 |
+| `GetHotkeyList` | none | | `hotkeys[]` (names) | |
+| `TriggerHotkeyByName` | the request the hotkey equals, or `stop_all_sounds` | `hotkeyName` | none | 300, 600, and the request's own (500, 501, 506, 205) |
+
+`GetSceneItemList` gained `sceneItemTransform` (the same object) on each item **when the host reports
+transforms**; without it the field is absent, never zeros. `GetInputMute`, `SetInputMute`,
+`ToggleInputMute`, `GetInputVolume` and `SetInputVolume` look up a mixer channel first (unchanged),
+then the first scene item of that name **whose host reported its audio block** (`audio_volume`,
+`audio_muted`): `SetInputVolume` clamps that one to 0 to 2 and succeeds, as the engine does for
+channels. An item the host reported no audio for is still a 600, as before. Lookups by source name
+(`SetInputSettings`, the filter requests, audio tracks) take the first item of that name, scenes in
+order.
+
+### Host-op contract for the added requests
+
+The dispatcher validates before it calls the host, so a host sees only well-formed arguments and
+returns only `HostError`s that mean "I could not do it" (always **205** through the C callback: a
+negative return has no way to pick a code). The error codes a **client** sees are the dispatcher's.
+
+| Host op (JSON, `JsonHost`) | Args | Returns | Dispatcher answers before the call | Host failure |
+|---|---|---|---|---|
+| `current_transition` (read) | | `{kind:{kind,...}, duration_ms}` or null | | read as "not reported" -> 205 |
+| `set_scene_item_transform` | `{scene, item_id, transform}`; `transform` any of `x`, `y`, `scale_x`, `scale_y`, `rotation`, `crop` (`[l,t,r,b]`, complete) | null | 300 missing/ill-typed field, 600 scene or item, 400 non-finite, over 1e9, negative or fractional crop, `alignment` != 5, `boundsType` != `OBS_BOUNDS_NONE` | 205 |
+| `set_item_audio` | `{scene, item_id, audio}`; `audio` any of `audio_volume` (0 to 2), `audio_muted`, `audio_tracks` (0 to 63) | null | 300, 600, 400 (a track not 1 to 6, a non-bool) | 205 |
+| `set_item_filters` | `{scene, item_id, chain: "video"\|"audio", filters:[{enabled, kind, ...}]}`: the **whole** chain | null | 300, 600 source or filter, 400 settings that no longer parse as that kind | 205 |
+| `set_transition` | `{transition:{kind:{kind,...}, duration_ms}}` | null | 300, 600 unknown name, 400 duration out of 50 to 20000 or the current transition is a cut | 205 |
+| `stop_all_sounds` | | null | 300/600 for `TriggerHotkeyByName` | 205 |
+
+Reads the dispatcher answers from the `scenes` snapshot, with no host op of their own:
+`GetSceneItemTransform`, `GetInputAudioTracks`, `GetSourceFilterList`, `GetHotkeyList` (a constant),
+and the item branch of the audio reads. `GetSceneTransitionList` and `GetCurrentSceneTransition`
+need the one new read, `current_transition`; the transition **catalogue** is
+`ferrous_core::TransitionKind::all()` and needs no host.
+
 
 Anything else (including `Sleep`, which `ferrous-remote` handles inside batches only): **204**
 `"<type> isn't supported by Ferrous Studio"`.
@@ -138,10 +196,16 @@ sees the same thing from either shell. The Qt dispatcher should not mistake thes
 | `StopRecord` | `outputPath` is the path read **before** stopping; null when unknown. |
 | `SaveReplayBuffer` | Every failure is a 501 "output not running", whatever the real cause (the message is the host's). It returns no `savedReplayPath`. |
 | `GetSceneList` | `sceneUuid` is `ferrous-scene-<collection index>`: synthetic and not stable across a reorder or delete. `currentProgramSceneUuid` is not sent. |
-| `GetSceneItemList` | `inputKind` of a scene source is `"scene"` (OBS sends null); no transform/blend fields; `isGroup` constant false. |
+| `GetSceneItemList` | `inputKind` of a scene source is `"scene"` (OBS sends null); `sceneItemTransform` only when the host reports it; no blend fields; `isGroup` constant false. |
 | `GetInputList` | Not an OBS input list: the two mixer channels, then **every non-scene scene item of every scene**, so one input used in two scenes appears twice. Other mixer channels (per-source audio, application audio) are not listed, though `GetInputMute`/`Volume` accept them by name. |
 | `GetInputSettings` / `SetInputSettings` | Settings are Ferrous's `SourceConfig` JSON, not OBS's per-kind settings. Set changes only: Text `text`; Browser `url`, `css`; Media `local_file` (or `input`), `looping`; Image `file`. Keys of the wrong type or unknown keys are ignored with success; every other source kind is a 400. There is no `overlay` flag and no default merging. Lookup is by name across scenes: the first match wins. |
 | `SetCurrentProgramScene` | Sets program directly, also in studio mode (no transition animation). `TriggerStudioModeTransition` is a cut. |
+| `GetSceneItemTransform` | `alignment` is constant **5** (top-left) and the bounds are constant none (`OBS_BOUNDS_NONE`, alignment 0, size 1.0): Ferrous positions an item by its top-left corner and has no bounding box, so these are what it is, not what was set. `width`/`height` are the cropped, scaled size, and they and `sourceWidth`/`sourceHeight` are **0** until the source has a picture. `cropToBounds` and the other newer OBS fields are not sent. `SetSceneItemTransform` refuses (400) an `alignment` other than 5 and a `boundsType` other than none rather than accept and ignore them, and ignores the read-only fields as OBS does. |
+| `GetSceneTransitionList`, `GetCurrentSceneTransition` | The list is Ferrous's own transition catalogue (`Cut`, `Fade`, `Fade to Color`, `Swipe`, `Slide`, `Stinger`, `Track Matte`, `Luma Wipe`), not OBS's configured transitions: one entry per kind, named by its label. `transitionKind` is OBS's id where OBS has one and `ferrous_matte_transition` where it does not. `transitionUuid` is `ferrous-transition-<kind id>`: synthetic. `transitionFixed` is true only for Cut. The answer is the **collection's** transition; a scene's own override (`Scene::transition`) is not reported, though it wins when that scene goes live. `transitionSettings` is the kind's own fields as Ferrous stores them (a swipe's `direction`), not OBS's. |
+| `SetCurrentSceneTransition` | Picking a kind gives it that kind's **default parameters** (`TransitionKind::all()`), keeping the current duration. |
+| `GetSourceFilterList` and the two setters | Ferrous filters have **no names or ids**. `filterName` is the filter's label (`Chroma Key`, `Gain`), numbered from the second one with the same label (`Gain 2`); names are unique across the item's video chain (first) and audio chain, and **change if the chain is reordered or a filter before them is removed**. `filterKind` is the stored kind id; `filterSettings` is the filter's own fields (Ferrous's, not OBS's). `SetSourceFilterSettings` always overlays (`overlay: false` is a 400) and refuses a result that is no longer a valid filter of its kind. |
+| `GetInputAudioTracks` | Only scene items (mixer channels have no track mask the host reports): a name that is only a mixer channel is a 600. |
+| `TriggerHotkeyByName` | The six parameterless catalog actions (`toggle_recording`, `toggle_streaming`, `toggle_replay_buffer`, `save_replay`, `transition`, `stop_all_sounds`), **not** OBS's `OBSBasic.*` names. Each does what the equivalent request does, including its guards and its "accepted, not confirmed" start/stop caveat. `switch_scene`, `toggle_source_visibility`, `toggle_mute` and `play_sound` need arguments the OBS request cannot carry and are not offered. `TriggerHotkeyByKeySequence` stays a 204 (it needs the OS hook). |
 | `BroadcastCustomEvent` | Emits whatever `eventData` is (null if absent). A host over `ferrous_remote_emit` can only send an object or null of at most 64 KiB and should answer anything else with a 400 `HostError`. |
 
 **Security note** (same as the egui shell): an authenticated client can set a browser source's URL,
@@ -166,6 +230,8 @@ one `EventSubscription` bit, as that call requires.
 | `input_mute_state_changed(name, muted)` | `InputMuteStateChanged` | Inputs 8 | `{inputName, inputMuted}` | **new** |
 | `input_volume_changed(name, mul)` | `InputVolumeChanged` | Inputs 8 | `{inputName, inputVolumeMul, inputVolumeDb}` | **new** |
 | `studio_mode_state_changed(on)` | `StudioModeStateChanged` | **Ui 1024** | `{studioModeEnabled}` | emits |
+| `current_scene_transition_changed(name)` | `CurrentSceneTransitionChanged` | Transitions 16 | `{transitionName}` | **new** |
+| `current_scene_transition_duration_changed(ms)` | `CurrentSceneTransitionDurationChanged` | Transitions 16 | `{transitionDuration}` | **new** |
 | `custom_event(&data)` | `CustomEvent` | General 1 | the client's `eventData` | emits |
 
 `outputState` is `OBS_WEBSOCKET_OUTPUT_` + `STARTING`, `STARTED`, `STOPPING`, `STOPPED`,
@@ -176,7 +242,11 @@ only ever emits STARTED/STOPPED. The "new" events follow the obs-websocket v5 sh
 `Tracker` reproduces the egui shell's change detection: call `observe_host(&host)` (or
 `observe(Snapshot)`) once per UI tick, emit the returned events. The first observation emits nothing;
 order within a tick is program scene, preview scene, record, stream, replay buffer, virtual camera,
-studio mode. Events with no state to diff (mute, volume, replay saved, custom) are built at the
+studio mode, transition kind, transition duration (`observe_host` reads `Host::current_transition`;
+`observe_transition` is the same step on its own, and a host that reports none emits nothing).
+A scene item's transform, audio and filters have **no** events: obs-websocket's transform event is
+opt-in high-volume, and the Qt shell does not emit `InputMuteStateChanged`/`InputVolumeChanged` or
+filter events for changes made through the remote requests (the builders for the first two exist). Events with no state to diff (mute, volume, replay saved, custom) are built at the
 moment they happen. Call `reset()` when the server restarts. `Snapshot::preview` is null while studio
 mode is off, so `CurrentPreviewSceneChanged` only fires while there is a preview scene and never when
 studio mode is turned off (the studio event covers that).
@@ -210,7 +280,8 @@ implementation):
 |---|---|---|
 | `app_version` | | string |
 | `stats` | | `{fps, render_ms, lagged_frames}` |
-| `scenes` | | `[{name, items:[{id, name, visible, locked, source}]}]` (`source` is the `SourceConfig` JSON; the `ferrous_engine_collection_json` scenes deserialize as is, extra keys ignored) |
+| `scenes` | | `[{name, items:[{id, name, visible, locked, source, ...}]}]` (`source` is the `SourceConfig` JSON; the `ferrous_engine_collection_json` scenes deserialize as is, extra keys ignored). Optional per item, all `ferrous_core::SceneItem` names: `transform`, `audio_volume`, `audio_muted`, `audio_tracks`, `video_filters`, `audio_filters`, plus `source_size` `[w, h]` (the running source's size, if known) |
+| `current_transition` | | `{kind:{kind,...}, duration_ms}` (the collection's `transition`) or null |
 | `program_scene` | | string or null |
 | `studio` | | `{enabled, preview}` |
 | `audio_inputs` | | `[{id, name, muted, volume}]` |
@@ -224,6 +295,11 @@ implementation):
 | `set_input_volume` | `{input, mul}` | |
 | `set_recording` / `set_streaming` / `set_replay_buffer` | `{on}` | |
 | `broadcast_custom_event` | `{data}` | |
+| `set_scene_item_transform` | `{scene, item_id, transform}` | |
+| `set_item_audio` | `{scene, item_id, audio}` | |
+| `set_item_filters` | `{scene, item_id, chain, filters}` | |
+| `set_transition` | `{transition}` | |
+| `stop_all_sounds` | | |
 
 Missing keys read as empty (`[]`, null, zeros): a callback that returns garbage makes the request
 answer from nothing, not crash.
@@ -265,11 +341,11 @@ cargo clippy -p ferrous-remote-dispatch --all-targets -- -D warnings
 cargo fmt -p ferrous-remote-dispatch -- --check
 ```
 
-`src/tests.rs` (45 tests) uses a fake host that records every action and emulates the engine's volume
+`src/tests.rs` (45 tests) and `src/tests_requests.rs` (32 tests: every added request, the transition events, the JSON host's op shapes, an older bridge that does not know the new ops) uses a fake host that records every action and emulates the engine's volume
 clamp and an asynchronous start. One test per request type asserts the exact `responseData`; error
 paths (bad scene, missing input, bad volume types, start when running, stop when idle, studio off,
 host failures with in-range and out-of-range codes, long comments, a panicking host, an empty
-collection); the order of checks; the same 36-name list as the egui shell and "every listed type is
+collection); the order of checks; the 49-name list (the egui shell's 36 first) and "every listed type is
 handled / unlisted ones are 204"; 20 odd JSON values against every type plus 20,000 random requests
 (no panic, valid code and comment length); dB/multiplier conversion at 0, negative, NaN, infinity,
 the smallest positive value and a round trip; every event's exact JSON, its single intent bit and

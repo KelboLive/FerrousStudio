@@ -1668,6 +1668,14 @@ FerrousCode ferrous_scene_set_preview(struct FerrousEngine *handle, const char *
  */
 FerrousCode ferrous_studio_trigger(struct FerrousEngine *handle);
 
+/**
+ * Sets the collection's transition. See the module documentation.
+ *
+ * # Safety
+ * `handle` must be live; `transition_json` must be NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_transition_set_json(struct FerrousEngine *handle, const char *transition_json);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

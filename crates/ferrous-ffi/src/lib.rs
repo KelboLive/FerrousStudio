@@ -44,6 +44,7 @@ mod preview;
 mod scenes;
 mod strings;
 mod studio;
+mod transition;
 
 pub use audio::{
     ferrous_audio_count, ferrous_audio_devices_json, ferrous_audio_get, ferrous_audio_levels,
@@ -110,6 +111,7 @@ pub use studio::{
     ferrous_scene_set_preview, ferrous_studio_set_enabled, ferrous_studio_state_json,
     ferrous_studio_trigger,
 };
+pub use transition::ferrous_transition_set_json;
 
 use std::ffi::c_char;
 

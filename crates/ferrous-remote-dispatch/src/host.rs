@@ -12,8 +12,9 @@
 //! publishes. Nothing here forces a new engine call.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use ferrous_core::SourceConfig;
+use ferrous_core::{SourceConfig, Transform, Transition};
 use ferrous_remote::status;
 
 /// A host failure: becomes `requestStatus {result: false, code, comment}`.
@@ -55,6 +56,84 @@ pub struct Item {
     /// The item's source, exactly as `ferrous_core::SceneItem::source` (the scene collection JSON
     /// the engine FFI returns has this shape).
     pub source: SourceConfig,
+    // ---- optional detail -----------------------------------------------------------------------
+    // Everything below is `None`/empty when the host does not report it (an older host, or a test
+    // that does not care). A request that needs a missing field answers 205 "the host doesn't
+    // report ..." rather than inventing a value. The names are `ferrous_core::SceneItem`'s.
+    /// Placement on the canvas (`SceneItem::transform`).
+    #[serde(default, deserialize_with = "lenient")]
+    pub transform: Option<Transform>,
+    /// The source's native size in pixels, when it is running and has produced a picture.
+    #[serde(default, deserialize_with = "lenient")]
+    pub source_size: Option<[u32; 2]>,
+    /// The item's own audio block (`SceneItem::audio_volume`, linear 0 to 2).
+    #[serde(default, deserialize_with = "lenient")]
+    pub audio_volume: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub audio_muted: Option<bool>,
+    /// Bit 0 = track 1.
+    #[serde(default, deserialize_with = "lenient")]
+    pub audio_tracks: Option<u32>,
+    /// `SceneItem::video_filters`, each as the item JSON has it: `{"enabled", "kind", ...}`.
+    #[serde(default)]
+    pub video_filters: Vec<Value>,
+    /// `SceneItem::audio_filters`, same shape.
+    #[serde(default)]
+    pub audio_filters: Vec<Value>,
+}
+
+/// Reads an optional detail field, treating a value of the wrong shape as "not reported".
+///
+/// The scene list is one JSON read; a detail field a host got wrong must not make every request
+/// that reads the scenes (including the original 36) see an empty collection.
+fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
+impl Item {
+    /// An item with no optional detail.
+    pub fn new(id: u64, name: impl Into<String>, visible: bool, source: SourceConfig) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            visible,
+            locked: false,
+            source,
+            transform: None,
+            source_size: None,
+            audio_volume: None,
+            audio_muted: None,
+            audio_tracks: None,
+            video_filters: Vec::new(),
+            audio_filters: Vec::new(),
+        }
+    }
+}
+
+/// Which of an item's two filter chains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterChain {
+    Video,
+    Audio,
+}
+
+impl FilterChain {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Audio => "audio",
+        }
+    }
+}
+
+/// The error a [`Host`] default method returns for an operation the host does not implement.
+pub fn unsupported(op: &str) -> HostError {
+    HostError::new(format!("this host does not support `{op}`"))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -197,6 +276,56 @@ pub trait Host {
     /// Saves the replay buffer. An error becomes status 501 (the egui adapter reports every
     /// failure of `engine.save_replay()` as "output not running").
     fn save_replay(&self) -> HostResult;
+
+    // ---- added for the Stream Deck / Touch Portal request set ------------------------------------
+    // Every method below has a default so an existing host keeps compiling and answering exactly as
+    // before: reads return "unknown" and actions fail with 205. The dispatcher validates first (names
+    // exist, values are in range), so a host only sees well-formed arguments.
+
+    /// The collection's current transition (`SceneCollection::transition`): what a program-scene
+    /// change uses unless the scene has its own. `None` when the host does not report it.
+    fn current_transition(&self) -> Option<Transition> {
+        None
+    }
+
+    /// Applies a validated patch to the item's transform. `patch` is the `transform` object of
+    /// `ferrous_source_update_json`'s item patch: any of `x`, `y`, `scale_x`, `scale_y`, `rotation`
+    /// and `crop` (`[left, top, right, bottom]`, always complete when present).
+    fn set_scene_item_transform(&self, scene: &str, item_id: u64, patch: &Value) -> HostResult {
+        let _ = (scene, item_id, patch);
+        Err(unsupported("set_scene_item_transform"))
+    }
+
+    /// Applies a validated patch to the item's audio block: any of `audio_volume` (0 to 2),
+    /// `audio_muted` and `audio_tracks` (0 to 63).
+    fn set_item_audio(&self, scene: &str, item_id: u64, patch: &Value) -> HostResult {
+        let _ = (scene, item_id, patch);
+        Err(unsupported("set_item_audio"))
+    }
+
+    /// Replaces one of the item's filter chains with `filters` (the whole chain, as
+    /// `ferrous_source_update_json` replaces it).
+    fn set_item_filters(
+        &self,
+        scene: &str,
+        item_id: u64,
+        chain: FilterChain,
+        filters: &[Value],
+    ) -> HostResult {
+        let _ = (scene, item_id, chain, filters);
+        Err(unsupported("set_item_filters"))
+    }
+
+    /// Sets the collection's transition (`kind` and `duration_ms`).
+    fn set_transition(&self, transition: &Transition) -> HostResult {
+        let _ = transition;
+        Err(unsupported("set_transition"))
+    }
+
+    /// Stops every soundboard sound (`HotkeyAction::StopAllSounds`).
+    fn stop_all_sounds(&self) -> HostResult {
+        Err(unsupported("stop_all_sounds"))
+    }
 
     /// Broadcasts `CustomEvent` (intent General) with `data` as `eventData`. `data` is whatever
     /// the client sent, `null` when it sent none; `ferrous_remote_emit` accepts an object or `null`

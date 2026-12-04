@@ -538,6 +538,29 @@ mod tests {
     }
 
     #[test]
+    fn the_new_requests_are_listed_and_an_unreported_transition_is_a_205() {
+        let _guard = mode_guard();
+        MODE.store(0, Ordering::SeqCst);
+        let call = callback();
+        let mut out: *mut c_char = ptr::null_mut();
+        let req = request(r#"{"requestType":"GetVersion","requestData":{}}"#);
+        let code = unsafe { ferrous_remote_dispatch_json(req.as_ptr(), &call, &mut out) };
+        assert_eq!(code, FERROUS_DISPATCH_OK);
+        let json = reply(out);
+        let listed = json["data"]["availableRequests"].as_array().unwrap();
+        assert_eq!(listed.len(), 49);
+        assert!(listed.iter().any(|r| r == "SetSceneItemTransform"));
+        // The fake host answers `null` to `current_transition`: the host does not report one.
+        let mut out: *mut c_char = ptr::null_mut();
+        let req = request(r#"{"requestType":"GetCurrentSceneTransition","requestData":{}}"#);
+        let code = unsafe { ferrous_remote_dispatch_json(req.as_ptr(), &call, &mut out) };
+        assert_eq!(code, FERROUS_DISPATCH_OK);
+        let json = reply(out);
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["code"], 205);
+    }
+
+    #[test]
     fn unknown_request_reports_not_supported() {
         let call = callback();
         let req = request(r#"{"requestType":"NoSuchRequest"}"#);

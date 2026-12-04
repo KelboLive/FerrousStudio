@@ -9,9 +9,11 @@
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
-use ferrous_core::SourceConfig;
+use ferrous_core::{SourceConfig, Transition};
 
-use crate::host::{AudioInput, Host, HostError, HostResult, Outputs, Scene, Stats, Studio};
+use crate::host::{
+    AudioInput, FilterChain, Host, HostError, HostResult, Outputs, Scene, Stats, Studio,
+};
 
 /// `call(op, args)`: runs one host operation. `Err` becomes the request's error status.
 pub type CallFn = dyn Fn(&str, Value) -> Result<Value, HostError>;
@@ -113,6 +115,41 @@ impl Host for JsonHost {
     }
     fn save_replay(&self) -> HostResult {
         self.act("save_replay", Value::Null)
+    }
+    fn current_transition(&self) -> Option<Transition> {
+        self.read("current_transition")
+    }
+    fn set_scene_item_transform(&self, scene: &str, item_id: u64, patch: &Value) -> HostResult {
+        self.act(
+            "set_scene_item_transform",
+            json!({ "scene": scene, "item_id": item_id, "transform": patch }),
+        )
+    }
+    fn set_item_audio(&self, scene: &str, item_id: u64, patch: &Value) -> HostResult {
+        self.act(
+            "set_item_audio",
+            json!({ "scene": scene, "item_id": item_id, "audio": patch }),
+        )
+    }
+    fn set_item_filters(
+        &self,
+        scene: &str,
+        item_id: u64,
+        chain: FilterChain,
+        filters: &[Value],
+    ) -> HostResult {
+        self.act(
+            "set_item_filters",
+            json!({ "scene": scene, "item_id": item_id, "chain": chain.as_str(), "filters": filters }),
+        )
+    }
+    fn set_transition(&self, transition: &Transition) -> HostResult {
+        let transition = serde_json::to_value(transition)
+            .map_err(|e| HostError::new(format!("can't encode the transition: {e}")))?;
+        self.act("set_transition", json!({ "transition": transition }))
+    }
+    fn stop_all_sounds(&self) -> HostResult {
+        self.act("stop_all_sounds", Value::Null)
     }
     fn broadcast_custom_event(&self, data: &Value) -> HostResult {
         self.act("broadcast_custom_event", json!({ "data": data }))

@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use ferrous_remote::intent;
 
 use crate::convert::{mul_to_db, sane_mul};
+use ferrous_core::Transition;
+
 use crate::host::{Host, Outputs};
 
 /// An obs-websocket event: the `eventType`, `eventIntent` and `eventData` of an op-5 message.
@@ -162,6 +164,26 @@ pub fn studio_mode_state_changed(enabled: bool) -> Event {
     )
 }
 
+/// `CurrentSceneTransitionChanged`, intent Transitions. **New.** `transitionName` is the
+/// transition's label (`Fade`), the same name `GetSceneTransitionList` uses. (obs-websocket also
+/// sends `transitionUuid`; Ferrous's is derived from the kind, see `GetSceneTransitionList`.)
+pub fn current_scene_transition_changed(transition_name: &str) -> Event {
+    Event::new(
+        "CurrentSceneTransitionChanged",
+        intent::TRANSITIONS,
+        json!({ "transitionName": transition_name }),
+    )
+}
+
+/// `CurrentSceneTransitionDurationChanged`, intent Transitions. **New.** Milliseconds.
+pub fn current_scene_transition_duration_changed(duration_ms: u32) -> Event {
+    Event::new(
+        "CurrentSceneTransitionDurationChanged",
+        intent::TRANSITIONS,
+        json!({ "transitionDuration": duration_ms }),
+    )
+}
+
 /// `CustomEvent`, intent General: what `BroadcastCustomEvent` sends. egui shell: emitted.
 pub fn custom_event(data: &Value) -> Event {
     Event::new("CustomEvent", intent::GENERAL, data.clone())
@@ -231,6 +253,9 @@ pub enum StudioInput {
 #[derive(Debug, Default)]
 pub struct Tracker {
     last: Option<Snapshot>,
+    /// The transition's label and duration the last poll saw. The outer `None` is "no baseline
+    /// yet"; the inner is a host that does not report transitions.
+    transition: Option<Option<(&'static str, u32)>>,
 }
 
 impl Tracker {
@@ -241,10 +266,38 @@ impl Tracker {
     /// Forget the last state (the next observation emits nothing). Call when the server restarts.
     pub fn reset(&mut self) {
         self.last = None;
+        self.transition = None;
     }
 
+    /// [`observe`](Self::observe) on the host's state, then the transition (see
+    /// [`observe_transition`](Self::observe_transition)): the events of one tick, in that order.
     pub fn observe_host(&mut self, host: &dyn Host) -> Vec<Event> {
-        self.observe(Snapshot::from_host(host))
+        let mut events = self.observe(Snapshot::from_host(host));
+        events.extend(self.observe_transition(host.current_transition()));
+        events
+    }
+
+    /// Emits `CurrentSceneTransitionChanged` when the transition's kind changes and
+    /// `CurrentSceneTransitionDurationChanged` when its duration does (in that order). The first
+    /// observation, and any observation where the host does not report a transition (`None`), emit
+    /// nothing. A change of the kind's own settings (a swipe's direction) is not reported: the name
+    /// and the duration are what the two events carry.
+    pub fn observe_transition(&mut self, now: Option<Transition>) -> Vec<Event> {
+        let now = now.map(|t| (t.kind.label(), t.duration_ms));
+        let Some(before) = self.transition.replace(now) else {
+            return Vec::new();
+        };
+        let (Some(before), Some(now)) = (before, now) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if before.0 != now.0 {
+            out.push(current_scene_transition_changed(now.0));
+        }
+        if before.1 != now.1 {
+            out.push(current_scene_transition_duration_changed(now.1));
+        }
+        out
     }
 
     pub fn observe(&mut self, now: Snapshot) -> Vec<Event> {
