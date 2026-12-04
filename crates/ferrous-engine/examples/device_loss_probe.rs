@@ -14,7 +14,10 @@
 //! * the engine is not left `recovering` or `lost`, and did not fall back to the CPU,
 //! * frames keep flowing afterwards (`pipeline_frames` and `fps` move),
 //!
-//! and over the whole run exactly one loss error event and one rebuilt event per cycle.
+//! and over the whole run exactly one loss error event and one rebuilt event per rebuild.
+//! The hook keeps firing every `M` frames, so a long VRAM hold can force extra rebuilds; the
+//! probe counts those as extra cycles rather than duplicates (use `PROBE_HOLD_SECS=0` for
+//! exactly `PROBE_CYCLES`).
 //!
 //! `FERROUS_REBUILD_STORM` defaults to `1,3` here (a loss only counts toward the CPU fallback when it
 //! follows another within one second), so the cycles may be as close together as `M` allows. Set it
@@ -195,13 +198,22 @@ fn main() {
         "FINAL epoch={} resets={} cpu_fallback={} fps={:.1} lagged={} loss_events={loss_events} rebuilt_events={rebuilt_events}",
         st.gpu_epoch, st.gpu_resets, st.gpu_cpu_fallback, st.fps, st.lagged_frames
     );
-    if loss_events != cycles || rebuilt_events != cycles || st.gpu_resets != cycles {
+    // One loss and one rebuilt event per actual rebuild. The hook keeps firing every `M`
+    // frames, so a long VRAM hold can force extra cycles beyond the requested count; those
+    // are additional rebuilds, not duplicate events, and `resets` is the authority.
+    if loss_events != st.gpu_resets || rebuilt_events != st.gpu_resets || st.gpu_resets < cycles {
         fail(
             7,
             &format!(
-                "expected {cycles} loss and {cycles} rebuilt events, saw {loss_events} / {rebuilt_events} (resets {})",
+                "expected one loss and one rebuilt event per rebuild (>= {cycles} rebuilds), saw {loss_events} / {rebuilt_events} events for {} resets",
                 st.gpu_resets
             ),
+        );
+    }
+    if st.gpu_resets > cycles {
+        println!(
+            "note: the hook forced {} extra cycles during the holds (set PROBE_HOLD_SECS=0 to count exactly {cycles})",
+            st.gpu_resets - cycles
         );
     }
     if st.fps <= 0.0 {

@@ -124,7 +124,7 @@ still marked open); this page follows the commits and code comments.
 
 | Area | Scope | Uncommitted |
 |---|---|---|
-| M2 stage 1 (device loss) | `9b30ab7`, `bf85827`, `cc388c4`, merge `11f28b4` | A wgpu loss is recorded instead of panicking; the render loop holds GPU work after a loss, raises one error, and publishes `gpu_device_lost`/`gpu_loss_reason`. Verified on this machine: fmt/clippy clean, render 92 and engine 47 tests, and the real forced-loss run reports the loss with a reason, keeps 60.0 fps and does not panic. `crates/ferrous-engine/examples/device_loss_probe.rs` is the one-command gate for stages 2-5. No rebuild yet. | merged |
+| M2 stage 2 (rebuild) | `5fce990` | The render loop rebuilds the compositor after a loss: retires the ring, re-applies every setter, re-runs the capability probes, bumps the epoch and the ring generation, and emits one loss + one rebuilt event per rebuild. Verified: 10 forced cycles give epoch 1 to 11, ring generation 1 to 11, 10/10 events, no CPU fallback, 51-53 fps in a debug build, no panic. **Acceptance fails on resources**: 11 well-spaced rebuilds grow VRAM 614.8 to 1024.8 MB (~37 MB each) and handles 1050 to 1166 (~10 each) with no preview lease held, so retired rings or their device resources are not being released. Fix pending before this counts as done. | merged |
 | Qt remaining panels | Link/audio panel (receiver entries and `ferrous_link_quality_reset` have no UI), P1-6 multiview/projector renderer, benchmark tab, and the a11y tail (KDDW title bars, NVDA session, 125 % geometry). | None yet. |
 
 ## Next queue (dependency order)
