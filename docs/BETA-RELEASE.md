@@ -1,7 +1,7 @@
 # Shipping the Qt beta
 
 Operational page for putting the Qt shell (`ferrous_qt.exe`) in front of beta users. It is
-written for the owner: what goes out, in what order to check it, what to sign, what to say, and
+written for the owner: what goes out, in what order to check it, what to publish, what to say, and
 what to do when a build is bad. It does not replace the deep documents it cites.
 
 Companions: [QT-PACKAGING.md](QT-PACKAGING.md) (payload), [QT-INSTALLER.md](QT-INSTALLER.md)
@@ -342,42 +342,53 @@ Never without the owner's written approval:
 
 - tag or push a `v*` tag for a Qt build;
 - upload the zip, Setup or hashes anywhere public (releases, website, Discord, winget);
-- sign anything, or publish a build whose installer was signed with an unapproved certificate;
+- sign anything or add a signing step: this release ships unsigned by decision (§4);
 - edit or replace the previous build's artifacts in place;
 - touch `release/` or `dist/` from the Qt packaging step.
 
 ## 4. Signing and SmartScreen
 
-**Status: blocked.** Nothing in the tree signs: `package-qt.ps1` has no signing step (it stages,
-launches and zips unsigned binaries), `installer/FerrousQt.iss` installs only, `qt.yml` has
-`contents: read` and no signing step, and no certificate, timestamp URL or thumbprint is
-configured. Every box below is blocked until a code signing certificate and an approved signing
-step exist.
+**Decided: the preview ships unsigned.** The owner has no code-signing certificate, and the free
+signing programs require an established user base, so there is nothing to sign with and no signing
+step will be added for this release. Nothing in the tree signs: `package-qt.ps1` stages, launches and
+zips unsigned binaries, `installer/FerrousQt.iss` only installs, and `qt.yml` has `contents: read`.
 
-### 4.1 Checklist (blocked items marked)
+The consequence is expected and must be stated to testers: Windows SmartScreen warns on first run
+and Properties shows "Unknown publisher". The mitigation is a published SHA-256, not a signature.
+Do not disable SmartScreen, add folder exclusions, or tell testers to; the warning is correct for an
+unsigned build.
 
-- [ ] **BLOCKED — no certificate.** Record the certificate subject as `<CERT_SUBJECT>` (for example
+### 4.1 Unsigned preview - what replaces signing
+
+- [ ] Publish SHA-256 for the installer, the portable zip, `ferrous_qt.exe`, and the bundled
+      `ffmpeg.exe` (it is a third-party GPLv3 binary and ships unsigned with the rest).
+- [ ] Put the exact file names and hashes in the release note, next to one line saying the build is
+      unsigned on purpose.
+- [ ] Tell testers how to proceed safely: download from the published URL, compare the hash,
+      **More info -> Run anyway**; never disable SmartScreen or add an exclusion.
+- [ ] Keep `KNOWN-ISSUES.md` KI-25 in the tester notes; it already describes the warning.
+
+### 4.2 If a certificate is ever acquired (future work, not this release)
+
+The steps below are kept so the knowledge is not lost; they are **not** part of this release.
+
+- [ ] **BLOCKED - no certificate.** Record the certificate subject as `<CERT_SUBJECT>` (for example
       `CN=KelboLive, O=..., C=...`), its SHA-1 thumbprint `<THUMBPRINT>`, the timestamp server
       `<TIMESTAMP_URL>`, and the expiry date. Prefer a hardware token or a managed signing service;
       keep the key off the build machine's disk.
-- [ ] **BLOCKED — no sign hook in `package-qt.ps1`.** The script zips before anything could be
+- [ ] **BLOCKED - no sign hook in `package-qt.ps1`.** The script zips before anything could be
       signed, so the zip it writes holds unsigned binaries. Add a post-stage signing step to the
       script (preferred), or sign the staged folder and recreate the zip with `Compress-Archive`.
 - [ ] Sign the payload **before** compiling the installer, so the copies inside Setup are signed:
-      the exe, `ffmpeg.exe` (if the owner chooses to sign the third-party binary, below) and all
-      fifteen `ferrous*_ffi.dll` files. Leave Qt, KDDockWidgets and `WebView2Loader.dll` alone.
+      the exe and all fifteen `ferrous*_ffi.dll` files. Leave Qt, KDDockWidgets and
+      `WebView2Loader.dll` alone. `ffmpeg.exe` stays unsigned: it is a third-party GPLv3 binary,
+      signing it would not make it first-party, and the decision for this release is to publish its
+      hash instead.
       ```powershell
       signtool sign /sha1 <THUMBPRINT> /fd SHA256 /tr <TIMESTAMP_URL> /td SHA256 `
         target\qt-package\FerrousStudio-Qt\ferrous_qt.exe `
-        target\qt-package\FerrousStudio-Qt\ferrous*.dll `
-        target\qt-package\FerrousStudio-Qt\ffmpeg.exe
+        target\qt-package\FerrousStudio-Qt\ferrous*.dll
       ```
-- [ ] **OPEN — decide whether `ffmpeg.exe` is signed with the payload.** It is a third-party GPLv3
-      binary: signing it with the Ferrous certificate is allowed and does not change its licence or
-      make it first-party, and leaving it unsigned does not affect the shell's signature. Sign it
-      (drop the last line above if not), publish its SHA-256 either way, and record the choice in
-      the release note. Only a payload signed **before** ISCC puts a signed `ffmpeg.exe` inside
-      Setup.
 - [ ] Recreate the portable zip after signing, then confirm the exe inside it verifies.
 - [ ] Compile the installer, then sign it:
       ```powershell
