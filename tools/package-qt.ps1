@@ -795,6 +795,8 @@ $autotuneFfiDll = Join-Path $RepoRoot 'target\release\ferrous_autotune_ffi.dll'
 Assert-PathExists $autotuneFfiDll 'ferrous_autotune_ffi.dll (run cargo build --release -p ferrous-autotune-ffi)'
 $configFfiDll = Join-Path $RepoRoot 'target\release\ferrous_config_ffi.dll'
 Assert-PathExists $configFfiDll 'ferrous_config_ffi.dll (run cargo build --release -p ferrous-config-ffi)'
+$filtersFfiDll = Join-Path $RepoRoot 'target\release\ferrous_filters_ffi.dll'
+Assert-PathExists $filtersFfiDll 'ferrous_filters_ffi.dll (run cargo build --release -p ferrous-filters-ffi)'
 # WebView2Loader is a load-time import of ferrous_qt.exe. CMake copies it into
 # the build directory; windeployqt does not know about it, so stage it here.
 $webView2Loader = Join-Path $BuildDir 'WebView2Loader.dll'
@@ -866,6 +868,9 @@ Copy-Item -LiteralPath $tiktokFfiDll -Destination (Join-Path $Staging 'ferrous_t
 Copy-Item -LiteralPath $vst3FfiDll -Destination (Join-Path $Staging 'ferrous_vst3_ffi.dll') -Force
 Copy-Item -LiteralPath $autotuneFfiDll -Destination (Join-Path $Staging 'ferrous_autotune_ffi.dll') -Force
 Copy-Item -LiteralPath $configFfiDll -Destination (Join-Path $Staging 'ferrous_config_ffi.dll') -Force
+# Staged for the Filters panel. There is no load assertion yet: the shell does not link the
+# filters DLL until that panel lands, so asserting it would fail packaging.
+Copy-Item -LiteralPath $filtersFfiDll -Destination (Join-Path $Staging 'ferrous_filters_ffi.dll') -Force
 Copy-Item -LiteralPath $webView2Loader -Destination (Join-Path $Staging 'WebView2Loader.dll') -Force
 Copy-Item -LiteralPath $kddwRuntime -Destination (Join-Path $Staging 'kddockwidgets-qt62.dll') -Force
 
