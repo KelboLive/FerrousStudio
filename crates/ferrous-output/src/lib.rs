@@ -974,6 +974,25 @@ impl Output {
         }
     }
 
+    /// Fills a gap in the picture with `count` copies of `frame` (the last one published), for a
+    /// stretch where the compositor could not produce any (a GPU device rebuild, M2 stage 3).
+    ///
+    /// One picture goes through the normal queue and the other `count - 1` are owed: the video
+    /// thread repays them by writing the same bytes again once the queue is empty (the mechanism
+    /// that repays frames skipped under back-pressure), so nothing here allocates, blocks or copies
+    /// a frame. No effect on an output fed compressed packets (a GPU encoder restarts instead) or
+    /// when the queue is full (the next real frame follows at once).
+    pub fn repeat_frame(&self, frame: &VideoFrame, count: u32) {
+        if self.encoded || count == 0 {
+            return;
+        }
+        let Some(tx) = &self.video_tx else { return };
+        if tx.try_send(VideoIn::Frame(frame.clone())).is_ok() {
+            self.owed_frames
+                .fetch_add(u64::from(count - 1), Ordering::Relaxed);
+        }
+    }
+
     /// False once FFmpeg has exited or failed.
     pub fn is_running(&self) -> bool {
         if !self.stats.running.load(Ordering::Relaxed) {
@@ -1014,7 +1033,9 @@ impl Output {
     /// * FFmpeg-process outputs have no reliable in-place control (see [`crate::KeyframeOutcome`])
     ///   and return [`KeyframeOutcome::RestartRequired`]; the engine should restart the process or
     ///   cut a segment. This is reported, never faked.
-    /// * A stopped/failed output returns [`KeyframeOutcome::NotRunning`] and calls nothing.
+    /// * A stopped/failed output returns [`KeyframeOutcome::NotRunning`] and calls nothing: its
+    ///   session is gone, so the request is not queued. A restart starts a *new* output and asks that
+    ///   one (the engine's `force_restart_idr`).
     pub fn request_keyframe(&self) -> KeyframeOutcome {
         if !self.is_running() {
             return KeyframeOutcome::NotRunning;

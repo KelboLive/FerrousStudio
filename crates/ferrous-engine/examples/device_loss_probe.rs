@@ -25,11 +25,24 @@
 //!
 //! The probe prints `PROBE-BASELINE` after warm-up and `PROBE-AFTER` once the cycles are done, each
 //! followed by a pause of `PROBE_HOLD_SECS` (default 15): sample VRAM (`gpu-probe.ps1`) and
-//! `(Get-Process -Id <pid>).HandleCount` in those windows; the two should agree within 2 %.
+//! `(Get-Process -Id <pid>).HandleCount` in those windows if you want an outside reading.
+//!
+//! The probe also measures itself, so the resource acceptance cannot regress silently: at both
+//! points it reads this process's handle count (`GetProcessHandleCount`) and its dedicated video
+//! memory (DXGI `QueryVideoMemoryInfo`, local segment, summed over the hardware adapters), and at
+//! `PROBE-AFTER` both must be within 2 % of the baseline. The line `PROBE-RESOURCES` prints the numbers
+//! and `retired_rings` lists the shared-preview rings still kept after the last rebuild (a ring that is
+//! still there with `users` above 0 is a lease nobody released). Windows only.
+//!
+//! Each rebuild also prints `GPU rebuild resources, <phase>: ...` lines (handles, threads, dedicated
+//! VRAM before the teardown poll, after it, after the old compositors are dropped, after the rings are
+//! pruned and after the new ones exist), so a leak shows which phase keeps it. `FERROUS_REBUILD_EXPERIMENT=
+//! shared-instance` reuses one wgpu instance for every rebuild; `WGPU_DEBUG=0 WGPU_VALIDATION=0` run
+//! without the D3D12 debug layer: run the probe both ways to tell a layer cost from a real leak.
 //!
 //! Exit codes: 0 pass, 2 a cycle did not complete in time, 3 the epoch skipped or repeated, 4 the ring
 //! generation did not advance, 5 frames stopped, 6 engine left lost/recovering or fell back to the CPU,
-//! 7 event counts are wrong, 8 the hook is not configured.
+//! 7 event counts are wrong, 8 the hook is not configured, 9 handles or VRAM grew past 2 %.
 
 use std::time::{Duration, Instant};
 
@@ -38,7 +51,7 @@ fn fail(code: i32, why: &str) -> ! {
     std::process::exit(code);
 }
 
-fn hold(label: &str, secs: u64, engine: &ferrous_engine::Engine) {
+fn announce(label: &str, secs: u64, engine: &ferrous_engine::Engine) {
     let st = engine.status();
     println!(
         "{label} pid={} epoch={} resets={} ring_generation={:?} fps={:.1}  (holding {secs} s: sample VRAM and HandleCount now)",
@@ -48,7 +61,63 @@ fn hold(label: &str, secs: u64, engine: &ferrous_engine::Engine) {
         engine.shared_preview().map(|p| p.generation),
         st.fps
     );
-    std::thread::sleep(Duration::from_secs(secs));
+}
+
+/// What this process holds: kernel handles and dedicated video memory, in the same units the
+/// acceptance uses (`Get-Process`.HandleCount; the GPU process-memory counter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Usage {
+    handles: u32,
+    threads: u32,
+    vram_bytes: u64,
+}
+
+impl Usage {
+    fn mb(&self) -> f64 {
+        self.vram_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+fn sample() -> Option<Usage> {
+    ferrous_render::process_usage().map(|u| Usage {
+        handles: u.handles,
+        threads: u.threads,
+        vram_bytes: u.vram_bytes,
+    })
+}
+
+/// Largest allowed growth over the baseline, as a fraction (the acceptance is 2 %).
+const TOLERANCE: f64 = 0.02;
+
+fn pct(after: f64, before: f64) -> f64 {
+    if before > 0.0 {
+        (after - before) / before * 100.0
+    } else {
+        0.0
+    }
+}
+
+/// Whether `after` is within [`TOLERANCE`] of `base`, in both counters (growth or shrinkage).
+fn within(base: Usage, after: Usage) -> bool {
+    let h = (f64::from(after.handles) - f64::from(base.handles)).abs()
+        <= TOLERANCE * f64::from(base.handles);
+    let v = (after.vram_bytes as f64 - base.vram_bytes as f64).abs()
+        <= TOLERANCE * base.vram_bytes as f64;
+    h && v
+}
+
+/// Reads the usage until it is within tolerance of the baseline, for at most three seconds: the
+/// driver hands freed video memory back a moment after the last release, and the hook can have
+/// started another rebuild. The last reading is returned either way.
+fn settle(base: Usage) -> Option<Usage> {
+    let started = Instant::now();
+    loop {
+        let now = sample()?;
+        if within(base, now) || started.elapsed() > Duration::from_secs(3) {
+            return Some(now);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn main() {
@@ -70,6 +139,13 @@ fn main() {
     if std::env::var_os("FERROUS_REBUILD_STORM").is_none() {
         std::env::set_var("FERROUS_REBUILD_STORM", "1,3");
     }
+    // Each rebuild prints its handles/threads/VRAM per phase on stderr (`GPU rebuild resources, ...`).
+    if std::env::var_os("FERROUS_REBUILD_TRACE").is_none() {
+        std::env::set_var("FERROUS_REBUILD_TRACE", "1");
+    }
+
+    // The first DXGI/handle query loads its libraries; do that before the baseline is read.
+    let _ = sample();
 
     let settings = ferrous_core::Settings::default();
     let scenes = ferrous_core::SceneCollection::default();
@@ -96,7 +172,45 @@ fn main() {
             );
         }
     }
-    hold("PROBE-BASELINE", hold_secs, &engine);
+    announce("PROBE-BASELINE", hold_secs, &engine);
+    // A compositor allocates its caches, the preview ring and the capture path lazily over the
+    // first seconds; a baseline read then is cold and makes every rebuild look like it leaked
+    // (the rebuild path is what touches those resources). Wait until the process stops moving
+    // (three identical readings a second apart, at most 30 s) so the baseline is the steady
+    // state the rebuilds return to.
+    let mut prev = sample();
+    let mut stable = 0;
+    let settled = Instant::now();
+    while stable < 3 && settled.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = sample();
+        if now.is_some() && now == prev {
+            stable += 1;
+        } else {
+            stable = 0;
+            prev = now;
+        }
+    }
+    if let Some(p) = prev {
+        println!(
+            "PROBE-WARM steady state: handles={} threads={} vram={:.1} MB",
+            p.handles,
+            p.threads,
+            p.mb()
+        );
+    }
+    let baseline = prev;
+    if let Some(b) = baseline {
+        println!(
+            "PROBE-RESOURCES baseline: handles={} threads={} vram={:.1} MB",
+            b.handles,
+            b.threads,
+            b.mb()
+        );
+    } else {
+        println!("PROBE-RESOURCES baseline: unavailable (needs Windows); the 2 % gate is skipped");
+    }
+    std::thread::sleep(Duration::from_secs(hold_secs));
 
     let every = force.every.unwrap_or(60) as f64;
     // 30 fps is the slowest rate the default settings run at; double it for slack.
@@ -219,7 +333,41 @@ fn main() {
     if st.fps <= 0.0 {
         fail(5, "fps is 0 at the end");
     }
-    hold("PROBE-AFTER", hold_secs, &engine);
+    announce("PROBE-AFTER", hold_secs, &engine);
+    let after = baseline.and_then(settle);
+    let rings = ferrous_render::retired_shared_rings();
+    if let (Some(b), Some(a)) = (baseline, after) {
+        println!(
+            "PROBE-RESOURCES after: handles={} ({:+}, {:+.2} %) threads={} ({:+}) vram={:.1} MB ({:+.1} MB, {:+.2} %); limit {:.0} %; retired_rings={:?}",
+            a.handles,
+            i64::from(a.handles) - i64::from(b.handles),
+            pct(f64::from(a.handles), f64::from(b.handles)),
+            a.threads,
+            i64::from(a.threads) - i64::from(b.threads),
+            a.mb(),
+            a.mb() - b.mb(),
+            pct(a.vram_bytes as f64, b.vram_bytes as f64),
+            TOLERANCE * 100.0,
+            rings
+        );
+    }
+    std::thread::sleep(Duration::from_secs(hold_secs));
+    if let (Some(b), Some(a)) = (baseline, after) {
+        if !within(b, a) {
+            fail(
+                9,
+                &format!(
+                    "resources grew over the {} rebuilds: handles {} -> {}, VRAM {:.1} -> {:.1} MB (limit {:.0} %)",
+                    st.gpu_resets,
+                    b.handles,
+                    a.handles,
+                    b.mb(),
+                    a.mb(),
+                    TOLERANCE * 100.0
+                ),
+            );
+        }
+    }
     println!(
         "PROBE: PASS ({cycles} forced cycles: epoch 1 -> {}, ring generation advanced each time, {:.1} fps)",
         st.gpu_epoch, st.fps

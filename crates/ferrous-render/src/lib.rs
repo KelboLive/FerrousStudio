@@ -12,6 +12,7 @@ mod health;
 pub mod matte;
 mod shared;
 pub mod transitions;
+mod usage;
 
 use ferrous_core::{Transform, VideoFrame};
 use rayon::prelude::*;
@@ -19,14 +20,16 @@ use rayon::prelude::*;
 pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
 pub use gpu::{
-    share_window_device, EncoderAttachment, EncoderGroupKey, EncoderGroupOptions,
-    EncoderSlotFormat, GpuCompositor, PipelineCounters,
+    prune_retired_shared_rings, rebuild_experiments, retired_shared_rings, share_window_device,
+    DeviceTeardown, EncoderAttachment, EncoderGroupKey, EncoderGroupOptions, EncoderSlotFormat,
+    GpuCompositor, PipelineCounters, RetiredRingInfo,
 };
 pub use health::{
     classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
     LossGuard, LossKind, LossReport, RebuildPlan, RebuildPolicy,
 };
 pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime};
+pub use usage::{process_usage, ProcessUsage};
 pub use wgpu;
 
 pub struct Composed {
@@ -687,6 +690,15 @@ impl Renderer {
     /// [`share_window_device`]); false on its own device and on the CPU path.
     pub fn uses_window_device(&self) -> bool {
         matches!(&self.backend, Backend::Gpu(g) if g.uses_window_device())
+    }
+
+    /// Releases a lost GPU device's resources before the renderer is dropped (see
+    /// [`GpuCompositor::teardown_after_loss`]); `None` on the CPU path.
+    pub fn teardown_after_loss(&self) -> Option<DeviceTeardown> {
+        match &self.backend {
+            Backend::Gpu(g) => Some(g.teardown_after_loss()),
+            Backend::Cpu(_) => None,
+        }
     }
 
     /// Debug hook: destroys the GPU device on purpose (no effect on the CPU path).

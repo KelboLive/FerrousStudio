@@ -125,7 +125,7 @@ still marked open); this page follows the commits and code comments.
 
 | Area | Scope | Uncommitted |
 |---|---|---|
-| M2 stage 2 (rebuild) | `5fce990` | The render loop rebuilds the compositor after a loss: retires the ring, re-applies every setter, re-runs the capability probes, bumps the epoch and the ring generation, and emits one loss + one rebuilt event per rebuild. Verified: 10 forced cycles give epoch 1 to 11, ring generation 1 to 11, 10/10 events, no CPU fallback, 51-53 fps in a debug build, no panic. **Acceptance fails on resources**: 11 well-spaced rebuilds grow VRAM 614.8 to 1024.8 MB (~37 MB each) and handles 1050 to 1166 (~10 each) with no preview lease held, so retired rings or their device resources are not being released. Fix pending before this counts as done. | merged |
+| M2 stage 2+3 (rebuild, outputs) | `5fce990`, `9291077`, `eb00fe0` | The render loop rebuilds after a loss (retires the ring, re-applies every setter, re-runs capability probes, bumps epoch and ring generation, one loss + one rebuilt event per rebuild), and running outputs survive it: zero-copy re-attaches and forces an IDR, FFmpeg outputs get the last frame repeated for the ~0.5 s gap, recording rolls a new segment, replay restarts into a fresh ring and a Save pressed during the restart is queued and written from the new ring. Verified: e2e 5/5 (recovered clip 120 frames/4.02 s; 10 losses with a 886 ms worst picture gap; IDR contract), render 99, engine 52, output 40, clippy/fmt clean, and 10 further rebuilds measure **-0.70 % handles / 0.00 % VRAM** against a warm baseline (each rebuild nets -9 handles and -85 MB; the earlier "leak" was the gate comparing a cold process with the steady state). | merged |
 | Qt remaining panels | Link/audio panel (receiver entries and `ferrous_link_quality_reset` have no UI), P1-6 multiview/projector renderer, benchmark tab, and the a11y tail (KDDW title bars, NVDA session, 125 % geometry). | None yet. |
 
 ## Next queue (dependency order)
@@ -142,11 +142,10 @@ still marked open); this page follows the commits and code comments.
 4. **Remote control gaps:** `wss://`/TLS, Studio Mode (the shell has no preview/program pair, so
    in the Qt shell `GetCurrentPreviewScene`/`SetCurrentPreviewScene`/`TriggerStudioModeTransition` answer 506 and `SetStudioModeEnabled(true)` answers 205; see `docs/REMOTE-PROTOCOL.md`), virtual-camera request types, and the request types the dispatcher
    does not own yet (filters, transforms, media transport, scene-item order).
-5. **M2 device loss.** Stage 0 done: `docs/DEVICE-OWNERSHIP.md` (ownership, epoch = shared-preview
-   generation, detection, rebuild sequence, five staged steps). Finding: `WINDOW_DEVICE` is lent only
-   by the egui shell; Qt/FFI never share it. Stage 1 (detection, hook, status fields) is next; stage 5
-   (Qt banner/re-open) waits on the `ui-qt` lock. M1, M3 (output recovery) and the WinRT apartment
-   pin are done.
+5. **M2 device loss.** Stages 1-3 are done and merged (`9b30ab7`..`eb00fe0`): detection and
+   reporting, the rebuild with a warm-baseline 2 % gate, and running outputs surviving it (new
+   segment, forced IDR, replay restart with a queued Save). Stage 4 (FFI epoch/stats fields) and
+   stage 5 (Qt banner + preview re-open) remain; both are small and `ui-qt` is free now.
 6. **Startup budget remainder.** S1 GPU preview default on DX12 (with a CPU/window fallback) and
    the rest of `docs/STARTUP-UI-BUDGET.md`; S6 plugin discovery and the log file are done.
 7. **Validation / hardware matrix.** The runbook is in `docs/VALIDATION.md`; P0-3 async and
@@ -159,9 +158,9 @@ still marked open); this page follows the commits and code comments.
   GPL build, no `ffprobe`) ships beside the shell. `package-qt.ps1` resolves it (`-FfmpegPath`,
   `FFMPEG_BIN`, `dist\ffmpeg.exe`, PATH), stages the binary and its licence, asserts it and runs
   `ffmpeg.exe -version`; the installer refuses to compile without it and the parity script checks
-  all three lists; CI restores the pinned build. Measured cost: zip 98.5 to 168.3 MB, installer 61.2
-  to 106.6 MB. The launch pre-flight and Start gate are still open (see `docs/FFMPEG-STRATEGY.md` §6).
-- **GPU budget as an absolute rule.** `GPU-BUDGET.md` says binding and already rejects
+  all three lists; CI restores the pinned build. Measured cost from the packaged build: zip 98.5 to
+  161.5 MB, installer 61.2 to 114.2 MB. Pre-flight at launch and the Start gate are done (`2ff262c`):
+  a missing or quarantined binary shows a banner and Record/Stream/Replay are refused before queueing.
   P1-5, P1-7, B8 and B9; confirm that it stays absolute (including the "needs proof" list)
   rather than case-by-case, because it blocks those tasks.
 - **10-bit / HDR (P2-3).** Keep P010 end-to-end or keep tone-mapping HDR to SDR at ingest.

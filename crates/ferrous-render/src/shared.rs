@@ -511,6 +511,22 @@ mod dx12 {
             self.lifetime.in_use()
         }
 
+        /// A handle on the ring's lease counter (a test stands in for a consumer with it).
+        #[cfg(test)]
+        pub fn lifetime(&self) -> SharedPreviewLifetime {
+            self.lifetime.clone()
+        }
+
+        /// The generation this ring was published as.
+        pub fn generation(&self) -> u64 {
+            self.generation
+        }
+
+        /// Leases currently held on this ring (the retire log prints it).
+        pub fn users(&self) -> usize {
+            self.lifetime.users()
+        }
+
         pub fn slot_view(&self, slot: usize) -> &wgpu::TextureView {
             &self.slots[slot].canvas.view
         }

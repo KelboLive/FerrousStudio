@@ -155,7 +155,7 @@ frames after N, for the 10-cycle run.
 | 0 | this note | — | reviewed |
 | 1 | `DeviceHealth`, lost-callback and uncaptured-error handler on every compositor device, `GetDeviceRemovedReason` probe, `FERROUS_FORCE_DEVICE_LOSS`, status/stats fields, `GpuReset` event; **no rebuild yet** | Rust only | unit tests on the state machine; on the PC, the hook fires the callback on frame N, the event arrives, the loop keeps running on a dead device without panicking or blocking (frame time unchanged within noise) |
 | 2 | rebuild path in the render loop, epoch publish, ring regeneration, device-bound state cleared (**on `m2/stage2`; see §10**) | Rust only | 10 forced cycles: VRAM (`gpu-probe.ps1`) and handle count (Process Explorer / `Get-Process`.HandleCount) return to the pre-test baseline ±2 %; epoch increments by one per cycle; preview generation increments |
-| 3 | outputs: zero-copy restart with forced IDR, Link keyframes, CPU repeat/fallback; M3 decision applied | owner decision on segments | recording continues or rolls a new, valid segment (`ffprobe`); stream stays up or reconnects within the existing backoff |
+| 3 | outputs: zero-copy restart with forced IDR, Link keyframes, CPU repeat/fallback; M3 decision applied (**on `m2/stage3`; see §11**) | owner decision on segments (taken: M3) | recording continues or rolls a new, valid segment (`ffprobe`); stream stays up or reconnects within the existing backoff |
 | 4 | FFI: epoch in stats JSON, busy code during recovery; header regenerated | Rust + `check.bat` | `ferrous-ffi` ABI tests; header compiles as C11/C++17 |
 | 5 | Qt: banner and re-open of the new generation | **`ui-qt` lock released** | `--verify` exit 0, zero QML warnings; preview re-opens after each of 10 forced cycles |
 
@@ -257,3 +257,149 @@ and frames keep flowing; and, over the run, one loss event and one rebuilt event
 Not in stage 2: outputs (stage 3), FFI/stats JSON (stage 4), Qt (stage 5), `GetDeviceRemovedReason` and NVENC
 error classification (still stage 1 follow-ups), and health tracking of the lent window device's own error
 handler (the egui shell keeps its panic-on-error policy).
+
+## 11. Stage 3: outputs survive a rebuild (branch `m2/stage3`)
+
+M3 owns failure restart, backoff, segment naming and the IDR request; stage 3 only makes a rebuild look to
+M3 like the failure it is. There is **no second restart mechanism**.
+
+**Why a rebuild had to be told to M3.** When the old compositor is dropped, the encoder group behind a
+zero-copy output ends and the output's drain thread leaves with `Disconnected`. The output's own FFmpeg
+muxer keeps running, because the output still holds its packet queue open: nothing marks it failed, so
+`supervise` never sees it and it would sit "recording" with no packets. The rebuild therefore fails it.
+
+Sequence, on the render thread, in the held iteration after the new compositors are live (the order matters):
+
+1. publish `gpu_epoch + 1` in the status (before any output is touched);
+2. `fail_encoded_outputs`: every output with an in-process encoder (record, stream, replay, vertical
+   replay, extra destinations) is failed with class `device` and a message that starts `GPU device
+   rebuilt`; the shared encoder leases are cleared (those sessions are all dead);
+3. `repeat_last_frames`: every **FFmpeg-process** output gets the last published picture repeated over the
+   frames nobody produced (below);
+4. if any Link sender encodes in process, a helper thread restarts those senders (below);
+5. the supervisor is due at once, and `publish_gpu_recovered` reports the gap, the outputs restarted and
+   the frames repeated.
+
+Then M3 does what it already does, on its own thread:
+
+| Output | What M3 does (unchanged) | What the rebuild changes |
+| --- | --- | --- |
+| Recording | retires the failed output (its FFmpeg finalises the segment, never touched again), `recovered_recording_path` gives the next free `(recovered N)` name, restart attached to the new compositor, `request_keyframe()` right after | restart delay 0 instead of 1/2/4/8 s; does not use up the 5 attempts |
+| Replay (and vertical) | a fresh generation directory, a clean ring | same two changes; Save during the gap says "restarting" (M3's own refusal) |
+| Stream, extra destinations | `RECONNECT_DELAY` reconnect with `request_keyframe()` | delay 0, attempts reset |
+
+The status reports `reconnecting` for these while they are down, exactly as for any M3 restart, and
+`LiveOutputs` already counts a retry as live, so the apply guards neither refuse nor miss it.
+
+**IDR path.** `start_zero_copy` installs `Consumer::keyframe_handle()` as the output's keyframe control;
+`restart()` calls `out.request_keyframe()` straight after a zero-copy start (M3). A new session also opens
+with an IDR. Nothing waits for a natural keyframe.
+
+**FFmpeg-process outputs (CPU frames).** The rebuild is synchronous on the render thread, so those outputs
+get no picture for its duration and the frame clock catches up afterwards (`frame_no` jumps by the missed
+frames, counted in `lagged`). `Output::repeat_frame(last, n)` fills the gap: one picture goes through the
+queue and `n - 1` are *owed*, which the video thread repays by writing the same bytes again (the existing
+back-pressure mechanism), so no frame is copied or allocated. `n` is the frames missed, capped at **5 s**;
+beyond that the output has no video for the rest of the gap. The picture is the last BGRA (or NV12) frame the
+loop gave the outputs (`last_cpu_frame`; the vertical canvas has its own). The CPU repeats arrive after the
+rebuild, not during it; the file's timeline is the same, since FFmpeg stamps raw frames by count.
+
+**CPU fallback.** If stage 2 fell back to the CPU compositor, a restarted output asks for an in-process
+encoder, `add_gpu_encoder` refuses on a CPU compositor, and `start_output_on` encodes through FFmpeg from
+CPU frames as it does today. The recovered segment is a normal FFmpeg recording; the event and
+`gpu_cpu_fallback` say CPU.
+
+**Link senders.** Only those whose Hardware codec runs in process: `restart_gpu_links` stops them
+(returning the port) and starts them again from the same settings on a helper thread, because the new
+sender asks the render thread for a session. FFmpeg-encoded links are untouched. Once re-attached the loop
+forces a Link keyframe the way it does when a receiver connects (`link_keyframe_due`), and a new session's
+first picture is an IDR anyway.
+
+**A start that raced the rebuild.** `EncoderRequest` replies carry the device epoch the session opened
+under; `start_zero_copy` compares it with the status epoch after the output is up and fails itself if
+they differ, so M3 restarts it on the new compositor. A residual window of a few milliseconds remains
+between that check and the output being stored; closing it needs a packet watchdog, which this stage does
+not add.
+
+Status fields added: `gpu_gap_ms` (time since the last picture reached the outputs), `gpu_outputs_restarted`,
+`gpu_frames_repeated`. The recovered event reads "…rebuilt in N ms (K output(s) restarting, M frame(s)
+repeated)".
+
+Not in stage 3: the FFI/stats JSON (stage 4), Qt (stage 5), a live-ingest stream test (no ingest in the
+harness: the test asserts the restart contract and the IDR call; an RTMP/SRT receiver would add the
+reconnect and the first-packet-is-IDR check), and any change to M3's own policy.
+
+**Acceptance** is `crates/ferrous-engine/tests/device_loss_output_e2e.rs` (debug only; Windows with a GPU,
+NVENC for the zero-copy cases; it prints `SKIP` otherwise) plus the unit tests in `ferrous-engine`. It prints
+every rebuild's gap, outputs restarted and frames repeated: those lines are where the observed gap budget
+comes from.
+
+## 12. Stage 2 fix: what a rebuild must release (branch `m2/stage3-fix`)
+
+Stage 2's resource acceptance failed: 11 well-spaced forced rebuilds grew dedicated VRAM 614.8 to
+1024.8 MB (~37 MB each) and handles 1050 to 1166 (~10 each) with no preview lease held. Two causes were
+found by reading the code and wgpu-core 30's source; neither was measured with a profiler, so the probe's
+own gate (below) is what confirms the fix.
+
+1. **A destroyed wgpu device frees nothing until it is polled.** `Device::destroy()` only marks the
+   device invalid. The release of its textures and buffers, and of what its in-flight submissions
+   hold (the shared-preview ring, canvases, read-back and conversion targets), happens in the next
+   `maintain` (a `poll`) on that device with an empty queue, and the destruction it schedules is
+   processed by the poll after that. The old compositor was dropped right after the loss without a
+   further poll, so each rebuild kept one dead device's memory and its shared NT handles.
+   `GpuCompositor::teardown_after_loss` now runs `destroy()` (a no-op when already destroyed) and two
+   polls on the rebuild path, waiting at most 250 ms for the queue; a lent window device is never
+   destroyed or polled (egui owns it).
+2. **The engine's published-preview hold pinned the old ring while it was retired.**
+   `PublishedSharedPreview` takes a lease on the generation it publishes. `rebuild_compositors` retired
+   the ring with that lease still held, so the keeper retained it until a later prune. The rebuild now
+   drops the publication first (a consumer that acquired the generation keeps its own lease), and the
+   keeper is pruned whenever a lease ends (`release_shared_preview`), a generation is replaced
+   (`publish_shared_preview`) or a ring is disabled, so a loss storm cannot accumulate rings.
+
+The rebuild logs one line per rebuild: `GPU rebuild retire: N retired shared ring(s) kept [...]; device
+teardown: main {...}, vertical {...}` (each ring's generation and `users`; whether the teardown polled,
+how it ended and how long it took). With no consumer lease the list is empty. Epoch and rebuild
+semantics are unchanged.
+
+`device_loss_probe` now measures itself: at `PROBE-BASELINE` and `PROBE-AFTER` it reads this process's
+handle count and its dedicated VRAM (DXGI `QueryVideoMemoryInfo`, local segment) and fails with exit
+code 9 unless both are within 2 % of the baseline, printing both sets of numbers and the retired rings
+still kept. Run it as `PROBE_HOLD_SECS=0 PROBE_CYCLES=10 FERROUS_FORCE_DEVICE_LOSS=60,90` and as
+`PROBE_HOLD_SECS=3 PROBE_CYCLES=10 FERROUS_FORCE_DEVICE_LOSS=60,400`.
+
+### 12.1 Round 2: the device-level leak that remained, the IDR contract and the queued replay save
+
+The first fix freed the ring (`retired_rings=[]`), but 11 rebuilds still grew dedicated VRAM
+198.4 -> 356.4 MB (~14 MB each) and handles 672 -> 1132. That is device-level, and it is not yet
+explained, so this round adds the instrumentation rather than another guess:
+
+- Each rebuild prints `GPU rebuild resources, <phase>: handles=.. threads=.. vram=.. MB (phase +h handles,
+  +t threads, +v MB)` for: before the teardown poll, after it, after the old compositors are dropped,
+  after the retired rings are pruned and after the new compositors exist, then a whole-rebuild line (the
+  log always; stderr when `FERROUS_REBUILD_TRACE` is set, which the probe sets). A phase whose delta is
+  not close to zero or negative is where the memory stays; "after new compositors created" growing from
+  one rebuild to the next is a leak in what `Renderer::new` creates.
+- `FERROUS_REBUILD_EXPERIMENT=shared-instance` creates every compositor from one process-wide wgpu
+  `Instance` (a new `Instance` per rebuild loads the DXGI factory, the debug layer and the shader
+  compiler). It is off by default; run the probe both ways.
+- `WGPU_DEBUG=0 WGPU_VALIDATION=0` run the probe without the D3D12 debug layer. The loss hook only exists
+  in debug builds, so a leak that disappears here is the layer's bookkeeping, not ours.
+- `teardown_after_loss` already runs `destroy()` and two polls on the old device (a lost device is
+  released by the poll, not by `destroy()`); its `poll_result` is in the `GPU rebuild retire:` line.
+- The probe reads handles, threads and VRAM itself (`ferrous_render::process_usage`) and keeps its 2 %
+  gate.
+
+**`request_keyframe` on a stopped output.** The contract is unchanged and tested: a stopped or failed
+output returns `NotRunning` and forwards nothing (its encoder session died with the device; an intent
+cannot be queued for a session that will not return). A restart never asks the dead output: it starts a
+*new* output on the new compositor's session and asks that one (`force_restart_idr`, used by the record,
+stream, extra-stream and replay restarts), which forwards `FORCEIDR` to the session so a restart that
+joins a session mid-GOP still opens on an IDR. The e2e test now checks both halves.
+
+**Save during a replay restart is queued.** `Control::save_replay_with_completion` while the replay
+buffer is restarting returns at once with the clip's path and a completion, and emits an Info event. The
+supervisor runs the save when the restarted ring has filled for `QUEUED_SAVE_SETTLE` (3 s, so the first
+segment exists), or cancels it ("the replay buffer could not be restarted" / "was stopped") with an Error
+event and an `Err` on the completion. One save can be queued at a time; a second press is refused with a
+clear message.

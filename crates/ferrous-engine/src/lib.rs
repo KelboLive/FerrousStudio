@@ -5,7 +5,7 @@
 pub mod logging;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -581,6 +581,12 @@ pub struct EngineStatus {
     pub gpu_resets: u64,
     /// The rebuilds gave up on the GPU: the CPU compositor is in use until restart.
     pub gpu_cpu_fallback: bool,
+    /// The last rebuild: how long no picture was produced (ms), how many in-process encoder outputs
+    /// were failed into M3's restart, and how many copies of the last picture the FFmpeg-process
+    /// outputs were given to cover the gap.
+    pub gpu_gap_ms: u64,
+    pub gpu_outputs_restarted: u32,
+    pub gpu_frames_repeated: u32,
     /// Pipeline work counters accumulated since startup (see `ferrous_render::PipelineCounters`).
     pub pipeline: PipelineCounters,
     /// Number of frames `pipeline` covers: divide a counter by it for a per-frame figure.
@@ -966,6 +972,180 @@ struct Outputs {
     record_retry: Option<OutputRecovery>,
     replay_retry: Option<OutputRecovery>,
     replay_vertical_retry: Option<OutputRecovery>,
+    /// A Save pressed while the replay buffer restarts (after a rebuild or an error): it runs once the
+    /// restarted ring has been filling for [`QUEUED_SAVE_SETTLE`].
+    replay_queued_save: Option<QueuedReplaySave>,
+}
+
+/// How long a restarted replay ring fills before a queued Save runs: long enough for the first
+/// segment to be finished, so the clip is the picture since the restart and not an empty ring.
+const QUEUED_SAVE_SETTLE: Duration = Duration::from_millis(1500 * REPLAY_SEGMENT_SECS as u64);
+
+/// A Save the user asked for while the replay buffer was restarting. The path and the completion were
+/// handed back at once; the clip is written when the new ring exists (`take_due_replay_save`).
+struct QueuedReplaySave {
+    /// Set when the restarted ring first exists: the save runs after it has filled for a moment.
+    not_before: Option<Instant>,
+    /// When to stop waiting for the restarted ring's first segment and report a real error.
+    give_up_at: Option<Instant>,
+    /// Writes the clip(s) from the restarted ring (and the vertical ring, when there is one).
+    run: Box<dyn FnOnce(PathBuf, Option<PathBuf>) + Send>,
+    /// Reports that the save will never run (the buffer was stopped or could not come back).
+    cancel: Box<dyn FnOnce(String) + Send>,
+}
+
+/// How long a queued Save keeps waiting for the restarted ring's first segment before it reports
+/// that no clip could be written. Longer than a segment plus the encoder's start, short enough that
+/// the UI's completion is not left hanging.
+const QUEUED_SAVE_GIVE_UP: Duration = Duration::from_secs(25);
+
+/// Whether the ring has written a segment: `save_replay` concatenates `.ts` files, so this is the
+/// exact condition for a clip to exist.
+fn ring_has_segment(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .any(|e| e.path().extension().is_some_and(|x| x == "ts"))
+        })
+        .unwrap_or(false)
+}
+
+/// What the supervisor does with a queued Save on this pass.
+enum QueuedSaveStep {
+    Wait,
+    Run(QueuedReplaySave, PathBuf, Option<PathBuf>),
+    Cancel(QueuedReplaySave),
+}
+
+/// Decides, under the outputs lock, whether the queued Save runs, waits or is given up.
+fn take_due_replay_save(o: &mut Outputs, now: Instant) -> QueuedSaveStep {
+    if o.replay_queued_save.is_none() {
+        return QueuedSaveStep::Wait;
+    }
+    let Some((_, dir)) = o.replay.as_ref() else {
+        // No ring: wait while a restart is pending; give up when none is.
+        if o.replay_retry.is_none() {
+            if let Some(queued) = o.replay_queued_save.take() {
+                return QueuedSaveStep::Cancel(queued);
+            }
+        }
+        return QueuedSaveStep::Wait;
+    };
+    let dir = dir.clone();
+    if o.replay_vertical_retry.is_some() {
+        return QueuedSaveStep::Wait;
+    }
+    let vdir = o.replay_vertical.as_ref().map(|(_, d)| d.clone());
+
+    // Decide with a short borrow, so taking the queued save afterwards does not fight it.
+    let decision = {
+        let Some(queued) = o.replay_queued_save.as_mut() else {
+            return QueuedSaveStep::Wait;
+        };
+        match queued.not_before {
+            None => {
+                queued.not_before = Some(now + QUEUED_SAVE_SETTLE);
+                queued.give_up_at = Some(now + QUEUED_SAVE_GIVE_UP);
+                QueuedSaveStep::Wait
+            }
+            Some(due) if now < due => QueuedSaveStep::Wait,
+            Some(_) => {
+                // The restart's encoder writes its first `.ts` a moment after the output starts;
+                // `save_replay` concatenates those files, so "no file yet" would make the clip
+                // fail with "the replay buffer is empty". Wait for the first segment instead.
+                let has_clip =
+                    ring_has_segment(&dir) && vdir.as_ref().is_none_or(|d| ring_has_segment(d));
+                if has_clip {
+                    QueuedSaveStep::Run(
+                        o.replay_queued_save
+                            .take()
+                            .expect("checked above that a save is queued"),
+                        dir,
+                        vdir,
+                    )
+                } else if queued.give_up_at.is_some_and(|at| now >= at) {
+                    QueuedSaveStep::Cancel(
+                        o.replay_queued_save
+                            .take()
+                            .expect("checked above that a save is queued"),
+                    )
+                } else {
+                    queued.not_before = Some(now + Duration::from_millis(250));
+                    QueuedSaveStep::Wait
+                }
+            }
+        }
+    };
+    decision
+}
+
+/// Everything a replay save needs besides the ring directories, so it can run now or later.
+struct ReplaySaveJob {
+    ffmpeg: PathBuf,
+    secs: u32,
+    fmt: ferrous_core::RecordingFormat,
+    events: Sender<EngineEvent>,
+    path: PathBuf,
+    vertical_path: PathBuf,
+    result: Sender<anyhow::Result<()>>,
+}
+
+/// Writes the clip from `dir` (and the vertical clip from `vdir`) in the background; the result goes
+/// to the job's completion once both are done.
+fn spawn_replay_save(job: ReplaySaveJob, dir: PathBuf, vdir: Option<PathBuf>) {
+    let ReplaySaveJob {
+        ffmpeg,
+        secs,
+        fmt,
+        events,
+        path,
+        vertical_path,
+        result,
+    } = job;
+    let finaliser = Arc::new(Finaliser::new(result, 1 + usize::from(vdir.is_some())));
+    if let Some(vdir) = vdir {
+        let (ffmpeg, events, finaliser) = (ffmpeg.clone(), events.clone(), finaliser.clone());
+        thread::spawn(move || {
+            let result = ferrous_output::save_replay(
+                &ffmpeg,
+                &vdir,
+                secs,
+                REPLAY_SEGMENT_SECS,
+                &vertical_path,
+                fmt,
+            );
+            match &result {
+                Ok(()) => {
+                    let _ = events.try_send(EngineEvent::Info(format!(
+                        "Vertical clip saved: {}",
+                        vertical_path.display()
+                    )));
+                }
+                Err(e) => {
+                    let _ =
+                        events.try_send(EngineEvent::Error(format!("Vertical clip failed: {e}")));
+                }
+            }
+            finaliser.finish(result);
+        });
+    }
+    thread::spawn(move || {
+        let result =
+            ferrous_output::save_replay(&ffmpeg, &dir, secs, REPLAY_SEGMENT_SECS, &path, fmt);
+        match &result {
+            Ok(()) => {
+                let _ = events.try_send(EngineEvent::Info(format!(
+                    "Replay saved: {}",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                let _ = events.try_send(EngineEvent::Error(format!("Replay save failed: {e}")));
+            }
+        }
+        finaliser.finish(result);
+    });
 }
 
 /// The outputs fed by the program picture: record, stream, replay and the non-vertical extra
@@ -1060,6 +1240,13 @@ struct Shared {
     stream_config: Mutex<Option<OutputConfig>>,
     /// Ferrous Link outputs.
     links: Mutex<Vec<ActiveLink>>,
+    /// A Link restart after a device rebuild is running on its helper thread (only one at a time);
+    /// `links_again` records a second rebuild that arrived meanwhile.
+    links_busy: AtomicBool,
+    links_again: AtomicBool,
+    /// Set once the rebuilt Link encoders are attached: the render loop then forces a keyframe on
+    /// every Link session that holds static frames, as it does when a receiver first connects.
+    link_keyframe_due: AtomicBool,
     perf: Mutex<HashMap<u64, SourcePerf>>,
     sysmon: ferrous_sysmon::SystemMonitor,
     /// Studio mode preview scene index, and its rendered frame.
@@ -1139,7 +1326,9 @@ struct EncoderRequest {
     /// without attaching an encoder, so a cancelled start leaves no session or consumer behind.
     cancel: StartCancel,
     /// The attachment (its own consumer queue) or the reason the session could not be opened.
-    reply: Sender<Result<ferrous_render::EncoderAttachment, String>>,
+    /// Also carries the device epoch the session was opened under, so a start that raced a rebuild can
+    /// tell its session is on the old device.
+    reply: Sender<Result<(ferrous_render::EncoderAttachment, u64), String>>,
 }
 
 /// What a GPU encoder lease belongs to; releasing a lease detaches that output's consumer.
@@ -1395,9 +1584,9 @@ fn start_zero_copy(
     // The attach can take up to three seconds (the render thread owns the compositor). Poll in short
     // slices so a stop accepted meanwhile aborts the wait instead of waiting it out.
     let deadline = Instant::now() + Duration::from_secs(3);
-    let attachment = loop {
+    let (attachment, attach_epoch) = loop {
         match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(Ok(attachment)) => break attachment,
+            Ok(Ok(attached)) => break attached,
             Ok(Err(error)) => {
                 *state.lock() = SinkState::Cancelled;
                 anyhow::bail!(error);
@@ -1460,6 +1649,15 @@ fn start_zero_copy(
             }
             *st = SinkState::Ready(packets);
             drop(st);
+            // A start whose session was opened before a rebuild is on the old device: its drain has
+            // already ended. Fail it the way the rebuild fails the outputs it can see, so M3 restarts it
+            // on the new compositor instead of leaving a muxer waiting for packets that cannot come.
+            if shared.status.lock().gpu_epoch != attach_epoch {
+                out.stats.fail_classified(
+                    ferrous_output::FailureClass::Device,
+                    &format!("{REBUILD_FAILURE} while this output was starting"),
+                );
+            }
             // The lease lives with the running output; releasing it (stop) detaches the consumer.
             shared.encoder_leases.lock().push(lease);
             log::info!(
@@ -1545,6 +1743,9 @@ impl Engine {
             status: Mutex::new(EngineStatus::default()),
             stream_config: Mutex::new(None),
             links: Mutex::new(Vec::new()),
+            links_busy: AtomicBool::new(false),
+            links_again: AtomicBool::new(false),
+            link_keyframe_due: AtomicBool::new(false),
             perf: Mutex::new(HashMap::new()),
             // Active by default for engine consumers; the app pauses it while no stats dock is shown
             // (`set_system_monitor_active`).
@@ -1769,6 +1970,9 @@ impl Engine {
         }
         drop(leases);
         lifetime.release();
+        // The last consumer of a retired generation lets go: free its ring now, not at the next
+        // rebuild.
+        let _ = ferrous_render::prune_retired_shared_rings();
         true
     }
     /// Whether the active renderer can host the shared preview (and why not when it cannot).
@@ -2609,15 +2813,22 @@ impl Control {
     /// segment file is closed and its directory removed.
     pub fn stop_replay(&self) -> StopCompletion {
         self.shared.release_encoder_leases(EncoderKind::Replay);
-        let (vertical, main) = {
+        let (vertical, main, queued) = {
             let mut o = self.shared.outputs.lock();
             // A stop during a recovery gap cancels the pending restart and forgets its configs.
             o.replay_retry = None;
             o.replay_vertical_retry = None;
             o.replay_cfg = None;
             o.replay_vertical_cfg = None;
-            (o.replay_vertical.take(), o.replay.take())
+            (
+                o.replay_vertical.take(),
+                o.replay.take(),
+                o.replay_queued_save.take(),
+            )
         };
+        if let Some(queued) = queued {
+            (queued.cancel)("the replay buffer was stopped".into());
+        }
         let pending = usize::from(vertical.is_some()) + usize::from(main.is_some());
         if pending == 0 {
             return finished(Ok(()));
@@ -2646,17 +2857,22 @@ impl Control {
     /// not block; the path is valid immediately. The completion is `Ok` once both the main clip and,
     /// when the vertical buffer is on, the vertical clip are finalised, or the first error.
     pub fn save_replay_with_completion(&self) -> anyhow::Result<(PathBuf, StopCompletion)> {
-        let (dir, vdir) = {
+        // A Save pressed while the buffer restarts is queued, not refused: the user pressed the
+        // button, and the restarted ring is what there will be to save (see `QueuedReplaySave`).
+        let dirs = {
             let o = self.shared.outputs.lock();
             match &o.replay {
-                Some((_, dir)) => (
+                Some((_, dir)) => Some((
                     dir.clone(),
                     o.replay_vertical.as_ref().map(|(_, d)| d.clone()),
-                ),
+                )),
                 None if o.replay_retry.is_some() || o.replay_vertical_retry.is_some() => {
-                    anyhow::bail!(
-                        "the replay buffer is restarting after an error; try again in a moment"
-                    )
+                    if o.replay_queued_save.is_some() {
+                        anyhow::bail!(
+                            "a replay save is already queued; it runs when the buffer is back"
+                        );
+                    }
+                    None
                 }
                 None => anyhow::bail!("the replay buffer isn't running"),
             }
@@ -2668,61 +2884,46 @@ impl Control {
             .record
             .folder
             .join(format!("{stem}.{}", s.replay.format.extension()));
-        let (ffmpeg, secs, fmt, events, path) = (
-            self.ffmpeg(),
-            s.replay.seconds,
-            s.replay.format,
-            self.shared.events.clone(),
-            out.clone(),
-        );
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let finaliser = Arc::new(Finaliser::new(tx, 1 + usize::from(vdir.is_some())));
-        if let Some(vdir) = vdir {
-            let vpath = s
+        let job = ReplaySaveJob {
+            ffmpeg: self.ffmpeg(),
+            secs: s.replay.seconds,
+            fmt: s.replay.format,
+            events: self.shared.events.clone(),
+            path: out.clone(),
+            vertical_path: s
                 .record
                 .folder
-                .join(format!("{stem} (vertical).{}", s.replay.format.extension()));
-            let (ffmpeg, events, finaliser) = (ffmpeg.clone(), events.clone(), finaliser.clone());
-            thread::spawn(move || {
-                let result = ferrous_output::save_replay(
-                    &ffmpeg,
-                    &vdir,
-                    secs,
-                    REPLAY_SEGMENT_SECS,
-                    &vpath,
-                    fmt,
-                );
-                match &result {
-                    Ok(()) => {
-                        let _ = events.try_send(EngineEvent::Info(format!(
-                            "Vertical clip saved: {}",
-                            vpath.display()
-                        )));
-                    }
-                    Err(e) => {
-                        let _ = events
-                            .try_send(EngineEvent::Error(format!("Vertical clip failed: {e}")));
-                    }
+                .join(format!("{stem} (vertical).{}", s.replay.format.extension())),
+            result: tx.clone(),
+        };
+        match dirs {
+            Some((dir, vdir)) => spawn_replay_save(job, dir, vdir),
+            None => {
+                let events = self.shared.events.clone();
+                let mut o = self.shared.outputs.lock();
+                if o.replay_queued_save.is_some() {
+                    anyhow::bail!(
+                        "a replay save is already queued; it runs when the buffer is back"
+                    );
                 }
-                finaliser.finish(result);
-            });
-        }
-        thread::spawn(move || {
-            let result =
-                ferrous_output::save_replay(&ffmpeg, &dir, secs, REPLAY_SEGMENT_SECS, &path, fmt);
-            match &result {
-                Ok(()) => {
-                    let _ = events.try_send(EngineEvent::Info(format!(
-                        "Replay saved: {}",
-                        path.display()
-                    )));
-                }
-                Err(e) => {
-                    let _ = events.try_send(EngineEvent::Error(format!("Replay save failed: {e}")));
-                }
+                let cancel_events = events.clone();
+                o.replay_queued_save = Some(QueuedReplaySave {
+                    not_before: None,
+                    give_up_at: None,
+                    run: Box::new(move |dir, vdir| spawn_replay_save(job, dir, vdir)),
+                    cancel: Box::new(move |why| {
+                        let _ = cancel_events
+                            .try_send(EngineEvent::Error(format!("Replay save cancelled: {why}")));
+                        let _ = tx.send(Err(anyhow::anyhow!(why)));
+                    }),
+                });
+                drop(o);
+                let _ = events.try_send(EngineEvent::Info(
+                    "The replay buffer is restarting: your Save is queued and runs as soon as the new buffer has filled for a moment".into(),
+                ));
             }
-            finaliser.finish(result);
-        });
+        }
         Ok((out, rx))
     }
 
@@ -2778,11 +2979,16 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // A pending M3 restart must not spawn an output while the engine is going away; a restart
         // thread already running sees the cleared recovery and drops what it started.
+        let queued;
         {
             let mut o = self.shared.outputs.lock();
             o.record_retry = None;
             o.replay_retry = None;
             o.replay_vertical_retry = None;
+            queued = o.replay_queued_save.take();
+        }
+        if let Some(queued) = queued {
+            (queued.cancel)("the engine is shutting down".into());
         }
         self.stop_streaming();
         if let Some((r, dir)) = self.shared.outputs.lock().replay_vertical.take() {
@@ -3255,10 +3461,15 @@ fn publish_shared_preview(shared: &Shared, preview: SharedPreview) {
     }
     preview.lifetime.acquire();
     let hold = PublishedGeneration(preview.lifetime.clone());
-    *published = Some(PublishedSharedPreview {
+    // Replacing the publication ends the previous generation's hold (when `previous` drops, off the
+    // lock); prune after that, so a retired ring only this hold kept alive is freed at once.
+    let previous = published.replace(PublishedSharedPreview {
         preview,
         _hold: hold,
     });
+    drop(published);
+    drop(previous);
+    let _ = ferrous_render::prune_retired_shared_rings();
 }
 
 /// Whether GPU pass timestamps start collected: `FERROUS_GPU_STATS` or `FERROUS_PERF_LOG` is set to
@@ -3318,7 +3529,7 @@ fn render_loop(
     let mut cache: HashMap<u64, CachedSource> = HashMap::new();
     let env = SourceEnv {
         fps,
-        ffmpeg: ffmpeg_path,
+        ffmpeg: ffmpeg_path.clone(),
         mixer: audio.mixer.clone(),
         events: shared.events.clone(),
         retry: shared.source_retry.clone(),
@@ -3401,6 +3612,11 @@ fn render_loop(
         });
     }
     let mut applied_shared: Option<SharedPreviewConfig> = None;
+    // The last picture the FFmpeg-process outputs were given and when: a device rebuild repeats it for the
+    // frames nobody could produce (M2 stage 3). Clones share the pixels; nothing is copied.
+    let mut last_cpu_frame: Option<VideoFrame> = None;
+    let mut last_vcpu_frame: Option<VideoFrame> = None;
+    let mut last_push = Instant::now();
 
     while !shared.stop.load(Ordering::Relaxed) {
         // A lost GPU device: no GPU work of any kind on it from here on (no record, submit, map, unmap,
@@ -3414,7 +3630,8 @@ fn render_loop(
             let plan = rebuild_policy.on_loss(started);
             let prefer_gpu = plan == ferrous_render::RebuildPlan::Gpu
                 && video.renderer != ferrous_core::RendererMode::Cpu;
-            let gpu_error = rebuild_compositors(&mut compositor, &mut vertical, prefer_gpu);
+            let gpu_error =
+                rebuild_compositors(&shared, &mut compositor, &mut vertical, prefer_gpu);
             // The capability answers can change with a new adapter, so ask again (the same helper the
             // start used).
             let probe = probe_compositor(&shared, &video, &mut compositor);
@@ -3429,12 +3646,44 @@ fn render_loop(
                 vr.force_next_draw();
             }
             gpu_epoch += 1;
+            // The epoch is visible before any output is touched: a start that attached under the old one
+            // sees the change and fails itself (`start_zero_copy`).
+            shared.status.lock().gpu_epoch = gpu_epoch;
+            // Outputs (M2 stage 3). In-process encoder sessions died with the old device: fail those
+            // outputs into M3's restart (a new segment, a new session on this compositor, an IDR at its
+            // first packet). FFmpeg-process outputs keep their process and are given the last picture
+            // for the frames nobody could produce.
+            let restarted = fail_encoded_outputs(&shared);
+            let gap = last_push.elapsed();
+            let repeated = frames_to_repeat(gap, fps);
+            repeat_last_frames(
+                &shared,
+                last_cpu_frame.as_ref(),
+                last_vcpu_frame.as_ref(),
+                repeated,
+            );
+            // Ferrous Link senders that encode in process: re-attach them (their keyframe follows).
+            let gpu_links = shared
+                .links
+                .lock()
+                .iter()
+                .any(|l| l._encoder_lease.is_some());
+            if gpu_links {
+                spawn_link_restart(&shared, &audio, &video, &ffmpeg_path);
+            }
+            // The supervisor looks at the failed outputs on its next pass rather than half a second later.
+            last_supervise = Instant::now() - Duration::from_millis(500);
             publish_gpu_recovered(
                 &shared,
                 gpu_epoch,
                 started.elapsed(),
                 !compositor.is_gpu(),
                 gpu_error,
+                RebuildOutputs {
+                    gap,
+                    restarted,
+                    repeated,
+                },
             );
             continue;
         }
@@ -3514,7 +3763,7 @@ fn render_loop(
                 }
                 None => Err("the vertical canvas is off".to_string()),
             };
-            let _ = r.reply.send(res);
+            let _ = r.reply.send(res.map(|a| (a, gpu_epoch)));
         }
         let pcfg = *shared.preview_cfg.lock();
         let divisor = if pcfg.max_fps == 0 {
@@ -3789,6 +4038,11 @@ fn render_loop(
         // still, so a new receiver can join promptly, the receiver's stall watchdog never fires, and
         // the sparse stream stays decodable. While the picture is moving, its normal frames key the
         // stream; forcing extra keyframes there would only cost bitrate.
+        if shared.link_keyframe_due.swap(false, Ordering::Relaxed) {
+            // The Link encoders were re-attached after a device rebuild: treat it like a receiver
+            // connecting, so the new sessions key at once.
+            link_clients_last = false;
+        }
         if links_on
             && !in_transition
             && (!link_clients_last
@@ -3926,8 +4180,10 @@ fn render_loop(
                     }
                 },
                 None => {
-                    compositor.disable_shared_preview();
+                    // End the engine's hold first: a ring that is disabled while still held is kept
+                    // as retired until something prunes it.
                     *shared.shared_preview.lock() = None;
+                    compositor.disable_shared_preview();
                 }
             }
             applied_shared = requested_shared;
@@ -4269,6 +4525,18 @@ fn render_loop(
             if let Some((r, _)) = &o.replay {
                 r.push_frame(&canvas);
             }
+            // Kept for a device rebuild to repeat (see `last_cpu_frame`): a picture an FFmpeg-process
+            // output can use (BGRA, or the GPU's NV12).
+            if canvas.byte_len() > 0 || canvas.nv12.is_some() {
+                last_cpu_frame = Some(canvas.clone());
+            }
+            if let Some(v) = vcanvas
+                .as_ref()
+                .filter(|v| v.byte_len() > 0 || v.nv12.is_some())
+            {
+                last_vcpu_frame = Some(v.clone());
+            }
+            last_push = Instant::now();
         }
 
         laps.lap(2);
@@ -4720,15 +4988,30 @@ fn device_healths(
 /// textures, fences, read-back caches, encoder groups, NVENC sessions); nothing waits on a consumer's
 /// lease. Returns why the GPU could not be used, when it could not.
 fn rebuild_compositors(
+    shared: &Shared,
     compositor: &mut Renderer,
     vertical: &mut Option<((u32, u32), Renderer)>,
     prefer_gpu: bool,
 ) -> Option<String> {
+    // The published preview holds a lease on the old generation's ring. That ring is about to be
+    // retired and the device it lives on is dead, so nothing may still be pinning it when it gets
+    // there: drop the publication first. A consumer that acquired the generation keeps its own lease
+    // (and the ring with it) until it releases; only the engine's hold goes.
+    *shared.shared_preview.lock() = None;
     // The shell's own device is dead too when the compositor drew on it: stop lending it.
     if compositor.uses_window_device() {
         ferrous_render::share_window_device(None);
     }
     let (w, h) = compositor.base_size();
+    let mut phases = RebuildPhases::start();
+    // A destroyed or lost wgpu device frees nothing until it is polled once more, and the old
+    // compositor is the last thing that can poll it. Do that before it is dropped (a lent window
+    // device is left alone).
+    let main_teardown = compositor.teardown_after_loss();
+    let vertical_teardown = vertical
+        .as_ref()
+        .and_then(|(_, vr)| vr.teardown_after_loss());
+    phases.mark("after teardown poll");
     drop(std::mem::replace(compositor, Renderer::new(w, h, false).0));
     if let Some((size, vr)) = vertical.as_mut() {
         drop(std::mem::replace(
@@ -4736,12 +5019,106 @@ fn rebuild_compositors(
             Renderer::new(size.0, size.1, false).0,
         ));
     }
+    phases.mark("after old compositors dropped");
+    // Rings nobody holds are gone now; the ones listed are held by a consumer's lease.
+    let kept = ferrous_render::prune_retired_shared_rings();
+    phases.mark("after retired rings pruned");
+    rebuild_trace(&format!(
+        "GPU rebuild retire: {} retired shared ring(s) kept {:?}; device teardown: main {:?}, vertical {:?}",
+        kept.len(),
+        kept,
+        main_teardown,
+        vertical_teardown
+    ));
     let (new, gpu_error) = Renderer::new(w, h, prefer_gpu);
     *compositor = new;
     if let Some((size, vr)) = vertical.as_mut() {
         *vr = Renderer::new(size.0, size.1, prefer_gpu).0;
     }
+    phases.mark("after new compositors created");
+    phases.finish();
     gpu_error
+}
+
+/// Asks a restarted output for an IDR (M2 stage 3, M3's restarts).
+///
+/// The contract is on the *new* output. A stopped or failed [`Output`] reports `NotRunning` and calls
+/// nothing (its session died with the device, so there is nothing to ask), and the restart never asks
+/// it: it starts a new output first, which is running as soon as it exists, and asks that one. A
+/// zero-copy output forwards the request to its session's encoder (`Requested`), so a restart that
+/// joined a session already mid-GOP still opens on an IDR; an FFmpeg-process output starts a fresh
+/// encoder whose first picture is an IDR already (`RestartRequired`, nothing to do).
+pub fn force_restart_idr(out: &Output) -> ferrous_output::KeyframeOutcome {
+    if out.encoded() {
+        out.request_keyframe()
+    } else {
+        ferrous_output::KeyframeOutcome::RestartRequired
+    }
+}
+
+/// One line of the rebuild's resource trace: always in the log, and on stderr when
+/// `FERROUS_REBUILD_TRACE` is set (the device-loss probe sets it, so its output carries the phases).
+fn rebuild_trace(line: &str) {
+    log::info!("{line}");
+    if std::env::var_os("FERROUS_REBUILD_TRACE").is_some_and(|v| !v.is_empty() && v != "0") {
+        eprintln!("{line}");
+    }
+}
+
+/// Handles, threads and dedicated VRAM around each phase of a rebuild, so the phase that leaves
+/// resources behind shows up in the numbers instead of being guessed (`rebuild_trace`). One DXGI
+/// factory per reading, on a path that runs once per device loss.
+struct RebuildPhases {
+    last: Option<ferrous_render::ProcessUsage>,
+    first: Option<ferrous_render::ProcessUsage>,
+}
+
+impl RebuildPhases {
+    fn start() -> Self {
+        let now = ferrous_render::process_usage();
+        if let Some(u) = now {
+            rebuild_trace(&format!(
+                "GPU rebuild resources, before teardown: {u} (experiments: '{}')",
+                ferrous_render::rebuild_experiments()
+            ));
+        }
+        Self {
+            last: now,
+            first: now,
+        }
+    }
+
+    fn mark(&mut self, phase: &str) {
+        let Some(now) = ferrous_render::process_usage() else {
+            return;
+        };
+        if let Some(prev) = self.last {
+            let (h, t, v) = now.since(&prev);
+            rebuild_trace(&format!(
+                "GPU rebuild resources, {phase}: {now} (phase {h:+} handles, {t:+} threads, {v:+.1} MB)"
+            ));
+        }
+        self.last = Some(now);
+    }
+
+    fn finish(&self) {
+        if let (Some(first), Some(last)) = (self.first, self.last) {
+            let (h, t, v) = last.since(&first);
+            rebuild_trace(&format!(
+                "GPU rebuild resources, whole rebuild: {h:+} handles, {t:+} threads, {v:+.1} MB (this is what the old device freed minus what the new one took)"
+            ));
+        }
+    }
+}
+
+/// What a rebuild did to the running outputs, for the status and the event.
+struct RebuildOutputs {
+    /// Time since the last picture reached the outputs: what the FFmpeg-process outputs missed.
+    gap: Duration,
+    /// In-process encoder outputs failed into M3's restart.
+    restarted: u32,
+    /// Copies of the last picture the FFmpeg-process outputs were given for the gap.
+    repeated: u32,
 }
 
 /// The rebuild is finished: bumps the epoch in the status and raises the one event for it (the
@@ -4752,6 +5129,7 @@ fn publish_gpu_recovered(
     took: Duration,
     cpu_fallback: bool,
     gpu_error: Option<String>,
+    outputs: RebuildOutputs,
 ) {
     {
         let mut st = shared.status.lock();
@@ -4760,10 +5138,16 @@ fn publish_gpu_recovered(
         st.gpu_device_lost = false;
         st.gpu_recovering = false;
         st.gpu_cpu_fallback = cpu_fallback;
+        st.gpu_gap_ms = u64::try_from(outputs.gap.as_millis()).unwrap_or(u64::MAX);
+        st.gpu_outputs_restarted = outputs.restarted;
+        st.gpu_frames_repeated = outputs.repeated;
     }
     log::info!(
-        "GPU compositor rebuilt in {} ms: epoch {epoch}, cpu_fallback={cpu_fallback}",
-        took.as_millis()
+        "GPU compositor rebuilt in {} ms: epoch {epoch}, cpu_fallback={cpu_fallback}, picture gap {} ms, {} output(s) restarting, {} frame(s) repeated",
+        took.as_millis(),
+        outputs.gap.as_millis(),
+        outputs.restarted,
+        outputs.repeated
     );
     let event = if cpu_fallback {
         let why = gpu_error.map_or_else(
@@ -4775,8 +5159,10 @@ fn publish_gpu_recovered(
         ))
     } else {
         EngineEvent::Info(format!(
-            "The GPU compositor was rebuilt in {} ms.",
-            took.as_millis()
+            "The GPU compositor was rebuilt in {} ms ({} output(s) restarting, {} frame(s) repeated).",
+            took.as_millis(),
+            outputs.restarted,
+            outputs.repeated
         ))
     };
     let _ = shared.events.try_send(event);
@@ -4802,14 +5188,11 @@ impl Drop for ActiveLink {
     }
 }
 
-/// Starts/stops Ferrous Link outputs to match the settings.
-fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
-    let old: Vec<ActiveLink> = std::mem::take(&mut *shared.links.lock());
-    let mut links: Vec<ActiveLink> = Vec::new();
-    // Shut the old senders down completely before starting new ones, so a restarted link gets its own
-    // port back. Each link's audio thread holds a reference to its sender and lets go within ~100 ms of
-    // being told to stop; starting the new sender before that found the port still taken and moved to
-    // the next one, so receivers had to be pointed at a new port after every settings change.
+/// Shuts senders down completely, so a restarted link gets its own port back. Each link's audio thread
+/// holds a reference to its sender and lets go within ~100 ms of being told to stop; starting the new
+/// sender before that found the port still taken and moved to the next one, so receivers had to be
+/// pointed at a new port after every settings change.
+fn stop_links(old: Vec<ActiveLink>) {
     let deadline = Instant::now() + Duration::from_millis(500);
     for l in old {
         let sender = l.sender.clone();
@@ -4819,70 +5202,161 @@ fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
         }
         drop(sender); // the last reference: closes the listener and records the port as just released
     }
-    // (The new links are built without holding the lock: starting a GPU encoder waits for the render
-    // thread, which takes that lock every frame.)
-    let v = &settings.video;
-    for cfg in settings.links.iter().filter(|l| l.enabled) {
-        let fps = if cfg.fps == 0 {
-            v.fps
-        } else {
-            cfg.fps.min(v.fps)
-        };
-        let (w, h) = if cfg.width == 0 || cfg.height == 0 {
-            (v.base_width, v.base_height)
-        } else {
-            (cfg.width & !1, cfg.height & !1)
-        };
-        let sc = ferrous_link::sender::SenderConfig {
-            name: cfg.name.clone(),
-            codec: cfg.codec.clone(),
-            width: w,
-            height: h,
-            fps,
-            port: cfg.port,
-            pin: cfg.pin.clone(),
-            audio: cfg.audio,
-            ffmpeg: ferrous_encode::ffmpeg::locate(&settings.ffmpeg_path),
-            external_stream: false,
-        };
-        match start_link_sender(shared, sc, cfg, settings) {
-            Ok((sender, encoder_lease)) => {
-                let sender = Arc::new(sender);
-                let audio_stop = Arc::new(AtomicBool::new(false));
-                if cfg.audio {
-                    let rx = audio.subscribe_track(cfg.audio_track);
-                    let (s, stop) = (sender.clone(), audio_stop.clone());
-                    thread::spawn(move || {
-                        while !stop.load(Ordering::Relaxed) {
-                            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
-                                s.push_audio(&chunk);
-                            }
+}
+
+/// Starts one Ferrous Link output (its sender, in-process GPU encoder when it can, and audio feed).
+/// Waits for the render thread when it asks for a GPU encoder, so it must not run on that thread.
+fn start_active_link(
+    shared: &Shared,
+    audio: &AudioEngine,
+    v: &ferrous_core::VideoSettings,
+    ffmpeg: &Path,
+    cfg: &ferrous_core::LinkOutputSettings,
+) -> Option<ActiveLink> {
+    let fps = if cfg.fps == 0 {
+        v.fps
+    } else {
+        cfg.fps.min(v.fps)
+    };
+    let (w, h) = if cfg.width == 0 || cfg.height == 0 {
+        (v.base_width, v.base_height)
+    } else {
+        (cfg.width & !1, cfg.height & !1)
+    };
+    let sc = ferrous_link::sender::SenderConfig {
+        name: cfg.name.clone(),
+        codec: cfg.codec.clone(),
+        width: w,
+        height: h,
+        fps,
+        port: cfg.port,
+        pin: cfg.pin.clone(),
+        audio: cfg.audio,
+        ffmpeg: ffmpeg.to_path_buf(),
+        external_stream: false,
+    };
+    match start_link_sender(shared, sc, cfg, v) {
+        Ok((sender, encoder_lease)) => {
+            let sender = Arc::new(sender);
+            let audio_stop = Arc::new(AtomicBool::new(false));
+            if cfg.audio {
+                let rx = audio.subscribe_track(cfg.audio_track);
+                let (s, stop) = (sender.clone(), audio_stop.clone());
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) {
+                            s.push_audio(&chunk);
                         }
-                    });
-                }
-                let _ = shared.events.try_send(EngineEvent::Info(format!(
-                    "Ferrous Link \"{}\" ready on port {}",
-                    cfg.name, sender.port
-                )));
-                links.push(ActiveLink {
-                    cfg: cfg.clone(),
-                    sender,
-                    _encoder_lease: encoder_lease,
-                    fps: fps.max(1),
-                    canvas_fps: v.fps.max(1),
-                    last_due: u64::MAX,
-                    audio_stop,
+                    }
                 });
             }
-            Err(e) => {
-                let _ = shared.events.try_send(EngineEvent::Error(format!(
-                    "Ferrous Link \"{}\" failed: {e}",
-                    cfg.name
-                )));
-            }
+            let _ = shared.events.try_send(EngineEvent::Info(format!(
+                "Ferrous Link \"{}\" ready on port {}",
+                cfg.name, sender.port
+            )));
+            Some(ActiveLink {
+                cfg: cfg.clone(),
+                sender,
+                _encoder_lease: encoder_lease,
+                fps: fps.max(1),
+                canvas_fps: v.fps.max(1),
+                last_due: u64::MAX,
+                audio_stop,
+            })
+        }
+        Err(e) => {
+            let _ = shared.events.try_send(EngineEvent::Error(format!(
+                "Ferrous Link \"{}\" failed: {e}",
+                cfg.name
+            )));
+            None
         }
     }
+}
+
+/// Starts/stops Ferrous Link outputs to match the settings.
+fn sync_links(shared: &Shared, audio: &AudioEngine, settings: &Settings) {
+    stop_links(std::mem::take(&mut *shared.links.lock()));
+    // (The new links are built without holding the lock: starting a GPU encoder waits for the render
+    // thread, which takes that lock every frame.)
+    let ffmpeg = ferrous_encode::ffmpeg::locate(&settings.ffmpeg_path);
+    let links: Vec<ActiveLink> = settings
+        .links
+        .iter()
+        .filter(|l| l.enabled)
+        .filter_map(|cfg| start_active_link(shared, audio, &settings.video, &ffmpeg, cfg))
+        .collect();
     *shared.links.lock() = links;
+}
+
+/// After a device rebuild: restarts the Link senders whose encoder ran in process (their session died
+/// with the old device) on the same settings and port, leaving FFmpeg-encoded links alone. The new
+/// sender asks the render thread for a session on the new compositor, so a CPU fallback degrades to
+/// the FFmpeg encoder exactly as a Link started on the CPU compositor does. Returns how many links
+/// were restarted.
+fn restart_gpu_links(
+    shared: &Shared,
+    audio: &AudioEngine,
+    v: &ferrous_core::VideoSettings,
+    ffmpeg: &Path,
+) -> usize {
+    let gpu: Vec<ActiveLink> = {
+        let mut links = shared.links.lock();
+        let (gpu, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *links)
+            .into_iter()
+            .partition(|l| l._encoder_lease.is_some());
+        *links = keep;
+        gpu
+    };
+    if gpu.is_empty() {
+        return 0;
+    }
+    let cfgs: Vec<_> = gpu.iter().map(|l| l.cfg.clone()).collect();
+    stop_links(gpu);
+    let started: Vec<ActiveLink> = cfgs
+        .iter()
+        .filter_map(|cfg| start_active_link(shared, audio, v, ffmpeg, cfg))
+        .collect();
+    let n = started.len();
+    shared.links.lock().extend(started);
+    n
+}
+
+/// Runs [`restart_gpu_links`] on a helper thread (it waits for the render thread, which called this).
+/// One at a time: a second rebuild while one runs makes it go round once more.
+fn spawn_link_restart(
+    shared: &Arc<Shared>,
+    audio: &Arc<AudioEngine>,
+    video: &ferrous_core::VideoSettings,
+    ffmpeg: &Path,
+) {
+    if shared.links_busy.swap(true, Ordering::AcqRel) {
+        shared.links_again.store(true, Ordering::Release);
+        return;
+    }
+    let (shared_t, audio, video, ffmpeg) = (
+        shared.clone(),
+        audio.clone(),
+        video.clone(),
+        ffmpeg.to_path_buf(),
+    );
+    let spawned = thread::Builder::new()
+        .name("link-restart".into())
+        .spawn(move || {
+            loop {
+                if restart_gpu_links(&shared_t, &audio, &video, &ffmpeg) > 0 {
+                    shared_t.link_keyframe_due.store(true, Ordering::Relaxed);
+                }
+                if !shared_t.links_again.swap(false, Ordering::AcqRel) {
+                    break;
+                }
+            }
+            shared_t.links_busy.store(false, Ordering::Release);
+        });
+    if let Err(e) = spawned {
+        shared.links_busy.store(false, Ordering::Release);
+        log::warn!("link restart thread: {e}");
+    }
 }
 
 /// Starts a link's sender. A Hardware link of the program picture with an NVIDIA encoder is fed by an
@@ -4892,10 +5366,9 @@ fn start_link_sender(
     shared: &Shared,
     mut sc: ferrous_link::sender::SenderConfig,
     cfg: &ferrous_core::LinkOutputSettings,
-    settings: &Settings,
+    v: &ferrous_core::VideoSettings,
 ) -> anyhow::Result<(ferrous_link::LinkSender, Option<EncoderLease>)> {
     use ferrous_render::ferrous_nvenc::{Codec, Config, Rate, TargetProfile};
-    let v = &settings.video;
     let gpu = match &cfg.codec {
         ferrous_core::LinkCodec::Hardware {
             encoder,
@@ -4967,7 +5440,7 @@ fn start_link_sender(
             reply,
         });
         match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(attachment)) => {
+            Ok(Ok((attachment, _epoch))) => {
                 log::info!(
                     "Ferrous Link \"{}\": encoding on the GPU inside Ferrous Studio (zero copy, {} consumer(s) on the session)",
                     cfg.name,
@@ -5684,24 +6157,34 @@ fn plan_recovery(
     now: Instant,
 ) -> Option<OutputRecovery> {
     let label = output_kind_label(kind);
+    // A device rebuild is not the output's fault: restart now, as a fresh streak.
+    let rebuilt = rebuild_caused(&failure.message);
     // A recovered output that survived its healthy window starts a fresh streak.
     let prior = previous.filter(|p| p.healthy_at.is_none_or(|t| now < t));
-    let attempts = prior.as_ref().map_or(0, |p| p.attempts);
-    if !ferrous_output::is_recoverable(&failure) {
+    let attempts = if rebuilt {
+        0
+    } else {
+        prior.as_ref().map_or(0, |p| p.attempts)
+    };
+    if !rebuilt && !ferrous_output::is_recoverable(&failure) {
         let _ = shared.events.try_send(EngineEvent::Error(format!(
             "{label} stopped ({}): {} — not restarting",
             failure.class, failure.message
         )));
         return None;
     }
-    if attempts >= ferrous_output::MAX_OUTPUT_RECOVERIES {
+    if !rebuilt && attempts >= ferrous_output::MAX_OUTPUT_RECOVERIES {
         let _ = shared.events.try_send(EngineEvent::Error(format!(
             "{label} stopped ({}): {} — gave up after {attempts} recovery attempts",
             failure.class, failure.message
         )));
         return None;
     }
-    let delay = ferrous_output::recovery_delay(attempts + 1);
+    let delay = if rebuilt {
+        Duration::ZERO
+    } else {
+        ferrous_output::recovery_delay(attempts + 1)
+    };
     let _ = shared.events.try_send(EngineEvent::Error(format!(
         "{label} stopped ({}): {} — restarting in {:.0} s (attempt {}/{})",
         failure.class,
@@ -5727,6 +6210,15 @@ fn plan_recovery(
 /// at state: starting FFmpeg (and, for zero-copy, asking this very thread for a GPU encoder) happens on
 /// a helper thread, and the outputs lock is never held while something starts.
 fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
+    // A Save queued during a replay restart: run it once the new ring has filled, or give it up.
+    let step = take_due_replay_save(&mut shared.outputs.lock(), Instant::now());
+    match step {
+        QueuedSaveStep::Wait => {}
+        QueuedSaveStep::Run(queued, dir, vdir) => (queued.run)(dir, vdir),
+        QueuedSaveStep::Cancel(queued) => {
+            (queued.cancel)("the replay buffer did not produce a clip after restarting".into())
+        }
+    }
     let mut starts: Vec<Restart> = Vec::new();
     // Failed outputs are stopped off the render thread: dropping one waits for its FFmpeg
     // process/threads (up to the 15 s stop grace), which would freeze every output and the UI.
@@ -5746,7 +6238,17 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
                     "{} disconnected: {err}",
                     e.name
                 )));
-                e.retry_at = Some(now + RECONNECT_DELAY);
+                let rebuilt = rebuild_caused(&err);
+                if rebuilt {
+                    e.attempts = 0;
+                }
+                e.retry_at = Some(
+                    now + if rebuilt {
+                        Duration::ZERO
+                    } else {
+                        RECONNECT_DELAY
+                    },
+                );
                 retired.push(Retired { out, dir: None });
             }
             if e.output.is_none() && !e.starting && e.retry_at.is_some_and(|t| now >= t) {
@@ -5848,14 +6350,26 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
                 dir: None,
             });
             let cfg = shared.stream_config.lock().clone();
+            let rebuilt = rebuild_caused(&err);
+            let delay = if rebuilt {
+                Duration::ZERO
+            } else {
+                RECONNECT_DELAY
+            };
             match (cfg, o.stream_retry.as_mut()) {
-                // Died again during a reconnect's probation: keep counting.
-                (Some(_), Some(r)) => r.at = now + RECONNECT_DELAY,
+                // Died again during a reconnect's probation: keep counting (a device rebuild is not
+                // counted: it starts a fresh streak).
+                (Some(_), Some(r)) => {
+                    r.at = now + delay;
+                    if rebuilt {
+                        r.attempts = 0;
+                    }
+                }
                 (Some(config), None) => {
                     o.stream_retry = Some(StreamRetry {
                         config,
                         attempts: 0,
-                        at: now + RECONNECT_DELAY,
+                        at: now + delay,
                         starting: false,
                     })
                 }
@@ -5995,6 +6509,103 @@ enum Restart {
 /// How long a recovered output must survive before its next failure starts the backoff at 1 s.
 const RECOVERY_PROBATION: Duration = Duration::from_secs(30);
 
+/// What an in-process encoder output records as its failure when a GPU device rebuild killed the session it
+/// was fed from (M2 stage 3). M3 restarts it like any other failure; the prefix is how the supervisor
+/// tells a rebuild from a crash.
+const REBUILD_FAILURE: &str = "GPU device rebuilt";
+
+/// The longest stretch of picture an FFmpeg-process output is given from its last frame while the
+/// compositor is being rebuilt. Past it the output simply has no video for the rest of the gap.
+const MAX_REPEAT: Duration = Duration::from_secs(5);
+
+/// A failure caused by a device rebuild, not by the output: it restarts at once (the device it needs
+/// is live again) and does not use up the output's bounded restart attempts, because the rebuilds
+/// themselves are already bounded by `RebuildPolicy`.
+fn rebuild_caused(message: &str) -> bool {
+    message.starts_with(REBUILD_FAILURE)
+}
+
+/// Fails every output whose picture comes from an in-process encoder session: the session was on the
+/// device that is gone, so the output is dead even though its FFmpeg muxer still runs. Failing it with
+/// class `Device` hands it to the M3 supervisor, which retires it (its segment is finalised, never
+/// touched again) and restarts it as a new segment/generation, attached to the new compositor, with
+/// an IDR requested at its first packet. FFmpeg-process outputs are not touched: they are fed pictures,
+/// not sessions. Returns how many were failed.
+fn fail_encoded_outputs(shared: &Shared) -> u32 {
+    let why = format!("{REBUILD_FAILURE}: device lost, the encoder session went with it");
+    let mut failed = 0;
+    {
+        let o = shared.outputs.lock();
+        let all = o
+            .record
+            .iter()
+            .chain(o.stream.iter())
+            .chain(o.replay.iter().map(|(r, _)| r))
+            .chain(o.replay_vertical.iter().map(|(r, _)| r))
+            .chain(o.extras.iter().filter_map(|e| e.output.as_ref()));
+        for out in all {
+            if out.encoded() && out.is_running() {
+                out.stats
+                    .fail_classified(ferrous_output::FailureClass::Device, &why);
+                failed += 1;
+            }
+        }
+    }
+    // Every shared session died with its compositor; the drain threads behind these leases have ended.
+    shared.encoder_leases.lock().clear();
+    failed
+}
+
+/// How many copies of the last picture cover `gap` at `fps`: the frames the loop did not produce,
+/// bounded by [`MAX_REPEAT`].
+fn frames_to_repeat(gap: Duration, fps: u32) -> u32 {
+    let fps = f64::from(fps.max(1));
+    let missing = (gap.as_secs_f64() * fps).round() as i64 - 1;
+    let cap = (MAX_REPEAT.as_secs_f64() * fps).round() as i64;
+    missing.clamp(0, cap) as u32
+}
+
+/// Gives every FFmpeg-process output `count` copies of the last published picture (see
+/// [`ferrous_output::Output::repeat_frame`]). Outputs fed by an in-process encoder ignore it.
+fn repeat_last_frames(
+    shared: &Shared,
+    program: Option<&VideoFrame>,
+    vertical: Option<&VideoFrame>,
+    count: u32,
+) {
+    if count == 0 {
+        return;
+    }
+    let o = shared.outputs.lock();
+    let program_outputs = o
+        .record
+        .iter()
+        .chain(o.stream.iter())
+        .chain(o.replay.iter().map(|(r, _)| r))
+        .chain(
+            o.extras
+                .iter()
+                .filter(|e| !e.vertical)
+                .filter_map(|e| e.output.as_ref()),
+        );
+    if let Some(frame) = program {
+        for out in program_outputs {
+            out.repeat_frame(frame, count);
+        }
+    }
+    if let Some(frame) = vertical {
+        let vertical_outputs = o.replay_vertical.iter().map(|(r, _)| r).chain(
+            o.extras
+                .iter()
+                .filter(|e| e.vertical)
+                .filter_map(|e| e.output.as_ref()),
+        );
+        for out in vertical_outputs {
+            out.repeat_frame(frame, count);
+        }
+    }
+}
+
 fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
     match r {
         Restart::Stream { cfg, attempt } => {
@@ -6012,9 +6623,7 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
                     // mid-GOP (it can share the encoder with a recording): ask for an IDR now
                     // rather than waiting for the natural one. An FFmpeg-process output starts a
                     // fresh encoder, so its first picture is an IDR already.
-                    if out.encoded() {
-                        let _ = out.request_keyframe();
-                    }
+                    let _ = force_restart_idr(&out);
                     let _ = shared.events.try_send(EngineEvent::Info(format!(
                         "Reconnecting (attempt {attempt})…"
                     )));
@@ -6055,9 +6664,7 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
             e.starting = false;
             match started {
                 Ok(out) => {
-                    if out.encoded() {
-                        let _ = out.request_keyframe();
-                    }
+                    let _ = force_restart_idr(&out);
                     e.output = Some(out);
                     e.retry_at = None;
                     let _ = shared.events.try_send(EngineEvent::Info(format!(
@@ -6100,9 +6707,7 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
             retry.starting = false;
             match started {
                 Ok(out) if record_free => {
-                    if out.encoded() {
-                        let _ = out.request_keyframe();
-                    }
+                    let _ = force_restart_idr(&out);
                     let class = retry.failure.class;
                     retry.healthy_at = Some(Instant::now() + RECOVERY_PROBATION);
                     o.record = Some(out);
@@ -6186,9 +6791,7 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
             retry.starting = false;
             match started {
                 Ok(out) => {
-                    if out.encoded() {
-                        let _ = out.request_keyframe();
-                    }
+                    let _ = force_restart_idr(&out);
                     let class = retry.failure.class;
                     retry.generation = generation;
                     retry.healthy_at = Some(Instant::now() + RECOVERY_PROBATION);
@@ -6221,6 +6824,54 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod queued_save_tests {
+    use super::*;
+
+    fn queued() -> (QueuedReplaySave, Arc<AtomicBool>) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        (
+            QueuedReplaySave {
+                not_before: None,
+                give_up_at: None,
+                run: Box::new(|_, _| {}),
+                cancel: Box::new(move |_| flag.store(true, Ordering::Relaxed)),
+            },
+            cancelled,
+        )
+    }
+
+    #[test]
+    fn nothing_queued_means_nothing_to_do() {
+        let mut o = Outputs::default();
+        assert!(matches!(
+            take_due_replay_save(&mut o, Instant::now()),
+            QueuedSaveStep::Wait
+        ));
+    }
+
+    #[test]
+    fn a_queued_save_is_given_up_when_no_restart_is_pending() {
+        let mut o = Outputs::default();
+        let (q, cancelled) = queued();
+        o.replay_queued_save = Some(q);
+        // No ring and no restart pending: the buffer is not coming back.
+        match take_due_replay_save(&mut o, Instant::now()) {
+            QueuedSaveStep::Cancel(q) => (q.cancel)("gone".into()),
+            _ => panic!("expected the save to be cancelled"),
+        }
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(o.replay_queued_save.is_none());
+    }
+
+    #[test]
+    fn the_settle_time_is_a_few_segments_long() {
+        assert!(QUEUED_SAVE_SETTLE >= Duration::from_secs(REPLAY_SEGMENT_SECS.into()));
+        assert!(QUEUED_SAVE_SETTLE <= Duration::from_secs(10));
     }
 }
 
@@ -6964,6 +7615,55 @@ mod zero_copy_tests {
             audio_bitrate_kbps: 128,
             audio_tracks: vec![0],
         }
+    }
+
+    /// M2 stage 3: how many copies of the last picture cover a rebuild's gap.
+    #[test]
+    fn the_gap_is_covered_with_the_last_picture_up_to_five_seconds() {
+        let ms = Duration::from_millis;
+        // A rebuild that fits inside one frame period has no gap to fill.
+        assert_eq!(frames_to_repeat(ms(10), 60), 0);
+        assert_eq!(frames_to_repeat(ms(33), 30), 0);
+        // 500 ms at 30 fps is 15 periods since the last picture; the next real frame is the 15th, so 14
+        // copies are missing.
+        assert_eq!(frames_to_repeat(ms(500), 30), 14);
+        assert_eq!(frames_to_repeat(ms(1000), 60), 59);
+        // Capped at five seconds of picture, however long the rebuild took.
+        assert_eq!(frames_to_repeat(Duration::from_secs(5), 30), 149);
+        assert_eq!(frames_to_repeat(Duration::from_secs(60), 30), 150);
+        assert_eq!(frames_to_repeat(Duration::from_secs(60), 60), 300);
+        // A zero rate does not divide by zero.
+        assert_eq!(frames_to_repeat(Duration::from_secs(60), 0), 5);
+    }
+
+    /// M2 stage 3: only a failure the rebuild recorded is "caused by the rebuild" (restarts at once and does
+    /// not use up the output's attempts); a crash or a disk error keeps M3's backoff and budget.
+    #[test]
+    fn only_the_rebuilds_own_failure_text_skips_the_backoff() {
+        assert!(rebuild_caused(&format!(
+            "{REBUILD_FAILURE}: device lost, the encoder session went with it"
+        )));
+        assert!(rebuild_caused(&format!(
+            "{REBUILD_FAILURE} while this output was starting"
+        )));
+        assert!(!rebuild_caused("FFmpeg exited with exit code: 1"));
+        assert!(!rebuild_caused("FFmpeg stopped accepting video"));
+        assert!(!rebuild_caused(
+            "no space left on device (GPU device rebuilt earlier)"
+        ));
+        // What the rebuild records classifies as a device failure whatever FFmpeg last printed, and M3
+        // calls it recoverable.
+        let message = format!("{REBUILD_FAILURE}: device lost, the encoder session went with it");
+        assert_eq!(
+            ferrous_output::classify_failure(&message),
+            ferrous_output::FailureClass::Device
+        );
+        assert!(ferrous_output::is_recoverable(
+            &ferrous_output::OutputFailure {
+                class: ferrous_output::FailureClass::Device,
+                message,
+            }
+        ));
     }
 
     /// A vertical destination (TikTok) takes the in-process encoder at the vertical canvas's size, with the
