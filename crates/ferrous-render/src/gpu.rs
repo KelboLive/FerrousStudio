@@ -774,6 +774,45 @@ impl GpuCompositor {
         self.nv12_jfif = on;
     }
 
+    /// Makes the NV12 pass write `size` instead of the canvas size, scaling as it converts (P1-1).
+    ///
+    /// This is the encoder's input size: a 4K canvas with a 1080p output pays two passes over
+    /// 1080p instead of a CPU scale of the whole picture, and the two-pass shape is unchanged.
+    /// `None` restores the plain canvas-size conversion. Call it before the composition that uses
+    /// it: a change drops the pass and its read-back buffers.
+    pub fn set_nv12_size(&mut self, size: Option<(u32, u32)>) {
+        let size = size.map(|(w, h)| (w.max(2) & !1, h.max(2) & !1));
+        if self.nv12_target == size {
+            return;
+        }
+        self.nv12_target = size;
+        self.nv12 = None;
+        self.nv12_pool.clear();
+        for s in &mut self.slots {
+            s.planes = None;
+            s.has_nv12 = false;
+        }
+    }
+
+    /// The filter used when [`Self::set_nv12_size`] scales the canvas (the scene item scaler's
+    /// choice, applied to the output). `Auto`, `Bilinear` and `Area` all keep the single bilinear
+    /// tap this pass has always used, so the default output is unchanged.
+    pub fn set_nv12_filter(&mut self, filter: ferrous_core::ScaleFilter) {
+        if self.nv12_filter == filter {
+            return;
+        }
+        self.nv12_filter = filter;
+        let kind = Nv12Filter::of(filter);
+        if let Some(p) = &mut self.nv12 {
+            p.set_filter(&self.queue, kind);
+        }
+    }
+
+    /// The size the NV12 planes are written at (the canvas unless [`Self::set_nv12_size`] set one).
+    pub fn nv12_size(&self) -> (u32, u32) {
+        self.nv12_target.unwrap_or((self.width, self.height))
+    }
+
     /// Draw a preview-sized RGBA copy at most this wide (keeping the aspect) with the next
     /// compositions, read back instead of the full picture for the UI. `None` stops it.
     pub fn set_preview_width(&mut self, width: Option<u32>) {
@@ -2274,6 +2313,11 @@ pub struct GpuCompositor {
     want_bgra: bool,
     /// Make the NV12 in JPEG's YCbCr (for the JPEG Link) instead of video's.
     nv12_jfif: bool,
+    /// Size of the NV12 planes when it differs from the canvas (the encoder's output size); `None`
+    /// = the canvas (P1-1). The passes scale the canvas into it with [`Self::nv12_filter`].
+    nv12_target: Option<(u32, u32)>,
+    /// Filter for that scale (see [`Self::set_nv12_scale`]). `Auto`/`Bilinear` keep the old tap.
+    nv12_filter: ferrous_core::ScaleFilter,
     /// Also draw a preview-sized RGBA copy of this width and read only that back (see
     /// `set_preview_width`); the UI preview then needs no full-size BGRA and no CPU downscale.
     preview_width: Option<u32>,
@@ -2596,6 +2640,8 @@ impl GpuCompositor {
             encode_pts: None,
             want_bgra: true,
             nv12_jfif: false,
+            nv12_target: None,
+            nv12_filter: ferrous_core::ScaleFilter::Auto,
             preview_width: None,
             preview_pass: None,
             last_preview: None,
@@ -2745,11 +2791,11 @@ impl GpuCompositor {
         let mut nv12 = ring;
         if let Some(p) = &self.nv12 {
             // The two conversion targets: luma (w x h) and interleaved chroma (w/2 x h/2 x 2).
-            nv12 += u64::from(self.width) * u64::from(self.height) * 3 / 2;
+            nv12 += u64::from(p.dst.0) * u64::from(p.dst.1) * 3 / 2;
             // Per read-back slot, the luma and chroma buffers (padded rows).
             nv12 += self.slots.len() as u64
-                * (u64::from(p.y_row) * u64::from(self.height)
-                    + u64::from(p.uv_row) * u64::from(self.height / 2));
+                * (u64::from(p.y_row) * u64::from(p.dst.1)
+                    + u64::from(p.uv_row) * u64::from(p.dst.1 / 2));
         }
 
         let mut spare = 0u64;
@@ -4071,29 +4117,58 @@ impl GpuCompositor {
 
     /// Whether the NV12 passes are ready (the canvas needs even sides).
     fn ensure_nv12(&mut self) -> bool {
-        if let Some(p) = &self.nv12 {
-            if p.jfif != self.nv12_jfif {
-                // Other colour formula, same sizes: the slots' buffers stay.
-                self.nv12 = Some(Nv12Pass::new(
-                    &self.device,
-                    &self.target,
-                    self.width,
-                    self.height,
-                    self.nv12_jfif,
-                ));
-            }
-            return true;
-        }
-        let (w, h) = (self.width, self.height);
-        if !w.is_multiple_of(2) || !h.is_multiple_of(2) || w < 2 || h < 2 {
+        let src = (self.width, self.height);
+        let (dw, dh) = self.nv12_size();
+        if !dw.is_multiple_of(2) || !dh.is_multiple_of(2) || dw < 2 || dh < 2 {
             return false;
         }
-        let pass = Nv12Pass::new(&self.device, &self.target, w, h, self.nv12_jfif);
+        let dst = (dw, dh);
+        let filter = Nv12Filter::of(self.nv12_filter);
+        if let Some(p) = &self.nv12 {
+            if p.jfif == self.nv12_jfif && p.src == src && p.dst == dst {
+                return true;
+            }
+            if p.jfif != self.nv12_jfif && p.src == src && p.dst == dst {
+                // Other colour formula, same sizes: the slots' buffers stay.
+                let pass = Nv12Pass::new(
+                    &self.device,
+                    &self.queue,
+                    &self.target,
+                    src,
+                    dst,
+                    self.nv12_jfif,
+                    filter,
+                );
+                self.nv12 = Some(pass);
+                return true;
+            }
+        }
+        let pass = Nv12Pass::new(
+            &self.device,
+            &self.queue,
+            &self.target,
+            src,
+            dst,
+            self.nv12_jfif,
+            filter,
+        );
+        let (y_bytes, uv_bytes) = (
+            pass.y_row as u64 * u64::from(dh),
+            pass.uv_row as u64 * u64::from(dh / 2),
+        );
         for s in &mut self.slots {
-            s.planes = Some((
-                map_buffer(&self.device, "nv12 y", (pass.y_row * h) as u64),
-                map_buffer(&self.device, "nv12 uv", (pass.uv_row * (h / 2)) as u64),
-            ));
+            // A target change needs the slot buffers to match; the old read-backs are dropped.
+            let fits = s
+                .planes
+                .as_ref()
+                .is_some_and(|(y, uv)| y.size() >= y_bytes && uv.size() >= uv_bytes);
+            if !fits {
+                s.planes = Some((
+                    map_buffer(&self.device, "nv12 y", y_bytes),
+                    map_buffer(&self.device, "nv12 uv", uv_bytes),
+                ));
+            }
+            s.has_nv12 = false;
         }
         self.nv12 = Some(pass);
         true
@@ -4322,7 +4397,8 @@ impl GpuCompositor {
         }
         if nv12 {
             if let (Some(n), Some((yb, uvb))) = (&self.nv12, &s.planes) {
-                n.encode(&mut enc, yb, uvb, w, h);
+                let (nw, nh) = n.dst;
+                n.encode(&mut enc, yb, uvb, nw, nh);
                 // Luma and chroma are two full-screen passes.
                 self.pipe.nv12_passes += 2;
             }
@@ -4707,9 +4783,10 @@ impl GpuCompositor {
         }
         self.last_wait_ms = waited.elapsed().as_secs_f32() * 1000.0;
         self.stalls = 0;
+        let (nw, nh) = self.nv12_size();
         let nv12_buf = self.slots[slot]
             .has_nv12
-            .then(|| self.nv12_buffer(self.width as usize * self.height as usize * 3 / 2));
+            .then(|| self.nv12_buffer(nw as usize * nh as usize * 3 / 2));
         if nv12_buf.is_none() {
             // Nothing wants NV12 any more (the Link stopped, its receiver left): let the spare buffers go.
             self.nv12_pool.clear();
@@ -4767,7 +4844,7 @@ impl GpuCompositor {
         if let (true, Some(n), Some((yb, uvb)), Some(mut v)) =
             (s.has_nv12, &self.nv12, &s.planes, nv12_buf)
         {
-            let (w, h) = (self.width as usize, self.height as usize);
+            let (w, h) = (n.dst.0 as usize, n.dst.1 as usize);
             if let (Ok(y), Ok(uv)) = (
                 yb.slice(..).get_mapped_range(),
                 uvb.slice(..).get_mapped_range(),
@@ -5124,9 +5201,15 @@ fn map_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
 }
 
 /// RGB -> NV12 (BT.709, limited range) on the GPU: a full-size luma pass
-/// and a half-size chroma pass, whose bilinear sample at each 2x2 block's
-/// centre averages the block. Reads back 1.5 bytes per pixel and spares the
-/// CPU the conversion.
+/// and a half-size chroma pass, whose sample at each 2x2 block's centre
+/// averages the block. Reads back 1.5 bytes per pixel and spares the CPU the
+/// conversion.
+///
+/// The passes also scale: they sample the canvas into targets of their own
+/// size (`dst`), with the filter in the uniform (P1-1). `Bilinear` is one
+/// tap and is what the pass always did at 1:1, so a compositor that asks for
+/// nothing new gets exactly the old pixels; `Bicubic`/`Lanczos` run the same
+/// kernels the layer scaler uses, still in one pass per plane.
 struct Nv12Pass {
     y_tex: wgpu::Texture,
     uv_tex: wgpu::Texture,
@@ -5135,15 +5218,81 @@ struct Nv12Pass {
     y_pipe: wgpu::RenderPipeline,
     uv_pipe: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
+    /// Source/target dimensions and the filter, written once per pass (never per frame).
+    params: wgpu::Buffer,
+    /// Canvas size the pass samples (the source texture's size).
+    src: (u32, u32),
+    /// NV12 size it writes (the encoder's input size; equals `src` when not scaling).
+    dst: (u32, u32),
+    filter: Nv12Filter,
     y_row: u32,
     uv_row: u32,
     /// JPEG's YCbCr instead of video's.
     jfif: bool,
 }
 
+/// How [`Nv12Pass`] resamples when it scales. The numbers are the shader's mode constants.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Nv12Filter {
+    /// One bilinear tap: what the pass always did, and what a same-size conversion reduces to.
+    #[default]
+    Bilinear,
+    /// Catmull-Rom, 4 x 4 taps (the layer scaler's `Bicubic`).
+    Bicubic,
+    /// Lanczos-3, 6 x 6 taps (the layer scaler's `Lanczos`).
+    Lanczos,
+    /// Nearest texel (the layer scaler's `Point`).
+    Point,
+}
+
+impl Nv12Filter {
+    /// The output-scale filter to use for a setting.
+    ///
+    /// Only the filters that ask for more detail leave the default: `Auto`, `Bilinear` and `Area`
+    /// keep the single bilinear tap the pass has always used, so an untouched setting cannot move
+    /// a pixel. (`Area`'s footprint average is what the CPU converter does; the GPU pass has no
+    /// area mode yet, see `ferrous_output::convert`.)
+    const fn of(filter: ferrous_core::ScaleFilter) -> Self {
+        match filter {
+            ferrous_core::ScaleFilter::Bicubic => Self::Bicubic,
+            ferrous_core::ScaleFilter::Lanczos => Self::Lanczos,
+            ferrous_core::ScaleFilter::Point => Self::Point,
+            ferrous_core::ScaleFilter::Auto
+            | ferrous_core::ScaleFilter::Bilinear
+            | ferrous_core::ScaleFilter::Area => Self::Bilinear,
+        }
+    }
+
+    const fn mode(self) -> f32 {
+        match self {
+            Self::Bilinear => 0.0,
+            Self::Bicubic => 1.0,
+            Self::Lanczos => 2.0,
+            Self::Point => 3.0,
+        }
+    }
+}
+
+/// `src`: source width, height, 1/width, 1/height. `dst`: the same for the target. `mode.x`: the
+/// [`Nv12Filter`] constant.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Nv12Params {
+    src: [f32; 4],
+    dst: [f32; 4],
+    mode: [f32; 4],
+}
+
 const NV12_SHADER: &str = r#"
-@group(0) @binding(0) var src: texture_2d<f32>;
+struct Scale {
+    src: vec4<f32>,   // source width, height, 1/width, 1/height
+    dst: vec4<f32>,   // target width, height, 1/width, 1/height
+    mode: vec4<f32>,  // x = filter: 0 bilinear, 1 bicubic, 2 lanczos, 3 point
+};
+@group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var<uniform> scale: Scale;
+
 struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> V {
@@ -5155,14 +5304,83 @@ fn vs(@builtin(vertex_index) i: u32) -> V {
     return o;
 }
 fn luma(c: vec3<f32>) -> f32 { return KR * c.r + KG * c.g + KB * c.b; }
+
+// Catmull-Rom, the layer scaler's kernel.
+fn cubic_w(x: f32) -> f32 {
+    let a = abs(x);
+    if (a < 1.0) {
+        return 1.5 * a * a * a - 2.5 * a * a + 1.0;
+    }
+    if (a < 2.0) {
+        return -0.5 * a * a * a + 2.5 * a * a - 4.0 * a + 2.0;
+    }
+    return 0.0;
+}
+
+fn lanczos_w(x: f32) -> f32 {
+    let a = abs(x);
+    if (a < 1e-5) {
+        return 1.0;
+    }
+    if (a >= 3.0) {
+        return 0.0;
+    }
+    let px = 3.14159265 * x;
+    return 3.0 * sin(px) * sin(px / 3.0) / (px * px);
+}
+
+fn source_texel(ip: vec2<i32>) -> vec3<f32> {
+    let last = vec2<i32>(scale.src.xy) - vec2<i32>(1, 1);
+    return textureLoad(source, clamp(ip, vec2<i32>(0, 0), last), 0).rgb;
+}
+
+// Bicubic (4 x 4) or Lanczos-3 (6 x 6) in source texel space: the target's pixel centre is mapped
+// back, so the kernel is centred on the picture, not on the texel grid.
+fn kernel_rgb(uv: vec2<f32>, radius: i32, lanczos: bool) -> vec3<f32> {
+    let pos = uv * scale.src.xy - vec2<f32>(0.5);
+    let base = floor(pos);
+    let f = pos - base;
+    var acc = vec3<f32>(0.0);
+    var wsum = 0.0;
+    for (var j = -radius; j <= radius + 1; j = j + 1) {
+        let wy = select(cubic_w(f32(j) - f.y), lanczos_w(f32(j) - f.y), lanczos);
+        for (var k = -radius; k <= radius + 1; k = k + 1) {
+            let w = wy * select(cubic_w(f32(k) - f.x), lanczos_w(f32(k) - f.x), lanczos);
+            let c = source_texel(vec2<i32>(base) + vec2<i32>(k, j));
+            acc = acc + c * w;
+            wsum = wsum + w;
+        }
+    }
+    return acc / max(wsum, 1e-5);
+}
+
+// The scene colour under this output pixel, with the selected scale filter. Mode 0 is the single
+// bilinear tap the pass always used (exact texels at 1:1), so the default cannot change pixels.
+fn sample_rgb(uv: vec2<f32>) -> vec3<f32> {
+    switch u32(scale.mode.x + 0.5) {
+        case 3u: {
+            return source_texel(vec2<i32>(floor(uv * scale.src.xy)));
+        }
+        case 1u: {
+            return kernel_rgb(uv, 1, false);
+        }
+        case 2u: {
+            return kernel_rgb(uv, 2, true);
+        }
+        default: {
+            return textureSample(source, samp, uv).rgb;
+        }
+    }
+}
+
 @fragment
 fn fs_y(v: V) -> @location(0) vec4<f32> {
-    let c = textureSample(src, samp, v.uv).rgb;
+    let c = sample_rgb(v.uv);
     return vec4<f32>((YOFF + YSCALE * luma(c)) / 255.0, 0.0, 0.0, 1.0);
 }
 @fragment
 fn fs_uv(v: V) -> @location(0) vec4<f32> {
-    let c = textureSample(src, samp, v.uv).rgb;
+    let c = sample_rgb(v.uv);
     let y = luma(c);
     let cb = (c.b - y) / CBDIV;
     let cr = (c.r - y) / CRDIV;
@@ -5184,8 +5402,17 @@ fn nv12_shader(jfif: bool) -> String {
 }
 
 impl Nv12Pass {
-    fn new(device: &wgpu::Device, target: &wgpu::Texture, w: u32, h: u32, jfif: bool) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::Texture,
+        src: (u32, u32),
+        dst: (u32, u32),
+        jfif: bool,
+        filter: Nv12Filter,
+    ) -> Self {
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let (w, h) = dst;
         let tex = |label: &str, w: u32, h: u32, format| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -5225,6 +5452,16 @@ impl Nv12Pass {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -5271,6 +5508,13 @@ impl Nv12Pass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nv12 scale"),
+            size: std::mem::size_of::<Nv12Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        write_nv12_params(queue, &params, src, dst, filter);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nv12"),
             layout: &layout,
@@ -5285,6 +5529,10 @@ impl Nv12Pass {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params.as_entire_binding(),
+                },
             ],
         });
         Self {
@@ -5295,10 +5543,23 @@ impl Nv12Pass {
             y_tex,
             uv_tex,
             bind,
+            params,
+            src,
+            dst,
+            filter,
             y_row: w.div_ceil(align) * align,
             uv_row: w.div_ceil(align) * align,
             jfif,
         }
+    }
+
+    /// Switches the scale filter without rebuilding the pass (same sizes): one 48-byte write.
+    fn set_filter(&mut self, queue: &wgpu::Queue, filter: Nv12Filter) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        write_nv12_params(queue, &self.params, self.src, self.dst, filter);
     }
 
     fn encode(
@@ -5358,6 +5619,23 @@ impl Nv12Pass {
         copy(enc, &self.y_tex, y_buf, self.y_row, w, h);
         copy(enc, &self.uv_tex, uv_buf, self.uv_row, w / 2, h / 2);
     }
+}
+
+fn write_nv12_params(
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    src: (u32, u32),
+    dst: (u32, u32),
+    filter: Nv12Filter,
+) {
+    let (sw, sh) = (src.0.max(1) as f32, src.1.max(1) as f32);
+    let (dw, dh) = (dst.0.max(1) as f32, dst.1.max(1) as f32);
+    let params = Nv12Params {
+        src: [sw, sh, 1.0 / sw, 1.0 / sh],
+        dst: [dw, dh, 1.0 / dw, 1.0 / dh],
+        mode: [filter.mode(), 0.0, 0.0, 0.0],
+    };
+    queue.write_buffer(buffer, 0, bytemuck::bytes_of(&params));
 }
 
 #[cfg(test)]
@@ -5442,6 +5720,331 @@ mod tests {
             cb_worst <= 3 && cr_worst <= 3,
             "chroma off by {cb_worst}/{cr_worst}"
         );
+    }
+
+    /// A text-like test picture: bright strokes of `stroke` pixels on a dark gradient, plus a
+    /// filled block, so edges, thin detail and flat areas are all present.
+    fn text_scene(w: u32, h: u32, stroke: u32) -> VideoFrame {
+        text_scene_shifted(w, h, stroke, 0)
+    }
+
+    /// [`text_scene`] with the glyph pattern shifted `dx` pixels to the right (wrapping), so a
+    /// sequence of frames is not static.
+    fn text_scene_shifted(w: u32, h: u32, stroke: u32, dx: u32) -> VideoFrame {
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let glyph = |x: u32, y: u32| -> bool {
+            let x = (x + dx) % w;
+            let (gx, gy) = (x / (8 * stroke), y / (12 * stroke));
+            let (l, t) = ((x % (8 * stroke)) / stroke, (y % (12 * stroke)) / stroke);
+            // Blocky glyphs: vertical stems, a crossbar and a diagonal, like text at a distance.
+            let stem = (l == 0 || l == 6) && t > 0 && t < 10;
+            let bar = (t == 1 || t == 9) && l > 0 && l < 7;
+            let diag = t == 4 && l > 1 && l < 6;
+            (gx + gy) % 3 != 0 && (stem || bar || diag)
+        };
+        for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = ((i as u32) % w, (i as u32) / w);
+            let base = (30 + (x * 40 / w) + (y * 20 / h)) as u8;
+            let (b, g, r) = if glyph(x, y) {
+                (255, 255, 250)
+            } else if x > w / 2 && y > h * 3 / 4 {
+                (40, 90, 200)
+            } else {
+                (base, base.saturating_add(12), base.saturating_add(24))
+            };
+            p.copy_from_slice(&[b, g, r, 255]);
+        }
+        VideoFrame::new(w, h, px)
+    }
+
+    fn bgra_luma(p: &[u8]) -> f32 {
+        0.2126 * p[2] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[0] as f32
+    }
+
+    fn cubic(x: f32) -> f32 {
+        let a = x.abs();
+        if a < 1.0 {
+            1.5 * a * a * a - 2.5 * a * a + 1.0
+        } else if a < 2.0 {
+            -0.5 * a * a * a + 2.5 * a * a - 4.0 * a + 2.0
+        } else {
+            0.0
+        }
+    }
+
+    fn lanczos(x: f32) -> f32 {
+        let a = x.abs();
+        if a < 1e-5 {
+            return 1.0;
+        }
+        if a >= 3.0 {
+            return 0.0;
+        }
+        let px = std::f32::consts::PI * x;
+        3.0 * px.sin() * (px / 3.0).sin() / (px * px)
+    }
+
+    /// The CPU form of the shader's kernel pass: Catmull-Rom (radius 1) or Lanczos-3 (radius 2),
+    /// sampling BGRA with a clamped border, returning the scaled luma in BT.709 limited range
+    /// (16..235), as the NV12 pass writes it. `radius == 0` is one bilinear tap (the sampler).
+    fn cpu_scale_luma(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, radius: i32) -> Vec<f32> {
+        let tap = |ip: (i32, i32)| -> f32 {
+            let x = ip.0.clamp(0, sw as i32 - 1) as usize;
+            let y = ip.1.clamp(0, sh as i32 - 1) as usize;
+            bgra_luma(&src[(y * sw as usize + x) * 4..])
+        };
+        let wf: fn(f32) -> f32 = if radius == 2 { lanczos } else { cubic };
+        let mut out = Vec::with_capacity((dw * dh) as usize);
+        for oy in 0..dh {
+            for ox in 0..dw {
+                let uv = ((ox as f32 + 0.5) / dw as f32, (oy as f32 + 0.5) / dh as f32);
+                let pos = (uv.0 * sw as f32 - 0.5, uv.1 * sh as f32 - 0.5);
+                if radius == 0 {
+                    // One bilinear tap, exactly what the sampler does.
+                    let base = (pos.0.floor(), pos.1.floor());
+                    let f = (pos.0 - base.0, pos.1 - base.1);
+                    let p = |dx: i32, dy: i32| tap((base.0 as i32 + dx, base.1 as i32 + dy));
+                    let top = p(0, 0) * (1.0 - f.0) + p(1, 0) * f.0;
+                    let bottom = p(0, 1) * (1.0 - f.0) + p(1, 1) * f.0;
+                    let luma = top * (1.0 - f.1) + bottom * f.1;
+                    out.push((16.0 + 219.0 * luma / 255.0).clamp(0.0, 255.0));
+                    continue;
+                }
+                let base = (pos.0.floor(), pos.1.floor());
+                let f = (pos.0 - base.0, pos.1 - base.1);
+                let (mut acc, mut wsum) = (0.0, 0.0);
+                for j in -radius..=radius + 1 {
+                    let wy = wf(j as f32 - f.1);
+                    for k in -radius..=radius + 1 {
+                        let w = wy * wf(k as f32 - f.0);
+                        acc += tap((base.0 as i32 + k, base.1 as i32 + j)) * w;
+                        wsum += w;
+                    }
+                }
+                out.push((16.0 + 219.0 * (acc / wsum.max(1e-5)) / 255.0).clamp(0.0, 255.0));
+            }
+        }
+        out
+    }
+
+    /// Global SSIM of two luma planes (the same form as the P0-6 parity test in `lib.rs`).
+    fn ssim(a: &[f32], b: &[f32]) -> f64 {
+        let n = a.len() as f64;
+        let ma = a.iter().map(|x| *x as f64).sum::<f64>() / n;
+        let mb = b.iter().map(|x| *x as f64).sum::<f64>() / n;
+        let (mut va, mut vb, mut cov) = (0.0, 0.0, 0.0);
+        for (x, y) in a.iter().zip(b) {
+            let (dx, dy) = (*x as f64 - ma, *y as f64 - mb);
+            va += dx * dx;
+            vb += dy * dy;
+            cov += dx * dy;
+        }
+        let (va, vb, cov) = (va / n, vb / n, cov / n);
+        let c1 = (0.01 * 255.0f64).powi(2);
+        let c2 = (0.03 * 255.0f64).powi(2);
+        ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
+    }
+
+    /// The filter setting never changes the default pixels: the pass at the canvas size is exactly
+    /// what it was before the scale uniforms existed (one bilinear tap at texel centres).
+    #[test]
+    fn nv12_default_output_is_unchanged_by_the_scale_uniforms() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let frames = scene();
+        let plain = g.compose_into(&[layer(&frames[0])], Vec::new(), true);
+        let plain = plain.nv12.expect("nv12 requested");
+        // Asking for an explicit canvas-sized target in the default filter must be byte-identical.
+        g.set_nv12_size(Some((64, 48)));
+        g.set_nv12_filter(ferrous_core::ScaleFilter::Auto);
+        let targeted = g.compose_into(&[layer(&frames[0])], Vec::new(), true);
+        let targeted = targeted.nv12.expect("nv12 requested");
+        assert_eq!(plain, targeted, "the default path moved a pixel");
+        g.set_nv12_filter(ferrous_core::ScaleFilter::Bilinear);
+        let bilinear = g.compose_into(&[layer(&frames[0])], Vec::new(), true);
+        assert_eq!(plain, bilinear.nv12.expect("nv12 requested"));
+        g.set_nv12_size(None);
+        let restored = g.compose_into(&[layer(&frames[0])], Vec::new(), true);
+        assert_eq!(plain, restored.nv12.expect("nv12 requested"));
+    }
+
+    /// P1-1: the fused bicubic scale converts and scales in the same Y/UV passes; its luma is the
+    /// reference kernel's, and it is not the bilinear tap.
+    #[test]
+    fn nv12_bicubic_matches_a_reference_conversion() {
+        let (cw, ch) = (128u32, 72u32);
+        let (ow, oh) = (64u32, 36u32);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let src = text_scene(cw, ch, 2);
+        g.set_want_bgra(false);
+        g.set_nv12_size(Some((ow, oh)));
+        g.set_nv12_filter(ferrous_core::ScaleFilter::Bicubic);
+        let out = g.compose_into(&[layer(&src)], Vec::new(), true);
+        assert!(out.data.is_empty(), "no BGRA was asked for");
+        let nv12 = out.nv12.expect("nv12 requested");
+        let got = &nv12[..(ow * oh) as usize];
+        let want = cpu_scale_luma(&src.data, cw, ch, ow, oh, 1);
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (*a as f32 - b).abs())
+            .fold(0.0f32, f32::max);
+        let mean = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (*a as f32 - b).abs())
+            .sum::<f32>()
+            / got.len() as f32;
+        eprintln!("bicubic luma vs reference: mean {mean:.3}/255 worst {worst:.1}/255");
+        assert!(
+            mean <= 1.0 && worst <= 4.0,
+            "mean {mean:.3} worst {worst:.1}"
+        );
+        // And it is the kernel, not the bilinear tap: a quarter of the pixels differ clearly.
+        g.set_nv12_filter(ferrous_core::ScaleFilter::Bilinear);
+        let out = g.compose_into(&[layer(&src)], Vec::new(), true);
+        let nv12 = out.nv12.expect("nv12 requested");
+        let differ = got
+            .iter()
+            .zip(&nv12[..(ow * oh) as usize])
+            .filter(|(a, b)| (**a as i32 - **b as i32).abs() > 2)
+            .count();
+        assert!(
+            differ > (ow * oh / 4) as usize,
+            "bicubic and bilinear differ on only {differ} pixels"
+        );
+    }
+
+    /// P1-1's quality claim, on the text/detail picture: the fused bicubic scale is closer to a
+    /// high-quality (Lanczos-3) downscale than the single bilinear tap is.
+    #[test]
+    fn nv12_bicubic_is_closer_to_a_quality_downscale_than_bilinear() {
+        let (cw, ch) = (512u32, 288u32);
+        let (ow, oh) = (256u32, 144u32);
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let src = text_scene(cw, ch, 2);
+        g.set_want_bgra(false);
+        g.set_nv12_size(Some((ow, oh)));
+        let mut y = |filter| {
+            g.set_nv12_filter(filter);
+            let out = g.compose_into(&[layer(&src)], Vec::new(), true);
+            let nv12 = out.nv12.expect("nv12 requested");
+            nv12[..(ow * oh) as usize]
+                .iter()
+                .map(|v| *v as f32)
+                .collect::<Vec<f32>>()
+        };
+        let bilinear = y(ferrous_core::ScaleFilter::Bilinear);
+        let bicubic = y(ferrous_core::ScaleFilter::Bicubic);
+        let reference = cpu_scale_luma(&src.data, cw, ch, ow, oh, 2);
+        let (sb, sc) = (ssim(&bilinear, &reference), ssim(&bicubic, &reference));
+        eprintln!(
+            "SSIM vs Lanczos-3 downscale ({}x{} -> {}x{} text scene): bilinear {sb:.5}, bicubic {sc:.5}",
+            cw, ch, ow, oh
+        );
+        assert!(sc >= sb, "bicubic {sc:.5} < bilinear {sb:.5}");
+    }
+
+    /// Not run by default: the pass-level cost of the fused scale (`cargo test -p ferrous-render
+    /// nv12_scale_bench -- --ignored --nocapture`). Wall time includes the NV12 read-back, which
+    /// waits for the pass, so the number is GPU-bound.
+    #[test]
+    #[ignore]
+    fn nv12_scale_bench() {
+        let frames = 200;
+        for (label, size, filter) in [
+            (
+                "4K -> 4K  bilinear",
+                None,
+                ferrous_core::ScaleFilter::Bilinear,
+            ),
+            (
+                "4K -> 1080p bilinear",
+                Some((1920, 1080)),
+                ferrous_core::ScaleFilter::Bilinear,
+            ),
+            (
+                "4K -> 1080p bicubic",
+                Some((1920, 1080)),
+                ferrous_core::ScaleFilter::Bicubic,
+            ),
+            (
+                "4K -> 1080p lanczos",
+                Some((1920, 1080)),
+                ferrous_core::ScaleFilter::Lanczos,
+            ),
+        ] {
+            let Some(mut g) = gpu(3840, 2160) else { return };
+            let src = text_scene(3840, 2160, 4);
+            g.set_want_bgra(false);
+            g.set_nv12_size(size);
+            g.set_nv12_filter(filter);
+            // Warm up (pipelines, textures).
+            for _ in 0..10 {
+                let _ = g.compose_into(&[layer(&src)], Vec::new(), true);
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..frames {
+                let out = g.compose_into(&[layer(&src)], Vec::new(), true);
+                assert!(out.nv12.is_some());
+            }
+            eprintln!(
+                "{label}: {:.3} ms/frame",
+                t.elapsed().as_secs_f64() * 1000.0 / frames as f64
+            );
+        }
+    }
+
+    /// Not run by default: writes the material for the SSIM/visual check
+    /// (`cargo test -p ferrous-render --release nv12_scale_dump -- --ignored --nocapture`):
+    /// 30 moving text/detail frames of 1080p canvas -> 540p NV12 with bilinear and bicubic, the
+    /// Y planes as raw grey and one frame each as PNG, plus the Lanczos-3 reference Y planes.
+    #[test]
+    #[ignore]
+    fn nv12_scale_dump() {
+        let (cw, ch) = (1920u32, 1080u32);
+        let (ow, oh) = (960u32, 540u32);
+        let frames = 30u32;
+        let Some(mut g) = gpu(cw, ch) else { return };
+        let dir = std::env::temp_dir().join("ferrous-nv12-scale");
+        let _ = std::fs::create_dir_all(&dir);
+        g.set_want_bgra(false);
+        g.set_nv12_size(Some((ow, oh)));
+        let mut reference = Vec::new();
+        for (name, filter) in [
+            ("bilinear", ferrous_core::ScaleFilter::Bilinear),
+            ("bicubic", ferrous_core::ScaleFilter::Bicubic),
+        ] {
+            g.set_nv12_filter(filter);
+            let mut luma = Vec::new();
+            for k in 0..frames {
+                let src = text_scene_shifted(cw, ch, 4, k * 7);
+                let out = g.compose_into(&[layer(&src)], Vec::new(), true);
+                let nv12 = out.nv12.expect("nv12 requested");
+                let y = &nv12[..(ow * oh) as usize];
+                luma.extend_from_slice(y);
+                if k == 0 {
+                    let path = dir.join(format!("{name}.png"));
+                    image::GrayImage::from_raw(ow, oh, y.to_vec())
+                        .expect("grey frame")
+                        .save(&path)
+                        .expect("png");
+                    eprintln!("wrote {}", path.display());
+                }
+                if name == "bicubic" {
+                    reference.extend(cpu_scale_luma(&src.data, cw, ch, ow, oh, 2));
+                }
+            }
+            let path = dir.join(format!("{name}_y.raw"));
+            std::fs::write(&path, &luma).expect("raw luma");
+            eprintln!("wrote {} ({} bytes)", path.display(), luma.len());
+        }
+        let refs: Vec<u8> = reference
+            .iter()
+            .map(|v| v.round().clamp(0.0, 255.0) as u8)
+            .collect();
+        let path = dir.join("reference_y.raw");
+        std::fs::write(&path, &refs).expect("raw reference");
+        eprintln!("wrote {} ({} bytes)", path.display(), refs.len());
     }
 
     #[test]

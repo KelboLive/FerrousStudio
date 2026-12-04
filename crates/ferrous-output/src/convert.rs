@@ -6,6 +6,14 @@
 //! of inside FFmpeg: the pipe then carries 1.5 bytes per pixel instead of 4
 //! (a 4K60 canvas drops from 2 GB/s to 750 MB/s), and FFmpeg's
 //! single-threaded input scaler is out of the loop.
+//!
+//! Scaling here is a separable triangle filter widened by the scale factor
+//! ([`Axis`]) — the bilinear family, and not affected by the output scale
+//! filter: when a better filter is selected the canvas scale moves to the
+//! compositor's NV12 pass (`GpuCompositor::set_nv12_size`/`set_nv12_filter`),
+//! which hands this converter a finished picture at the output size and
+//! [`Converter::ready_made`] takes it. This path stays the fallback for a CPU
+//! renderer, a GPU without NV12, and I420 output, and keeps its old pixels.
 
 use rayon::prelude::*;
 
@@ -124,16 +132,26 @@ impl Converter {
     }
 
     /// The picture of `frame` this converter would produce, when the GPU
-    /// compositor already made it: NV12 at the frame's own size, which is
-    /// the output size (nothing to scale).
+    /// compositor already made it. That is an NV12 frame of exactly the output
+    /// size and layout: the canvas itself (nothing to scale), or, when the
+    /// compositor's NV12 pass was asked for the output size (P1-1), its fused
+    /// scale. A frame that still carries CPU pixels can only be served at its
+    /// own size, so a stale full-canvas NV12 is never mistaken for a scaled one.
     pub fn ready_made<'a>(&self, frame: &'a ferrous_core::VideoFrame) -> Option<&'a [u8]> {
         // (JPEG's YCbCr, made for the JPEG Link, is not video's.)
         let nv12 = frame.nv12.as_ref().filter(|_| !frame.nv12_jfif)?;
-        (self.layout == YuvLayout::Nv12
-            && self.src == self.dst
-            && (frame.width, frame.height) == self.src
-            && nv12.len() == self.output_bytes())
-        .then_some(nv12.as_slice())
+        if self.layout != YuvLayout::Nv12 || nv12.len() != self.output_bytes() {
+            return None;
+        }
+        let same = self.src == self.dst && (frame.width, frame.height) == self.src;
+        // No CPU pixels: the only picture in the frame is the GPU's NV12, at this size. The fused
+        // scale keeps the canvas aspect, so the same byte count at another aspect is not taken.
+        let fused = frame.data.is_empty()
+            && u64::from(self.dst.0) * u64::from(frame.height)
+                == u64::from(self.dst.1) * u64::from(frame.width)
+            && frame.width > 0
+            && frame.height > 0;
+        (same || fused).then_some(nv12.as_slice())
     }
 
     pub fn output_bytes(&self) -> usize {
@@ -401,6 +419,33 @@ mod tests {
             .is_none());
         assert!(Converter::new((96, 64), (96, 64), YuvLayout::I420)
             .ready_made(&out)
+            .is_none());
+        // But the compositor's fused scale is: a frame with no CPU pixels whose NV12 is already
+        // the converter's output size (P1-1) is used as it is.
+        gpu.set_want_bgra(false);
+        gpu.set_nv12_size(Some((48, 32)));
+        let fused = gpu.compose_into(
+            &[Layer {
+                frame: &src,
+                transform: Transform::default(),
+                filters: &[],
+            }],
+            Vec::new(),
+            true,
+        );
+        assert!(fused.data.is_empty());
+        let scaled = Converter::new((96, 64), (48, 32), YuvLayout::Nv12);
+        assert_eq!(
+            scaled.ready_made(&fused).map(<[u8]>::len),
+            Some(scaled.output_bytes())
+        );
+        // The same frame is not mistaken for a smaller output.
+        assert!(Converter::new((96, 64), (32, 16), YuvLayout::Nv12)
+            .ready_made(&fused)
+            .is_none());
+        // Nor for another aspect that happens to need the same number of bytes (32x48 here).
+        assert!(Converter::new((96, 64), (32, 48), YuvLayout::Nv12)
+            .ready_made(&fused)
             .is_none());
     }
 

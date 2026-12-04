@@ -55,6 +55,10 @@ pub struct Renderer {
     bgra: bool,
     /// See [`Renderer::set_nv12_jfif`].
     nv12_jfif: bool,
+    /// See [`Renderer::set_nv12_size`].
+    nv12_size: Option<(u32, u32)>,
+    /// See [`Renderer::set_nv12_filter`].
+    nv12_filter: ferrous_core::ScaleFilter,
     /// See [`Renderer::set_preview_width`].
     preview: Option<u32>,
     /// Whether the last composition was served from the memo (nothing was drawn).
@@ -146,6 +150,8 @@ impl Renderer {
                 nv12: false,
                 bgra: true,
                 nv12_jfif: false,
+                nv12_size: None,
+                nv12_filter: ferrous_core::ScaleFilter::Auto,
                 preview: None,
                 memoized: false,
                 force_draw: false,
@@ -337,6 +343,27 @@ impl Renderer {
         self.nv12_jfif = on;
     }
 
+    /// Size of the GPU's NV12 planes when it differs from the canvas: the fused output scale
+    /// (P1-1). The Y/UV passes still run once each, but over the encoder's input size, and the
+    /// canvas is sampled with [`Self::set_nv12_filter`]. `None` (the default) converts at the
+    /// canvas size exactly as before. No effect on the CPU path.
+    pub fn set_nv12_size(&mut self, size: Option<(u32, u32)>) {
+        if self.nv12_size != size {
+            self.nv12_size = size;
+            // A memoised picture carries the NV12 of the size it was made at.
+            self.force_draw = true;
+        }
+    }
+
+    /// Filter for that fused scale (the scene item scaler's choice). `Auto`, `Bilinear` and `Area`
+    /// keep the single bilinear tap; `Bicubic`/`Lanczos`/`Point` ask for the kernel.
+    pub fn set_nv12_filter(&mut self, filter: ferrous_core::ScaleFilter) {
+        if self.nv12_filter != filter {
+            self.nv12_filter = filter;
+            self.force_draw = true;
+        }
+    }
+
     /// GPU path: with the next compositions, also draw an RGBA copy at most `width` wide for the UI
     /// preview and read back only that (see [`Renderer::take_preview`]). `None` stops it.
     pub fn set_preview_width(&mut self, width: Option<u32>) {
@@ -491,6 +518,8 @@ impl Renderer {
                 let (w, h) = g.size();
                 g.set_want_bgra(self.bgra);
                 g.set_nv12_jfif(self.nv12_jfif);
+                g.set_nv12_size(self.nv12_size);
+                g.set_nv12_filter(self.nv12_filter);
                 g.set_preview_width(self.preview);
                 let (buf, _) = if self.bgra {
                     self.pool.take((w * h * 4) as usize)
