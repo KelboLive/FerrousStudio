@@ -480,7 +480,7 @@ int main(int argc, char *argv[])
     // The bridge only reads the classic profile; the answer (imported/skipped)
     // is recorded in the shell's QSettings. Evidence runs use a disposable INI
     // beside the layout fixture and never auto-open the dialog.
-    MigrateBridge migrate(&bridge);
+    MigrateBridge migrate(&bridge, &dockLayout);
     migrate.setVerifyMode(verifyMode);
     migrate.setAutoPromptAllowed(!restoreMode && !benchMode);
     if (restoreMode || benchMode)
