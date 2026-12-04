@@ -46,6 +46,14 @@ pub struct PipelineCounters {
     pub repeat_copies: u64,
     /// Picture read-backs queued for the CPU (BGRA, preview, or one NV12 frame).
     pub readbacks: u64,
+    /// Timestamp query resolves (plus the copy into the slot's read buffer) recorded per
+    /// composition. Zero unless GPU timestamp collection is on
+    /// ([`GpuCompositor::set_timestamp_collection`]).
+    pub timestamp_resolves: u64,
+    /// Timestamp buffers mapped and read back when a frame is collected. Zero unless collection is
+    /// on; together with [`Self::timestamp_resolves`] this proves a composition did no timestamp
+    /// work at all.
+    pub timestamp_reads: u64,
     /// `VideoProcessorBlt` calls that actually wrote an NV12 slot, from the conversion rings. With
     /// B1 this is one per conversion group per fed frame (not one per session), and it trails the
     /// render thread by a frame or two.
@@ -131,6 +139,8 @@ impl PipelineCounters {
         self.canvas_copies += other.canvas_copies;
         self.repeat_copies += other.repeat_copies;
         self.readbacks += other.readbacks;
+        self.timestamp_resolves += other.timestamp_resolves;
+        self.timestamp_reads += other.timestamp_reads;
         self.video_processor_blits += other.video_processor_blits;
         self.encode_submits += other.encode_submits;
         self.frame_repeats += other.frame_repeats;
@@ -194,6 +204,10 @@ impl PipelineCounters {
                 .encoder_direct_composes
                 .saturating_sub(before.encoder_direct_composes),
             readbacks: self.readbacks.saturating_sub(before.readbacks),
+            timestamp_resolves: self
+                .timestamp_resolves
+                .saturating_sub(before.timestamp_resolves),
+            timestamp_reads: self.timestamp_reads.saturating_sub(before.timestamp_reads),
             video_processor_blits: self
                 .video_processor_blits
                 .saturating_sub(before.video_processor_blits),
@@ -232,7 +246,7 @@ impl PipelineCounters {
         format!(
             "compose {}x{}, compose passes {:.2}, layer draws {:.2}, filter passes {:.2}, nv12 passes {:.2}, source nv12 {:.2}, canvas copies {:.2}, \
              slot copies {:.2} ({} groups, {} consumers, {} conversions, {} dropped, {} direct), repeat copies {:.2}, \
-             readbacks {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
+             readbacks {:.2}, ts resolves {:.2}, ts reads {:.2}, vp blits {:.2}, encode submits {:.2}, repeats {:.2}, idle {:.2}, skipped {:.2}, \
              prefix hits {:.2} ({} layers), misses {:.2}, builds {:.2}, \
              damage {:.2} tiles/frame over {} frames ({:.2}% of {} tiles), fallbacks {:.2}, \
              sessions {}, vram {:.0} MB (encoder {:.0} / nv12 {:.0} / spare {:.0})",
@@ -252,6 +266,8 @@ impl PipelineCounters {
             per(self.encoder_direct_composes),
             per(self.repeat_copies),
             per(self.readbacks),
+            per(self.timestamp_resolves),
+            per(self.timestamp_reads),
             per(self.video_processor_blits),
             per(self.encode_submits),
             per(self.frame_repeats),
@@ -2164,6 +2180,9 @@ pub struct GpuCompositor {
     slots: Vec<Slot>,
     /// Slot holding a submitted frame that hasn't been read yet.
     pending: Option<usize>,
+    /// When that submission was made. A pipeline frame older than `PENDING_STALE_AFTER` is
+    /// discarded instead of handed back after an idle gap (see `compose_pipelined`).
+    pending_since: Option<std::time::Instant>,
     padded_row: u32,
     nv12: Option<Nv12Pass>,
     width: u32,
@@ -2222,6 +2241,10 @@ pub struct GpuCompositor {
     software: bool,
     /// Timestamp queries around the compositing pass, when supported.
     timing: Option<(wgpu::QuerySet, wgpu::Buffer, f32)>,
+    /// Collect GPU pass timestamps: query writes on the passes, then a resolve, copy, map and read
+    /// when the frame is collected. Off by default, so a composition does no timestamp work unless
+    /// a stats consumer is watching (see [`Self::set_timestamp_collection`]).
+    timestamp_collection: bool,
     last_gpu_ms: Option<f32>,
     /// Pass times for the perf log, handed out once (see `take_perf_ms`): the composite pass, and the
     /// NV12 conversion passes together.
@@ -2492,6 +2515,7 @@ impl GpuCompositor {
                 has_nv12: false,
                 nv12_jfif: false,
                 has_bgra: false,
+                has_ts: false,
                 preview: None,
                 has_preview: false,
                 sub: None,
@@ -2505,6 +2529,11 @@ impl GpuCompositor {
         let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
         let ubo_stride = (std::mem::size_of::<Params>() as u64).div_ceil(align) * align;
         let ubo = params_buffer(&device, ubo_stride, 8);
+        // `FERROUS_GPU_STATS` is read once here, never on the hot path. The same cached flag starts
+        // timestamp collection on, so an env-driven stats consumer needs no extra wiring; the
+        // engine mirrors its own cached flag into the compositors so a dock can turn it on and off.
+        let gpu_stats_log =
+            std::env::var_os("FERROUS_GPU_STATS").is_some_and(|v| !v.is_empty() && v != "0");
         Ok(Self {
             device,
             queue,
@@ -2518,6 +2547,7 @@ impl GpuCompositor {
             target,
             slots,
             pending: None,
+            pending_since: None,
             padded_row,
             nv12: None,
             width,
@@ -2550,6 +2580,7 @@ impl GpuCompositor {
             adapter_name,
             software,
             timing,
+            timestamp_collection: gpu_stats_log,
             last_gpu_ms: None,
             perf_pass_ms: None,
             perf_yuv_ms: None,
@@ -2582,17 +2613,66 @@ impl GpuCompositor {
             pipe: PipelineCounters::default(),
             pipe_last: PipelineCounters::default(),
             pipe_total: PipelineCounters::default(),
-            gpu_stats_log: std::env::var_os("FERROUS_GPU_STATS").is_some(),
+            gpu_stats_log,
         })
     }
 
-    /// GPU time of the last compositing pass, if the adapter supports timestamps.
+    /// Turns GPU pass timestamp collection on or off (see [`PipelineCounters::timestamp_resolves`]).
+    ///
+    /// Off by default: while it is off a composition records no timestamp writes, resolves no
+    /// query, copies no timing buffer and maps none, so a frame does exactly the picture work. The
+    /// readings then report `None` instead of a stale number; nothing is fabricated.
+    ///
+    /// The engine turns this on while a stats consumer is active (the Stats/Performance dock, or
+    /// `FERROUS_GPU_STATS` / `FERROUS_PERF_LOG` at startup) and off again when it closes. The
+    /// adapter must support `TIMESTAMP_QUERY`; without it the flag is remembered but no timing is
+    /// produced.
+    pub fn set_timestamp_collection(&mut self, on: bool) {
+        if self.timestamp_collection == on {
+            return;
+        }
+        self.timestamp_collection = on;
+        if !on {
+            // Drop every reading: a disabled compositor must not keep reporting an old number.
+            self.last_gpu_ms = None;
+            self.perf_pass_ms = None;
+            self.perf_yuv_ms = None;
+            self.yuv_timed_now = 0;
+        }
+    }
+
+    /// Whether GPU pass timestamps are collected (see [`Self::set_timestamp_collection`]).
+    pub fn timestamp_collection(&self) -> bool {
+        self.timestamp_collection
+    }
+
+    /// Whether timestamp work is recorded this frame: collection was asked for and the adapter can
+    /// do it. When false, no pass writes, resolve, copy or map is added.
+    fn timestamps_on(&self) -> bool {
+        self.timestamp_collection && self.timing.is_some()
+    }
+
+    /// Timestamp writes for a frame's main pass, or `None` when collection is off.
+    fn main_pass_timestamps(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        if !self.timestamps_on() {
+            return None;
+        }
+        self.timing
+            .as_ref()
+            .map(|(qs, ..)| wgpu::RenderPassTimestampWrites {
+                query_set: qs,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            })
+    }
+
+    /// GPU time of the last compositing pass, when collection is on and the adapter supports it.
     pub fn last_gpu_ms(&self) -> Option<f32> {
         self.last_gpu_ms
     }
 
     /// GPU milliseconds of the composite pass and of the NV12 conversion passes since last asked
-    /// (None when nothing new, or no timestamp support).
+    /// (None when nothing new, collection is off, or the adapter has no timestamps).
     pub fn take_perf_ms(&mut self) -> (Option<f32>, Option<f32>) {
         (self.perf_pass_ms.take(), self.perf_yuv_ms.take())
     }
@@ -2765,6 +2845,7 @@ impl GpuCompositor {
                 has_nv12: false,
                 nv12_jfif: false,
                 has_bgra: false,
+                has_ts: false,
                 preview: None,
                 has_preview: false,
                 sub: None,
@@ -2775,6 +2856,7 @@ impl GpuCompositor {
         self.padded_row = padded_row;
         self.slots = slots;
         self.pending = None;
+        self.pending_since = None;
         self.width = width;
         self.height = height;
         // Everything derived from the old canvas/read-backs is stale. Sources in `cache` and open
@@ -3236,7 +3318,7 @@ impl GpuCompositor {
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: match &self.timing {
-                    Some((qs, ..)) if self.yuv_timed_now < YUV_TIMED => {
+                    Some((qs, ..)) if self.timestamps_on() && self.yuv_timed_now < YUV_TIMED => {
                         Some(wgpu::RenderPassTimestampWrites {
                             query_set: qs,
                             beginning_of_pass_write_index: Some(2 + 2 * self.yuv_timed_now),
@@ -3252,7 +3334,7 @@ impl GpuCompositor {
             rp.set_bind_group(0, &bind, &[]);
             rp.draw(0..4, 0..1);
         }
-        if self.timing.is_some() && self.yuv_timed_now < YUV_TIMED {
+        if self.timestamps_on() && self.yuv_timed_now < YUV_TIMED {
             self.yuv_timed_now += 1;
         }
         self.pipe.source_nv12_passes += 1;
@@ -3326,27 +3408,38 @@ impl GpuCompositor {
         nv12: bool,
     ) -> (VideoFrame, bool) {
         let (groups, draw_prefix) = self.prepare(layers);
-        match self.pending.take() {
-            Some(prev) => {
+        if let Some(prev) = self.pending.take() {
+            let stale = self
+                .pending_since
+                .is_none_or(|at| at.elapsed() > PENDING_STALE_AFTER);
+            if !stale {
                 let cur = 1 - prev;
                 self.record(&groups, cur, nv12, draw_prefix);
                 let frame = self.collect(prev, buf);
                 self.pending = Some(cur);
-                (frame, false)
+                self.pending_since = Some(std::time::Instant::now());
+                return (frame, false);
             }
-            None => {
-                // Prime the pipeline: this frame now, plus one in flight.
-                self.record(&groups, 0, nv12, draw_prefix);
-                self.record(&groups, 1, nv12, draw_prefix);
-                let frame = self.collect(0, buf);
-                self.pending = Some(1);
-                (frame, true)
-            }
+            // The render loop sat idle past `PENDING_STALE_AFTER`: the pending picture (and its
+            // timestamp query) has expired. Finish and forget it instead of handing it back, so
+            // the first frame after the pause is this one, composed fresh and returned as current.
+            // `drain` is the same call `discard_pending` makes; the work finished during the pause,
+            // so this does not wait on the GPU (unlike a `collect` of a frame still in flight).
+            self.pending_since = None;
+            self.drain(prev);
         }
+        // Prime the pipeline: this frame now, plus one in flight.
+        self.record(&groups, 0, nv12, draw_prefix);
+        self.record(&groups, 1, nv12, draw_prefix);
+        let frame = self.collect(0, buf);
+        self.pending = Some(1);
+        self.pending_since = Some(std::time::Instant::now());
+        (frame, true)
     }
 
     /// Drops a frame still in flight (the caller stopped pipelining).
     pub fn discard_pending(&mut self) {
+        self.pending_since = None;
         if let Some(p) = self.pending.take() {
             self.drain(p);
         }
@@ -4112,13 +4205,7 @@ impl GpuCompositor {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                timestamp_writes: self.timing.as_ref().map(|(qs, ..)| {
-                    wgpu::RenderPassTimestampWrites {
-                        query_set: qs,
-                        beginning_of_pass_write_index: Some(0),
-                        end_of_pass_write_index: Some(1),
-                    }
-                }),
+                timestamp_writes: self.main_pass_timestamps(),
                 ..Default::default()
             });
             if draw_prefix {
@@ -4291,18 +4378,29 @@ impl GpuCompositor {
             // The output has the tint; put the persistent canvas back to the correct picture.
             self.draw_damage_tiles(&mut enc, &tile, groups, draw_prefix, false, false);
         }
-        if let (Some((qs, resolve, _)), Some(ts)) = (&self.timing, &self.slots[slot].ts) {
-            // A zero-damage tile frame records no pass to timestamp; the query set then still holds
-            // the previous composition's sample, which is the closest available reading.
-            enc.resolve_query_set(qs, 0..2, resolve, 0);
-            enc.copy_buffer_to_buffer(resolve, 0, ts, 0, 16);
-            let n = self.yuv_timed_now;
-            if n > 0 {
-                enc.resolve_query_set(qs, 2..2 + 2 * n, resolve, YUV_TS_OFFSET);
-                enc.copy_buffer_to_buffer(resolve, YUV_TS_OFFSET, ts, 16, u64::from(16 * n));
+        // Timestamp work happens only while a consumer is watching: one resolve + copy per timed
+        // pass, then a map in `collect`. With collection off nothing below is recorded.
+        let collect_timestamps = self.timestamps_on();
+        if collect_timestamps {
+            if let (Some((qs, resolve, _)), Some(ts)) = (&self.timing, &self.slots[slot].ts) {
+                // A zero-damage tile frame records no pass to timestamp; the query set then still
+                // holds the previous composition's sample, which is the closest available reading.
+                enc.resolve_query_set(qs, 0..2, resolve, 0);
+                enc.copy_buffer_to_buffer(resolve, 0, ts, 0, 16);
+                self.pipe.timestamp_resolves += 1;
+                let n = self.yuv_timed_now;
+                if n > 0 {
+                    enc.resolve_query_set(qs, 2..2 + 2 * n, resolve, YUV_TS_OFFSET);
+                    enc.copy_buffer_to_buffer(resolve, YUV_TS_OFFSET, ts, 16, u64::from(16 * n));
+                    self.pipe.timestamp_resolves += 1;
+                }
             }
         }
-        self.slots[slot].yuv_timed = self.yuv_timed_now;
+        self.slots[slot].yuv_timed = if collect_timestamps {
+            self.yuv_timed_now
+        } else {
+            0
+        };
         #[cfg(windows)]
         let fed = self.feed_encoders(&mut enc);
         let sub = self.queue.submit([enc.finish()]);
@@ -4346,8 +4444,12 @@ impl GpuCompositor {
                 self.pipe.readbacks += 1;
             }
         }
-        if let Some(ts) = &s.ts {
-            map(ts);
+        let mut has_ts = false;
+        if collect_timestamps {
+            if let Some(ts) = &s.ts {
+                map(ts);
+                has_ts = true;
+            }
         }
         if nv12 {
             if let Some((yb, uvb)) = &s.planes {
@@ -4362,6 +4464,7 @@ impl GpuCompositor {
         s.nv12_jfif = nv12 && self.nv12.as_ref().is_some_and(|p| p.jfif);
         s.has_bgra = bgra;
         s.has_preview = preview.is_some();
+        s.has_ts = has_ts;
         s.sub = Some(sub);
         // Keep the (now empty, allocated) tile plan for the next frame. A pipelined prime calls
         // `record` twice for the same picture: leaving `tile` set makes the second call copy the
@@ -4447,13 +4550,7 @@ impl GpuCompositor {
                     },
                 })],
                 timestamp_writes: if timestamp {
-                    self.timing
-                        .as_ref()
-                        .map(|(qs, ..)| wgpu::RenderPassTimestampWrites {
-                            query_set: qs,
-                            beginning_of_pass_write_index: Some(0),
-                            end_of_pass_write_index: Some(1),
-                        })
+                    self.main_pass_timestamps()
                 } else {
                     None
                 },
@@ -4567,8 +4664,10 @@ impl GpuCompositor {
         if let (true, Some((b, ..))) = (s.has_preview, &s.preview) {
             b.unmap();
         }
-        if let Some(t) = &s.ts {
-            t.unmap();
+        if s.has_ts {
+            if let Some(t) = &s.ts {
+                t.unmap();
+            }
         }
         if let Some((y, uv)) = &s.planes {
             if s.has_nv12 {
@@ -4696,30 +4795,34 @@ impl GpuCompositor {
             }
             self.nv12_pool.push(a);
         }
-        if let Some(ts) = &s.ts {
-            if let (Some((_, _, period)), Ok(data)) =
-                (&self.timing, ts.slice(..).get_mapped_range())
-            {
-                let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or_default());
-                let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap_or_default());
-                drop(data);
-                self.last_gpu_ms = (t1 > t0).then(|| (t1 - t0) as f32 * period / 1_000_000.0);
-                self.perf_pass_ms = self.last_gpu_ms;
-                // The conversion passes are only read if the whole buffer is mapped as asked.
-                let n = s.yuv_timed as usize;
-                if n > 0 {
-                    if let Ok(data) = ts.slice(..).get_mapped_range() {
-                        let mut total = 0u64;
-                        for k in 0..n {
-                            let at = 16 + 16 * k;
-                            let a =
-                                u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default());
-                            let b = u64::from_le_bytes(
-                                data[at + 8..at + 16].try_into().unwrap_or_default(),
-                            );
-                            total += b.saturating_sub(a);
+        if s.has_ts && self.timestamp_collection {
+            if let Some(ts) = &s.ts {
+                if let (Some((_, _, period)), Ok(data)) =
+                    (&self.timing, ts.slice(..).get_mapped_range())
+                {
+                    self.pipe.timestamp_reads += 1;
+                    let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or_default());
+                    let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap_or_default());
+                    drop(data);
+                    self.last_gpu_ms = (t1 > t0).then(|| (t1 - t0) as f32 * period / 1_000_000.0);
+                    self.perf_pass_ms = self.last_gpu_ms;
+                    // The conversion passes are only read if the whole buffer is mapped as asked.
+                    let n = s.yuv_timed as usize;
+                    if n > 0 {
+                        if let Ok(data) = ts.slice(..).get_mapped_range() {
+                            let mut total = 0u64;
+                            for k in 0..n {
+                                let at = 16 + 16 * k;
+                                let a = u64::from_le_bytes(
+                                    data[at..at + 8].try_into().unwrap_or_default(),
+                                );
+                                let b = u64::from_le_bytes(
+                                    data[at + 8..at + 16].try_into().unwrap_or_default(),
+                                );
+                                total += b.saturating_sub(a);
+                            }
+                            self.perf_yuv_ms = Some(total as f32 * period / 1_000_000.0);
                         }
-                        self.perf_yuv_ms = Some(total as f32 * period / 1_000_000.0);
                     }
                 }
             }
@@ -4746,6 +4849,8 @@ struct Slot {
     nv12_jfif: bool,
     /// The BGRA picture was copied back for this slot (see `GpuCompositor::want_bgra`).
     has_bgra: bool,
+    /// This submission's timestamps were resolved and mapped; only then may `collect` read them.
+    has_ts: bool,
     /// Read-back buffer for the preview-sized copy (width, height, padded row), and whether this
     /// slot's submission filled it.
     preview: Option<(wgpu::Buffer, u32, u32, u32)>,
@@ -4756,6 +4861,16 @@ struct Slot {
 /// How long a read-back may wait for the GPU before the frame is given up. A healthy GPU finishes a
 /// frame in milliseconds; only a hung driver or a reset device takes this long.
 const GPU_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How old a pipelined submission may be before the next composition drops it instead of handing it
+/// back.
+///
+/// At 60 fps a frame is 16.7 ms, so anything older than this spent the gap idle (a paused render
+/// loop, a settings change, a stalled capture). Returning that picture would put a stale frame on
+/// screen after the pause and its timestamp query would be expired, so the pending frame is
+/// discarded and the new one is composed and returned immediately. A quarter second is ~15 frame
+/// periods: far above normal jitter, below a perceptible pause.
+const PENDING_STALE_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Waits until `s`'s submission and its mappings have finished, keeping the mappings.
 /// False if that didn't happen within `GPU_WAIT_LIMIT`.
@@ -5387,6 +5502,92 @@ mod tests {
         let c = g.take_pipeline_counters();
         assert_eq!(c.compose_passes, 1);
         assert_eq!(c.filter_passes, 0);
+    }
+
+    #[test]
+    fn timestamp_collection_is_off_by_default_and_counts_nothing() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        // Off means off even if the developer's shell exported FERROUS_GPU_STATS.
+        g.set_timestamp_collection(false);
+        assert!(!g.timestamp_collection());
+        // Force a full compose every time: a still scene would reuse tiles and record no pass to
+        // time on the second composition.
+        g.damage_enabled = false;
+        g.prefix_enabled = false;
+        let frame = VideoFrame::solid(64, 48, [10, 20, 30, 255]);
+        let _ = g.compose(&[layer(&frame)]);
+        let c = g.take_pipeline_counters();
+        assert_eq!(
+            c.timestamp_resolves, 0,
+            "no query resolve when nobody watches"
+        );
+        assert_eq!(c.timestamp_reads, 0, "no timing buffer map/read either");
+        assert_eq!(g.last_gpu_ms(), None, "no number is fabricated");
+        assert_eq!(g.take_perf_ms(), (None, None));
+
+        if g.timing.is_none() {
+            eprintln!("adapter has no timestamp queries; the off case is all that can run");
+            return;
+        }
+        g.set_timestamp_collection(true);
+        assert!(g.timestamp_collection());
+        let _ = g.compose(&[layer(&frame)]);
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.timestamp_resolves, 1, "one resolve per composition");
+        assert_eq!(c.timestamp_reads, 1, "the timing buffer is read back once");
+        let ms = g.last_gpu_ms().expect("a pass time while collecting");
+        assert!((0.0..1000.0).contains(&ms), "sane pass time: {ms}");
+        assert_eq!(
+            g.take_perf_ms().0,
+            Some(ms),
+            "the perf log gets the same value"
+        );
+
+        // Turning the consumer off drops the reading and the timestamp work with it.
+        g.set_timestamp_collection(false);
+        assert_eq!(g.last_gpu_ms(), None);
+        let _ = g.compose(&[layer(&frame)]);
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.timestamp_resolves, 0);
+        assert_eq!(c.timestamp_reads, 0);
+    }
+
+    /// P1-4: a pending frame older than `PENDING_STALE_AFTER` is dropped, so the first frame after
+    /// an idle pause is the new picture, not the one that was in flight before the pause. Normal
+    /// pacing (one frame of latency) is untouched.
+    #[test]
+    fn a_long_idle_drops_the_pending_frame() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let red = VideoFrame::solid(64, 48, [0, 0, 255, 255]);
+        let green = VideoFrame::solid(64, 48, [0, 255, 0, 255]);
+        let (first, current) = g.compose_pipelined(&[layer(&red)], Vec::new(), false);
+        assert!(current, "the prime returns its own frame");
+        assert_eq!(&first.data[..4], &[0, 0, 255, 255]);
+        let (second, current) = g.compose_pipelined(&[layer(&green)], Vec::new(), false);
+        assert!(!current);
+        assert_eq!(&second.data[..4], &[0, 0, 255, 255], "one frame behind");
+
+        // Pretend the render loop sat idle past the threshold (no composition for ~1.25 s).
+        g.pending_since = Some(
+            std::time::Instant::now() - PENDING_STALE_AFTER - std::time::Duration::from_secs(1),
+        );
+        let (fresh, current) = g.compose_pipelined(&[layer(&green)], Vec::new(), false);
+        assert!(current, "the first frame after the idle is the fresh one");
+        assert_eq!(
+            &fresh.data[..4],
+            &[0, 255, 0, 255],
+            "not the pre-pause picture"
+        );
+        assert_eq!(
+            g.pending_since.map(|at| at.elapsed() < PENDING_STALE_AFTER),
+            Some(true),
+            "the new pipeline is freshly stamped"
+        );
+
+        // Normal pacing resumes: the next call is one frame behind again.
+        let (next, current) = g.compose_pipelined(&[layer(&red)], Vec::new(), false);
+        assert!(!current);
+        assert_eq!(&next.data[..4], &[0, 255, 0, 255]);
     }
 
     #[test]
@@ -6502,6 +6703,9 @@ mod tests {
         on.damage_enabled = false;
         on.set_want_bgra(false);
         off.set_want_bgra(false);
+        // The report prints GPU pass time, so collect it (P1-4 keeps it off by default).
+        on.set_timestamp_collection(true);
+        off.set_timestamp_collection(true);
 
         let mut bg_data = vec![0u8; (W * H * 4) as usize];
         for (i, px) in bg_data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -6636,6 +6840,8 @@ mod tests {
         prefix.damage_enabled = false;
         for g in [&mut none, &mut prefix, &mut tiles] {
             g.set_want_bgra(false);
+            // The report prints GPU pass time, so collect it (P1-4 keeps it off by default).
+            g.set_timestamp_collection(true);
         }
 
         let mut bg_data = vec![0u8; (W * H * 4) as usize];

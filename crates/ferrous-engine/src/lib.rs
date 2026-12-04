@@ -705,6 +705,11 @@ struct Shared {
     vertical_preview: Mutex<Option<Arc<PreviewFrame>>>,
     /// Multiview: while on, every scene is rendered small, one every 100 ms.
     multiview: AtomicBool,
+    /// Collect GPU pass timestamps only while a stats consumer wants them (P1-4). Off unless
+    /// `FERROUS_GPU_STATS`/`FERROUS_PERF_LOG` was set at startup; the Stats/Performance dock calls
+    /// [`Engine::set_gpu_timestamps`]. The render loop mirrors this into its compositors, so no
+    /// environment lookup happens per frame.
+    gpu_timestamps: AtomicBool,
     multiview_thumbs: Mutex<Vec<Option<Arc<PreviewFrame>>>>,
     /// Source projectors and source screenshots: the item being watched, and its picture (filters
     /// applied, at its own size up to the canvas size).
@@ -785,6 +790,20 @@ enum SinkState {
     Cancelled,
 }
 
+/// The profile an output target gets, and its replay segment length in seconds (0 otherwise).
+///
+/// This is the only place the mapping lives: [`zero_copy_config`] applies it to the encoder
+/// configuration and `start_zero_copy` logs it, so a session's identity cannot drift from its
+/// target.
+fn target_profile(target: &Target) -> (ferrous_render::ferrous_nvenc::TargetProfile, u32) {
+    use ferrous_render::ferrous_nvenc::TargetProfile;
+    match target {
+        Target::File { .. } => (TargetProfile::Record, 0),
+        Target::Stream { .. } => (TargetProfile::Live, 0),
+        Target::Replay { segment_secs, .. } => (TargetProfile::Replay, (*segment_secs).max(1)),
+    }
+}
+
 /// The zero-copy (in-process NVENC) settings for an output, if it can use that path: an NVIDIA
 /// encoder, the setting on, the GPU renderer, no HDR and no custom FFmpeg encoder options.
 fn zero_copy_config(
@@ -813,19 +832,12 @@ fn zero_copy_config(
         ferrous_core::RateControl::Quality => Rate::Quality(q),
         ferrous_core::RateControl::Cqp => Rate::Cqp(q),
     };
-    let mut keyint = e.keyframe_interval_secs.max(1);
-    // The replay buffer cuts on segment boundaries, so it needs a keyframe at every one.
-    if let Target::Replay { segment_secs, .. } = &cfg.target {
-        keyint = keyint.min((*segment_secs).max(1));
-    }
     let preset = e
         .preset
         .strip_prefix('p')
         .and_then(|p| p.parse::<u8>().ok())
         .filter(|p| (1..=7).contains(p))
         .unwrap_or(5);
-    // Look-ahead spends latency for quality: recordings yes, live streams no.
-    let live = matches!(cfg.target, Target::Stream { .. });
     let config = Config {
         codec,
         input: (v.base_width, v.base_height),
@@ -833,14 +845,19 @@ fn zero_copy_config(
         fps,
         rate,
         preset,
-        keyframe_interval_frames: keyint * fps,
-        lookahead: !live && matches!(rate, Rate::Quality(_) | Rate::Vbr(_)),
-        multipass: !live,
+        keyframe_interval_frames: e.keyframe_interval_secs.max(1) * fps,
+        // The target profile sets look-ahead, multipass and B-frame references (and caps the replay
+        // GOP); these are caller-neutral values until it does.
+        lookahead: false,
+        multipass: false,
         bframes: e.b_frames.min(4),
-        // Recordings only for now (see the note in ferrous-nvenc on the TikTok freeze).
-        b_ref: matches!(cfg.target, Target::File { .. }),
+        b_ref: false,
     };
-    Some((config, format))
+    // The one place the encoder's target identity is chosen: a stream session and a record session
+    // get different settings (and therefore different sessions on one shared NV12 ring), while two
+    // outputs of the same target and settings get the same hash and share one session.
+    let (profile, segment_secs) = target_profile(&cfg.target);
+    Some((config.with_profile(profile, segment_secs), format))
 }
 
 /// Starts an output, encoding on the GPU inside Ferrous when it can (see [`zero_copy_config`]) and
@@ -963,6 +980,10 @@ fn start_zero_copy(
         Target::Stream { .. } => EncoderKind::Stream,
         Target::Replay { .. } => EncoderKind::Replay,
     };
+    // Reported in the line below once the output is live: the profile is what the session encodes
+    // with, and the GOP is where a replay buffer's short cadence shows up.
+    let profile = target_profile(&cfg.target).0;
+    let gop = config.keyframe_interval_frames;
     let (reply, rx) = crossbeam_channel::bounded(1);
     shared.encoder_requests.lock().push(EncoderRequest {
         vertical,
@@ -1006,8 +1027,10 @@ fn start_zero_copy(
             // The lease lives with the running output; releasing it (stop) detaches the consumer.
             shared.encoder_leases.lock().push(lease);
             log::info!(
-                "{}: encoding on the GPU inside Ferrous Studio (zero copy)",
-                cfg.encoder.encoder
+                "{}: encoding on the GPU inside Ferrous Studio (zero copy), {} profile, gop {} frame(s)",
+                cfg.encoder.encoder,
+                profile.name(),
+                gop
             );
             Ok(out)
         }
@@ -1077,6 +1100,7 @@ impl Engine {
             frame_notify: Mutex::new(None),
             vertical_preview: Mutex::new(None),
             multiview: AtomicBool::new(false),
+            gpu_timestamps: AtomicBool::new(gpu_timestamps_from_env()),
             multiview_thumbs: Mutex::new(Vec::new()),
             source_watch: Mutex::new(None),
             source_view: Mutex::new(None),
@@ -1371,6 +1395,23 @@ impl Engine {
     /// Whether the system monitor is currently sampling.
     pub fn is_system_monitor_active(&self) -> bool {
         self.shared.sysmon.is_active()
+    }
+
+    /// Turns GPU pass timestamp collection on or off. It is off by default, so a composition does
+    /// no timestamp query work (record/resolve/copy/map/read) unless something reads `gpu_ms`: call
+    /// this with `true` while a dock showing GPU time (Stats/Performance) is open and `false` when
+    /// it closes. Cheap and safe to call every UI frame.
+    ///
+    /// `FERROUS_GPU_STATS=1` (or `FERROUS_PERF_LOG=1`) starts it on for the whole process; this
+    /// call then follows the consumer. While it is off [`EngineStatus::gpu_ms`] is `None` and no
+    /// number is fabricated.
+    pub fn set_gpu_timestamps(&self, active: bool) {
+        self.shared.gpu_timestamps.store(active, Ordering::Relaxed);
+    }
+
+    /// Whether GPU pass timestamps are being collected.
+    pub fn is_gpu_timestamps(&self) -> bool {
+        self.shared.gpu_timestamps.load(Ordering::Relaxed)
     }
 
     /// Helper process ids of running outputs: (label, pid).
@@ -2319,6 +2360,14 @@ fn publish_shared_preview(shared: &Shared, preview: SharedPreview) {
     });
 }
 
+/// Whether GPU pass timestamps start collected: `FERROUS_GPU_STATS` or `FERROUS_PERF_LOG` is set to
+/// something other than empty/`0` (a stats consumer). Cached once in [`Engine::start`] and in the
+/// compositor's own construction; nothing looks the environment up per frame.
+fn gpu_timestamps_from_env() -> bool {
+    let on = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0");
+    on("FERROUS_GPU_STATS") || on("FERROUS_PERF_LOG")
+}
+
 fn render_loop(
     shared: Arc<Shared>,
     audio: Arc<AudioEngine>,
@@ -2463,6 +2512,14 @@ fn render_loop(
     let mut applied_shared: Option<SharedPreviewConfig> = None;
 
     while !shared.stop.load(Ordering::Relaxed) {
+        // GPU pass timestamps are collected only while a stats consumer wants them (P1-4). The
+        // engine flag is one atomic load per frame; the compositor is toggled only when it changes
+        // and does no query resolve/copy/map at all while off.
+        let want_gpu_timestamps = shared.gpu_timestamps.load(Ordering::Relaxed);
+        compositor.set_timestamp_collection(want_gpu_timestamps);
+        if let Some((_, vr)) = vertical.as_mut() {
+            vr.set_timestamp_collection(want_gpu_timestamps);
+        }
         let now = Instant::now();
         if now.duration_since(awake_check) >= Duration::from_secs(1) {
             awake_check = now;
@@ -3735,7 +3792,7 @@ fn start_link_sender(
     cfg: &ferrous_core::LinkOutputSettings,
     settings: &Settings,
 ) -> anyhow::Result<(ferrous_link::LinkSender, Option<EncoderLease>)> {
-    use ferrous_render::ferrous_nvenc::{Codec, Config, Rate};
+    use ferrous_render::ferrous_nvenc::{Codec, Config, Rate, TargetProfile};
     let v = &settings.video;
     let gpu = match &cfg.codec {
         ferrous_core::LinkCodec::Hardware {
@@ -3752,23 +3809,27 @@ fn start_link_sender(
                 "hevc_nvenc" => Some(Codec::Hevc),
                 _ => None,
             };
-            codec.map(|codec| Config {
-                codec,
-                input: (v.base_width, v.base_height),
-                output: (sc.width & !1, sc.height & !1),
-                fps: sc.fps.max(1),
-                // Variable bitrate around the target; no look-ahead, no B-frames: each frame leaves as
-                // soon as it is encoded.
-                rate: Rate::Vbr((*bitrate_kbps).max(1000)),
-                // p6: cleaner detail at the same bitrate; NVENC runs on its own engine, so the game's
-                // frame rate is unaffected.
-                preset: (*preset).clamp(1, 7),
-                // A keyframe every 2 s: fewer bitrate pulses; a new receiver waits at most 2 s to join.
-                keyframe_interval_frames: sc.fps.max(1) * 2,
-                lookahead: false,
-                multipass: false,
-                bframes: 0,
-                b_ref: false,
+            codec.map(|codec| {
+                Config {
+                    codec,
+                    input: (v.base_width, v.base_height),
+                    output: (sc.width & !1, sc.height & !1),
+                    fps: sc.fps.max(1),
+                    // Variable bitrate around the target.
+                    rate: Rate::Vbr((*bitrate_kbps).max(1000)),
+                    // p6: cleaner detail at the same bitrate; NVENC runs on its own engine, so the
+                    // game's frame rate is unaffected.
+                    preset: (*preset).clamp(1, 7),
+                    // A keyframe every 2 s: fewer bitrate pulses; a new receiver waits at most 2 s
+                    // to join.
+                    keyframe_interval_frames: sc.fps.max(1) * 2,
+                    // A link is live: each frame leaves as soon as it is encoded.
+                    lookahead: false,
+                    multipass: false,
+                    bframes: 0,
+                    b_ref: false,
+                }
+                .with_profile(TargetProfile::Live, 0)
             })
         }
         _ => None,
@@ -5160,6 +5221,37 @@ mod zero_copy_tests {
             ConfigHash::of(&s),
             ConfigHash::of(&f),
             "different target profiles must not share a session (D5)"
+        );
+    }
+
+    /// The target profile is applied at the one place the encoder config is constructed (P2-1):
+    /// replay moves to the live-ish profile with its GOP capped at the segment, and every target
+    /// reports the identity its settings actually implement.
+    #[test]
+    fn the_engine_applies_the_target_profile_to_the_encoder_config() {
+        use ferrous_render::ferrous_nvenc::TargetProfile;
+
+        let stream = tiktok(1920, 1080);
+        let (s, _) = zero_copy_config(&stream).expect("the stream takes the GPU path");
+        assert_eq!(s.profile_label(), TargetProfile::Live.name());
+
+        // A replay buffer in the same session as the stream, but with a long caller GOP: the profile
+        // must cut it to the 2 s segment and use the live latency knobs and pool.
+        let mut replay = stream.clone();
+        replay.encoder.keyframe_interval_secs = 10;
+        replay.target = Target::Replay {
+            dir: PathBuf::from("."),
+            segment_secs: 2,
+            count: 6,
+        };
+        let (r, _) = zero_copy_config(&replay).expect("the replay takes the GPU path");
+        assert_eq!(r.profile_label(), TargetProfile::Live.name());
+        assert!(!r.lookahead && !r.multipass && !r.b_ref);
+        assert_eq!(r.keyframe_interval_frames, r.fps * 2);
+        assert_eq!(
+            r.input_pool_size(),
+            s.input_pool_size(),
+            "replay uses the live profile's pool, not a recording's"
         );
     }
 

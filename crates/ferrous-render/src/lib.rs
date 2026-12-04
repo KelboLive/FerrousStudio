@@ -591,6 +591,19 @@ impl Renderer {
         }
     }
 
+    /// Turns GPU pass timestamp collection on or off (a stats consumer is watching). A no-op on the
+    /// CPU path. Off by default: see [`GpuCompositor::set_timestamp_collection`].
+    pub fn set_timestamp_collection(&mut self, on: bool) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.set_timestamp_collection(on);
+        }
+    }
+
+    /// Whether GPU pass timestamps are being collected (always false on the CPU path).
+    pub fn timestamp_collection(&self) -> bool {
+        matches!(&self.backend, Backend::Gpu(g) if g.timestamp_collection())
+    }
+
     /// Pipeline work since the last call (compose/filter/NV12 passes, canvas copies, read-backs,
     /// encoder submits and VRAM gauges). Zero on the CPU path, which allocates nothing per frame.
     pub fn take_pipeline_counters(&mut self) -> PipelineCounters {
@@ -1483,6 +1496,8 @@ mod tests {
             return;
         }
         assert!(r.takes_nv12_frames());
+        // This test checks the pass times at the end, so turn the (default-off) collection on.
+        r.set_timestamp_collection(true);
         let luma = (w * h) as usize;
         let mut cases: Vec<Vec<u8>> = (1..=6).map(|seed| noise(seed, luma * 3 / 2)).collect();
         // Every luma value against every chroma corner, and flat extremes.
@@ -1765,6 +1780,8 @@ mod tests {
             eprintln!("no GPU adapter; skipping");
             return;
         };
+        // This test checks the pass time at the end, so turn the (default-off) collection on.
+        gpu.set_timestamp_collection(true);
         let mut data = vec![0u8; 64 * 48 * 4];
         for (i, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i % 64, i / 64);

@@ -77,6 +77,12 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let secs: u64 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
     let gpu = a.get(2).is_some_and(|s| s == "gpu");
+    // This bench prints the compose pass GPU time, so it is a stats consumer: turn timestamp
+    // collection on at startup (P1-4's gate is off by default; the engine reads this once). An
+    // explicit `FERROUS_GPU_STATS=0` is respected, so the gate can be A/B measured in one build.
+    if gpu && std::env::var_os("FERROUS_GPU_STATS").is_none() {
+        std::env::set_var("FERROUS_GPU_STATS", "1");
+    }
     let scene = a.get(3).map(String::as_str).unwrap_or("light");
     let heavy = scene == "heavy";
     // 4K canvas -> 1080p output: the shape P0-6 changes, kept here so the pipeline counters can
