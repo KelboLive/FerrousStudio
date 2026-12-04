@@ -566,6 +566,11 @@ pub struct EngineStatus {
     pub gpu_wait_ms: f32,
     /// Frames given up because the GPU didn't finish them in time (0 on a healthy system).
     pub gpu_stalls: u64,
+    /// The GPU device was lost (removed, reset or destroyed). Stage 1 of M2 only detects and reports
+    /// this; nothing is rebuilt yet, so it stays true until the engine restarts.
+    pub gpu_device_lost: bool,
+    /// What was recorded when it was lost (wgpu's reason and message, or the error text).
+    pub gpu_loss_reason: Option<String>,
     /// Pipeline work counters accumulated since startup (see `ferrous_render::PipelineCounters`).
     pub pipeline: PipelineCounters,
     /// Number of frames `pipeline` covers: divide a counter by it for a per-frame figure.
@@ -3198,6 +3203,11 @@ fn render_loop(
     }
     let on_gpu = compositor.is_gpu();
     ferrous_output::set_gpu_nv12(on_gpu);
+    // M2 stage 1: the GPU device's loss record, read once per frame (one atomic load), and the debug
+    // hook that destroys the device on a chosen frame (debug builds only; see `ForceLoss`).
+    let device_health = compositor.device_health();
+    let force_loss = ferrous_render::ForceLoss::from_env();
+    let mut rendered_frames = 0u64;
     compositor.set_nv12(on_gpu);
     // Read GPU results a frame late instead of waiting for them (always: waiting only adds stalls).
     let pipelined_readback = on_gpu;
@@ -4457,6 +4467,33 @@ fn render_loop(
                 };
                 let _ = shared.events.try_send(EngineEvent::Error(msg.into()));
             }
+        }
+        rendered_frames += 1;
+        if force_loss.is_some_and(|f| f.fires_on(rendered_frames)) {
+            log::warn!(
+                "FERROUS_FORCE_DEVICE_LOSS: destroying the GPU device on frame {rendered_frames}"
+            );
+            compositor.force_device_loss();
+        }
+        if let Some(report) = device_health.as_ref().and_then(|h| h.take_new_report()) {
+            log::error!("GPU device lost ({:?}): {}", report.kind, report.detail);
+            let msg = if report.forced {
+                format!(
+                    "Test: the GPU device was destroyed on purpose (FERROUS_FORCE_DEVICE_LOSS). {}",
+                    report.detail
+                )
+            } else {
+                format!(
+                    "The GPU device was lost ({}). Ferrous Studio does not rebuild the GPU yet: restart it, and update your graphics driver if this repeats.",
+                    report.detail
+                )
+            };
+            {
+                let mut st = shared.status.lock();
+                st.gpu_device_lost = true;
+                st.gpu_loss_reason = Some(report.detail);
+            }
+            let _ = shared.events.try_send(EngineEvent::Error(msg));
         }
         fps_window.1 += 1;
         if fps_window.0.elapsed() >= Duration::from_secs(1) {
