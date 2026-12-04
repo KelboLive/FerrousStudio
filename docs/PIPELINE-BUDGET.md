@@ -1,7 +1,7 @@
 # Pipeline budget: a repeatable render gate
 
 **Status:** active gate for D8 / P2-4.
-**Written:** 2026-12-03.
+**Written:** 2026-12-03. **All six scenes measured:** 2026-12-04.
 **Companion to:** [`PIPELINE-REBUILD-BRIEF.md`](PIPELINE-REBUILD-BRIEF.md) (P2-4) and
 [`GPU-BUDGET.md`](GPU-BUDGET.md).
 
@@ -14,9 +14,9 @@ argued about in review.
 The gate covers all six `render_bench` scenes: `light`, `heavy`, `4k`, `static`, `filters` and
 `encode`. The last three close the coverage gaps that the original three left open (B4 static
 prefix, B3 damage tiles, GPU filters and a real in-process NVENC session). The committed baseline
-has measured rows for the first three; the other three are marked **pending** and the gate refuses
-to compare them until a quiet-machine `-Update` records them (see "Pending scenes and the scene-list
-guard").
+now has measured rows for all six: `static`, `filters` and `encode` were recorded on 2026-12-04 on a
+quiet host (see "Pending scenes and the scene-list guard" for the history and "Baseline values" for
+the numbers).
 
 It is a **local/manual** gate. Do not wire it into CI: it needs a real GPU, a quiet desktop and
 several minutes of wall clock. No CI job should start GPU work.
@@ -100,7 +100,7 @@ It stores the per-scene values in the baseline; `-Csv` writes the same rows.
 | `pipe.damageTilesPercent` | Damaged tiles redrawn as a share of canvas tiles | +5 percentage points, only if the baseline exercised tile mode |
 | `pipe.encoderSessions` | In-process NVENC sessions | Floor: if the baseline recorded ≥ 1, the run must still have ≥ 1 |
 | `pipe.encodeSubmits` | Encode submits per frame | Floor: if the baseline recorded > 0, the run must still submit |
-| `pipe.prefixHits` | B4 static-prefix reuse per frame | Info (the `static`/`filters`/`encode` scenes exercise it; the recorded scenes do not) |
+| `pipe.prefixHits` | B4 static-prefix reuse per frame | Info (1/frame in `static`/`filters`/`encode`; 0 in `light`/`heavy`/`4k`) |
 | `pipe.vramMB` | Encoder slots + NV12 pool + spare pools | Info (a gauge, not a work counter) |
 | `frameIntervalMs`, `laggedFrames`, `skippedFrames`, `layerDraws` | Pacing and context | Info |
 
@@ -160,18 +160,30 @@ and explain why. If a change intentionally adds GPU work, it violates
 `-Update -Scenes light` against the committed file unless you intentionally want a one-scene
 baseline. Run `-Update` on a quiet host. If host CPU exceeds `-MaxCpuLoad`, the script still writes the
 counters but prints a warning and stores the measured `hostCpuLoadPercent`; the work values in
-that update are not a usable timing budget. The committed baseline's work rows are the quietest
-observations from this shared box and therefore have `hostCpuLoadPercent: null`.
+that update are not a usable timing budget. The committed baseline's `light`/`heavy`/`4k` work rows
+are the quietest observations from this shared box and therefore have `hostCpuLoadPercent: null`.
+
+`-Update` replaces the whole document, so re-measuring only some scenes means writing them to a
+scratch `-BaselinePath` and merging the rows. That is how the three pending rows were recorded on
+2026-12-04 without touching `light`/`heavy`/`4k`: `pwsh -Command` with `-Update -Scenes
+static,filters,encode -BaselinePath <temp>\pb-pending.json -Exe
+target\release\examples\render_bench.exe`, then the three rows were copied verbatim into the
+committed file and the metadata (`capturedAt`, `note`, `bench.scenes`, `selection`) updated. The
+`light`/`heavy`/`4k` rows are byte-identical to the 2026-12-03 capture. Do not edit a row by hand;
+copy it from a logged `-Update` run.
 
 ### Pending scenes and the scene-list guard
 
-The committed baseline uses the **pending marker** policy: a scene without a measured row is
-present in `scenes` as `{ "pending": true, "note": "..." }` and carries no numbers. `light`,
-`heavy` and `4k` are measured; `static`, `filters` and `encode` are pending. `-Update` replaces the
-whole document, so a full update records real rows and removes the pending markers.
+The baseline supports a **pending marker**: a scene without a measured row can be present in
+`scenes` as `{ "pending": true, "note": "..." }` and carries no numbers, so a placeholder can never
+be mistaken for a budget. The gate refuses to compare any requested scene that is pending or absent.
+The committed baseline used that policy until 2026-12-04, when `static`, `filters` and `encode` were
+recorded on a quiet host and the markers were removed; all six scenes are now measured.
 
-The gate refuses to compare any requested scene that is pending or absent. It prints the recorded
-scene list, the requested list, which scene(s) are missing, and the exact `-Update` command:
+The guard still applies to any future placeholder or to a baseline file that covers only part of the
+scene set. It prints the recorded scene list, the requested list, which scene(s) are missing, and the
+exact `-Update` command. This is the message the committed baseline produced before the three rows
+were recorded (kept as a description of the guard, not as current state):
 
 ```text
 baseline was recorded with a different scene list: recorded [light, heavy, 4k], requested
@@ -180,19 +192,23 @@ baseline was recorded with a different scene list: recorded [light, heavy, 4k], 
   regenerate with: pwsh -NoProfile -File tools/pipeline-budget.ps1 -Update -Scenes light,heavy,4k,static,filters,encode
 ```
 
-This is why the default six-scene command currently exits **1** instead of running: the committed
-baseline has no measured encoder/filter/static rows, and comparing against invented or borrowed
-numbers would be worse than refusing. Record them once on a quiet machine with:
+To record a pending scene, run `-Update` with a scene list that covers it. `-Update` replaces the
+whole document, so pass every scene you want to keep:
 
 ```powershell
 pwsh -NoProfile -File tools/pipeline-budget.ps1 -Update
 ```
 
-The six-scene default is used, so that single command replaces the three pending markers with
-measured rows. Add `-Exe target\release\examples\render_bench.exe` if the workspace is mid-build,
-and keep any non-default `-Seconds`, `-Runs` or `-PriorityClass` flags so the baseline matches the
-run you will compare. The guard's suggested command preserves the rows a baseline already has and
-adds the missing ones; that matters if someone kept a local one-scene or three-scene baseline.
+Add `-Exe target\release\examples\render_bench.exe` if the workspace is mid-build, and keep any
+non-default `-Seconds`, `-Runs` or `-PriorityClass` flags so the baseline matches the run you will
+compare. The six-scene default rewrites all six rows; if you must record only some scenes without
+re-measuring the others, write them to a scratch `-BaselinePath` and merge (see "Updating the
+baseline"). One caveat for multi-scene lists: `pwsh -File` passes `light,heavy` as a single token,
+which the `ValidateSet` rejects, so use `-Command` for those:
+
+```powershell
+pwsh -NoProfile -Command "& .\tools\pipeline-budget.ps1 -Update -Scenes static,filters,encode"
+```
 
 The baseline's `bench.scenes` is the list it actually measured. A requested scene outside that
 list is refused with the same message. A deliberate subset of recorded scenes (`-Scenes light`) is
@@ -208,6 +224,7 @@ The baseline is **machine-specific**. The committed file was captured on:
 | Driver | 32.0.16.2101 |
 | Backend | Dx12 |
 | OS | Windows 11 Pro 10.0.26200 |
+| Captured | 2026-12-03 (light/heavy/4k), 2026-12-04 (static/filters/encode) |
 
 On another machine, run `-Update -BaselinePath <local-file>` and keep that file local (or
 regenerate it for that machine); do not overwrite the committed baseline with a different GPU.
@@ -220,20 +237,26 @@ regenerate it for that machine); do not overwrite the committed baseline with a 
 | `light` | 2.49 / 3.30 | 0.02 | 1 | 0 | 1 | 0 % (0 tile frames) | 9 MB |
 | `heavy` | 5.51 / 7.80 | 0.02 | 2 | 0 | 3 | 66.67 % (564 tile frames) | 18 MB |
 | `4k` | 7.53 / 8.74 | 0.09 | 1 | 0 | 2 | 0 % (0 tile frames) | 33 MB |
-| `static` | pending | pending | pending | pending | pending | pending | pending |
-| `filters` | pending | pending | pending | pending | pending | pending | pending |
-| `encode` | pending | pending | pending | pending | pending | pending | pending |
+| `static` | 0.98 / 1.09 | 0.00 | 1 | 0 | 1 | 3.91 % (607 tile frames) | 0 MB |
+| `filters` | 1.07 / 1.22 | 0.01 | 2 | 0 | 1 | 0 % (0 tile frames) | 0 MB |
+| `encode` | 1.02 / 1.20 | 0.01 | 1 | 1 | 1 | 3.61 % (546 tile frames) | 60 MB |
 
-The work values are the quietest observations of the current build on this host. The machine is a
-shared dev box and was busy during later median-of-3 captures, so `hostCpuLoadPercent` is `null`
-for these rows and the JSON records `selection: "quietest observed work mean"`; the counters are
-from the current `render_bench`, whose 4k scene now includes a 1080p recording. Regenerate on a
-quiet host with `-Update` before treating the timing numbers as a strict budget. The structural
-counters are already authoritative.
+The `light`/`heavy`/`4k` work values are the quietest observations from 2026-12-03 on this shared
+box (`hostCpuLoadPercent: null`). The `static`/`filters`/`encode` rows were captured on 2026-12-04
+at 09:37–09:39 UTC on an otherwise idle host at 10–15 % host CPU (all timing gates active), using
+the prebuilt `render_bench` from `71eb427` (P1-3 fused filter chain). A six-scene verification
+compare immediately after the update passed at exit 0 with the same host CPU range (8–16 %).
+Hardware: NVIDIA GeForce RTX 4070 Ti SUPER, driver 32.0.16.2101, Dx12; Windows 11 Pro 10.0.26200.
 
-`prefixHits` is `0` in the three measured scenes: their bottom layer (the full-screen test pattern)
-moves every frame, so B4 static-prefix reuse is not exercised. The pending `static`, `filters` and
-`encode` scenes exist to cover that path. See "What the gate cannot catch" below.
+`filters` records `filterPasses: 1.00` because the three pointwise filters (colour correction,
+chroma key, LUT) are fused into one pass by P1-3. This is the **first** recorded baseline for that
+fused chain, so it is not a regression comparison against the old per-pass path (which reported
+3 filter passes/frame); "Passes / frame" for `filters` is 2 (compose + the fused filter pass).
+
+`prefixHits` is `1/frame` (3 layers) in `static`, `filters` and `encode`: their bottom layer is
+still, so B4 static-prefix reuse is exercised there. It is `0` in `light`, `heavy` and `4k`, whose
+full-screen test pattern moves every frame. `static` and `encode` also report B3 damage tiles
+(3.91 % and 3.61 %), so partial damage is now covered on a quiet-machine baseline.
 
 The JSON is the authoritative record; the table is a snapshot for readers.
 
@@ -245,13 +268,14 @@ The JSON is the authoritative record; the table is a snapshot for readers.
 {
   "schema": "ferrous.pipeline-budget",
   "schemaVersion": 1,
-  "capturedAt": "2026-12-03T19:39:29Z",
+  "capturedAt": "2026-12-04T09:37:06Z",
   "machineSpecific": true,
   "host": { "machine": "...", "os": "...", "cpu": "...", "memoryGB": 31.7 },
   "gpu": { "name": "...", "driverVersion": "...", "driverDate": "...", "backend": "Dx12" },
   "bench": {
     "command": "...", "prebuilt": true, "durationSeconds": 10, "runs": 3,
-    "selection": "quietest observed work mean", "priority": "High", "retries": 1,
+    "selection": "quietest observed work mean (light, heavy, 4k); median work mean (static, filters, encode)",
+    "priority": "High", "retries": 1,
     "maxCpuLoadPercent": 25,
     "scenes": ["light", "heavy", "4k", "static", "filters", "encode"]
   },
@@ -272,15 +296,25 @@ The JSON is the authoritative record; the table is a snapshot for readers.
         "damageTilesPercent": 0.0, "vramMB": 9.0
       }
     },
-    "static": { "pending": true, "note": "No measured row yet; -Update fills it." }
+    "static": {
+      "durationSeconds": 10,
+      "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
+      "hostCpuLoadPercent": 10.0,
+      "workMs": { "mean": 0.98, "p95": 1.09, "p99": 1.24, "max": 1.34 },
+      "composeGpuMs": { "mean": 0.0, "p95": 0.01, "max": 0.01 },
+      "pipe": {
+        "composePasses": 1.0, "filterPasses": 0.0, "prefixHits": 1.0,
+        "encoderSessions": 0, "damageTilesPercent": 3.91, "vramMB": 0.0
+      }
+    }
   }
 }
 ```
 
-A scene object with only `"pending": true` (and an explanatory `note`) is the placeholder used by
-the committed baseline. It contains no invented measurements; the gate exits 1 if you request it.
-`-Update` rewrites the document from real runs, so pending markers disappear once the six scenes
-have been recorded. `bench.scenes` lists only scenes with measured rows until then.
+A scene object with only `"pending": true` (and an explanatory `note`) is the placeholder a
+partially measured baseline can carry. It contains no invented measurements; the gate exits 1 if
+you request it. The committed baseline used one for `static`, `filters` and `encode` until they were
+recorded on 2026-12-04; `bench.scenes` lists exactly the scenes with measured rows.
 
 The `pipe` object carries every counter the bench prints, including the ones not gated
 (`layerDraws`, `frameRepeats`, `idleHolds`, `skippedFrames`, `prefixMisses`, `prefixLayers`,
@@ -305,9 +339,9 @@ when a later change needs a new check.
 - **NV12 ingest.** No scene uses an NV12 source (`sourceNv12Passes 0`). A source-NV12 regression
   will not show up here; use the app, `FERROUS_PERF_LOG` `pipe/frame` lines and PIX for those.
 - **The `encode` scene's fallback.** If `h264_nvenc` cannot start, `render_bench` prints a warning
-  and keeps running the static layout with `sessions 0`. The session/submit floor catches that only
-  once the baseline has a measured `encode` row; a pending `encode` baseline cannot. Record the
-  baseline on the machine/NVENC driver that will gate.
+  and keeps running the static layout with `sessions 0`. The session/submit floor catches that now
+  that the baseline has a measured `encode` row (1 session, 1 submit/frame), on this machine/NVENC
+  driver. A baseline without that row cannot catch it; record it on the machine that will gate.
 - **Encoder internals.** Sessions, submits and slot copies are counts. They say nothing about
   bitrate, B-frames, encoder queue depth or per-frame encode milliseconds.
 - **The Qt shell, DWM, CEF/browser or OBS plugin.** Those have their own composition and GPU
@@ -317,10 +351,11 @@ when a later change needs a new check.
 - **Thermals and power.** A hot or power-limited GPU can look like a regression. Run on a quiet
   machine and do not update the baseline under throttling.
 - **A static-scene win, before the baseline is recorded.** `static` is the scene with a genuinely
-  still full-canvas layer, strip and text, so it exercises B4 prefix hits and B3 partial damage.
-  Its baseline is pending, so B4/B3 are not gated yet. `filters` deliberately full-composes each
-  frame because a filtered dynamic layer is not damage-tile safe; it covers the filter passes, not
-  the tile path.
+  still full-canvas layer, strip and text, so it exercises B4 prefix hits and B3 partial damage. It
+  is recorded now (`prefixHits` 1/frame over 3 layers, `damageTilesPercent` 3.91 %), so the B3
+  percentage is gated and B4 reuse is visible, though `prefixHits` itself is info-only. `filters`
+  deliberately full-composes each frame because a filtered dynamic layer is not damage-tile safe; it
+  covers the filter passes, not the tile path.
 
 ## Scene coverage
 
@@ -330,11 +365,10 @@ when a later change needs a new check.
 | `heavy` | `light` + 1080×1920 vertical canvas + Link JPEG output with a receiver attached | Vertical canvas produces damage-tile frames, but no static-prefix hits. Link receiver is not an encoder session. |
 | `4k` | 3840×2160 canvas → 1920×1080 output (the P0-6 shape), plus a 1080p recording | Exercises compose/scaling and the recording's work; GPU counters still show no encoder session. No filters, B3 tile hits or B4 prefix hits. |
 | `static` | Still full-canvas colour, still colour strip, still text overlay, one small moving 320×180 box. Designed to hit the B4 static prefix and damage only part of the canvas (~3 % of tiles per frame after warm-up). | No filters, NV12 or encoder. The box is the only animation. |
-| `filters` | `static` layout with colour correction, chroma key and a real `.cube` LUT on the moving box, so `filterPasses` is a steady 3/frame. | A filtered dynamic layer is not damage-tile safe, so it full-composes each frame; B3 tiles are not exercised here. No NV12 or encoder. |
+| `filters` | `static` layout with colour correction, chroma key and a real `.cube` LUT on the moving box. P1-3 fuses the three pointwise filters, so `filterPasses` is a steady 1/frame. | A filtered dynamic layer is not damage-tile safe, so it full-composes each frame; B3 tiles are not exercised here. No NV12 or encoder. |
 | `encode` | `static` layout + in-process NVENC recording (`zero_copy_encoding`): one canvas → slot copy per frame, one `VideoProcessorBlt` per submitted picture, one session. | If NVENC cannot start the scene says so and runs the static layout; the encoder floor only gates once the baseline recorded the session. No NV12 ingest. |
 
-The first three rows are measured in the committed baseline; the last three are pending until
-`-Update` records them. Together they guard compose passes, copies, readbacks, work time, B4 prefix
-hits, B3 damage tiles, filter passes and encoder fabric. They are still not a complete
-pipeline-coverage test: NV12 ingest, per-engine GPU utilisation, blit milliseconds, encoder
-internals, the Qt shell and latency remain outside the bench.
+All six rows are measured in the committed baseline. Together they guard compose passes, copies,
+readbacks, work time, B4 prefix hits, B3 damage tiles, filter passes and encoder fabric. They are
+still not a complete pipeline-coverage test: NV12 ingest, per-engine GPU utilisation, blit
+milliseconds, encoder internals, the Qt shell and latency remain outside the bench.

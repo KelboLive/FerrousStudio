@@ -74,6 +74,7 @@ still marked open); this page follows the commits and code comments.
 | P1-3 filter fusion | `71eb427` | Consecutive pointwise filters (colour correction, chroma key, LUT, matte) run as one uber-shader pass driven by an 8-op descriptor; scroll is a fusion barrier and a second LUT/mask starts a new group. Each op quantises to 8-bit like the old intermediate targets, so fusion is byte-identical (0/24576 bytes differ in the parity test); identity/default chains draw zero passes. `render_bench filters`: 3.00 → 1.00 filter passes/frame; direct GPU harness 0.151 → 0.081 ms/frame (−47 %); compose GPU never up. `FERROUS_NO_FILTER_FUSION=1` keeps the per-pass path. |
 | Link receiver quality | `64dce9a`, `2e3a2d8`, `a3bcabd` | Capture publishes a Link source's `ReceiverStats`; the engine resolves a receiver by id or case-insensitive name and `ferrous_outputs_get_json` appends `role:"receiver"` entries with the serialized `LinkQuality` (jitter p95/std, loss/late per mille, decode p50/p95/p99, reorder, samples) while sender entries stay byte-identical. New `ferrous_link_quality_reset` clears one receiver's quality window without touching its lifetime counters or advertised rate. Engine 47, capture 69, FFI 32 + ABI 28 tests. |
 | VST3 scan cache | `b23b901` | Versioned cache keyed by bundle path plus the payload binary size/mtime: unchanged bundles publish without `LoadLibrary`, changed ones reload, removed ones prune, failures are never cached and a warm scan does not rewrite the file. `ferrous_vst3_scan_json` is incremental/cached; `ferrous_vst3_scan_ex_json` adds cache path, progress and between-bundle cancel. 8 bundles 5.1 ms cold → 0.8 ms warm; a real VST3 folder 6.8–11.0 ms → 0.15–0.31 ms. 22 + 21 tests. |
+| P2-4 baseline recorded | `ecee0b0` | All six scenes measured on 2026-12-04 (quiet host, RTX 4070 Ti SUPER, driver 32.0.16.2101, 10 s): work mean static 0.98, filters 1.07, encode 1.02 ms; encode holds 1 NVENC session and 1 slot copy; the six-scene gate passes exit 0. `filters` is the first row for the P1-3 fused chain (1 filter pass/frame), so it is not a regression against the per-pass path. No `pending` markers remain. |
 | Tooling: gate, soak, scenes | `390dde0`, `2f9f51e`, `0a1dcd3` | `pipeline-budget.ps1` regression gate, A/V soak + capture matrix scripts, bench scenes `static`/`filters`/`encode` for the B3/B4 counters. The gate's baseline still needs the new scenes. |
 
 ### Qt shell
@@ -117,7 +118,6 @@ still marked open); this page follows the commits and code comments.
 
 | Area | Scope | Uncommitted |
 |---|---|---|
-| Pipeline budget baseline | Add the new `static`/`filters`/`encode` scenes to `pipeline-budget.ps1` and record a baseline now that B1 settled the counters. Runs once the machine is quiet. | `tools/pipeline-budget.ps1`, `docs/PIPELINE-BUDGET.md`. |
 | Qt hotkey chord capture | Record-a-chord + Clear on Settings → Hotkeys (existing list stays applied through the config schema); uses `HotkeysBridge` capture and `resolveChord`/row transforms. | `ui-qt/hotkeysbridge.{h,cpp}`, `SettingsDialog.qml`, `SettingsField.qml`, `Main.qml`, new `HotkeyListField.qml` (working tree at HEAD `71eb427`). |
 | Qt remaining panels | Link/audio panel (receiver entries and `ferrous_link_quality_reset` have no UI), P1-6 multiview/projector renderer, benchmark tab, accessibility/IME pass. | None yet. |
 
@@ -188,9 +188,10 @@ ui-qt\build\ferrous_qt.exe --verify-bad --verify-dir ui-qt\build\verify\rollback
 ui-qt\build\ferrous_qt.exe --bench
 ```
 
-**Pipeline budget:** there is no dedicated `pipeline-budget` command yet. Today it is
-`render_bench ... 4k` plus the `pipe/frame` counters (passes, copies, readbacks, VRAM) under
-`FERROUS_PERF_LOG=1`; P2-4 is the CI mode.
+**Pipeline budget:** `pwsh -File tools\pipeline-budget.ps1` runs the six-scene gate against
+`tools/pipeline-budget-baseline.json` and exits 2 on a regression (`-Update` re-records,
+`-DryRun` checks the configuration without touching the GPU). It parses the same
+`pipe/frame` counters (passes, copies, readbacks, VRAM) that `FERROUS_PERF_LOG=1` prints.
 
 **Artifacts:** `ui-qt\build\verify\` (screenshots, `run-dock.log`, `bench.log`,
 `collection-verify.log`, `collection.json`); `target\qt-package\FerrousStudio-Qt\` and

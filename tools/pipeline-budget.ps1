@@ -40,7 +40,9 @@ param(
     # Scenes understood by crates/ferrous-engine/examples/render_bench.rs.
     # The default is the full scene set: the three original scenes plus the
     # static/B4+B3, filters and in-process NVENC coverage scenes.
-    [ValidateSet('light', 'heavy', '4k', 'static', 'filters', 'encode')]
+    # The list is validated after the param block, not with [ValidateSet]: with
+    # `pwsh -File` a `-Scenes light,heavy` list arrives as one literal token and
+    # ValidateSet would reject it before anything can split it.
     [string[]]$Scenes = @('light', 'heavy', '4k', 'static', 'filters', 'encode'),
 
     # Repeat each scene this many times and keep the median run by work mean.
@@ -114,6 +116,19 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# `pwsh -File tools/pipeline-budget.ps1 -Scenes light,heavy` passes the whole list as one
+# token, so split it before validating (see the [string[]]$Scenes comment above).
+$KnownScenes = @('light', 'heavy', '4k', 'static', 'filters', 'encode')
+$Scenes = @($Scenes |
+    ForEach-Object { "$_" -split ',' } |
+    ForEach-Object { $_.Trim() } |
+    Where-Object { $_ })
+$UnknownScenes = @($Scenes | Where-Object { $_ -notin $KnownScenes })
+if ($UnknownScenes.Count -gt 0) {
+    throw ("Unknown scene(s): " + ($UnknownScenes -join ', ') +
+        ". Known scenes: " + ($KnownScenes -join ', ') + '.')
+}
 $inv = [Globalization.CultureInfo]::InvariantCulture
 [Threading.Thread]::CurrentThread.CurrentCulture = $inv
 [Threading.Thread]::CurrentThread.CurrentUICulture = $inv

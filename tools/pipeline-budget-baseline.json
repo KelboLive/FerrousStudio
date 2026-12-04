@@ -2,9 +2,9 @@
   "schema": "ferrous.pipeline-budget",
   "schemaVersion": 1,
   "kind": "render_bench non-regression baseline",
-  "capturedAt": "2026-12-03T19:39:29Z",
+  "capturedAt": "2026-12-04T09:37:06Z",
   "machineSpecific": true,
-  "note": "Machine-specific. Work values are the quietest observed runs of the current build on this host; the shared dev box was busy during median-of-3 captures, so hostCpuLoadPercent is null. Counters are from the current render_bench (4k now includes a 1080p recording). static, filters and encode are pending until -Update records them. Regenerate with -Update on a quiet host after hardware/driver/scene changes; never update to hide a regression. Work/compose timing checks are skipped when host CPU exceeds maxCpuLoadPercent.",
+  "note": "Machine-specific. light/heavy/4k are the 2026-12-03 quietest observed runs carried over unchanged (hostCpuLoadPercent null); static/filters/encode were captured 2026-12-04 on an otherwise quiet host (host CPU 10-15 %) with the prebuilt render_bench from 71eb427 (P1-3 fused filter chain). filters is therefore the first measured baseline for the fused chain (filterPasses 1/frame), not a comparison against the old per-pass path. Regenerate with -Update only after a GPU, driver, OS/power or bench-scene change; never update the baseline just to make a regression pass. Work/compose timing checks are skipped when host CPU exceeds maxCpuLoadPercent.",
   "host": {
     "machine": "KELBOSGAMINGPC",
     "os": "Microsoft Windows 11 Pro 10.0.26200 (build 26200)",
@@ -22,14 +22,17 @@
     "prebuilt": true,
     "durationSeconds": 10,
     "runs": 3,
-    "selection": "quietest observed work mean",
+    "selection": "quietest observed work mean (light, heavy, 4k); median work mean (static, filters, encode)",
     "priority": "High",
     "retries": 1,
     "maxCpuLoadPercent": 25,
     "scenes": [
       "light",
       "heavy",
-      "4k"
+      "4k",
+      "static",
+      "filters",
+      "encode"
     ]
   },
   "tolerances": {
@@ -185,16 +188,151 @@
       }
     },
     "static": {
-      "pending": true,
-      "note": "No measured row yet. Run -Update to record the B4 static-prefix / B3 damage scene."
+      "durationSeconds": 10,
+      "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
+      "hostCpuLoadPercent": 10.0,
+      "frameIntervalMs": 16.67,
+      "laggedFrames": 0,
+      "workMs": {
+        "mean": 0.98,
+        "p95": 1.09,
+        "p99": 1.24,
+        "max": 1.34
+      },
+      "composeGpuMs": {
+        "mean": 0.0,
+        "p95": 0.01,
+        "max": 0.01
+      },
+      "pipe": {
+        "composePasses": 1.0,
+        "filterPasses": 0.0,
+        "nv12Passes": 0.0,
+        "sourceNv12Passes": 0.0,
+        "totalPasses": 1.0,
+        "layerDraws": 9.28,
+        "canvasCopies": 0.0,
+        "slotCopies": 0.0,
+        "repeatCopies": 0.0,
+        "readbacks": 1.0,
+        "vpBlits": 0.0,
+        "encodeSubmits": 0.0,
+        "frameRepeats": 0.0,
+        "idleHolds": 0.0,
+        "skippedFrames": 0.0,
+        "prefixHits": 1.0,
+        "prefixLayers": 3,
+        "prefixMisses": 0.0,
+        "prefixBuilds": 0.0,
+        "damageTiles": 35.95,
+        "damageTileFrames": 607,
+        "damageTilesPercent": 3.91,
+        "damageCanvasTiles": 920,
+        "damageFullFallbacks": 0.0,
+        "encoderSessions": 0,
+        "vramMB": 0.0,
+        "vramEncoderMB": 0.0,
+        "vramNv12MB": 0.0,
+        "vramSpareMB": 0.0
+      }
     },
     "filters": {
-      "pending": true,
-      "note": "No measured row yet. Run -Update to record the three-filter scene."
+      "durationSeconds": 10,
+      "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
+      "hostCpuLoadPercent": 15.0,
+      "frameIntervalMs": 16.67,
+      "laggedFrames": 0,
+      "workMs": {
+        "mean": 1.07,
+        "p95": 1.22,
+        "p99": 1.31,
+        "max": 1.54
+      },
+      "composeGpuMs": {
+        "mean": 0.01,
+        "p95": 0.01,
+        "max": 0.01
+      },
+      "pipe": {
+        "composePasses": 1.0,
+        "filterPasses": 1.0,
+        "nv12Passes": 0.0,
+        "sourceNv12Passes": 0.0,
+        "totalPasses": 2.0,
+        "layerDraws": 2.0,
+        "canvasCopies": 0.0,
+        "slotCopies": 0.0,
+        "repeatCopies": 0.0,
+        "readbacks": 1.0,
+        "vpBlits": 0.0,
+        "encodeSubmits": 0.0,
+        "frameRepeats": 0.0,
+        "idleHolds": 0.0,
+        "skippedFrames": 0.0,
+        "prefixHits": 1.0,
+        "prefixLayers": 3,
+        "prefixMisses": 0.0,
+        "prefixBuilds": 0.0,
+        "damageTiles": 0.0,
+        "damageTileFrames": 0,
+        "damageTilesPercent": 0.0,
+        "damageCanvasTiles": 920,
+        "damageFullFallbacks": 1.0,
+        "encoderSessions": 0,
+        "vramMB": 0.0,
+        "vramEncoderMB": 0.0,
+        "vramNv12MB": 0.0,
+        "vramSpareMB": 0.0
+      }
     },
     "encode": {
-      "pending": true,
-      "note": "No measured row yet. Run -Update to record the in-process NVENC session (sessions, slot copies, submits, VRAM)."
+      "durationSeconds": 10,
+      "renderer": "NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)",
+      "hostCpuLoadPercent": 11.0,
+      "frameIntervalMs": 16.67,
+      "laggedFrames": 0,
+      "workMs": {
+        "mean": 1.02,
+        "p95": 1.2,
+        "p99": 1.3,
+        "max": 1.44
+      },
+      "composeGpuMs": {
+        "mean": 0.01,
+        "p95": 0.01,
+        "max": 0.01
+      },
+      "pipe": {
+        "composePasses": 1.0,
+        "filterPasses": 0.0,
+        "nv12Passes": 0.0,
+        "sourceNv12Passes": 0.0,
+        "totalPasses": 1.0,
+        "layerDraws": 13.18,
+        "canvasCopies": 1.0,
+        "slotCopies": 1.0,
+        "repeatCopies": 0.0,
+        "readbacks": 1.0,
+        "vpBlits": 1.0,
+        "encodeSubmits": 1.0,
+        "frameRepeats": 0.0,
+        "idleHolds": 0.0,
+        "skippedFrames": 0.0,
+        "prefixHits": 1.0,
+        "prefixLayers": 3,
+        "prefixMisses": 0.0,
+        "prefixBuilds": 0.0,
+        "damageTiles": 73.71,
+        "damageTileFrames": 546,
+        "damageTilesPercent": 3.61,
+        "damageCanvasTiles": 2040,
+        "damageFullFallbacks": 0.0,
+        "encoderSessions": 1,
+        "vramMB": 60.0,
+        "vramEncoderMB": 24.0,
+        "vramNv12MB": 36.0,
+        "vramSpareMB": 0.0
+      }
     }
   }
 }
