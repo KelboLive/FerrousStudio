@@ -380,6 +380,140 @@ keyboard/focus regression), changes below `-Threshold`, screens that were not ca
 outside the screenshot (native child windows, animation frames, different DPI/font rendering on
 another machine). A pass means "no unintended pixel change in the captured set", not "the UI works".
 
+## Accessibility and DPI checklist (Qt shell)
+
+Two parts: what `--verify` measures on this machine (repeatable, no hardware assumptions) and the
+15-minute owner run on real hardware and a real screen reader. The automated half is evidence, not
+approval: it cannot hear NVDA, cannot attach a high-contrast theme to the Windows compositor, and
+cannot move a window between two monitors.
+
+### A. What the automated cases prove (`--verify`, cases 330-348)
+
+Run the block alone with `--verify --verify-from 330` (it is a contiguous case block inserted just
+before the single `Qt.quit()` case; on this lane that quit is still case 311, so the block is reached
+with `--verify-from` — in the merged tree it follows the OBS plugin UI cases and the quit). Cases
+330-348 write `ui-qt\build\verify\340-a11y-focus-ring-*.png`, `343-a11y-125pct-1366x768.png`,
+`344-a11y-settings-125pct.png`, `345-a11y-preflight-125pct.png`, `346-a11y-150pct-1366x768.png`,
+`347-a11y-restored.png` and log one `[verify] a11y ...` line per assertion.
+
+| # | Assertion | How it is measured | Result on this machine (2026-12-04) |
+|---|---|---|---|
+| 1 | Focus order is real and every stop is named | `a11yProbe.focusOrder()` walks `nextItemInFocusChain()` (the chain Tab uses) and reads each stop's `QAccessible` role and name | 140 stops, **0 unnamed**; the map is the table below |
+| 2 | Tab advances through the same chain | 14 `Tab` key events through `QQuickWindow`, one `describeActive()` each | 15/15 stops named |
+| 3 | Focus ring is visible in Graphite, Studio Glass and Broadcast | theme segment + Scenes row focused with `Qt.TabFocusReason`, 2 px ring read from the background, screenshot per theme | ring width **2 px**, `visualFocus` true, `340/341/342-*` |
+| 4 | Escape closes every dialog | `Popup.closePolicy & CloseOnEscape` for Settings, Rename, Pre-flight, Diagnostics, OBS import, Setup, First run; then a real `Escape` key event into Rename, Settings, Diagnostics, Pre-flight, OBS import, Setup and First run | policies all true; **all seven closed** |
+| 5 | Return accepts | real `Return` key event into Rename (name set to the current one, so the collection does not change) | closed, scene unchanged |
+| 6 | A modal dialog is a focus trap, a dock is not | 40 `Tab` events with Settings modal; each focus item is mapped into the dialog's content item | **0 of 40 outside** |
+| 7 | Page Up/Down in a scroll area | Settings → Advanced, the pane's scroll view focused, real `PageDown`/`PageUp` | `contentY` **0 → 136 → 0** |
+| 8 | Values carry units for a screen reader | `Accessible.name`/`description` on faders, meters, preview, status bar | "Desktop Audio volume", "−6.0 dB, minus 60 to plus 6", "Master peak … dB", "Integrated loudness −23.0 LUFS", "Output resolution 1920 by 1080", "Preview 60 frames per second" |
+| 9 | Dialog surfaces fit the work area | `FerrousDialog` clamps to the parent minus 48 px; body scrolls | at 1092×614: Settings **760×566**, Pre-flight **900×566** — both fit, content scrolls |
+| 10 | KDDW floating rects stay on screen | float Stats, grow it to 3000×2000 with the raw resize helper, then clamp | grown **2580×1460 outside** → clamped to **2544×1376+8+8 inside** (1 rect changed) |
+| 11 | Integer `font.pixelSize` only | CMake a11y lint (`a11y lint: fractional font.pixelSize literals`) | **0** |
+| 12 | Token contrast, three themes, every text pair | live `Theme.contrastRatio()` over 29 pairs × 3 themes, selected/hover fills composited as painted, Glass measured over the brightest blob | **87 required pairs, 0 below 4.5** (table B2) |
+
+**Work area evidence.**
+
+| Case | Window | Dialogs | Verdict |
+|---|---|---|---|
+| 1366×768 at **125 %** (1092×614 logical) | 1092×614 — `343-a11y-125pct-1366x768.png` | Settings 760×566, Pre-flight 900×566, both inside and scrolling | usable |
+| 1366×768 at **150 %** (911×512 logical) | 911×512 — `346-a11y-150pct-1366x768.png` | dialogs clamp the same way | usable with one caveat: the default dock split leaves the bottom row ~174 px, so the Properties empty-state body and the Performance table clip until the splitter is dragged or a dock is closed. The mixer and master now switch to a compact strip (`ChannelStrip.compactStrip`, `MixerPanel.shortPanel`) so the fader, dB and M/S/MON stay reachable. |
+| 4K at 100 % | not measurable here (no 4K panel on this machine) | — | owner |
+
+The 125 %/150 % rows are produced by lowering the window minimum to 720×480 and resizing, which is
+exactly what `main.cpp` does on a screen whose work area is smaller than 1100×700; the numbers above
+are the real rendered sizes (`captureRoot` logs `QSize`).
+
+### B. Focus-order map (measured, Graphite, verify fixture)
+
+Order is Qt's Tab chain: the same order a screen reader and a keyboard user get. "Rail" is the 28 px
+`⋯` menu every dock carries; it is the keyboard path to Float/Close because KDDW's title-bar buttons
+are still mouse-only (KI-26).
+
+| # | Stop | Role | Announced as |
+|---|---|---|---|
+| 0-3 | toast close, theme Graphite / Studio Glass / Broadcast | Button, PageTab ×3 | "Dismiss notification", "Graphite theme" … |
+| 4-7 | View, Layout, Record, Stream | Button | "View", "Layout", "● Record", "Stream" |
+| 8-10 | Preview rail ⋯, overlay combo, Popup (verify fixtures) | Button, ComboBox | "Panel menu", "Overlay: take 01" |
+| 11-14 | Scenes rail + − ✎ ⋯, Scenes list | Button ×4, List | "Add scene", "Rename scene", "Panel menu", "Scenes, 1 items" |
+| 15-19 | Sources rail, Sources list | Button ×4, List | "Add source", "Remove source", "Sources, 1 items" |
+| 20-26 | Preview rail, Outputs pane, four output cards | Button, Pane, Button | "Outputs", "Start", "Session" |
+| 27-29 | Properties / VST3 / Filters dock tabs | PageTab | tab titles |
+| 30-33 | Properties rail, Add source, mixer rail, Devices | Button | "Add source", "Audio devices" |
+| 34-47 | per channel: fader, M, S, MON; then master fader | Slider, Button ×3 | "Desktop Audio volume", "Mute Desktop Audio", "Solo …", "Monitor …" |
+
+Then the Stats/Performance tabs, Link, soundboard pads, filters and the status bar's Diagnostics
+button. Hidden docks are skipped (they are not in the chain), so the order follows the layout, not
+the manifest.
+
+### C. Contrast table (WCAG 2.1, measured from the live tokens)
+
+AA body text = 4.5:1. Every pair below that renders text passes in all three themes. `faint` was
+raised (`#7b8798` / `#96849f` / `#8a8a95`) and Graphite `muted` to `#8f99ab` in Phase 1/3 so the
+selection and hover fills clear AA too; `accentSoft` is composited at 20 % over the panel, and Glass
+is measured over its brightest blob (`#8b5cf6` at 77/255) under the 88 % film — the worst case on
+screen.
+
+| pair | Graphite | Studio Glass | Broadcast |
+|---|---|---|---|
+| `text` on `panel` | 15.85 | 15.12 | 18.40 |
+| `text` on `surface` | 14.25 | 13.68 | 16.61 |
+| `text` on `hover` | 11.30 | 10.81 | 13.15 |
+| `muted` on `panel` | 6.48 | 7.81 | 6.76 |
+| `muted` on `surface` | 5.83 | 7.06 | 6.11 |
+| `muted` on `hover` | 4.62 | 5.58 | 4.83 |
+| `muted` on a selected row | 4.60 | 5.85 | 5.44 |
+| `faint` on `panel` | 5.11 | 5.07 | 5.39 |
+| `faint` on `surface` | 4.59 | 4.59 | 4.87 |
+| `faint` on `bg` | 5.46 | 5.95 | 5.80 |
+| `faint` on `modal` | 5.11 | 5.00 | 5.39 |
+| `accent` on `panel` | 7.61 | 6.61 | 5.19 |
+| `accent` on `surface` | 6.84 | 5.98 | 4.68 |
+| `accentInk` on `accent` | 7.78 | 7.13 | 5.67 |
+| `text` on a selected row | 11.25 | 11.33 | 14.80 |
+| `warn` on `panel` | 11.00 | 10.32 | 10.88 |
+| `ok` on `panel` | 8.77 | 8.23 | 8.67 |
+| `live` on `panel` | 4.76 | 4.46 | 4.70 |
+| `dangerInk` on `rec` | 5.15 | 5.15 | 5.15 |
+
+Three pairs are reported but not gated, because no renderer paints text in them: `muted` on the
+pressed fill (labels go to `text` while the button is down), `muted` on `accentSoft` over a *surface*
+(highlighted rows — menu, picker — use the highlight text colour), and `live` on `panel` (the tally
+colour is a 4-6 px dot and a 18 % pill fill; 4.46:1 clears the 3:1 UI-component bar). The `LIVE`
+pill's 9 px label is `text`, not `live`: red on the 18 % red fill was 3.67:1 in Glass.
+
+### D. The owner's 15 minutes (real hardware, real screen reader)
+
+Run against the packaged build. Record pass/fail per row; a skip is not a pass.
+
+| # | Step | Pass looks like |
+|---|---|---|
+| 1 | Start NVDA. Tab from the toolbar through the window without touching the mouse | every stop is announced with a name and a role ("Graphite theme, tab, selected"; "Scenes, 1 items, list"). No "button" with no name. |
+| 2 | In Scenes, press ↓/↑ then Enter, then Del on a scratch scene | selection follows the arrows and is announced; Enter renames; Del removes; focus stays in the list |
+| 3 | In Sources, press Space on a row | visibility toggles and the row reads "hidden"/"visible" |
+| 4 | Open Settings with the keyboard (View → Settings), Tab 40 times | NVDA announces the dialog title once; focus never leaves the dialog; the rail reads "General, tab, selected" |
+| 5 | In Settings, Page Down twice, Page Up twice | the pane scrolls and NVDA keeps reading the focused control |
+| 6 | Press Escape in Settings, Rename, Pre-flight, Diagnostics, Import from OBS, Setup | each dialog closes and focus is back on the control that opened it |
+| 7 | Mixer: Tab to a fader, arrow it | NVDA reads "<channel> volume, slider" and the dB value with its unit |
+| 8 | Set Windows to 125 % on a 1366×768 panel (or emulate: 1092×614 window), restart | window fits the work area, no clipped status bar, every dialog footer is on screen, Settings scrolls |
+| 9 | Set 150 % (911×512), restart, open the mixer | faders and M/S/MON visible; drag the bottom splitter up if the Properties empty state is cut (known, measured) |
+| 10 | Windows Settings → Accessibility → Contrast themes → any theme, restart | the shell still renders (KDDW chrome follows the system palette; QML panels keep the Ferrous palette). Note anything unreadable. |
+| 11 | Windows Settings → Accessibility → Visual effects → Animation effects **off**, restart | log line `os animations: off | reduce motion: on`; no colour fades, no spinners (the busy label remains) |
+| 12 | Two monitors at different DPI, drag the window across with the Browser dock open | no crash; the page re-sizes within one frame; record any 1 px seam (KI-21) |
+
+### E. What this pass could not test here
+
+- **NVDA / Narrator.** Everything above is the QML side of the contract plus the Qt accessible tree
+  read through `QAccessible`; no screen reader was attached. Rows 1-7 are the owner's run.
+- **Mixed DPI across two monitors** (KI-21, KI-26) and **4K at 100 %**: this machine is 2560×1392
+  at 100 %.
+- **Windows high-contrast themes** over the QML panels: the shell keeps its own palette by design
+  (`Theme.highContrast` is a flag, not a system binding); row 10 is where that decision is checked.
+- **Reduced motion across every animation**: `Theme.animMs` is gated and the four literal-duration
+  animations (spinner, progress shine, pad ripple, pad scale) are gated, but only the OS-off path
+  was observed in the log, not each animation frame by frame.
+- **Touch / pen hit targets**: the 24 px rule is enforced by review (every interactive control is
+  ≥24 px in at least one dimension; the mixer keys are exactly 24), not by a pointer-injection test.
+
 ## Manual fallback
 
 The pointer phases need a person at the PC when automation cannot run (headless/remote session, UIPI/elevation mismatch, a locked desktop, or no app log). `-Manual` and the script's failure path print the full procedure, including:

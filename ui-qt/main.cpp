@@ -1,4 +1,5 @@
 #include "docklayoutcontroller.h"
+#include "a11yprobe.h"
 #include "autotunebridge.h"
 #include "configbridge.h"
 #include "controlsbridge.h"
@@ -51,6 +52,7 @@
 #include <QTimer>
 
 #include <objbase.h>
+#include <windows.h>
 
 namespace {
 
@@ -96,6 +98,19 @@ QString monoFamily()
     if (installed.contains(QStringLiteral("Consolas"), Qt::CaseInsensitive))
         return QStringLiteral("Consolas");
     return QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+}
+
+// Windows' "Show animations in Windows" switch (Settings > Accessibility >
+// Visual effects). Qt does not expose it, so the shell reads it once and hands
+// it to Theme.reduceMotion, which zeroes Theme.animMs. A 0 ms Behavior still
+// applies its final value, so nothing changes geometry — it only stops the
+// colour/motion transitions the accessibility pass is required to honour.
+bool osAnimationsEnabled()
+{
+    BOOL enabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0))
+        return enabled != FALSE;
+    return true;
 }
 
 } // namespace
@@ -320,6 +335,10 @@ int main(int argc, char *argv[])
     // Declared before the QML engine so it outlives QML teardown; the gateway
     // pointer is attached after the engine exists.
     DockLayoutController dockLayout;
+
+    // Accessibility evidence: Tab-order / accessible-name walk and real key
+    // delivery. Registered as `a11yProbe`; unused unless QML --verify calls it.
+    A11yProbe probe;
 
     // The Custom/Browser dock is lazy: attach() only records the placeholder;
     // WebView2 is created the first time the dock becomes visible. Evidence
@@ -615,6 +634,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("previewBridge"), &preview);
     qml.rootContext()->setContextProperty(QStringLiteral("sharedPreview"), &sharedPreview);
     qml.rootContext()->setContextProperty(QStringLiteral("dockLayout"), &dockLayout);
+    qml.rootContext()->setContextProperty(QStringLiteral("a11yProbe"), &probe);
     qml.rootContext()->setContextProperty(QStringLiteral("browserBridge"), &browser);
     qml.rootContext()->setContextProperty(QStringLiteral("soundboardStore"), &soundboard);
     qml.rootContext()->setContextProperty(QStringLiteral("tiktokBridge"), &tiktok);
@@ -636,6 +656,13 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("verifyBadMode"), verifyBadMode);
     qml.rootContext()->setContextProperty(QStringLiteral("benchMode"), benchMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyDir"), verifyDir);
+    // Accessibility pass: Windows' animation switch, read once and consumed by
+    // Theme.reduceMotion (a 0 ms transition still applies its final value).
+    const bool animationsEnabled = osAnimationsEnabled();
+    qml.rootContext()->setContextProperty(QStringLiteral("systemReduceMotion"),
+                                          !animationsEnabled);
+    qInfo().noquote() << "os animations:" << (animationsEnabled ? "on" : "off")
+                      << "| reduce motion:" << (!animationsEnabled ? "on" : "off");
 
     qml.loadFromModule(QStringLiteral("FerrousShell"), QStringLiteral("Main"));
     if (qml.rootObjects().isEmpty()) {
@@ -644,6 +671,9 @@ int main(int argc, char *argv[])
     }
 
     if (auto *window = qobject_cast<QQuickWindow *>(qml.rootObjects().constFirst())) {
+        // Keyboard / screen-reader evidence: the probe walks the real Tab chain
+        // and sends real key events (docs/VALIDATION.md checklist).
+        probe.setWindow(window);
         // Fit the default window to the screen's available logical area. A
         // 1366x768 panel at 125 % is 1092x614 logical px; the old fixed
         // 1440x860 window put the status bar and the bottom splitter off-screen.

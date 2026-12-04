@@ -418,9 +418,13 @@ Popup {
                         width: parent.width
                         text: modelData.section === true ? ""
                               : (modelData.detail !== undefined ? String(modelData.detail) : "")
-                        color: Theme.faint
+                        // Highlighted row: the platform rule — the whole row goes
+                        // to the highlight text colour (muted on accentSoft over
+                        // a surface is 4.04:1 in Graphite).
+                        color: (ListView.isCurrentItem || pickHover.hovered)
+                               ? Theme.text : Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideRight
                     }
                 }

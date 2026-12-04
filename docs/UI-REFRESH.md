@@ -1145,4 +1145,70 @@ the same 22 px/96 px grid.
   app did write its usual verify profile/config under `D:\Kelbo\profile` and `D:\Kelbo\config`,
   which is outside the tree.
 
+---
+
+## 11. Phase 3 implementation status (accessibility and DPI, 2026-12-04)
+
+Scope: `ui-qt/**` and docs. `crates/**`, `app/`, `tools/**` and `installer/**` were not touched.
+The lane branch is `feat/a11y-dpi` on top of `ba002b9`; `Main.qml` gained **one** contiguous block
+(verify cases 330-348, inserted immediately before the existing `case 311:` quit case) and nothing
+else outside the task's own components.
+
+### 11.1 New measurement tools (so the claims are checkable, not reasoned)
+
+- **`ui-qt/a11yprobe.{h,cpp}`** (registered as the `a11yProbe` context property). Two things QML
+  cannot ask: `focusOrder()` walks `QQuickItem::nextItemInFocusChain()` — the chain Tab uses — and
+  reports each stop's `QAccessible` role and name (the object NVDA would see); `sendKey()` /
+  `sendTab()` / `sendEscape()` / `sendReturn()` / `sendPageDown()` post real `QKeyEvent`s to the root
+  window so Escape, Return and Page Down travel the shipping path (`QQuickWindow` → active focus item
+  → popup/control) instead of calling a handler directly. `unnamedStops()` is the accessible-name
+  audit: an empty name is exactly what NVDA announces as a bare "button".
+- **`docklayoutcontroller.cpp`**: `clampFloatingToScreens()` + `floatingBoundsReport()`. A layout
+  saved on a bigger monitor used to restore a floating dock partly or wholly off the work area; the
+  clamp runs after a successful restore and after `floatPanel()`, shrinks a rect that is larger than
+  the screen and moves it inside with an 8 px margin.
+- **Reduced motion from the OS**: `main.cpp` reads `SPI_GETCLIENTAREAANIMATION` once and seeds
+  `Theme.reduceMotion`; `Theme.animMs` is 0 when it is on, and the four literal-duration animations
+  (empty-state spinner, setup progress shine, soundboard ripple and scale) are gated. A 0 ms
+  `Behavior` still applies its final value, so no geometry changes.
+
+### 11.2 Landed
+
+| Item | What changed |
+|---|---|
+| Focus order | Every dock panel's scroll area is its own Tab stop (`activeFocusOnTab`) with a name, and moves its own flickable on Page Up/Down/Home/End (Qt does not scroll a wrapped form from the keyboard — measured: the flickable held focus and Page Down left `contentY` at 0). Toolbar → docks (Scenes, Sources, Preview, Controls, Properties tabs, Mixer, Stats, Link, …) → status bar is the chain; no panel claims focus at construction. |
+| Focus rings | Already on `FerrousButton` from Phase 1; now also on `FerrousField`, `FerrousCombo`, `FerrousCheck`, row delegates and the mixer fader. Proved 2 px in all three themes with a screenshot each. |
+| Dialogs | `FerrousDialog`'s content carries `Accessible.role: Dialog` + the title + "Press Escape to close, Return to accept". Escape closes all seven dialogs (policy audited, then a real Escape key each); Return accepts (rename with the same name, so the collection is unchanged). 40 Tabs with Settings modal stay inside it. |
+| Accessible names | Icon buttons and rails already had them; this pass added the preview stage (`Graphic`, "Program preview", live/fps/scene in the description), the status bar (`StatusBar` + a spoken product line), the status fps ("Preview 60 frames per second"), the preview footer ("Output resolution 1920 by 1080", "Target 60 frames per second", "Compositor … fps"), every mixer channel (grouping + muted/solo/volume dB/integrated LUFS/peak bucket), both meters, every fader (master, per channel, transform, VST3 param), the `SettingsDragSpin` value, the Settings search/port/password/preset fields, Controls' server/key fields, the filter-chain move/remove buttons and the schema-default reset. **Measured: 140 Tab stops, 0 unnamed.** |
+| Units | dB, LUFS, fps, px/% now travel in `Accessible.description`/`name` for the controls that show only a number. |
+| 24 px hit targets | Status bar Re-scan/Diagnostics, mixer Refresh/System default, Stats All/None, filter move/remove/reset, mixer M/S/MON keys, transform and VST3 sliders. The only sub-24 dimension left is inside `SourceRow`/`SceneRow` chips, which are not interactive. |
+| Small screens | 125 % on 1366×768 (1092×614): the whole shell fits and Settings/Pre-flight fit and scroll. 150 % (911×512): the window and every dialog fit; the mixer and master switch to a compact strip (loudness block hidden) so label/fader/dB/M-S-MON stay reachable. The Properties empty-state body and the Performance table still clip at the default split until the splitter is dragged — measured, recorded in `VALIDATION.md` §A and KI-26. |
+| Floating docks | `clampFloatingToScreens()` after restore and float; evidence: a 3000×2000 float request grows to 2580×1460 *outside*, one clamp brings it to 2544×1376+8+8 *inside*. |
+| Contrast | Graphite `muted` `#8b95a7 → #8f99ab` (was 4.38 on a selected row, 4.39 on hover; now 4.60 / 4.62). `RESTART`/`KEY` badges and the hotkey "listening" field print `text` instead of accent-on-accentSoft (Glass 4.21 / Broadcast 3.76). The `LIVE` pill's 9 px label is `text` with the red dot and 18 % fill carrying the tally (red on red was 3.67). Selected/hover rows in the menu and pickers use the highlight text colour (muted on `accentSoft` over a surface was 4.04). 87 required pairs, 0 below 4.5. |
+| Integer sizes | 0 literal fractional `font.pixelSize` (lint), and the 8 px badges that were left (`SourceRow` kind/state, `AddSourceMenu` state, `SourceEditor` TEST) are `fontMicro` 9. |
+
+### 11.3 Verify cases and evidence
+
+Cases 330-348 (`--verify`; on this lane run them with `--verify --verify-from 330` — the block sits
+immediately before the single `Qt.quit()` case, which is still case 311 here, and the last case jumps
+back to it so the run exits through that one quit. In the merged tree the block follows the OBS plugin
+UI cases and the merger should repoint that jump at their quit case). New screenshots:
+`340/341/342-a11y-focus-ring-{graphite,glass,broadcast}.png`,
+`343-a11y-125pct-1366x768.png`, `344-a11y-settings-125pct.png`,
+`345-a11y-preflight-125pct.png`, `346-a11y-150pct-1366x768.png`, `347-a11y-restored.png`.
+
+Measured lines from the run (`[verify] a11y ...`): contrast pairs 87 / below 4.5 **0**; focus chain
+**140 stops, 0 unnamed**; tab walk 15/15 named; ring width **2 px** in all three themes; all seven
+Escape policies true and all seven dialogs closed by a real Escape; Return closed Rename with the
+scene unchanged; focus trap **0 of 40** outside; Page Down/Up `contentY 0 → 136 → 0`; 125 % Settings
+760×566 and Pre-flight 900×566 inside 1092×614; 150 % window 911×512; float grown outside → clamped
+inside; `--verify` exit 0 with zero QML warnings and the fractional-pixel lint at 0.
+
+### 11.4 Not done / needs the owner
+
+NVDA itself, mixed DPI across two monitors, a 4K panel at 100 % and Windows high-contrast themes
+cannot be exercised here; the 12-step owner checklist is `docs/VALIDATION.md` §D. KDDW's title-bar
+buttons remain mouse-only (Ctrl+W/Ctrl+Shift+W and the rail `⋯` are the keyboard path) — unchanged
+from Phase 1 and still KI-26.
+
 

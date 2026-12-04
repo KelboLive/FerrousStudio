@@ -331,19 +331,23 @@ Popup {
 
                         Text {
                             text: !modelData.section ? String(modelData.state) : ""
-                            color: modelData.enabled === false ? Theme.warn
-                                   : (modelData.pick ? Theme.accent : Theme.faint)
+                            color: modelData.enabled === false
+                                   ? Theme.warn
+                                   : ((ListView.isCurrentItem || menuHover.hovered)
+                                      ? Theme.text
+                                      : (modelData.pick ? Theme.accent : Theme.faint))
                             font.family: Theme.monoFont
-                            font.pixelSize: 8
+                            font.pixelSize: Theme.fontMicro
                         }
                     }
 
                     Text {
                         width: parent.width
                         text: !modelData.section ? String(modelData.help) : ""
-                        color: Theme.faint
+                        color: (ListView.isCurrentItem || menuHover.hovered)
+                               ? Theme.text : Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideRight
                     }
                 }

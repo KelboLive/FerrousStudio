@@ -99,7 +99,14 @@ Item {
         Slider {
             id: slider
             Layout.fillWidth: true
-            implicitHeight: 20
+            // 24 px hit target for a 6 px track: the handle can be grabbed in
+            // the whole row height, not just on the 10 px puck.
+            implicitHeight: Theme.controlSm
+            Accessible.role: Accessible.Slider
+            Accessible.name: root.label
+            // Value with its unit/suffix ("1280 px", "100 %"); updated from the
+            // same binding the chip shows so it never freezes.
+            Accessible.description: root.display(root.value)
             from: root.from
             to: root.to
             stepSize: root.step

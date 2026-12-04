@@ -406,11 +406,16 @@ Rectangle {
 
                                 Slider {
                                     Layout.fillWidth: true
-                                    implicitHeight: 18
+                                    implicitHeight: Theme.controlSm
                                     from: 0
                                     to: 1
                                     value: paramRow.value
                                     stepSize: paramRow.stepSize
+                                    Accessible.role: Accessible.Slider
+                                    Accessible.name: paramRow.paramName
+                                    Accessible.description: root.formatValue(paramRow)
+                                                            + (paramRow.units !== ""
+                                                               ? " " + paramRow.units : "")
                                     snapMode: paramRow.steps > 0 ? Slider.SnapAlways
                                                                  : Slider.NoSnap
                                     enabled: !paramRow.readOnly

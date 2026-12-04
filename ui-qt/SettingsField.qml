@@ -39,6 +39,15 @@ Item {
     readonly property var options: field.options !== undefined ? field.options : []
     readonly property bool hasOptions: options !== undefined && options.length > 0
     readonly property bool isEmpty: field === undefined || Object.keys(field).length === 0
+    // The visible label is a sibling Text, and Qt Quick has no labelFor, so the
+    // control itself carries the name a screen reader reads.
+    readonly property string accessibleFieldName: {
+        if (field === undefined || field === null)
+            return path
+        if (field.label !== undefined && String(field.label) !== "")
+            return String(field.label)
+        return String(path)
+    }
 
     implicitHeight: isEmpty ? 0 : content.implicitHeight
     height: implicitHeight
@@ -347,7 +356,9 @@ Item {
                 Text {
                     anchors.centerIn: parent
                     text: qsTr("RESTART")
-                    color: Theme.accent
+                    // Accent on accentSoft is 4.95 (Glass panel) / 4.17
+                    // (Broadcast); text is 11.3+. The fill still marks it.
+                    color: Theme.text
                     font.family: Theme.monoFont
                     font.pixelSize: Theme.fontMicro
                     font.letterSpacing: 0.5
@@ -360,6 +371,7 @@ Item {
                 visible: root.field.kind === "bool"
                 Layout.fillWidth: true
                 text: checked ? qsTr("On") : qsTr("Off")
+                Accessible.name: root.accessibleFieldName
                 enabled: !root.loading
                 onToggled: root.writeValue(checked)
             }
@@ -371,6 +383,7 @@ Item {
                 Layout.preferredWidth: 172
                 implicitHeight: Theme.controlMd
                 unit: root.unit
+                accessibleName: root.accessibleFieldName
                 onCommitted: function (value) { root.writeValue(value) }
             }
 
@@ -385,6 +398,7 @@ Item {
                     Layout.fillWidth: true
                     echoMode: root.isSecret ? TextInput.Password : TextInput.Normal
                     placeholderText: root.isSecret ? qsTr("Secret value") : ""
+                    Accessible.name: root.accessibleFieldName
                     onEditingFinished: {
                         if (!root.loading)
                             root.writeValue(text)
@@ -410,7 +424,7 @@ Item {
                     Text {
                         anchors.centerIn: parent
                         text: qsTr("KEY")
-                        color: Theme.accent
+                        color: Theme.text
                         font.family: Theme.monoFont
                         font.pixelSize: Theme.fontMicro
                     }
@@ -422,6 +436,7 @@ Item {
                 id: enumCombo
                 visible: root.field.kind === "enum" && root.hasOptions
                 Layout.fillWidth: true
+                Accessible.name: root.accessibleFieldName
                 model: {
                     var names = []
                     for (var i = 0; i < root.options.length; ++i)
@@ -444,6 +459,7 @@ Item {
                 Layout.fillWidth: true
                 editable: true
                 model: [""]
+                Accessible.name: root.accessibleFieldName
                 onAccepted: {
                     if (!root.loading)
                         root.writeValue(sourceCombo.editText)
@@ -489,6 +505,7 @@ Item {
                 FerrousCheck {
                     id: sizeSwitch
                     text: qsTr("Enabled")
+                    Accessible.name: root.accessibleFieldName + qsTr(", enabled")
                     onToggled: root.commitSize()
                 }
 
@@ -497,6 +514,7 @@ Item {
                     Layout.preferredWidth: 130
                     implicitHeight: Theme.controlMd
                     visible: sizeSwitch.checked
+                    accessibleName: root.accessibleFieldName + qsTr(", width")
                     onCommitted: root.commitSize()
                 }
 
@@ -513,6 +531,7 @@ Item {
                     Layout.preferredWidth: 130
                     implicitHeight: Theme.controlMd
                     visible: sizeSwitch.checked
+                    accessibleName: root.accessibleFieldName + qsTr(", height")
                     onCommitted: root.commitSize()
                 }
             }
@@ -543,6 +562,7 @@ Item {
                 FerrousButton {
                     text: qsTr("Pick…")
                     compact: true
+                    Accessible.name: root.accessibleFieldName + qsTr(", pick colour")
                     onClicked: colorDialog.open()
                 }
 
@@ -552,6 +572,7 @@ Item {
                         root.tick
                         return root.rawValue() ? ("" + root.rawValue()) : ""
                     }
+                    Accessible.name: root.accessibleFieldName + qsTr(", hex value")
                     font.family: Theme.monoFont
                     onEditingFinished: root.writeValue(text)
                 }
@@ -595,7 +616,7 @@ Item {
                     Text {
                         anchors.centerIn: parent
                         text: "RESTART"
-                        color: Theme.accent
+                        color: Theme.text
                         font.family: Theme.monoFont
                         font.pixelSize: Theme.fontMicro
                         font.letterSpacing: 0.5

@@ -134,6 +134,10 @@ Item {
         }
 
         // LIVE is a 34x16 tally pill; otherwise the source count at meta size.
+        // The 9 px label is Theme.text, not Theme.live: red on the 18 % red
+        // fill measured 3.67:1 (Glass) / 3.97:1 (Graphite) and even on the bare
+        // panel Glass was 4.46:1. The 4 px dot and the pill tint carry the
+        // tally; the word stays legible (11.25/11.33/14.80).
         Rectangle {
             visible: row.live
             implicitWidth: 34
@@ -155,7 +159,7 @@ Item {
 
                 Text {
                     text: "LIVE"
-                    color: Theme.live
+                    color: Theme.text
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.fontMicro
                     font.weight: Font.DemiBold
@@ -166,7 +170,9 @@ Item {
         Text {
             text: row.meta
             visible: !row.live && text !== ""
-            color: Theme.faint
+            // A selected or hovered row has a lighter fill: faint is 3.6:1
+            // there, muted is 4.6:1 (Graphite). Keep faint at rest only.
+            color: (row.selected || hover.hovered) ? Theme.muted : Theme.faint
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
         }

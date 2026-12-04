@@ -18,6 +18,15 @@ Rectangle {
 
     signal diagnosticsRequested()
 
+    // One status bar for the whole window: the name is the product line, so a
+    // screen reader can ask "where am I" and get the engine state, not silence.
+    Accessible.role: Accessible.StatusBar
+    Accessible.name: (engineBridge.ready ? qsTr("Engine ready") : qsTr("No engine"))
+                     + (sharedPreview.active && sharedPreview.fps > 0.5
+                        ? qsTr(", preview %1 fps").arg(sharedPreview.fps.toFixed(0)) : "")
+                     + (engineBridge.lastError !== ""
+                        ? qsTr(", last error: %1").arg(engineBridge.lastError) : "")
+
     implicitHeight: 26
     color: Theme.chrome
 
@@ -50,6 +59,8 @@ Rectangle {
             text: engineBridge.ready ? qsTr("Engine ready")
                   : engineBridge.loaded ? qsTr("Engine starting…")
                                         : qsTr("No engine")
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
             color: engineBridge.ready ? Theme.muted : Theme.faint
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
@@ -121,7 +132,7 @@ Rectangle {
             visible: root.diagnostics
             text: qsTr("Re-scan")
             compact: true
-            implicitHeight: 20
+            implicitHeight: Theme.controlSm
             onClicked: engineBridge.probe()
         }
 
@@ -133,6 +144,12 @@ Rectangle {
                                           : qsTr("preview off"))
                   : (sharedPreview.active && sharedPreview.fps > 0.5
                      ? sharedPreview.fps.toFixed(0) + " fps" : "")
+            // "60 fps" keeps its unit; the name spells it out for NVDA.
+            Accessible.role: Accessible.StaticText
+            Accessible.name: sharedPreview.active && sharedPreview.fps > 0.5
+                             ? qsTr("Preview %1 frames per second")
+                               .arg(sharedPreview.fps.toFixed(0))
+                             : text
             color: (root.nativeFallback ? previewBridge.active : sharedPreview.active)
                    ? Theme.muted : Theme.faint
             font.family: Theme.uiFont
@@ -150,7 +167,7 @@ Rectangle {
         FerrousButton {
             iconOnly: true
             glyph: "\uE946"
-            implicitHeight: 20
+            implicitHeight: Theme.controlSm
             implicitWidth: 24
             Accessible.name: qsTr("Diagnostics")
             ToolTip.visible: diagnosticsHover.hovered

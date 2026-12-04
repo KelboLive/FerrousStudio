@@ -106,7 +106,12 @@ QtObject {
         readonly property color surface: "#191e26"
         readonly property color border: "#242b36"
         readonly property color text: "#e9edf4"
-        readonly property color muted: "#8b95a7"
+        // Raised from #8b95a7: muted captions on a selected row (accent at 20 %
+        // over panel) measured 4.38:1, and on a hovered row 4.39:1. #8f99ab is
+        // 4.60 on the selected fill, 4.62 on hover, 6.48 on panel, 5.83 on
+        // surface — the minimum change that clears AA without flattening the
+        // faint < muted < text hierarchy (faint is 5.11 on panel).
+        readonly property color muted: "#8f99ab"
         // Raised from #5d6879 (3.30 panel / 2.97 surface) so captions clear AA:
         // 5.11 on panel, 4.59 on surface, 5.46 on bg. Still below `muted`.
         readonly property color faint: "#7b8798"
@@ -380,7 +385,12 @@ QtObject {
     readonly property color hover: hoverSurface
     readonly property color pressed: pressedSurface
     readonly property bool glass: glassy
-    readonly property int animMs: 90
+    // Windows "Show animations" (seed from main.cpp's systemReduceMotion). A
+    // 0 ms Behavior/Flickable still lands on its final value, so this removes
+    // motion without changing geometry.
+    property bool reduceMotion: typeof systemReduceMotion !== "undefined"
+                                ? systemReduceMotion : false
+    readonly property int animMs: reduceMotion ? 0 : 90
     readonly property color meter: "#46c97a"
     readonly property color meterHot: "#f2c04a"
     readonly property color meterPeak: "#e5484d"

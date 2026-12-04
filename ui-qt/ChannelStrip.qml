@@ -51,6 +51,28 @@ Item {
     implicitHeight: 118
     clip: true
 
+    // A short dock (150 % on a 1366x768 panel, or a splitter dragged up) keeps
+    // the controls that must stay reachable — label, fader, dB value, M/S/MON —
+    // and drops the loudness readout + bar instead of clipping them.
+    readonly property bool compactStrip: height < 150
+
+    // Screen-reader shape: one grouping per channel with the state a listener
+    // needs, in the order they need it. The live peak is reported as a bucket,
+    // not a number: the meter updates at the snapshot rate and a 30 Hz name
+    // change floods NVDA. The fader (below) carries the numeric value with its
+    // dB unit, and the loudness text carries LUFS.
+    Accessible.role: Accessible.Grouping
+    Accessible.name: root.label + qsTr(" channel")
+    Accessible.description: (root.muted ? qsTr("muted. ") : "")
+                            + (root.solo ? qsTr("soloed. ") : "")
+                            + (root.silencedBySolo ? qsTr("silenced by solo. ") : "")
+                            + qsTr("Volume %1 dB. ").arg(root.volumeDb.toFixed(1))
+                            + qsTr("Integrated %1. ").arg(root.integratedText)
+                            + qsTr("Peak %1. ").arg(root.peak > 0.92 ? qsTr("hot")
+                                   : root.peak > 0.5 ? qsTr("nominal")
+                                   : root.peak > 0.02 ? qsTr("low") : qsTr("silent"))
+
+
     // Solo does not touch the fader or mute: it only silences every channel
     // that is not soloed. 0.75 keeps the still-clickable keys readable
     // (0.52 measured 1.75:1 in Graphite, A11Y-AUDIT §4.6).
@@ -182,6 +204,11 @@ Item {
                 Layout.fillHeight: true
                 Layout.preferredWidth: 10
 
+                // A level meter is a value, not a shape: the role and the
+                // bucketed description come from the channel group above.
+                Accessible.role: Accessible.ProgressBar
+                Accessible.name: root.label + qsTr(" level meter")
+
                 // Meter well.
                 Rectangle {
                     anchors.left: parent.left
@@ -234,6 +261,9 @@ Item {
         Text {
             Layout.alignment: Qt.AlignHCenter
             text: root.muted ? qsTr("muted") : root.volumeDb.toFixed(1) + " dB"
+            // Announced with its unit; the text itself already carries "dB".
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
             color: root.muted ? Theme.warn
                    : hover.hovered ? Theme.text : Theme.faint
             font.family: Theme.monoFont
@@ -244,7 +274,12 @@ Item {
 
         Text {
             Layout.alignment: Qt.AlignHCenter
+            visible: !root.compactStrip
             text: "I " + root.integratedText
+            // The visible line is abbreviated ("I -23.0"); the name spells the
+            // unit so a screen reader never reads a bare number.
+            Accessible.role: Accessible.StaticText
+            Accessible.name: qsTr("Integrated loudness %1").arg(root.integratedText)
             // A silent track (valid bit clear) or a reading older than 5 s is
             // the dim -70.0 floor, never -inf.
             color: root.integratedValid ? Theme.muted : Theme.faint
@@ -267,6 +302,7 @@ Item {
         // reading -inf.
         Rectangle {
             Layout.alignment: Qt.AlignHCenter
+            visible: !root.compactStrip
             Layout.preferredWidth: 56
             Layout.preferredHeight: 4
             radius: 2
@@ -281,8 +317,9 @@ Item {
             }
         }
 
-        // M/S/MON: 22 px high, 24 + 24 + 40 + 2 x 2 px = 92 px exactly, so MON
-        // never elides inside the 92 px strip (C09).
+        // M/S/MON: 24 px high (the 24 px minimum hit target), 24 + 24 + 40 +
+        // 2 x 2 px = 92 px exactly, so MON never elides inside the 92 px strip
+        // (C09). The extra 2 px come out of the fader, which fills height.
         RowLayout {
             Layout.alignment: Qt.AlignHCenter
             spacing: Theme.space1
@@ -291,7 +328,7 @@ Item {
                 text: "M"
                 compact: true
                 implicitWidth: 24
-                implicitHeight: 22
+                implicitHeight: Theme.controlSm
                 leftPadding: Theme.space1
                 rightPadding: Theme.space1
                 checkable: false
@@ -309,7 +346,7 @@ Item {
                 text: "S"
                 compact: true
                 implicitWidth: 24
-                implicitHeight: 22
+                implicitHeight: Theme.controlSm
                 leftPadding: Theme.space1
                 rightPadding: Theme.space1
                 selected: root.solo
@@ -330,7 +367,7 @@ Item {
                 text: "MON"
                 compact: true
                 implicitWidth: 40
-                implicitHeight: 22
+                implicitHeight: Theme.controlSm
                 leftPadding: Theme.space1
                 rightPadding: Theme.space1
                 selected: root.monitor !== 0

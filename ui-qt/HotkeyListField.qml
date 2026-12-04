@@ -386,7 +386,7 @@ Column {
                               : (root.keysFor(card.index) !== ""
                                  ? root.keysFor(card.index)
                                  : "No chord — press Record, then the keys.")
-                        color: card.listening ? Theme.accent
+                        color: card.listening ? Theme.text
                                               : (root.keysFor(card.index) !== "" ? Theme.text
                                                                                  : Theme.faint)
                         font.family: Theme.monoFont

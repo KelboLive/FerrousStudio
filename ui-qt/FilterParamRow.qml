@@ -157,9 +157,10 @@ Item {
                 visible: root.differs()
                 text: "↺"
                 compact: true
-                implicitWidth: 20
-                implicitHeight: 16
+                implicitWidth: 24
+                implicitHeight: Theme.controlSm
                 font.pixelSize: Theme.fontMicro
+                Accessible.name: qsTr("Reset to the schema default")
                 onClicked: {
                     if (!root.loading)
                         root.edited(root.paramId, root.defaultNow())
@@ -248,7 +249,7 @@ Item {
             id: boolCheck
             visible: root.kind === "bool"
             Layout.fillWidth: true
-            implicitHeight: 22
+            implicitHeight: Theme.controlSm
             text: checked ? "On" : "Off"
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta

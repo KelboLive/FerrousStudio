@@ -22,6 +22,11 @@ Item {
     // `committed` when the drag ends. Needed where a commit rebuilds the row
     // (the Filters panel), so a live rebuild cannot cancel the drag.
     property bool commitOnRelease: false
+    // Accessible name for the editable value (the visible label is a sibling
+    // Text, which Qt does not associate). Set by every call site.
+    property string accessibleName: ""
+    // Spoken value with its unit: "60 fps", "-6.0 dB". The unit is optional.
+    property string accessibleValue: textFor(value) + (unit !== "" ? " " + unit : "")
 
     signal committed(real value)
 
@@ -166,6 +171,8 @@ Item {
             rightPadding: 4
             topPadding: 0
             bottomPadding: 0
+            Accessible.name: root.accessibleName
+            Accessible.description: root.accessibleValue
             background: Rectangle { color: "transparent" }
 
             validator: DoubleValidator {

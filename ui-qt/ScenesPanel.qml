@@ -24,6 +24,9 @@ Rectangle {
     // keyNavigationEnabled below). The alias is also read by the --verify a11y
     // cases, which check visualFocus/currentIndex through the same object.
     property alias listView: scenes
+    // --verify (a11y): the rename dialog is owned here, so the Escape/Return
+    // cases drive it through this alias instead of reaching into the file.
+    readonly property alias renameDialogRef: renameDialog
 
     signal sceneActivated(string name)
 

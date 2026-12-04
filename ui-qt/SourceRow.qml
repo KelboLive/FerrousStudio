@@ -159,7 +159,7 @@ Item {
         Rectangle {
             visible: row.kindLabel !== "" && row.kindLabel !== row.label
             implicitWidth: kindText.implicitWidth + Theme.space3
-            implicitHeight: 16
+            implicitHeight: 18
             radius: Theme.radiusBadge
             color: Theme.surface
             border.width: Theme.borderWidth
@@ -169,7 +169,9 @@ Item {
                 id: kindText
                 anchors.centerIn: parent
                 text: row.kindLabel
-                color: Theme.faint
+                // Was 8 px faint: below the 9 px floor and 4.59:1 on surface.
+                // fontMicro at `muted` is 5.83:1.
+                color: Theme.muted
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
@@ -180,7 +182,7 @@ Item {
         Rectangle {
             visible: row.stateText !== ""
             implicitWidth: stateLabel.implicitWidth + 8
-            height: 14
+            height: 16
             radius: Theme.radiusSm
             color: Theme.surface
             border.width: 1
@@ -192,9 +194,9 @@ Item {
                 anchors.centerIn: parent
                 text: row.stateText
                 color: row.stateTone === "synthetic" ? Theme.accent
-                       : (row.stateTone === "error" ? Theme.warn : Theme.faint)
+                       : (row.stateTone === "error" ? Theme.warn : Theme.muted)
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.fontMicro
             }
 
             ToolTip.visible: stateHover.hovered && row.stateDetail !== ""

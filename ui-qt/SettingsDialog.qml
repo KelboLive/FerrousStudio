@@ -111,6 +111,23 @@ FerrousDialog {
         return railRepeater.count + 1
     }
 
+    // --verify (a11y): Page Up/Down evidence. The pane is its own Tab stop and
+    // moves its own flickable, so focusing it and sending Page Down must scroll.
+    function focusContentScroll() {
+        contentScroll.forceActiveFocus(Qt.TabFocusReason)
+        return contentScroll.activeFocus
+    }
+
+    function contentScrollY() {
+        return contentScroll.contentItem ? contentScroll.contentItem.contentY : -1
+    }
+
+    function contentScrollFits() {
+        if (!contentScroll.contentItem)
+            return false
+        return contentScroll.contentItem.contentHeight <= contentScroll.height + 1
+    }
+
     function tabForId(id) {
         for (var i = 0; i < configBridge.tabs.length; ++i) {
             if (configBridge.tabs[i].id === id)
@@ -445,7 +462,8 @@ FerrousDialog {
                     id: searchField
                     Layout.fillWidth: true
                     implicitHeight: Theme.controlMd
-                    placeholderText: qsTr("Search every tab — label, help, keywords or path")
+                    placeholderText: qsTr("Search every tab - label, help, keywords or path")
+                    Accessible.name: qsTr("Search settings")
                     font.pixelSize: Theme.fontBody
                     onTextChanged: {
                         if (configBridge.searchQuery !== text)
@@ -638,6 +656,31 @@ FerrousDialog {
 
                 // Tab content or cross-tab search results.
                 ScrollView {
+                    // Page Up/Down and Home/End belong to the scroll area, not to a
+                    // focused child: the pane is its own Tab stop and moves its own flickable
+                    // (measured: with the flickable focused, Page Down left contentY at 0).
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Pane
+                    Accessible.name: qsTr("Settings content")
+                    Keys.onPressed: function (event) {
+                        if (!contentItem)
+                            return
+                        const page = Math.max(40, height * 0.9)
+                        const maxY = Math.max(0, contentItem.contentHeight - contentItem.height)
+                        if (event.key === Qt.Key_PageDown) {
+                            contentItem.contentY = Math.min(maxY, contentItem.contentY + page)
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_PageUp) {
+                            contentItem.contentY = Math.max(0, contentItem.contentY - page)
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_Home) {
+                            contentItem.contentY = 0
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_End) {
+                            contentItem.contentY = maxY
+                            event.accepted = true
+                        }
+                    }
                     id: contentScroll
                     Layout.fillWidth: true
                     Layout.fillHeight: true
@@ -1007,6 +1050,8 @@ FerrousDialog {
                                         width: 96
                                         text: remoteBridge.port
                                         enabled: remoteBridge.available
+                                        Accessible.name: qsTr("Remote control port")
+                                        Accessible.description: qsTr("1024 to 65535. 4455 is the OBS default.")
                                         validator: IntValidator { bottom: 1024; top: 65535 }
                                         font.family: Theme.monoFont
                                         horizontalAlignment: Text.AlignRight
@@ -1063,6 +1108,8 @@ FerrousDialog {
                                         width: 210
                                         echoMode: TextInput.Password
                                         enabled: remoteBridge.available
+                                        Accessible.name: qsTr("Remote control password")
+                                        Accessible.description: qsTr("Leave empty to keep the stored password")
                                         placeholderText: remoteBridge.hasPassword
                                                          ? qsTr("set — type to replace")
                                                          : qsTr("no password")
@@ -1739,6 +1786,7 @@ FerrousDialog {
             FerrousField {
                 id: presetNameField
                 width: parent.width
+                Accessible.name: qsTr("Preset name")
                 onTextChanged: settingsDialog.presetName = text
                 onAccepted: saveAsPopup.saveCurrent()
             }

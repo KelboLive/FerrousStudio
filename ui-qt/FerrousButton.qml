@@ -63,7 +63,10 @@ Button {
                 return Theme.accentInk;
             if (control.selected || control.checked)
                 return Theme.text;
-            return hover.hovered ? Theme.text : Theme.muted;
+            // `down` keeps the label at full contrast even if the pointer left
+            // the control mid-press: muted on the pressed fill measured 3.77:1
+            // (Graphite) / 3.95:1 (Broadcast).
+            return (hover.hovered || control.down) ? Theme.text : Theme.muted;
         }
         Behavior on color { ColorAnimation { duration: Theme.animMs } }
     }

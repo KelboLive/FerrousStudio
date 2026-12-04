@@ -26,6 +26,10 @@ Rectangle {
     border.width: 1
     border.color: Theme.lineSoft
 
+    // A short dock drops the master loudness block (I / TP / LRA / bar) rather
+    // than clipping it: 150 % on a 1366x768 panel leaves the mixer ~170 px.
+    readonly property bool shortPanel: height < 240
+
     // Index of `selected` in a QStringList-backed model (or -1).
     function deviceIndex(list, selected) {
         for (let i = 0; i < list.length; ++i) {
@@ -272,6 +276,10 @@ Rectangle {
                         from: -60
                         to: 6
                         value: mixerBridge.masterVolumeDb
+                        Accessible.role: Accessible.Slider
+                        Accessible.name: qsTr("Master volume")
+                        Accessible.description: mixerBridge.masterVolumeDb.toFixed(1)
+                                                + " dB, minus 60 to plus 6"
                         onMoved: mixerBridge.setMasterVolumeDb(value)
                         onPressedChanged: {
                             if (!pressed)
@@ -375,6 +383,8 @@ Rectangle {
                         // The one hero number in the master (C09).
                         Text {
                             text: mixerBridge.masterPeakText
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: qsTr("Master peak %1").arg(text)
                             color: Theme.text
                             font.family: Theme.monoFont
                             font.pixelSize: Theme.fontHeading
@@ -383,6 +393,8 @@ Rectangle {
 
                         Text {
                             text: "rms " + mixerBridge.masterRmsText
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: qsTr("Master RMS %1").arg(mixerBridge.masterRmsText)
                             color: Theme.faint
                             font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMeta
@@ -390,6 +402,8 @@ Rectangle {
 
                         Text {
                             text: "gain " + mixerBridge.masterGainText
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: qsTr("Master gain %1").arg(mixerBridge.masterGainText)
                             color: mixerBridge.masterVolumeFfiAvailable ? Theme.muted
                                                                        : Theme.faint
                             font.family: Theme.monoFont
@@ -408,7 +422,11 @@ Rectangle {
                         // reading older than 5 s is the dim -70 floor.
                         Text {
                             Layout.fillWidth: true
+                            visible: !root.shortPanel
                             text: "I    " + mixerBridge.masterIntegratedText
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: qsTr("Master integrated loudness %1")
+                                            .arg(mixerBridge.masterIntegratedText)
                             color: mixerBridge.masterIntegratedValid
                                    && !mixerBridge.loudnessStale ? Theme.text : Theme.faint
                             opacity: mixerBridge.masterIntegratedValid
@@ -420,7 +438,11 @@ Rectangle {
 
                         Text {
                             Layout.fillWidth: true
+                            visible: !root.shortPanel
                             text: "TP  " + mixerBridge.masterTruePeakText
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: qsTr("Master true peak %1")
+                                            .arg(mixerBridge.masterTruePeakText)
                             color: mixerBridge.masterTruePeakValid
                                    && !mixerBridge.loudnessStale ? Theme.muted : Theme.faint
                             opacity: mixerBridge.masterTruePeakValid
@@ -432,7 +454,11 @@ Rectangle {
 
                         Text {
                             Layout.fillWidth: true
+                            visible: !root.shortPanel
                             text: "LRA " + mixerBridge.masterLraText
+                            Accessible.role: Accessible.StaticText
+                            Accessible.name: qsTr("Master loudness range %1")
+                                            .arg(mixerBridge.masterLraText)
                             color: mixerBridge.masterLraValid
                                    && !mixerBridge.loudnessStale ? Theme.muted : Theme.faint
                             opacity: mixerBridge.masterLraValid
@@ -452,11 +478,14 @@ Rectangle {
 
                         Rectangle {
                             Layout.fillWidth: true
+                            visible: !root.shortPanel
                             Layout.preferredWidth: 112
                             Layout.maximumWidth: 120
                             Layout.preferredHeight: 4
                             radius: 2
                             color: Theme.track
+                            Accessible.role: Accessible.ProgressBar
+                            Accessible.name: qsTr("Master loudness meter")
 
                             Rectangle {
                                 width: parent.width * root.loudnessFraction(
@@ -545,7 +574,7 @@ Rectangle {
                 FerrousButton {
                     text: "Refresh"
                     compact: true
-                    implicitHeight: 20
+                    implicitHeight: Theme.controlSm
                     onClicked: mixerBridge.refreshDevices()
                 }
             }
@@ -607,7 +636,7 @@ Rectangle {
                 FerrousButton {
                     text: "System default"
                     compact: true
-                    implicitHeight: 18
+                    implicitHeight: Theme.controlSm
                     enabled: mixerBridge.deviceFfiAvailable && !mixerBridge.devicePending
                     onClicked: mixerBridge.setDevice("desktop", "")
                 }
@@ -685,7 +714,7 @@ Rectangle {
                 FerrousButton {
                     text: "System default"
                     compact: true
-                    implicitHeight: 18
+                    implicitHeight: Theme.controlSm
                     enabled: mixerBridge.deviceFfiAvailable && !mixerBridge.devicePending
                     onClicked: mixerBridge.setDevice("mic", "")
                 }

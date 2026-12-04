@@ -35,6 +35,18 @@ FerrousDialog {
         root.close()
     }
 
+    // --verify (a11y): drive the real field so Escape/Return travel the
+    // shipping key path rather than calling submitCurrent() directly.
+    function focusField() {
+        field.forceActiveFocus(Qt.TabFocusReason)
+        return field.activeFocus
+    }
+
+    function setFieldTextForVerify(text) {
+        field.text = text
+        return field.text
+    }
+
     onAccepted: root.submitCurrent()
 
     footerActions: [
