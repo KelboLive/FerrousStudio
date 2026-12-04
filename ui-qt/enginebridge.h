@@ -695,6 +695,7 @@ private:
     QVariantList m_audioOutputs;
     QVariantMap m_deviceListStates;
     QSet<QString> m_deviceListsPending;
+    bool m_deviceListsInjected = false;
     QVariantList m_sourceStates;
     QSet<QString> m_unknownKindLogged;
 

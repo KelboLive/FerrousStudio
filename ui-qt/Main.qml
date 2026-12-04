@@ -67,7 +67,14 @@ ApplicationWindow {
     property string sceneName: "Main Scene"
     property int framesThisSecond: 0
     property real measuredFps: 0
-    property int verifyStep: 0
+    property int verifyStep: {
+        // Evidence iteration: start at a case without walking the whole harness.
+        const args = Qt.application.arguments
+        const from = args.indexOf("--verify-from")
+        if (verifyMode && from >= 0 && from + 1 < args.length)
+            return Number(args[from + 1])
+        return 0
+    }
     property int verifyWaitTicks: 0
     property string toastText: ""
     property bool toastError: false
@@ -136,6 +143,16 @@ ApplicationWindow {
     property int verifyRemotePort: 0
     property bool verifyRemoteSceneAdded: false
     property int verifyRemoteWaits: 0
+    // --verify source editor: fixture payloads and the item under test.
+    property string verifyDisplaySourceB: ""
+    property string verifyWindowSource1: ""
+    property string verifyWindowSource2: ""
+    property string verifyCameraSourceA: ""
+    property string verifyCameraSourceB: ""
+    property real verifyFixtureSourceId: 0
+    property int verifyMissingTicks: 0
+    property bool verifyMissingShown: false
+    property bool verifyPickerOpened: false
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
     // View → Browser reflects the Browser dock's KDDW open state.
@@ -1150,6 +1167,12 @@ ApplicationWindow {
                     }
                     selectedSourceId: root.selectedSourceId
                     onSourceSelected: function (sourceId) { root.selectedSourceId = sourceId }
+                    onCreateSourceRequested: function (kind) {
+                        if (!propertiesDw.isOpen)
+                            propertiesDw.open()
+                        dockLayout.activatePanel("properties")
+                        propertiesPanel.beginCreate(kind)
+                    }
                 }
             }
 
@@ -1204,6 +1227,10 @@ ApplicationWindow {
                             sourcesDw.open()
                         dockLayout.activatePanel("sources")
                         sourcesPanel.openAddMenu()
+                    }
+                    onSourceCreated: {
+                        if (engineBridge.sources.length > 0)
+                            sourcesPanel.selectId(engineBridge.sources[engineBridge.sources.length - 1].id)
                     }
                     onFiltersRequested: {
                         if (!filtersDw.isOpen)
@@ -5211,13 +5238,372 @@ ApplicationWindow {
                         console.warn("[verify] gpu older engine quiet FAILED")
                     // Hand the state back to the live 1 Hz fold for the teardown.
                     sharedPreview.verifyReleaseGpuHold()
-                    verifyTimer.stop()
-                    Qt.quit()
                 }
                 break
+            // ---- Source editor (catalog v2 + generated form) ---------------------------------
+            case 283:
+                {
+                    // V1/V2: catalog shape, group order, and the pick-first refusal. Fixture device
+                    // lists give every picker data on a one-display/no-camera machine.
+                    root.verifyDisplaySourceB =
+                        '{"kind":"display_capture","monitor_index":1,"display_id":{"path":"fixture-display-b","adapter_luid":9223372036854775807,"target_id":4352,"device_name":"FIXTURE2"},"capture_cursor":true,"max_fps":0}'
+                    root.verifyWindowSource1 =
+                        '{"kind":"window_capture","title_contains":"Fixture Notepad","window_id":{"hwnd":1715004,"class":"Notepad","process":"notepad.exe","title":"Fixture Notepad"},"capture_cursor":true,"max_fps":0}'
+                    root.verifyWindowSource2 =
+                        '{"kind":"window_capture","title_contains":"Fixture Blank","window_id":{"hwnd":1715005,"class":"Notepad","process":"notepad.exe","title":"Fixture Blank"},"capture_cursor":true,"max_fps":0}'
+                    root.verifyCameraSourceA =
+                        '{"kind":"video_device","device":"USB Camera","device_path":"fixture-usb-a","resolution":null,"fps":null,"audio_device":null}'
+                    root.verifyCameraSourceB =
+                        '{"kind":"video_device","device":"USB Camera","device_path":"fixture-usb-b","resolution":null,"fps":null,"audio_device":null}'
+                    const fixture = JSON.stringify({
+                        monitors: [
+                            { index: 0, device_name: "FIXTURE1", friendly_name: "Built-in",
+                              width: 1920, height: 1080, dpi: 96, primary: true,
+                              sourceText: JSON.stringify(
+                                  '{"kind":"display_capture","monitor_index":0,"display_id":{"device_name":"FIXTURE1"},"capture_cursor":true,"max_fps":0}') },
+                            { index: 1, device_name: "FIXTURE2", friendly_name: "Studio Panel",
+                              width: 2560, height: 1440, dpi: 144, primary: false,
+                              sourceText: root.verifyDisplaySourceB }
+                        ],
+                        windows: [
+                            { hwnd: "0x1A2B3C", title: "Fixture Notepad", class: "Notepad",
+                              process_name: "notepad.exe", process_id: 42, capturable: true,
+                              width: 800, height: 600, sourceText: root.verifyWindowSource1 },
+                            { hwnd: "0x1A2B3D", title: "Fixture Blank", class: "Notepad",
+                              process_name: "notepad.exe", process_id: 42, capturable: true,
+                              width: 800, height: 600, sourceText: root.verifyWindowSource2 }
+                        ],
+                        cameras: [
+                            { key: "fixture-usb-a", index: 0, id: "USB Camera", name: "USB Camera",
+                              device_path: "fixture-usb-a", duplicate_name: true,
+                              sourceText: root.verifyCameraSourceA },
+                            { key: "fixture-usb-b", index: 1, id: "USB Camera", name: "USB Camera",
+                              device_path: "fixture-usb-b", duplicate_name: true,
+                              sourceText: root.verifyCameraSourceB }
+                        ],
+                        audioInputs: ["Fixture Mic"], audioOutputs: ["Fixture Desktop"]
+                    })
+                    const ok = engineBridge.injectDeviceListsForVerify(fixture)
+                    const catalogOk = engineBridge.sourceKinds.length >= 12
+                            && engineBridge.sourceKindGroups.length >= 5
+                    console.log("[verify] source catalog:", engineBridge.sourceKinds.length,
+                                "kinds |", engineBridge.sourceKindGroups.length, "sections |",
+                                engineBridge.sourceCatalogStatus)
+                    console.log("[verify] fixture lists:", ok,
+                                "| monitors:", engineBridge.monitors.length,
+                                "| windows:", engineBridge.windows.length,
+                                "| cameras:", engineBridge.cameras.length,
+                                "| audio:", engineBridge.audioInputs.length)
+                    if (!ok || !catalogOk)
+                        console.warn("[verify] source catalog/fixture FAILED")
+                    const refused = !engineBridge.addSourceKind("display_capture")
+                    const immediate = engineBridge.addSourceKind("test_pattern")
+                    console.log("[verify] pick-first refused:", refused,
+                                "| immediate added:", immediate,
+                                "|", engineBridge.collectionStatus)
+                    if (!refused || !immediate)
+                        console.warn("[verify] creation rule FAILED")
+                    Theme.setStyleByName("graphite")
+                }
+                break
+            case 284:
+                sourcesPanel.openAddMenu()
+                previewBridge.capture("300-add-source-graphite")
+                console.log("[verify] add source menu rows:", sourcesPanel.addMenu.rows.length)
+                Theme.setStyleByName("glass")
+                break
+            case 285:
+                previewBridge.capture("301-add-source-glass")
+                Theme.setStyleByName("broadcast")
+                break
+            case 286:
+                previewBridge.capture("302-add-source-broadcast")
+                sourcesPanel.addMenu.close()
+                Theme.setStyleByName("graphite")
+                break
+            case 287:
+                {
+                    // V3: a display pick stores the picked entry's index AND its stable id.
+                    const before = engineBridge.sources.length
+                    engineBridge.addSourceFromSource("display_capture",
+                                                     root.verifyDisplaySourceB, "Fixture Display")
+                    const added = engineBridge.sources.length > before
+                    const row = engineBridge.sources[engineBridge.sources.length - 1]
+                    root.verifyFixtureSourceId = added ? Number(row.id) : 0
+                    const config = added ? engineBridge.sourceConfig(Number(row.id)) : ""
+                    const ok = added && config.indexOf('"monitor_index":1') >= 0
+                            && config.indexOf('"fixture-display-b"') >= 0
+                            && config.indexOf('9223372036854775807') >= 0
+                    console.log("[verify] display pick:", ok, "| id:", root.verifyFixtureSourceId,
+                                "|", config)
+                    if (!ok)
+                        console.warn("[verify] display pick FAILED")
+                }
+                break
+            case 288:
+                {
+                    // V4: a window pick stores the handle identity and the title mirror.
+                    engineBridge.addSourceFromSource("window_capture",
+                                                     root.verifyWindowSource1, "Fixture Window")
+                    const row = engineBridge.sources[engineBridge.sources.length - 1]
+                    const config = engineBridge.sourceConfig(Number(row.id))
+                    const ok = config.indexOf('"title_contains":"Fixture Notepad"') >= 0
+                            && config.indexOf('"hwnd":1715004') >= 0
+                    console.log("[verify] window pick:", ok, "|", config)
+                    if (!ok)
+                        console.warn("[verify] window pick FAILED")
+                }
+                break
+            case 289:
+                {
+                    // V5: two identical cameras are distinct and each stores its own path.
+                    const keys = engineBridge.cameras.map(function (c) { return String(c.key) })
+                    const distinct = keys.length === 2 && keys[0] !== keys[1]
+                    engineBridge.addSourceFromSource("video_device",
+                                                     root.verifyCameraSourceB, "Fixture Camera B")
+                    const row = engineBridge.sources[engineBridge.sources.length - 1]
+                    const config = engineBridge.sourceConfig(Number(row.id))
+                    const ok = distinct && config.indexOf('"device_path":"fixture-usb-b"') >= 0
+                            && config.indexOf('"device":"USB Camera"') >= 0
+                    console.log("[verify] camera pick:", ok, "| keys:", keys.join(" | "), "|",
+                                config)
+                    if (!ok)
+                        console.warn("[verify] camera pick FAILED")
+                }
+                break
+            case 290:
+                {
+                    // V7: a hand edit of an address field removes the stable id it mirrors.
+                    const display = engineBridge.editSourceField(root.verifyDisplaySourceB,
+                                                                 "display_capture",
+                                                                 "monitor_index", 0)
+                    const windowEdit = engineBridge.editSourceField(root.verifyWindowSource1,
+                                                                    "window_capture",
+                                                                    "title_contains",
+                                                                    "Another title")
+                    const camera = engineBridge.editSourceField(root.verifyCameraSourceB,
+                                                                "video_device", "device",
+                                                                "Other Camera")
+                    const ok = display.indexOf('"display_id"') < 0
+                            && display.indexOf('"monitor_index":0') >= 0
+                            && windowEdit.indexOf('"window_id"') < 0
+                            && camera.indexOf('"device_path"') < 0
+                    console.log("[verify] address edit clears identity:", ok, "|", display)
+                    if (!ok)
+                        console.warn("[verify] address edit FAILED")
+                }
+                break
+            case 291:
+                {
+                    // V8: the editor's draft with no edit equals the stored source, and Apply with
+                    // no edit changes nothing (the config text is byte-identical).
+                    const before = engineBridge.sourceConfig(root.verifyFixtureSourceId)
+                    const applied = engineBridge.applySourceConfig(root.verifyFixtureSourceId, before)
+                    const after = engineBridge.sourceConfig(root.verifyFixtureSourceId)
+                    const ok = applied && before === after
+                    console.log("[verify] apply unchanged:", ok,
+                                "| native size never reset is checked by the source info poll")
+                    if (!ok)
+                        console.warn("[verify] apply unchanged FAILED")
+                    sourcesPanel.selectId(root.verifyFixtureSourceId)
+                    propertiesPanel.tab = 0
+                    // The dock's default height cannot show the generated form; float it tall for
+                    // the three editor shots, then redock. Any other floating panel (the token
+                    // sweep leaves Vertical floated) would be captured into the same file names.
+                    dockLayout.dockPanel("vertical")
+                    dockLayout.floatPanel("properties", 520, 780)
+                }
+                break
+            case 292:
+                dockLayout.captureFloating(verifyDir + "/303-source-editor-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 293:
+                dockLayout.captureFloating(verifyDir + "/304-source-editor-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 294:
+                dockLayout.captureFloating(verifyDir + "/305-source-editor-broadcast.png")
+                dockLayout.dockPanel("properties")
+                Theme.setStyleByName("graphite")
+                break
+            case 295:
+                {
+                    // V6: a device that no longer resolves keeps its config and shows the engine's
+                    // text on the row and in the editor; the engine retries every 2 s.
+                    const missing =
+                        '{"kind":"display_capture","monitor_index":9,"display_id":{"path":"fixture-gone","device_name":"FIXTURE-GONE"},"capture_cursor":true,"max_fps":0}'
+                    engineBridge.updateSourceJson(root.verifyFixtureSourceId,
+                                                  JSON.stringify({ source: JSON.parse(missing) }))
+                    root.verifyMissingTicks = 0
+                    root.verifyMissingShown = false
+                }
+                break
+            case 296:
+                {
+                    const states = engineBridge.sourceStates
+                    let error = ""
+                    for (let i = 0; i < states.length; ++i) {
+                        if (Number(states[i].id) === Number(root.verifyFixtureSourceId))
+                            error = String(states[i].error)
+                    }
+                    if (error === "" && root.verifyMissingTicks < 6) {
+                        root.verifyMissingTicks += 1
+                        root.verifyStep = 295 // re-enter 296
+                        break
+                    }
+                    root.verifyMissingShown = true
+                    const config = engineBridge.sourceConfig(root.verifyFixtureSourceId)
+                    const kept = config.indexOf('"monitor_index":9') >= 0
+                            && config.indexOf('"fixture-gone"') >= 0
+                    console.log("[verify] missing device error:", error !== "",
+                                "| config kept:", kept, "| error:", error)
+                    console.log("[verify] missing row state:",
+                                sourcesPanel.stateText(root.verifyFixtureSourceId, false))
+                    if (error === "" || !kept)
+                        console.warn("[verify] missing device FAILED")
+                    previewBridge.capture("306-missing-device-graphite")
+                }
+                break
+            case 297:
+                previewBridge.capture("307-missing-device-glass")
+                Theme.setStyleByName("broadcast")
+                break
+            case 298:
+                previewBridge.capture("308-missing-device-broadcast")
+                Theme.setStyleByName("graphite")
+                break
+            case 299:
+                {
+                    // Re-pick rewrites id + mirror on the same item through the editor path,
+                    // never delete/re-add.
+                    const id = root.verifyFixtureSourceId
+                    propertiesPanel.sourceEditor.applyPickedSource(root.verifyDisplaySourceB)
+                    const config = engineBridge.sourceConfig(id)
+                    const ids = engineBridge.sources.map(function (s) { return Number(s.id) })
+                    const ok = ids.indexOf(Number(id)) >= 0
+                            && config.indexOf('"fixture-display-b"') >= 0
+                            && config.indexOf('"fixture-gone"') < 0
+                    console.log("[verify] re-pick same item:", ok, "| id:", id, "|", config)
+                    if (!ok)
+                        console.warn("[verify] re-pick FAILED")
+                }
+                break
+            case 300:
+                if (!root.verifyPickerOpened) {
+                    // The first open of a popup lands on the next frame; capture it then.
+                    verifySourcePicker.sourceName = "monitors"
+                    verifySourcePicker.subject = "Monitor"
+                    verifySourcePicker.currentValue = 1
+                    verifySourcePicker.open()
+                    verifySourcePicker.reload()
+                    root.verifyPickerOpened = true
+                    root.verifyStep = 299
+                    break
+                }
+                root.verifyPickerOpened = false
+                previewBridge.capture("309-display-picker-graphite")
+                console.log("[verify] monitor picker entries:",
+                            verifySourcePicker.entries.length)
+                Theme.setStyleByName("glass")
+                break
+            case 301:
+                previewBridge.capture("310-display-picker-glass")
+                Theme.setStyleByName("broadcast")
+                break
+            case 302:
+                previewBridge.capture("311-display-picker-broadcast")
+                verifySourcePicker.close()
+                Theme.setStyleByName("graphite")
+                break
+            case 303:
+                verifySourcePicker.sourceName = "windows"
+                verifySourcePicker.subject = "Window"
+                verifySourcePicker.currentValue = "Fixture Notepad"
+                verifySourcePicker.open()
+                verifySourcePicker.reload()
+                previewBridge.capture("312-window-picker-graphite")
+                Theme.setStyleByName("glass")
+                break
+            case 304:
+                previewBridge.capture("313-window-picker-glass")
+                Theme.setStyleByName("broadcast")
+                break
+            case 305:
+                previewBridge.capture("314-window-picker-broadcast")
+                verifySourcePicker.close()
+                Theme.setStyleByName("graphite")
+                break
+            case 306:
+                {
+                    // V10/V11: Create is disabled until the needs_pick field is filled, and the
+                    // catalog carries the secret/accept hints the widgets use.
+                    propertiesPanel.beginCreate("image")
+                    const editor = propertiesPanel.sourceEditor
+                    const blocked = !editor.canCreate()
+                    console.log("[verify] create state:", editor.createMode, editor.kindName,
+                                "| needs:", editor.needsPick.length,
+                                "| missing:", editor.missingRequired().join(","),
+                                "| draft:", JSON.stringify(editor.draftValues))
+                    editor.setField("path", "C:/fixtures/picture.png")
+                    const allowed = editor.canCreate()
+                    const secret = engineBridge.kindInfo("link_receiver")
+                    const image = engineBridge.kindInfo("image")
+                    const secretField = secret.fields.filter(function (f) { return f.secret === true })
+                    const acceptField = image.fields.filter(function (f) {
+                        return f.type === "path" && f.accept !== undefined })
+                    const hints = secretField.length === 1 && acceptField.length === 1
+                            && acceptField[0].accept.indexOf("png") >= 0
+                    console.log("[verify] create validation:", blocked, allowed,
+                                "| secret/accept hints:", hints)
+                    if (!blocked || !allowed || !hints)
+                        console.warn("[verify] create validation FAILED")
+                    previewBridge.capture("315-create-mode")
+                    propertiesPanel.createKind = ""
+                }
+                break
+            case 307:
+                {
+                    // V1: a catalog fixture kind appears with no QML or C++ change, then the real
+                    // catalog is restored.
+                    const real = JSON.stringify({ kinds: engineBridge.sourceKinds })
+                    const fixture = JSON.stringify({ kinds: [
+                        { kind: "mock_overlay", label: "Mock Overlay", group: "image_text_media",
+                          group_label: "Image, text, media", synthetic: false,
+                          creatable: "immediate", needs_pick: [], help: "A verify-only kind.",
+                          engine_owned: false, default: { kind: "color", bgra: [0, 0, 0, 255],
+                                                          width: 1280, height: 720 },
+                          fields: [{ name: "bgra", label: "Colour", type: "color",
+                                     default: [0, 0, 0, 255] }] }
+                    ] })
+                    const injected = engineBridge.injectSourceCatalogForVerify(fixture)
+                    const listed = engineBridge.sourceKinds.length === 1
+                            && engineBridge.kindInfo("mock_overlay").label === "Mock Overlay"
+                    sourcesPanel.openAddMenu()
+                    previewBridge.capture("316-add-source-fixture-kind")
+                    console.log("[verify] catalog fixture kind:", injected, listed,
+                                "| rows:", sourcesPanel.addMenu.rows.length)
+                    if (!injected || !listed)
+                        console.warn("[verify] catalog fixture FAILED")
+                    engineBridge.injectSourceCatalogForVerify(real)
+                    sourcesPanel.addMenu.close()
+                }
+                break
+            case 308:
+                verifyTimer.stop()
+                console.log("[verify] source editor cases done |",
+                            engineBridge.sourceCatalogStatus)
+                Qt.quit()
             }
             root.verifyStep += 1
         }
+    }
+
+    // --verify only: the same picker the editor opens, driven directly so the evidence run can
+    // screenshot it without clicking through a dock.
+    SourcePicker {
+        id: verifySourcePicker
+        visible: false
     }
 
     // Fresh-process restore evidence: `--verify-restore` starts a new process,

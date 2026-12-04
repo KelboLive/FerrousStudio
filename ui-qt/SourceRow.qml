@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 
 // One row in the Sources list: visibility toggle, kind badge, name, lock and a
@@ -24,6 +25,10 @@ Item {
     property int rowCount: 0
     property real dragOffset: 0
     property int rowHeight: 30
+    // Row state chip: "" (nothing), "TEST" for a synthetic kind, "opening", or the engine error.
+    property string stateText: ""
+    property string stateTone: ""
+    property string stateDetail: ""
 
     implicitHeight: Theme.rowDock
     z: dragOffset !== 0 ? 100 : 0
@@ -170,6 +175,31 @@ Item {
                 elide: Text.ElideRight
                 width: Math.min(implicitWidth, 76)
             }
+        }
+
+        Rectangle {
+            visible: row.stateText !== ""
+            implicitWidth: stateLabel.implicitWidth + 8
+            height: 14
+            radius: Theme.radiusSm
+            color: Theme.surface
+            border.width: 1
+            border.color: row.stateTone === "synthetic" ? Theme.accentDim
+                          : (row.stateTone === "error" ? Theme.warn : Theme.border)
+
+            Text {
+                id: stateLabel
+                anchors.centerIn: parent
+                text: row.stateText
+                color: row.stateTone === "synthetic" ? Theme.accent
+                       : (row.stateTone === "error" ? Theme.warn : Theme.faint)
+                font.family: Theme.monoFont
+                font.pixelSize: 8
+            }
+
+            ToolTip.visible: stateHover.hovered && row.stateDetail !== ""
+            ToolTip.text: row.stateDetail
+            HoverHandler { id: stateHover }
         }
 
         Text {

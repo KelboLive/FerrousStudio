@@ -636,6 +636,7 @@ void EngineBridge::reset()
     m_audioOutputs.clear();
     m_deviceListStates.clear();
     m_deviceListsPending.clear();
+    m_deviceListsInjected = false;
     m_sourceStates.clear();
     m_unknownKindLogged.clear();
     m_eventLog.clear();
@@ -2497,12 +2498,18 @@ QString EngineBridge::editSourceField(const QString &sourceText, const QString &
 
     QString type;
     QString idField;
+    bool numericChoice = false;
     const QVariantMap entry = catalogEntry(kind);
     for (const QVariant &item : entry.value(QStringLiteral("fields")).toList()) {
         const QVariantMap map = item.toMap();
         if (map.value(QStringLiteral("name")).toString() == field) {
             type = map.value(QStringLiteral("type")).toString();
             idField = map.value(QStringLiteral("id_field")).toString();
+            const QVariant fallback = map.value(QStringLiteral("default"));
+            const int fallbackType = fallback.metaType().id();
+            numericChoice = fallbackType == QMetaType::Int || fallbackType == QMetaType::Double
+                            || fallbackType == QMetaType::LongLong
+                            || fallbackType == QMetaType::ULongLong;
         }
     }
     if (type.isEmpty())
@@ -2557,6 +2564,9 @@ QString EngineBridge::editSourceField(const QString &sourceText, const QString &
                 bgra.append(component.toInt());
         }
         converted = QJsonArray { bgra, width };
+    } else if (type == QLatin1String("choice") && numericChoice) {
+        // A numeric choice (a monitor index) stays a number; a title/process stays a string.
+        converted = QJsonValue(value.toInt());
     } else {
         converted = QJsonValue(value.toString());
     }
@@ -2634,6 +2644,10 @@ bool EngineBridge::captureListBlocking(int which, QString *json, QString *error)
 
 void EngineBridge::refreshDeviceLists(const QStringList &names)
 {
+    // A verify fixture is the environment for the run: a real enumeration would replace it
+    // between two evidence ticks.
+    if (m_deviceListsInjected)
+        return;
     const QSet<QString> known { QStringLiteral("monitors"), QStringLiteral("windows"),
                                 QStringLiteral("cameras"), QStringLiteral("audio") };
     for (const QString &name : names) {
@@ -2771,6 +2785,7 @@ bool EngineBridge::injectDeviceListsForVerify(const QString &json)
     for (const QString &key : { QStringLiteral("monitors"), QStringLiteral("windows"),
                                 QStringLiteral("cameras"), QStringLiteral("audio") })
         m_deviceListStates.insert(key, QStringLiteral("ready"));
+    m_deviceListsInjected = true;
     emit deviceListsChanged();
     return true;
 }

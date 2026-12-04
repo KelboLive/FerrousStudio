@@ -133,6 +133,10 @@ set(FERROUS_QML_FILES
     SceneRow.qml
     SourcesPanel.qml
     SourceRow.qml
+    AddSourceMenu.qml
+    SourceEditor.qml
+    SourceField.qml
+    SourcePicker.qml
     PropertiesPanel.qml
     TransformRow.qml
     RenameDialog.qml
