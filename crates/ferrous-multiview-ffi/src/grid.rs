@@ -17,7 +17,7 @@
 //! canvas and stacks rows on a portrait one; the empty-cell term stops a grid that leaves a third
 //! of its cells blank from winning on aspect alone. Zero or one tile gives a 1 x 1 grid.
 
-use crate::config::{Config, Tile, MAX_GRID};
+use crate::config::{Grid, Tile, MAX_GRID};
 
 pub(crate) const MIN_TILE_W: i64 = 64;
 pub(crate) const MIN_TILE_H: i64 = 36;
@@ -131,7 +131,7 @@ pub fn auto_grid(cells: u32, cw: i64, ch: i64, gap: i64, margin: i64) -> (u32, u
 }
 
 /// Lays the grid out for `cfg` on a canvas (already range-checked by the caller).
-pub fn plan(cfg: &Config, cw: u32, ch: u32) -> Layout {
+pub fn plan(cfg: &Grid, cw: u32, ch: u32) -> Layout {
     let (cw, ch) = (i64::from(cw), i64::from(ch));
     let cells = cells_needed(&cfg.tiles);
     let (rg, rm) = (i64::from(cfg.gap_px), i64::from(cfg.margin_px));

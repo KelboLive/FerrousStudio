@@ -10,7 +10,8 @@ renderer will use later.
 > **Scope.** This computes **UI and auxiliary-render geometry only**. It does *not* reimplement the
 > compositor's transform math (`ferrous_core::scene::Transform`, `fit_to`, crop/scale/rotate). The engine
 > composes each scene at the base canvas size; this crate says where, and how scaled, that finished picture
-> goes inside a tile.
+> goes inside a tile. It opens no window and composes no picture: projectors are **configuration**, not a
+> renderer.
 
 > **UI and output never disagree.** The rectangles below are the single source of truth for the multiview
 > image. The Qt panel draws its preview from them, and the P1-6 renderer is given the **same config JSON and
@@ -25,13 +26,37 @@ renderer will use later.
 | `ferrous_multiview_last_error()` | thread-local message; **not** cleared by success |
 | `ferrous_multiview_string_free(s)` | frees any string this library returned |
 | `ferrous_multiview_config_json(&out)` | the default `ferrous.multiview/1` config (it validates) |
-| `ferrous_multiview_validate_json(config, &out)` | `{ "ok": bool, "errors": [{ "path", "code", "message" }] }` |
+| `ferrous_multiview_config_v2_json(&out)` | the default `ferrous.multiview/2` config (it validates) |
+| `ferrous_multiview_validate_json(config, &out)` | `{ "ok", "schema", "errors": [{ "path", "code", "message" }] }` |
+| `ferrous_multiview_validate_displays_json(config, display_count, &out)` | the same, plus `"displays": [0..n-1]`, with display existence checked |
+| `ferrous_multiview_upgrade_json(config, &out)` | the same grid as a `ferrous.multiview/2` document, no projectors |
 | `ferrous_multiview_geometry_json(config, canvas_w, canvas_h, &out)` | `ferrous.multiview.geometry/1` |
 
 Codes: `0` OK, `-1` invalid argument (null, not UTF-8), `-3` canvas out of range, `-5` config does not validate,
 `-7` config over 1 MiB, `-8` panic caught. Every call is wrapped in `catch_unwind`; on failure `*out` is null.
 `validate` returns 0 with a result even for an invalid config (and for text that is not JSON: `invalid_json`);
-`geometry` returns `-5` with the first failing path in `last_error` (`... and N more`).
+`geometry` and `upgrade` return `-5` with the first failing path in `last_error` (`... and N more`).
+
+## Version negotiation
+
+The **document** chooses the version: `validate` and `geometry` take either, and the `schema` field decides
+which field set applies. There is no separate v1/v2 entry point for those two calls.
+
+- `"schema": "ferrous.multiview/1"` → v1, with the v1 projector model. A **missing** `schema` also means
+  v1, so a pre-v2 client's document is unchanged.
+- `"schema": "ferrous.multiview/2"` → v2. `/2` must state it; a document without `schema` is always v1,
+  so an unversioned document can never be interpreted with v2 rules.
+- Anything else is `schema` / `unsupported_schema`; the two supported names are in the message.
+
+The version a document states is the version that is validated: a v1 document is **not** silently upgraded.
+A field that only the other version knows gets `schema_too_old` instead of a bare `unknown_field`, for example
+`output` on a v1 document, or `tiles`/`label` on a v1 projector. A v2 document that uses the v1 projector
+shape (`id`, `target`, `scene`, `window`) gets `unknown_field` with a message naming `/2`'s fields.
+
+`upgrade_json` is the explicit migration: it returns the same grid and tiles as `ferrous.multiview/2`,
+`projectors: []` (a v1 projector named a `target` and a display by string id, which v2 does not have) and the
+default `output`. A v2 document is returned unchanged. Call it once when loading a stored v1 config; it refuses
+an invalid document rather than migrating a broken one.
 
 ## Config: `ferrous.multiview/1`
 
@@ -68,18 +93,68 @@ not silently fall back to a default.
 | `tiles[].muted` | passed through for the audio side |
 | `projectors[]` | see **Projector model** |
 
-Validation errors (path, code): `$ invalid_json`, `type`, `unknown_field`, `missing_field`, `out_of_range`,
-`unsupported_schema`, `bad_color`, `unknown_position`, `unknown_fit`, `too_long`, `duplicate_index`,
-`index_out_of_grid`, `missing_source`, `too_many_tiles`, `grid_too_small`, and for projectors `missing_id`,
-`duplicate_id`, `missing_target`, `unknown_target`, `missing_scene`, `bad_display`, `window_too_small`,
-`window_too_large`. All errors are reported in one pass, in a stable order, with paths like `tiles[2].fit` or
-`projectors[0].window.width`.
+## Config: `ferrous.multiview/2`
+
+```json
+{
+  "schema": "ferrous.multiview/2",
+  "auto_grid": true, "columns": 0, "rows": 0,
+  "gap_px": 4, "margin_px": 8, "background": "#101014",
+  "labels": { "enabled": true, "position": "bottom-left", "max_chars": 24 },
+  "safe_area": false,
+  "output": { "width": 1920, "height": 1080, "fps": 30, "background": null },
+  "tiles": [ { "index": 0, "scene": "Game", "label_override": null, "fit": "contain", "muted": false } ],
+  "projectors": [
+    { "display": 0, "fullscreen": true, "label": "Multiview", "tiles": [0, 1, 2, 3] },
+    { "display": 1, "fullscreen": false, "label": null, "tiles": [0] }
+  ]
+}
+```
+
+The grid, labels, safe area and `tiles[]` are **identical to v1** (the same fields, the same rules, the same
+geometry). What v2 adds:
+
+| field | rule |
+| --- | --- |
+| `output.width`, `output.height` | 64..=16384 / 36..=16384, default 1920 x 1080. The size the flattened grid is composed at; pass it to `geometry_json` |
+| `output.fps` | 1..=240, default 30. The projector output rate (the grid compose is capped here) |
+| `output.background` | `#RRGGBB`, `#RRGGBBAA` or `null` (default). `null` inherits the grid `background` |
+| `projectors[].display` | required, integer 0..=15. The shell's display index; existence is checked by `validate_displays_json`. **Unique** across projectors |
+| `projectors[].fullscreen` | default `false` |
+| `projectors[].label` | `null` (default) or non-empty text, at most 128 chars. Window chrome, not grid pixels |
+| `projectors[].tiles` | required, non-empty list of unique indexes that exist in `tiles[]` |
+
+At most **8** projector windows (`projectors` / `too_many_projectors`). A one-tile projector is a full-window
+single-scene projector. The renderer that draws the flattened grid and opens these windows does **not exist
+yet**; v2 is a validated configuration only.
+
+### Display indexes exist
+
+`display` is an index, so `validate_json` can only check its type and bound. Pass the shell's connected-display
+count to `validate_displays_json`; a `/2` projector naming a display that does not exist is
+`projectors[i].display` / `display_missing`, and the result carries `"displays": [0, 1, ...]` so the UI can show
+the list. `0` is an argument error. A v1 projector names its display by string id, so the count does not apply
+to a v1 document.
+
+## Validation errors
+
+All errors are reported in one pass, in a stable order, with paths like `tiles[2].fit`,
+`projectors[0].window.width`, `projectors[0].display` or `output.fps`.
+
+| code | meaning |
+| --- | --- |
+| `invalid_json`, `type`, `unknown_field`, `missing_field`, `out_of_range`, `unsupported_schema` | document shape and types |
+| `schema_too_old` | a field that only the other (newer) version has, e.g. `output` on a v1 document |
+| `bad_color`, `unknown_position`, `unknown_fit`, `too_long`, `bad_label`, `bad_display` | value not allowed |
+| `duplicate_index`, `index_out_of_grid`, `missing_source`, `too_many_tiles`, `grid_too_small` | grid and tiles (both versions) |
+| `duplicate_id`, `missing_id`, `missing_target`, `unknown_target`, `missing_scene`, `window_too_small`, `window_too_large` | v1 projectors |
+| `missing_tiles`, `duplicate_tile`, `unknown_tile`, `duplicate_display`, `display_missing`, `too_many_projectors` | v2 projectors |
 
 ## Geometry: `ferrous.multiview.geometry/1`
 
 `canvas_width` x `canvas_height` is the size the grid is laid out in (the multiview window's or projector's
-output size, 64 x 36 up to 16384 x 16384). All rectangles are integer pixels `{x, y, width, height}`, origin
-top-left.
+output size, 64 x 36 up to 16384 x 16384). For a v2 config that is `output.width`/`output.height`. All
+rectangles are integer pixels `{x, y, width, height}`, origin top-left.
 
 ```json
 { "schema": "...geometry/1", "canvas": {"width","height"}, "background": "#101014",
@@ -95,7 +170,8 @@ top-left.
 the output has exactly one rect per input tile, ordered by `index`; every tile, `dest_rect`, `safe_rect` and
 `label_rect` lies inside the canvas (and inside its tile); tiles never overlap; all tiles have the same size; the
 gap between neighbours is exactly `grid.gap`; the leftover pixels are split evenly so the grid is centred (within 1 px);
-the same input gives the same bytes. No tiles gives a valid 1 x 1 grid with one empty cell.
+the same input gives the same bytes. No tiles gives a valid 1 x 1 grid with one empty cell. The geometry of a v1
+and a v2 document with the same grid is byte-identical.
 
 ### Minimum tile rule
 
@@ -166,7 +242,9 @@ The grid itself is not moved.
 
 ## Projector model
 
-A projector is a window (or full screen) that shows one target:
+### v1 projectors
+
+A `ferrous.multiview/1` projector is a window (or full screen) that shows one target:
 
 | `target` | shows | `scene` |
 | --- | --- | --- |
@@ -180,17 +258,29 @@ monitor; `width` x `height` at least **160 x 90** and at most 16384) places it, 
 `id` is unique, non-empty, at most 64 characters. For a `multiview` projector, call `geometry_json` with the projector's
 output size; the same config feeds every window so they match.
 
+### v2 projectors
+
+A `ferrous.multiview/2` projector is a window on a **display index** showing a **set of tiles** from this
+document's grid: `{display, fullscreen, label, tiles}`. It has no `target`; a one-tile list is the single full-scene
+projector. `display` is unique (two windows cannot claim one display) and must exist; `fullscreen` defaults to false;
+`label` is optional window chrome. It carries no `fps` of its own: the flattened grid is composed at `output.fps`, and a
+projector window samples that. Program and scene targets stay in v1 documents until the renderer work decides whether
+v2 grows a target field (that would be a schema bump, not an in-place field).
+
 ## Qt recipe
 
-1. `config_json()` for defaults, or load the user's saved config; edit it in the panel.
-2. On every change: `validate_json(config)`; show `errors[].message` next to the field named by `errors[].path`; do not
-   apply while `ok` is false.
-3. `geometry_json(config, w, h)` for the window's pixel size (and again on resize). Draw the preview **only** from the
-   result: a tile `Item` at `x,y,width,height` with `clip: true`; the scene image at `source_rect`; the label at
-   `label_rect` with `label_text`; `empty_cells` as placeholders; `safe_area.rect`/`safe_rect` as optional guides;
-   `warnings` as a hint ("gap reduced to fit").
+1. `config_json()` for v1 defaults or `config_v2_json()` for v2; load the user's saved document as it is.
+2. On every change: `validate_displays_json(config, screenCount)` for a v2 document (`validate_json` when no display
+   list is available); show `errors[].message` next to the field named by `errors[].path`; do not apply while `ok` is
+   false. For a stored v1 document, offer/perform `upgrade_json` once instead of editing v2 fields into it.
+3. `geometry_json(config, w, h)` for the window's pixel size (and again on resize); for a v2 document use
+   `output.width`/`output.height` for the flattened grid. Draw the preview **only** from the result: a tile `Item` at
+   `x,y,width,height` with `clip: true`; the scene image at `source_rect`; the label at `label_rect` with
+   `label_text`; `empty_cells` as placeholders; `safe_area.rect`/`safe_rect` as optional guides; `warnings` as a hint
+   ("gap reduced to fit").
 4. Hand the **same config and geometry JSON** to the engine for the auxiliary renderer (P1-6). The renderer draws
-   `dest_rect` with `uv` per tile and never recomputes the grid, so what the panel previews is what the projector shows.
+   `dest_rect` with `uv` per tile and never recomputes the grid, so what the panel previews is what the projector
+   shows.
 5. Free every returned string with `ferrous_multiview_string_free`; stage `ferrous_multiview_ffi.dll` with the other FFI
    libraries in `tools/package-qt.ps1`.
 

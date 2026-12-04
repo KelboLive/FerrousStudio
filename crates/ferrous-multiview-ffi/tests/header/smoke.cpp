@@ -33,6 +33,18 @@ int main() {
 
     Text bad;
     if (ferrous_multiview_validate_json(nullptr, &bad.p) != FERROUS_MULTIVIEW_E_INVALID) return 9;
+
+    Text cfg2;
+    if (ferrous_multiview_config_v2_json(&cfg2.p) != FERROUS_MULTIVIEW_OK) return 10;
+    if (std::string(cfg2.p).find("ferrous.multiview/2") == std::string::npos) return 11;
+
+    Text up;
+    if (ferrous_multiview_upgrade_json(cfg.p, &up.p) != FERROUS_MULTIVIEW_OK) return 12;
+    if (std::string(up.p).find("ferrous.multiview/2") == std::string::npos) return 13;
+
+    Text d;
+    if (ferrous_multiview_validate_displays_json(cfg2.p, 2, &d.p) != FERROUS_MULTIVIEW_OK) return 14;
+    if (std::string(d.p).find("\"displays\":[0,1]") == std::string::npos) return 15;
     std::puts("smoke test ok");
     return 0;
 }

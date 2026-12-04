@@ -2,7 +2,7 @@ use std::ffi::{c_char, CStr, CString};
 
 use serde_json::{json, Value};
 
-use crate::config::Config;
+use crate::config::{Document, MAX_PROJECTORS};
 use crate::*;
 
 // ---- helpers ---------------------------------------------------------------------------------
@@ -60,6 +60,34 @@ fn defaults() -> Value {
     serde_json::from_str(&take(out)).unwrap()
 }
 
+fn config_v2() -> Value {
+    let mut out = std::ptr::null_mut();
+    assert_eq!(unsafe { ferrous_multiview_config_v2_json(&mut out) }, 0);
+    serde_json::from_str(&take(out)).unwrap()
+}
+
+fn validate_displays(cfg: &Value, displays: u32) -> Value {
+    let mut out = std::ptr::null_mut();
+    let text = c(&cfg.to_string());
+    assert_eq!(
+        unsafe { ferrous_multiview_validate_displays_json(text.as_ptr(), displays, &mut out) },
+        0
+    );
+    serde_json::from_str(&take(out)).unwrap()
+}
+
+fn upgrade(cfg: &Value) -> Result<Value, i32> {
+    let mut out = std::ptr::null_mut();
+    let text = c(&cfg.to_string());
+    let code = unsafe { ferrous_multiview_upgrade_json(text.as_ptr(), &mut out) };
+    if code == 0 {
+        Ok(serde_json::from_str(&take(out)).unwrap())
+    } else {
+        assert!(out.is_null());
+        Err(code)
+    }
+}
+
 /// The default config with `n` tiles, indices 0..n, scenes "Scene 0".. and the given overrides.
 fn with_tiles(n: u32, fit: &str) -> Value {
     let mut v = defaults();
@@ -67,6 +95,28 @@ fn with_tiles(n: u32, fit: &str) -> Value {
         .map(|i| json!({ "index": i, "scene": format!("Scene {i}"), "fit": fit }))
         .collect();
     v
+}
+
+/// A `ferrous.multiview/2` config with `n` complete tiles and no projectors.
+fn v2_with_tiles(n: u32) -> Value {
+    let mut v = config_v2();
+    v["tiles"] = (0..n)
+        .map(|i| {
+            json!({ "index": i, "scene": format!("Scene {i}"), "label_override": null,
+                    "fit": "contain", "muted": false })
+        })
+        .collect();
+    v
+}
+
+/// A v2 projector with every field present.
+fn projector_v2(display: u32, fullscreen: bool, label: Option<&str>, tiles: &[u32]) -> Value {
+    json!({
+        "display": display,
+        "fullscreen": fullscreen,
+        "label": label,
+        "tiles": tiles,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -129,14 +179,17 @@ fn defaults_validate_and_round_trip() {
     assert_eq!(d["tiles"], json!([]));
     assert_eq!(d["projectors"], json!([]));
     let r = validate(&d);
-    assert_eq!(r, json!({ "ok": true, "errors": [] }));
-    // JSON -> Config -> JSON is the identity, and the text is stable.
-    let (cfg, issues) = validate::parse(&d.to_string());
+    assert_eq!(
+        r,
+        json!({ "ok": true, "schema": "ferrous.multiview/1", "errors": [] })
+    );
+    // JSON -> Document -> JSON is the identity, and the text is stable.
+    let (doc, issues) = validate::parse(&d.to_string());
     assert!(issues.is_empty());
-    assert_eq!(serde_json::to_value(&cfg).unwrap(), d);
-    assert_eq!(cfg, Config::default());
-    let (again, _) = validate::parse(&serde_json::to_string(&cfg).unwrap());
-    assert_eq!(again, cfg);
+    assert_eq!(doc.to_json(), d);
+    assert_eq!(doc, Document::default());
+    let (again, _) = validate::parse(&doc.to_json().to_string());
+    assert_eq!(again, doc);
     // A config with tiles and projectors round-trips too.
     let mut full = with_tiles(3, "cover");
     for t in full["tiles"].as_array_mut().unwrap() {
@@ -148,23 +201,46 @@ fn defaults_validate_and_round_trip() {
           "window": { "x": -1920, "y": 40, "width": 640, "height": 360 } },
         { "id": "p2", "target": "multiview", "scene": null, "display": null, "fullscreen": true, "window": null }
     ]);
-    let (cfg, issues) = validate::parse(&full.to_string());
+    let (doc, issues) = validate::parse(&full.to_string());
     assert!(issues.is_empty(), "{issues:?}");
-    assert_eq!(serde_json::to_value(&cfg).unwrap()["tiles"], full["tiles"]);
+    assert_eq!(doc.to_json()["tiles"], full["tiles"]);
+    assert_eq!(doc.to_json()["projectors"], full["projectors"]);
+    assert_eq!(doc.to_json()["schema"], full["schema"]);
+}
+
+#[test]
+fn v2_defaults_validate_and_round_trip() {
+    let d = config_v2();
+    assert_eq!(d["schema"], "ferrous.multiview/2");
+    assert_eq!(d["tiles"], json!([]));
+    assert_eq!(d["projectors"], json!([]));
     assert_eq!(
-        serde_json::to_value(&cfg).unwrap()["projectors"],
-        full["projectors"]
+        d["output"],
+        json!({ "width": 1920, "height": 1080, "fps": 30, "background": null })
     );
+    let r = validate(&d);
+    assert_eq!(
+        r,
+        json!({ "ok": true, "schema": "ferrous.multiview/2", "errors": [] })
+    );
+    let (doc, issues) = validate::parse(&d.to_string());
+    assert!(issues.is_empty());
+    assert_eq!(doc.to_json(), d);
+    // Validation and geometry need no new entry point: the document says which version it is,
+    // and `{}` (no schema) is still a valid `/1` document.
+    let (plain, _) = validate::parse("{}");
+    assert_eq!(plain.version(), "ferrous.multiview/1");
+    assert_eq!(validate(&json!({}))["schema"], "ferrous.multiview/1");
 }
 
 #[test]
 fn partial_documents_take_defaults() {
     let r = validate(&json!({ "tiles": [ { "index": 0, "scene": "A" } ] }));
     assert_eq!(r["ok"], true);
-    let (cfg, _) = validate::parse(r#"{"tiles":[{"index":0,"scene":"A"}],"columns":2}"#);
-    assert_eq!(cfg.tiles[0].fit, "contain");
-    assert_eq!(cfg.gap_px, 4);
-    assert_eq!(cfg.columns, 2);
+    let (doc, _) = validate::parse(r#"{"tiles":[{"index":0,"scene":"A"}],"columns":2}"#);
+    assert_eq!(doc.grid().tiles[0].fit, "contain");
+    assert_eq!(doc.grid().gap_px, 4);
+    assert_eq!(doc.grid().columns, 2);
 }
 
 // ---- validation ------------------------------------------------------------------------------
@@ -224,7 +300,7 @@ fn validation_reports_every_error_path() {
         "bad_color",
     );
     only(
-        &tweak(|v| v["schema"] = json!("ferrous.multiview/2")),
+        &tweak(|v| v["schema"] = json!("ferrous.multiview/3")),
         "schema",
         "unsupported_schema",
     );
@@ -504,6 +580,281 @@ fn projector_validation() {
     v["projectors"] =
         json!([{ "id": "a", "target": "program" }, { "id": "a", "target": "multiview" }]);
     only(&v, "projectors[1].id", "duplicate_id");
+}
+
+// ---- ferrous.multiview/2 ---------------------------------------------------------------------
+
+fn v2_proj(p: Value) -> Value {
+    let mut cfg = v2_with_tiles(2);
+    cfg["projectors"] = json!([p]);
+    cfg
+}
+
+#[test]
+fn v2_two_projectors_validate_and_geometry_stays_inside_the_output() {
+    let mut cfg = v2_with_tiles(4);
+    cfg["output"] = json!({ "width": 2560, "height": 1440, "fps": 60, "background": "#000000" });
+    cfg["projectors"] = json!([
+        projector_v2(0, true, Some("Grid"), &[0, 1, 2, 3]),
+        projector_v2(1, false, None, &[2]),
+    ]);
+    let r = validate(&cfg);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["schema"], "ferrous.multiview/2");
+    let r = validate_displays(&cfg, 2);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["displays"], json!([0, 1]));
+    // The document is the identity through the canonical model.
+    let (doc, issues) = validate::parse(&cfg.to_string());
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(doc.to_json(), cfg);
+    // The flattened grid is laid out at `output` (2560x1440) and every rectangle is inside it.
+    let (w, h) = (2560i64, 1440i64);
+    let g = geometry(&cfg, w as u32, h as u32);
+    let canvas = R { x: 0, y: 0, w, h };
+    assert_eq!(g["tiles"].as_array().unwrap().len(), 4);
+    for t in g["tiles"].as_array().unwrap() {
+        assert!(inside(tile_rect(t), canvas));
+        assert!(inside(rect(&t["dest_rect"]), tile_rect(t)));
+    }
+}
+
+#[test]
+fn v2_validation_errors_name_the_path() {
+    // The display index: required, integer, bounded, unique.
+    only(
+        &v2_proj(json!({ "display": 16, "tiles": [0] })),
+        "projectors[0].display",
+        "out_of_range",
+    );
+    only(
+        &v2_proj(json!({ "tiles": [0] })),
+        "projectors[0].display",
+        "missing_field",
+    );
+    only(
+        &v2_proj(json!({ "display": "0", "tiles": [0] })),
+        "projectors[0].display",
+        "type",
+    );
+    let mut dup = v2_with_tiles(2);
+    dup["projectors"] = json!([
+        projector_v2(0, true, None, &[0]),
+        projector_v2(0, false, None, &[1]),
+    ]);
+    only(&dup, "projectors[1].display", "duplicate_display");
+    // Tile sets: at least one, unique, and present in `tiles[]`.
+    only(
+        &v2_proj(projector_v2(0, true, None, &[])),
+        "projectors[0].tiles",
+        "missing_tiles",
+    );
+    only(
+        &v2_proj(json!({ "display": 0 })),
+        "projectors[0].tiles",
+        "missing_tiles",
+    );
+    only(
+        &v2_proj(projector_v2(0, true, None, &[0, 0])),
+        "projectors[0].tiles[1]",
+        "duplicate_tile",
+    );
+    only(
+        &v2_proj(projector_v2(0, true, None, &[2])),
+        "projectors[0].tiles[0]",
+        "unknown_tile",
+    );
+    only(
+        &v2_proj(projector_v2(0, true, None, &[0, 99])),
+        "projectors[0].tiles[1]",
+        "out_of_range",
+    );
+    only(
+        &v2_proj(json!({ "display": 0, "tiles": [0.5] })),
+        "projectors[0].tiles[0]",
+        "type",
+    );
+    // Labels.
+    only(
+        &v2_proj(projector_v2(0, true, Some(" "), &[0])),
+        "projectors[0].label",
+        "bad_label",
+    );
+    only(
+        &v2_proj(projector_v2(0, true, Some("x".repeat(129).as_str()), &[0])),
+        "projectors[0].label",
+        "too_long",
+    );
+    only(
+        &v2_proj(json!({ "display": 0, "tiles": [0], "fullscreen": 1 })),
+        "projectors[0].fullscreen",
+        "type",
+    );
+    // Unknown fields are still rejected in v2, including the v1 projector shape.
+    only(
+        &v2_proj(json!({ "display": 0, "tiles": [0], "zorder": 1 })),
+        "projectors[0].zorder",
+        "unknown_field",
+    );
+    let r = validate(&v2_proj(json!({ "display": 0, "tiles": [0], "id": "p" })));
+    assert_eq!(r["errors"][0]["path"], "projectors[0].id");
+    assert_eq!(r["errors"][0]["code"], "unknown_field");
+    assert_eq!(
+        r["errors"][0]["message"],
+        "\"id\" is the ferrous.multiview/1 projector shape; /2 projectors are {display, fullscreen, label, tiles}"
+    );
+    let mut typo = v2_with_tiles(1);
+    typo["outpu"] = json!({});
+    only(&typo, "outpu", "unknown_field");
+    // The cap.
+    let mut many = v2_with_tiles(1);
+    many["projectors"] = (0..=MAX_PROJECTORS)
+        .map(|d| projector_v2(d, false, None, &[0]))
+        .collect();
+    only(&many, "projectors", "too_many_projectors");
+    // `output` fields.
+    let out = |f: fn(&mut Value)| {
+        let mut cfg = v2_with_tiles(1);
+        f(&mut cfg["output"]);
+        cfg
+    };
+    only(
+        &out(|o| o["width"] = json!(63)),
+        "output.width",
+        "out_of_range",
+    );
+    only(&out(|o| o["fps"] = json!(0)), "output.fps", "out_of_range");
+    only(
+        &out(|o| o["fps"] = json!(241)),
+        "output.fps",
+        "out_of_range",
+    );
+    only(
+        &out(|o| o["background"] = json!("red")),
+        "output.background",
+        "bad_color",
+    );
+    only(
+        &out(|o| o["height"] = json!("1080")),
+        "output.height",
+        "type",
+    );
+    // A v2 document keeps the v1 tile rules.
+    let mut tiles = v2_with_tiles(2);
+    tiles["tiles"][1]["index"] = json!(0);
+    only(&tiles, "tiles[1].index", "duplicate_index");
+}
+
+#[test]
+fn display_indexes_are_checked_against_the_shell_list() {
+    let mut cfg = v2_with_tiles(2);
+    cfg["projectors"] = json!([
+        projector_v2(0, true, None, &[0]),
+        projector_v2(2, false, None, &[1]),
+    ]);
+    // Without a display list only the structural bound applies.
+    assert_eq!(validate(&cfg)["ok"], true);
+    let r = validate_displays(&cfg, 2);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["displays"], json!([0, 1]));
+    let e = r["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["code"] == "display_missing")
+        .unwrap();
+    assert_eq!(e["path"], "projectors[1].display");
+    assert!(e["message"].as_str().unwrap().contains("display 2"));
+    assert_eq!(validate_displays(&cfg, 3)["ok"], true);
+    // A count of zero is an argument error, not "no displays exist".
+    let mut out = std::ptr::null_mut();
+    let t = c(&cfg.to_string());
+    assert_eq!(
+        unsafe { ferrous_multiview_validate_displays_json(t.as_ptr(), 0, &mut out) },
+        FERROUS_MULTIVIEW_E_INVALID
+    );
+    assert!(out.is_null());
+    assert!(last_error().contains("display_count"));
+    // A `/1` projector names its display by id, so the count does not apply to it.
+    assert_eq!(validate_displays(&with_tiles(1, "contain"), 1)["ok"], true);
+}
+
+#[test]
+fn v1_client_rejects_v2_only_fields_with_a_version_message() {
+    // `output` is a `/2` field.
+    let mut cfg = with_tiles(1, "contain");
+    cfg["output"] = json!({ "width": 1280, "height": 720, "fps": 30, "background": null });
+    let r = validate(&cfg);
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["schema"], "ferrous.multiview/1");
+    assert_eq!(r["errors"][0]["path"], "output");
+    assert_eq!(r["errors"][0]["code"], "schema_too_old");
+    assert!(r["errors"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("ferrous.multiview/2"));
+    // The `/2` projector fields, on a `/1` projector.
+    for field in ["tiles", "label"] {
+        let mut cfg = with_tiles(1, "contain");
+        let mut p = json!({ "id": "p", "target": "program" });
+        p[field] = if field == "tiles" {
+            json!([0])
+        } else {
+            json!("Program")
+        };
+        cfg["projectors"] = json!([p]);
+        let r = validate(&cfg);
+        assert_eq!(r["errors"][0]["path"], format!("projectors[0].{field}"));
+        assert_eq!(r["errors"][0]["code"], "schema_too_old");
+        assert!(r["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ferrous.multiview/2"));
+    }
+    // The version is not silently upgraded by validate or geometry.
+    let (doc, _) = validate::parse(&with_tiles(1, "contain").to_string());
+    assert_eq!(doc.version(), "ferrous.multiview/1");
+}
+
+#[test]
+fn v1_documents_upgrade_to_v2_without_projectors() {
+    let mut v1 = with_tiles(3, "cover");
+    for t in v1["tiles"].as_array_mut().unwrap() {
+        t["label_override"] = Value::Null;
+        t["muted"] = json!(false);
+    }
+    v1["projectors"] = json!([
+        { "id": "main", "target": "scene", "scene": "Scene 0", "display": "DISPLAY1",
+          "fullscreen": true, "window": null }
+    ]);
+    assert_eq!(validate(&v1)["ok"], true);
+    let up = upgrade(&v1).unwrap();
+    assert_eq!(up["schema"], "ferrous.multiview/2");
+    assert_eq!(up["tiles"], v1["tiles"]);
+    assert_eq!(up["projectors"], json!([]));
+    assert_eq!(
+        up["output"],
+        json!({ "width": 1920, "height": 1080, "fps": 30, "background": null })
+    );
+    assert_eq!(validate(&up)["ok"], true);
+    // Idempotent on a `/2` document, including its own output and projectors.
+    let mut real_v2 = v2_with_tiles(2);
+    real_v2["output"] = json!({ "width": 1600, "height": 900, "fps": 50, "background": "#202020" });
+    real_v2["projectors"] = json!([projector_v2(2, true, Some("Two"), &[0, 1])]);
+    assert_eq!(validate(&real_v2)["ok"], true);
+    assert_eq!(upgrade(&real_v2).unwrap(), real_v2);
+    assert_eq!(
+        upgrade(&up).unwrap(),
+        up,
+        "upgrade of an upgraded document is the identity"
+    );
+    // The grid and tiles mean exactly the same thing: same geometry bytes from either version.
+    assert_eq!(geometry(&v1, 1920, 1080), geometry(&up, 1920, 1080));
+    // An invalid document is not upgraded, and the first path is named.
+    let mut bad = v1.clone();
+    bad["tiles"][1]["fit"] = json!("zoom");
+    assert_eq!(upgrade(&bad), Err(FERROUS_MULTIVIEW_E_CONFIG));
+    assert!(last_error().contains("tiles[1].fit"));
 }
 
 #[test]
@@ -1180,12 +1531,32 @@ fn null_and_bad_arguments_are_errors_not_crashes() {
             FERROUS_MULTIVIEW_E_INVALID
         );
         assert_eq!(
+            ferrous_multiview_config_v2_json(std::ptr::null_mut()),
+            FERROUS_MULTIVIEW_E_INVALID
+        );
+        assert_eq!(
             ferrous_multiview_validate_json(std::ptr::null(), &mut out),
             FERROUS_MULTIVIEW_E_INVALID
         );
         assert!(out.is_null());
         assert!(last_error().contains("null"));
         let t = c("{}");
+        assert_eq!(
+            ferrous_multiview_validate_displays_json(std::ptr::null(), 1, &mut out),
+            FERROUS_MULTIVIEW_E_INVALID
+        );
+        assert_eq!(
+            ferrous_multiview_validate_displays_json(t.as_ptr(), 1, std::ptr::null_mut()),
+            FERROUS_MULTIVIEW_E_INVALID
+        );
+        assert_eq!(
+            ferrous_multiview_upgrade_json(std::ptr::null(), &mut out),
+            FERROUS_MULTIVIEW_E_INVALID
+        );
+        assert_eq!(
+            ferrous_multiview_upgrade_json(t.as_ptr(), std::ptr::null_mut()),
+            FERROUS_MULTIVIEW_E_INVALID
+        );
         assert_eq!(
             ferrous_multiview_validate_json(t.as_ptr(), std::ptr::null_mut()),
             FERROUS_MULTIVIEW_E_INVALID

@@ -10,7 +10,7 @@
 
 use serde_json::{json, Value};
 
-use crate::config::{Config, Tile};
+use crate::config::{Grid, Tile};
 use crate::grid::{self, Layout};
 
 /// Safe-area inset: 5% of each dimension on every side (broadcast "title safe"), 0 under 20 px.
@@ -126,7 +126,7 @@ pub fn truncate_label(text: &str, max: usize) -> String {
     s
 }
 
-fn label_text(cfg: &Config, t: &Tile) -> String {
+fn label_text(cfg: &Grid, t: &Tile) -> String {
     let source = match t.label_override.as_deref().map(str::trim) {
         Some(o) if !o.is_empty() => o,
         _ => t.scene.as_deref().unwrap_or("").trim(),
@@ -160,7 +160,7 @@ fn label_rect(base: Rect, text_chars: i64, tile_h: i64, position: &str) -> Rect 
     Rect { x, y, w, h }
 }
 
-pub fn compute(cfg: &Config, cw: u32, ch: u32) -> Value {
+pub fn compute(cfg: &Grid, cw: u32, ch: u32) -> Value {
     let layout = grid::plan(cfg, cw, ch);
     let (canvas_w, canvas_h) = (i64::from(cw), i64::from(ch));
     let cell_rect = |index: u32| -> Rect {
@@ -245,7 +245,7 @@ fn warnings(l: &Layout) -> Vec<Value> {
     w
 }
 
-fn tile_json(cfg: &Config, t: &Tile, tile: Rect, cw: i64, ch: i64) -> Value {
+fn tile_json(cfg: &Grid, t: &Tile, tile: Rect, cw: i64, ch: i64) -> Value {
     let source = match t.fit.as_str() {
         "cover" => cover(tile, cw, ch),
         "stretch" => tile,

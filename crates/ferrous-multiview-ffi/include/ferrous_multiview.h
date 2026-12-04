@@ -76,21 +76,51 @@ const char *ferrous_multiview_last_error(void);
 void ferrous_multiview_string_free(char *s);
 
 /**
- * The default `ferrous.multiview/1` config as JSON. It validates.
+ * The default `ferrous.multiview/1` config as JSON. It validates. Kept unchanged for `/1`-only
+ * clients; use `ferrous_multiview_config_v2_json` for the `/2` shape.
  */
 FerrousMultiviewCode ferrous_multiview_config_json(char **out_json);
 
 /**
- * Validates a config. Returns 0 with `{"ok": bool, "errors": [{"path","code","message"}]}`
+ * The default `ferrous.multiview/2` config as JSON: the default grid, the default `output`
+ * (1920x1080, 30 fps, grid background) and no projectors. It validates.
+ */
+FerrousMultiviewCode ferrous_multiview_config_v2_json(char **out_json);
+
+/**
+ * Validates a config of either version. Returns 0 with
+ * `{"ok": bool, "schema": "ferrous.multiview/1"|"ferrous.multiview/2", "errors": [{"path","code","message"}]}`
  * whether or not the config is valid; the error codes are `E_INVALID` (null/non-UTF-8 argument)
  * and `E_TOO_LARGE` only. Text that is not JSON is a result (`invalid_json`), not an API error.
+ * A `/2` projector's `display` is checked to be a bounded integer here; whether that display
+ * exists needs `ferrous_multiview_validate_displays_json`.
  */
 FerrousMultiviewCode ferrous_multiview_validate_json(const char *config_json, char **out_json);
 
 /**
+ * Validates a config against the shell's `display_count` connected displays (1..). `/2`
+ * projectors must name an existing display, so a bad index is `display_missing` on
+ * `projectors[i].display` and the result carries `"displays": [0, 1, ...]`. `/1` projectors name
+ * displays by string id, so the count does not apply to them. `E_INVALID` for a display count of
+ * 0 or a bad argument.
+ */
+FerrousMultiviewCode ferrous_multiview_validate_displays_json(const char *config_json, uint32_t display_count, char **out_json);
+
+/**
+ * Upgrades a config of either version to `ferrous.multiview/2`. The grid, tiles, labels and safe
+ * area are carried unchanged; a `/1` document's projectors are **not** carried (a `/1` projector
+ * named a `target` and a display string id, which `/2` does not have), and `output` takes the
+ * defaults. A `/2` document is returned unchanged. `E_CONFIG` if the input does not validate
+ * (the first failing path is in the last error); the input is not modified.
+ */
+FerrousMultiviewCode ferrous_multiview_upgrade_json(const char *config_json, char **out_json);
+
+/**
  * Computes the grid and every tile's rectangles for a canvas of `canvas_width` x `canvas_height`
- * pixels (64 x 36 to 16384 x 16384). `E_CONFIG` if the config does not validate (the first
- * failing path is in the last error), `E_RANGE` for a canvas outside the limits.
+ * pixels (64 x 36 to 16384 x 16384), from a `/1` or `/2` config (the grid and tiles are identical
+ * in both). For a `/2` config, pass its `output.width`/`output.height` when laying out the
+ * flattened grid. `E_CONFIG` if the config does not validate (the first failing path is in the
+ * last error), `E_RANGE` for a canvas outside the limits.
  */
 FerrousMultiviewCode ferrous_multiview_geometry_json(const char *config_json, uint32_t canvas_width, uint32_t canvas_height, char **out_json);
 
