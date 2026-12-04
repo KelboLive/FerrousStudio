@@ -298,7 +298,13 @@ pub unsafe extern "C" fn ferrous_scene_remove(
     })
 }
 
-/// Renames the scene at `index`.
+/// Renames the scene at `index` and rewrites every nested-scene item that referred to it.
+///
+/// Nested scenes are referenced by **name** (`SourceConfig::Scene`), so the rename also retargets
+/// every reference to the old name; clone references are item ids and are untouched. Renaming to
+/// the name of another scene is refused (`FERROUS_E_INVALID`, message through
+/// `ferrous_engine_last_error`) because two scenes with one name would make the references
+/// ambiguous. An out-of-range index is refused the same way. A rejected rename changes nothing.
 ///
 /// # Safety
 /// `handle` must be live; `name` must be NUL-terminated UTF-8.
@@ -323,15 +329,10 @@ pub unsafe extern "C" fn ferrous_scene_rename(
         let name = name.to_owned();
         let index = index as usize;
         match handle.inner.mutate_collection(|collection| {
-            let count = collection.scenes.len();
-            let scene = collection.scenes.get_mut(index).ok_or_else(|| {
-                remember_invalid(
-                    handle,
-                    format!("scene index {index} is out of range ({count} scenes)"),
-                )
-            })?;
-            scene.name = name;
-            Ok(())
+            collection
+                .rename_scene(index, name)
+                .map(|_| ())
+                .map_err(|message| remember_invalid(handle, message))
         }) {
             Ok(()) => FERROUS_OK,
             Err(code) => code,
@@ -469,6 +470,10 @@ pub unsafe extern "C" fn ferrous_scene_save(handle: *mut FerrousEngine) -> Ferro
 /// transform to the identity, both filter chains to empty). Unknown fields are ignored. On
 /// failure `*out_id` is set to 0.
 ///
+/// A `Scene` source is accepted when it would not close a nesting cycle. A cycle (including a
+/// scene nesting itself) returns `FERROUS_E_INVALID`, the message through
+/// `ferrous_engine_last_error` names the scenes and the path, and nothing changes.
+///
 /// # Safety
 /// `handle` must be live; `item_json` must be NUL-terminated UTF-8; `out_id` writable or null.
 #[no_mangle]
@@ -524,6 +529,13 @@ pub unsafe extern "C" fn ferrous_source_add_json(
                 Ok(item) => item,
                 Err(message) => return Err(remember_invalid(handle, message)),
             };
+            if let SourceConfig::Scene { name } = &item.source {
+                if let Some(cycle) = collection.would_cycle(scene_index, name) {
+                    let own = &collection.scenes[scene_index].name;
+                    let message = cycle_message(own, name, &cycle);
+                    return Err(remember_invalid(handle, message));
+                }
+            }
             collection.scenes[scene_index].items.push(item);
             Ok(id)
         }) {
@@ -550,6 +562,8 @@ pub unsafe extern "C" fn ferrous_source_add_json(
 /// are not merged item by item), and omitting them leaves the stored chains untouched. Each
 /// entry is a `ferrous_core::filters::Filter`: `{"kind":..., "enabled":..., <settings>}`.
 /// Unknown fields are ignored. An unknown id returns `FERROUS_E_INVALID` and changes nothing.
+/// Replacing `source` with a `Scene` that would close a nesting cycle is refused the same way,
+/// and the message names the path.
 ///
 /// # Safety
 /// `handle` must be live; `item_json` must be NUL-terminated UTF-8.
@@ -576,9 +590,17 @@ pub unsafe extern "C" fn ferrous_source_update_json(
             Err(code) => return code,
         };
         match handle.inner.mutate_collection(|collection| {
-            let (scene, item) = locate(collection, id)
+            let (scene, index) = locate(collection, id)
                 .ok_or_else(|| remember_invalid(handle, format!("source id {id} was not found")))?;
-            let item = &mut collection.scenes[scene].items[item];
+            // Retargeting a nested scene may close a cycle; check before touching the item.
+            if let Some(SourceConfig::Scene { name }) = &patch.source {
+                if let Some(cycle) = collection.would_cycle(scene, name) {
+                    let own = &collection.scenes[scene].name;
+                    let message = cycle_message(own, name, &cycle);
+                    return Err(remember_invalid(handle, message));
+                }
+            }
+            let item = &mut collection.scenes[scene].items[index];
             if let Some(name) = patch.name {
                 item.name = name;
             }
@@ -615,9 +637,11 @@ pub unsafe extern "C" fn ferrous_source_update_json(
 
 /// Removes a source by its stable item id.
 ///
-/// Its vertical-canvas placement is removed with it. Other sources are untouched (a `Clone` that
-/// pointed at the removed id will report a source error instead of silently retargeting). An
-/// unknown id returns `FERROUS_E_INVALID` and changes nothing.
+/// Its vertical-canvas placement is removed with it. Other sources are untouched: a `Clone` that
+/// pointed at the removed id keeps that id and is **not** retargeted or cleared. The engine draws
+/// nothing for such a clone (there is no error channel for one layer; no source error is set), so
+/// the shell should flag the row; the scene doctor reports it as `clone_source_missing`. An unknown
+/// id returns `FERROUS_E_INVALID` and changes nothing.
 ///
 /// # Safety
 /// `handle` must be live.
@@ -870,6 +894,14 @@ pub unsafe extern "C" fn ferrous_source_retry(handle: *mut FerrousEngine, id: u6
 fn remember_invalid(handle: &FerrousEngine, message: impl Into<String>) -> FerrousCode {
     remember_error(handle, message.into());
     FERROUS_E_INVALID
+}
+
+/// The message for a refused nesting edit: names the scene, the target and the cycle it would close.
+fn cycle_message(scene: &str, target: &str, cycle: &[String]) -> String {
+    format!(
+        "scene \"{scene}\" cannot nest \"{target}\": that would create a cycle ({})",
+        cycle.join(" -> ")
+    )
 }
 
 #[cfg(test)]

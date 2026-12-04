@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -1089,6 +1090,110 @@ impl SceneCollection {
         }
     }
 
+    /// Renames the scene at `index` and rewrites every nested-scene item that referred to it by
+    /// name, so the references keep pointing at the same scene.
+    ///
+    /// Nested scenes are keyed by **name** (`SourceConfig::Scene { name }`), while clones are keyed
+    /// by item id and need no rewrite. Renaming to the name of another scene is refused: with two
+    /// scenes sharing a name, rewriting a reference would be ambiguous and the renderer would pick
+    /// whichever appears first, so the rename would silently retarget it.
+    ///
+    /// Returns the previous name on success. Nothing changes on an error.
+    pub fn rename_scene(
+        &mut self,
+        index: usize,
+        name: impl Into<String>,
+    ) -> Result<String, String> {
+        let name = name.into();
+        let count = self.scenes.len();
+        let old = self
+            .scenes
+            .get(index)
+            .ok_or_else(|| format!("scene index {index} is out of range ({count} scenes)"))?
+            .name
+            .clone();
+        if name == old {
+            return Ok(old);
+        }
+        if let Some(other) = self
+            .scenes
+            .iter()
+            .enumerate()
+            .find(|(i, s)| *i != index && s.name == name)
+            .map(|(i, _)| i)
+        {
+            return Err(format!(
+                "another scene (index {other}) is already named \"{name}\"; nested scenes are \
+                 referenced by name, so the rename would retarget them"
+            ));
+        }
+        self.scenes[index].name = name.clone();
+        for scene in &mut self.scenes {
+            for item in &mut scene.items {
+                if let SourceConfig::Scene { name: target } = &mut item.source {
+                    if *target == old {
+                        *target = name.clone();
+                    }
+                }
+            }
+        }
+        Ok(old)
+    }
+
+    /// Whether adding an item that nests scene `target` to the scene at `scene` would close a
+    /// nesting cycle, and the cycle it would close as scene names (`["A", "B", "A"]`).
+    ///
+    /// Nested scenes are referenced by name, so the walk follows every scene with a matching name
+    /// (a hand-edited file with duplicate names is already invalid; treating all of them as targets
+    /// is the conservative answer). `target` equal to the scene's own name is a self-cycle.
+    ///
+    /// This only answers whether a *new* edge would close a loop. A collection that already
+    /// contains one still renders: the compositor stops at its depth cap (and the scene doctor
+    /// reports `scene_cycle`), so refusing to load or edit it further would strand the user.
+    pub fn would_cycle(&self, scene: usize, target: &str) -> Option<Vec<String>> {
+        let own = self.scenes.get(scene)?;
+        // Breadth-first from every scene named `target`; `parent` rebuilds the path back to it.
+        let mut parent: Vec<Option<usize>> = vec![None; self.scenes.len()];
+        let mut seen = vec![false; self.scenes.len()];
+        let mut queue = VecDeque::new();
+        for (i, s) in self.scenes.iter().enumerate() {
+            if s.name == target {
+                seen[i] = true;
+                queue.push_back(i);
+            }
+        }
+        let mut found = None;
+        while let Some(i) = queue.pop_front() {
+            if i == scene {
+                found = Some(i);
+                break;
+            }
+            for item in &self.scenes[i].items {
+                let SourceConfig::Scene { name } = &item.source else {
+                    continue;
+                };
+                for (j, s) in self.scenes.iter().enumerate() {
+                    if s.name == *name && !seen[j] {
+                        seen[j] = true;
+                        parent[j] = Some(i);
+                        queue.push_back(j);
+                    }
+                }
+            }
+        }
+        let mut at = found?;
+        // `parent` runs from the scene being edited back to `target`; reverse it into a cycle that
+        // starts and ends at the scene being edited.
+        let mut names = vec![self.scenes[at].name.clone()];
+        while let Some(p) = parent[at] {
+            names.push(self.scenes[p].name.clone());
+            at = p;
+        }
+        names.reverse();
+        names.insert(0, own.name.clone());
+        Some(names)
+    }
+
     /// Where `id` lives: (scene index, item index).
     fn locate(&self, id: u64) -> Option<(usize, usize)> {
         self.scenes
@@ -1416,6 +1521,131 @@ mod tests {
         let mut c = SceneCollection::default();
         c.remove_scene(0);
         assert_eq!(c.scenes.len(), 1);
+    }
+
+    /// Nested scenes are keyed by name: a rename must retarget every reference, and a save/load
+    /// round trip must keep the collection valid (no dangling names).
+    #[test]
+    fn renaming_a_scene_rewrites_every_nested_reference() {
+        let mut c = SceneCollection {
+            scenes: vec![Scene::new("A"), Scene::new("B"), Scene::new("C")],
+            ..Default::default()
+        };
+        let b_index = 1;
+        c.add_item_to(0, "nest B", SourceConfig::Scene { name: "B".into() });
+        c.add_item_to(0, "nest C", SourceConfig::Scene { name: "C".into() });
+        // A clone is keyed by item id, not by name: it must survive untouched.
+        let cam = c.add_item_to(
+            1,
+            "cam",
+            SourceConfig::Color {
+                bgra: [1, 2, 3, 255],
+                width: 8,
+                height: 8,
+            },
+        );
+        let clone = c.add_item_to(2, "cam clone", SourceConfig::Clone { source: cam });
+
+        assert_eq!(c.rename_scene(b_index, "B renamed").unwrap(), "B");
+        let nested: Vec<_> = c.scenes[0]
+            .items
+            .iter()
+            .filter_map(|i| match &i.source {
+                SourceConfig::Scene { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(nested, vec!["B renamed", "C"]);
+        assert!(matches!(
+            c.scenes[2].items.iter().find(|i| i.id == clone).unwrap().source,
+            SourceConfig::Clone { source } if source == cam
+        ));
+
+        // A name another scene already uses is refused: rewriting would be ambiguous.
+        let before = c.clone();
+        let error = c.rename_scene(b_index, "C").unwrap_err();
+        assert!(error.contains("already named \"C\""), "{error}");
+        assert_eq!(c, before);
+
+        // The renamed collection saves and loads unchanged, references included.
+        let dir = std::env::temp_dir().join("ferrous-scene-rename-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.json");
+        c.save(&path).unwrap();
+        let loaded = SceneCollection::load(&path).unwrap();
+        assert_eq!(loaded, c);
+        assert!(loaded.scenes[0].items.iter().any(|i| match &i.source {
+            SourceConfig::Scene { name } => name == "B renamed",
+            _ => false,
+        }));
+        // Renaming out of range changes nothing and says which index failed.
+        let mut unchanged = c.clone();
+        let error = unchanged.rename_scene(99, "X").unwrap_err();
+        assert!(error.contains("out of range"), "{error}");
+        assert_eq!(unchanged, c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cycles are found by name (a scene may nest a scene that is already on the path). The
+    /// reported path names the scenes from the edited scene back to itself.
+    #[test]
+    fn would_cycle_names_the_nesting_path() {
+        let mut c = SceneCollection {
+            scenes: vec![
+                Scene::new("A"),
+                Scene::new("B"),
+                Scene::new("C"),
+                Scene::new("D"),
+                Scene::new("E"),
+            ],
+            ..Default::default()
+        };
+        c.add_item_to(0, "nest B", SourceConfig::Scene { name: "B".into() });
+        c.add_item_to(1, "nest C", SourceConfig::Scene { name: "C".into() });
+        c.add_item_to(2, "nest D", SourceConfig::Scene { name: "D".into() });
+        c.add_item_to(3, "nest E", SourceConfig::Scene { name: "E".into() });
+
+        // Edges forward along the chain are safe: A -> C, B -> D and C -> E do not close a loop.
+        assert_eq!(c.would_cycle(0, "C"), None);
+        assert_eq!(c.would_cycle(1, "D"), None);
+        assert_eq!(c.would_cycle(2, "E"), None);
+        // An edge back up the chain is a cycle: D -> A closes D -> A -> B -> C -> D.
+        assert_eq!(
+            c.would_cycle(3, "A"),
+            Some(vec![
+                "D".into(),
+                "A".into(),
+                "B".into(),
+                "C".into(),
+                "D".into(),
+            ])
+        );
+        // A -> A is a self-cycle.
+        assert_eq!(c.would_cycle(0, "A"), Some(vec!["A".into(), "A".into()]));
+
+        // E nests A, so A -> D (D -> E -> A) closes A -> D -> E -> A.
+        c.add_item_to(4, "nest A", SourceConfig::Scene { name: "A".into() });
+        assert_eq!(
+            c.would_cycle(0, "D"),
+            Some(vec!["A".into(), "D".into(), "E".into(), "A".into(),])
+        );
+        // From D's point of view, nesting C closes D -> E -> A -> B -> C -> D.
+        assert_eq!(
+            c.would_cycle(2, "D"),
+            Some(vec![
+                "C".into(),
+                "D".into(),
+                "E".into(),
+                "A".into(),
+                "B".into(),
+                "C".into(),
+            ])
+        );
+        // Editing a scene that is not in the loop is still safe.
+        let mut other = c.clone();
+        other.add_scene("F");
+        assert_eq!(other.would_cycle(5, "A"), None);
     }
 }
 

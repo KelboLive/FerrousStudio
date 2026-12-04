@@ -3594,6 +3594,9 @@ fn render_loop(
     // Which canvases the last frame drew; decides which of the program scene's items need to run.
     let mut canvas_use = CanvasUse::BOTH;
     let mut last_sync = Instant::now();
+    // One warning per truncated nested path (the render loop clears the set when the collection
+    // changes): a fixed collection must not repeat it every frame.
+    let mut nest_warnings = NestWarnings::with_events(shared.events.clone());
     // A connected Link holds its last picture on unchanged frames. Refresh it about once a second
     // (as a keyframe) while it is still, so a receiver that joins starts promptly and the receiver's
     // stall watchdog never fires; that costs one encode a second, not 60.
@@ -3819,11 +3822,14 @@ fn render_loop(
         let scenes = shared.scenes.lock().clone();
         // Diff sources against the scenes only when they changed, plus a
         // periodic pass to restart dead sources and retry failed ones.
-        if !last_synced
+        let collection_changed = !last_synced
             .as_ref()
-            .is_some_and(|p| Arc::ptr_eq(p, &scenes))
-            || last_sync.elapsed() >= Duration::from_millis(250)
-        {
+            .is_some_and(|p| Arc::ptr_eq(p, &scenes));
+        if collection_changed {
+            // A fixed path may be deep again after this edit; report it once more.
+            nest_warnings.reported.clear();
+        }
+        if collection_changed || last_sync.elapsed() >= Duration::from_millis(250) {
             let program_idx = scenes.current.min(scenes.scenes.len().saturating_sub(1));
             let mut link_targets: Vec<_> = shared
                 .links
@@ -4239,6 +4245,8 @@ fn render_loop(
                 &mut cache,
                 &mut compositor,
                 0,
+                &mut Vec::new(),
+                &mut nest_warnings,
             )
         };
         compositor.set_encode_pts(None);
@@ -4273,8 +4281,17 @@ fn render_loop(
                     }
                     to
                 } else {
-                    let from =
-                        compose_nested(&t.from, Some(&scenes), &mut cache, &mut compositor, 0);
+                    let from = {
+                        compose_nested(
+                            &t.from,
+                            Some(&scenes),
+                            &mut cache,
+                            &mut compositor,
+                            0,
+                            &mut Vec::new(),
+                            &mut nest_warnings,
+                        )
+                    };
                     match &t.cfg.kind {
                         ferrous_core::TransitionKind::Stinger { cut_point_ms, .. } => {
                             let under = if elapsed < *cut_point_ms as f32 {
@@ -4431,6 +4448,7 @@ fn render_loop(
                 vr,
                 *size,
                 (video.base_width, video.base_height),
+                &mut nest_warnings,
             );
             vr.set_encode_pts(None);
             if on_gpu {
@@ -4456,6 +4474,7 @@ fn render_loop(
                         vr,
                         *size,
                         (video.base_width, video.base_height),
+                        &mut nest_warnings,
                     );
                     ferrous_render::transitions::apply(&t.cfg.kind, &from, &to, p.min(1.0))
                 }
@@ -4591,8 +4610,15 @@ fn render_loop(
                     ferrous_core::LinkSourceTarget::Program => l.sender.push_frame(&canvas),
                     ferrous_core::LinkSourceTarget::Scene { name } => {
                         if let Some(sc) = scenes.scenes.iter().find(|s| s.name == *name) {
-                            let f =
-                                compose_nested(sc, Some(&scenes), &mut cache, &mut compositor, 0);
+                            let f = compose_nested(
+                                sc,
+                                Some(&scenes),
+                                &mut cache,
+                                &mut compositor,
+                                0,
+                                &mut Vec::new(),
+                                &mut nest_warnings,
+                            );
                             l.sender.push_frame(&f);
                         }
                     }
@@ -4658,6 +4684,8 @@ fn render_loop(
                     &mut cache,
                     &mut compositor,
                     0,
+                    &mut Vec::new(),
+                    &mut nest_warnings,
                 );
                 if !same_buffer(&studio_src, &f) {
                     studio_src = Some(f.data.clone());
@@ -4684,6 +4712,8 @@ fn render_loop(
                     &mut cache,
                     &mut compositor,
                     0,
+                    &mut Vec::new(),
+                    &mut nest_warnings,
                 );
                 let (w, h, rgba) = ferrous_render::preview_rgba(&f, 360);
                 serial += 1;
@@ -4737,7 +4767,17 @@ fn render_loop(
                         vertical: Vec::new(),
                         transition: None,
                     };
-                    let f = compose_nested(&scene, Some(&scenes), &mut cache, &mut compositor, 0);
+                    let f = {
+                        compose_nested(
+                            &scene,
+                            Some(&scenes),
+                            &mut cache,
+                            &mut compositor,
+                            0,
+                            &mut Vec::new(),
+                            &mut nest_warnings,
+                        )
+                    };
                     let (w, h) = (
                         ((sw as f32 * fit).round() as u32).min(f.width),
                         ((sh as f32 * fit).round() as u32).min(f.height),
@@ -5561,17 +5601,68 @@ fn run_filters(
         .collect()
 }
 
-/// Samples, filters and composes one scene's visible items.
-/// Max depth for scenes nested in scenes (also stops cycles).
+/// How deep nested scenes may draw, as the number of nested compositions under the top-level
+/// scene: levels 1..=[`MAX_NESTING`]+1 are drawn, so a chain of five scenes shows its whole
+/// picture and a sixth scene draws nothing. A deeper (or cyclic) path is reported once by
+/// [`NestWarnings`] instead of silently becoming an empty layer.
 const MAX_NESTING: usize = 4;
 
-fn compose_nested(
-    scene: &ferrous_core::Scene,
-    all: Option<&SceneCollection>,
+/// The nested-scene walk's one-off diagnostics.
+///
+/// `compose_nested` runs every frame, so a truncation is remembered by its path and reported once
+/// (as an engine event and a log line) instead of 60 times a second. The render loop clears the set
+/// when the collection changes, so a user who reintroduces a deep path is told again.
+#[derive(Default)]
+struct NestWarnings {
+    events: Option<Sender<EngineEvent>>,
+    reported: HashSet<String>,
+}
+
+impl NestWarnings {
+    fn with_events(events: Sender<EngineEvent>) -> Self {
+        Self {
+            events: Some(events),
+            reported: HashSet::new(),
+        }
+    }
+
+    /// Reports a path that the depth cap cut, unless it was already reported.
+    ///
+    /// `depth` is the composition depth the target would have had; `path` is the scene names from
+    /// the top-level scene to `from` (`target` is appended here).
+    fn truncated(&mut self, from: &str, target: &str, depth: usize, path: &[&str]) {
+        let mut chain = String::new();
+        for name in path.iter().chain(std::iter::once(&target)) {
+            if !chain.is_empty() {
+                chain.push_str(" -> ");
+            }
+            chain.push_str(name);
+        }
+        if !self.reported.insert(chain.clone()) {
+            return;
+        }
+        let message = format!(
+            "scene \"{from}\" nests \"{target}\" at nesting depth {depth}, past the limit of \
+             {MAX_NESTING} nested scenes: that layer draws nothing (path: {chain})"
+        );
+        log::warn!("{message}");
+        if let Some(events) = &self.events {
+            let _ = events.try_send(EngineEvent::Error(format!("Nested scenes: {message}")));
+        }
+    }
+}
+
+/// Samples, filters and composes one scene's visible items.
+fn compose_nested<'a>(
+    scene: &'a ferrous_core::Scene,
+    all: Option<&'a SceneCollection>,
     cache: &mut HashMap<u64, CachedSource>,
     compositor: &mut Renderer,
     depth: usize,
+    path: &mut Vec<&'a str>,
+    warnings: &mut NestWarnings,
 ) -> VideoFrame {
+    path.push(scene.name.as_str());
     // One slot per drawn item, in order; filtered frames are dropped into
     // their slots once every chain has run.
     let mut slots: Vec<(
@@ -5590,15 +5681,38 @@ fn compose_nested(
         // placement into the smaller space; crop/rotation/opacity/blend stay untouched.
         let transform = compositor.scale_transform(transform);
         if let (SourceConfig::Scene { name }, Some(all)) = (&item.source, all) {
-            if depth < MAX_NESTING && *name != scene.name {
-                if let Some(inner) = all.scenes.iter().find(|s| s.name == *name) {
-                    let f = compose_nested(inner, Some(all), cache, compositor, depth + 1);
-                    if let Some(c) = cache.get_mut(&item.id) {
-                        c.size = (f.width, f.height);
-                    }
-                    slots.push((f, transform, Vec::new()));
-                    ids.push(item.id);
+            let inner = all.scenes.iter().find(|s| s.name == *name);
+            if let Some(inner) = inner.filter(|_| depth < MAX_NESTING && *name != scene.name) {
+                let f = compose_nested(
+                    inner,
+                    Some(all),
+                    cache,
+                    compositor,
+                    depth + 1,
+                    path,
+                    warnings,
+                );
+                if let Some(c) = cache.get_mut(&item.id) {
+                    c.size = (f.width, f.height);
                 }
+                // A nested scene is composed on the CPU (see `compose_transparent`), so its own
+                // filter chain runs here, exactly like a normal layer on the CPU compositor. It
+                // adds no GPU pass, which `GPU-BUDGET.md` requires.
+                if item.video_filters.iter().any(|f| f.enabled) {
+                    jobs.push(FilterJob {
+                        slot: slots.len(),
+                        id: item.id,
+                        frame: f.to_bgra(),
+                        filters: &item.video_filters,
+                    });
+                } else if let Some(c) = cache.get_mut(&item.id) {
+                    c.filter_error = None;
+                }
+                slots.push((f, transform, Vec::new()));
+                ids.push(item.id);
+            } else if inner.is_some() && depth >= MAX_NESTING && *name != scene.name {
+                // The cap cut this layer: say so once per path instead of drawing nothing silently.
+                warnings.truncated(scene.name.as_str(), name, depth + 1, path);
             }
             continue;
         }
@@ -5659,13 +5773,15 @@ fn compose_nested(
             filters: plan,
         })
         .collect();
-    if depth > 0 {
+    let out = if depth > 0 {
         compositor.compose_transparent(&layers)
     } else {
         let out = compositor.compose_timed(&layers);
         attribute(cache, &ids, &out);
         out.frame
-    }
+    };
+    path.pop();
+    out
 }
 
 /// Where to draw an item this frame, or `None` when it's hidden. Tracks when its visibility last
@@ -5764,14 +5880,17 @@ fn attribute(cache: &mut HashMap<u64, CachedSource>, ids: &[u64], out: &ferrous_
 }
 
 /// Composes a scene on the vertical canvas using its vertical layout.
-fn compose_vertical(
-    scene: &ferrous_core::Scene,
-    all: &SceneCollection,
+fn compose_vertical<'a>(
+    scene: &'a ferrous_core::Scene,
+    all: &'a SceneCollection,
     cache: &mut HashMap<u64, CachedSource>,
     compositor: &mut Renderer,
     canvas: (u32, u32),
     main: (u32, u32),
+    warnings: &mut NestWarnings,
 ) -> VideoFrame {
+    // The vertical scene is a scene the user sees as the top level, so it starts the nesting path.
+    let mut path = vec![scene.name.as_str()];
     let mut slots: Vec<(
         VideoFrame,
         ferrous_core::Transform,
@@ -5780,12 +5899,14 @@ fn compose_vertical(
     let mut ids: Vec<u64> = Vec::new();
     let mut jobs: Vec<FilterJob<'_>> = Vec::new();
     for item in &scene.items {
-        let mut filtered = false;
+        let nested = matches!(item.source, SourceConfig::Scene { .. });
         let frame = if let SourceConfig::Scene { name } = &item.source {
             all.scenes
                 .iter()
                 .find(|s| s.name == *name && s.name != scene.name)
-                .map(|inner| compose_nested(inner, Some(all), cache, compositor, 1))
+                .map(|inner| {
+                    compose_nested(inner, Some(all), cache, compositor, 1, &mut path, warnings)
+                })
         } else {
             let gpu = (compositor.takes_gpu_frames() || compositor.takes_nv12_frames())
                 && gpu_resident_ok(&item.video_filters);
@@ -5795,7 +5916,7 @@ fn compose_vertical(
             {
                 f = item_frame_with(cache, item, false);
             }
-            f.inspect(|_| filtered = item.video_filters.iter().any(|f| f.enabled))
+            f
         };
         let Some(f) = frame else { continue };
         // The size the UI hit-tests with and OBS-imported layouts resolve against. The main canvas
@@ -5806,8 +5927,10 @@ fn compose_vertical(
         let (t, visible) = scene.vertical_layout(item, canvas, main);
         if visible {
             let mut plan = Vec::new();
-            if filtered {
-                let planned = if compositor.is_gpu() {
+            if item.video_filters.iter().any(|f| f.enabled) {
+                // A nested scene's frame was composed on the CPU and is filtered on the CPU too,
+                // like its main-canvas counterpart; that keeps the vertical path's GPU passes flat.
+                let planned = if compositor.is_gpu() && !nested {
                     cache.get_mut(&item.id).and_then(|c| {
                         c.filters
                             .plan(&f, &item.video_filters)
@@ -5828,6 +5951,8 @@ fn compose_vertical(
                         filters: &item.video_filters,
                     }),
                 }
+            } else if let Some(c) = cache.get_mut(&item.id) {
+                c.filter_error = None;
             }
             slots.push((f, t, plan));
             ids.push(item.id);
@@ -7168,8 +7293,27 @@ mod idle_tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        let a = compose_nested(&c.scenes[0], Some(&c), &mut cache, &mut gpu, 0);
-        let b = compose_nested(&c.scenes[0], Some(&c), &mut cache, &mut cpu, 0);
+        let mut warnings = NestWarnings::default();
+        let mut path = Vec::new();
+        let a = compose_nested(
+            &c.scenes[0],
+            Some(&c),
+            &mut cache,
+            &mut gpu,
+            0,
+            &mut path,
+            &mut warnings,
+        );
+        path.clear();
+        let b = compose_nested(
+            &c.scenes[0],
+            Some(&c),
+            &mut cache,
+            &mut cpu,
+            0,
+            &mut path,
+            &mut warnings,
+        );
         let worst = a
             .data
             .iter()
@@ -7237,6 +7381,269 @@ mod idle_tests {
         assert!(
             item_frame(&mut cache, &item(me)).is_none(),
             "a self-clone shows nothing"
+        );
+    }
+
+    /// A nested-scene item's filter chain is the item's own chain, like any other layer: it draws
+    /// filtered (it used to be dropped silently), and it matches the same source + filter flattened
+    /// into the scene.
+    #[test]
+    fn a_nested_scene_item_applies_its_own_filters() {
+        use ferrous_core::filters::{Filter, VideoFilter};
+        let chain = vec![Filter {
+            enabled: true,
+            filter: VideoFilter::ColorCorrection {
+                gamma: 0.2,
+                contrast: 0.2,
+                brightness: 0.15,
+                saturation: 0.4,
+                hue_shift: 25.0,
+                opacity: 1.0,
+            },
+        }];
+        let colour = SourceConfig::Color {
+            bgra: [30, 90, 210, 255],
+            width: 32,
+            height: 32,
+        };
+
+        // Nested: A holds nested scene B; B holds the colour; the nested item carries the filter.
+        let mut nested = SceneCollection::default();
+        nested.scenes = vec![ferrous_core::Scene::new("A"), ferrous_core::Scene::new("B")];
+        let inner = nested.add_item_to(1, "colour", colour.clone());
+        nested.add_item_to(0, "B", SourceConfig::Scene { name: "B".into() });
+        nested.scenes[0].items[0].video_filters = chain.clone();
+
+        // Flattened: A holds the same colour with the same filter.
+        let mut flat = SceneCollection::default();
+        flat.scenes = vec![ferrous_core::Scene::new("A")];
+        let flat_item = flat.add_item_to(0, "colour", colour);
+        flat.scenes[0].items[0].video_filters = chain;
+
+        let env = test_env();
+        let mut ncache = HashMap::new();
+        let mut fcache = HashMap::new();
+        sync_sources(
+            &mut ncache,
+            &nested,
+            &env,
+            &shown_items(&nested, 0, None, None, &[]),
+        );
+        sync_sources(
+            &mut fcache,
+            &flat,
+            &env,
+            &shown_items(&flat, 0, None, None, &[]),
+        );
+        let wait = |cache: &mut HashMap<u64, CachedSource>, item: &ferrous_core::SceneItem| {
+            for _ in 0..100 {
+                if item_frame(cache, item).is_some() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        assert!(
+            wait(
+                &mut ncache,
+                nested.scenes[1]
+                    .items
+                    .iter()
+                    .find(|i| i.id == inner)
+                    .unwrap()
+            ),
+            "the nested colour produced a frame"
+        );
+        assert!(
+            wait(
+                &mut fcache,
+                flat.scenes[0]
+                    .items
+                    .iter()
+                    .find(|i| i.id == flat_item)
+                    .unwrap()
+            ),
+            "the flattened colour produced a frame"
+        );
+
+        let compose = |c: &SceneCollection, cache: &mut HashMap<u64, CachedSource>| {
+            let mut renderer = Renderer::new(32, 32, false).0;
+            compose_nested(
+                &c.scenes[0],
+                Some(c),
+                cache,
+                &mut renderer,
+                0,
+                &mut Vec::new(),
+                &mut NestWarnings::default(),
+            )
+        };
+        let filtered = compose(&nested, &mut ncache);
+        let flattened = compose(&flat, &mut fcache);
+        let worst = filtered
+            .data
+            .iter()
+            .zip(flattened.data.iter())
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap();
+        assert!(
+            worst <= 1,
+            "a filtered nested scene differs from the flattened source by {worst}"
+        );
+
+        // The same nested scene without the chain must look different: proves it was applied, not
+        // dropped (the old behaviour).
+        nested.scenes[0].items[0].video_filters.clear();
+        let unfiltered = compose(&nested, &mut ncache);
+        let changed = filtered
+            .data
+            .iter()
+            .zip(unfiltered.data.iter())
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap();
+        assert!(
+            changed > 4,
+            "the nested item's filter must change the picture (difference {changed})"
+        );
+    }
+
+    /// The depth cap cuts a path, reports it exactly once (engine event) naming the scenes and the
+    /// depth, and keeps drawing the levels below the cap deterministically. It does not draw the
+    /// truncated layer silently.
+    #[test]
+    fn the_nesting_depth_cap_is_reported_once_per_path() {
+        let names = ["A", "B", "C", "D", "E", "F"];
+        let mut c = SceneCollection::default();
+        c.scenes = names.iter().map(|n| ferrous_core::Scene::new(*n)).collect();
+        for (i, next) in names.iter().skip(1).enumerate() {
+            c.add_item_to(
+                i,
+                "nest",
+                SourceConfig::Scene {
+                    name: (*next).into(),
+                },
+            );
+        }
+        let (events, rx) = crossbeam_channel::bounded(8);
+        let mut warnings = NestWarnings::with_events(events);
+        let mut renderer = Renderer::new(16, 16, false).0;
+        let mut first: Option<VideoFrame> = None;
+        for _ in 0..5 {
+            let f = compose_nested(
+                &c.scenes[0],
+                Some(&c),
+                &mut HashMap::new(),
+                &mut renderer,
+                0,
+                &mut Vec::new(),
+                &mut warnings,
+            );
+            match &first {
+                Some(f0) => assert_eq!(f.data, f0.data, "truncated paths render deterministically"),
+                None => first = Some(f),
+            }
+        }
+        let raised: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            raised.len(),
+            1,
+            "one warning, not one per frame: {raised:?}"
+        );
+        match &raised[0] {
+            EngineEvent::Error(message) => {
+                for needle in ["\"E\"", "\"F\"", "depth 5", "A -> B -> C -> D -> E -> F"] {
+                    assert!(message.contains(needle), "missing {needle:?}: {message}");
+                }
+            }
+            other => panic!("expected an error event, got {other:?}"),
+        }
+    }
+
+    /// A cycle already in a hand-edited collection is not removed: it renders deterministically
+    /// (the depth cap stops the recursion), and the scene doctor reports `scene_cycle`.
+    #[test]
+    fn a_hand_edited_cycle_still_renders_deterministically() {
+        let mut c = SceneCollection::default();
+        c.scenes = vec![ferrous_core::Scene::new("A"), ferrous_core::Scene::new("B")];
+        c.add_item_to(0, "nest B", SourceConfig::Scene { name: "B".into() });
+        c.add_item_to(1, "nest A", SourceConfig::Scene { name: "A".into() });
+        let mut renderer = Renderer::new(16, 16, false).0;
+        let mut warnings = NestWarnings::default();
+        let mut compose = || {
+            compose_nested(
+                &c.scenes[0],
+                Some(&c),
+                &mut HashMap::new(),
+                &mut renderer,
+                0,
+                &mut Vec::new(),
+                &mut warnings,
+            )
+        };
+        let first = compose();
+        let again = compose();
+        drop(compose);
+        assert_eq!(
+            first.data, again.data,
+            "a hand-built cycle renders the same picture every time"
+        );
+        assert_eq!(
+            warnings.reported.len(),
+            1,
+            "the truncated cycle is reported"
+        );
+    }
+
+    /// A clone whose original was removed keeps the old id (it is not retargeted or cleared) and
+    /// draws nothing. This pins the corrected `ferrous_source_remove` documentation.
+    #[test]
+    fn a_clone_whose_original_was_removed_draws_nothing() {
+        let mut c = SceneCollection::default();
+        c.scenes = vec![ferrous_core::Scene::new("A")];
+        let orig = c.add_item_to(
+            0,
+            "cam",
+            SourceConfig::TestPattern {
+                width: 32,
+                height: 18,
+            },
+        );
+        let clone = c.add_item_to(0, "cam clone", SourceConfig::Clone { source: orig });
+        let env = test_env();
+        let mut cache = HashMap::new();
+        let shown = shown_items(&c, 0, None, None, &[]);
+        sync_sources(&mut cache, &c, &env, &shown);
+        let item = |c: &SceneCollection, id| {
+            c.scenes
+                .iter()
+                .flat_map(|s| &s.items)
+                .find(|i| i.id == id)
+                .unwrap()
+                .clone()
+        };
+        let mut ready = false;
+        for _ in 0..100 {
+            if item_frame(&mut cache, &item(&c, clone)).is_some() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready, "the clone shows the original before it is removed");
+
+        c.scenes[0].items.retain(|i| i.id != orig);
+        sync_sources(&mut cache, &c, &env, &shown_items(&c, 0, None, None, &[]));
+        let kept = item(&c, clone);
+        assert!(
+            matches!(kept.source, SourceConfig::Clone { source } if source == orig),
+            "the clone keeps pointing at the removed id"
+        );
+        assert!(
+            item_frame(&mut cache, &kept).is_none(),
+            "the clone draws nothing, and no error channel exists for the layer"
         );
     }
 

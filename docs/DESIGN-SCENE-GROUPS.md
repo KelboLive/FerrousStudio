@@ -1,6 +1,8 @@
 # Design: scene groups, nested scenes and clones
 
-**Status:** design note, no code changed. Written against `ui/modern-shell` at `cb91799`.
+**Status:** design note for the larger model; the five defects in §1.6 were fixed separately as the
+"bug fixes first" change (§1.7), with no groups or new features. Written against `ui/modern-shell`
+at `cb91799`.
 **Scope:** the three ways OBS lets one picture appear inside another — a scene used as a source, a
 group (a movable container of items), and a clone (the same live source shown again) — what the
 engine and the shells do today, the model that closes the gap without a schema break, the compositor
@@ -119,6 +121,47 @@ S-07 groups **missing**. My §6 effort is consistent with those rows rather than
 | D3 | **Cycles are accepted, not refused.** A→B→A renders a truncated composite and logs nothing; only the depth counter stops it. The importer's own doc says "the engine tolerates them". | `lib.rs:5595` (only `*name != scene.name`), `:5566-5568` (depth); `crates/ferrous-migrate-ffi/src/collection.rs:325-327`; scenecheck reports `scene_cycle` (`crates/ferrous-scenecheck-ffi/src/check.rs:654-664`) but is not staged in Qt and has no panel (`PARITY-MATRIX.md:102`) | "Refuse a cycle with a clear error" is new work in core/FFI, not just UI. |
 | D4 | **Depth >4 renders nothing, silently.** `MAX_NESTING = 4` with no placeholder and no diagnostic. | `lib.rs:5566-5568`, `:5595` | A legal-looking collection can show an empty frame. |
 | D5 | **A clone whose target was removed draws nothing, and the ABI doc claims otherwise.** `ferrous_source_remove` says the clone "will report a source error instead of silently retargeting"; the engine returns `None` from `item_frame_with` and has no error channel for it. | doc: `crates/ferrous-ffi/src/scenes.rs:616-620`; code: `lib.rs:5739-5748` | Fix the doc, and surface a badge in the Sources row (egui already warns in Properties, `app/src/app.rs:5152-5154`; Qt has neither). |
+
+### 1.7 The five defects are fixed ("bug fixes first", no groups)
+
+The change that landed after this note fixed D1–D5 without adding `Group`, `parent` or a schema
+version. What is true now:
+
+- **D1, nested-item filters.** `compose_nested` runs a nested item's own video chain on the composed
+  frame before it is drawn, through the same CPU filter path a normal layer uses when the compositor
+  is on the CPU (the nested composition is CPU-only anyway). `compose_vertical` no longer leaves
+  `filtered` false for `Scene` items. Nested filters deliberately stay on the CPU: they add **no GPU
+  pass**, which `GPU-BUDGET.md` requires. A normal source's GPU-plan behaviour is unchanged.
+  Test: `a_nested_scene_item_applies_its_own_filters` (nested compose matches the equivalent
+  flattened source within 1 LSB, and differs from the same scene without the chain).
+- **D2, rename.** `SceneCollection::rename_scene` rewrites every `SourceConfig::Scene { name }` that
+  used the old name in the same mutation and refuses a name another scene already has (references
+  would be ambiguous). `ferrous_scene_rename` calls it and reports the refusal through
+  `ferrous_engine_last_error`. Clones are keyed by item id and need no rewrite. Tests:
+  `renaming_a_scene_rewrites_every_nested_reference` (plus save/load round trip),
+  `scene_rename_retargets_nested_items_and_refuses_a_duplicate_name`.
+- **D3, cycles.** `SceneCollection::would_cycle(scene, target)` does the reachability walk in
+  `ferrous-core`; `ferrous_source_add_json` and `ferrous_source_update_json` call it for `Scene`
+  sources and return `FERROUS_E_INVALID` with the cycle path (`A -> B -> A`). The egui Add Source
+  flow still creates a `Scene` item directly (`app/src/app.rs:2096-2105`); wiring it to
+  `would_cycle` is a shell follow-up, not part of this change. A cycle already in a hand-edited
+  collection is **not** removed: it renders deterministically (the depth cap) and the scene doctor
+  still reports `scene_cycle` (`crates/ferrous-scenecheck-ffi/src/tests.rs:314`). Tests:
+  `would_cycle_names_the_nesting_path`, `scene_cycles_are_refused_at_creation_and_on_retarget`,
+  `a_hand_edited_cycle_still_renders_deterministically`.
+- **D4, the depth cap is visible.** `MAX_NESTING` is unchanged at 4 **nested compositions** under
+  the top-level scene: a chain of five scenes draws, and the sixth scene's layer draws nothing.
+  When the cap cuts a path, the engine emits one `EngineEvent::Error` and one `log::warn!` per path
+  (deduplicated; the set is cleared when the collection changes) naming both scenes, the depth and
+  the full path. Test: `the_nesting_depth_cap_is_reported_once_per_path`.
+- **D5, clone removal.** The ABI doc now matches the code: the clone keeps the removed id, is not
+  retargeted or cleared, records no source error, draws nothing, and the scene doctor reports
+  `clone_source_missing`. Test: `removing_an_original_leaves_its_clone_pointing_at_it` (ABI) and
+  `a_clone_whose_original_was_removed_draws_nothing` (engine). The Sources-row badge is still Qt
+  work.
+
+The rest of this note (groups, `schema_version`, Qt tree) remains the plan and is **not**
+implemented by that change.
 
 One more current-state fact that shapes the UI: the Qt bridge's `sources` model is built **only for
 the active scene** (`enginebridge.cpp:1932-1934`) and `moveSource` always passes that scene
