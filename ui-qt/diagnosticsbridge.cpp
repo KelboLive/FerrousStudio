@@ -13,6 +13,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTimer>
 
@@ -196,7 +197,7 @@ void DiagnosticsBridge::setNotes(const QString &notes)
     emit notesChanged();
 }
 
-QString DiagnosticsBridge::buildConfig() const
+QString DiagnosticsBridge::buildConfig()
 {
     QJsonObject config;
 
@@ -224,6 +225,13 @@ QString DiagnosticsBridge::buildConfig() const
         if (!renderer.isEmpty())
             config.insert(QStringLiteral("gpu"), renderer);
         config.insert(QStringLiteral("engine_running"), m_engine->running());
+
+        // The engine installs its own rotating file logger on first start (the
+        // Qt shell has none), so the bundle carries the real engine tail. The
+        // crate turns a missing file into a warning, never a failed write.
+        m_logPath = m_engine->logPath();
+        if (!m_logPath.isEmpty())
+            config.insert(QStringLiteral("log_path"), QDir::toNativeSeparators(m_logPath));
 
         QJsonObject appState;
         appState.insert(QStringLiteral("engine_state"), m_engine->state());
@@ -454,7 +462,8 @@ void DiagnosticsBridge::clear()
 QString DiagnosticsBridge::report() const
 {
     return QStringLiteral("available=%1 | path=%2 | ABI=%3 | version=%4 | state=%5 | "
-                          "files=%6 | total=%7 | redacted=%8 | warnings=%9 | written=%10")
+                          "files=%6 | total=%7 | redacted=%8 | warnings=%9 | written=%10 "
+                          "| log=%11")
         .arg(available() ? QStringLiteral("yes") : QStringLiteral("no"))
         .arg(m_libraryPath.isEmpty() ? QStringLiteral("-") : shortPath(m_libraryPath))
         .arg(m_abiVersionText.isEmpty() ? QStringLiteral("-") : m_abiVersionText)
@@ -464,7 +473,8 @@ QString DiagnosticsBridge::report() const
         .arg(m_totalBytes)
         .arg(m_redacted.size())
         .arg(m_warnings.size())
-        .arg(m_writtenPath.isEmpty() ? QStringLiteral("no") : QStringLiteral("yes"));
+        .arg(m_writtenPath.isEmpty() ? QStringLiteral("no") : QStringLiteral("yes"))
+        .arg(m_logPath.isEmpty() ? QStringLiteral("-") : shortPath(m_logPath));
 }
 
 QString DiagnosticsBridge::writeSettingsFixtureForVerify(const QString &dir)
@@ -583,6 +593,16 @@ QString DiagnosticsBridge::verifyBundleScan()
     int scanned = 0;
     qint64 scannedBytes = 0;
     bool keyFound = m_previewJson.toUtf8().contains(needle);
+    int logMembers = 0;
+    int logEngineLines = 0;
+    QString firstLogMember;
+    QString firstEngineLine;
+    // The engine's own logger writes `<UTC> LEVEL target: message` (see
+    // ferrous-engine/src/logging.rs). Qt's qInfo never writes to this file, so a
+    // matching line is proof the tail came from the engine, not the shell.
+    const QRegularExpression engineLine(
+        QStringLiteral("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z\\s+"
+                       "(TRACE|DEBUG|INFO|WARN|ERROR)\\s+\\S+: "));
     QDirIterator iterator(extractDir, QDirIterator::Subdirectories);
     while (iterator.hasNext()) {
         const QString path = iterator.next();
@@ -595,11 +615,30 @@ QString DiagnosticsBridge::verifyBundleScan()
         scannedBytes += bytes.size();
         if (bytes.contains(needle))
             keyFound = true;
+        const QString relative = QDir::fromNativeSeparators(
+            QDir(extractDir).relativeFilePath(path));
+        if (relative.startsWith(QStringLiteral("logs/"))
+            && relative.endsWith(QStringLiteral(".tail.txt"))) {
+            ++logMembers;
+            if (firstLogMember.isEmpty())
+                firstLogMember = relative;
+            const QStringList lines = QString::fromUtf8(bytes).split(QLatin1Char('\n'));
+            for (const QString &line : lines) {
+                if (engineLine.match(line).hasMatch()) {
+                    ++logEngineLines;
+                    if (firstEngineLine.isEmpty())
+                        firstEngineLine = line.trimmed();
+                    break;
+                }
+            }
+        }
     }
     QDir(extractDir).removeRecursively();
 
     return QStringLiteral("members=%1 | preview=%2 | match=%3 | missing=%4 | extra=%5 | "
-                          "scanned=%6 | scanned_bytes=%7 | key_found=%8 | key_redacted=%9")
+                          "scanned=%6 | scanned_bytes=%7 | key_found=%8 | key_redacted=%9 | "
+                          "log_members=%10 | log_engine_lines=%11 | log_member=%12 | "
+                          "log_first_line=%13")
         .arg(members.size())
         .arg(previewed.size())
         .arg(missing.isEmpty() && extra.isEmpty() ? QStringLiteral("yes") : QStringLiteral("no"))
@@ -609,5 +648,9 @@ QString DiagnosticsBridge::verifyBundleScan()
         .arg(scannedBytes)
         .arg(keyFound ? QStringLiteral("YES") : QStringLiteral("no"))
         .arg(m_redacted.contains(QStringLiteral("settings.stream.key")) ? QStringLiteral("yes")
-                                                                       : QStringLiteral("no"));
+                                                                       : QStringLiteral("no"))
+        .arg(logMembers)
+        .arg(logEngineLines)
+        .arg(firstLogMember.isEmpty() ? QStringLiteral("-") : firstLogMember)
+        .arg(firstEngineLine.isEmpty() ? QStringLiteral("-") : firstEngineLine);
 }

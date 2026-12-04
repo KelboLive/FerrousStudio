@@ -202,6 +202,10 @@ void EngineBridge::reset()
             // this handle. Block it for the (short) destroy; afterwards it sees
             // a null handle and falls back to the local producer.
             QMutexLocker lock(&m_engineMutex);
+            // A device switch may be inside a blocking ABI call (up to 5 s).
+            // The handle cannot be destroyed under it, so wait for that one
+            // call; the render thread never takes this mutex.
+            QMutexLocker callLock(&m_engineCallMutex);
             m_destroy(m_engine);
             m_engine = nullptr;
         }
@@ -268,6 +272,16 @@ void EngineBridge::reset()
     m_audioSetDelay = nullptr;
     m_audioStateJson = nullptr;
     m_audioDevicesJson = nullptr;
+    m_audioSetDevice = nullptr;
+    m_audioSetSolo = nullptr;
+    m_audioSetMasterVolume = nullptr;
+    m_audioLoudness = nullptr;
+    m_audioMasterLoudness = nullptr;
+    m_audioLoudnessReset = nullptr;
+    m_audioLoudnessClock = nullptr;
+    m_engineLogPathFn = nullptr;
+    m_engineLogPath.clear();
+    m_engineLogPathRead = false;
     m_strips.clear();
 
     // PreventUnloadHint keeps the DLL mapped until process exit, so deleting
@@ -530,6 +544,22 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_audio_state_json"));
     m_audioDevicesJson = reinterpret_cast<AudioDevicesJsonFn>(
         m_library->resolve("ferrous_audio_devices_json"));
+    m_audioSetDevice = reinterpret_cast<AudioSetDeviceFn>(
+        m_library->resolve("ferrous_audio_set_device"));
+    m_audioSetSolo = reinterpret_cast<AudioSetSoloFn>(
+        m_library->resolve("ferrous_audio_set_solo"));
+    m_audioSetMasterVolume = reinterpret_cast<AudioSetMasterVolumeFn>(
+        m_library->resolve("ferrous_audio_set_master_volume"));
+    m_audioLoudness = reinterpret_cast<AudioLoudnessFn>(
+        m_library->resolve("ferrous_audio_loudness"));
+    m_audioMasterLoudness = reinterpret_cast<AudioMasterLoudnessFn>(
+        m_library->resolve("ferrous_audio_master_loudness"));
+    m_audioLoudnessReset = reinterpret_cast<AudioLoudnessResetFn>(
+        m_library->resolve("ferrous_audio_loudness_reset"));
+    m_audioLoudnessClock = reinterpret_cast<AudioLoudnessClockFn>(
+        m_library->resolve("ferrous_audio_loudness_clock_ms"));
+    m_engineLogPathFn = reinterpret_cast<EngineLogPathFn>(
+        m_library->resolve("ferrous_engine_log_path"));
 
     struct Symbol {
         const char *name;
@@ -593,6 +623,14 @@ void EngineBridge::probe()
         {"ferrous_audio_set_delay_ms", m_audioSetDelay != nullptr, false},
         {"ferrous_audio_state_json", m_audioStateJson != nullptr, false},
         {"ferrous_audio_devices_json", m_audioDevicesJson != nullptr, false},
+        {"ferrous_audio_set_device", m_audioSetDevice != nullptr, false},
+        {"ferrous_audio_set_solo", m_audioSetSolo != nullptr, false},
+        {"ferrous_audio_set_master_volume", m_audioSetMasterVolume != nullptr, false},
+        {"ferrous_audio_loudness", m_audioLoudness != nullptr, false},
+        {"ferrous_audio_master_loudness", m_audioMasterLoudness != nullptr, false},
+        {"ferrous_audio_loudness_reset", m_audioLoudnessReset != nullptr, false},
+        {"ferrous_audio_loudness_clock_ms", m_audioLoudnessClock != nullptr, false},
+        {"ferrous_engine_log_path", m_engineLogPathFn != nullptr, false},
     };
 
     QStringList symbolNotes;
@@ -675,6 +713,18 @@ void EngineBridge::probe()
                       << (audioFfiAvailable()
                               ? "snapshot/state/set_*/devices"
                               : "MISSING (Mixer panel unavailable)");
+    qInfo().noquote() << "[engine] audio solo/master/device entry points:"
+                      << (m_audioSetSolo != nullptr && m_audioSetMasterVolume != nullptr
+                                  && m_audioSetDevice != nullptr
+                              ? "set_solo/set_master_volume/set_device"
+                              : "MISSING (solo/master/device controls disabled)");
+    qInfo().noquote() << "[engine] audio loudness entry points:"
+                      << (loudnessFfiAvailable()
+                              ? "loudness/master_loudness/reset/clock_ms"
+                              : "MISSING (loudness readouts disabled)");
+    qInfo().noquote() << "[engine] engine log path entry point:"
+                      << (m_engineLogPathFn != nullptr ? "ferrous_engine_log_path"
+                                                       : "MISSING (diagnostics bundle has no log tail)");
     qInfo().noquote() << "[engine] stats entry points:"
                       << (statsFfiAvailable()
                               ? "stats_json + set_system_monitor"
@@ -1032,6 +1082,159 @@ qint32 EngineBridge::audioSetDelayMs(const QString &id, quint32 delayMs)
         return FERROUS_E_NOT_RUNNING;
     const QByteArray bytes = id.toUtf8();
     return m_audioSetDelay(m_engine, bytes.constData(), delayMs);
+}
+
+qint32 EngineBridge::audioSetSolo(const QString &id, bool solo)
+{
+    if (m_engine == nullptr || m_audioSetSolo == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    const QByteArray bytes = id.toUtf8();
+    return m_audioSetSolo(m_engine, bytes.constData(), solo ? 1 : 0);
+}
+
+qint32 EngineBridge::audioSetMasterVolume(float volume)
+{
+    if (m_engine == nullptr || m_audioSetMasterVolume == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    return m_audioSetMasterVolume(m_engine, volume);
+}
+
+bool EngineBridge::loudnessFfiAvailable() const
+{
+    return m_audioLoudness != nullptr && m_audioMasterLoudness != nullptr
+           && m_audioLoudnessReset != nullptr && m_audioLoudnessClock != nullptr;
+}
+
+qint32 EngineBridge::audioLoudness(quint32 track, FerrousAudioLoudness *out)
+{
+    if (out == nullptr)
+        return FERROUS_E_INVALID;
+    if (m_engine == nullptr || m_audioLoudness == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    out->struct_size = static_cast<quint32>(sizeof(FerrousAudioLoudness));
+    return m_audioLoudness(m_engine, track, out);
+}
+
+qint32 EngineBridge::audioMasterLoudness(FerrousAudioLoudness *out)
+{
+    if (out == nullptr)
+        return FERROUS_E_INVALID;
+    if (m_engine == nullptr || m_audioMasterLoudness == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    out->struct_size = static_cast<quint32>(sizeof(FerrousAudioLoudness));
+    return m_audioMasterLoudness(m_engine, out);
+}
+
+qint32 EngineBridge::audioLoudnessReset()
+{
+    if (m_engine == nullptr || m_audioLoudnessReset == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    return m_audioLoudnessReset(m_engine);
+}
+
+qint32 EngineBridge::audioLoudnessClockMs(quint64 *out)
+{
+    if (out == nullptr)
+        return FERROUS_E_INVALID;
+    *out = 0;
+    if (m_engine == nullptr || m_audioLoudnessClock == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    return m_audioLoudnessClock(m_engine, out);
+}
+
+qint32 EngineBridge::audioSetDeviceBlocking(quint8 kind, const QString &id, QString *error)
+{
+    if (error != nullptr)
+        error->clear();
+
+    // No m_engineMutex here: that one is taken by the scene-graph render thread
+    // for every preview frame and must not wait for a device open. reset() takes
+    // the same m_engineCallMutex before destroying the handle.
+    QMutexLocker callLock(&m_engineCallMutex);
+    if (m_engine == nullptr || m_audioSetDevice == nullptr) {
+        if (error != nullptr)
+            *error = QStringLiteral("the audio device entry point is missing");
+        return FERROUS_E_NOT_RUNNING;
+    }
+    const QByteArray bytes = id.toUtf8();
+    const qint32 code = m_audioSetDevice(m_engine, kind, bytes.isEmpty() ? nullptr
+                                                                       : bytes.constData());
+    if (code != FERROUS_OK && error != nullptr) {
+        // ferrous_last_error is per-thread; this worker reads its own slot.
+        const QString message = threadError();
+        *error = message.isEmpty() ? codeName(code) : message;
+    }
+    return code;
+}
+
+void EngineBridge::requestAudioDeviceSwitch(quint8 kind, const QString &id)
+{
+    if (m_audioSetDevice == nullptr) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, kind, id]() {
+                emit audioDeviceSwitchFinished(kind, id, false, FERROUS_E_NOT_RUNNING,
+                                               QStringLiteral("the audio device entry point "
+                                                              "is missing"));
+            },
+            Qt::QueuedConnection);
+        return;
+    }
+
+    const QPointer<EngineBridge> guard(this);
+
+    struct SwitchTask final : public QRunnable {
+        QPointer<EngineBridge> guard;
+        quint8 kind = 0;
+        QString id;
+        void run() override
+        {
+            qint32 code = FERROUS_E_NOT_RUNNING;
+            QString error;
+            if (guard)
+                code = guard->audioSetDeviceBlocking(kind, id, &error);
+            if (error.isEmpty() && code != FERROUS_OK)
+                error = EngineBridge::codeName(code);
+
+            QCoreApplication *app = QCoreApplication::instance();
+            if (app == nullptr)
+                return;
+            QMetaObject::invokeMethod(
+                app,
+                [guard = guard, kind = kind, id = id, code, error]() {
+                    if (guard) {
+                        emit guard->audioDeviceSwitchFinished(kind, id, code == FERROUS_OK, code,
+                                                              error);
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    };
+
+    auto *task = new SwitchTask;
+    task->guard = guard;
+    task->kind = kind;
+    task->id = id;
+    qInfo().noquote() << "[audio] device switch on a worker thread:" << id;
+    QThreadPool::globalInstance()->start(task);
+}
+
+QString EngineBridge::logPath()
+{
+    if (m_engineLogPathRead && !m_engineLogPath.isEmpty())
+        return m_engineLogPath;
+    if (m_engine == nullptr || m_engineLogPathFn == nullptr || m_stringFree == nullptr)
+        return m_engineLogPath;
+    char *raw = nullptr;
+    const qint32 code = m_engineLogPathFn(m_engine, &raw);
+    if (code == FERROUS_OK && raw != nullptr) {
+        m_engineLogPath = QString::fromUtf8(raw).trimmed();
+        m_engineLogPathRead = true;
+        qInfo().noquote() << "[engine] log file:" << m_engineLogPath;
+    }
+    if (raw != nullptr)
+        m_stringFree(raw);
+    return m_engineLogPath;
 }
 
 void EngineBridge::requestAudioDevices()

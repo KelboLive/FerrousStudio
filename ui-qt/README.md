@@ -62,8 +62,10 @@ every other control works.
 - Renderer: QRhi **Direct3D11**, set explicitly before the first window.
 - Theme: `Theme.qml` singleton copied from the theme spike (Graphite, Studio
   Glass, Broadcast; glass levels 0/1/2; exact `theme.rs` tokens) plus
-  `GlassBackdrop.qml` for the static Studio Glass blobs. `1`/`2`/`3` switch
-  palettes; the toolbar has the same buttons and `S`/`L`/`F` glass levels.
+  `GlassBackdrop.qml` for the static Studio Glass blobs. Keyboard shortcuts are
+  `1`/`2`/`3` (palette) and `Ctrl+,` (Settings); the toolbar buttons switch
+  palettes, and its `S`/`L`/`F` **buttons** set the glass level (they are button
+  labels, not shortcuts).
 - Engine: `EngineBridge` resolves every FFI symbol explicitly, checks
   `FERROUS_ABI_VERSION`, starts the engine with `ferrous_engine_start_async`,
   applies settings with `ferrous_engine_apply_settings_async`, polls
@@ -149,7 +151,9 @@ so a fresh clone must extract the NuGet package
 (`qt-webview-spike/download-sdk.ps1`, or any 1.0.4370.x `build/native` tree)
 and set `WEBVIEW2_SDK_DIR`. CMake fails with a clear message before compiling
 if `include/WebView2.h` is absent. The post-build step copies
-`WebView2Loader.dll` and `ui-qt/web/` next to the executable.
+`WebView2Loader.dll` and `ui-qt/web/` next to the executable;
+`tools/package-qt.ps1` stages `web/browser-home.html` and asserts it, so the
+Browser dock does not fall back to `https://example.com/`.
 
 `textureitem.cpp` links `Qt6::GuiPrivate` for the semi-public QRhi headers, the
 same as `qt-texture-spike/`. The KDDW config unconditionally calls
@@ -316,7 +320,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `properties` | Properties | right, below Controls (300 px) | `PropertiesPanel` (selected source), `Filters…` opens the Filters tab; `vst3` + `filters` tabs |
 | `vst3` | VST3 | tab in the Properties group | `Vst3Panel` (plugin picker/scan, parameters, programs, state, embedded editor) |
 | `filters` | Filters | tab in the Properties group | `FiltersPanel` (schema-generated chain editor, Apply/Revert, presets) |
-| `mixer` | Mixer | bottom split | `MixerPanel` (engine channels, faders, meters, master, devices) |
+| `mixer` | Mixer | bottom split | `MixerPanel` (engine channels, faders, meters, solo, master fader + loudness, devices) |
 | `stats` | Stats | tabbed bottom-right | `StatsPanel` (grouped engine readouts, progress bars, output/destination table, "Choose stats") |
 | `performance` | Performance | tabbed bottom-right | `PerformancePanel` (30 s CPU/process/GPU/frame/GPU-time graphs, stage costs, encoder card) |
 | `browser` | Browser | **closed** tab in Controls; View → Browser | `BrowserPanel` + WebView2 child |
@@ -520,8 +524,12 @@ cmake --build ui-qt\build
 `mixerbridge.{h,cpp}` is both the bridge and the channel model
 (`QAbstractListModel`, exposed as `mixerBridge`); `MixerPanel.qml` and
 `ChannelStrip.qml` render it. It wraps `ferrous_audio_snapshot`,
-`ferrous_audio_state_json`, `ferrous_audio_devices_json` and the five
-`ferrous_audio_set_*` controls.
+`ferrous_audio_state_json`, `ferrous_audio_devices_json`, the per-channel
+controls (`ferrous_audio_set_volume`, `_muted`, `_solo`, `_tracks`, `_monitor`,
+`_delay_ms`), the master fader (`ferrous_audio_set_master_volume`), device
+switching (`ferrous_audio_set_device`) and the loudness reads
+(`ferrous_audio_loudness`, `_master_loudness`, `_loudness_reset`,
+`_loudness_clock_ms`).
 
 ### Meters have exactly one consumer (binding)
 
@@ -529,8 +537,9 @@ cmake --build ui-qt\build
 `MixerBridge` owns the **only** meter timer and is the only caller. The shell
 never calls `ferrous_audio_levels` / `ferrous_audio_master_levels`; those entry
 points are not even resolved by `EngineBridge` (they are tooling-only and would
-split the signal). `ferrous_audio_get`, `ferrous_audio_state_json` and the
-`held_*` peak-hold values are non-destructive.
+split the signal). `ferrous_audio_get`, `ferrous_audio_state_json`, the loudness
+reads and the `held_*` peak-hold values are non-destructive, so the loudness
+timer cannot steal meter signal.
 
 ### Snapshot, stride and growth
 
@@ -539,36 +548,68 @@ passes `strip_size = sizeof(FerrousAudioStrip)`, and keeps its own strip buffer.
 When the ABI reports `count > capacity` it grows the buffer and polls again, as
 the README requires. The model rebuilds (reset) only when the channel id list
 changes; otherwise it emits `dataChanged` for the roles that actually moved.
+`FerrousAudioChannel` and `FerrousAudioLevels` are full to the last byte, so solo
+and `master_volume` are not in the snapshot; both come from the state JSON.
 
 ### Timer rates
 
 | Timer | Rate | Notes |
 |---|---|---|
 | meter snapshot | **30 Hz** focused / **10 Hz** unfocused | `Main.qml` binds `ApplicationWindow.active` to `mixerBridge.setWindowActive()` |
-| slow state JSON | 1 Hz | `max_tracks`, `buffered_ms`, selected device names (non-destructive) |
-| fader flush | 50 ms single-shot | coalesces drags to one FFI write per channel, plus an immediate `commitVolume()` on release |
+| slow state JSON | **2 Hz** (500 ms) | `solo`, `master_volume`, `max_tracks`, `buffered_ms`, `selected_devices` (non-destructive) |
+| loudness | **4 Hz** (250 ms) | `ferrous_audio_loudness` / `_master_loudness` + `_clock_ms` (non-destructive, separate timer) |
+| fader flush | 50 ms single-shot | coalesces drags to one FFI write per channel/master, plus an immediate `commitVolume()` / `commitMasterVolume()` on release |
 | output snapshot | 4 Hz | Controls dock, see above |
 
-### Channels, master and devices
+### Solo (global, per channel)
 
-- Channel roles: `channelId`, `name`, `kindLabel`, `volume` (linear), `volumeDb`,
-  `gainText`, `muted`, `active`, `monitor`/`monitorLabel`, `tracks`/`tracksLabel`,
-  `delayMs`, `bufferedMs`, `peak`, `rms`, `held`, `peakText`, `heldText`.
-- Faders are a vertical `Slider` from -60 dB to +6 dB; the bridge converts to
-  linear 0..2 for `ferrous_audio_set_volume` and clamps NaN/out-of-range.
-- Mute, monitor (Off → Only → Monitor+Output) and tracks are single writes;
-  tracks and delay are in the strip's right-click menu (`set_tracks` /
-  `set_delay_ms`, 6-bit mask, 0–5000 ms).
-- **No solo.** The audio engine has no solo concept, so the strips have no solo
-  button; the context menu has a disabled note saying solo is not implemented in
-  the engine yet.
-- The master strip is track 1 and **meter-only** (peak/RMS/held from the
-  snapshot). This ABI slice has no master fader setter, and the strip says so
-  rather than moving a fader that does nothing.
-- `Devices` opens a read-only list of `{"outputs":[…],"inputs":[…]}`. Enumeration
-  blocks on the OS, so it always runs on the thread pool
-  (`EngineBridge::requestAudioDevices`) and is delivered back on the GUI thread.
-  The panel marks selection read-only: the mixer ABI has no device setter yet.
+- The strip's **S** button and the right-click **Solo channel** item call
+  `ferrous_audio_set_solo`; the menu text is the engine's rule: *solo silences
+  every other channel; mute still wins*.
+- Solo is global. While any channel is soloed, every channel that is not is
+  silent in **all** track sends and in the monitor mix. Mute state and the
+  faders are untouched, so clearing the last solo restores exactly the previous
+  audible set; a muted channel stays silent even when soloed.
+- The bridge mirrors `solo` from `ferrous_audio_state_json` (the snapshot has no
+  solo flag) and derives `silencedBySolo` for every row. A strip that is
+  silenced by another channel's solo is dimmed; the header shows
+  `solo: N channel(s) · every other channel is silent (mute still wins)`.
+- The engine re-derives the predicate from its live channel list every 10 ms, so
+  a channel that disappears with its source cannot wedge the mixer in solo.
+
+### Master fader and master loudness
+
+- The **MASTER** column is track 1. Its peak/RMS/held meter comes from
+  `ferrous_audio_snapshot`; its fader is `ferrous_audio_set_master_volume`
+  (post-mix gain for every track and the monitor mix, linear 0..2, −60..+6 dB in
+  the UI). `master_volume` is read back from the state JSON.
+- The master also shows EBU R128 **integrated**, **true peak** and **LRA**, plus
+  a loudness bar. Each strip shows the integrated value for the **lowest track
+  it is mixed into** (the ABI exposes loudness per track, not per channel); a
+  strip with no track shows no reading. `RESET` calls
+  `ferrous_audio_loudness_reset`.
+- Loudness semantics: `valid` is a bit mask (0 integrated, 1 short-term, 2 true
+  peak, 3 LRA) because silence is `None`, never `-inf`. An unset bit is shown as
+  the dim **−70.0** floor (LRA `0.0`), never `-inf`. A reading whose
+  `updated_ms` is more than **5 s** behind `ferrous_audio_loudness_clock_ms()` is
+  marked stale and dimmed; the tooltip shows the age (`238 ms old`,
+  `stale · 6.1 s old`, `no reading yet`).
+
+### Devices (live switch on a worker thread)
+
+- `Devices` lists `{"outputs":[…],"inputs":[…]}` from
+  `ferrous_audio_devices_json`, which blocks on the OS and therefore runs on the
+  thread pool (`EngineBridge::requestAudioDevices`).
+- Clicking a row (or **System default**) calls `ferrous_audio_set_device` with
+  `FERROUS_AUDIO_DEVICE_OUTPUT` for desktop loopback and `_INPUT` for the mic.
+  Opening a device can take up to 5 s, so it also runs on the thread pool
+  (`EngineBridge::requestAudioDeviceSwitch`); the popup shows a pending banner
+  and disables the rows meanwhile.
+- A failed switch changes nothing audible: the engine keeps the previous device
+  and returns `FERROUS_E_ENGINE` with a message naming it (or saying the channel
+  is silent because none was open). The bridge keeps the last
+  `selected_devices`, shows the engine's text and refreshes the selection on
+  success. The engine's ABI comment on `set_device` is the contract.
 
 ### Offline evidence
 
@@ -576,17 +617,24 @@ changes; otherwise it emits `dataChanged` for the roles that actually moved.
 
 - `53-controls-panel.png` — the Controls dock with the stream session editor
   open; all four outputs idle.
-- `54-mixer-panel.png` — the Mixer dock with the real engine channels
-  (`desktop`, `mic`, `soundboard`), faders/meters and the master strip.
+- `54-mixer-panel.png` — the docked Mixer with the real engine channels
+  (`desktop`, `mic`, `soundboard`, plus engine sources), faders/meters, the
+  master fader and the loudness block.
 - `55-mixer-volume-roundtrip.png` — after writing a fader through the bridge and
   restoring the original value.
 - `56-mixer-glass.png` — the same channels under the Studio Glass palette (the
   panels use `Theme` tokens only, so the three themes restyle without a reload).
+- `91-mixer-solo-graphite.png`, `92-mixer-solo-glass.png`,
+  `93-mixer-solo-broadcast.png` — a floating Mixer (980×340) with `desktop`
+  soloed, the other strips dimmed, the solo status line, the master loudness
+  readouts and the loudness bars, in all three themes.
 
-The run logs the availability of both bridges, the meter/poll rates, the second
-panel load, the replay start/stop transition (including the pending state), the
-invalid-JSON rejection and the fader round-trip (model vs. engine state). It
-does **not** start a recording: that would create a real file on the operator's
+The run logs the solo round-trip through the state JSON (`engine: true |
+model: true`), the master-volume round-trip (`engine: -18.0 | model: -18.0 |
+delta: 0.00`) and its restore, the loudness report (valid bits, values, age,
+staleness, the −70 floor after `RESET`), and a failed device switch that keeps
+`selected_devices` unchanged (`kept: true`) with the engine's message. It does
+**not** start a recording: that would create a real file on the operator's
 machine, so the transition evidence uses the replay buffer instead.
 
 ## Stats and Performance docks (engine statistics)
@@ -1524,9 +1572,11 @@ pwsh -File tools/package-qt.ps1             # stages ferrous_vst3_ffi.dll
 
 CMake copies `target\release\ferrous_vst3_ffi.dll` next to `ferrous_qt.exe` and
 stages the workspace test effect as a real bundle at
-`<exe>\vst3-plugins\FerrousTestGain.vst3\Contents\x86_64-win\`. That bundle is a
-development payload; `package-qt.ps1` copies files explicitly and does not ship
-the folder. `package-qt.ps1` asserts that the staged process loaded
+`<exe>\vst3-plugins\FerrousTestGain.vst3\Contents\x86_64-win\`. `package-qt.ps1`
+requires that staged bundle, copies `ui-qt\build\vst3-plugins\` into the package
+with the same layout and asserts the `.vst3` payload, so the packaged dock finds
+it offline through its `<exe>\vst3-plugins` scan path (no `./vst3-plugins`
+folder is guessed). It also asserts that the staged process loaded
 `ferrous_vst3_ffi.dll` from the staging directory and that the Qt log references
 it.
 
@@ -2479,9 +2529,19 @@ network code and the shell never uploads, mails or attaches the file.
 The config is `output_dir` (Documents/Ferrous Studio/Diagnostics normally,
 `<verify-dir>/diagnostics` in evidence runs), the live Settings document (as
 `settings_json`, never a log line), `gpu`, `engine_running`, an `app_state`
-block (`engine_state`, scene count, last error), the version map and the notes.
-There is no log file in this shell yet, so the bundle says "no log was given"
-instead of inventing one.
+block (`engine_state`, scene count, last error), the version map, the notes and
+**`log_path`**.
+
+`log_path` is `EngineBridge::logPath()` → `ferrous_engine_log_path`: the engine
+installs its own rotating file logger on the first start (the Qt shell has
+none), so this is the real
+`%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log` (or
+`FERROUS_LOG_DIR\ferrous-studio.log`). Evidence runs set `FERROUS_LOG_DIR` to
+`<verify-dir>\logs` before the engine is created. The crate writes the last
+`max_log_bytes` as `logs/<name>.tail.txt`; a missing file is a warning, never a
+failed write. `--verify` asserts the bundle lists that member and that its first
+engine line matches the engine's `<UTC> LEVEL target: message` format (Qt's own
+`qInfo` never writes to that file).
 
 ### Redaction
 
@@ -2499,11 +2559,14 @@ sharing because paths and log lines can contain their Windows user name.
 `FIXTURE-KEY-verify-8b1c0f4e-not-a-secret`:
 
 - `82-diagnostics-graphite.png`, `83-diagnostics-glass.png`,
-  `84-diagnostics-broadcast.png` — the consent preview in each theme; 5 files,
-  3.9 KiB uncompressed, `settings.stream.key` listed as hidden, 2 warnings.
+  `84-diagnostics-broadcast.png` — the consent preview in each theme; 6 files
+  (including `logs/ferrous-studio.log.tail.txt`), `settings.stream.key` listed
+  as hidden, the privacy warning.
 - The bundle is written after a fresh preview of the same config. The log prints
-  `members=5 | preview=5 | match=yes | missing=- | extra=- | scanned=5 |
-  scanned_bytes=4022 | key_found=no | key_redacted=yes`; `verifyBundleScan()`
+  `members=6 | preview=6 | match=yes | missing=- | extra=- | … |
+  log_members=1 | log_engine_lines=1 |
+  log_member=logs/ferrous-studio.log.tail.txt | log_first_line=2026-…
+  INFO ferrous_engine::logging: engine: log file …`; `verifyBundleScan()`
   lists the archive with `tar -tf`, compares it with the previewed member list,
   extracts every member with `tar -xf` and scans the decompressed bytes (plus
   the preview JSON) for the fixture key. The key is in none of them.
@@ -3210,10 +3273,13 @@ ui-qt/
   controlsbridge.h/.cpp    output ABI state machine, 4 Hz snapshot, event pump
                            consumer, keys never retained
   ParamRow.qml             label + value + slider row
-  MixerPanel.qml           bottom mixer: engine channels + master meter + devices
-  ChannelStrip.qml         engine channel strip: fader, peak/RMS/held meter, M/MON
-  mixerbridge.h/.cpp       QAbstractListModel over ferrous_audio_snapshot; the
-                           single meter consumer (30 Hz focused / 10 Hz idle)
+  MixerPanel.qml           bottom mixer: engine channels, master fader, Ebu R128 readouts,
+                           device popup (live switch on a worker thread)
+  ChannelStrip.qml         engine channel strip: fader, peak/RMS/held meter, M/S/MON,
+                           integrated LUFS + loudness bar, solo dimming
+  mixerbridge.h/.cpp       QAbstractListModel over ferrous_audio_snapshot; the single
+                           meter consumer (30 Hz/10 Hz); 2 Hz state JSON (solo,
+                           master_volume, devices); 4 Hz non-destructive loudness
   SetupDialog.qml          Setup & Benchmark popup: config, progress, results, apply
   autotunebridge.h/.cpp    ferrous_autotune_ffi.dll binding: 30 Hz poll + queued
                            notify wake, phase/progress mapping, result table,
@@ -3240,8 +3306,8 @@ ui-qt/
                            secret masking, Browse, object JSON
   SettingsListField.qml    generated list records (destinations/hotkeys/links)
   SettingsDragSpin.qml     int/float editor with min/max/step/unit
-  StatsPanel.qml           Stats placeholder dock (render/present/encode counters)
-  PerformancePanel.qml     Performance placeholder dock (CPU/GPU/disk bars)
+  StatsPanel.qml           Stats dock: grouped engine readouts, bars, output table
+  PerformancePanel.qml     Performance dock: 30 s graphs, stage costs, encoder card
   FerrousButton.qml        flat button with HoverHandler + 90 ms animation
   TabBtn.qml               underline tab delegate
   StatusBar.qml            engine/state/events/error/path/preview/dock/theme/size
@@ -3348,9 +3414,12 @@ ui-qt/
   not downloaded, and settings edited during an open room are subject to what
   TikTok accepts after creation. No real login is possible (or attempted) in an
   offline evidence run.
-- The Mixer and Controls panels are still visual placeholders; Scenes, Sources,
-  Properties, the engine lifecycle/status, the preview paths, the Soundboard
-  pad model and the TikTok LIVE/chat docks are wired.
+- The Mixer and Controls panels are engine-backed (audio mixer ABI with
+  solo/master/device/loudness, output ABI with the pending-state contract);
+  Scenes, Sources, Properties, the engine lifecycle/status, the preview paths,
+  the Soundboard pad model and the TikTok LIVE/chat docks are wired. The
+  remaining placeholders are the auxiliary P1-6 multiview renderer and the
+  soundboard's audio backend.
 - Screenshots are SDR `PrintWindow` captures at DPR 1.0 and forced DPR 1.25;
   mixed-DPI multi-monitor moves were not exercised in this slice.
 - The engine status renderer string is populated by the engine's render thread

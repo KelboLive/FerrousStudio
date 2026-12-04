@@ -80,6 +80,9 @@ ApplicationWindow {
     property bool verifyReplayStarted: false
     property string verifyMixerId: ""
     property real verifyMixerBefore: 0
+    property bool verifySoloBefore: false
+    property real verifyMasterBefore: 0
+    property string verifyDeviceBefore: ""
     property bool verifyStreamRejected: false
     // --verify Settings window: preset round-trip names/values (never a secret).
     property string verifyPresetName: ""
@@ -3055,6 +3058,143 @@ ApplicationWindow {
                 console.log("[verify] multiview dock reopened:", multiviewDw.isOpen,
                             "| panel visible:", multiviewPanel.visible)
                 console.log("[verify] multiview final:", multiviewBridge.report())
+                break
+            case 173:
+                // ---- Mixer solo / master / devices / loudness --------------
+                // A floating mixer of its own so the strip detail is readable.
+                if (multiviewDw.isOpen)
+                    multiviewDw.close()
+                dockLayout.activatePanel("mixer")
+                if (!dockLayout.floatPanel("mixer", 980, 340))
+                    console.warn("[verify] float mixer failed:", dockLayout.lastError)
+                console.log("[verify] mixer solo/master/device FFI:",
+                            mixerBridge.soloFfiAvailable,
+                            mixerBridge.masterVolumeFfiAvailable,
+                            mixerBridge.deviceFfiAvailable,
+                            "| loudness:", mixerBridge.loudnessAvailable,
+                            "| rates:", mixerBridge.stateHz + " Hz state,",
+                            mixerBridge.loudnessHz + " Hz loudness,",
+                            mixerBridge.meterHz + " Hz meters")
+                console.log("[verify] mixer loudness:", mixerBridge.loudnessReport())
+                console.log("[verify] mixer loudness age:", mixerBridge.loudnessAgeText,
+                            "|", mixerBridge.loudnessStatus)
+                {
+                    const id = mixerBridge.channelIdAt(0)
+                    root.verifyMixerId = id
+                    root.verifySoloBefore = mixerBridge.engineSolo(id)
+                    mixerBridge.setSolo(id, !root.verifySoloBefore)
+                    console.log("[verify] mixer solo write:", id,
+                                root.verifySoloBefore, "->", !root.verifySoloBefore,
+                                "| anySolo:", mixerBridge.anySolo,
+                                "|", mixerBridge.soloStatus)
+                    root.verifyMasterBefore = mixerBridge.engineMasterVolumeDb()
+                    const target = root.verifyMasterBefore > -9 ? -18 : -6
+                    mixerBridge.setMasterVolumeDb(target)
+                    mixerBridge.commitMasterVolume()
+                    console.log("[verify] mixer master write:",
+                                root.verifyMasterBefore.toFixed(1), "->",
+                                target.toFixed(1),
+                                "| model:", mixerBridge.masterVolumeDb.toFixed(1),
+                                "| gain:", mixerBridge.masterGainText)
+                }
+                break
+            case 174:
+                {
+                    const engineSoloNow = mixerBridge.engineSolo(root.verifyMixerId)
+                    const modelSolo = mixerBridge.channelSolo(root.verifyMixerId)
+                    console.log("[verify] mixer solo round-trip:", root.verifyMixerId,
+                                "| engine:", engineSoloNow,
+                                "| model:", modelSolo,
+                                "| match:", engineSoloNow === modelSolo,
+                                "| silencedBySolo:", mixerBridge.silencedBySolo(
+                                    root.verifyMixerId),
+                                "| anySolo:", mixerBridge.anySolo)
+                    const engineMaster = mixerBridge.engineMasterVolumeDb()
+                    console.log("[verify] mixer master round-trip:",
+                                "| engine:", engineMaster.toFixed(1),
+                                "| model:", mixerBridge.masterVolumeDb.toFixed(1),
+                                "| delta:",
+                                Math.abs(engineMaster
+                                         - mixerBridge.masterVolumeDb).toFixed(2),
+                                "|", mixerBridge.masterGainText)
+                    console.log("[verify] mixer channels (solo):",
+                                mixerBridge.channelReport())
+                    dockLayout.captureFloating(verifyDir + "/91-mixer-solo-graphite.png")
+                    console.log("[verify] mixer solo graphite:", mixerBridge.channelCount,
+                                "ch |", mixerBridge.soloStatus,
+                                "|", mixerBridge.loudnessReport())
+                }
+                break
+            case 175:
+                // Restore the master fader, then prove the device-failure
+                // contract. The loudness reset is exercised after the three
+                // theme captures so those screenshots keep a live reading.
+                mixerBridge.setMasterVolumeDb(root.verifyMasterBefore)
+                mixerBridge.commitMasterVolume()
+                console.log("[verify] mixer master restored:",
+                            mixerBridge.engineMasterVolumeDb().toFixed(1),
+                            "| model:", mixerBridge.masterVolumeDb.toFixed(1))
+                root.verifyDeviceBefore = mixerBridge.selectedDevicesJson()
+                console.log("[verify] mixer devices before:", root.verifyDeviceBefore,
+                            "| desktop:", mixerBridge.selectedDesktopDevice,
+                            "| mic:", mixerBridge.selectedMicDevice)
+                root.verifyWaitTicks = 0
+                mixerBridge.setDevice("desktop", "Ferrous verify: no such playback device")
+                console.log("[verify] mixer device switch requested | pending:",
+                            mixerBridge.devicePending,
+                            "|", mixerBridge.devicePendingText)
+                break
+            case 176:
+                if (mixerBridge.devicePending && root.verifyWaitTicks < 8) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 175 // re-enter case 176 on the next tick
+                    console.log("[verify] mixer device switch pending:",
+                                mixerBridge.devicePendingText)
+                } else {
+                    console.log("[verify] mixer device result:",
+                                mixerBridge.deviceResultText,
+                                "| error:", mixerBridge.deviceError,
+                                "| pending:", mixerBridge.devicePending)
+                    console.log("[verify] mixer devices after:", mixerBridge.selectedDevicesJson(),
+                                "| kept:",
+                                mixerBridge.selectedDevicesJson() === root.verifyDeviceBefore,
+                                "| desktop:", mixerBridge.selectedDesktopDevice,
+                                "| mic:", mixerBridge.selectedMicDevice)
+                    Theme.style = Theme.Style.Glass
+                    Theme.glassLevel = 2
+                }
+                break
+            case 177:
+                dockLayout.captureFloating(verifyDir + "/92-mixer-solo-glass.png")
+                console.log("[verify] mixer solo glass:", mixerBridge.channelCount, "ch |",
+                            mixerBridge.soloStatus, "|", mixerBridge.loudnessReport())
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 178:
+                dockLayout.captureFloating(verifyDir + "/93-mixer-solo-broadcast.png")
+                console.log("[verify] mixer solo broadcast:", mixerBridge.channelCount, "ch |",
+                            mixerBridge.soloStatus, "|", mixerBridge.loudnessReport())
+                Theme.style = Theme.Style.Graphite
+                // Restore the operator's solo state (the verify fixture must not
+                // leave a channel soloed).
+                mixerBridge.setSolo(root.verifyMixerId, root.verifySoloBefore)
+                console.log("[verify] mixer solo restored:",
+                            mixerBridge.engineSolo(root.verifyMixerId),
+                            "| model:", mixerBridge.channelSolo(root.verifyMixerId),
+                            "| anySolo:", mixerBridge.anySolo)
+                // Reset action: every window is cleared, so the readouts fall to
+                // the dim -70 floor until the analysis thread publishes again.
+                mixerBridge.resetLoudness()
+                console.log("[verify] mixer loudness after reset:",
+                            mixerBridge.loudnessReport(),
+                            "| stale:", mixerBridge.loudnessStale,
+                            "|", mixerBridge.loudnessAgeText)
+                break
+            case 179:
+                console.log("[verify] mixer final:", mixerBridge.statusText,
+                            "|", mixerBridge.loudnessReport(),
+                            "| devices:", mixerBridge.selectedDevicesJson())
+                dockLayout.dockPanel("mixer")
                 console.log("[verify] verify done | obs:",
                             obsImportBridge.available,
                             "| preflight:", preflightBridge.available,

@@ -15,11 +15,14 @@ namespace {
 
 constexpr int kFocusedMeterMs = 33;    // ~30 Hz while the window is active
 constexpr int kUnfocusedMeterMs = 100; // 10 Hz while it is not
-constexpr int kStatePollMs = 1000;     // 1 Hz slow state (README: 1-4 Hz)
+constexpr int kStatePollMs = 500;      // 2 Hz slow state (solo/master/devices)
+constexpr int kLoudnessPollMs = 250;   // 4 Hz, non-destructive EBU R128 read
 constexpr int kFlushMs = 50;           // fader drag coalescing
 
 constexpr double kMinDb = -60.0;
 constexpr double kMaxDb = 6.0;
+constexpr double kLoudnessFloor = -70.0;
+constexpr qint64 kLoudnessStaleMs = 5000;
 
 } // namespace
 
@@ -33,6 +36,9 @@ MixerBridge::MixerBridge(EngineBridge *engine, QObject *parent)
     m_stateTimer.setInterval(kStatePollMs);
     connect(&m_stateTimer, &QTimer::timeout, this, &MixerBridge::pollState);
 
+    m_loudnessTimer.setInterval(kLoudnessPollMs);
+    connect(&m_loudnessTimer, &QTimer::timeout, this, &MixerBridge::pollLoudness);
+
     m_flushTimer.setSingleShot(true);
     m_flushTimer.setInterval(kFlushMs);
     connect(&m_flushTimer, &QTimer::timeout, this, &MixerBridge::flushVolumes);
@@ -43,6 +49,8 @@ MixerBridge::MixerBridge(EngineBridge *engine, QObject *parent)
                 &MixerBridge::onEngineStatusChanged);
         connect(m_engine, &EngineBridge::audioDevicesLoaded, this,
                 &MixerBridge::onAudioDevices);
+        connect(m_engine, &EngineBridge::audioDeviceSwitchFinished, this,
+                &MixerBridge::onAudioDeviceSwitchFinished);
     }
 
     onEngineStatusChanged();
@@ -51,6 +59,26 @@ MixerBridge::MixerBridge(EngineBridge *engine, QObject *parent)
 bool MixerBridge::available() const
 {
     return m_engine != nullptr && m_engine->audioFfiAvailable();
+}
+
+bool MixerBridge::soloFfiAvailable() const
+{
+    return m_engine != nullptr && m_engine->audioSoloFfiAvailable();
+}
+
+bool MixerBridge::masterVolumeFfiAvailable() const
+{
+    return m_engine != nullptr && m_engine->audioMasterVolumeFfiAvailable();
+}
+
+bool MixerBridge::deviceFfiAvailable() const
+{
+    return m_engine != nullptr && m_engine->audioDeviceFfiAvailable();
+}
+
+bool MixerBridge::loudnessAvailable() const
+{
+    return m_engine != nullptr && m_engine->loudnessFfiAvailable();
 }
 
 int MixerBridge::rowCount(const QModelIndex &parent) const
@@ -96,6 +124,11 @@ QVariant MixerBridge::data(const QModelIndex &index, int role) const
     case HeldRole: return row.held;
     case PeakTextRole: return dbText(toDb(row.peak));
     case HeldTextRole: return dbText(toDb(row.held));
+    case SoloRole: return row.solo;
+    case SilencedBySoloRole: return anySolo() && !row.solo;
+    case IntegratedRole: return row.integrated;
+    case IntegratedValidRole: return row.integratedValid;
+    case IntegratedTextRole: return lufsText(row.integrated, row.integratedValid, QStringLiteral("LUFS"));
     default: return {};
     }
 }
@@ -123,6 +156,11 @@ QHash<int, QByteArray> MixerBridge::roleNames() const
         { HeldRole, "held" },
         { PeakTextRole, "peakText" },
         { HeldTextRole, "heldText" },
+        { SoloRole, "solo" },
+        { SilencedBySoloRole, "silencedBySolo" },
+        { IntegratedRole, "integrated" },
+        { IntegratedValidRole, "integratedValid" },
+        { IntegratedTextRole, "integratedText" },
     };
 }
 
@@ -144,11 +182,23 @@ double MixerBridge::toDb(double linear)
     return 20.0 * std::log10(linear);
 }
 
+double MixerBridge::toLinear(double db)
+{
+    return std::pow(10.0, db / 20.0);
+}
+
 QString MixerBridge::dbText(double db)
 {
     if (db <= -119.0)
         return QStringLiteral("-∞ dB");
     return QStringLiteral("%1 dB").arg(db, 0, 'f', 1);
+}
+
+QString MixerBridge::lufsText(double value, bool valid, const QString &unit)
+{
+    if (!valid)
+        return QStringLiteral("%1 %2").arg(kLoudnessFloor, 0, 'f', 1).arg(unit);
+    return QStringLiteral("%1 %2").arg(value, 0, 'f', 1).arg(unit);
 }
 
 QString MixerBridge::masterPeakText() const
@@ -159,6 +209,91 @@ QString MixerBridge::masterPeakText() const
 QString MixerBridge::masterRmsText() const
 {
     return dbText(toDb(m_masterRms));
+}
+
+QString MixerBridge::masterGainText() const
+{
+    if (m_masterVolumeDb <= -119.0)
+        return QStringLiteral("-∞ dB");
+    return QStringLiteral("%1 dB").arg(m_masterVolumeDb, 0, 'f', 1);
+}
+
+QString MixerBridge::masterIntegratedText() const
+{
+    return lufsText(m_masterIntegrated, masterIntegratedValid() && !m_loudnessStale,
+                    QStringLiteral("LUFS"));
+}
+
+QString MixerBridge::masterShortTermText() const
+{
+    return lufsText(m_masterShortTerm, masterShortTermValid() && !m_loudnessStale,
+                    QStringLiteral("LUFS"));
+}
+
+QString MixerBridge::masterTruePeakText() const
+{
+    return lufsText(m_masterTruePeak, masterTruePeakValid() && !m_loudnessStale,
+                    QStringLiteral("dBTP"));
+}
+
+QString MixerBridge::masterLraText() const
+{
+    if (!masterLraValid() || m_loudnessStale)
+        return QStringLiteral("0.0 LU");
+    return QStringLiteral("%1 LU").arg(m_masterLra, 0, 'f', 1);
+}
+
+QString MixerBridge::loudnessAgeText() const
+{
+    if (!loudnessAvailable())
+        return QStringLiteral("loudness FFI missing");
+    if (m_loudnessAgeMs < 0)
+        return QStringLiteral("no reading yet");
+    if (m_loudnessAgeMs > kLoudnessStaleMs)
+        return QStringLiteral("stale · %1 s old").arg(m_loudnessAgeMs / 1000.0, 0, 'f', 1);
+    return QStringLiteral("%1 ms old").arg(m_loudnessAgeMs);
+}
+
+QString MixerBridge::loudnessStatus() const
+{
+    if (!loudnessAvailable())
+        return QStringLiteral("loudness: FFI missing");
+    if (m_loudnessStale)
+        return QStringLiteral("loudness: %1 (dimmed)").arg(loudnessAgeText());
+    return QStringLiteral("loudness: %1 Hz · I %2 · TP %3 · LRA %4")
+        .arg(m_loudnessHz)
+        .arg(masterIntegratedText(), masterTruePeakText(), masterLraText());
+}
+
+bool MixerBridge::anySolo() const
+{
+    for (const Row &row : m_rows) {
+        if (row.solo)
+            return true;
+    }
+    return false;
+}
+
+QString MixerBridge::soloStatus() const
+{
+    if (!soloFfiAvailable())
+        return QStringLiteral("solo: entry point missing");
+    int count = 0;
+    for (const Row &row : m_rows) {
+        if (row.solo)
+            ++count;
+    }
+    if (count == 0)
+        return QStringLiteral("no solo · every unmuted channel is audible");
+    return QStringLiteral("solo: %1 channel%2 · every other channel is silent "
+                          "(mute still wins)")
+        .arg(count)
+        .arg(count == 1 ? QString() : QStringLiteral("s"));
+}
+
+QString MixerBridge::devicePendingText() const
+{
+    return m_devicePendingText;
 }
 
 void MixerBridge::setLastError(const QString &error)
@@ -180,7 +315,10 @@ void MixerBridge::updateStatus()
     else if (m_rows.isEmpty())
         status = QStringLiteral("mixer: waiting for channels");
     else
-        status = QStringLiteral("mixer: %1 ch · %2 Hz meters").arg(m_rows.size()).arg(m_meterHz);
+        status = QStringLiteral("mixer: %1 ch · %2 Hz meters · %3 Hz loudness")
+                     .arg(m_rows.size())
+                     .arg(m_meterHz)
+                     .arg(m_loudnessHz);
     if (status != m_statusText) {
         m_statusText = status;
         emit statusChanged();
@@ -208,6 +346,48 @@ void MixerBridge::setWindowActive(bool active)
     updateMeterInterval();
 }
 
+void MixerBridge::setDevicePending(bool pending, const QString &text)
+{
+    m_devicePending = pending;
+    m_devicePendingText = pending ? text : QString();
+    emit deviceChanged();
+}
+
+void MixerBridge::onEngineEpochChanged()
+{
+    m_devicesRequested = false;
+    m_selectedDevicesText.clear();
+    m_selectedDevicesJson = QStringLiteral("{}");
+    m_selectedDesktopDevice.clear();
+    m_selectedMicDevice.clear();
+    m_devicesStatus = QStringLiteral("devices not loaded");
+    m_outputDevices.clear();
+    m_inputDevices.clear();
+    m_devicePending = false;
+    m_devicePendingText.clear();
+    m_deviceResultText.clear();
+    m_deviceError.clear();
+    m_volumeOverride.clear();
+    m_pendingVolumes.clear();
+    m_pendingMasterVolume = 1.0f;
+    m_masterVolumeOverride = false;
+    m_masterVolumeDb = 0.0;
+    if (!m_rows.isEmpty()) {
+        beginResetModel();
+        m_rows.clear();
+        m_strips.clear();
+        endResetModel();
+        emit countChanged();
+    }
+    setMasterLevels(FerrousAudioLevels{});
+    clearLoudness();
+    emit devicesChanged();
+    emit deviceChanged();
+    emit soloChanged();
+    emit masterVolumeChanged();
+    emit stateChanged();
+}
+
 void MixerBridge::onEngineStatusChanged()
 {
     if (m_engine == nullptr)
@@ -216,20 +396,7 @@ void MixerBridge::onEngineStatusChanged()
     const quint64 epoch = m_engine->engineEpoch();
     if (epoch != m_engineEpoch) {
         m_engineEpoch = epoch;
-        m_devicesRequested = false;
-        m_selectedDevicesText.clear();
-        m_devicesStatus = QStringLiteral("devices not loaded");
-        m_outputDevices.clear();
-        m_inputDevices.clear();
-        if (!m_rows.isEmpty()) {
-            beginResetModel();
-            m_rows.clear();
-            m_strips.clear();
-            endResetModel();
-            emit countChanged();
-        }
-        setMasterLevels(FerrousAudioLevels{});
-        emit devicesChanged();
+        onEngineEpochChanged();
     }
 
     const bool ready = m_engine->ready() && available();
@@ -239,6 +406,8 @@ void MixerBridge::onEngineStatusChanged()
             m_meterTimer.start();
         if (!m_stateTimer.isActive())
             m_stateTimer.start();
+        if (loudnessAvailable() && !m_loudnessTimer.isActive())
+            m_loudnessTimer.start();
         if (!m_devicesRequested) {
             m_devicesRequested = true;
             refreshDevices();
@@ -246,6 +415,7 @@ void MixerBridge::onEngineStatusChanged()
     } else {
         m_meterTimer.stop();
         m_stateTimer.stop();
+        m_loudnessTimer.stop();
     }
     updateStatus();
     emit statusChanged();
@@ -264,6 +434,13 @@ bool MixerBridge::idsMatch(const QVector<FerrousAudioStrip> &strips) const
 
 void MixerBridge::rebuild(const QVector<FerrousAudioStrip> &strips)
 {
+    // The snapshot has no solo flag, so keep the last value the 2 Hz state poll
+    // published for each id while the channel list is rebuilt.
+    QHash<QString, bool> previousSolo;
+    previousSolo.reserve(m_rows.size());
+    for (const Row &row : m_rows)
+        previousSolo.insert(row.id, row.solo);
+
     beginResetModel();
     m_rows.clear();
     m_rows.reserve(strips.size());
@@ -281,11 +458,30 @@ void MixerBridge::rebuild(const QVector<FerrousAudioStrip> &strips)
         row.peak = std::max(strip.levels.peak_l, strip.levels.peak_r);
         row.rms = std::max(strip.levels.rms_l, strip.levels.rms_r);
         row.held = std::max(strip.levels.held_l, strip.levels.held_r);
+        row.solo = previousSolo.value(row.id, false);
         m_rows.append(row);
     }
     endResetModel();
     emit countChanged();
+    emit soloChanged();
     updateStatus();
+    // Fetch solo/buffered_ms/master_volume for the new list immediately instead
+    // of waiting up to 500 ms for the next state tick.
+    pollState();
+}
+
+int MixerBridge::trackIndexForRow(int row) const
+{
+    if (row < 0 || row >= m_rows.size())
+        return -1;
+    const quint32 mask = m_rows.at(row).tracks;
+    if (mask == 0)
+        return -1;
+    for (int bit = 0; bit < 6; ++bit) {
+        if (mask & (1u << bit))
+            return bit;
+    }
+    return -1;
 }
 
 void MixerBridge::pollMeters()
@@ -397,6 +593,17 @@ void MixerBridge::setMasterLevels(const FerrousAudioLevels &levels)
     emit masterChanged();
 }
 
+void MixerBridge::setMasterVolumeFromState(double linear)
+{
+    if (m_masterVolumeOverride)
+        return;
+    const double db = toDb(linear);
+    if (std::abs(db - m_masterVolumeDb) < 0.01)
+        return;
+    m_masterVolumeDb = db;
+    emit masterVolumeChanged();
+}
+
 void MixerBridge::pollState()
 {
     if (m_engine == nullptr || !available())
@@ -418,16 +625,30 @@ void MixerBridge::pollState()
     }
     const QJsonObject object = document.object();
     const int maxTracks = object.value(QStringLiteral("max_tracks")).toInt(m_trackCount);
-    QJsonObject devices = object.value(QStringLiteral("selected_devices")).toObject();
+    const QJsonObject devices = object.value(QStringLiteral("selected_devices")).toObject();
+
+    m_selectedDevicesJson =
+        QString::fromUtf8(QJsonDocument(devices).toJson(QJsonDocument::Compact));
+    const auto deviceLabel = [&devices](const QString &key) {
+        const QJsonValue value = devices.value(key);
+        if (value.isUndefined())
+            return QString();
+        if (value.isNull() || !value.isString() || value.toString().isEmpty())
+            return QStringLiteral("system default");
+        return value.toString();
+    };
+    const QString desktop = devices.contains(QStringLiteral("desktop"))
+                                ? deviceLabel(QStringLiteral("desktop")) : QString();
+    const QString mic = devices.contains(QStringLiteral("mic"))
+                            ? deviceLabel(QStringLiteral("mic")) : QString();
 
     QStringList selected;
-    const auto addDevice = [&selected](const QString &label, const QJsonValue &value) {
-        if (value.isString() && !value.toString().isEmpty())
-            selected << label + QStringLiteral(": ") + value.toString();
-    };
-    addDevice(QStringLiteral("desktop"), devices.value(QStringLiteral("desktop")));
-    addDevice(QStringLiteral("mic"), devices.value(QStringLiteral("mic")));
-    addDevice(QStringLiteral("monitor"), devices.value(QStringLiteral("monitor")));
+    if (!desktop.isEmpty())
+        selected << QStringLiteral("desktop: ") + desktop;
+    if (!mic.isEmpty())
+        selected << QStringLiteral("mic: ") + mic;
+    if (devices.contains(QStringLiteral("monitor")))
+        selected << QStringLiteral("monitor: ") + deviceLabel(QStringLiteral("monitor"));
     const QString selectedText = selected.isEmpty()
                                      ? QStringLiteral("no selected devices")
                                      : selected.join(QStringLiteral(" · "));
@@ -445,7 +666,19 @@ void MixerBridge::pollState()
         m_selectedDevicesText = selectedText;
         stateChangedNow = true;
     }
+    if (desktop != m_selectedDesktopDevice) {
+        m_selectedDesktopDevice = desktop;
+        stateChangedNow = true;
+    }
+    if (mic != m_selectedMicDevice) {
+        m_selectedMicDevice = mic;
+        stateChangedNow = true;
+    }
 
+    setMasterVolumeFromState(
+        object.value(QStringLiteral("master_volume")).toDouble(1.0));
+
+    bool soloChangedNow = false;
     const QJsonArray channels = object.value(QStringLiteral("channels")).toArray();
     for (const auto &value : channels) {
         const QJsonObject channel = value.toObject();
@@ -459,10 +692,154 @@ void MixerBridge::pollState()
             const QModelIndex modelIndex = index(row, 0);
             emit dataChanged(modelIndex, modelIndex, { BufferedMsRole });
         }
+        const bool solo = channel.value(QStringLiteral("solo")).toBool(false);
+        if (m_rows.at(row).solo != solo) {
+            m_rows[row].solo = solo;
+            soloChangedNow = true;
+            const QModelIndex modelIndex = index(row, 0);
+            emit dataChanged(modelIndex, modelIndex, { SoloRole });
+        }
+    }
+
+    if (soloChangedNow) {
+        // `silencedBySolo` depends on the global predicate, so every strip that
+        // is not soloed changes appearance on any solo transition.
+        if (!m_rows.isEmpty()) {
+            emit dataChanged(index(0, 0), index(static_cast<int>(m_rows.size()) - 1, 0),
+                             { SilencedBySoloRole });
+        }
+        emit soloChanged();
     }
 
     if (stateChangedNow)
         emit stateChanged();
+}
+
+void MixerBridge::pollLoudness()
+{
+    if (m_engine == nullptr || !available() || !loudnessAvailable()) {
+        m_loudnessTimer.stop();
+        return;
+    }
+
+    quint64 clockMs = 0;
+    const qint32 clockCode = m_engine->audioLoudnessClockMs(&clockMs);
+    if (clockCode != FERROUS_OK) {
+        if (clockCode != FERROUS_E_BUSY && clockCode != FERROUS_E_AGAIN
+            && clockCode != FERROUS_E_NOT_RUNNING) {
+            setLastError(QStringLiteral("audio_loudness_clock_ms: %1 - %2")
+                             .arg(EngineBridge::codeName(clockCode), m_engine->ffiError()));
+        }
+        return;
+    }
+
+    // One read per track (<= 6), then map each strip to the lowest track it is
+    // mixed into. Non-destructive: no meter signal is consumed here.
+    QHash<int, FerrousAudioLoudness> tracks;
+    const int trackLimit = std::clamp(m_trackCount, 0, 6);
+    for (int track = 0; track < trackLimit; ++track) {
+        FerrousAudioLoudness reading{};
+        const qint32 code = m_engine->audioLoudness(static_cast<quint32>(track), &reading);
+        if (code != FERROUS_OK) {
+            if (code != FERROUS_E_BUSY && code != FERROUS_E_AGAIN
+                && code != FERROUS_E_NOT_RUNNING) {
+                setLastError(QStringLiteral("audio_loudness(%1): %2 - %3")
+                                 .arg(track)
+                                 .arg(EngineBridge::codeName(code), m_engine->ffiError()));
+            }
+            continue;
+        }
+        tracks.insert(track, reading);
+    }
+
+    for (int i = 0; i < m_rows.size(); ++i) {
+        const int track = trackIndexForRow(i);
+        const auto it = track < 0 ? tracks.constEnd() : tracks.constFind(track);
+        if (it == tracks.constEnd()) {
+            if (m_rows.at(i).integratedValid
+                || m_rows.at(i).integrated > kLoudnessFloor) {
+                m_rows[i].integrated = kLoudnessFloor;
+                m_rows[i].integratedValid = false;
+                const QModelIndex modelIndex = index(i, 0);
+                emit dataChanged(modelIndex, modelIndex,
+                                 { IntegratedRole, IntegratedValidRole, IntegratedTextRole });
+            }
+            continue;
+        }
+        const FerrousAudioLoudness &reading = it.value();
+        const qint64 age = reading.updated_ms == 0
+                               ? -1
+                               : (clockMs > reading.updated_ms
+                                      ? static_cast<qint64>(clockMs - reading.updated_ms)
+                                      : 0);
+        const bool fresh = age >= 0 && age <= kLoudnessStaleMs;
+        const bool valid = (reading.valid & 1u) != 0 && fresh;
+        const double integrated = valid ? reading.integrated_lufs : kLoudnessFloor;
+        if (m_rows.at(i).integratedValid != valid
+            || std::abs(m_rows.at(i).integrated - integrated) > 0.05) {
+            m_rows[i].integrated = integrated;
+            m_rows[i].integratedValid = valid;
+            const QModelIndex modelIndex = index(i, 0);
+            emit dataChanged(modelIndex, modelIndex,
+                             { IntegratedRole, IntegratedValidRole, IntegratedTextRole });
+        }
+    }
+
+    FerrousAudioLoudness master{};
+    const qint32 masterCode = m_engine->audioMasterLoudness(&master);
+    if (masterCode == FERROUS_OK) {
+        const qint64 age = master.updated_ms == 0
+                               ? -1
+                               : (clockMs > master.updated_ms
+                                      ? static_cast<qint64>(clockMs - master.updated_ms)
+                                      : 0);
+        const bool stale = age < 0 || age > kLoudnessStaleMs;
+        const double integrated = (master.valid & 1u) ? master.integrated_lufs
+                                                      : kLoudnessFloor;
+        const double shortTerm = (master.valid & 2u) ? master.short_term_lufs
+                                                     : kLoudnessFloor;
+        const double truePeak = (master.valid & 4u) ? master.true_peak_dbtp
+                                                    : kLoudnessFloor;
+        const double lra = (master.valid & 8u) ? master.lra_lu : 0.0;
+        const bool changed = m_masterLoudness.valid != master.valid
+                             || m_loudnessStale != stale || m_loudnessAgeMs != age
+                             || std::abs(m_masterIntegrated - integrated) > 0.05
+                             || std::abs(m_masterShortTerm - shortTerm) > 0.05
+                             || std::abs(m_masterTruePeak - truePeak) > 0.05
+                             || std::abs(m_masterLra - lra) > 0.05;
+        m_masterLoudness = master;
+        m_masterIntegrated = integrated;
+        m_masterShortTerm = shortTerm;
+        m_masterTruePeak = truePeak;
+        m_masterLra = lra;
+        m_loudnessStale = stale;
+        m_loudnessAgeMs = age;
+        if (changed)
+            emit loudnessChanged();
+    } else if (masterCode != FERROUS_E_BUSY && masterCode != FERROUS_E_AGAIN
+               && masterCode != FERROUS_E_NOT_RUNNING) {
+        setLastError(QStringLiteral("audio_master_loudness: %1 - %2")
+                         .arg(EngineBridge::codeName(masterCode), m_engine->ffiError()));
+    }
+}
+
+void MixerBridge::clearLoudness()
+{
+    m_masterLoudness = FerrousAudioLoudness{};
+    m_masterIntegrated = kLoudnessFloor;
+    m_masterShortTerm = kLoudnessFloor;
+    m_masterTruePeak = kLoudnessFloor;
+    m_masterLra = 0.0;
+    m_loudnessStale = true;
+    m_loudnessAgeMs = -1;
+    for (int i = 0; i < m_rows.size(); ++i) {
+        m_rows[i].integrated = kLoudnessFloor;
+        m_rows[i].integratedValid = false;
+    }
+    if (!m_rows.isEmpty())
+        emit dataChanged(index(0, 0), index(static_cast<int>(m_rows.size()) - 1, 0),
+                         { IntegratedRole, IntegratedValidRole, IntegratedTextRole });
+    emit loudnessChanged();
 }
 
 void MixerBridge::refreshDevices()
@@ -505,6 +882,84 @@ void MixerBridge::onAudioDevices(const QString &json, const QString &error)
     emit devicesChanged();
 }
 
+void MixerBridge::setDevice(const QString &target, const QString &label)
+{
+    quint8 kind = 0;
+    QString targetName;
+    if (target == QLatin1String("desktop")) {
+        kind = FERROUS_AUDIO_DEVICE_OUTPUT;
+        targetName = QStringLiteral("desktop audio");
+    } else if (target == QLatin1String("mic")) {
+        kind = FERROUS_AUDIO_DEVICE_INPUT;
+        targetName = QStringLiteral("microphone");
+    } else {
+        m_deviceError = QStringLiteral("unknown device target '%1'").arg(target);
+        emit deviceChanged();
+        return;
+    }
+
+    if (!deviceFfiAvailable()) {
+        m_deviceError = QStringLiteral("the audio device entry point is missing");
+        m_deviceResultText = QStringLiteral("not switched: %1").arg(m_deviceError);
+        emit deviceChanged();
+        return;
+    }
+    if (m_devicePending) {
+        // One switch at a time: a second open would race the first in the driver.
+        m_deviceResultText = QStringLiteral("a device switch is already in progress");
+        emit deviceChanged();
+        return;
+    }
+    if (m_engine == nullptr || !m_engine->ready()) {
+        m_deviceError = QStringLiteral("the engine is not running");
+        m_deviceResultText = QStringLiteral("not switched: %1").arg(m_deviceError);
+        emit deviceChanged();
+        return;
+    }
+
+    m_deviceError.clear();
+    m_deviceResultText.clear();
+    const QString shown = label.isEmpty() ? QStringLiteral("system default") : label;
+    setDevicePending(true, QStringLiteral("switching %1 to %2…").arg(targetName, shown));
+    qInfo().noquote() << "[mixer] switching" << targetName << "to" << shown
+                      << "(worker thread)";
+    m_engine->requestAudioDeviceSwitch(kind, label);
+}
+
+void MixerBridge::onAudioDeviceSwitchFinished(quint8 kind, const QString &id, bool ok,
+                                              qint32 code, const QString &message)
+{
+    const QString targetName = kind == FERROUS_AUDIO_DEVICE_OUTPUT
+                                   ? QStringLiteral("desktop audio")
+                                   : QStringLiteral("microphone");
+    const QString shown = id.isEmpty() ? QStringLiteral("system default") : id;
+    m_devicePending = false;
+    m_devicePendingText.clear();
+
+    if (ok) {
+        m_deviceError.clear();
+        m_deviceResultText = QStringLiteral("switched %1 to %2; reading selected_devices…")
+                                 .arg(targetName, shown);
+        qInfo().noquote() << "[mixer] device switch ok:" << targetName << shown;
+        // Refresh the live selection immediately instead of waiting for the
+        // next 2 Hz state tick. On success selected_devices may show null.
+        pollState();
+    } else {
+        m_deviceError = message.isEmpty() ? EngineBridge::codeName(code) : message;
+        const QString kept = kind == FERROUS_AUDIO_DEVICE_OUTPUT
+                                 ? (m_selectedDesktopDevice.isEmpty()
+                                        ? QStringLiteral("the previous device")
+                                        : m_selectedDesktopDevice)
+                                 : (m_selectedMicDevice.isEmpty()
+                                        ? QStringLiteral("the previous device")
+                                        : m_selectedMicDevice);
+        m_deviceResultText = QStringLiteral("kept %1: %2").arg(kept, m_deviceError);
+        qWarning().noquote() << "[mixer] device switch failed:" << targetName << shown
+                             << "| kept previous |" << m_deviceError;
+    }
+    emit deviceChanged();
+}
+
 int MixerBridge::indexOfId(const QString &id) const
 {
     for (int i = 0; i < m_rows.size(); ++i) {
@@ -527,16 +982,38 @@ double MixerBridge::volumeDb(const QString &id) const
     return row < 0 ? 0.0 : m_rows.at(row).volumeDb;
 }
 
+bool MixerBridge::channelSolo(const QString &id) const
+{
+    const int row = indexOfId(id);
+    return row >= 0 && m_rows.at(row).solo;
+}
+
+bool MixerBridge::silencedBySolo(const QString &id) const
+{
+    const int row = indexOfId(id);
+    if (row < 0)
+        return false;
+    return anySolo() && !m_rows.at(row).solo;
+}
+
+QString MixerBridge::selectedDevicesJson() const
+{
+    return m_selectedDevicesJson;
+}
+
 QString MixerBridge::channelReport() const
 {
     QJsonArray array;
-    for (const Row &row : m_rows) {
+    for (int i = 0; i < m_rows.size(); ++i) {
+        const Row &row = m_rows.at(i);
         QJsonObject object{
             { "id", row.id },
             { "name", row.name },
             { "kind", kindLabel(row.kind) },
             { "volumeDb", row.volumeDb },
             { "muted", row.muted },
+            { "solo", row.solo },
+            { "silencedBySolo", anySolo() && !row.solo },
             { "active", row.active },
             { "monitor", row.monitor },
             { "tracks", static_cast<int>(row.tracks) },
@@ -544,10 +1021,47 @@ QString MixerBridge::channelReport() const
             { "peak", row.peak },
             { "rms", row.rms },
             { "held", row.held },
+            { "loudnessTrack", trackIndexForRow(i) + 1 },
+            { "integrated", row.integrated },
+            { "integratedValid", row.integratedValid },
         };
         array.append(object);
     }
     return QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact));
+}
+
+QString MixerBridge::loudnessReport()
+{
+    QJsonObject master{
+        { "valid", static_cast<int>(m_masterLoudness.valid) },
+        { "integrated", m_masterIntegrated },
+        { "shortTerm", m_masterShortTerm },
+        { "truePeak", m_masterTruePeak },
+        { "lra", m_masterLra },
+        { "integratedValid", masterIntegratedValid() },
+        { "shortTermValid", masterShortTermValid() },
+        { "truePeakValid", masterTruePeakValid() },
+        { "lraValid", masterLraValid() },
+        { "stale", m_loudnessStale },
+        { "ageMs", m_loudnessAgeMs },
+        { "intersampleFloor", kLoudnessFloor },
+    };
+    QJsonArray strips;
+    for (int i = 0; i < m_rows.size(); ++i) {
+        strips.append(QJsonObject{
+            { "id", m_rows.at(i).id },
+            { "track", trackIndexForRow(i) + 1 },
+            { "integrated", m_rows.at(i).integrated },
+            { "valid", m_rows.at(i).integratedValid },
+        });
+    }
+    const QJsonObject root{
+        { "available", loudnessAvailable() },
+        { "hz", m_loudnessHz },
+        { "master", master },
+        { "strips", strips },
+    };
+    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
 }
 
 void MixerBridge::setVolumeDb(const QString &id, double db)
@@ -558,7 +1072,7 @@ void MixerBridge::setVolumeDb(const QString &id, double db)
     db = std::clamp(db, kMinDb, kMaxDb);
     m_rows[row].volumeDb = db;
     m_volumeOverride.insert(id);
-    m_pendingVolumes[id] = static_cast<float>(std::pow(10.0, db / 20.0));
+    m_pendingVolumes[id] = static_cast<float>(toLinear(db));
     const QModelIndex modelIndex = index(row, 0);
     emit dataChanged(modelIndex, modelIndex, { VolumeRole, VolumeDbRole, GainTextRole });
     if (!m_flushTimer.isActive())
@@ -577,6 +1091,7 @@ void MixerBridge::flushVolumes()
     if (m_engine == nullptr) {
         m_pendingVolumes.clear();
         m_volumeOverride.clear();
+        m_masterVolumeOverride = false;
         return;
     }
     const auto pending = m_pendingVolumes;
@@ -592,6 +1107,51 @@ void MixerBridge::flushVolumes()
         // returns the new value; stop overriding the row.
         m_volumeOverride.remove(it.key());
     }
+
+    if (m_masterVolumeOverride) {
+        const float volume = m_pendingMasterVolume;
+        m_masterVolumeOverride = false;
+        const qint32 code = m_engine->audioSetMasterVolume(volume);
+        if (code != FERROUS_OK) {
+            setLastError(QStringLiteral("audio_set_master_volume: %1 - %2")
+                             .arg(EngineBridge::codeName(code), m_engine->ffiError()));
+        }
+    }
+}
+
+void MixerBridge::setMasterVolumeDb(double db)
+{
+    if (m_engine == nullptr)
+        return;
+    db = std::clamp(db, kMinDb, kMaxDb);
+    m_masterVolumeDb = db;
+    m_masterVolumeOverride = true;
+    m_pendingMasterVolume = static_cast<float>(toLinear(db));
+    emit masterVolumeChanged();
+    if (!m_flushTimer.isActive())
+        m_flushTimer.start();
+}
+
+void MixerBridge::commitMasterVolume()
+{
+    if (!m_masterVolumeOverride)
+        return;
+    flushVolumes();
+}
+
+void MixerBridge::resetLoudness()
+{
+    if (m_engine == nullptr || !loudnessAvailable())
+        return;
+    const qint32 code = m_engine->audioLoudnessReset();
+    if (code != FERROUS_OK) {
+        setLastError(QStringLiteral("audio_loudness_reset: %1 - %2")
+                         .arg(EngineBridge::codeName(code), m_engine->ffiError()));
+        return;
+    }
+    clearLoudness();
+    qInfo() << "[mixer] loudness windows reset";
+    updateStatus();
 }
 
 void MixerBridge::setMuted(const QString &id, bool muted)
@@ -608,6 +1168,31 @@ void MixerBridge::setMuted(const QString &id, bool muted)
     m_rows[row].muted = muted;
     const QModelIndex modelIndex = index(row, 0);
     emit dataChanged(modelIndex, modelIndex, { MutedRole });
+}
+
+void MixerBridge::setSolo(const QString &id, bool solo)
+{
+    const int row = indexOfId(id);
+    if (row < 0 || m_engine == nullptr)
+        return;
+    if (!soloFfiAvailable()) {
+        setLastError(QStringLiteral("audio_set_solo: entry point missing"));
+        return;
+    }
+    const qint32 code = m_engine->audioSetSolo(id, solo);
+    if (code != FERROUS_OK) {
+        setLastError(QStringLiteral("audio_set_solo(%1): %2 - %3")
+                         .arg(id, EngineBridge::codeName(code), m_engine->ffiError()));
+        return;
+    }
+    m_rows[row].solo = solo;
+    const QModelIndex modelIndex = index(row, 0);
+    emit dataChanged(modelIndex, modelIndex, { SoloRole });
+    if (!m_rows.isEmpty()) {
+        emit dataChanged(index(0, 0), index(static_cast<int>(m_rows.size()) - 1, 0),
+                         { SilencedBySoloRole });
+    }
+    emit soloChanged();
 }
 
 void MixerBridge::setMonitor(const QString &id, int mode)
@@ -677,4 +1262,31 @@ double MixerBridge::engineVolumeDb(const QString &id)
             return toDb(channel.value(QStringLiteral("volume")).toDouble(0.0));
     }
     return -120.0;
+}
+
+bool MixerBridge::engineSolo(const QString &id)
+{
+    if (m_engine == nullptr)
+        return false;
+    QString json;
+    if (m_engine->audioStateJson(&json) != FERROUS_OK)
+        return false;
+    const QJsonObject object = QJsonDocument::fromJson(json.toUtf8()).object();
+    for (const auto &value : object.value(QStringLiteral("channels")).toArray()) {
+        const QJsonObject channel = value.toObject();
+        if (channel.value(QStringLiteral("id")).toString() == id)
+            return channel.value(QStringLiteral("solo")).toBool(false);
+    }
+    return false;
+}
+
+double MixerBridge::engineMasterVolumeDb()
+{
+    if (m_engine == nullptr)
+        return -120.0;
+    QString json;
+    if (m_engine->audioStateJson(&json) != FERROUS_OK)
+        return -120.0;
+    const QJsonObject object = QJsonDocument::fromJson(json.toUtf8()).object();
+    return toDb(object.value(QStringLiteral("master_volume")).toDouble(1.0));
 }

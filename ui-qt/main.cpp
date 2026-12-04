@@ -165,11 +165,22 @@ int main(int argc, char *argv[])
     if (quitIndex >= 0 && quitIndex + 1 < arguments.size())
         quitAfterMs = arguments.at(quitIndex + 1).toInt();
 
+    // Evidence runs keep the engine's rotating file log inside the verify
+    // folder, so the diagnostics bundle carries a real engine tail and nothing
+    // is written to the operator's %LOCALAPPDATA%\Ferrous\logs.
+    if (restoreMode || benchMode) {
+        const QString logDir = QDir(verifyDir).filePath(QStringLiteral("logs"));
+        qputenv("FERROUS_LOG_DIR", QDir::toNativeSeparators(logDir).toUtf8());
+    }
+
     // Probe/start before the QML engine loads so the first binding already has
     // the status. A missing DLL or a failed engine start is non-fatal.
     EngineBridge bridge;
     qInfo().noquote() << "engine status:" << bridge.status();
     qInfo().noquote() << "engine path:" << bridge.libraryPath();
+    qInfo().noquote() << "engine log:" << (bridge.logPath().isEmpty()
+                                               ? QStringLiteral("-")
+                                               : QDir::toNativeSeparators(bridge.logPath()));
     qInfo().noquote() << "engine renderer:" << bridge.renderer()
                       << "| scenes:" << bridge.sceneCount()
                       << "| last error:" << bridge.lastError();

@@ -113,7 +113,7 @@ signals:
 
 private:
     void loadLibrary();
-    QString buildConfig() const;
+    QString buildConfig();
     bool runPreview(const QString &config, int *errorCode, QString *errorText);
     QString takeError() const;
 
@@ -138,6 +138,9 @@ private:
 
     QString m_outputDir;
     QString m_notes;
+    // The engine log passed as `log_path`. Filled by buildConfig() so report()
+    // can name it without another FFI call.
+    QString m_logPath;
 
     QString m_previewConfig;
     QString m_previewJson;

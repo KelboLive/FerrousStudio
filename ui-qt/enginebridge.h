@@ -243,9 +243,38 @@ public:
     qint32 audioSetTracks(const QString &id, quint32 mask);
     qint32 audioSetMonitor(const QString &id, quint8 mode);
     qint32 audioSetDelayMs(const QString &id, quint32 delayMs);
+    qint32 audioSetSolo(const QString &id, bool solo);
+    qint32 audioSetMasterVolume(float volume);
+    bool audioSoloFfiAvailable() const { return m_audioSetSolo != nullptr; }
+    bool audioMasterVolumeFfiAvailable() const { return m_audioSetMasterVolume != nullptr; }
+    bool audioDeviceFfiAvailable() const { return m_audioSetDevice != nullptr; }
     // Device enumeration blocks on the OS, so it runs on the thread pool and
     // reports through audioDevicesLoaded().
     void requestAudioDevices();
+    // `ferrous_audio_set_device` opens the new stream before dropping the old
+    // one, so a driver can take up to the ABI's 5 s timeout. It therefore runs
+    // on the thread pool and reports through audioDeviceSwitchFinished(); the
+    // GUI thread only shows the pending state. A failed switch changes nothing
+    // audible in the engine, so the caller keeps the previous device.
+    void requestAudioDeviceSwitch(quint8 kind, const QString &id);
+    // Worker-thread only: serialised against reset()'s destroy, so the captured
+    // handle cannot be freed mid-call. Returns FERROUS_E_NOT_RUNNING when the
+    // engine went away first.
+    qint32 audioSetDeviceBlocking(quint8 kind, const QString &id, QString *error);
+
+    // ---- Loudness (non-destructive, separate from the meter snapshot) ------
+    bool loudnessFfiAvailable() const;
+    qint32 audioLoudness(quint32 track, FerrousAudioLoudness *out);
+    qint32 audioMasterLoudness(FerrousAudioLoudness *out);
+    qint32 audioLoudnessReset();
+    qint32 audioLoudnessClockMs(quint64 *out);
+
+    // `ferrous_engine_log_path`: the engine's rotating file log
+    // (%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log, or FERROUS_LOG_DIR).
+    // Empty when the export is missing or the call fails. The path is cached
+    // after the first successful read; the diagnostics bundle passes it as
+    // `log_path`. Non-const because it calls the FFI.
+    QString logPath();
 
     // Pretty name for a FerrousCode, shared with the panel bridges.
     static QString codeName(qint32 code);
@@ -273,6 +302,11 @@ signals:
     void outputEvent(int kind, int subjectId, const QString &payloadJson);
     // Result of requestAudioDevices(): {"outputs":[…],"inputs":[…]}, or an error.
     void audioDevicesLoaded(const QString &json, const QString &error);
+    // Result of requestAudioDeviceSwitch(). `ok` is false and `message` carries
+    // the engine's own reason (which device is still in use, or that the
+    // channel is silent because none was open) when the switch failed.
+    void audioDeviceSwitchFinished(quint8 kind, const QString &id, bool ok, qint32 code,
+                                   const QString &message);
 
 private:
     using VersionStringFn = const char *(*)();
@@ -333,6 +367,14 @@ private:
     using AudioSetDelayFn = qint32 (*)(FerrousEngine *, const char *, quint32);
     using AudioStateJsonFn = qint32 (*)(FerrousEngine *, char **);
     using AudioDevicesJsonFn = qint32 (*)(char **);
+    using AudioSetDeviceFn = qint32 (*)(FerrousEngine *, quint8, const char *);
+    using AudioSetSoloFn = qint32 (*)(FerrousEngine *, const char *, quint8);
+    using AudioSetMasterVolumeFn = qint32 (*)(FerrousEngine *, float);
+    using AudioLoudnessFn = qint32 (*)(FerrousEngine *, quint32, FerrousAudioLoudness *);
+    using AudioMasterLoudnessFn = qint32 (*)(FerrousEngine *, FerrousAudioLoudness *);
+    using AudioLoudnessResetFn = qint32 (*)(FerrousEngine *);
+    using AudioLoudnessClockFn = qint32 (*)(FerrousEngine *, quint64 *);
+    using EngineLogPathFn = qint32 (*)(FerrousEngine *, char **);
 
     void reset();
     void fail(const QString &status, const QString &detail);
@@ -417,6 +459,20 @@ private:
     AudioSetDelayFn m_audioSetDelay = nullptr;
     AudioStateJsonFn m_audioStateJson = nullptr;
     AudioDevicesJsonFn m_audioDevicesJson = nullptr;
+    AudioSetDeviceFn m_audioSetDevice = nullptr;
+    AudioSetSoloFn m_audioSetSolo = nullptr;
+    AudioSetMasterVolumeFn m_audioSetMasterVolume = nullptr;
+    AudioLoudnessFn m_audioLoudness = nullptr;
+    AudioMasterLoudnessFn m_audioMasterLoudness = nullptr;
+    AudioLoudnessResetFn m_audioLoudnessReset = nullptr;
+    AudioLoudnessClockFn m_audioLoudnessClock = nullptr;
+    EngineLogPathFn m_engineLogPathFn = nullptr;
+    // Serialises a long audio call (device switch) against reset()'s destroy.
+    // Deliberately separate from m_engineMutex: that one is taken per preview
+    // frame by the scene-graph render thread and must never wait 5 s.
+    mutable QMutex m_engineCallMutex;
+    QString m_engineLogPath;
+    bool m_engineLogPathRead = false;
     // Snapshot buffer owned by the bridge. Starts at 16 and only grows; the
     // snapshot stride is sizeof(FerrousAudioStrip).
     QVector<FerrousAudioStrip> m_strips;

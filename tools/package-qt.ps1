@@ -892,6 +892,16 @@ Assert-PathExists $multiviewFfiDll 'ferrous_multiview_ffi.dll (run cargo build -
 # the build directory; windeployqt does not know about it, so stage it here.
 $webView2Loader = Join-Path $BuildDir 'WebView2Loader.dll'
 Assert-PathExists $webView2Loader 'WebView2Loader.dll in the ui-qt build directory'
+# The Browser dock serves this page from <exe>\web via the ferrous.local virtual
+# host. Without it WebViewHost falls back to https://example.com/.
+$browserHome = Join-Path $UiQtDir 'web\browser-home.html'
+Assert-PathExists $browserHome 'web/browser-home.html (the Browser dock home page)'
+# ui-qt/CMakeLists.txt stages the workspace test effect as a real .vst3 bundle
+# under <exe>\vst3-plugins. Vst3Bridge adds that folder to its scan paths, so the
+# packaged dock finds it offline.
+$vst3TestBundle = Join-Path $BuildDir 'vst3-plugins\FerrousTestGain.vst3\Contents\x86_64-win\FerrousTestGain.vst3'
+Assert-PathExists $vst3TestBundle ('vst3-plugins test bundle in the ui-qt build directory ' +
+    '(cargo build -p vst3-test-gain, then cmake --build)')
 $notices = Join-Path $RepoRoot 'THIRD-PARTY-NOTICES.md'
 Assert-PathExists $notices 'THIRD-PARTY-NOTICES.md'
 
@@ -972,6 +982,18 @@ Copy-Item -LiteralPath $multiviewFfiDll -Destination (Join-Path $Staging 'ferrou
 Copy-Item -LiteralPath $webView2Loader -Destination (Join-Path $Staging 'WebView2Loader.dll') -Force
 Copy-Item -LiteralPath $kddwRuntime -Destination (Join-Path $Staging 'kddockwidgets-qt62.dll') -Force
 
+# Browser dock payload: WebViewHost maps <exe>\web to https://ferrous.local and
+# loads browser-home.html from there. windeployqt does not know about it.
+$webStage = Join-Path $Staging 'web'
+New-Item -ItemType Directory -Force -Path $webStage | Out-Null
+Copy-Item -LiteralPath $browserHome -Destination (Join-Path $webStage 'browser-home.html') -Force
+
+# VST3 test bundle: the same folder layout ui-qt/CMakeLists.txt stages, so
+# Vst3Bridge's <exe>\vst3-plugins scan path resolves it in the package.
+$vst3Stage = Join-Path $Staging 'vst3-plugins'
+New-Item -ItemType Directory -Force -Path $vst3Stage | Out-Null
+Copy-Item -Path (Join-Path $BuildDir 'vst3-plugins\*') -Destination $vst3Stage -Recurse -Force
+
 $moduleParent = Join-Path $Staging 'com\kdab'
 New-Item -ItemType Directory -Force -Path $moduleParent | Out-Null
 Copy-Item -LiteralPath $qmlModule -Destination $moduleParent -Recurse -Force
@@ -995,6 +1017,8 @@ Assert-StagedFile $Staging 'ferrous_filters_ffi.dll' 'ferrous_filters_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_multiview_ffi.dll' 'ferrous_multiview_ffi.dll'
 Assert-StagedFile $Staging 'WebView2Loader.dll' 'WebView2Loader.dll'
 Assert-StagedFile $Staging 'kddockwidgets-qt62.dll' 'kddockwidgets-qt62.dll'
+Assert-StagedFile $Staging 'web\browser-home.html' 'Browser home page (web/browser-home.html)'
+Assert-StagedFile $Staging 'vst3-plugins\FerrousTestGain.vst3\Contents\x86_64-win\FerrousTestGain.vst3' 'VST3 test bundle (vst3-plugins)'
 Assert-StagedFile $Staging 'com\kdab\dockwidgets\qmldir' 'KDDW QML qmldir'
 Assert-StagedFile $Staging 'com\kdab\dockwidgets\kddockwidgetsplugin.dll' 'KDDW QML plugin'
 Assert-StagedFile $Staging 'com\kdab\dockwidgets\kddockwidgets.qmltypes' 'KDDW QML type info'
@@ -1037,6 +1061,9 @@ foreach ($required in @(
     @('Qt6Quick.dll', 'Qt6Quick'),
     @('Qt6QuickEffects.dll', 'Qt6QuickEffects (PreviewPanel MultiEffect)'),
     @('WebView2Loader.dll', 'WebView2Loader (Browser dock)'),
+    @('web\browser-home.html', 'Browser home page (Browser dock)'),
+    @('vst3-plugins\FerrousTestGain.vst3\Contents\x86_64-win\FerrousTestGain.vst3',
+      'VST3 test bundle (VST3 dock search path)'),
     @('qml\QtQuick\Effects\qmldir', 'QtQuick.Effects QML module'),
     @('qml\QtQuick\Dialogs\qmldir', 'QtQuick.Dialogs QML module (Settings path browse)'),
     @('licenses\Qt-LGPL-3.0.txt', 'Qt LGPL-3.0 text'),

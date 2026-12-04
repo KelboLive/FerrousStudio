@@ -30,12 +30,33 @@ class EngineBridge;
 //   * The snapshot stride is sizeof(FerrousAudioStrip); EngineBridge grows its
 //     buffer and re-polls when the channel count exceeds the capacity.
 //
-// Slow state (`ferrous_audio_state_json`) is polled at 1 Hz for buffered_ms,
-// the track count and the selected device names. It is non-destructive.
+// Loudness (`ferrous_audio_loudness` / `_master_loudness`) is non-destructive,
+// so it has its own 4 Hz timer, separate from the 30 Hz snapshot. `valid` is a
+// bit mask (0 integrated, 1 short-term, 2 true peak, 3 LRA) because silence is
+// `None`, never -inf; an unset bit is shown as a dim -70 floor. A reading whose
+// `updated_ms` is more than 5 s behind `ferrous_audio_loudness_clock_ms()` is
+// marked stale and dimmed.
+//
+// Slow state (`ferrous_audio_state_json`) is polled at 2 Hz for solo,
+// master_volume, buffered_ms, the track count and `selected_devices`. It is
+// non-destructive.
+//
+// Solo is global and per channel: while any channel is soloed, every channel
+// that is not is silent in all track sends and in the monitor mix. Mute state
+// and the fader are untouched, so clearing the last solo restores exactly the
+// previous audible set; a muted channel stays silent even when soloed. The
+// engine re-derives that predicate from its live channel list, so the bridge
+// only mirrors `solo` from the JSON.
 //
 // Fader drags are coalesced: the model updates immediately (the handle follows
 // the pointer), but the FFI write is debounced to one call per channel per
-// ~50 ms, plus an immediate flush on release (`commitVolume`).
+// ~50 ms, plus an immediate flush on release (`commitVolume`). The master fader
+// uses the same coalescing (`commitMasterVolume`).
+//
+// Device switching blocks in the driver for up to 5 s, so it runs on the thread
+// pool through EngineBridge::requestAudioDeviceSwitch(). On failure the engine
+// leaves the previous device open; the bridge keeps the last `selected_devices`
+// and shows the engine's own message.
 class MixerBridge final : public QAbstractListModel
 {
     Q_OBJECT
@@ -44,17 +65,56 @@ class MixerBridge final : public QAbstractListModel
     Q_PROPERTY(QString lastError READ lastError NOTIFY statusChanged)
     Q_PROPERTY(int channelCount READ rowCount NOTIFY countChanged)
     Q_PROPERTY(int meterHz READ meterHz NOTIFY meterRateChanged)
+    Q_PROPERTY(int loudnessHz READ loudnessHz NOTIFY meterRateChanged)
+    Q_PROPERTY(int stateHz READ stateHz NOTIFY meterRateChanged)
     Q_PROPERTY(int trackCount READ trackCount NOTIFY stateChanged)
+
+    // ---- solo -------------------------------------------------------------
+    Q_PROPERTY(bool anySolo READ anySolo NOTIFY soloChanged)
+    Q_PROPERTY(QString soloStatus READ soloStatus NOTIFY soloChanged)
+    Q_PROPERTY(bool soloFfiAvailable READ soloFfiAvailable NOTIFY statusChanged)
+
+    // ---- device selection -------------------------------------------------
     Q_PROPERTY(QString selectedDevicesText READ selectedDevicesText NOTIFY stateChanged)
+    Q_PROPERTY(QString selectedDesktopDevice READ selectedDesktopDevice NOTIFY stateChanged)
+    Q_PROPERTY(QString selectedMicDevice READ selectedMicDevice NOTIFY stateChanged)
     Q_PROPERTY(QStringList outputDevices READ outputDevices NOTIFY devicesChanged)
     Q_PROPERTY(QStringList inputDevices READ inputDevices NOTIFY devicesChanged)
     Q_PROPERTY(QString devicesStatus READ devicesStatus NOTIFY devicesChanged)
-    // Master strip (track 1). Peak/RMS are linear; *Text is dB.
+    Q_PROPERTY(bool devicePending READ devicePending NOTIFY deviceChanged)
+    Q_PROPERTY(QString devicePendingText READ devicePendingText NOTIFY deviceChanged)
+    Q_PROPERTY(QString deviceResultText READ deviceResultText NOTIFY deviceChanged)
+    Q_PROPERTY(QString deviceError READ deviceError NOTIFY deviceChanged)
+    Q_PROPERTY(bool deviceFfiAvailable READ deviceFfiAvailable NOTIFY statusChanged)
+
+    // ---- master strip (track 1) -------------------------------------------
+    // Peak/RMS are linear; *Text is dB.
     Q_PROPERTY(double masterPeak READ masterPeak NOTIFY masterChanged)
     Q_PROPERTY(double masterRms READ masterRms NOTIFY masterChanged)
     Q_PROPERTY(double masterHeld READ masterHeld NOTIFY masterChanged)
     Q_PROPERTY(QString masterPeakText READ masterPeakText NOTIFY masterChanged)
     Q_PROPERTY(QString masterRmsText READ masterRmsText NOTIFY masterChanged)
+    Q_PROPERTY(double masterVolumeDb READ masterVolumeDb NOTIFY masterVolumeChanged)
+    Q_PROPERTY(QString masterGainText READ masterGainText NOTIFY masterVolumeChanged)
+    Q_PROPERTY(bool masterVolumeFfiAvailable READ masterVolumeFfiAvailable NOTIFY statusChanged)
+
+    // ---- loudness (EBU R128, master and per strip) ------------------------
+    Q_PROPERTY(bool loudnessAvailable READ loudnessAvailable NOTIFY loudnessChanged)
+    Q_PROPERTY(double masterIntegrated READ masterIntegrated NOTIFY loudnessChanged)
+    Q_PROPERTY(double masterShortTerm READ masterShortTerm NOTIFY loudnessChanged)
+    Q_PROPERTY(double masterTruePeak READ masterTruePeak NOTIFY loudnessChanged)
+    Q_PROPERTY(double masterLra READ masterLra NOTIFY loudnessChanged)
+    Q_PROPERTY(bool masterIntegratedValid READ masterIntegratedValid NOTIFY loudnessChanged)
+    Q_PROPERTY(bool masterShortTermValid READ masterShortTermValid NOTIFY loudnessChanged)
+    Q_PROPERTY(bool masterTruePeakValid READ masterTruePeakValid NOTIFY loudnessChanged)
+    Q_PROPERTY(bool masterLraValid READ masterLraValid NOTIFY loudnessChanged)
+    Q_PROPERTY(QString masterIntegratedText READ masterIntegratedText NOTIFY loudnessChanged)
+    Q_PROPERTY(QString masterShortTermText READ masterShortTermText NOTIFY loudnessChanged)
+    Q_PROPERTY(QString masterTruePeakText READ masterTruePeakText NOTIFY loudnessChanged)
+    Q_PROPERTY(QString masterLraText READ masterLraText NOTIFY loudnessChanged)
+    Q_PROPERTY(bool loudnessStale READ loudnessStale NOTIFY loudnessChanged)
+    Q_PROPERTY(QString loudnessAgeText READ loudnessAgeText NOTIFY loudnessChanged)
+    Q_PROPERTY(QString loudnessStatus READ loudnessStatus NOTIFY loudnessChanged)
     Q_PROPERTY(QString snapshotText READ snapshotText NOTIFY statusChanged)
 
 public:
@@ -79,6 +139,11 @@ public:
         HeldRole,
         PeakTextRole,
         HeldTextRole,
+        SoloRole,
+        SilencedBySoloRole,
+        IntegratedRole,
+        IntegratedValidRole,
+        IntegratedTextRole,
     };
     Q_ENUM(Roles)
 
@@ -92,16 +157,51 @@ public:
     QString statusText() const { return m_statusText; }
     QString lastError() const { return m_lastError; }
     int meterHz() const { return m_meterHz; }
+    int loudnessHz() const { return m_loudnessHz; }
+    int stateHz() const { return m_stateHz; }
     int trackCount() const { return m_trackCount; }
+
+    bool anySolo() const;
+    QString soloStatus() const;
+    bool soloFfiAvailable() const;
+
     QString selectedDevicesText() const { return m_selectedDevicesText; }
+    QString selectedDesktopDevice() const { return m_selectedDesktopDevice; }
+    QString selectedMicDevice() const { return m_selectedMicDevice; }
     QStringList outputDevices() const { return m_outputDevices; }
     QStringList inputDevices() const { return m_inputDevices; }
     QString devicesStatus() const { return m_devicesStatus; }
+    bool devicePending() const { return m_devicePending; }
+    QString devicePendingText() const;
+    QString deviceResultText() const { return m_deviceResultText; }
+    QString deviceError() const { return m_deviceError; }
+    bool deviceFfiAvailable() const;
+
     double masterPeak() const { return m_masterPeak; }
     double masterRms() const { return m_masterRms; }
     double masterHeld() const { return m_masterHeld; }
     QString masterPeakText() const;
     QString masterRmsText() const;
+    double masterVolumeDb() const { return m_masterVolumeDb; }
+    QString masterGainText() const;
+    bool masterVolumeFfiAvailable() const;
+
+    bool loudnessAvailable() const;
+    double masterIntegrated() const { return m_masterIntegrated; }
+    double masterShortTerm() const { return m_masterShortTerm; }
+    double masterTruePeak() const { return m_masterTruePeak; }
+    double masterLra() const { return m_masterLra; }
+    bool masterIntegratedValid() const { return (m_masterLoudness.valid & 1u) != 0; }
+    bool masterShortTermValid() const { return (m_masterLoudness.valid & 2u) != 0; }
+    bool masterTruePeakValid() const { return (m_masterLoudness.valid & 4u) != 0; }
+    bool masterLraValid() const { return (m_masterLoudness.valid & 8u) != 0; }
+    QString masterIntegratedText() const;
+    QString masterShortTermText() const;
+    QString masterTruePeakText() const;
+    QString masterLraText() const;
+    bool loudnessStale() const { return m_loudnessStale; }
+    QString loudnessAgeText() const;
+    QString loudnessStatus() const;
     QString snapshotText() const { return m_snapshotText; }
 
     // Called by Main.qml when ApplicationWindow.active changes: 30 Hz focused,
@@ -109,6 +209,10 @@ public:
     Q_INVOKABLE void setWindowActive(bool active);
     // Loads the OS device lists on the worker thread (never the GUI thread).
     Q_INVOKABLE void refreshDevices();
+    // Switches the live capture device. `target` is "desktop" (output loopback)
+    // or "mic" (input); `label` is one of devices_json, or empty for the system
+    // default. Runs on the worker thread; check devicePending.
+    Q_INVOKABLE void setDevice(const QString &target, const QString &label);
 
     Q_INVOKABLE void setVolumeDb(const QString &id, double db);
     // Flush the debounced fader write now (QML calls this on release).
@@ -117,21 +221,40 @@ public:
     Q_INVOKABLE void setMonitor(const QString &id, int mode);
     Q_INVOKABLE void setTracks(const QString &id, int mask);
     Q_INVOKABLE void setDelayMs(const QString &id, int delayMs);
+    Q_INVOKABLE void setSolo(const QString &id, bool solo);
+    Q_INVOKABLE void setMasterVolumeDb(double db);
+    Q_INVOKABLE void commitMasterVolume();
+    Q_INVOKABLE void resetLoudness();
 
     Q_INVOKABLE QString channelIdAt(int row) const;
     Q_INVOKABLE double volumeDb(const QString &id) const;
+    // Model-side solo state for one channel (verify hook).
+    Q_INVOKABLE bool channelSolo(const QString &id) const;
+    // True when another channel is soloed and this one is not.
+    Q_INVOKABLE bool silencedBySolo(const QString &id) const;
     // Reads the slow state document and returns the channel volume in dB.
     // Non-destructive, so it is safe outside the meter timer (verify hook).
     Q_INVOKABLE double engineVolumeDb(const QString &id);
+    // Reads `solo` for one channel from the state JSON (verify hook).
+    Q_INVOKABLE bool engineSolo(const QString &id);
+    // Reads `master_volume` from the state JSON, in dB (verify hook).
+    Q_INVOKABLE double engineMasterVolumeDb();
+    // Last `selected_devices` object as compact JSON (verify hook).
+    Q_INVOKABLE QString selectedDevicesJson() const;
     Q_INVOKABLE QString channelReport() const;
+    Q_INVOKABLE QString loudnessReport();
 
 signals:
     void statusChanged();
     void countChanged();
     void stateChanged();
+    void soloChanged();
     void masterChanged();
+    void masterVolumeChanged();
+    void loudnessChanged();
     void metersChanged();
     void devicesChanged();
+    void deviceChanged();
     void meterRateChanged();
 
 private:
@@ -141,6 +264,7 @@ private:
         int kind = 0;
         double volumeDb = 0.0;
         bool muted = false;
+        bool solo = false;
         bool active = false;
         int monitor = 0;
         quint32 tracks = 0;
@@ -149,22 +273,35 @@ private:
         double peak = 0.0;
         double rms = 0.0;
         double held = 0.0;
+        double integrated = -70.0;
+        bool integratedValid = false;
     };
 
     void onEngineStatusChanged();
+    void onEngineEpochChanged();
     void pollMeters();
     void pollState();
+    void pollLoudness();
     void onAudioDevices(const QString &json, const QString &error);
+    void onAudioDeviceSwitchFinished(quint8 kind, const QString &id, bool ok, qint32 code,
+                                     const QString &message);
     bool idsMatch(const QVector<FerrousAudioStrip> &strips) const;
     void rebuild(const QVector<FerrousAudioStrip> &strips);
     int indexOfId(const QString &id) const;
+    int trackIndexForRow(int row) const;
     void flushVolumes();
     void setLastError(const QString &error);
     void updateStatus();
     void updateMeterInterval();
     void setMasterLevels(const FerrousAudioLevels &levels);
+    void setMasterVolumeFromState(double linear);
+    void applyLoudnessRow(int row, const FerrousAudioLoudness &reading);
+    void clearLoudness();
+    void setDevicePending(bool pending, const QString &text = QString());
     static double toDb(double linear);
+    static double toLinear(double db);
     static QString dbText(double db);
+    static QString lufsText(double value, bool valid, const QString &unit);
     static QString kindLabel(int kind);
 
     EngineBridge *m_engine = nullptr;
@@ -173,22 +310,42 @@ private:
 
     QTimer m_meterTimer;
     QTimer m_stateTimer;
+    QTimer m_loudnessTimer;
     QTimer m_flushTimer;
 
     QHash<QString, float> m_pendingVolumes;
     QSet<QString> m_volumeOverride;
+    bool m_masterVolumeOverride = false;
+    float m_pendingMasterVolume = 1.0f;
     bool m_windowActive = true;
     int m_meterHz = 30;
+    int m_loudnessHz = 4;
+    int m_stateHz = 2;
     bool m_devicesRequested = false;
+    bool m_devicePending = false;
 
     int m_trackCount = 6;
     QString m_selectedDevicesText;
+    QString m_selectedDevicesJson = QStringLiteral("{}");
+    QString m_selectedDesktopDevice;
+    QString m_selectedMicDevice;
     QStringList m_outputDevices;
     QStringList m_inputDevices;
     QString m_devicesStatus = QStringLiteral("devices not loaded");
+    QString m_devicePendingText;
+    QString m_deviceResultText;
+    QString m_deviceError;
     double m_masterPeak = 0.0;
     double m_masterRms = 0.0;
     double m_masterHeld = 0.0;
+    double m_masterVolumeDb = 0.0;
+    FerrousAudioLoudness m_masterLoudness{};
+    double m_masterIntegrated = -70.0;
+    double m_masterShortTerm = -70.0;
+    double m_masterTruePeak = -70.0;
+    double m_masterLra = 0.0;
+    bool m_loudnessStale = true;
+    qint64 m_loudnessAgeMs = -1;
     QString m_statusText;
     QString m_lastError;
     QString m_snapshotText;

@@ -3,10 +3,18 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 // One engine mixer channel: label/kind, vertical fader, stereo peak + RMS
-// meter with the engine's decaying peak-hold, gain readout, mute and monitor.
+// meter with the engine's decaying peak-hold, gain readout, mute, monitor and
+// solo.
 //
-// There is no solo: the audio engine has no solo concept, so the strip does not
-// pretend to have one. Tracks and delay are in the right-click menu.
+// Solo is the engine's global, per-channel solo: while any channel is soloed,
+// every channel that is not is silent in all track sends and in the monitor
+// mix. Mute and the fader are untouched, so clearing the last solo restores
+// exactly the previous audible set; a muted channel stays silent even when
+// soloed. Tracks and delay are in the right-click menu.
+//
+// The integrated LUFS readout is EBU R128 for the lowest track the channel is
+// mixed into (the ABI exposes loudness per track, not per channel). A silent or
+// stale reading is shown as the -70.0 floor, never -inf.
 Item {
     id: root
 
@@ -15,6 +23,8 @@ Item {
     property string kindLabel: ""
     property real volumeDb: 0
     property bool muted: false
+    property bool solo: false
+    property bool silencedBySolo: false
     property bool active: false
     property int monitor: 0
     property string monitorLabel: "OFF"
@@ -25,10 +35,14 @@ Item {
     property real peak: 0
     property real rms: 0
     property real held: 0
+    property real integrated: -70
+    property bool integratedValid: false
+    property string integratedText: "-70.0 LUFS"
 
     signal volumeEdited(real db)
     signal volumeCommitted()
     signal muteToggled()
+    signal soloToggled(bool solo)
     signal monitorCycled()
     signal trackMaskEdited(int mask)
     signal delayChanged(int delayMs)
@@ -36,12 +50,25 @@ Item {
     implicitWidth: 84
     implicitHeight: 118
 
+    // Solo does not touch the fader or mute: it only silences every channel
+    // that is not soloed. Dim the strip so the state is obvious at a glance.
+    opacity: root.silencedBySolo ? 0.52 : 1.0
+    Behavior on opacity { NumberAnimation { duration: Theme.animMs } }
+
     // -60..0 dB maps to 0..1 so the meter has useful resolution where it counts.
     function meterFraction(linear) {
         if (linear <= 0.000001)
             return 0
         const db = 20 * Math.log(linear) / Math.Ln10
         return Math.max(0, Math.min(1, (db + 60) / 60))
+    }
+
+    // -70..0 LUFS maps to the loudness bar, so the -70 silence floor is the
+    // bottom. An invalid or stale reading keeps a visible dim nub instead.
+    function loudnessFraction(lufs, valid) {
+        if (!valid)
+            return 0.04
+        return Math.max(0.04, Math.min(1, (lufs + 70) / 70))
     }
 
     HoverHandler { id: hover }
@@ -63,7 +90,8 @@ Item {
                 Layout.fillWidth: true
                 text: root.label
                 elide: Text.ElideRight
-                color: hover.hovered ? Theme.text : Theme.muted
+                color: root.silencedBySolo ? Theme.faint
+                       : hover.hovered ? Theme.text : Theme.muted
                 font.family: Theme.uiFont
                 font.pixelSize: 9
                 font.bold: true
@@ -73,9 +101,8 @@ Item {
                 ToolTip.visible: hover.hovered
                 ToolTip.text: root.kindLabel
                               + (root.tracksLabel !== "" ? " · " + root.tracksLabel : "")
-                              + (root.delayMs > 0 ? " · " + root.delayMs + " ms delay" : "")
-                              + (root.bufferedMs > 0
-                                 ? " · " + root.bufferedMs.toFixed(0) + " ms buffered" : "")
+                              + (root.totalDelayText)
+                              + (root.silencedBySolo ? " · silent: another channel is soloed" : "")
                 ToolTip.delay: 400
             }
 
@@ -205,6 +232,45 @@ Item {
             Behavior on color { ColorAnimation { duration: Theme.animMs } }
         }
 
+        Text {
+            Layout.alignment: Qt.AlignHCenter
+            text: "I " + root.integratedText
+            // A silent track (valid bit clear) or a reading older than 5 s is
+            // the dim -70.0 floor, never -inf.
+            color: root.integratedValid ? Theme.muted : Theme.faint
+            opacity: root.integratedValid ? 1.0 : 0.55
+            font.family: Theme.monoFont
+            font.pixelSize: 7
+
+            ToolTip.visible: loudnessHover.hovered
+            ToolTip.text: "EBU R128 integrated loudness for track " + root.loudnessTrackText
+                          + (root.integratedValid
+                             ? ""
+                             : "\nNo valid reading (silence or older than 5 s): shown as -70.0")
+            ToolTip.delay: 400
+
+            HoverHandler { id: loudnessHover }
+        }
+
+        // Loudness bar: -40..0 LUFS maps across the strip. An invalid/stale
+        // reading keeps a dim nub at the floor instead of disappearing or
+        // reading -inf.
+        Rectangle {
+            Layout.alignment: Qt.AlignHCenter
+            Layout.preferredWidth: 54
+            Layout.preferredHeight: 4
+            radius: 2
+            color: Theme.track
+
+            Rectangle {
+                width: parent.width * root.loudnessFraction(root.integrated, root.integratedValid)
+                height: parent.height
+                radius: 2
+                color: root.integratedValid ? Theme.accent : Theme.faint
+                opacity: root.integratedValid ? 0.85 : 0.5
+            }
+        }
+
         RowLayout {
             Layout.alignment: Qt.AlignHCenter
             spacing: 3
@@ -226,6 +292,24 @@ Item {
             }
 
             FerrousButton {
+                text: "S"
+                compact: true
+                implicitWidth: 20
+                implicitHeight: 17
+                leftPadding: 2
+                rightPadding: 2
+                selected: root.solo
+                onClicked: root.soloToggled(!root.solo)
+                ToolTip.visible: soloHover.hovered
+                ToolTip.text: root.solo
+                              ? "Un-solo " + root.label
+                              : "Solo " + root.label
+                                + "\nSolo silences every channel that is not soloed; mute still wins"
+                ToolTip.delay: 400
+                HoverHandler { id: soloHover }
+            }
+
+            FerrousButton {
                 text: "MON"
                 compact: true
                 implicitWidth: 40
@@ -241,6 +325,20 @@ Item {
                 HoverHandler { id: monitorHover }
             }
         }
+    }
+
+    // Helpers used by the tooltips above (kept out of the bindings for clarity).
+    readonly property string totalDelayText: (root.delayMs > 0
+                                              ? " · " + root.delayMs + " ms delay" : "")
+                                             + (root.bufferedMs > 0
+                                                ? " · " + root.bufferedMs.toFixed(0)
+                                                  + " ms buffered" : "")
+    readonly property string loudnessTrackText: {
+        for (let bit = 0; bit < 6; ++bit) {
+            if (root.tracks & (1 << bit))
+                return "" + (bit + 1)
+        }
+        return "none (channel is not mixed into a track)"
     }
 
     Menu {
@@ -261,6 +359,18 @@ Item {
             checkable: true
             checked: root.muted
             onTriggered: root.muteToggled()
+        }
+
+        MenuItem {
+            text: "Solo channel"
+            checkable: true
+            checked: root.solo
+            onTriggered: root.soloToggled(!root.solo)
+        }
+
+        MenuItem {
+            text: "Solo silences every other channel; mute still wins"
+            enabled: false
         }
 
         Menu {
@@ -297,13 +407,6 @@ Item {
             text: "Reset delay"
             enabled: root.delayMs > 0
             onTriggered: root.delayChanged(0)
-        }
-
-        MenuSeparator { }
-
-        MenuItem {
-            text: "Solo is not implemented in the audio engine"
-            enabled: false
         }
     }
 
