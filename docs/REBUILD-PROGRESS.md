@@ -135,8 +135,10 @@ still marked open); this page follows the commits and code comments.
 4. **Remote control gaps:** `wss://`/TLS, Studio Mode (the shell has no preview/program pair, so
    those requests answer 205), virtual-camera request types, and the request types the dispatcher
    does not own yet (filters, transforms, media transport, scene-item order).
-5. **M2 device loss.** After the window-device ownership question; M1 and the WinRT apartment pin
-   are done.
+5. **M2 device loss.** Stage 0 done: `docs/DEVICE-OWNERSHIP.md` (ownership, epoch = shared-preview
+   generation, detection, rebuild sequence, five staged steps). Finding: `WINDOW_DEVICE` is lent only
+   by the egui shell; Qt/FFI never share it. Stage 1 (detection, hook, status fields) is next; stage 5
+   (Qt banner/re-open) waits on the `ui-qt` lock. M1 and the WinRT apartment pin are done.
 6. **Startup budget remainder.** S1 GPU preview default on DX12 (with a CPU/window fallback) and
    the rest of `docs/STARTUP-UI-BUDGET.md`; S6 plugin discovery and the log file are done.
 7. **Validation / hardware matrix.** The runbook is in `docs/VALIDATION.md`; P0-3 async and
@@ -145,6 +147,10 @@ still marked open); this page follows the commits and code comments.
 
 ## Decisions pending
 
+- **FFmpeg in the Qt payload.** `docs/FFMPEG-STRATEGY.md` measures bundle / require / first-run
+  download (ffmpeg only: +165 MiB staged, zip about 98.5 to 166 MB, installer about 61 to 111 MB) and
+  recommends bundling the pinned GPL build without ffprobe. Needs the owner's signature; packaging
+  is unchanged.
 - **GPU budget as an absolute rule.** `GPU-BUDGET.md` says binding and already rejects
   P1-5, P1-7, B8 and B9; confirm that it stays absolute (including the "needs proof" list)
   rather than case-by-case, because it blocks those tasks.
