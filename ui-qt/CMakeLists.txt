@@ -51,6 +51,8 @@ qt_add_executable(ferrous_qt
     main.cpp
     enginebridge.h
     enginebridge.cpp
+    hotkeysbridge.h
+    hotkeysbridge.cpp
     docklayoutcontroller.h
     docklayoutcontroller.cpp
     previewcontroller.h
@@ -179,6 +181,7 @@ target_include_directories(ferrous_qt PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-preflight-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-diagnostics-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-filters-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-hotkeys-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-multiview-ffi/include"
 )
 
@@ -402,6 +405,25 @@ else()
     message(WARNING
         "ferrous_filters_ffi.dll not built: the Filters panel will report "
         "'Filters bridge unavailable'. Run cargo build --release -p ferrous-filters-ffi.")
+endif()
+
+# Global hotkey model (chord parsing, validation, conflicts). The bridge is
+# linked against the committed header and loads the DLL with QLibrary, so a
+# missing copy leaves global hotkeys disabled and the rest of the shell intact.
+set(FERROUS_HOTKEYS_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_hotkeys_ffi.dll")
+if(EXISTS "${FERROUS_HOTKEYS_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_HOTKEYS_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_hotkeys_ffi.dll"
+        COMMENT "Copying ferrous_hotkeys_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_hotkeys_ffi.dll not built: global hotkeys will be disabled. "
+        "Run cargo build --release -p ferrous-hotkeys-ffi.")
 endif()
 
 # Multiview/projector configuration + geometry (ferrous_multiview_ffi.dll).

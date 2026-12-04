@@ -92,6 +92,11 @@ ApplicationWindow {
     property int verifyScenesBefore: 0
     property bool verifyObsImportStarted: false
     property bool verifyPreflightStarted: false
+    // --verify global hotkeys: ids posted through WM_HOTKEY, and the scene
+    // before the synthetic dispatch so the switch is provable.
+    property int verifyHotkeyId: 0
+    property int verifyHotkeyReplayId: 0
+    property string verifyHotkeySceneBefore: ""
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
     // View → Browser reflects the Browser dock's KDDW open state.
@@ -3191,6 +3196,164 @@ ApplicationWindow {
                             "|", mixerBridge.loudnessAgeText)
                 break
             case 179:
+                // ---- Global hotkeys -------------------------------------
+                // Documents go through the same bridge the shell uses: the
+                // crate validates/conflict-checks them and Win32 registers the
+                // result. `setDefaultsEnabled(false)` proves the empty-list
+                // case, because a first run adds the soak's built-in chord.
+                hotkeysBridge.setDefaultsEnabled(false)
+                hotkeysBridge.loadSettings(JSON.stringify({
+                    "hotkeys": [],
+                    "soundboard": { "pads": [] }
+                }))
+                console.log("[verify] hotkeys empty:", hotkeysBridge.registrationCount,
+                            "registrations | bindings:", hotkeysBridge.bindingCount,
+                            "| conflicts:", hotkeysBridge.conflictCount,
+                            "| invalid:", hotkeysBridge.invalidCount,
+                            "|", hotkeysBridge.statusText)
+                // First run: settings.hotkeys is empty, so the built-in
+                // recording chord is registered (the A/V soak's default).
+                hotkeysBridge.setDefaultsEnabled(true)
+                hotkeysBridge.loadSettings(JSON.stringify({
+                    "hotkeys": [],
+                    "soundboard": { "pads": [] }
+                }))
+                console.log("[verify] hotkeys default:", hotkeysBridge.registrationCount,
+                            "registration(s) | chord:", hotkeysBridge.defaultChord,
+                            "|", hotkeysBridge.statusText)
+                // The OBS import case replaced the scene fixture, so add one
+                // harmless scene for the synthetic switch and remove it again.
+                root.verifyHotkeySceneBefore = engineBridge.activeSceneName
+                console.log("[verify] hotkeys scene fixture:",
+                            engineBridge.addScene("Hotkey Verify"),
+                            "| active before:", root.verifyHotkeySceneBefore)
+                break
+            case 180:
+                {
+                    // The queued scene add has been applied between ticks.
+                    const sceneReport = JSON.parse(engineBridge.collectionJson)
+                    const sceneNames = (sceneReport.scenes || []).map(function (s) {
+                        return s.name
+                    })
+                    console.log("[verify] hotkeys scene fixture present:",
+                                sceneNames.indexOf("Hotkey Verify") >= 0,
+                                "| scenes:", sceneNames.join(", "))
+                    // A duplicate chord, a harmless scene switch and a second
+                    // binding. F11 is held by the reservation, as another app
+                    // would hold it, so that failure is exercised on a machine
+                    // where the chord is actually free.
+                    console.log("[verify] hotkeys reserve:",
+                                hotkeysBridge.reserveChordForVerify("Ctrl+Alt+Shift+F11", true))
+                    hotkeysBridge.setDefaultsEnabled(false)
+                    hotkeysBridge.loadSettings(JSON.stringify({
+                        "hotkeys": [
+                            { "keys": "Ctrl+Alt+Shift+F9", "action": "switch_scene",
+                              "scene": "Hotkey Verify" },
+                            { "keys": "ctrl + alt + shift + f9", "action": "switch_scene",
+                              "scene": "Hotkey Verify" },
+                            { "keys": "Ctrl+Alt+Shift+F10", "action": "toggle_replay_buffer" },
+                            { "keys": "Ctrl+Alt+Shift+F11", "action": "switch_scene",
+                              "scene": "Hotkey Verify" }
+                        ],
+                        "soundboard": { "pads": [] }
+                    }))
+                    console.log("[verify] hotkeys document:", hotkeysBridge.bindingCount,
+                                "bindings |", hotkeysBridge.registrationCount, "registered |",
+                                hotkeysBridge.conflictCount, "conflict(s) |",
+                                hotkeysBridge.invalidCount, "invalid")
+                    console.log("[verify] hotkeys conflict report:",
+                                hotkeysBridge.conflictsJson)
+                    console.log("[verify] hotkeys rows:", hotkeysBridge.bindings.map(function (row) {
+                        return row.canonical + " " + row.status
+                               + (row.registered ? " id=" + row.id : "")
+                               + (row.registrationError !== ""
+                                  ? " [" + row.registrationError + "]" : "")
+                    }).join(" ; "))
+                    root.verifyHotkeyId = hotkeysBridge.firstRegisteredId
+                    if (hotkeysBridge.bindings.length > 2)
+                        root.verifyHotkeyReplayId = hotkeysBridge.bindings[2].id
+                    console.log("[verify] hotkeys dispatch id:", root.verifyHotkeyId,
+                                "| scene before:", engineBridge.activeSceneName,
+                                "| posted:",
+                                hotkeysBridge.simulateHotkeyForVerify(root.verifyHotkeyId))
+                    // A second identical WM_HOTKEY in the same tick must be
+                    // dropped by the 250 ms repeat guard, not toggle twice.
+                    console.log("[verify] hotkeys repeat posted:",
+                                hotkeysBridge.simulateHotkeyForVerify(root.verifyHotkeyId))
+                }
+                break
+            case 181:
+                // The posted WM_HOTKEY was dispatched through the native event
+                // filter between ticks: the mapped action already ran.
+                console.log("[verify] hotkeys action:", hotkeysBridge.lastTriggerText)
+                console.log("[verify] hotkeys dispatch result:",
+                            root.verifyHotkeySceneBefore, "->", engineBridge.activeSceneName,
+                            "| match:", engineBridge.activeSceneName === "Hotkey Verify",
+                            "| repeats ignored:", hotkeysBridge.repeatsIgnored)
+                console.log("[verify] hotkeys ids:", root.verifyHotkeyId, "registered:",
+                            hotkeysBridge.isRegisteredId(root.verifyHotkeyId),
+                            "| replay", root.verifyHotkeyReplayId, "registered:",
+                            hotkeysBridge.isRegisteredId(root.verifyHotkeyReplayId))
+                // Unregister on change: only the replay binding remains.
+                hotkeysBridge.loadSettings(JSON.stringify({
+                    "hotkeys": [
+                        { "keys": "Ctrl+Alt+Shift+F10", "action": "toggle_replay_buffer" }
+                    ],
+                    "soundboard": { "pads": [] }
+                }))
+                console.log("[verify] hotkeys reload:", hotkeysBridge.registrationCount,
+                            "registered | scene switch id", root.verifyHotkeyId,
+                            "still registered:",
+                            hotkeysBridge.isRegisteredId(root.verifyHotkeyId))
+                {
+                    // Remove the fixture scene and return to scene 0.
+                    const report = JSON.parse(engineBridge.collectionJson)
+                    const scenes = report.scenes || []
+                    var fixtureIndex = -1
+                    for (var i = 0; i < scenes.length; ++i) {
+                        if (scenes[i].name === "Hotkey Verify")
+                            fixtureIndex = i
+                    }
+                    if (fixtureIndex >= 0) {
+                        if (engineBridge.activeSceneName === "Hotkey Verify")
+                            engineBridge.setActiveScene(0)
+                        console.log("[verify] hotkeys scene fixture removed:",
+                                    engineBridge.removeScene(fixtureIndex))
+                    }
+                }
+                break
+            case 182:
+                // Empty settings with defaults off: zero registrations.
+                hotkeysBridge.setDefaultsEnabled(false)
+                hotkeysBridge.loadSettings(JSON.stringify({
+                    "hotkeys": [],
+                    "soundboard": { "pads": [] }
+                }))
+                console.log("[verify] hotkeys empty after reload:",
+                            hotkeysBridge.registrationCount, "registrations")
+                // Restore the engine document (and its first-run default), and
+                // release the chord reserved for the "another app holds it" case.
+                console.log("[verify] hotkeys release:",
+                            hotkeysBridge.reserveChordForVerify("Ctrl+Alt+Shift+F11", false))
+                hotkeysBridge.setDefaultsEnabled(true)
+                console.log("[verify] hotkeys reload from engine:",
+                            hotkeysBridge.loadFromEngine(), "|", hotkeysBridge.statusText,
+                            "|", hotkeysBridge.registrationCount, "registered")
+                // The Settings window renders the same read-only list.
+                settingsDialog.openDialog()
+                settingsDialog.selectTab("hotkeys")
+                console.log("[verify] hotkeys settings:", settingsDialog.visible,
+                            "| tab:", settingsDialog.activeTabId,
+                            "| rows:", hotkeysBridge.bindingCount,
+                            "| registered:", hotkeysBridge.registrationCount)
+                break
+            case 183:
+                dockLayout.captureRoot(verifyDir + "/94-settings-hotkeys.png")
+                settingsDialog.closeDialog()
+                console.log("[verify] hotkeys settings closed:", !settingsDialog.visible)
+                console.log("[verify] hotkeys verify report:", hotkeysBridge.verifyReport())
+                break
+            case 184:
                 console.log("[verify] mixer final:", mixerBridge.statusText,
                             "|", mixerBridge.loudnessReport(),
                             "| devices:", mixerBridge.selectedDevicesJson())
@@ -3200,7 +3363,8 @@ ApplicationWindow {
                             "| preflight:", preflightBridge.available,
                             "| diagnostics:", diagnosticsBridge.available,
                             "| filters:", filtersBridge.available,
-                            "| multiview:", multiviewBridge.available)
+                            "| multiview:", multiviewBridge.available,
+                            "| hotkeys:", hotkeysBridge.available)
                 verifyTimer.stop()
                 Qt.quit()
                 break
@@ -3398,6 +3562,34 @@ ApplicationWindow {
 
     DiagnosticsDialog {
         id: diagnosticsDialog
+    }
+
+    // Global hotkeys that address the Soundboard. `RegisterHotKey` has no
+    // release event, so `pressed` is always true here; Hold pads keep their
+    // own press/release path in the dock (documented remaining work).
+    Connections {
+        target: hotkeysBridge
+
+        function onSoundboardPadRequested(padId, mode, pressed) {
+            if (pressed) {
+                soundboardPanel.triggerPad(padId)
+                // RegisterHotKey delivers no key-up. A momentary (Hold) pad
+                // would otherwise stay held forever; from a global key it is a
+                // one-shot. Latch/toggle pads keep their own press behaviour.
+                if (mode === "momentary")
+                    soundboardPanel.releasePad(padId)
+            } else {
+                soundboardPanel.stopPad(padId)
+            }
+        }
+
+        function onStopAllSoundsRequested() {
+            soundboardPanel.stopAll()
+        }
+
+        function onActionExecuted(action, ok, detail) {
+            console.log("[hotkeys] executed", action, ok ? "ok" : "not run", "|", detail)
+        }
     }
 
     // Pre-flight fix actions are deliberately indirect: the bridge only names

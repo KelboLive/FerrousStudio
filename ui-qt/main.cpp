@@ -5,6 +5,7 @@
 #include "diagnosticsbridge.h"
 #include "enginebridge.h"
 #include "filtersbridge.h"
+#include "hotkeysbridge.h"
 #include "mixerbridge.h"
 #include "multiviewbridge.h"
 #include "obsimportbridge.h"
@@ -190,6 +191,8 @@ int main(int argc, char *argv[])
     ControlsBridge controls(&bridge);
     MixerBridge mixer(&bridge);
     StatsBridge stats(&bridge);
+    HotkeysBridge hotkeys(&bridge, &controls);
+    hotkeys.setVerifyMode(verifyMode);
     if (restoreMode || benchMode) {
         // Evidence runs keep the hidden-readout list beside the layout fixture,
         // never in the operator's registry.
@@ -204,6 +207,13 @@ int main(int argc, char *argv[])
                       << "| poll:" << stats.pollMs() << "ms"
                       << "| ring:" << stats.capacity()
                       << "| settings:" << stats.settingsPath();
+    qInfo().noquote() << "hotkeys:" << (hotkeys.available() ? "available" : "unavailable")
+                      << "| path:" << hotkeys.libraryPath()
+                      << "| ABI:" << hotkeys.abiVersion()
+                      << "| default:" << hotkeys.defaultChord();
+    if (!hotkeys.available())
+        qInfo().noquote() << "hotkeys detail:"
+                          << hotkeys.detail().split(QLatin1Char('\n')).constFirst();
 
     if (rescanAfterMs >= 0) {
         QTimer::singleShot(rescanAfterMs, &bridge, [&bridge, rescanAfterMs]() {
@@ -487,6 +497,7 @@ int main(int argc, char *argv[])
 
     qml.rootContext()->setContextProperty(QStringLiteral("engineBridge"), &bridge);
     qml.rootContext()->setContextProperty(QStringLiteral("controlsBridge"), &controls);
+    qml.rootContext()->setContextProperty(QStringLiteral("hotkeysBridge"), &hotkeys);
     qml.rootContext()->setContextProperty(QStringLiteral("mixerBridge"), &mixer);
     qml.rootContext()->setContextProperty(QStringLiteral("statsBridge"), &stats);
     qml.rootContext()->setContextProperty(QStringLiteral("previewBridge"), &preview);
@@ -519,6 +530,9 @@ int main(int argc, char *argv[])
 
     if (auto *window = qobject_cast<QQuickWindow *>(qml.rootObjects().constFirst())) {
         window->resize(1440, 860);
+        // RegisterHotKey targets the main window; WM_HOTKEY is then delivered
+        // to it and consumed by HotkeysBridge's native event filter.
+        hotkeys.setWindow(window);
         if (restoreMode) {
             // Deterministic position for PrintWindow evidence.
             window->setPosition(40, 40);
@@ -557,6 +571,12 @@ int main(int argc, char *argv[])
         QObject::connect(&app, &QCoreApplication::aboutToQuit, &app,
                          [&dockLayout] { dockLayout.save(); });
     }
+    // Unregister while the main window still exists. This is the normal path;
+    // the explicit call after app.exec() is a fallback (the window may already
+    // be gone when Qt.quit() closes it, which makes UnregisterHotKey fail with
+    // an invalid HWND even though the hotkeys die with the thread).
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &hotkeys,
+                     [&hotkeys] { hotkeys.unregisterAll(); });
 
     const int exitCode = app.exec();
 
@@ -564,6 +584,8 @@ int main(int argc, char *argv[])
     // run still in flight and bounds the wait (~3 s). The OBS import pool is
     // drained by its destructor; neither touches the engine after this point.
     preflight.stop();
+    // Release every global hotkey while the main window still exists.
+    hotkeys.unregisterAll();
     // editor_close -> plugin_destroy -> editor HWND destroy, all on the GUI
     // thread, before Qt tears the window down.
     vst3.shutdown();

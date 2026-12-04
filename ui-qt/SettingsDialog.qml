@@ -24,6 +24,7 @@ Popup {
     property string lastActionText: ""
 
     readonly property var activeTab: tabForId(activeTabId)
+    readonly property bool hotkeysTab: activeTabId === "hotkeys"
     readonly property int activeTabFieldCount: fieldCountForTab(activeTab)
     readonly property int activeAdvancedCount: advancedCountForTab(activeTab)
     readonly property bool searching: configBridge.searchQuery.trim() !== ""
@@ -526,8 +527,9 @@ Popup {
                                     anchors.left: parent.left
                                     anchors.leftMargin: 14
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: settingsDialog.activeTab !== null
-                                          ? settingsDialog.activeTab.label : ""
+                                    text: settingsDialog.hotkeysTab ? "Hotkeys"
+                                          : settingsDialog.activeTab !== null
+                                            ? settingsDialog.activeTab.label : ""
                                     color: Theme.text
                                     font.family: Theme.displayFont
                                     font.pixelSize: 13
@@ -542,15 +544,18 @@ Popup {
 
                                     Text {
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: settingsDialog.activeTabFieldCount + " field"
-                                              + (settingsDialog.activeTabFieldCount === 1 ? "" : "s")
+                                        text: settingsDialog.hotkeysTab
+                                              ? hotkeysBridge.registrationCount + " registered"
+                                              : settingsDialog.activeTabFieldCount + " field"
+                                                + (settingsDialog.activeTabFieldCount === 1 ? "" : "s")
                                         color: Theme.faint
                                         font.family: Theme.monoFont
                                         font.pixelSize: 8
                                     }
 
                                     FerrousButton {
-                                        visible: settingsDialog.activeAdvancedCount > 0
+                                        visible: !settingsDialog.hotkeysTab
+                                                 && settingsDialog.activeAdvancedCount > 0
                                         text: settingsDialog.advancedOpen
                                               ? "Hide advanced"
                                               : "Show " + settingsDialog.activeAdvancedCount
@@ -622,6 +627,209 @@ Popup {
                                     }
 
                                     Item { width: 1; height: 6 }
+                                }
+                            }
+
+                            Item { width: 1; height: 8 }
+                        }
+
+                        // ---- Registration & conflicts (read-only, bridge) ----
+                        // The schema tab above edits settings.hotkeys. This
+                        // panel shows what the shell actually parsed, validated,
+                        // conflict-checked and registered (plus pad hotkeys and
+                        // the built-in default). Chord capture is the remaining
+                        // editor step; the list stays the source of truth.
+                        Column {
+                            width: parent.width
+                            visible: !settingsDialog.searching && settingsDialog.hotkeysTab
+                            spacing: 0
+
+                            Item {
+                                width: parent.width
+                                height: 34
+
+                                Text {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 14
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "Registration & conflicts"
+                                    color: Theme.text
+                                    font.family: Theme.displayFont
+                                    font.pixelSize: 13
+                                    font.bold: true
+                                }
+
+                                Text {
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 14
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: hotkeysBridge.available
+                                          ? hotkeysBridge.registrationCount + " of "
+                                            + hotkeysBridge.bindingCount + " registered"
+                                          : "FFI unavailable"
+                                    color: hotkeysBridge.available ? Theme.faint : Theme.warn
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: 8
+                                }
+                            }
+
+                            // Status + source note.
+                            Rectangle {
+                                width: parent.width
+                                height: noteColumn.height + 16
+                                color: Theme.chrome
+                                border.width: 1
+                                border.color: Theme.lineSoft
+                                radius: Theme.radiusSm
+
+                                Column {
+                                    id: noteColumn
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 12
+                                    spacing: 3
+
+                                    Text {
+                                        width: parent.width
+                                        text: hotkeysBridge.statusText
+                                        color: Theme.text
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: 9
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        text: "The list above comes from the config schema and applies with Apply. This panel "
+                                              + "is read-only: settings.hotkeys and the Soundboard pad hotkeys are validated "
+                                              + "and conflict-checked by ferrous_hotkeys_ffi.dll, then registered with Windows. "
+                                              + "Chord capture (press the keys instead of typing them) is the remaining editor "
+                                              + "step; until then type the chord in the Keys field."
+                                        color: Theme.muted
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 9
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        visible: !hotkeysBridge.available
+                                        text: hotkeysBridge.detail
+                                        color: Theme.warn
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: 8
+                                        wrapMode: Text.WrapAnywhere
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        visible: hotkeysBridge.bindingCount === 0
+                                        text: "No hotkeys configured. On a first run the shell registers the built-in "
+                                              + hotkeysBridge.defaultChord + " → Start/Stop Recording for the A/V soak."
+                                        color: Theme.warn
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 9
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+                            }
+
+                            Item { width: 1; height: 8 }
+
+                            // One row per parsed binding, in registration order.
+                            Repeater {
+                                model: hotkeysBridge.bindings
+
+                                Rectangle {
+                                    id: hotkeyRow
+
+                                    required property var modelData
+                                    required property int index
+
+                                    readonly property string stateText: modelData.registered
+                                        ? "REGISTERED"
+                                        : modelData.status === "unavailable" ? "UNAVAILABLE"
+                                        : modelData.status === "error" ? "ERROR"
+                                        : modelData.status === "warning" ? "WARNING"
+                                        : modelData.status === "unbound" ? "UNASSIGNED"
+                                        : "NOT REGISTERED"
+                                    readonly property color stateColor: modelData.registered
+                                        ? Theme.ok
+                                        : modelData.status === "warning" ? Theme.warn
+                                        : modelData.status === "unbound" ? Theme.faint
+                                        : Theme.live
+
+                                    width: contentColumn.width
+                                    height: 52
+                                    color: index % 2 === 0 ? "transparent" : Theme.chrome
+
+                                    Column {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: 14
+                                        anchors.rightMargin: 14
+                                        spacing: 2
+
+                                        Row {
+                                            width: parent.width
+                                            spacing: 8
+
+                                            Text {
+                                                text: modelData.canonical !== ""
+                                                      ? modelData.canonical : modelData.keys
+                                                color: Theme.text
+                                                font.family: Theme.monoFont
+                                                font.pixelSize: 10
+                                            }
+
+                                            Text {
+                                                text: modelData.actionLabel
+                                                color: Theme.muted
+                                                font.family: Theme.uiFont
+                                                font.pixelSize: 10
+                                                elide: Text.ElideRight
+                                            }
+
+                                            Text {
+                                                text: modelData.source === "pads"
+                                                      ? "PAD" : modelData.source === "default"
+                                                        ? "BUILT-IN" : "SETTINGS"
+                                                color: Theme.faint
+                                                font.family: Theme.monoFont
+                                                font.pixelSize: 8
+                                            }
+
+                                            Text {
+                                                text: hotkeyRow.stateText
+                                                color: hotkeyRow.stateColor
+                                                font.family: Theme.monoFont
+                                                font.pixelSize: 8
+                                            }
+
+                                            Text {
+                                                visible: modelData.id > 0
+                                                text: "id " + modelData.id
+                                                color: Theme.faint
+                                                font.family: Theme.monoFont
+                                                font.pixelSize: 8
+                                            }
+                                        }
+
+                                        Text {
+                                            width: parent.width
+                                            text: modelData.registrationError !== ""
+                                                  ? modelData.registrationError
+                                                  : modelData.message
+                                            color: modelData.registered ? Theme.faint
+                                                                        : hotkeyRow.stateColor
+                                            font.family: Theme.uiFont
+                                            font.pixelSize: 8
+                                            elide: Text.ElideRight
+                                        }
+                                    }
                                 }
                             }
 
