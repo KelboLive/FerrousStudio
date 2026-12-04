@@ -8,10 +8,10 @@ use serde_json::{json, Value};
 use crate::convert::{db_to_mul, mul_to_db, sane_mul};
 use crate::host::{Host, HostError, HostResult, Scene, Studio};
 
-type Fail = (u16, String);
+pub(crate) type Fail = (u16, String);
 
 /// The request types [`dispatch`] answers, in the order `GetVersion` reports them as
-/// `availableRequests`. The same 36 as the egui shell's list.
+/// `availableRequests`. The first 36 are the egui shell's list; the rest were added after it.
 pub const REQUESTS: &[&str] = &[
     "GetVersion",
     "GetStats",
@@ -49,6 +49,20 @@ pub const REQUESTS: &[&str] = &[
     "ToggleReplayBuffer",
     "SaveReplayBuffer",
     "BroadcastCustomEvent",
+    // Added after the egui parity set (`docs/REMOTE-PROTOCOL.md` section 2.6), in `extra.rs`.
+    "GetSceneItemTransform",
+    "SetSceneItemTransform",
+    "GetSceneTransitionList",
+    "GetCurrentSceneTransition",
+    "SetCurrentSceneTransition",
+    "SetCurrentSceneTransitionDuration",
+    "GetInputAudioTracks",
+    "SetInputAudioTracks",
+    "GetSourceFilterList",
+    "SetSourceFilterEnabled",
+    "SetSourceFilterSettings",
+    "TriggerHotkeyByName",
+    "GetHotkeyList",
 ];
 
 /// `ferrous_remote_ffi` refuses a `comment` longer than this many characters, which would leave the
@@ -65,27 +79,27 @@ pub(crate) const STUDIO_OFF: &str = "studio mode is off: there is no preview sce
 
 static NULL: Value = Value::Null;
 
-fn missing(field: &str) -> Fail {
+pub(crate) fn missing(field: &str) -> Fail {
     (
         status::MISSING_REQUEST_FIELD,
         format!("missing field `{field}`"),
     )
 }
 
-fn not_found(what: &str) -> Fail {
+pub(crate) fn not_found(what: &str) -> Fail {
     (status::RESOURCE_NOT_FOUND, format!("{what} not found"))
 }
 
 /// `d[f]`, or null when `d` is not an object or has no such key. Never panics.
-fn field<'a>(d: &'a Value, f: &str) -> &'a Value {
+pub(crate) fn field<'a>(d: &'a Value, f: &str) -> &'a Value {
     d.get(f).unwrap_or(&NULL)
 }
 
-fn str_field<'a>(d: &'a Value, f: &str) -> Result<&'a str, Fail> {
+pub(crate) fn str_field<'a>(d: &'a Value, f: &str) -> Result<&'a str, Fail> {
     field(d, f).as_str().ok_or_else(|| missing(f))
 }
 
-fn bool_field(d: &Value, f: &str) -> Result<bool, Fail> {
+pub(crate) fn bool_field(d: &Value, f: &str) -> Result<bool, Fail> {
     field(d, f).as_bool().ok_or_else(|| missing(f))
 }
 
@@ -98,7 +112,7 @@ fn host_err(e: HostError) -> Fail {
     (code, e.message)
 }
 
-fn act(r: HostResult) -> Result<(), Fail> {
+pub(crate) fn act(r: HostResult) -> Result<(), Fail> {
     r.map_err(host_err)
 }
 
@@ -175,7 +189,7 @@ pub fn dispatch(request_type: &str, request_data: &Value, host: &dyn Host) -> Re
     .map_err(clamp_comment)
 }
 
-fn handle(rt: &str, d: &Value, host: &dyn Host) -> Reply {
+pub(crate) fn handle(rt: &str, d: &Value, host: &dyn Host) -> Reply {
     match rt {
         "GetVersion" => Ok(json!({
             "obsVersion": "30.2.0",
@@ -284,7 +298,7 @@ fn handle(rt: &str, d: &Value, host: &dyn Host) -> Reply {
                 .iter()
                 .enumerate()
                 .map(|(idx, it)| {
-                    json!({
+                    let mut row = json!({
                         "sceneItemId": it.id, "sceneItemIndex": idx, "sourceName": it.name,
                         "sceneItemEnabled": it.visible, "sceneItemLocked": it.locked,
                         "inputKind": input_kind(&it.source), "isGroup": false,
@@ -293,7 +307,13 @@ fn handle(rt: &str, d: &Value, host: &dyn Host) -> Reply {
                         } else {
                             "OBS_SOURCE_TYPE_INPUT"
                         },
-                    })
+                    });
+                    // Additive: present only when the host reports transforms, so a client never
+                    // reads a made-up one.
+                    if let Ok(t) = crate::extra::transform_json(it) {
+                        row["sceneItemTransform"] = t;
+                    }
+                    row
                 })
                 .collect();
             Ok(json!({ "sceneItems": items }))
@@ -380,11 +400,11 @@ fn handle(rt: &str, d: &Value, host: &dyn Host) -> Reply {
         "GetInputMute" | "SetInputMute" | "ToggleInputMute" | "GetInputVolume"
         | "SetInputVolume" => {
             let name = str_field(d, "inputName")?;
-            let ch = host
-                .audio_inputs()
-                .into_iter()
-                .find(|c| c.name == name)
-                .ok_or_else(|| not_found("audio input"))?;
+            // A mixer channel first (the desktop and mic channels and any per-source channel the
+            // host lists); otherwise the scene item of that name, which has its own audio block.
+            let Some(ch) = host.audio_inputs().into_iter().find(|c| c.name == name) else {
+                return crate::extra::item_audio(rt, d, host, name);
+            };
             match rt {
                 "GetInputMute" => Ok(json!({ "inputMuted": ch.muted })),
                 "SetInputMute" => {
@@ -401,25 +421,9 @@ fn handle(rt: &str, d: &Value, host: &dyn Host) -> Reply {
                         .map_or(!ch.muted, |c| c.muted);
                     Ok(json!({ "inputMuted": now }))
                 }
-                "GetInputVolume" => {
-                    let v = sane_mul(ch.volume);
-                    Ok(json!({ "inputVolumeMul": v, "inputVolumeDb": mul_to_db(v) }))
-                }
+                "GetInputVolume" => Ok(volume_json(ch.volume)),
                 _ => {
-                    let (mul, which) = if let Some(m) = field(d, "inputVolumeMul").as_f64() {
-                        (m, "inputVolumeMul")
-                    } else if let Some(db) = field(d, "inputVolumeDb").as_f64() {
-                        (db_to_mul(db), "inputVolumeDb")
-                    } else {
-                        return Err(missing("inputVolumeMul"));
-                    };
-                    if !mul.is_finite() {
-                        return Err((
-                            status::INVALID_REQUEST_FIELD,
-                            format!("`{which}` is out of range"),
-                        ));
-                    }
-                    act(host.set_input_volume(name, mul))?;
+                    act(host.set_input_volume(name, volume_request(d)?))?;
                     Ok(Value::Null)
                 }
             }
@@ -487,11 +491,37 @@ fn handle(rt: &str, d: &Value, host: &dyn Host) -> Reply {
             act(host.broadcast_custom_event(field(d, "eventData")))?;
             Ok(Value::Null)
         }
-        _ => Err((
-            status::UNKNOWN_REQUEST_TYPE,
-            format!("{rt} isn't supported by Ferrous Studio"),
-        )),
+        _ => crate::extra::handle(rt, d, host).unwrap_or_else(|| {
+            Err((
+                status::UNKNOWN_REQUEST_TYPE,
+                format!("{rt} isn't supported by Ferrous Studio"),
+            ))
+        }),
     }
+}
+
+/// `inputVolumeMul` and `inputVolumeDb` for a linear multiplier.
+pub(crate) fn volume_json(mul: f64) -> Value {
+    let v = sane_mul(mul);
+    json!({ "inputVolumeMul": v, "inputVolumeDb": mul_to_db(v) })
+}
+
+/// The linear multiplier a `SetInputVolume` asks for: `inputVolumeMul`, else `inputVolumeDb`.
+pub(crate) fn volume_request(d: &Value) -> Result<f64, Fail> {
+    let (mul, which) = if let Some(m) = field(d, "inputVolumeMul").as_f64() {
+        (m, "inputVolumeMul")
+    } else if let Some(db) = field(d, "inputVolumeDb").as_f64() {
+        (db_to_mul(db), "inputVolumeDb")
+    } else {
+        return Err(missing("inputVolumeMul"));
+    };
+    if !mul.is_finite() {
+        return Err((
+            status::INVALID_REQUEST_FIELD,
+            format!("`{which}` is out of range"),
+        ));
+    }
+    Ok(mul)
 }
 
 /// Start while running is a 500, stop while not running a 501. Toggle is always allowed.

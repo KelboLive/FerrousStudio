@@ -41,25 +41,30 @@ The buffer is **64 KiB**. Results larger than that are an error, not a truncated
 | op | args | result |
 |---|---|---|
 | `app_version` | null | version string |
-| `stats` | null | `{ cpuUsage, memoryUsage, availableDiskSpace, ... }` |
-| `scenes` | null | `[ { name, uuid } ]` |
+| `stats` | null | `{fps, render_ms, lagged_frames}` |
+| `scenes` | null | `[{name, items:[{id, name, visible, locked, source, ...}]}]`; items may also carry `transform`, `audio_volume`, `audio_muted`, `audio_tracks`, `video_filters`, `audio_filters`, `source_size` |
 | `program_scene` | null | scene name or null |
-| `studio` | null | `{ enabled, preview }` |
-| `audio_inputs` | null | `[ { name, kind, volumeDb, muted, ... } ]` |
-| `outputs` | null | `{ streaming, recording, replay, virtualcam }` |
-| `set_program_scene` | `{ name }` | null |
-| `set_studio_mode` | `{ enabled }` | null |
-| `set_preview_scene` | `{ name }` | null |
-| `transition` | null | null |
-| `set_scene_item_enabled` | `{ scene, itemId, enabled }` | null |
-| `set_input_source` | `{ name, settings }` | null |
-| `set_input_muted` | `{ name, muted }` | null |
-| `set_input_volume` | `{ name, volumeDb }` | null |
-| `set_recording` | `{ active }` | null |
-| `set_streaming` | `{ active }` | null |
-| `set_replay_buffer` | `{ active }` | null |
-| `save_replay` | null | null |
-| `broadcast_custom_event` | `{ eventData }` | null |
+| `studio` | null | `{enabled, preview}` |
+| `audio_inputs` | null | `[{id, name, muted, volume}]` |
+| `outputs` | null | `{recording, streaming, replay_active, vcam_active}` |
+| `current_transition` | null | `{kind:{kind,...}, duration_ms}` or null (not reported) |
+| `set_program_scene`, `set_preview_scene` | `{name}` | null |
+| `set_studio_mode` | `{enabled}` | null |
+| `transition`, `save_replay`, `stop_all_sounds` | null | null |
+| `set_scene_item_enabled` | `{scene, item_id, enabled}` | null |
+| `set_input_source` | `{input, source}` | null |
+| `set_input_muted` | `{input, muted}` | null |
+| `set_input_volume` | `{input, mul}` | null |
+| `set_recording`, `set_streaming`, `set_replay_buffer` | `{on}` | null |
+| `set_scene_item_transform` | `{scene, item_id, transform}` | null |
+| `set_item_audio` | `{scene, item_id, audio}` | null |
+| `set_item_filters` | `{scene, item_id, chain, filters}` | null |
+| `set_transition` | `{transition}` | null |
+| `broadcast_custom_event` | `{data}` | null |
+
+An op a bridge does not know should fail with an error message (the dispatcher turns it into a 205);
+the reads then count as "not reported". Args and shapes are authoritative in
+`ferrous-remote-dispatch/src/json_host.rs`; the table that used to be here had drifted from it.
 
 The exact field names, status codes and the list of answers that are constants rather than
 measurements are in the dispatcher's README. Do not present those constants as measurements in the

@@ -3664,3 +3664,76 @@ fn source_audio_patch_persists_round_trips_and_lists_stopped_sources() {
         assert!(out.is_null(), "a refused call writes no string");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The collection transition
+// ---------------------------------------------------------------------------
+
+/// `ferrous_transition_set_json` is how the remote-control bridge sets what a program-scene change
+/// plays (`SetCurrentSceneTransition`, `SetCurrentSceneTransitionDuration`). It replaces
+/// `SceneCollection::transition` and nothing else, refuses malformed JSON and an absurd duration
+/// without touching the current value, and reports the reason on the handle's error channel.
+#[test]
+fn transition_set_json_replaces_the_collection_transition_and_refuses_the_rest() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid NUL-terminated JSON; the guard destroys the handle.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to create");
+        let before = collection_value(handle);
+
+        // A valid transition lands in the collection, parameters and all.
+        let swipe = CString::new(r#"{"kind":{"kind":"swipe","direction":"Up"},"duration_ms":900}"#)
+            .unwrap();
+        assert_eq!(
+            ferrous_transition_set_json(handle, swipe.as_ptr()),
+            FERROUS_OK
+        );
+        let after = collection_value(handle);
+        assert_eq!(after["transition"]["kind"]["kind"], "swipe");
+        assert_eq!(after["transition"]["kind"]["direction"], "Up");
+        assert_eq!(after["transition"]["duration_ms"], 900);
+        // Everything else in the collection is untouched: this is not a whole-collection write.
+        assert_eq!(after["scenes"], before["scenes"]);
+        assert_eq!(after["current"], before["current"]);
+
+        // Malformed JSON, an unknown kind, a negative duration, an absurd one and a missing kind
+        // are all refused, and none of them changes the transition.
+        for bad in [
+            "{ this is not json",
+            r#"{"kind":{"kind":"nope"},"duration_ms":300}"#,
+            r#"{"kind":{"kind":"fade"},"duration_ms":-1}"#,
+            r#"{"duration_ms":300}"#,
+            r#"{"kind":{"kind":"fade"},"duration_ms":600001}"#,
+        ] {
+            let text = CString::new(bad).unwrap();
+            assert_eq!(
+                ferrous_transition_set_json(handle, text.as_ptr()),
+                FERROUS_E_INVALID,
+                "{bad}"
+            );
+            assert_eq!(
+                collection_value(handle)["transition"],
+                after["transition"],
+                "{bad} changed the transition"
+            );
+        }
+        // The refusal says why, like every other FFI refusal.
+        let mut message: *mut c_char = ptr::null_mut();
+        assert_eq!(ferrous_engine_last_error(handle, &mut message), 1);
+        let message = take_string(message);
+        assert!(message.contains("duration_ms"), "{message}");
+
+        // Null arguments are invalid, and a null JSON pointer is never dereferenced.
+        assert_eq!(
+            ferrous_transition_set_json(ptr::null_mut(), swipe.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_transition_set_json(handle, ptr::null()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(collection_value(handle)["transition"]["duration_ms"], 900);
+    }
+}

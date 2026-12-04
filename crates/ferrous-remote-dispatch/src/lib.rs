@@ -11,15 +11,19 @@
 pub mod convert;
 mod dispatch;
 pub mod events;
+mod extra;
 pub mod host;
 pub mod json_host;
 
 pub use dispatch::{dispatch, input_kind, REQUESTS};
 pub use events::{Event, OutputState, Snapshot, StudioInput, Tracker};
 pub use host::{
-    AudioInput, Host, HostError, HostResult, Item, Output, Outputs, Scene, Stats, Studio,
+    AudioInput, FilterChain, Host, HostError, HostResult, Item, Output, Outputs, Scene, Stats,
+    Studio,
 };
 pub use json_host::JsonHost;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_requests;

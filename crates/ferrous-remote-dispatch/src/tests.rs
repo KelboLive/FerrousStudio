@@ -18,11 +18,8 @@ fn src(v: Value) -> SourceConfig {
 
 fn item(id: u64, name: &str, visible: bool, locked: bool, source: Value) -> Item {
     Item {
-        id,
-        name: name.into(),
-        visible,
         locked,
-        source: src(source),
+        ..Item::new(id, name, visible, src(source))
     }
 }
 
@@ -343,11 +340,12 @@ fn near(a: &Value, b: f64) {
 
 #[test]
 fn requests_list_is_the_egui_list_and_every_entry_is_handled() {
-    assert_eq!(REQUESTS.len(), 36);
+    // 36 from the egui shell, then the 13 added for Stream Deck / Touch Portal (extra.rs).
+    assert_eq!(REQUESTS.len(), 49);
     let mut sorted: Vec<_> = REQUESTS.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    assert_eq!(sorted.len(), 36, "duplicates in REQUESTS");
+    assert_eq!(sorted.len(), 49, "duplicates in REQUESTS");
     let h = Fake::new();
     for rt in REQUESTS {
         // A request with empty data may succeed or complain about a field; it is never "unknown".
@@ -364,8 +362,8 @@ fn requests_list_is_the_egui_list_and_every_entry_is_handled() {
         "getversion",
         "GetVirtualCamStatus",
         "StartVirtualCam",
-        "TriggerHotkeyByName",
-        "GetSceneItemTransform",
+        "TriggerHotkeyByKeySequence",
+        "GetSceneItemSource",
         "SetCurrentProgramScene ",
         "GetVersion\0",
     ] {

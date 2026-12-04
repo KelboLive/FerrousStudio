@@ -10,7 +10,7 @@ The implementation is split across a few Rust crates and one C++ bridge:
 |---|---|---|
 | Transport | `crates/ferrous-remote` | listener, WebSocket handshake, Hello/Identify, op 5/6/7/8/9 framing, 8-client cap, event intents, opt-in TLS (`wss://`) |
 | Queue and budget | `crates/ferrous-remote-ffi` | `poll_call`/`reply` table, 5 s reply budget, 256 KiB request cap, `emit` |
-| Requests and events | `crates/ferrous-remote-dispatch` (+ `-ffi`) | the 36 request types, response shapes, status codes, event builders and the change tracker |
+| Requests and events | `crates/ferrous-remote-dispatch` (+ `-ffi`) | the 49 request types, response shapes, status codes, event builders and the change tracker |
 | Host | `ui-qt/remotebridge.cpp` | reads the engine, performs actions, forwards tracker events |
 
 Verified against branch `ui/modern-shell` at `d26d3bd`. Where this page and a crate README
@@ -259,7 +259,7 @@ per-source or application channels the engine creates.
 
 | Request | `requestData` | `responseData` | Answered from | Errors |
 |---|---|---|---|---|
-| `GetVersion` | none | `obsVersion` `"30.2.0"`, `obsWebSocketVersion` `"5.5.0"`, `rpcVersion` 1, `availableRequests` (the 36 names, §2.5), `supportedImageFormats` `[]`, `platform` `"windows"`, `platformDescription` `"Ferrous Studio 0.2.0"` | `constant`, `version` | none |
+| `GetVersion` | none | `obsVersion` `"30.2.0"`, `obsWebSocketVersion` `"5.5.0"`, `rpcVersion` 1, `availableRequests` (the 49 names, §2.5), `supportedImageFormats` `[]`, `platform` `"windows"`, `platformDescription` `"Ferrous Studio 0.2.0"` | `constant`, `version` | none |
 | `GetStats` | none | `activeFps`, `averageFrameRenderTime` (ms), `renderSkippedFrames`, `renderTotalFrames` 0, `outputSkippedFrames`, `outputTotalFrames`, `cpuUsage` 0.0, `memoryUsage` 0.0, `availableDiskSpace` 0.0, `webSocketSessionIncomingMessages` 0, `webSocketSessionOutgoingMessages` 0 | `stats`; output counters summed from `outputs`; rest `constant` | none |
 | `GetSceneList` | none | `currentProgramSceneName` (string or null), `currentPreviewSceneName` (null in the Qt shell: studio mode is off), `currentPreviewSceneIndex` (the preview scene's `sceneIndex`, null whenever `currentPreviewSceneName` is null), `scenes[]` of `{sceneName, sceneIndex, sceneUuid}` | `collection`, `program_scene`, studio state (§5: a constant with both preview fields null in the Qt shell) | none |
 | `GetCurrentProgramScene` | none | `sceneName`, `currentProgramSceneName`, plus `currentPreviewSceneName` and `currentPreviewSceneIndex` (both null in the Qt shell; additive to OBS's two fields) | `collection` (`current` index), `program_scene`, studio state | 600 when the collection is empty |
@@ -362,7 +362,7 @@ Action details:
 - `BroadcastCustomEvent` with no `eventData` emits `CustomEvent` with `eventData: null`. The
   emitting client receives its own event if it subscribed to General.
 
-### 2.5 The 36 supported types
+### 2.5 The 49 supported types
 
 `GetVersion.availableRequests` is exactly this list, in this order:
 
@@ -374,8 +374,14 @@ SetSceneItemEnabled, GetInputList, GetInputSettings, SetInputSettings, GetInputM
 SetInputMute, ToggleInputMute, GetInputVolume, SetInputVolume, GetRecordStatus, StartRecord,
 StopRecord, ToggleRecord, GetStreamStatus, StartStream, StopStream, ToggleStream,
 GetReplayBufferStatus, StartReplayBuffer, StopReplayBuffer, ToggleReplayBuffer,
-SaveReplayBuffer, BroadcastCustomEvent
+SaveReplayBuffer, BroadcastCustomEvent,
+GetSceneItemTransform, SetSceneItemTransform, GetSceneTransitionList, GetCurrentSceneTransition,
+SetCurrentSceneTransition, SetCurrentSceneTransitionDuration, GetInputAudioTracks,
+SetInputAudioTracks, GetSourceFilterList, SetSourceFilterEnabled, SetSourceFilterSettings,
+TriggerHotkeyByName, GetHotkeyList
 ```
+
+The first 36 are unchanged; the last 13 were added for Stream Deck / Touch Portal (§2.7).
 
 ### 2.6 Everything else
 
@@ -383,9 +389,38 @@ SaveReplayBuffer, BroadcastCustomEvent
 |---|---|
 | `GetCurrentPreviewScene`, `SetCurrentPreviewScene`, `TriggerStudioModeTransition` | **506** `studio mode is off: there is no preview scene yet; enable studio mode and wait for StudioModeStateChanged, then retry` — these three *are* handled but always refuse in the Qt shell |
 | `SetStudioModeEnabled` with `true` | **205** `studio mode is not available in the Ferrous Qt shell (there is no preview/program scene pair yet), so set_studio_mode cannot be performed` |
-| Any other type, including `Sleep` outside a batch, `GetVirtualCamStatus`, `TriggerHotkeyByName`, `GetSceneItemTransform` | **204** `<requestType> isn't supported by Ferrous Studio` |
+| Any other type, including `Sleep` outside a batch, `GetVirtualCamStatus`, `TriggerHotkeyByKeySequence`, `GetSceneItemSource` | **204** `<requestType> isn't supported by Ferrous Studio` |
 
 `requestType` that differs only in case or whitespace is a different, unknown type.
+
+### 2.7 Requests added for Stream Deck / Touch Portal
+
+These are the 13 requests those clients use that the first 36 lacked. Field names are obs-websocket
+v5's. What Ferrous cannot represent is refused (**400**) or reported as a constant (§5), never
+silently dropped. A host that predates them answers the new *actions* **205** and the new *reads*
+as "not reported" (205), never with made-up values; the original 36 are unchanged.
+
+| Request | `requestData` | `responseData` | Errors |
+|---|---|---|---|
+| `GetSceneItemTransform` | `sceneName`, `sceneItemId` | `sceneItemTransform`: `positionX/Y`, `rotation`, `scaleX/Y`, `cropLeft/Top/Right/Bottom`, `sourceWidth/Height`, `width/height`, `alignment` (5), `boundsType` (`OBS_BOUNDS_NONE`), `boundsAlignment` (0), `boundsWidth/Height` (1.0) | 300, 600, 205 (host reports no transforms) |
+| `SetSceneItemTransform` | `sceneName`, `sceneItemId`, `sceneItemTransform` (any of position, rotation, scale, crop) | none | 300, 600, 400, 205 |
+| `GetSceneTransitionList` | none | `currentSceneTransitionName/Uuid/Kind`, `transitions[]` | 205 |
+| `GetCurrentSceneTransition` | none | `transitionName/Uuid/Kind`, `transitionFixed`, `transitionConfigurable`, `transitionDuration` (null for a cut), `transitionSettings` | 205 |
+| `SetCurrentSceneTransition` | `transitionName` | none | 300, 600, 205 |
+| `SetCurrentSceneTransitionDuration` | `transitionDuration` (ms, 50 to 20000) | none | 300, 400, 205 |
+| `GetInputAudioTracks` | `inputName` | `inputAudioTracks` `{"1".."6": bool}` | 300, 600 |
+| `SetInputAudioTracks` | `inputName`, `inputAudioTracks` (any subset of "1".."6") | none | 300, 600, 400, 205 |
+| `GetSourceFilterList` | `sourceName` | `filters[]`: `filterEnabled`, `filterIndex`, `filterKind`, `filterName`, `filterSettings` | 300, 600 |
+| `SetSourceFilterEnabled` | `sourceName`, `filterName`, `filterEnabled` | none | 300, 600, 205 |
+| `SetSourceFilterSettings` | `sourceName`, `filterName`, `filterSettings`, optional `overlay` (must be true) | none | 300, 600, 400, 205 |
+| `GetHotkeyList` | none | `hotkeys[]` | none |
+| `TriggerHotkeyByName` | `hotkeyName` | none | 300, 600, and the equivalent request's own (500, 501, 506, 205) |
+
+Also changed: `GetSceneItemList` items carry `sceneItemTransform` when the host reports one;
+`GetInputMute`, `SetInputMute`, `ToggleInputMute`, `GetInputVolume`, `SetInputVolume` fall back to
+a scene item's own audio (volume 0 to 2, mute) when no mixer channel has that name. Mixer channels
+still win. The host-op contract (names, arguments, failures) is in
+`crates/ferrous-remote-dispatch/README.md`.
 
 ## 3. Status codes
 
@@ -397,7 +432,7 @@ are **205**.
 |---|---|---|---|
 | 100 | success | dispatcher/transport | — |
 | 203 | `requestType` missing (op 6 without a string type) | transport | protocol |
-| 204 | request type not in the 36 | dispatcher | protocol |
+| 204 | request type not in the 49 | dispatcher | protocol |
 | 205 | the host could not do it; `comment` is the host's message (studio action, engine not running, engine refused, internal panic, bad CustomEvent, remote stopping) | dispatcher or host | host |
 | 300 | a required field is missing **or has the wrong JSON type** (the dispatcher does not distinguish) | dispatcher | protocol |
 | 400 | a field value is invalid (non-finite volume, settings not changeable) — or, from the transport, the request is over 256 KiB | dispatcher or transport | protocol |
@@ -435,11 +470,13 @@ Events are op 5, pushed to identified clients whose `eventSubscriptions` include
 
 Subscription bits (obs-websocket v5): General 1, Config 2, Scenes 4, Inputs 8, Transitions 16,
 Filters 32, Outputs 64, SceneItems 128, MediaInputs 256, Vendors 512, Ui 1024; all of them 2047.
-This server only ever uses 1, 4, 8, 64 and 1024.
+This server only ever uses 1, 4, 8, 16, 64 and 1024.
 
 | Event | Intent | Fires when | Source |
 |---|---|---|---|
 | `CurrentProgramSceneChanged` | Scenes 4 | the tracker sees the program scene name differ from the previous tick; `{sceneName}` | tracker-derived |
+| `CurrentSceneTransitionChanged` | Transitions 16 | the tracker sees the collection's transition kind differ from the previous tick; `{transitionName}`. A host that reports no transition emits nothing | tracker-derived |
+| `CurrentSceneTransitionDurationChanged` | Transitions 16 | the tracker sees the transition duration differ; `{transitionDuration}` | tracker-derived |
 | `CurrentPreviewSceneChanged` | Scenes 4 | the tracker sees the preview scene name differ from the previous tick while studio mode is on; `{sceneName}`. Never fires on the first poll (baseline), and not when studio mode turns off (there is no preview scene to name) | tracker-derived |
 | `RecordStateChanged` | Outputs 64 | recording `active` flips; `{outputActive, outputState, outputPath}` | tracker-derived |
 | `StreamStateChanged` | Outputs 64 | streaming `active` flips; `{outputActive, outputState}` | tracker-derived |
@@ -506,6 +543,18 @@ same way. Do not present these as measurements.
 | `ToggleInputMute.inputMuted` | read back through the 250 ms audio cache that was filled **before** the mute call, so it usually reports the pre-toggle value | read `GetInputMute` after the cache window, or track state yourself |
 | `GetStudioModeEnabled` | `false` is a fact: the Qt shell has no preview/program pair | do not offer studio-mode UI for this shell |
 
+The requests added in §2.7 add these approximations:
+
+| Where | What the answer is |
+|---|---|
+| `GetSceneItemTransform` | `alignment` is constant 5 (top-left) and bounds are constant none (`OBS_BOUNDS_NONE`, alignment 0, size 1.0): Ferrous has no alignment or bounding box. `width`/`height`/`sourceWidth`/`sourceHeight` are 0 until the source has a picture. Setting `alignment` other than 5 or `boundsType` other than none is a 400. |
+| `GetSceneTransitionList`, `GetCurrentSceneTransition` | The list is Ferrous's catalogue (one per kind, named by its label), not OBS's configured transitions. `transitionUuid` is `ferrous-transition-<kind id>`, synthetic. `transitionFixed` only for Cut. Only the collection's transition is reported, not a scene's own override. |
+| `SetCurrentSceneTransition` | Resets the kind's parameters to its defaults and keeps the duration. |
+| Filter requests | Filters have no names: `filterName` is the label (`Gain`, `Gain 2`), video chain first, and changes if the chain is reordered. `filterSettings` are Ferrous's own fields. |
+| `TriggerHotkeyByName` | Names are the six catalog actions, not OBS's. Start/stop hotkeys carry the "accepted, not confirmed" caveat of the matching requests. |
+| Per-source audio | Applies to scene items (the item's own volume 0 to 2, mute, tracks), not to the desktop/mic channels, which keep their mixer requests. |
+
+
 ## 6. Compatibility notes for OBS-Studio clients
 
 A client written for OBS Studio will connect, identify and get through its usual startup
@@ -518,12 +567,12 @@ below is absent and returns 204 (unless noted), so a client should probe with `G
 
 | Area | Examples |
 |---|---|
-| Hotkeys | `TriggerHotkeyByName`, `TriggerHotkeyByKeySequence`, `GetHotkeyList` |
-| Filters | `GetSourceFilterList`, `GetSourceFilter`, `SetSourceFilterEnabled`, `SetSourceFilterSettings`, `CreateSourceFilter`, `RemoveSourceFilter` |
-| Transforms | `GetSceneItemTransform`, `SetSceneItemTransform` (and no transform fields in `GetSceneItemList`) |
+| Hotkeys | `TriggerHotkeyByKeySequence` (`TriggerHotkeyByName`/`GetHotkeyList` exist: the six parameterless catalog actions, not OBS's `OBSBasic.*` names) |
+| Filters | `GetSourceFilter`, `CreateSourceFilter`, `RemoveSourceFilter` (list/enable/settings exist; filter names are derived from labels, §5) |
+| Transforms | none missing for position/scale/rotation/crop; no alignment, bounds, `SetSceneItemIndex` or blend |
 | Media transport | `TriggerMediaInputAction`, `GetMediaInputStatus`, `SetMediaInputCursor`, `OffsetMediaInputCursor` |
 | Scene items | `CreateSceneItem`, `RemoveSceneItem`, `DuplicateSceneItem`, `SetSceneItemIndex` |
-| Per-source audio | `GetInputAudioTracks`, `SetInputAudioTracks`, `GetInputAudioBalance`, `SetInputAudioBalance`, `GetInputAudioSyncOffset`, `SetInputAudioSyncOffset`, `GetInputAudioMonitorType`, `SetInputAudioMonitorType` |
+| Per-source audio | `GetInputAudioBalance`, `SetInputAudioBalance`, `GetInputAudioSyncOffset`, `SetInputAudioSyncOffset`, `GetInputAudioMonitorType`, `SetInputAudioMonitorType` |
 | Virtual camera | `GetVirtualCamStatus`, `StartVirtualCam`, `StopVirtualCam`, `ToggleVirtualCam` |
 | Outputs | `GetOutputList`, `GetOutputStatus`, `StartOutput`, `StopOutput`, `ToggleOutput`, `GetOutputSettings` (only record/stream/replay-buffer requests exist; no `outputUuid`) |
 | Inputs | `CreateInput`, `RemoveInput`, `GetInputKindList`, `GetInputDefaultSettings`, `GetSpecialInputs` |
@@ -573,8 +622,8 @@ below is absent and returns 204 (unless noted), so a client should probe with `G
   empty, `GetCurrentProgramScene` is 600, and scene actions are 600. `GetInputList` still lists
   whatever `collection` contains.
 - **Client startup probes.** OBS clients that call `GetSceneItemList` for every scene and then
-  `GetSceneItemTransform` per item will get a 204 on the second call; treat 204 as "no transform
-  support" rather than a fatal error.
+  `GetSceneItemTransform` per item get an answer from a current bridge; from an older one the second
+  call is a 205 (not reported). Treat 205 as "no transform support" rather than a fatal error.
 
 ## 7. Minimal exchange
 
