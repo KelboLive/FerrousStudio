@@ -292,41 +292,55 @@ struct CamerasJson {
 
 #[derive(Serialize)]
 struct CameraJson {
-    /// A unique key for this row: the Media Foundation device path when the device reports one,
-    /// otherwise the friendly name plus its position. Two identical cameras keep distinct keys.
+    /// A unique key for this row: the Media Foundation device path when present, otherwise
+    /// `index:N`. Two identical cameras keep distinct keys.
     key: String,
-    /// The legacy friendly name `SourceConfig::VideoDevice::device` holds.
+    /// Position in this list; also the fallback key.
+    index: usize,
+    /// The legacy friendly name `SourceConfig::VideoDevice::device` holds. **Not unique**: two
+    /// identical webcams share it, so it is never used as a list key.
     id: String,
     name: String,
-    /// Media Foundation interface path; the stable address a pick stores in
-    /// `SourceConfig::VideoDevice::device_path`.
+    /// Media Foundation symbolic link of the device instance: the stable address a pick stores
+    /// (`source.device_path`).
     device_path: Option<String>,
+    /// True when another entry in this list has the same friendly name; the picker shows the path
+    /// suffix so the two rows can be told apart.
+    duplicate_name: bool,
     /// Ready for `ferrous_source_add_json` (`kind: "video_device"`, carrying `device_path`).
+    /// Send it verbatim: it is the whole address.
     source: Value,
 }
 
-impl CameraJson {
-    fn new(camera: &CameraInfo, position: usize) -> Self {
-        let key = camera
-            .device_path
-            .clone()
-            .filter(|path| !path.trim().is_empty())
-            .unwrap_or_else(|| format!("{}#{position}", camera.id));
+impl From<&CameraInfo> for CameraJson {
+    /// List-relative fields are left for [`finish_cameras`], which needs the whole list.
+    fn from(camera: &CameraInfo) -> Self {
         Self {
-            key,
+            key: String::new(),
+            index: 0,
             id: camera.id.clone(),
             name: camera.name.clone(),
             device_path: camera.device_path.clone(),
+            duplicate_name: false,
             source: config_value(&camera.camera_source()),
         }
     }
 }
 
-impl From<&CameraInfo> for CameraJson {
-    /// Test/display convenience: keyed by path when present, name + position 0 otherwise. The
-    /// export uses [`CameraJson::new`] so two same-named cameras stay distinct.
-    fn from(camera: &CameraInfo) -> Self {
-        Self::new(camera, 0)
+/// Fills the list-relative fields (`index`, `key`, `duplicate_name`) once the whole list is known.
+fn finish_cameras(cameras: &mut [CameraJson]) {
+    let names: Vec<String> = cameras.iter().map(|c| c.name.to_lowercase()).collect();
+    for (index, camera) in cameras.iter_mut().enumerate() {
+        camera.index = index;
+        camera.duplicate_name = names.iter().filter(|name| **name == names[index]).count() > 1;
+        camera.key = match camera
+            .device_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+        {
+            Some(path) => path.to_string(),
+            None => format!("index:{index}"),
+        };
     }
 }
 
@@ -335,10 +349,12 @@ impl From<&CameraInfo> for CameraJson {
 /// machine without a webcam); callers should treat `count: 0` as "none", not as an error.
 ///
 /// `key` identifies the row and is unique even when two identical cameras share a friendly name:
-/// it is the Media Foundation device path when present, otherwise `name#position`. `id` is the
-/// legacy friendly name the engine's Media Foundation/FFmpeg path matches case-insensitively;
-/// `source` is a complete `SourceConfig` (`kind: "video_device"`) carrying both `device` and the
-/// stable `device_path`, so a pick stores the identity as well as the mirror.
+/// it is the Media Foundation device path when present, otherwise `index:N`. `index` is the row's
+/// position and `duplicate_name` says the list has another camera with the same friendly name (the
+/// picker shows the path suffix). `id` is the legacy friendly name the engine's Media Foundation/
+/// FFmpeg path matches case-insensitively; `source` is a complete `SourceConfig`
+/// (`kind: "video_device"`) carrying both `device` and the stable `device_path`, so a pick stores
+/// the identity as well as the mirror.
 ///
 /// Enumerating devices starts Media Foundation, so call it from a worker thread.
 ///
@@ -356,12 +372,12 @@ pub unsafe extern "C" fn ferrous_capture_cameras_json(
         }
         let all = ferrous_capture::list_cameras();
         let truncated = all.len() > MAX_CAPTURE_CAMERAS;
-        let cameras: Vec<CameraJson> = all
+        let mut cameras: Vec<CameraJson> = all
             .iter()
             .take(MAX_CAPTURE_CAMERAS)
-            .enumerate()
-            .map(|(position, camera)| CameraJson::new(camera, position))
+            .map(CameraJson::from)
             .collect();
+        finish_cameras(&mut cameras);
         let json = CamerasJson {
             count: cameras.len(),
             cameras,
@@ -1128,7 +1144,10 @@ mod tests {
             target_id: Some(4352),
         };
         let json = MonitorJson::from_monitor(&monitor, &[target]);
-        assert_eq!(json.monitor_path.as_deref(), Some(r"\\?\DISPLAY#GSM5B7F#5&1"));
+        assert_eq!(
+            json.monitor_path.as_deref(),
+            Some(r"\\?\DISPLAY#GSM5B7F#5&1")
+        );
         assert_eq!(json.adapter_luid.as_deref(), Some("-4886718345"));
         assert_eq!(json.target_id, Some(4352));
         assert_eq!(json.source["display_id"]["target_id"], 4352);
@@ -1168,11 +1187,13 @@ mod tests {
         };
         let json = CameraJson::from(&camera);
         assert_eq!(json.id, "Logitech BRIO");
-        assert_eq!(json.key, r"\\?\usb#vid_046d");
         assert_eq!(json.source["kind"], "video_device");
         assert_eq!(json.source["device"], "Logitech BRIO");
         assert_eq!(json.source["device_path"], r"\\?\usb#vid_046d");
         assert!(json.source["resolution"].is_null());
+        let mut list = [json];
+        finish_cameras(&mut list);
+        assert_eq!(list[0].key, r"\\?\usb#vid_046d");
     }
 
     #[test]
@@ -1187,19 +1208,25 @@ mod tests {
             name: "USB Video Device".into(),
             device_path: Some(r"\\?\usb#vid_2".into()),
         };
-        let a = CameraJson::new(&first, 0);
-        let b = CameraJson::new(&second, 1);
-        assert_eq!(a.id, b.id, "the legacy mirror is the same friendly name");
-        assert_ne!(a.key, b.key, "the row key is the device path");
-        assert_eq!(a.source["device_path"], r"\\?\usb#vid_1");
-        assert_eq!(b.source["device_path"], r"\\?\usb#vid_2");
+        let mut list = [CameraJson::from(&first), CameraJson::from(&second)];
+        finish_cameras(&mut list);
+        assert_eq!(list[0].id, list[1].id, "the legacy mirror is the same name");
+        assert_ne!(list[0].key, list[1].key, "the row key is the device path");
+        assert!(list[0].duplicate_name && list[1].duplicate_name);
+        assert_eq!(list[0].index, 0);
+        assert_eq!(list[1].index, 1);
+        assert_eq!(list[0].source["device_path"], r"\\?\usb#vid_1");
+        assert_eq!(list[1].source["device_path"], r"\\?\usb#vid_2");
         // A device with no path still gets a unique key.
         let no_path = CameraInfo {
             id: "Generic".into(),
             name: "Generic".into(),
             device_path: None,
         };
-        assert_eq!(CameraJson::new(&no_path, 3).key, "Generic#3");
+        let mut list = [CameraJson::from(&no_path)];
+        finish_cameras(&mut list);
+        assert_eq!(list[0].key, "index:0");
+        assert!(!list[0].duplicate_name);
     }
 
     #[test]
@@ -1230,13 +1257,16 @@ mod tests {
                 "{} needs_pick disagrees with its default",
                 kind.kind
             );
-            assert_eq!(kind.synthetic, kind.kind == "color" || kind.kind == "test_pattern");
+            assert_eq!(
+                kind.synthetic,
+                kind.kind == "color" || kind.kind == "test_pattern"
+            );
             // A kind that needs a pick must name an address field or a required field.
             if kind.needs_pick {
                 assert!(
-                    kind.fields
-                        .iter()
-                        .any(|field| field.address || field.field_type == "path" || field.field_type == "id"),
+                    kind.fields.iter().any(|field| field.address
+                        || field.field_type == "path"
+                        || field.field_type == "id"),
                     "{} needs a pick but carries no address field",
                     kind.kind
                 );

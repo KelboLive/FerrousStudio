@@ -3279,7 +3279,9 @@ fn capture_probe_and_source_catalog_reach_the_desktop() {
             assert!(!kind["label"].as_str().unwrap().is_empty());
             assert_eq!(kind["default"]["kind"], kind["kind"]);
             assert!(
-                kind["group"].as_str().is_some_and(|group| !group.is_empty()),
+                kind["group"]
+                    .as_str()
+                    .is_some_and(|group| !group.is_empty()),
                 "{} has no group",
                 kind["kind"]
             );

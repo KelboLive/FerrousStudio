@@ -6500,15 +6500,12 @@ fn finish_start(
         }
         Err(e) => {
             let text = e.to_string();
-            // One event per new error text: a device that stays missing is retried every 2 s, and
-            // the UI must not receive that flood. The text is exactly what `ferrous_source_info`
-            // returns, so the row chip and the Properties banner cannot disagree.
-            if entry.error.as_deref() != Some(&text) {
-                log::warn!("source {}: {text}", item.id);
-                let _ = events.try_send(EngineEvent::Error(format!(
-                    "{} (source {})",
-                    text, item.id
-                )));
+            // Only a change of text is reported: the 2 s retry of a missing device must not raise
+            // one event per attempt. The text is `ferrous_source_info`'s, verbatim, so the row chip
+            // and the Properties banner cannot disagree.
+            if entry.error.as_deref() != Some(text.as_str()) {
+                log::warn!("source {}: {e}", item.id);
+                let _ = events.try_send(EngineEvent::Error(text.clone()));
             }
             entry.error = Some(text);
         }
