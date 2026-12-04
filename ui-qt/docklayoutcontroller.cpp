@@ -1297,8 +1297,9 @@ bool DockLayoutController::applyPlanJson(const QString &planJson)
     if (canvas.width() < 240 || canvas.height() < 200)
         canvas = QSize(1400, 760);
 
+    QString rootRep;
     if (builder.error.isEmpty() && plan.hasMain)
-        builder.place(plan.main, KDDockWidgets::Location_OnLeft, nullptr, canvas);
+        rootRep = builder.place(plan.main, KDDockWidgets::Location_OnLeft, nullptr, canvas);
 
     for (const PlanSurface &surface : plan.floating) {
         if (!builder.error.isEmpty())
@@ -1335,6 +1336,25 @@ bool DockLayoutController::applyPlanJson(const QString &planJson)
             ? QRect(canvas.width() - box.width() - 40, 90, box.width(), box.height())
             : surface.rect;
         first->setFloatingGeometry(floatingGeometryInLogicalPixels(points, screen));
+    }
+
+    // Panels the plan left out keep a hidden tab slot in the root group. That
+    // gives View -> panel a real docked place to reopen into (KDDW records a
+    // placeholder, not a group member, so the manifest check is unaffected) and
+    // a valid remembered location instead of a bare floating window.
+    if (!rootRep.isEmpty() && builder.error.isEmpty()) {
+        if (auto *anchor = registry->dockByName(rootRep)) {
+            for (const QString &name : manifest) {
+                if (plan.placement.contains(name))
+                    continue;
+                if (auto *dock = registry->dockByName(name)) {
+                    builder.main->addDockWidget(
+                        dock, KDDockWidgets::Location_OnLeft, anchor,
+                        KDDockWidgets::InitialOption(
+                            KDDockWidgets::InitialVisibilityOption::StartHidden));
+                }
+            }
+        }
     }
 
     for (const QString &id : builder.activeDocks) {

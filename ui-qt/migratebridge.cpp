@@ -1297,9 +1297,7 @@ void MigrateBridge::finishImport()
     // refusal is reported but does not fail the settings/collection import.
     if (m_canApply) {
         applyLayoutPlan(m_fullLayoutPlanJson);
-        if (m_layoutApplyState == QLatin1String("applied"))
-            summary += QLatin1Char(' ') + m_layoutApplyText;
-        else if (!m_layoutApplyText.isEmpty())
+        if (!m_layoutApplyText.isEmpty())
             summary += QLatin1Char(' ') + m_layoutApplyText;
     }
 

@@ -103,6 +103,10 @@ ApplicationWindow {
     property double verifyStartedAt: 0
     property double verifyLastProgress: 0
     property int verifyWaitTicks: 0
+    // A smoke run jumps from the boot prelude to its lane's block exactly once;
+    // without this the jump condition is true on every tick inside the block and
+    // the run re-enters its first case forever.
+    property bool verifyJumped: false
 
     // Stops the evidence run with a machine-readable line and a real exit code, so a script (or
     // an agent) can gate on the process instead of reading the log for booleans. Cases that
@@ -148,8 +152,10 @@ ApplicationWindow {
             root.finishVerify("range")
             return
         }
-        if (root.verifySmoke && root.verifyStep >= root.verifyPreludeEnd) {
+        if (root.verifySmoke && !root.verifyJumped
+                && root.verifyStep >= root.verifyPreludeEnd) {
             if (root.verifyFrom > root.verifyPreludeEnd && root.verifyTo >= root.verifyFrom) {
+                root.verifyJumped = true
                 root.verifyStep = root.verifyFrom
                 return
             }
@@ -160,6 +166,11 @@ ApplicationWindow {
         root.verifyStep += 1
     }
 
+    // --verify classic-layout migration: the dock signature before the apply
+    // (normalised ids/open/floating/rect + tab-group membership) so a refused
+    // or repeated apply can be compared exactly.
+    property string verifyDockSignatureBefore: ""
+    property int verifySceneCountBeforeMigrationRerun: 0
     property string toastText: ""
     property bool toastError: false
     // Developer chrome is behind this flag (C14/C15): the status-bar run-on,
@@ -394,6 +405,51 @@ ApplicationWindow {
         const right = dockLayout.panelWidth("controls")
         if (right > 0 && right < 340)
             dockLayout.resizePanel("preview", 0, 0, right - 340, 0)
+    }
+
+    // A normalised, order-stable view of the live dock state: panel ids with
+    // open/floating and a 32-px-quantised floating rect, plus each tab group's
+    // membership. Used by --verify to prove a refused plan changed nothing and
+    // a repeated apply did not duplicate or reorder anything (KDDW may re-place
+    // a native floating window by a few pixels, so the rect is quantised).
+    function dockSignature() {
+        const report = JSON.parse(dockLayout.panelReport())
+        var panels = []
+        for (var i = 0; i < report.panels.length; ++i) {
+            const p = report.panels[i]
+            var rect = ""
+            if (p.floatingRect !== undefined && p.floatingRect !== null)
+                rect = [Math.round(p.floatingRect.x / 32),
+                        Math.round(p.floatingRect.y / 32),
+                        Math.round(p.floatingRect.width / 32),
+                        Math.round(p.floatingRect.height / 32)].join(",")
+            panels.push(p.name + ":" + p.open + ":" + p.floating + ":" + rect)
+        }
+        var groups = []
+        for (var g = 0; g < report.groups.length; ++g) {
+            if (report.groups[g].docks.length > 0)
+                groups.push(report.groups[g].docks.slice().sort().join(","))
+        }
+        groups.sort()
+        return panels.join("|") + "||" + groups.join("|")
+    }
+
+    function dockGroupOf(name) {
+        const report = JSON.parse(dockLayout.panelReport())
+        for (var i = 0; i < report.panels.length; ++i) {
+            if (report.panels[i].name === name)
+                return report.panels[i].tabGroup.slice().sort().join(",")
+        }
+        return ""
+    }
+
+    function dockPanelState(name) {
+        const report = JSON.parse(dockLayout.panelReport())
+        for (var i = 0; i < report.panels.length; ++i) {
+            if (report.panels[i].name === name)
+                return report.panels[i]
+        }
+        return null
     }
 
     // The engine stores filter parameters as f32 and widens them back to f64 when
@@ -5964,10 +6020,272 @@ ApplicationWindow {
                 }
                 break
             case 311:
-                verifyTimer.stop()
+                break
+            case 312:
+                // ---- classic-layout migration (applied, not just reported) --
+                // Write the layout fixtures beside the migration fixture and
+                // remember the exact dock state the refused plan must preserve.
+                root.verifyWaitTicks = 0
+                console.log("[verify] layout fixtures:",
+                            migrateBridge.writeLayoutFixturesForVerify(
+                                verifyDir + "/layout-fixtures"))
+                console.log("[verify] classic layout plan bytes:",
+                            migrateBridge.validLayoutFixturePlan().length,
+                            "| invalid plan bytes:",
+                            migrateBridge.invalidLayoutFixturePlan().length)
+                root.verifyAssert("classic layout: fixture plan converted",
+                                  migrateBridge.validLayoutFixturePlan().length > 0)
+                root.verifyDockSignatureBefore = root.dockSignature()
+                break
+            case 313:
+                // A plan with an unknown dock id, a one-id tab group that
+                // contradicts the tree and a negative floating size must apply
+                // nothing and leave the previous layout exactly as it was.
+                console.log("[verify] classic layout invalid fixture refused:",
+                            !migrateBridge.applyLayoutPlan(
+                                migrateBridge.invalidLayoutFixturePlan()),
+                            "| state:", migrateBridge.layoutApplyState,
+                            "| reason:", dockLayout.lastError)
+                root.verifyAssert("classic layout: invalid fixture refused",
+                                  migrateBridge.layoutApplyState === "refused")
+                {
+                    // The same three rules one at a time, each derived from the
+                    // valid fixture so only the named defect differs.
+                    const base = JSON.parse(migrateBridge.validLayoutFixturePlan())
+
+                    const unknown = JSON.parse(JSON.stringify(base))
+                    unknown.main.children[0].node.tabs.push("nonsense")
+                    const unknownRefused =
+                        !migrateBridge.applyLayoutPlan(JSON.stringify(unknown))
+                    console.log("[verify] classic layout rule unknown id:",
+                                unknownRefused, "|", dockLayout.lastError)
+
+                    const oneId = JSON.parse(JSON.stringify(base))
+                    oneId.groups.push({ "id": "g99", "tabs": ["stats"] })
+                    const oneIdRefused =
+                        !migrateBridge.applyLayoutPlan(JSON.stringify(oneId))
+                    console.log("[verify] classic layout rule one-id group:",
+                                oneIdRefused, "|", dockLayout.lastError)
+
+                    const negative = JSON.parse(JSON.stringify(base))
+                    negative.floating[0].rect.w = -40
+                    const negativeRefused =
+                        !migrateBridge.applyLayoutPlan(JSON.stringify(negative))
+                    console.log("[verify] classic layout rule negative size:",
+                                negativeRefused, "|", dockLayout.lastError)
+
+                    root.verifyAssert("classic layout: unknown dock id refused", unknownRefused)
+                    root.verifyAssert("classic layout: contradictory one-id group refused",
+                                      oneIdRefused)
+                    root.verifyAssert("classic layout: negative floating size refused",
+                                      negativeRefused)
+                    root.verifyAssert("classic layout: refused plan changed nothing",
+                                      root.dockSignature() === root.verifyDockSignatureBefore)
+                }
+                dockLayout.captureRoot(verifyDir + "/278-classic-layout-invalid-rollback.png")
+                break
+            case 314:
+                // The valid fixture: two columns, Scenes+Sources tabbed on the
+                // left, a vertical split (Preview over Controls/Mixer/Stats) on
+                // the right, Properties floating at 300,200 500x400, Soundboard
+                // closed, Simple mode on.
+                root.verifyWaitTicks = 0
+                console.log("[verify] classic layout fixture apply:",
+                            migrateBridge.applyLayoutPlan(
+                                migrateBridge.validLayoutFixturePlan()),
+                            "| state:", migrateBridge.layoutApplyState)
+                console.log("[verify] classic layout status line:",
+                            migrateBridge.layoutApplyText)
+                console.log("[verify] classic layout report:", dockLayout.lastPlanReport)
+                {
+                    const props = root.dockPanelState("properties")
+                    const group = root.dockGroupOf("controls")
+                    const scenes = root.dockGroupOf("scenes")
+                    const soundboard = root.dockPanelState("soundboard")
+                    const openIds = ["scenes", "sources", "preview", "controls",
+                                     "mixer", "stats", "properties"]
+                    var openOk = true
+                    for (var i = 0; i < openIds.length; ++i) {
+                        const p = root.dockPanelState(openIds[i])
+                        if (p === null || !p.open)
+                            openOk = false
+                    }
+                    var closedOk = true
+                    const closedIds = ["performance", "browser", "soundboard", "tiktok",
+                                       "tiktok-chat", "vst3", "filters", "multiview",
+                                       "vertical", "link"]
+                    for (var c = 0; c < closedIds.length; ++c) {
+                        const p = root.dockPanelState(closedIds[c])
+                        if (p === null || p.open)
+                            closedOk = false
+                    }
+                    const rectOk = props !== null && props.floatingRect !== undefined
+                        && Math.abs(props.floatingRect.x - 300) <= 32
+                        && Math.abs(props.floatingRect.y - 200) <= 32
+                        && Math.abs(props.floatingRect.width - 500) <= 48
+                        && Math.abs(props.floatingRect.height - 400) <= 48
+                    root.verifyAssert("classic layout: open dock ids",
+                                      openOk && JSON.parse(dockLayout.panelReport()).panels.length
+                                      === 17)
+                    root.verifyAssert("classic layout: closed dock ids", closedOk)
+                    root.verifyAssert("classic layout: three-tab group controls/mixer/stats",
+                                      group === "controls,mixer,stats")
+                    root.verifyAssert("classic layout: left column group scenes/sources",
+                                      scenes === "scenes,sources")
+                    root.verifyAssert("classic layout: floating rect within tolerance", rectOk)
+                    root.verifyAssert("classic layout: closed panel stayed closed",
+                                      soundboard !== null && !soundboard.open)
+
+                    // A panel the plan left out keeps a docked reopen anchor:
+                    // View -> Performance must tab it into the root group, not
+                    // pop a bare floating window. Re-apply afterwards so the
+                    // screenshots still show the migrated arrangement.
+                    const reopened = dockLayout.activatePanel("performance")
+                    const perf = root.dockPanelState("performance")
+                    root.verifyAssert("classic layout: closed panel reopens docked",
+                                      reopened && perf !== null && perf.open && !perf.floating)
+                    migrateBridge.applyLayoutPlan(migrateBridge.validLayoutFixturePlan())
+                }
+                break
+            case 315:
+                firstRunDialog.openDialog(false)
+                break
+            case 316:
+                console.log("[verify] classic layout status graphite:",
+                            migrateBridge.layoutApplied,
+                            "|", migrateBridge.layoutApplyText)
+                dockLayout.captureRoot(verifyDir + "/279-classic-layout-status-graphite.png")
+                firstRunDialog.closeDialog()
+                dockLayout.captureRoot(verifyDir + "/280-classic-layout-graphite.png")
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                break
+            case 317:
+                firstRunDialog.openDialog(false)
+                break
+            case 318:
+                dockLayout.captureRoot(verifyDir + "/281-classic-layout-status-glass.png")
+                firstRunDialog.closeDialog()
+                dockLayout.captureRoot(verifyDir + "/282-classic-layout-glass.png")
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 319:
+                firstRunDialog.openDialog(false)
+                break
+            case 320:
+                dockLayout.captureRoot(verifyDir + "/283-classic-layout-status-broadcast.png")
+                firstRunDialog.closeDialog()
+                dockLayout.captureRoot(verifyDir + "/284-classic-layout-broadcast.png")
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                break
+            case 321:
+                // Re-applying the same plan must not duplicate a dock or
+                // reorder a tab: compare the normalised dock signature.
+                {
+                    const before = root.dockSignature()
+                    const first = migrateBridge.applyLayoutPlan(
+                        migrateBridge.validLayoutFixturePlan())
+                    const after = root.dockSignature()
+                    const second = migrateBridge.applyLayoutPlan(
+                        migrateBridge.validLayoutFixturePlan())
+                    const again = root.dockSignature()
+                    console.log("[verify] classic layout idempotent:",
+                                first && second && before === after && after === again)
+                    root.verifyAssert("classic layout: repeated apply is identical",
+                                      first && second && before === after && after === again)
+                    if (before !== after)
+                        console.log("[verify] classic layout signature drift:",
+                                    before, "=>", after)
+                    if (after !== again)
+                        console.log("[verify] classic layout signature drift 2:",
+                                    after, "=>", again)
+                    const props = root.dockPanelState("properties")
+                    console.log("[verify] classic layout floating after repeats:",
+                                props !== null && props.floatingRect !== undefined
+                                    ? JSON.stringify(props.floatingRect) : "none")
+                }
+                break
+            case 322:
+                // Re-run the whole wizard from Settings and import again. The
+                // baseline is *this* profile's plan applied once; the re-run
+                // applies the same document again, so the layout must be
+                // identical afterwards, not a second copy.
+                //
+                // A smoke run starts mid-suite and never ran discovery, so the
+                // plan document may be empty: ask for one and wait on the
+                // worker before taking the baseline.
+                if (migrateBridge.layoutPlanJson() === "") {
+                    if (root.verifyWaitTicks === 0) {
+                        migrateBridge.prepareRerun()
+                        root.verifyWaitTicks = 1
+                    } else {
+                        root.verifyWaitTicks += 1
+                    }
+                    if (migrateBridge.busy && root.verifyWaitTicks < 25) {
+                        root.verifyStep = 321
+                        break
+                    }
+                }
+                root.verifyWaitTicks = 0
+                console.log("[verify] classic layout rerun baseline apply:",
+                            migrateBridge.applyLayoutPlan(migrateBridge.layoutPlanJson()))
+                root.verifyAssert("classic layout: rerun baseline applied",
+                                  migrateBridge.layoutApplied)
+                root.verifyDockSignatureBefore = root.dockSignature()
+                root.verifySceneCountBeforeMigrationRerun = engineBridge.sceneCount
+                settingsDialog.openDialog()
+                settingsDialog.migrateRequested()
+                break
+            case 323:
+                if (migrateBridge.busy && root.verifyWaitTicks < 20) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 322
+                    break
+                }
+                root.verifyWaitTicks = 0
+                migrateBridge.overwriteConfirmed = true
+                console.log("[verify] classic layout rerun import accepted:",
+                            migrateBridge.importNow(),
+                            "| state:", migrateBridge.importState)
+                break
+            case 324:
+                if ((migrateBridge.importState === "converting"
+                        || migrateBridge.importState === "settings"
+                        || migrateBridge.importState === "collection")
+                        && root.verifyWaitTicks < 40) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 323
+                    break
+                }
+                console.log("[verify] classic layout rerun import:",
+                            migrateBridge.importState,
+                            "| layout:", migrateBridge.layoutApplyState,
+                            "| signature unchanged:",
+                            root.dockSignature() === root.verifyDockSignatureBefore,
+                            "| scenes now:", engineBridge.sceneCount,
+                            "(collection replaced; before",
+                            root.verifySceneCountBeforeMigrationRerun + ")")
+                if (root.dockSignature() !== root.verifyDockSignatureBefore)
+                    console.log("[verify] classic layout rerun signature drift:",
+                                root.verifyDockSignatureBefore, "=>",
+                                root.dockSignature())
+                root.verifyAssert("classic layout: wizard re-run kept the layout",
+                                  migrateBridge.importState === "applied"
+                                  && root.dockSignature() === root.verifyDockSignatureBefore)
+                console.log("[verify] classic layout rerun status line:",
+                            migrateBridge.layoutApplyText)
+                firstRunDialog.closeDialog()
+                break
+            case 325:
+                console.log("[verify] verify done (phase 2) | settings:",
+                            settingsDialog.visible,
+                            "| scene transition dialog:", scenesPanel.transitionDialogOpen,
+                            "| layout:", dockLayout.statusText,
+                            "| classic layout applied:", migrateBridge.layoutApplied)
                 console.log("[verify] source editor cases done |",
                             engineBridge.sourceCatalogStatus)
-                Qt.quit()
+                root.finishVerify("end")
                 break
             }
             root.advanceVerify()

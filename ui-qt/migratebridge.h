@@ -28,11 +28,12 @@ class QSettings;
 //     sources, warnings, `blocking[]`, and the secret-free plan document
 //     (`planJson`). No secret value is ever exposed here: the plan redacts them
 //     and this bridge never reads the conversion documents out loud.
-//   * `convertSettings(path)` / `convertCollection(path)` /
+//   * `settingsJson(path)` / `collectionJson(path)` /
 //     `layoutPlan(path)` are the conversions the import uses. The first two
 //     contain secrets (they are the data to apply) and are only ever passed to
-//     the engine; they are never logged or displayed. `layoutPlan()` is
-//     reported only.
+//     the engine; they are never logged or displayed. `layoutPlan()` is the
+//     neutral dock plan (no secrets) and is applied through
+//     DockLayoutController by `applyLayoutPlan()`.
 //   * `importNow()` converts on the worker, applies the settings through
 //     `EngineBridge::applySettingsAsync`, waits for the engine's
 //     `settings_applied` / `settings_failed` event, then applies the collection
@@ -42,9 +43,10 @@ class QSettings;
 //     `migration/*` in the shell's normal QSettings; `--verify` injects an INI
 //     beside the evidence so no operator profile is touched.
 //
-// The dock layout is deliberately **reported but not applied**: the KDDW
-// mapping is not implemented, so the dialog says so and the bridge exposes
-// `layout` as data only.
+// The dock layout is applied after the settings and scene halves land:
+// `applyLayoutPlan()` validates the plan, lets the dock controller snapshot and
+// rebuild the workspace transactionally, and records a status line for the
+// dialog (what was applied, what could not be carried).
 //
 // A missing DLL is not fatal: `available` stays false, `detail` lists the paths
 // tried, and the dialog reports "migration bridge unavailable".

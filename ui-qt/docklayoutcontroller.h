@@ -80,7 +80,7 @@ public:
 
     // Applies a `ferrous.layout.plan/1` document (as emitted by
     // `ferrous_migrate_layout_json` / the classic profile's `ui.layout`) onto
-    // the sixteen KDDW docks. The plan is validated first; the live layout is
+    // the manifest's KDDW docks. The plan is validated first; the live layout is
     // snapshotted before a single dock is touched; the rebuilt layout is
     // verified with the same manifest check restoreFrom() uses; on any
     // mismatch the snapshot is restored (and the startup default if that also
