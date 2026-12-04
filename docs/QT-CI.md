@@ -1,12 +1,12 @@
 # Qt shell CI
 
-`.github/workflows/qt.yml` builds and validates the Qt Quick shell package on a
-Windows runner. It is separate from the shipping `Windows build` workflow: it
-writes only `target/qt-package/`, never `dist/`, `dist-redist/` or `release/`,
+`.github/workflows/qt.yml` builds, tests and validates the Qt Quick shell package
+on a Windows runner. It is separate from the shipping `Windows build` workflow:
+it writes only `target/qt-package/`, never `dist/`, `dist-redist/` or `release/`,
 and it publishes no releases or artifacts outside the Actions run.
 
-The job is a packaging check, not a performance or interaction test. See
-[What this job cannot test](#what-this-job-cannot-test).
+The job is a packaging and shell-verification check, not a performance or
+interaction test. See [What this job cannot test](#what-this-job-cannot-test).
 
 ## Trigger
 
@@ -14,9 +14,15 @@ The workflow runs:
 
 - on `workflow_dispatch`; and
 - on `pull_request` when a changed file matches:
-  `ui-qt/**`, `crates/ferrous-ffi/**`, `Cargo.toml`, `Cargo.lock`,
-  `.cargo/**`, `tools/package-qt.ps1`, `THIRD-PARTY-NOTICES.md`, `LICENSE`,
-  `.github/workflows/qt.yml`, or `vendor/**`.
+  `ui-qt/**`; `crates/ferrous-ffi/**`, `crates/ferrous-tiktok/**`,
+  `crates/ferrous-tiktok-ffi/**`, `crates/ferrous-vst3/**`,
+  `crates/ferrous-vst3-ffi/**`, `crates/ferrous-autotune-ffi/**`,
+  `crates/ferrous-config-ffi/**`, `crates/ferrous-obsimport-ffi/**`,
+  `crates/ferrous-preflight-ffi/**`, `crates/ferrous-diagnostics-ffi/**`,
+  `crates/ferrous-filters-ffi/**`, `crates/ferrous-multiview-ffi/**`;
+  `Cargo.toml`; `Cargo.lock`; `.cargo/**`; `tools/package-qt.ps1`;
+  `THIRD-PARTY-NOTICES.md`; `LICENSE`; `.github/workflows/qt.yml`; or
+  `vendor/**`.
 
 It does not modify or depend on `windows.yml`.
 
@@ -30,11 +36,47 @@ It does not modify or depend on `windows.yml`.
 | KDDockWidgets | `2.5.1`, QtQuick frontend, QML module ON |
 | Rust | `1.100.0`, MSVC toolchain |
 | Build | CMake + Ninja, `Release` |
+| Rust tests | `--profile ci-test` (the workspace's CI-only fast profile) |
 
 Qt is installed with the restricted archive set `qtbase qtdeclarative qtsvg
 d3dcompiler_47 opengl32sw`. `qtdeclarative` supplies QML, Quick, Quick Controls
 2 and Quick Effects; `d3dcompiler_47` is needed by the D3D11 RHI and
 `opengl32sw` keeps a software OpenGL fallback available.
+
+## The staged FFI crates
+
+`tools/package-qt.ps1` is the authority for this list. It asserts every DLL
+below in `target/release`, copies each one into the staging folder, and later
+asserts that the launched staged process loaded it from that folder. The
+workflow builds and tests exactly the same set, in one Cargo invocation each.
+
+| Cargo package | Staged DLL |
+|---|---|
+| `ferrous-ffi` | `ferrous_ffi.dll` |
+| `ferrous-tiktok-ffi` | `ferrous_tiktok_ffi.dll` |
+| `ferrous-vst3-ffi` | `ferrous_vst3_ffi.dll` |
+| `ferrous-autotune-ffi` | `ferrous_autotune_ffi.dll` |
+| `ferrous-config-ffi` | `ferrous_config_ffi.dll` |
+| `ferrous-obsimport-ffi` | `ferrous_obsimport_ffi.dll` |
+| `ferrous-preflight-ffi` | `ferrous_preflight_ffi.dll` |
+| `ferrous-diagnostics-ffi` | `ferrous_diagnostics_ffi.dll` |
+| `ferrous-filters-ffi` | `ferrous_filters_ffi.dll` |
+| `ferrous-multiview-ffi` | `ferrous_multiview_ffi.dll` |
+
+`ui-qt/CMakeLists.txt` includes exactly those ten FFI headers and has a copy
+rule for each staged DLL, so this is the shell's real dependency set, not a
+guess.
+
+Crates that are **not** built or staged here include `ferrous-webdock`,
+`ferrous-hotkeys-ffi`, `ferrous-update-ffi`, `ferrous-chatrules-ffi`,
+`ferrous-remote-dispatch-ffi`, `ferrous-remote-ffi`, `ferrous-vertical-ffi`,
+`ferrous-loudness-ffi`, `ferrous-templates-ffi`,
+`ferrous-streamservices-ffi`, `ferrous-scenecheck-ffi`,
+`ferrous-watchdog-ffi`, `ferrous-migrate-ffi` and `ferrous-automation-ffi`.
+The Qt shell does not include their headers or stage their DLLs. The workflow
+deliberately does not use `cargo build --workspace`: that would compile the
+egui app and bench, adding minutes without covering anything the Qt package
+ships.
 
 ## Job structure
 
@@ -50,33 +92,69 @@ d3dcompiler_47 opengl32sw`. `qtdeclarative` supplies QML, Quick, Quick Controls
    -DKDDockWidgets_TESTS=OFF
    ```
 
-3. **Set up MSVC** and build `cargo build --release --locked -p ferrous-ffi`.
-4. **Configure and build `ui-qt`** with Ninja, pointing
-   `CMAKE_PREFIX_PATH` at Qt and the KDDW install, and
-   `KDDW_QML_IMPORT_DIR` at the KDDW build tree.
-5. **Stage the payload** with `pwsh -File tools/package-qt.ps1 -SkipBuild`
-   into `target/qt-package/`. The script runs `windeployqt`, copies
-   `ferrous_ffi.dll`, `kddockwidgets-qt62.dll`, `com/kdab/dockwidgets`, the
-   licence texts and `THIRD-PARTY-NOTICES.md`, then zips the folder.
-6. **`qt-deploy-check`** validates the staged tree (see below).
-7. **Optional smoke launch** retries the staged executable only when the
-   package script's own 6 s launch failed after a complete staging. It sets
-   `QT_QUICK_BACKEND=software` and `QT_OPENGL=software`, waits 5 s and passes if
-   the process stays alive. If the runner has no GPU and the log contains a
-   graphics/D3D/QRhi error, the step warns and skips instead of failing. Any
-   other early exit fails the job.
-8. **Upload artifacts** from `target/qt-package/`.
+3. **Set up MSVC**, Rust `1.100.0` and the `Swatinem/rust-cache` entry keyed
+   `qt-shell`.
+4. **Build every staged FFI crate** in one invocation:
+
+   ```bat
+   cargo build --release --locked -p ferrous-ffi -p ferrous-tiktok-ffi ^
+     -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi ^
+     -p ferrous-obsimport-ffi -p ferrous-preflight-ffi ^
+     -p ferrous-diagnostics-ffi -p ferrous-filters-ffi -p ferrous-multiview-ffi
+   ```
+
+   The step then asserts that all ten DLLs exist in `target/release`.
+5. **Test every staged FFI crate** with the same package list and
+   `cargo test --locked --profile ci-test`. This runs the unit, integration,
+   header and doc tests, so a broken schema, validator or FFI header fails CI
+   before the Qt build and packaging run.
+6. **Fetch the WebView2 SDK** (`qt-webview-spike/download-sdk.ps1`) if the
+   cached `qt-webview-spike/sdk` tree is absent. That tree is gitignored, but
+   `ui-qt/CMakeLists.txt` needs its `include/WebView2.h` and
+   `x64/WebView2Loader.dll`; the packaging script stages the loader.
+7. **Configure and build `ui-qt`** with Ninja, pointing `CMAKE_PREFIX_PATH` at
+   Qt and the KDDW install, and `KDDW_QML_IMPORT_DIR` at the KDDW build tree.
+8. **Fetch Qt licence texts** (LGPL-3.0 and GPL-3.0) and pass their directory to
+   the packaging script.
+9. **Stage the payload** with `pwsh -File tools/package-qt.ps1 -SkipBuild`
+   into `target/qt-package/`. The script runs `windeployqt`, copies the ten FFI
+   DLLs, `WebView2Loader.dll`, `kddockwidgets-qt62.dll`,
+   `com/kdab/dockwidgets`, the licence texts and `THIRD-PARTY-NOTICES.md`, then
+   launches the staged exe and zips the folder. If the script's built-in 6 s
+   launch fails after a complete payload (a GPU-less runner), the workflow
+   records `PACKAGE_LAUNCH_FAILED=1` instead of failing, but only after
+   re-checking the complete staging list.
+10. **`qt-deploy-check`** validates the staged tree (see below).
+11. **`--verify`** runs the staged shell from a disposable profile and asserts
+    the full scripted evidence sequence completed (see below).
+12. **`--verify-restore`** runs a fresh staged process against the fixture that
+    `--verify` saved, and asserts the layout came back.
+13. **Ensure portable zip** creates a CI zip if the package script failed
+    before its own zip step.
+14. **Optional smoke launch** retries the staged executable only when the
+    package script's own launch failed after a complete staging. It sets
+    `QT_QUICK_BACKEND=software` and `QT_OPENGL=software`, waits 5 s and passes
+    if the process stays alive. If the runner has no GPU and the log contains a
+    graphics/D3D/QRhi error, the step warns and skips instead of failing. Any
+    other early exit fails the job.
+15. **Upload artifacts** (see below).
 
 ## What `qt-deploy-check` asserts
 
 The staged folder must contain, non-empty:
 
 - `ferrous_qt.exe`
-- `ferrous_ffi.dll`
+- all ten staged FFI DLLs: `ferrous_ffi.dll`, `ferrous_tiktok_ffi.dll`,
+  `ferrous_vst3_ffi.dll`, `ferrous_autotune_ffi.dll`,
+  `ferrous_config_ffi.dll`, `ferrous_obsimport_ffi.dll`,
+  `ferrous_preflight_ffi.dll`, `ferrous_diagnostics_ffi.dll`,
+  `ferrous_filters_ffi.dll`, `ferrous_multiview_ffi.dll`
+- `WebView2Loader.dll` (a load-time import of `ferrous_qt.exe`)
 - `kddockwidgets-qt62.dll`
-- `com/kdab/dockwidgets/qmldir` and the QML plugin DLL
+- `com/kdab/dockwidgets/qmldir`, `kddockwidgetsplugin.dll` and
+  `kddockwidgets.qmltypes`
 - `Qt6Core.dll`, `Qt6Quick.dll`, `Qt6QuickEffects.dll`
-- `qml/QtQuick/Effects/qmldir`
+- `qml/QtQuick/Effects/qmldir` and `qml/QtQuick/Dialogs/qmldir`
 - `platforms/qwindows.dll`
 - `licenses/` with `Qt-LGPL-3.0.txt`, `Qt-GPL-3.0.txt` and
   `KDDockWidgets-LICENSE.txt`
@@ -87,51 +165,129 @@ Virtual Keyboard, Quick Timeline or Lottie (DLLs or their `qml/` module
 directories). The shell is shipped under LGPL-3.0, so those modules must not
 enter the payload.
 
+## What `--verify` and `--verify-restore` validate
+
+Both steps run the **staged** executable, not the build-tree copy, with
+`QT_ASSUME_STDERR_HAS_CONSOLE=1` and `QML_IMPORT_TRACE=1`. `APPDATA`,
+`LOCALAPPDATA`, `TEMP` and `TMP` point into `target/qt-package/verify/`, so the
+run never reads or writes the runner's profile or an existing dock layout.
+Screenshots, QML logs and fixtures go to `target/qt-package/verify/shell/`.
+
+`--verify` drives the scripted evidence sequence: the default KDDW layout, a
+tab group and a floating group, collection CRUD through the FFI, the browser
+dock, soundboard, TikTok LIVE and chat, VST3 scan/load/state, Controls/Mixer,
+Settings, OBS import, pre-flight, diagnostics, filters and multiview. It saves
+`ferrous-dock-layout.json`, `soundboard-pads.json`, `tiktok.json`,
+`vst3-state.json` and `collection.json` beside the screenshots. The step passes
+only when the process exits 0, the log contains `[verify] verify done`, and at
+least ten screenshots were written.
+
+`--verify-restore` is a fresh process in the same directory. It loads the saved
+envelope and reopens the docks that the fixture stores as closed, then logs the
+restored layout. The step passes only when the process exits 0 and the log
+contains `[verify-restore] status: restored layout` and
+`[verify-restore] open:`.
+
+On a runner with only `Microsoft Basic Display`/`Basic Render`/`Remote
+Display` (no hardware GPU), `--verify` may not finish the rendering sequence.
+In that case the step records a warning and continues without setting
+`VERIFY_OK`, so `--verify-restore` is skipped; the full log and any screenshots
+are still uploaded. A missing DLL, missing QML module or Qt platform-plugin
+failure is **not** excused by the GPU check and fails the job. A timeout is
+treated the same way as a graphics failure on a GPU-less runner, and as a
+failure on a runner with a real GPU.
+
+The exact case list and per-case evidence are documented in
+[`ui-qt/README.md`](../ui-qt/README.md).
+
 ## Artifacts
 
-The workflow uploads the `ferrous-qt-package-win64` artifact with:
+Every run uploads `ferrous-qt-package-win64` with:
 
 - `target/qt-package/*.zip` (the portable package; a CI zip is created if the
   package script failed before its own zip step)
-- `target/qt-package/verify/` (the package script's launch evidence)
+- `target/qt-package/verify/` (the package script's launch evidence, plus the
+  `shell/` screenshots and verify/restore logs)
 - `target/qt-package/windeployqt.log`
 - `target/qt-package/package.log`
 - `target/qt-package/ci-smoke-*.log` when the fallback smoke launch ran
 
-Artifacts are kept for 7 days. The job has `contents: read` permission and does
-not sign, attest or publish anything.
+When the job fails, a second `ferrous-qt-verify-evidence` artifact uploads the
+same `verify/` folder and the packaging logs, so the verify screenshots and
+stdout/stderr are easy to find. Both artifacts are kept for 7 days. The job has
+`contents: read` permission and does not sign, attest or publish anything.
 
-## Expected runtime
+## Caches and expected runtime
 
-With warm caches the job is usually about **6–10 minutes**. A cold run is
-typically **12–18 minutes**, dominated by the Rust release build; the restricted
-Qt download is under a minute and KDDW is a small QtQuick-only build. The job
-timeout is 30 minutes.
+| Cache | Key | Contents |
+|---|---|---|
+| Qt | `qt-<os>-6.8.3-win64_msvc2022_64-aqt-3.3.0-v1` | `C:\qt-ci` |
+| KDDockWidgets | `kddw-<os>-2.5.1-qt6.8.3-win64_msvc2022_64-v1` | source, build and install trees |
+| WebView2 SDK | `webview2-sdk-1.0.4370.26-v1` | `qt-webview-spike/sdk` |
+| Cargo | `qt-shell` (`Swatinem/rust-cache`) | registry plus `target/release` and `target/ci-test` |
 
-Caches are keyed by Qt version/architecture/aqt version and by KDDW
-version/Qt version. If you change the build flags or pinned versions, bump the
-`-v1` suffix on the corresponding cache key in the workflow. Run the workflow
-once via **Actions → Qt shell packaging → Run workflow** to seed the caches when
-there is no matching cache from the base branch.
+`cache-workspace-crates: true` keeps unchanged workspace crates from
+recompiling. Same-repository PRs may save their own cache; forks only restore,
+so a fork cannot evict the trusted cache. `ui-qt/build` is not cached and is
+rebuilt every run.
+
+With warm caches the job is usually about **12–20 minutes**:
+
+- Rust release build of the ten staged crates: 2–4 minutes (incremental);
+- `ci-test` suites: 3–5 minutes (the `ferrous-ffi` engine-lifecycle suite alone
+  is about 2 minutes locally; 377 tests passed on the development machine);
+- `ui-qt` build: 2–3 minutes;
+- WebView2 SDK restore: seconds when cached, under a minute when fetched;
+- stage + `windeployqt`: 1–2 minutes;
+- `--verify`: 3–6 minutes (157 s locally for 78 screenshots on a machine that
+  predates the current multiview cases);
+- `--verify-restore`: about 1 minute.
+
+A cold run is typically **25–40 minutes**, dominated by the release build and
+the `ci-test` dependency build. The job timeout is 60 minutes, a guard rather
+than an expectation. If you change the pinned Qt/KDDW/WebView2 versions, bump
+the `-v1` suffix on the corresponding cache key. If you change the cargo flags
+or test profile, bump the cargo cache key so a stale profile cannot occupy it.
 
 ## What this job cannot test
 
-- **GPU behaviour.** GitHub-hosted Windows runners have no hardware GPU. The
-  job can prove the package stages and the process starts (possibly on WARP or
-  the software path); it cannot validate D3D11 hardware selection, the D3D12
-  engine shared-texture ring, or 60 fps cadence.
-- **Docking interaction.** Dragging, tab reordering, floating native windows
-  and redocking are manual/KDDW behaviours. The job only checks that the KDDW
-  runtime and QML module are present and that the QML import resolves at
-  startup.
-- **Visual output.** No screenshots or pixel comparisons are produced.
-- **Installer and signing.** Inno Setup, code signing, SmartScreen and the final
-  `dist/` integration are separate release steps.
-- **A full engine run.** `ferrous-ffi` is built, but a GPU-less launch may not
-  produce engine frames. The shell's engine chip may show `engine: not built`
-  or a start failure without failing packaging.
+- **GPU behaviour and performance.** GitHub-hosted Windows runners have no
+  hardware GPU. The job can prove the package stages and the process starts
+  (possibly on WARP or the software path); it cannot validate D3D11 hardware
+  selection, the D3D12 engine shared-texture ring, 60 fps cadence, GPU memory
+  or the `render_bench`/`gpu-probe` budgets. `docs/GPU-BUDGET.md` still requires
+  a measured before/after on real hardware.
+- **Hardware capture.** WGC/DXGI capture, encoders (NVENC), audio devices,
+  real VST3 plugins and live TikTok connections are not available on the
+  runner. `--verify` uses fixtures and offline paths; a missing plugin is a
+  warning, not a package failure.
+- **Pointer interaction.** Dragging, tab reordering, side bars and floating
+  native windows are manual/KDDW behaviours. `--verify` opens, floats, tabs and
+  restores docks programmatically; it does not drag them.
+- **Visual parity.** Screenshots are evidence, not a pixel comparison. No
+  SSIM/VMAF gate runs here.
+- **A full engine run.** `ferrous_ffi.dll` is built and loaded, but a GPU-less
+  launch may not produce engine frames or start an encoder. The shell's engine
+  chip may show `engine: not built` or a start failure without failing
+  packaging.
+- **The installer and signing.** Inno Setup, code signing, SmartScreen and the
+  final `dist/` integration are separate release steps.
 - **The shipping installer path.** The workflow never writes or tests
   `dist/`, `dist-redist/` or `release/`.
+- **The other FFI crates.** `ferrous-webdock`, `ferrous-hotkeys-ffi`,
+  `ferrous-update-ffi`, `ferrous-chatrules-ffi`, `ferrous-remote-dispatch-ffi`
+  and the rest of the list above are not linked by the Qt shell and are not
+  staged, so this job neither builds nor tests them. Their own coverage comes
+  from `Windows build`.
+- **Browser home assets and the test VST3 bundle in the package.**
+  `tools/package-qt.ps1` stages the executable, the ten FFI DLLs,
+  `WebView2Loader.dll`, the KDDW runtime/QML module, licences and notices, but
+  not the CMake-staged `web/browser-home.html` or
+  `vst3-plugins/FerrousTestGain.vst3`. The packaged Browser dock therefore falls
+  back to `https://example.com/` when the home page is absent, and `--verify`
+  logs the missing test plugin and continues. That is a packaging-script gap
+  rather than a CI assertion; fix it in `tools/package-qt.ps1` when the
+  Browser/dock packaging task owns it.
 
 ## Local equivalent
 
@@ -140,15 +296,35 @@ The workflow mirrors [the packaging guide](QT-PACKAGING.md) and
 and KDDW prefixes:
 
 ```powershell
-cargo build --release -p ferrous-ffi
+# 1. Build the ten staged DLLs exactly as CI does (one invocation).
+cargo build --release --locked `
+  -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi `
+  -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi `
+  -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi `
+  -p ferrous-filters-ffi -p ferrous-multiview-ffi
+
+# 2. Run the same portable suites.
+cargo test --locked --profile ci-test `
+  -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi `
+  -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi `
+  -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi `
+  -p ferrous-filters-ffi -p ferrous-multiview-ffi
+
+# 3. Build and stage (or add -SkipBuild to reuse ui-qt/build).
 pwsh -File tools/package-qt.ps1 `
   -QtPrefix D:\Qt\6.8.3\msvc2022_64 `
   -KddwInstallPrefix D:\build\kddw-install `
   -KddwBuildPrefix D:\build\kddw `
   -KddwSourceDir D:\KDDockWidgets
+
+# 4. Run the same evidence commands the CI steps use.
+$staging = 'target/qt-package/FerrousStudio-Qt'
+& "$staging\ferrous_qt.exe" --verify --verify-dir target/qt-package/verify/shell
+& "$staging\ferrous_qt.exe" --verify-restore --verify-dir target/qt-package/verify/shell
 ```
 
-Use `-SkipBuild` to reuse an existing `ui-qt/build`. The CI-only
-`qt-deploy-check` assertions are the list in
+The CI-only `qt-deploy-check` assertions are the list in
 [What `qt-deploy-check` asserts](#what-qt-deploy-check-asserts); they run in the
-workflow rather than in the local packaging script.
+workflow rather than in the local packaging script. The packaged launch needs a
+GPU/desktop; on a headless machine the script's own launch check and `--verify`
+may not complete even though staging is correct.

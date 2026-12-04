@@ -10,7 +10,20 @@ on:
   pull_request:
     paths:
       - "ui-qt/**"
+      # Every FFI crate that tools/package-qt.ps1 stages and asserts. Keep this
+      # list in step with the cargo build below and docs/QT-CI.md.
       - "crates/ferrous-ffi/**"
+      - "crates/ferrous-tiktok/**"
+      - "crates/ferrous-tiktok-ffi/**"
+      - "crates/ferrous-vst3/**"
+      - "crates/ferrous-vst3-ffi/**"
+      - "crates/ferrous-autotune-ffi/**"
+      - "crates/ferrous-config-ffi/**"
+      - "crates/ferrous-obsimport-ffi/**"
+      - "crates/ferrous-preflight-ffi/**"
+      - "crates/ferrous-diagnostics-ffi/**"
+      - "crates/ferrous-filters-ffi/**"
+      - "crates/ferrous-multiview-ffi/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -46,7 +59,10 @@ jobs:
     # Same image family as "Windows build". Qt is pinned to 6.8.3 even though
     # the image (and its MSVC toolset) can move underneath it.
     runs-on: windows-latest
-    timeout-minutes: 30
+    # 60 min is a guard, not the expected duration: a cold cargo build of the
+    # staged crates + the ci-test suites + the Qt build + the packaged
+    # --verify/--verify-restore runs can reach ~40 min on a 2-core runner.
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,12 +172,111 @@ jobs:
         with:
           key: qt-shell
           cache-workspace-crates: true
+          # Cargo's registry and both profiles are kept: target/release holds
+          # the staged DLLs and target/ci-test holds the test harnesses.
           # Same-repo PRs may save their own cache. Forks only restore, so a
           # fork cannot evict the trusted cache.
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
-      - name: Build ferrous-ffi
-        run: cargo build --release --locked -p ferrous-ffi
+      - name: Build every staged FFI crate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # This is the authoritative list from tools/package-qt.ps1: the
+          # script asserts all ten DLLs before it stages anything. One cargo
+          # invocation shares the dependency build; no --workspace, because
+          # the egui app and bench add minutes without covering the Qt shell.
+          cargo build --release --locked `
+            -p ferrous-ffi `
+            -p ferrous-tiktok-ffi `
+            -p ferrous-vst3-ffi `
+            -p ferrous-autotune-ffi `
+            -p ferrous-config-ffi `
+            -p ferrous-obsimport-ffi `
+            -p ferrous-preflight-ffi `
+            -p ferrous-diagnostics-ffi `
+            -p ferrous-filters-ffi `
+            -p ferrous-multiview-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $expected = @(
+            'ferrous_ffi.dll',
+            'ferrous_tiktok_ffi.dll',
+            'ferrous_vst3_ffi.dll',
+            'ferrous_autotune_ffi.dll',
+            'ferrous_config_ffi.dll',
+            'ferrous_obsimport_ffi.dll',
+            'ferrous_preflight_ffi.dll',
+            'ferrous_diagnostics_ffi.dll',
+            'ferrous_filters_ffi.dll',
+            'ferrous_multiview_ffi.dll'
+          )
+          $missing = @($expected | Where-Object {
+            -not (Test-Path -LiteralPath (Join-Path 'target/release' $_))
+          })
+          if ($missing.Count -gt 0) {
+            throw "cargo build succeeded but staged DLLs are missing: $($missing -join ', ')"
+          }
+          Write-Host "Staged FFI DLLs built: $($expected -join ', ')"
+
+      - name: Test every staged FFI crate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # Same packages as the build. The ci-test profile compiles the
+          # dependency graph quickly; a broken schema, validator or header
+          # test fails here before the Qt build and packaging run.
+          cargo test --locked --profile ci-test `
+            -p ferrous-ffi `
+            -p ferrous-tiktok-ffi `
+            -p ferrous-vst3-ffi `
+            -p ferrous-autotune-ffi `
+            -p ferrous-config-ffi `
+            -p ferrous-obsimport-ffi `
+            -p ferrous-preflight-ffi `
+            -p ferrous-diagnostics-ffi `
+            -p ferrous-filters-ffi `
+            -p ferrous-multiview-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Cache WebView2 SDK
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          # qt-webview-spike/sdk is gitignored; ui-qt's CMakeLists fails
+          # without include/WebView2.h and x64/WebView2Loader.dll. Keep the key
+          # in step with WEBVIEW2_VERSION in qt-webview-spike/download-sdk.ps1.
+          path: qt-webview-spike/sdk
+          key: webview2-sdk-1.0.4370.26-v1
+
+      - name: Fetch WebView2 SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $header = 'qt-webview-spike/sdk/build/native/include/WebView2.h'
+          $loader = 'qt-webview-spike/sdk/build/native/x64/WebView2Loader.dll'
+          if ((Test-Path -LiteralPath $header) -and (Test-Path -LiteralPath $loader)) {
+            Write-Host 'WebView2 SDK restored from cache.'
+            exit 0
+          }
+
+          # download-sdk.ps1 is idempotent; retry the NuGet fetch so a
+          # transient CDN error does not fail the whole job.
+          for ($attempt = 1; ; $attempt++) {
+            try {
+              & pwsh -NoProfile -File qt-webview-spike/download-sdk.ps1
+              if ($LASTEXITCODE -ne 0) { throw "download-sdk.ps1 exited $LASTEXITCODE" }
+              break
+            } catch {
+              if ($attempt -ge 4) { throw }
+              Write-Warning "WebView2 SDK download failed (attempt $attempt): $_; retrying"
+              Start-Sleep -Seconds (3 * $attempt)
+            }
+          }
+
+          if (-not (Test-Path -LiteralPath $header)) { throw "WebView2 SDK header is missing: $header" }
+          if (-not (Test-Path -LiteralPath $loader)) { throw "WebView2 SDK loader is missing: $loader" }
 
       - name: Configure and build ui-qt
         shell: pwsh
@@ -246,6 +361,16 @@ jobs:
           $required = @(
             'ferrous_qt.exe',
             'ferrous_ffi.dll',
+            'ferrous_tiktok_ffi.dll',
+            'ferrous_vst3_ffi.dll',
+            'ferrous_autotune_ffi.dll',
+            'ferrous_config_ffi.dll',
+            'ferrous_obsimport_ffi.dll',
+            'ferrous_preflight_ffi.dll',
+            'ferrous_diagnostics_ffi.dll',
+            'ferrous_filters_ffi.dll',
+            'ferrous_multiview_ffi.dll',
+            'WebView2Loader.dll',
             'kddockwidgets-qt62.dll',
             'com\kdab\dockwidgets\qmldir',
             'Qt6Quick.dll',
@@ -278,14 +403,26 @@ jobs:
           $required = @(
             'ferrous_qt.exe',
             'ferrous_ffi.dll',
+            'ferrous_tiktok_ffi.dll',
+            'ferrous_vst3_ffi.dll',
+            'ferrous_autotune_ffi.dll',
+            'ferrous_config_ffi.dll',
+            'ferrous_obsimport_ffi.dll',
+            'ferrous_preflight_ffi.dll',
+            'ferrous_diagnostics_ffi.dll',
+            'ferrous_filters_ffi.dll',
+            'ferrous_multiview_ffi.dll',
+            'WebView2Loader.dll',
             'kddockwidgets-qt62.dll',
             'com\kdab\dockwidgets\qmldir',
             'com\kdab\dockwidgets\kddockwidgetsplugin.dll',
+            'com\kdab\dockwidgets\kddockwidgets.qmltypes',
             'Qt6Core.dll',
             'Qt6Quick.dll',
             'Qt6QuickEffects.dll',
             'qml\QtQuick\Effects',
             'qml\QtQuick\Effects\qmldir',
+            'qml\QtQuick\Dialogs\qmldir',
             'platforms\qwindows.dll',
             'licenses',
             'licenses\Qt-LGPL-3.0.txt',
@@ -337,6 +474,176 @@ jobs:
           }
 
           Write-Host "qt-deploy-check passed: all required files present; no GPL-only Qt modules staged."
+
+      - name: Verify the staged shell (--verify)
+        id: verify
+        shell: pwsh
+        env:
+          QT_ASSUME_STDERR_HAS_CONSOLE: "1"
+          QML_IMPORT_TRACE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $staging = Join-Path $PWD 'target/qt-package/FerrousStudio-Qt'
+          $exe = Join-Path $staging 'ferrous_qt.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Missing staged executable: $exe" }
+
+          $evidence = Join-Path $PWD 'target/qt-package/verify/shell'
+          $profile = Join-Path $PWD 'target/qt-package/verify/profile'
+          $temp = Join-Path $PWD 'target/qt-package/verify/temp'
+          New-Item -ItemType Directory -Force -Path $evidence, $profile, $temp | Out-Null
+
+          # Disposable profile: --verify must never read the runner's real
+          # %APPDATA%/%LOCALAPPDATA% or an existing dock layout.
+          $env:APPDATA = Join-Path $profile 'AppData\Roaming'
+          $env:LOCALAPPDATA = Join-Path $profile 'AppData\Local'
+          $env:TEMP = $temp
+          $env:TMP = $temp
+          New-Item -ItemType Directory -Force -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
+          foreach ($name in @(
+            'KDDW_QML_IMPORT', 'FERROUS_FFI_DLL', 'FERRROUS_FFI_DLL',
+            'FERROUS_TIKTOK_DLL', 'FERROUS_VST3_DLL', 'FERROUS_VST3_PATHS',
+            'FERROUS_AUTOTUNE_DLL', 'FERROUS_CONFIG_DLL', 'FERROUS_CONFIG_DIR',
+            'FERROUS_OBSIMPORT_DLL', 'FERROUS_PREFLIGHT_DLL',
+            'FERROUS_DIAGNOSTICS_DLL', 'FERROUS_FILTERS_DLL',
+            'FERROUS_MULTIVIEW_DLL', 'QML_IMPORT_PATH', 'QML2_IMPORT_PATH'
+          )) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+          }
+
+          function ConvertTo-NativeArgument {
+            param([string]$Value)
+            if ($Value -match '[\s"]') { return '"' + ($Value -replace '"', '\"') + '"' }
+            return $Value
+          }
+
+          $outLog = Join-Path $evidence 'verify-stdout.log'
+          $errLog = Join-Path $evidence 'verify-stderr.log'
+          Remove-Item -LiteralPath $outLog, $errLog -Force -ErrorAction SilentlyContinue
+          $argLine = @(
+            '--verify',
+            '--verify-dir', (ConvertTo-NativeArgument $evidence)
+          ) -join ' '
+
+          $process = Start-Process -FilePath $exe -ArgumentList $argLine `
+            -WorkingDirectory $staging `
+            -RedirectStandardOutput $outLog `
+            -RedirectStandardError $errLog `
+            -PassThru
+
+          if (-not $process.WaitForExit(900000)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            Wait-Process -Id $process.Id -Timeout 10 -ErrorAction SilentlyContinue
+            $timedOut = $true
+          } else {
+            $timedOut = $false
+          }
+
+          $exitCode = if ($timedOut) { -1 } else { $process.ExitCode }
+          $stderr = if (Test-Path -LiteralPath $errLog) { Get-Content -LiteralPath $errLog -Raw } else { '' }
+          $shots = @(Get-ChildItem -LiteralPath $evidence -Filter '*.png' -File -ErrorAction SilentlyContinue)
+          $done = $stderr -match '\[verify\] verify done'
+
+          if (-not $timedOut -and $exitCode -eq 0 -and $done -and $shots.Count -ge 10) {
+            Write-Host "verify passed: exit 0, 'verify done', $($shots.Count) screenshots in $evidence"
+            "VERIFY_OK=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            exit 0
+          }
+
+          # A missing DLL/QML module must fail even on a GPU-less runner. A
+          # graphics failure or timeout on a runner with only Basic Display/
+          # Remote Display is a runner limitation, not a package defect, so it
+          # is recorded and skipped (same policy as the optional smoke launch).
+          $fatal = $stderr -match '(?i)(failed to load FerrousShell/Main|module "[^"]+" is not installed|could not load the Qt platform plugin|cannot load library|\.dll (?:was )?not found|procedure entry point)'
+          $adapters = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Name)
+          $gpuLess = ($adapters.Count -eq 0) -or (($adapters -join '; ') -match 'Basic Display|Basic Render|Remote Display|Hyper-V|VMware|VirtualBox|QEMU|Standard VGA')
+
+          if (-not $fatal -and $gpuLess) {
+            Write-Warning "--verify could not complete on this GPU-less runner (exit $exitCode, timedOut=$timedOut, done=$done, screenshots=$($shots.Count)); packaging continues. Evidence: $errLog"
+            exit 0
+          }
+
+          if ($timedOut) {
+            throw "--verify did not finish within 15 minutes; see $errLog"
+          }
+          $tail = ($stderr -split "`n" | Select-Object -Last 25) -join "`n"
+          throw "--verify failed (exit $exitCode, done=$done, screenshots=$($shots.Count)). Stderr tail:`n$tail"
+
+      - name: Verify the staged shell layout restore (--verify-restore)
+        if: env.VERIFY_OK == '1'
+        shell: pwsh
+        env:
+          QT_ASSUME_STDERR_HAS_CONSOLE: "1"
+          QML_IMPORT_TRACE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $staging = Join-Path $PWD 'target/qt-package/FerrousStudio-Qt'
+          $exe = Join-Path $staging 'ferrous_qt.exe'
+          $evidence = Join-Path $PWD 'target/qt-package/verify/shell'
+          $layout = Join-Path $evidence 'ferrous-dock-layout.json'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Missing staged executable: $exe" }
+          if (-not (Test-Path -LiteralPath $layout)) {
+            throw "--verify did not leave the layout fixture: $layout"
+          }
+
+          # Reuse the same verify directory: the fresh restore process reads the
+          # envelope, soundboard pads, tiktok.json and vst3-state.json that
+          # --verify wrote there.
+          $profile = Join-Path $PWD 'target/qt-package/verify/profile'
+          $temp = Join-Path $PWD 'target/qt-package/verify/temp'
+          $env:APPDATA = Join-Path $profile 'AppData\Roaming'
+          $env:LOCALAPPDATA = Join-Path $profile 'AppData\Local'
+          $env:TEMP = $temp
+          $env:TMP = $temp
+
+          function ConvertTo-NativeArgument {
+            param([string]$Value)
+            if ($Value -match '[\s"]') { return '"' + ($Value -replace '"', '\"') + '"' }
+            return $Value
+          }
+
+          $outLog = Join-Path $evidence 'restore-stdout.log'
+          $errLog = Join-Path $evidence 'restore-stderr.log'
+          Remove-Item -LiteralPath $outLog, $errLog -Force -ErrorAction SilentlyContinue
+          $argLine = @(
+            '--verify-restore',
+            '--verify-dir', (ConvertTo-NativeArgument $evidence)
+          ) -join ' '
+
+          $process = Start-Process -FilePath $exe -ArgumentList $argLine `
+            -WorkingDirectory $staging `
+            -RedirectStandardOutput $outLog `
+            -RedirectStandardError $errLog `
+            -PassThru
+
+          if (-not $process.WaitForExit(300000)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            Wait-Process -Id $process.Id -Timeout 10 -ErrorAction SilentlyContinue
+            throw "--verify-restore did not finish within 5 minutes; see $errLog"
+          }
+
+          $exitCode = $process.ExitCode
+          $stderr = if (Test-Path -LiteralPath $errLog) { Get-Content -LiteralPath $errLog -Raw } else { '' }
+          $restored = ($stderr -match '\[verify-restore\] status: restored layout') -and
+                      ($stderr -match '\[verify-restore\] open:')
+
+          if ($exitCode -eq 0 -and $restored) {
+            Write-Host "verify-restore passed: exit 0, restored layout reported in $errLog"
+            exit 0
+          }
+
+          $fatal = $stderr -match '(?i)(failed to load FerrousShell/Main|module "[^"]+" is not installed|could not load the Qt platform plugin|cannot load library|\.dll (?:was )?not found|procedure entry point)'
+          $adapters = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Name)
+          $gpuLess = ($adapters.Count -eq 0) -or (($adapters -join '; ') -match 'Basic Display|Basic Render|Remote Display|Hyper-V|VMware|VirtualBox|QEMU|Standard VGA')
+
+          if (-not $fatal -and $gpuLess) {
+            Write-Warning "--verify-restore could not complete on this GPU-less runner (exit $exitCode); packaging continues. Evidence: $errLog"
+            exit 0
+          }
+
+          $tail = ($stderr -split "`n" | Select-Object -Last 25) -join "`n"
+          throw "--verify-restore failed (exit $exitCode, restored=$restored). Stderr tail:`n$tail"
 
       - name: Ensure portable zip
         shell: pwsh
@@ -431,6 +738,23 @@ jobs:
             target/qt-package/verify/
             target/qt-package/windeployqt.log
             target/qt-package/package.log
+            target/qt-package/ci-smoke-*.log
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload verify evidence on failure
+        # The package artifact above is uploaded on every run. This second,
+        # failure-only artifact keeps the --verify logs and screenshots easy to
+        # find when the shell or the staging step failed.
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ferrous-qt-verify-evidence
+          path: |
+            target/qt-package/verify/
+            target/qt-package/package.log
+            target/qt-package/windeployqt.log
             target/qt-package/ci-smoke-*.log
           if-no-files-found: warn
           compression-level: 0
