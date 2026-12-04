@@ -9,12 +9,23 @@
 #   pwsh -File tools/pipeline-budget.ps1 -Seconds 20 -Scenes light,heavy
 #   pwsh -File tools/pipeline-budget.ps1 -Csv .\pipeline-rows.csv
 #   pwsh -File tools/pipeline-budget.ps1 -Exe target\release\examples\render_bench.exe
+#   pwsh -File tools/pipeline-budget.ps1 -DryRun -Scenes light
 #   pwsh -File tools/pipeline-budget.ps1 -Update
+#   pwsh -File tools/pipeline-budget.ps1 -Help
+#
+# Scenes: light, heavy, 4k, static, filters, encode (render_bench's full set).
+#
+# A baseline scene may be marked "pending": true while it has no measured row.
+# The gate refuses to compare a requested scene that is pending or absent and
+# prints the exact -Update command needed to record it. A baseline also records
+# the scene list it measured; comparing an unrecorded scene is refused, while a
+# deliberate subset (-Scenes light) is still allowed.
 #
 # Exit codes:
-#   0  clean (or baseline updated)
+#   0  clean (or baseline updated, or -DryRun/-Help succeeded)
 #   2  regression against the baseline
-#   1  tool/configuration error (bench failed, baseline missing/corrupt, wrong GPU)
+#   1  tool/configuration error (bench failed, baseline missing/corrupt/pending,
+#      scene list mismatch, wrong GPU)
 #
 # The baseline is machine-specific. Regenerate it with -Update when the GPU,
 # driver, OS/power profile, bench duration or render_bench scene definitions
@@ -27,8 +38,10 @@ param(
     [int]$Seconds = 10,
 
     # Scenes understood by crates/ferrous-engine/examples/render_bench.rs.
-    [ValidateSet('light', 'heavy', '4k')]
-    [string[]]$Scenes = @('light', 'heavy', '4k'),
+    # The default is the full scene set: the three original scenes plus the
+    # static/B4+B3, filters and in-process NVENC coverage scenes.
+    [ValidateSet('light', 'heavy', '4k', 'static', 'filters', 'encode')]
+    [string[]]$Scenes = @('light', 'heavy', '4k', 'static', 'filters', 'encode'),
 
     # Repeat each scene this many times and keep the median run by work mean.
     # A transient desktop hiccup then cannot fail the gate; a real regression raises every run.
@@ -88,7 +101,16 @@ param(
     [switch]$Update,
 
     # Compare even if the baseline names another GPU/driver (rough check only).
-    [switch]$SkipHardwareCheck
+    [switch]$SkipHardwareCheck,
+
+    # Validate the configuration and baseline, and print the bench commands that
+    # would run, then exit 0 without starting the GPU bench. With -Update, report
+    # what would be rewritten without touching the baseline file.
+    [switch]$DryRun,
+
+    # Print usage and exit 0.
+    [Alias('h')]
+    [switch]$Help
 )
 
 $ErrorActionPreference = 'Stop'
@@ -120,6 +142,37 @@ function Get-FirstMetric([string]$Text, [string]$Pattern, [string]$Label) {
 function Format-Delta([double]$Value, [string]$Suffix, [string]$Format = '0.###') {
     if ($Value -eq 0.0) { return 'no increase' }
     return '+' + (Format-Metric $Value $Format) + $Suffix
+}
+
+function Get-PlannedBenchCommand([string]$Scene, [int]$Seconds, [string]$BenchExe) {
+    if ($BenchExe) { return ('"' + $BenchExe + '" ' + $Seconds + ' gpu ' + $Scene) }
+    return "cargo run --quiet --release -p ferrous-engine --example render_bench -- $Seconds gpu $Scene"
+}
+
+# The exact command that records a baseline covering these scenes. Includes the
+# non-default measurement flags of the current invocation so the regenerated
+# baseline is comparable with the run that failed the coverage check.
+function Get-UpdateCommand {
+    param(
+        [string[]]$SceneNames,
+        [string]$BaselineFull,
+        [int]$Seconds,
+        [int]$Runs,
+        [string]$PriorityClass,
+        [string]$BenchExe
+    )
+
+    $parts = @('pwsh -NoProfile -File', 'tools\pipeline-budget.ps1', '-Update',
+        '-Scenes', ($SceneNames -join ','))
+    $defaultBaseline = Join-Path $PSScriptRoot 'pipeline-budget-baseline.json'
+    if ([IO.Path]::GetFullPath($BaselineFull) -ne [IO.Path]::GetFullPath($defaultBaseline)) {
+        $parts += @('-BaselinePath', ('"' + $BaselineFull + '"'))
+    }
+    if ($Seconds -ne 10) { $parts += @('-Seconds', "$Seconds") }
+    if ($Runs -ne 3) { $parts += @('-Runs', "$Runs") }
+    if ($PriorityClass -ne 'High') { $parts += @('-PriorityClass', $PriorityClass) }
+    if ($BenchExe) { $parts += @('-Exe', ('"' + $BenchExe + '"')) }
+    return ($parts -join ' ')
 }
 
 function Get-CpuLoadPercent {
@@ -237,6 +290,12 @@ function ConvertFrom-BenchOutput {
     $nv12Passes = Get-FirstMetric $pipeLine 'nv12 passes\s+([0-9.]+)' 'nv12 passes'
     $sourceNv12Passes = Get-FirstMetric $pipeLine 'source nv12\s+([0-9.]+)' 'source nv12 passes'
     $canvasCopies = Get-FirstMetric $pipeLine 'canvas copies\s+([0-9.]+)' 'canvas copies'
+    # Encoder slot copies are the encode scene's defining work. Optional so an
+    # older prebuilt render_bench that does not print the slot line still parses;
+    # the comparison reports n/a for the slot check in that case.
+    $slotCopies = $null
+    $slotMatch = [regex]::Match($pipeLine, 'slot copies\s+([0-9.]+)')
+    if ($slotMatch.Success) { $slotCopies = To-Double $slotMatch.Groups[1].Value }
     $repeatCopies = Get-FirstMetric $pipeLine 'repeat copies\s+([0-9.]+)' 'repeat copies'
     $readbacks = Get-FirstMetric $pipeLine 'readbacks\s+([0-9.]+)' 'readbacks'
     $vpBlits = Get-FirstMetric $pipeLine 'vp blits\s+([0-9.]+)' 'video processor blits'
@@ -289,6 +348,7 @@ function ConvertFrom-BenchOutput {
         TotalPassesPerFrame         = $composePasses + $filterPasses + $nv12Passes + $sourceNv12Passes
         LayerDrawsPerFrame          = $layerDraws
         CanvasCopiesPerFrame        = $canvasCopies
+        EncoderSlotCopiesPerFrame   = $slotCopies
         RepeatCopiesPerFrame        = $repeatCopies
         ReadbacksPerFrame           = $readbacks
         VpBlitsPerFrame             = $vpBlits
@@ -409,6 +469,7 @@ function ConvertTo-BaselineScene($Row) {
             totalPasses         = (Round-Metric $Row.TotalPassesPerFrame 3)
             layerDraws          = (Round-Metric $Row.LayerDrawsPerFrame 3)
             canvasCopies        = (Round-Metric $Row.CanvasCopiesPerFrame 3)
+            slotCopies          = if ($null -eq $Row.EncoderSlotCopiesPerFrame) { $null } else { (Round-Metric $Row.EncoderSlotCopiesPerFrame 3) }
             repeatCopies        = (Round-Metric $Row.RepeatCopiesPerFrame 3)
             readbacks           = (Round-Metric $Row.ReadbacksPerFrame 3)
             vpBlits             = (Round-Metric $Row.VpBlitsPerFrame 3)
@@ -521,12 +582,20 @@ function New-Check {
         [string]$LimitText,
         [string]$Format = '0.00',
         [bool]$Gate = $true,
-        [bool]$Applicable = $true
+        [bool]$Applicable = $true,
+        # Minimum: fail when Current is below Limit (a coverage/fabric floor,
+        # e.g. the encode scene must keep its NVENC session and submits), instead
+        # of the usual maximum-increase check.
+        [switch]$Minimum
     )
 
     $ok = $true
     if ($Gate -and $Applicable) {
-        $ok = $Current -le ($Limit + 1e-9)
+        if ($Minimum) {
+            $ok = $Current -ge ($Limit - 1e-9)
+        } else {
+            $ok = $Current -le ($Limit + 1e-9)
+        }
     }
     return [pscustomobject]@{
         Name       = $Name
@@ -537,6 +606,7 @@ function New-Check {
         Format     = $Format
         Gate       = $Gate
         Applicable = $Applicable
+        Minimum    = [bool]$Minimum
         Ok         = $ok
     }
 }
@@ -544,6 +614,52 @@ function New-Check {
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+if ($Help) {
+    Write-Host @'
+pipeline-budget.ps1 -- render_bench non-regression gate (D8 / P2-4)
+
+Usage:
+  pwsh -NoProfile -File tools/pipeline-budget.ps1 [-Scenes <list>] [options]
+
+Scenes (default: all six):
+  light   1080p60 moving full-screen source, overlay, text, preview
+  heavy   light + vertical canvas + Link JPEG receiver
+  4k      3840x2160 -> 1080p compose shape + 1080p recording
+  static  still bottom layers + one small moving box (B4 prefix + B3 damage)
+  filters static layout + colour correction, chroma key and LUT on the box
+  encode  static layout + in-process NVENC recording (session, slot copies, submits)
+
+Options:
+  -Seconds <1..600>        measured seconds per scene (default 10)
+  -Runs <1..5>             runs per scene, median work mean kept (default 3)
+  -BaselinePath <path>     baseline document (default tools/pipeline-budget-baseline.json)
+  -WorkTolerance <0..10>   allowed relative rise in work mean (default 0.20)
+  -ComposeToleranceMs <n>  allowed compose GPU rise in ms (default 0.5)
+  -CopyTolerance <n>       allowed extra copies/readbacks/blits per frame (default 0)
+  -PassTolerance <n>       allowed extra passes per frame (default 0)
+  -DamageTolerancePct <n>  allowed extra damaged-tile percentage points (default 5)
+  -Csv <path>              write the parsed per-scene rows
+  -Exe <path>              use a prebuilt render_bench instead of cargo run
+  -PriorityClass <name>    Normal, AboveNormal or High (default High)
+  -MaxCpuLoad <1..100>     skip timing gates above this host CPU % (default 25)
+  -Retries <0..3>          retry a crashed run (default 1; timeouts are not retried)
+  -TimeoutSeconds <30..3600> per-run timeout (default 600)
+  -SkipHardwareCheck       compare across GPU/driver (rough check only)
+  -Update                  re-measure and rewrite the baseline
+  -DryRun                  validate config/baseline and print the plan; run no bench
+  -Help, -h                this text
+
+A baseline scene marked "pending": true has no measured row yet. The gate exits 1
+for a pending or absent requested scene and prints the exact -Update command that
+records it. A baseline records the scene list it measured; an unrecorded requested
+scene is refused, while a deliberate subset (e.g. -Scenes light) is allowed.
+
+Exit codes: 0 clean/updated/dry-run ok, 2 regression, 1 tool/config/baseline error.
+See docs/PIPELINE-BUDGET.md.
+'@
+    exit 0
+}
+
 $exitCode = 1
 try {
     if (-not (Test-Path -LiteralPath $RepoRoot)) {
@@ -584,7 +700,9 @@ try {
     } else {
         Write-Host "  bench:    cargo run --release -p ferrous-engine --example render_bench"
     }
-    if ($Update) {
+    if ($DryRun) {
+        Write-Host "  mode:     dry run (no bench, no writes)"
+    } elseif ($Update) {
         Write-Host "  mode:     update baseline"
     } else {
         Write-Host "  mode:     compare"
@@ -635,6 +753,79 @@ try {
         }
     }
 
+    # Baseline coverage. A requested scene must have a measured row recorded by
+    # -Update. The baseline's bench.scenes is the authoritative list it measured;
+    # an unrecorded scene is refused (and the update command preserves the rows
+    # that already exist), while a deliberate subset of recorded scenes is allowed.
+    if (-not $Update) {
+        $recordedScenes = @()
+        if ($baseline.bench -and $baseline.bench.PSObject.Properties['scenes']) {
+            $recordedScenes = @($baseline.bench.scenes | Where-Object { $_ })
+        }
+        $pendingScenes = @($sceneList | Where-Object {
+                $p = $baseline.scenes.PSObject.Properties[$_]
+                $p -and $p.Value.PSObject.Properties['pending'] -and $p.Value.pending
+            })
+        $missingScenes = if ($recordedScenes.Count -gt 0) {
+            @($sceneList | Where-Object { $recordedScenes -notcontains $_ })
+        } else {
+            @($sceneList | Where-Object { -not $baseline.scenes.PSObject.Properties[$_] })
+        }
+
+        $updateScenes = @(($recordedScenes + @($baseline.scenes.PSObject.Properties.Name) + $sceneList) | Select-Object -Unique)
+        if ($updateScenes.Count -eq 0) { $updateScenes = $sceneList }
+        $updateCommand = Get-UpdateCommand -SceneNames $updateScenes -BaselineFull $baselineFull `
+            -Seconds $Seconds -Runs $Runs -PriorityClass $PriorityClass -BenchExe $benchExeFull
+
+        if ($missingScenes.Count -gt 0) {
+            $recordedText = if ($recordedScenes.Count -gt 0) { $recordedScenes -join ', ' } else { 'none' }
+            $pendingText = if ($pendingScenes.Count -gt 0) {
+                " (marked pending: $($pendingScenes -join ', '))"
+            } else { '' }
+            throw ("baseline was recorded with a different scene list: recorded [{0}], requested [{1}]; no measured row for [{2}]{3}.`n  regenerate with: {4}" -f `
+                $recordedText, ($sceneList -join ', '), ($missingScenes -join ', '), $pendingText, $updateCommand)
+        }
+
+        $extraScenes = @($recordedScenes | Where-Object { $sceneList -notcontains $_ })
+        if ($extraScenes.Count -gt 0) {
+            Write-Host ("  note: baseline also records {0}; comparing the requested subset only." -f ($extraScenes -join ', ')) -ForegroundColor Yellow
+        }
+
+        foreach ($scene in $sceneList) {
+            $sceneProp = $baseline.scenes.PSObject.Properties[$scene]
+            if (-not $sceneProp) {
+                throw "baseline has no scene '$scene'; run: $updateCommand"
+            }
+            if ($sceneProp.Value.PSObject.Properties['pending'] -and $sceneProp.Value.pending) {
+                throw "baseline scene '$scene' is pending (no measured row yet); run: $updateCommand"
+            }
+            $b = $sceneProp.Value
+            if ($null -eq $b.workMs -or $null -eq $b.composeGpuMs -or $null -eq $b.pipe) {
+                throw "baseline scene '$scene' is missing workMs, composeGpuMs or pipe; run: $updateCommand"
+            }
+        }
+        if ($recordedScenes.Count -gt 0) {
+            Write-Host ("  recorded: {0}" -f ($recordedScenes -join ', '))
+        }
+    }
+
+    if ($DryRun) {
+        Write-Host ""
+        if ($Update) {
+            Write-Host ("Dry run: -Update would rewrite {0} with {1} scene(s); no file was written." -f `
+                $baselineFull, $sceneList.Count)
+        } else {
+            Write-Host ("  baseline: valid; all {0} requested scene(s) have a measured row." -f $sceneList.Count)
+        }
+        foreach ($scene in $sceneList) {
+            Write-Host ("  plan: {0}" -f (Get-PlannedBenchCommand $scene $Seconds $benchExeFull))
+        }
+        Write-Host ""
+        Write-Host ("Dry run OK: {0} scene(s), {1} run(s) each, {2} s per run; no bench was started." -f `
+            $sceneList.Count, $Runs, $Seconds)
+        exit 0
+    }
+
     $rows = [System.Collections.Generic.List[object]]::new()
     $allRows = [System.Collections.Generic.List[object]]::new()
     $totalSw = [Diagnostics.Stopwatch]::StartNew()
@@ -681,7 +872,7 @@ try {
             'ComposeGpuMeanMs', 'ComposeGpuP95Ms', 'ComposeGpuMaxMs',
             'ComposePassesPerFrame', 'FilterPassesPerFrame', 'Nv12PassesPerFrame',
             'SourceNv12PassesPerFrame', 'TotalPassesPerFrame', 'LayerDrawsPerFrame',
-            'CanvasCopiesPerFrame', 'RepeatCopiesPerFrame', 'ReadbacksPerFrame',
+            'CanvasCopiesPerFrame', 'EncoderSlotCopiesPerFrame', 'RepeatCopiesPerFrame', 'ReadbacksPerFrame',
             'VpBlitsPerFrame', 'EncodeSubmitsPerFrame', 'FrameRepeatsPerFrame',
             'IdleHoldsPerFrame', 'SkippedFramesPerFrame',
             'PrefixHitsPerFrame', 'PrefixLayers', 'PrefixMissesPerFrame', 'PrefixBuildsPerFrame',
@@ -720,7 +911,8 @@ try {
 
         Write-Host ""
         foreach ($row in $rows) {
-            Write-Host ("  {0,-5} work {1} ms (p95 {2}) | compose GPU {3} ms | passes {4}/frame | copies {5} | readbacks {6} | damage {7}% | VRAM {8} MB" -f `
+            $slotText = if ($null -eq $row.EncoderSlotCopiesPerFrame) { 'n/a' } else { Format-Metric $row.EncoderSlotCopiesPerFrame '0.00' }
+            Write-Host ("  {0,-5} work {1} ms (p95 {2}) | compose GPU {3} ms | passes {4}/frame | copies {5} | readbacks {6} | damage {7}% | sessions {8} | slot copies {9}/frame | VRAM {10} MB" -f `
                 $row.Scene,
                 (Format-Metric $row.WorkMeanMs '0.00'),
                 (Format-Metric $row.WorkP95Ms '0.00'),
@@ -729,6 +921,8 @@ try {
                 (Format-Metric $row.CanvasCopiesPerFrame '0.00'),
                 (Format-Metric $row.ReadbacksPerFrame '0.00'),
                 (Format-Metric $row.DamageTilesPercent '0.00'),
+                $row.EncoderSessions,
+                $slotText,
                 (Format-Metric $row.VramMB '0.0'))
             if ($null -ne $row.SystemCpuLoadPercent -and $row.SystemCpuLoadPercent -gt $MaxCpuLoad) {
                 Write-Host ("  warning: {0} was measured at {1:N0}% host CPU, above -MaxCpuLoad {2}%. Re-run on a quiet host for a meaningful work baseline." -f `
@@ -794,12 +988,43 @@ try {
                 ([double]$b.pipe.sourceNv12Passes + $PassTolerance) (Format-Delta $PassTolerance '/frame')))
             $checks.Add((New-Check 'canvas copies/frame' ([double]$b.pipe.canvasCopies) $row.CanvasCopiesPerFrame `
                 ([double]$b.pipe.canvasCopies + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+            $slotBaseline = $null
+            if ($b.pipe.PSObject.Properties['slotCopies'] -and $null -ne $b.pipe.slotCopies) {
+                $slotBaseline = [double]$b.pipe.slotCopies
+            }
+            if ($null -ne $slotBaseline -and $null -ne $row.EncoderSlotCopiesPerFrame) {
+                $checks.Add((New-Check 'encoder slot copies/frame' $slotBaseline $row.EncoderSlotCopiesPerFrame `
+                    ($slotBaseline + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+            }
             $checks.Add((New-Check 'repeat copies/frame' ([double]$b.pipe.repeatCopies) $row.RepeatCopiesPerFrame `
                 ([double]$b.pipe.repeatCopies + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
             $checks.Add((New-Check 'readbacks/frame' ([double]$b.pipe.readbacks) $row.ReadbacksPerFrame `
                 ([double]$b.pipe.readbacks + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
             $checks.Add((New-Check 'VP blits/frame' ([double]$b.pipe.vpBlits) $row.VpBlitsPerFrame `
                 ([double]$b.pipe.vpBlits + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+
+            # Encoder fabric floor: a baseline that exercised NVENC must keep its
+            # session and submits. Without this, a failed NVENC start (the scene
+            # silently falls back to the static layout) would pass every
+            # no-increase check. Only applies when the baseline recorded the path.
+            $sessionBaseline = 0.0
+            if ($b.pipe.PSObject.Properties['encoderSessions'] -and $null -ne $b.pipe.encoderSessions) {
+                $sessionBaseline = [double]$b.pipe.encoderSessions
+            }
+            if ($sessionBaseline -gt 0) {
+                $checks.Add((New-Check -Name 'encoder sessions' -Baseline $sessionBaseline `
+                    -Current ([double]$row.EncoderSessions) -Limit $sessionBaseline `
+                    -LimitText ('>= ' + (Format-Metric $sessionBaseline '0')) -Format '0' -Minimum))
+            }
+            $encodeSubmitBaseline = 0.0
+            if ($b.pipe.PSObject.Properties['encodeSubmits'] -and $null -ne $b.pipe.encodeSubmits) {
+                $encodeSubmitBaseline = [double]$b.pipe.encodeSubmits
+            }
+            if ($encodeSubmitBaseline -gt 0) {
+                $checks.Add((New-Check -Name 'encode submits/frame' -Baseline $encodeSubmitBaseline `
+                    -Current $row.EncodeSubmitsPerFrame -Limit $encodeSubmitBaseline `
+                    -LimitText ('>= ' + (Format-Metric $encodeSubmitBaseline '0.00')) -Format '0.00' -Minimum))
+            }
 
             $damageApplicable = ([int]$b.pipe.damageTileFrames -gt 0)
             $checks.Add((New-Check 'damage tiles %' ([double]$b.pipe.damageTilesPercent) $row.DamageTilesPercent `
@@ -840,12 +1065,23 @@ try {
             if (-not $damageApplicable) {
                 Write-Host "  note: baseline had no damage-tile frames, so the B3 tile percentage is not gated for this scene."
             }
-            Write-Host ("  context: damage tile-frames {0}, tiles {1}/frame, prefix hits {2}/frame ({3} layers), VRAM {4} MB" -f `
+            if ($null -eq $slotBaseline -and $null -ne $row.EncoderSlotCopiesPerFrame -and $row.EncoderSlotCopiesPerFrame -gt 0) {
+                Write-Host "  note: baseline has no slotCopies row (recorded before encoder copy accounting); encoder slot-copy check is n/a." -ForegroundColor Yellow
+            }
+            Write-Host ("  context: damage tile-frames {0}, tiles {1}/frame, prefix hits {2}/frame ({3} layers), encoder sessions {4}, VRAM {5} MB" -f `
                 $row.DamageTileFrames,
                 (Format-Metric $row.DamageTilesPerFrame '0.00'),
                 (Format-Metric $row.PrefixHitsPerFrame '0.00'),
                 $row.PrefixLayers,
+                $row.EncoderSessions,
                 (Format-Metric $row.VramMB '0.0'))
+            $slotText = if ($null -eq $row.EncoderSlotCopiesPerFrame) { 'n/a' } else { Format-Metric $row.EncoderSlotCopiesPerFrame '0.00' }
+            Write-Host ("  encoder: slot copies {0}/frame, submits {1}/frame, VRAM encoder {2} / nv12 {3} / spare {4} MB" -f `
+                $slotText,
+                (Format-Metric $row.EncodeSubmitsPerFrame '0.00'),
+                (Format-Metric $row.VramEncoderMB '0.0'),
+                (Format-Metric $row.VramNv12MB '0.0'),
+                (Format-Metric $row.VramSpareMB '0.0'))
             $loadText = if ($null -eq $row.SystemCpuLoadPercent) { 'n/a' } else { '{0:N0}%' -f $row.SystemCpuLoadPercent }
             Write-Host ("  pacing:  interval {0} ms, lagged {1}, skipped {2}/frame, layer draws {3}/frame, encodes {4}/frame, host CPU {5}" -f `
                 (Format-Metric $row.FrameIntervalMs '0.00'),

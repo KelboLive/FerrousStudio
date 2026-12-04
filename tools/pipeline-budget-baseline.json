@@ -4,7 +4,7 @@
   "kind": "render_bench non-regression baseline",
   "capturedAt": "2026-12-03T19:39:29Z",
   "machineSpecific": true,
-  "note": "Machine-specific. Work values are the quietest observed runs of the current build on this host; the shared dev box was busy during median-of-3 captures, so hostCpuLoadPercent is null. Counters are from the current render_bench (4k now includes a 1080p recording). Regenerate with -Update on a quiet host after hardware/driver/scene changes; never update to hide a regression. Work/compose timing checks are skipped when host CPU exceeds maxCpuLoadPercent.",
+  "note": "Machine-specific. Work values are the quietest observed runs of the current build on this host; the shared dev box was busy during median-of-3 captures, so hostCpuLoadPercent is null. Counters are from the current render_bench (4k now includes a 1080p recording). static, filters and encode are pending until -Update records them. Regenerate with -Update on a quiet host after hardware/driver/scene changes; never update to hide a regression. Work/compose timing checks are skipped when host CPU exceeds maxCpuLoadPercent.",
   "host": {
     "machine": "KELBOSGAMINGPC",
     "os": "Microsoft Windows 11 Pro 10.0.26200 (build 26200)",
@@ -183,6 +183,18 @@
         "vramNv12MB": 0.0,
         "vramSpareMB": 33.0
       }
+    },
+    "static": {
+      "pending": true,
+      "note": "No measured row yet. Run -Update to record the B4 static-prefix / B3 damage scene."
+    },
+    "filters": {
+      "pending": true,
+      "note": "No measured row yet. Run -Update to record the three-filter scene."
+    },
+    "encode": {
+      "pending": true,
+      "note": "No measured row yet. Run -Update to record the in-process NVENC session (sessions, slot copies, submits, VRAM)."
     }
   }
 }
