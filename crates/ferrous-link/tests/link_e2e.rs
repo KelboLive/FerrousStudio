@@ -114,6 +114,18 @@ fn jpeg_link_with_pin_audio_and_stats() {
     assert!(r.stats.last_frame_received_us.load(Ordering::Relaxed) > 0);
     assert!(r.stats.last_frame_decoded_us.load(Ordering::Relaxed) > 0);
     assert!(r.stats.last_frame_displayed_us.load(Ordering::Relaxed) > 0);
+    // Connection quality is populated from the same traffic, and its numbers are ordered. Loss is
+    // deliberately not asserted to be zero: a sender that skips a frame at its own cadence is
+    // indistinguishable from one that lost a frame on the wire (see quality.rs).
+    let q = r.quality();
+    assert!(q.samples > 0, "{q:?}");
+    assert!(q.window_ms > 0.0, "{q:?}");
+    assert!(q.decode_p50_ms > 0.0, "{q:?}");
+    assert!(
+        q.decode_p50_ms <= q.decode_p95_ms && q.decode_p95_ms <= q.decode_p99_ms,
+        "{q:?}"
+    );
+    assert!(q.late_permille <= 1000 && q.loss_permille <= 1000, "{q:?}");
     println!("receive-path {}", r.stats.stats_line());
     assert_eq!(s.stats.clients.load(Ordering::Relaxed), 1);
     assert!(s.stats.kbps.load(Ordering::Relaxed) > 0);

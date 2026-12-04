@@ -18,6 +18,11 @@
 //! and `FERROUS_PERF_LOG=1` (the engine's usual perf log switch) to log the summary every few
 //! seconds. See `timing.rs` for the clock-domain rules and how the engine should combine these
 //! numbers with capture/compose/encode stamps into one end-to-end budget.
+//!
+//! [`receiver::ReceiverStats::quality_snapshot`] adds the other half of "why is the link bad":
+//! arrival jitter, missing frame slots, reordered and late frames, and decode p50/p95/p99 over a
+//! 300-frame window ([`LinkQuality`]). It is measured at the receiver from the sender's per-frame
+//! timestamp, so the wire protocol is unchanged there too; `quality.rs` has the definitions.
 
 pub mod codec;
 pub mod discovery;
@@ -31,6 +36,7 @@ mod mfdec;
 pub(crate) mod native;
 mod pake;
 pub mod protocol;
+mod quality;
 pub mod receiver;
 pub mod sender;
 mod timing;
@@ -38,6 +44,7 @@ pub mod ts;
 pub mod tsdemux;
 
 pub use discovery::{discovered, Announcement};
+pub use quality::LinkQuality;
 pub use receiver::{LinkReceiver, ReceiverStats};
 pub use sender::{LinkSender, SenderStats};
 

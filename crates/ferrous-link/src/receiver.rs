@@ -17,6 +17,7 @@ use crate::codec::{self, LosslessDecoder};
 use crate::discovery;
 use crate::native;
 use crate::protocol::{self, kind, Cipher, CodecKind, Hello};
+use crate::quality::{LinkQuality, QualityWindow};
 use crate::timing::{Clock, FrameStamp, LatencyWindow, DISPLAY_LATE_US};
 
 pub type AudioSink = Arc<dyn Fn(&[f32]) + Send + Sync>;
@@ -38,6 +39,16 @@ pub type AudioSink = Arc<dyn Fn(&[f32]) + Send + Sync>;
 /// `frames_late`; [`ReceiverStats::stats_line`] formats them with p50/p95. Timing is on by default;
 /// `FERROUS_LINK_STATS=0` disables it for zero-cost operation, and `FERROUS_PERF_LOG=1` logs the
 /// summary every five seconds through the usual perf-log mechanism.
+///
+/// # Connection quality
+///
+/// [`ReceiverStats::quality_snapshot`] returns the other half of "why does this link look bad" over
+/// the last 300 frames: arrival jitter (p95 and standard deviation), missing frame slots, reordered
+/// frames, late pictures and decode p50/p95/p99. Nothing in it crosses the wire: the receiver uses
+/// the sender's per-frame dispatch timestamp and its own monotonic arrival stamp. `quality.rs`
+/// documents exactly what counts as lost, reordered, late or jittery (and why TCP makes transmission
+/// loss show up as jitter rather than missing frames). [`ReceiverStats::reset_quality`] starts a
+/// fresh window; a new session does that automatically.
 ///
 /// To build one end-to-end B11 number on the engine side: start with the sender's capture stamp,
 /// add compose + encode + output queue time, estimate the network leg with the existing PING/PONG
@@ -93,6 +104,7 @@ pub struct ReceiverStats {
     recv_to_decode: LatencyWindow,
     recv_to_display: LatencyWindow,
     decode_to_display: LatencyWindow,
+    quality: QualityWindow,
 }
 
 impl Default for ReceiverStats {
@@ -124,6 +136,7 @@ impl Default for ReceiverStats {
             recv_to_decode: LatencyWindow::default(),
             recv_to_display: LatencyWindow::default(),
             decode_to_display: LatencyWindow::default(),
+            quality: QualityWindow::default(),
         }
     }
 }
@@ -138,6 +151,36 @@ impl ReceiverStats {
 
     pub fn timing_enabled(&self) -> bool {
         self.timing_enabled.load(Ordering::Relaxed)
+    }
+
+    /// The last 300 frames of connection quality: jitter, missing slots, reorders, late pictures and
+    /// decode p50/p95/p99. See `quality.rs` for the definitions and [`LinkQuality::summary`] for a
+    /// one-line form. Cheap enough for a timer or the stats dock; not for a per-frame call.
+    pub fn quality_snapshot(&self) -> LinkQuality {
+        self.quality.snapshot()
+    }
+
+    /// Forgets the quality window (the latency percentiles and lifetime counters stay). Called when a
+    /// new session starts; the UI may call it when the user asks for fresh numbers.
+    pub fn reset_quality(&self) {
+        self.quality.reset();
+    }
+
+    /// Starts a session's quality window at the link's advertised frame rate.
+    pub(crate) fn begin_quality(&self, fps: u32) {
+        self.quality.set_frame_rate(fps);
+        self.quality.reset();
+    }
+
+    /// One frame message reached the socket thread. `ts_us` is the sender's dispatch stamp, which
+    /// gives the frame's slot in the sender's cadence; `arrived_us` is the local monotonic read time.
+    /// Allocation-free; ignored when timing is off.
+    #[inline]
+    pub(crate) fn record_arrival(&self, ts_us: u64, arrived_us: u64) {
+        if !self.timing_enabled() {
+            return;
+        }
+        self.quality.record_arrival(ts_us, arrived_us);
     }
 
     /// One video message reached the receive path. Allocation-free.
@@ -159,8 +202,9 @@ impl ReceiverStats {
         self.frames_decoded.fetch_add(1, Ordering::Relaxed);
         self.last_received_us.store(received_us, Ordering::Relaxed);
         self.last_decoded_us.store(decoded_us, Ordering::Relaxed);
-        self.recv_to_decode
-            .record(decoded_us.saturating_sub(received_us));
+        let decode_us = decoded_us.saturating_sub(received_us);
+        self.recv_to_decode.record(decode_us);
+        self.quality.record_decode(decode_us);
     }
 
     /// One picture was discarded before it reached the consumer.
@@ -198,9 +242,12 @@ impl ReceiverStats {
             self.decode_to_display
                 .record(displayed_us.saturating_sub(stamp.decoded_us));
         }
-        if stamp.late || displayed_us.saturating_sub(stamp.due_us) > DISPLAY_LATE_US {
+        let late = stamp.late || displayed_us.saturating_sub(stamp.due_us) > DISPLAY_LATE_US;
+        if late {
             self.frames_late.fetch_add(1, Ordering::Relaxed);
         }
+        // The quality window counts pictures handed over late (same rule as frames_late).
+        self.quality.record_presented(late);
     }
 
     /// `(p50, p95)` receive→decode-complete in microseconds over the rolling window.
@@ -218,13 +265,13 @@ impl ReceiverStats {
         self.decode_to_display.percentiles()
     }
 
-    /// One line with the receive-path counters and p50/p95 timings. Formats (allocates) only when
-    /// called, e.g. from the perf-log timer or the UI.
+    /// One line with the receive-path counters, p50/p95 timings and the quality window. Formats
+    /// (allocates) only when called, e.g. from the perf-log timer or the UI.
     pub fn stats_line(&self) -> String {
         let (d50, d95) = self.recv_to_decode_percentiles().unwrap_or((0, 0));
         let (p50, p95) = self.recv_to_display_percentiles().unwrap_or((0, 0));
         format!(
-            "frames recv {} dec {} disp {} drop {} late {} | recv->decode p50 {:.2} ms / p95 {:.2} ms | recv->display p50 {:.2} ms / p95 {:.2} ms",
+            "frames recv {} dec {} disp {} drop {} late {} | recv->decode p50 {:.2} ms / p95 {:.2} ms | recv->display p50 {:.2} ms / p95 {:.2} ms | {}",
             self.frames_received.load(Ordering::Relaxed),
             self.frames_decoded.load(Ordering::Relaxed),
             self.frames_displayed.load(Ordering::Relaxed),
@@ -234,6 +281,7 @@ impl ReceiverStats {
             d95 as f64 / 1000.0,
             p50 as f64 / 1000.0,
             p95 as f64 / 1000.0,
+            self.quality.snapshot().summary(),
         )
     }
 
@@ -520,6 +568,12 @@ impl LinkReceiver {
     /// a picture that is already BGRA (JPEG and lossless links): use [`LinkReceiver::latest_frame`].
     pub fn latest_nv12_frame(&self) -> Option<VideoFrame> {
         self.timeline.lock().take_due(true)
+    }
+
+    /// The connection-quality window of this receiver (jitter, loss, late, decode percentiles).
+    /// Same numbers as [`ReceiverStats::quality_snapshot`], for callers that only hold the receiver.
+    pub fn quality(&self) -> LinkQuality {
+        self.stats.quality_snapshot()
     }
 }
 
@@ -864,6 +918,8 @@ fn session(
     *stats.sender_name.lock() = hello.name.clone();
     *stats.codec.lock() = format!("{:?}", hello.codec);
     *stats.error.lock() = None;
+    // A (re)connect is a new stream: the quality window's timestamps and gaps do not carry over.
+    stats.begin_quality(hello.fps);
 
     // Pinger: one round trip per second for RTT and clock offset (µs).
     let offset = Arc::new(Mutex::new(0i64));
@@ -1045,6 +1101,11 @@ fn session(
         match k {
             kind::VIDEO => {
                 stats.record_received();
+                // The payload starts with the sender's dispatch stamp: that is the frame's slot in
+                // the sender's cadence, used for jitter/loss/reorder (see quality.rs).
+                if let Some((ts, _, _, _)) = codec::parse_header(p) {
+                    stats.record_arrival(ts, arrived);
+                }
                 let job = (seq, arrived, p.to_vec());
                 if hello.codec == CodecKind::Lossless {
                     // Deltas can't be skipped.
@@ -1066,8 +1127,9 @@ fn session(
                 }
             }
             kind::REPEAT if p.len() >= 8 => {
-                // Same picture as before, at this frame's time.
+                // Same picture as before, at this frame's time. It still occupies a frame slot.
                 let ts = u64::from_be_bytes(p[0..8].try_into().unwrap());
+                stats.record_arrival(ts, arrived);
                 if done_tx
                     .send(Decoded {
                         seq,
@@ -1326,6 +1388,7 @@ mod receive_timing_tests {
         let stats = Arc::new(ReceiverStats::default());
         stats.set_timing_enabled(false);
         stats.record_received();
+        stats.record_arrival(10_000, 10_500);
         stats.record_decode(10, 20);
         stats.record_dropped();
         let mut timeline = Timeline::with_stats(Some(stats.clone()));
@@ -1349,6 +1412,54 @@ mod receive_timing_tests {
         assert_eq!(stats.last_frame_displayed_us.load(Ordering::Relaxed), 0);
         assert!(stats.recv_to_decode_percentiles().is_none());
         assert!(stats.recv_to_display_percentiles().is_none());
+        assert_eq!(stats.quality_snapshot(), LinkQuality::default());
+    }
+
+    #[test]
+    fn quality_reports_missing_slots_and_late_pictures() {
+        let stats = Arc::new(ReceiverStats::default());
+        stats.begin_quality(100);
+        // Ten 10 ms slots, one of which never arrives. (Sender timestamps are wall-clock µs; zero
+        // is reserved for a message without a header, so start at an arbitrary positive time.)
+        let base = 1_000_000u64;
+        for i in 0..10u64 {
+            if i == 5 {
+                continue;
+            }
+            stats.record_arrival(base + i * 10_000, base + i * 10_000 + 500);
+        }
+        // Nine pictures handed over; the first two were already late when decoded.
+        for i in 0..9u64 {
+            stats.record_decode(base + i * 10_000, base + i * 10_000 + 400);
+            let stamp = FrameStamp {
+                received_us: base + i * 10_000,
+                decoded_us: base + i * 10_000 + 400,
+                due_us: base + i * 10_000 + 9_000,
+                late: i < 2,
+                seq: i,
+            };
+            stats.record_displayed(&stamp, base + i * 10_000 + 8_000);
+        }
+        let q = stats.quality_snapshot();
+        assert_eq!(q.samples, 9, "{q:?}");
+        assert_eq!(q.loss_permille, 100, "{q:?}");
+        assert_eq!(q.reordered, 0, "{q:?}");
+        assert_eq!(q.late_permille, 222, "{q:?}");
+        assert_eq!((q.displayed, q.decodes), (9, 9), "{q:?}");
+        assert!(q.decode_p99_ms > 0.0, "{q:?}");
+
+        // The existing latency API keeps reporting independently.
+        assert_eq!(stats.recv_to_display_percentiles(), Some((8_000, 8_000)));
+        assert!(
+            stats.stats_line().contains("loss 100‰"),
+            "{}",
+            stats.stats_line()
+        );
+
+        // A reset empties the quality window only.
+        stats.reset_quality();
+        assert_eq!(stats.quality_snapshot(), LinkQuality::default());
+        assert!(stats.recv_to_display_percentiles().is_some());
     }
 
     #[test]
