@@ -860,21 +860,48 @@ pub unsafe extern "C" fn ferrous_engine_stats_json(
             Err(code) => return code,
         };
         // One lock acquisition for the whole sample; never hold it across the JSON build.
-        let (state, status, destinations) = match handle.inner.engine.try_lock() {
+        let (state, status, destinations, system) = match handle.inner.engine.try_lock() {
             Some(slot) => match &*slot {
-                EngineSlot::Running(engine) => {
-                    ("running", engine.status(), engine.destination_status())
-                }
-                EngineSlot::Starting => ("starting", EngineStatus::default(), Vec::new()),
-                EngineSlot::Applying => ("applying", EngineStatus::default(), Vec::new()),
-                EngineSlot::Failed(_) => ("failed", EngineStatus::default(), Vec::new()),
+                EngineSlot::Running(engine) => (
+                    "running",
+                    engine.status(),
+                    engine.destination_status(),
+                    Some(engine.system()),
+                ),
+                EngineSlot::Starting => ("starting", EngineStatus::default(), Vec::new(), None),
+                EngineSlot::Applying => ("applying", EngineStatus::default(), Vec::new(), None),
+                EngineSlot::Failed(_) => ("failed", EngineStatus::default(), Vec::new(), None),
             },
-            None => ("busy", EngineStatus::default(), Vec::new()),
+            None => ("busy", EngineStatus::default(), Vec::new(), None),
         };
         let (scene_count, current_scene) = {
             let collection = handle.inner.collection.lock();
             (collection.scenes.len(), collection.current)
         };
+        // The system sample is only present while the system monitor is sampling (the dock turns
+        // it on while open), so the shell can tell "not sampling" apart from "0 %".
+        let system = system.map(|s| {
+            serde_json::json!({
+                "cpu_percent": s.sys_cpu,
+                "cores": s.cores,
+                "mem_used": s.sys_mem_used,
+                "mem_total": s.sys_mem_total,
+                "process": {
+                    "cpu_percent": s.own.cpu,
+                    "mem_bytes": s.own.mem_bytes,
+                    "gpu_percent": s.own.gpu,
+                    "vram_bytes": s.own.vram_bytes,
+                },
+                "gpu_percent": s.gpu,
+                "gpu_engines": s.own_gpu_engines,
+                "gpu_clock_mhz": s.gpu_clock.map(|(now, _)| now),
+                "gpu_clock_max_mhz": s.gpu_clock.map(|(_, max)| max),
+                "vram_used": s.vram_used,
+                "other_encoders": s.other_encoders,
+                "elevated": s.elevated,
+                "disk_free": s.disk_free,
+            })
+        });
         let p = status.pipeline;
         let destinations: Vec<serde_json::Value> = destinations
             .into_iter()
@@ -952,10 +979,43 @@ pub unsafe extern "C" fn ferrous_engine_stats_json(
             "scene_count": scene_count,
             "current_scene": current_scene,
             "destinations": destinations,
+            "system": system,
             "pipeline": serde_json::Value::Object(pipeline),
         });
         // SAFETY: `out` is writable per the contract.
         unsafe { write_string(out, &json.to_string()) }
+    })
+}
+
+/// Turns the engine's 1 Hz CPU/GPU/process sampling on or off.
+///
+/// The sampler starts paused, so the Stats/Performance dock should turn it on while it is
+/// visible and off when it closes; nothing is sampled otherwise. The sample appears in
+/// `ferrous_engine_stats_json` under `"system"` (null until sampling has produced one).
+/// Cheap and non-blocking: it uses `try_lock` and reports `FERROUS_E_BUSY` while a synchronous
+/// command owns the engine, so calling it every UI frame is safe.
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_engine_set_system_monitor(
+    handle: *mut FerrousEngine,
+    active: u8,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        match handle
+            .inner
+            .try_with_running(|engine| engine.set_system_monitor_active(active != 0))
+        {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
     })
 }
 

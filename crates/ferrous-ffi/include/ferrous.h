@@ -727,6 +727,20 @@ FerrousCode ferrous_engine_status_json(struct FerrousEngine *handle, char **out)
 FerrousCode ferrous_engine_stats_json(struct FerrousEngine *handle, char **out);
 
 /**
+ * Turns the engine's 1 Hz CPU/GPU/process sampling on or off.
+ *
+ * The sampler starts paused, so the Stats/Performance dock should turn it on while it is
+ * visible and off when it closes; nothing is sampled otherwise. The sample appears in
+ * `ferrous_engine_stats_json` under `"system"` (null until sampling has produced one).
+ * Cheap and non-blocking: it uses `try_lock` and reports `FERROUS_E_BUSY` while a synchronous
+ * command owns the engine, so calling it every UI frame is safe.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_engine_set_system_monitor(struct FerrousEngine *handle, uint8_t active);
+
+/**
  * Returns the most recent error recorded on this handle as a Rust-owned UTF-8 string.
  *
  * Returns 1 and sets `*out` when an error has been recorded (since the handle was created),
