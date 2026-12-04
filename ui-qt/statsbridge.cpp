@@ -548,6 +548,11 @@ StatsBridge::StatsBridge(EngineBridge *engine, QObject *parent)
         m_engineEpoch = m_engine->engineEpoch();
         connect(m_engine, &EngineBridge::statusChanged, this,
                 &StatsBridge::onEngineStatusChanged);
+        if (!m_engine->gpuTimestampFfiAvailable()) {
+            qInfo().noquote()
+                << "[stats] gpu timestamp entry points missing: gpu_ms stays n/a "
+                   "(build ferrous-ffi with ferrous_engine_set_gpu_timestamps)";
+        }
     }
 
     loadVisibility();
@@ -561,11 +566,18 @@ StatsBridge::~StatsBridge()
     m_sampleTimer.stop();
     if (m_monitorApplied && m_engine != nullptr && m_engine->statsFfiAvailable())
         m_engine->setSystemMonitor(false);
+    if (m_gpuTimestampsApplied && m_engine != nullptr && m_engine->gpuTimestampFfiAvailable())
+        m_engine->setGpuTimestamps(false);
 }
 
 bool StatsBridge::available() const
 {
     return m_engine != nullptr && m_engine->statsFfiAvailable();
+}
+
+bool StatsBridge::gpuTimestampsAvailable() const
+{
+    return m_engine != nullptr && m_engine->gpuTimestampFfiAvailable();
 }
 
 QString StatsBridge::detail() const
@@ -578,8 +590,8 @@ QString StatsBridge::detail() const
                               "Build it with: cargo build --release -p ferrous-ffi");
     }
     return QStringLiteral("ferrous_engine_stats_json polled every %1 ms while a dock is open; "
-                          "ferrous_outputs_get_json at 1 Hz; system sampler turned on with the "
-                          "first dock and off with the last.")
+                          "ferrous_outputs_get_json at 1 Hz; system sampler and GPU pass "
+                          "timestamps turned on with the first dock and off with the last.")
         .arg(kPollMs);
 }
 
@@ -713,6 +725,8 @@ QString StatsBridge::verifyReport()
     parts << QStringLiteral("available=%1").arg(available() ? 1 : 0);
     parts << QStringLiteral("sampling=%1").arg(sampling() ? 1 : 0);
     parts << QStringLiteral("monitor=%1").arg(m_monitorApplied ? 1 : 0);
+    parts << QStringLiteral("gpu_timestamps=%1").arg(m_gpuTimestampsApplied ? 1 : 0);
+    parts << QStringLiteral("gpu_flag=%1").arg(m_latest.gpuTimestamps ? 1 : 0);
     parts << QStringLiteral("state=%1").arg(m_sampleState);
     parts << QStringLiteral("samples=%1/%2").arg(m_count).arg(kCapacity);
     parts << QStringLiteral("stale=%1").arg(m_stale ? 1 : 0);
@@ -822,6 +836,8 @@ void StatsBridge::onEngineStatusChanged()
         m_engineState.clear();
         m_monitorApplied = false;
         m_monitorBusyLogged = false;
+        m_gpuTimestampsApplied = false;
+        m_gpuTimestampsBusyLogged = false;
         updateStatRows();
         updateOutputRows();
     }
@@ -864,6 +880,11 @@ void StatsBridge::updateSampling()
     if (m_monitorDesired != m_monitorApplied)
         applyMonitorRequest();
 
+    m_gpuTimestampsDesired = !m_visibleDocks.isEmpty() && available()
+                             && m_engine != nullptr && m_engine->gpuTimestampFfiAvailable();
+    if (m_gpuTimestampsDesired != m_gpuTimestampsApplied)
+        applyGpuTimestampRequest();
+
     if (m_sampleTimer.isActive() != wasActive) {
         updateStatus();
         emit samplingChanged();
@@ -901,6 +922,52 @@ void StatsBridge::applyMonitorRequest()
                          .arg(EngineBridge::codeName(code), m_engine->ffiError()));
 }
 
+void StatsBridge::applyGpuTimestampRequest()
+{
+    if (m_engine == nullptr || !m_engine->gpuTimestampFfiAvailable())
+        return;
+    const qint32 code = m_engine->setGpuTimestamps(m_gpuTimestampsDesired);
+    if (code == FERROUS_OK) {
+        m_gpuTimestampsBusyLogged = false;
+        if (m_gpuTimestampsApplied != m_gpuTimestampsDesired) {
+            m_gpuTimestampsApplied = m_gpuTimestampsDesired;
+            // Read the flag back so "on" means the engine accepted it, not
+            // merely that the request was sent.
+            const qint32 actual = m_engine->gpuTimestamps();
+            if (actual >= 0)
+                m_gpuTimestampsApplied = actual != 0;
+            qInfo().noquote() << "[stats] gpu timestamps"
+                              << (m_gpuTimestampsApplied ? "on" : "off");
+            updateStatRows();
+            updateStatus();
+            emit samplingChanged();
+            emit sampleUpdated();
+        }
+        return;
+    }
+    if (code == FERROUS_E_BUSY || code == FERROUS_E_AGAIN) {
+        // A synchronous command owns the engine: retry on the next tick.
+        if (!m_gpuTimestampsBusyLogged) {
+            qInfo().noquote() << "[stats] set_gpu_timestamps"
+                              << (m_gpuTimestampsDesired ? "true" : "false") << "->"
+                              << EngineBridge::codeName(code) << "(retrying next tick)";
+            m_gpuTimestampsBusyLogged = true;
+        }
+        return;
+    }
+    if (code == FERROUS_E_NOT_RUNNING) {
+        // The engine restarted/stopped; the next engine status change retries.
+        return;
+    }
+    if (!m_gpuTimestampsMissingLogged) {
+        qWarning().noquote() << "[stats] set_gpu_timestamps:"
+                             << EngineBridge::codeName(code) << m_engine->ffiError();
+        m_gpuTimestampsMissingLogged = true;
+    }
+    setLastError(QStringLiteral("set_gpu_timestamps: %1 - %2")
+                     .arg(EngineBridge::codeName(code), m_engine->ffiError()));
+}
+
 void StatsBridge::poll()
 {
     if (m_engine == nullptr)
@@ -914,6 +981,8 @@ void StatsBridge::poll()
 
     if (m_monitorDesired != m_monitorApplied)
         applyMonitorRequest();
+    if (m_gpuTimestampsDesired != m_gpuTimestampsApplied)
+        applyGpuTimestampRequest();
 
     QString json;
     const qint32 code = m_engine->statsJson(&json);
@@ -980,6 +1049,10 @@ void StatsBridge::pollOutputs()
 void StatsBridge::parseStats(const QJsonObject &root)
 {
     Sample sample = sampleFromJson(root, &m_prevPipeline, &m_prevPipeline);
+    // The engine reports the collection flag; when the key is absent (older
+    // DLL) fall back to the toggle this bridge requested.
+    sample.gpuTimestamps =
+        root.value(QStringLiteral("gpu_timestamps")).toBool(m_gpuTimestampsApplied);
     m_latest = sample;
     m_haveSample = true;
     pushSample(sample);
@@ -1229,12 +1302,16 @@ void StatsBridge::updateStatRows()
 
         m_renderingRows->setRow(
             QStringLiteral("gpu_pass"),
-            s.gpuValid ? QString::number(s.gpuMs, 'f', 3) : QStringLiteral("n/a"),
+            s.gpuValid ? QString::number(s.gpuMs, 'f', 3)
+                       : s.gpuTimestamps ? QStringLiteral("n/a")
+                                         : QStringLiteral("n/a (timestamps off)"),
             s.gpuValid ? QStringLiteral("ms") : QString(),
             s.gpuValid ? QStringLiteral("none") : QStringLiteral("idle"), -1.0,
             s.gpuValid ? QString()
-                       : QStringLiteral("GPU timestamps off (start the engine with "
-                                        "FERROUS_GPU_STATS=1)"));
+                       : s.gpuTimestamps
+                             ? QStringLiteral("no reading yet (first composed frame)")
+                             : QStringLiteral("GPU pass timestamps are off while the Stats and "
+                                              "Performance docks are closed"));
 
         m_renderingRows->setRow(QStringLiteral("gpu_wait"),
                                 QString::number(s.gpuWaitMs, 'f', 2),

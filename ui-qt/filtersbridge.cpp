@@ -80,6 +80,56 @@ QString valueText(const QJsonValue &value)
     return QString();
 }
 
+// The engine stores filter parameters as f32 and widens them back to f64 in the
+// collection JSON (`opacity: 0.9` comes back as `0.9000000357627869`). An exact
+// QJson comparison would label a successful write "not saved", so numeric
+// leaves are compared at float precision; strings, bools and nulls stay exact.
+bool numberEqual(double a, double b)
+{
+    if (a == b)
+        return true;
+    const float fa = static_cast<float>(a);
+    const float fb = static_cast<float>(b);
+    if (fa == fb)
+        return true;
+    const double scale = qMax(1.0, qMax(qAbs(a), qAbs(b)));
+    return qAbs(a - b) <= 1e-6 * scale;
+}
+
+bool jsonFloatEqual(const QJsonValue &a, const QJsonValue &b)
+{
+    if (a.isDouble() && b.isDouble())
+        return numberEqual(a.toDouble(), b.toDouble());
+    if (a.isArray() && b.isArray()) {
+        const QJsonArray left = a.toArray();
+        const QJsonArray right = b.toArray();
+        if (left.size() != right.size())
+            return false;
+        for (int i = 0; i < left.size(); ++i) {
+            if (!jsonFloatEqual(left.at(i), right.at(i)))
+                return false;
+        }
+        return true;
+    }
+    if (a.isObject() && b.isObject()) {
+        const QJsonObject left = a.toObject();
+        const QJsonObject right = b.toObject();
+        if (left.size() != right.size())
+            return false;
+        for (auto it = left.constBegin(); it != left.constEnd(); ++it) {
+            if (!right.contains(it.key()) || !jsonFloatEqual(it.value(), right.value(it.key())))
+                return false;
+        }
+        return true;
+    }
+    return a == b;
+}
+
+bool chainsEqual(const QJsonArray &a, const QJsonArray &b)
+{
+    return jsonFloatEqual(QJsonValue(a), QJsonValue(b));
+}
+
 } // namespace
 
 FiltersBridge::FiltersBridge(EngineBridge *engine, QObject *parent)
@@ -404,7 +454,8 @@ void FiltersBridge::setStatus(const QString &status, const QString &error)
 
 bool FiltersBridge::dirty() const
 {
-    return m_videoChain != m_engineVideo || m_audioChain != m_engineAudio;
+    return !chainsEqual(m_videoChain, m_engineVideo)
+        || !chainsEqual(m_audioChain, m_engineAudio);
 }
 
 bool FiltersBridge::canApply() const
@@ -555,10 +606,11 @@ void FiltersBridge::onCollectionChanged()
     m_sourceName = item.value(QStringLiteral("name")).toString();
     updateEngineChains(item);
     // A local chain that matched the engine (no unapplied edit) follows the
-    // collection; a dirty one wins until Revert/Apply.
-    if (m_videoChain == oldVideo)
+    // collection; a dirty one wins until Revert/Apply. Matching uses float
+    // precision because the engine widens its f32 parameters to f64.
+    if (chainsEqual(m_videoChain, oldVideo))
         m_videoChain = m_engineVideo;
-    if (m_audioChain == oldAudio)
+    if (chainsEqual(m_audioChain, oldAudio))
         m_audioChain = m_engineAudio;
     emit sourceChanged();
     rebuildRows();
@@ -1097,17 +1149,24 @@ bool FiltersBridge::apply()
     }
 
     // Confirm through the collection, not through the call's return code: the
-    // FFI accepts unknown item keys silently.
-    if (m_videoChain != m_engineVideo || m_audioChain != m_engineAudio) {
+    // FFI accepts unknown item keys silently. Numeric leaves are compared at
+    // float precision (the engine stores f32 and widens to f64 on read back).
+    if (!chainsEqual(m_videoChain, m_engineVideo)
+        || !chainsEqual(m_audioChain, m_engineAudio)) {
         const QString message =
             QStringLiteral("ferrous_source_update_json accepted the item but the collection did "
-                           "not keep video_filters/audio_filters (the FFI ItemPatch has no filter "
-                           "fields yet). Nothing was saved; the local chain is kept.");
+                           "not keep video_filters/audio_filters. The loaded ferrous_ffi.dll may "
+                           "predate filter persistence; nothing was saved and the local chain is "
+                           "kept.");
         qWarning().noquote() << "[filters]" << message;
-        setStatus(QStringLiteral("not saved: the engine FFI ignores filter fields"), message);
+        setStatus(QStringLiteral("not saved: the collection kept the previous filter chains"),
+                  message);
         return false;
     }
 
+    // The write is confirmed: adopt the engine's exact document (f32-widened
+    // numbers and all), so a later collection refresh compares clean.
+    adoptEngineChains();
     m_advanced.clear();
     setStatus(QStringLiteral("applied %1 video · %2 audio filter(s)")
                   .arg(m_videoChain.size())

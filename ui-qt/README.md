@@ -19,11 +19,14 @@ closed-by-default **Browser** dock (View → Browser) that hosts a live WebView2
 page, the closed-by-default **Soundboard** dock (View → Soundboard) that hosts
 the 4×4 pad grid and inline pad editor, and the closed-by-default **TikTok
 LIVE** / **TikTok LIVE Chat** docks (View → …) that talk to the headless TikTok
-service through `ferrous_tiktok_ffi.dll`. The **VST3** tab in the Properties
-group hosts a plugin through `ferrous_vst3_ffi.dll` (scan, parameters, programs,
-state and the plugin's own editor in a native child window). Panels can be tabbed
-together, floated into real native windows, split arbitrarily, and re-docked by
-dragging. A versioned `ferrous.dock-layout` envelope persists the workspace.
+service through `ferrous_tiktok_ffi.dll`, and the closed-by-default **Multiview**
+dock (View → Multiview / projectors dock) that edits and previews the
+multiview/projector configuration from `ferrous_multiview_ffi.dll`. The **VST3**
+tab in the Properties group hosts a plugin through `ferrous_vst3_ffi.dll` (scan,
+parameters, programs, state and the plugin's own editor in a native child window).
+Panels can be tabbed together, floated into real native windows, split arbitrarily,
+and re-docked by dragging. A versioned `ferrous.dock-layout` envelope persists the
+workspace.
 
 Scenes, Sources and Properties are **engine-backed**: `EngineBridge` parses
 `ferrous_engine_collection_json()` into `scenes`/`sources`, and the panels call
@@ -229,7 +232,6 @@ The OBS import wizard, Pre-flight checks and Save diagnostics need their three
 DLLs beside the exe. All three are loaded with `QLibrary` at startup, so a
 missing copy disables only that dialog (and would fail the packaged-process
 check, which is why `package-qt.ps1` asserts them):
-
 ```bat
 cargo build --release -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi
 copy /Y target\release\ferrous_obsimport_ffi.dll ui-qt\build\
@@ -241,6 +243,19 @@ CMake copies each when present; `package-qt.ps1` requires, stages, asserts and
 checks the loaded module path of all three. The headers are committed under
 `crates/ferrous-{obsimport,preflight,diagnostics}-ffi/include/`, so no Rust
 toolchain is needed to compile the shell.
+
+The Multiview dock needs `ferrous_multiview_ffi.dll` beside the exe (loaded with
+`QLibrary` at startup, so a missing copy disables only that dock):
+
+```bat
+cargo build --release -p ferrous-multiview-ffi
+copy /Y target\release\ferrous_multiview_ffi.dll ui-qt\build\
+```
+
+CMake copies it when present; `package-qt.ps1` requires, stages, asserts and
+checks the loaded module path and the Qt log reference. The header
+`crates/ferrous-multiview-ffi/include/ferrous_multiview.h` is committed, so no
+Rust toolchain is needed to compile the shell.
 
 ## Deploy and run
 
@@ -289,7 +304,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 
 ## Docking (KDDockWidgets 2.5.1)
 
-`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and fourteen
+`Main.qml` declares a `KDDW.DockingArea` with `uniqueName: "FerrousMain"` and fifteen
 `KDDW.DockWidget`s. The stable panel manifest is:
 
 | id | title | default position | content |
@@ -308,6 +323,7 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `soundboard` | Soundboard | **closed** tab in the bottom-right group; View → Soundboard | `SoundboardPanel` (4×4 pad grid + `PadEditor`) |
 | `tiktok` | TikTok LIVE | **closed** tab in Controls; View → TikTok LIVE | `TikTokDock` (sign-in, title/category/mature, Go Live) |
 | `tiktok-chat` | TikTok LIVE Chat | **closed** tab in the bottom-right group; View → TikTok LIVE Chat | `TikTokChatDock` (room feed + live numbers) |
+| `multiview` | Multiview | **closed** tab in the bottom-right group; View → Multiview / projectors dock | `MultiviewPanel` (geometry preview, tiles, grid/labels/safe-area, projector targets) |
 
 The default layout is built in `Main.qml::buildDefaultLayout()` with
 `addDockWidget`/`addDockWidgetAsTab`:
@@ -325,6 +341,7 @@ browser: a closed tab in the Controls group, not visible until View → Browser
 soundboard: a closed tab in the bottom-right group, not visible until View → Soundboard
 tiktok: a closed tab in the Controls group, not visible until View → TikTok LIVE
 tiktok-chat: a closed tab in the bottom-right group, not visible until View → TikTok LIVE Chat
+multiview: a closed tab in the bottom-right group, not visible until View → Multiview / projectors dock
 ```
 
 KDDW 2.5.1 can collapse a nested `OnBottom` split to the guest's minimum width
@@ -347,7 +364,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 ```json
 {
   "schema": "ferrous.dock-layout",
-  "schemaVersion": 8,
+  "schemaVersion": 9,
   "app": "FerrousStudio",
   "kddwVersion": "2.5.1",
   "qtVersion": "6.8.3",
@@ -408,6 +425,11 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   new tab, so it is refused before restore and the default layout is kept. The
   tab is open by default and is also reopened by Properties' **Filters…** and
   **View → Filters dock**.
+- **Schema v9**: the manifest grew to fifteen panels with `multiview`
+  (Multiview), a closed tab in the bottom-right Stats/Performance group. A v8 (or
+  older) envelope cannot name the new dock, so it is refused before restore and
+  the default layout is kept. **View → Multiview / projectors dock** reopens it.
+  The validator, snapshot/rollback and default-layout fallback are unchanged.
 - **Atomic write**: `QSaveFile`; `layoutVersion` increments on every save.
 - **Save/load timing**: normal runs save on `aboutToQuit`; evidence runs save
   explicitly at the point they want captured. `--verify` does not auto-save on
@@ -416,7 +438,7 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
   (`2.5.1`), `serializationVersion == 3`, main window `FerrousMain`, the
   `allDockWidgets` set equals the panel manifest, no duplicate/unknown ids in
   frames or closed docks, valid `currentTabIndex`, and the workspace manifest
-  contains exactly the fourteen known panel ids. Unknown ids are refused before
+  contains exactly the fifteen known panel ids. Unknown ids are refused before
   `restoreLayout()` is called.
 - **Defensive restore / rollback**: `LayoutSaver::restoreLayout()` is not
   transactional in 2.5.1. The adapter snapshots the current layout first,
@@ -570,18 +592,21 @@ machine, so the transition evidence uses the replay buffer instead.
 ## Stats and Performance docks (engine statistics)
 
 `statsbridge.{h,cpp}` (context property `statsBridge`) replaces the two static
-placeholders with the data committed in `2a2f5e0`/`07ea8b7`. No Rust change was
-needed; the bridge uses three exports:
+placeholders with the data committed in `2a2f5e0`/`07ea8b7`. The bridge uses four
+exports:
 
 | Export | Use |
 |---|---|
-| `ferrous_engine_stats_json` | 250 ms sample: fps, render/worst frame time, GPU time/wait/stalls, lagged frames, frame count, the 34 pipeline counters, per-destination stream state and the `system` block |
+| `ferrous_engine_stats_json` | 250 ms sample: fps, render/worst frame time, GPU time/wait/stalls, the `gpu_timestamps` collection flag, lagged frames, frame count, the 34 pipeline counters, per-destination stream state and the `system` block |
 | `ferrous_engine_set_system_monitor` | turns the engine's 1 Hz CPU/GPU/process sampler on with the first dock and off with the last |
+| `ferrous_engine_set_gpu_timestamps` / `ferrous_engine_gpu_timestamps` | turns GPU pass timestamps on with the first dock, off with the last, and reads the flag back |
 | `ferrous_outputs_get_json` | 1 Hz output snapshot (state, elapsed, frames, skipped, bitrate, speed, bytes, path, link senders) |
 
-Both stats exports are optional at load time; an older DLL logs
+The stats exports are optional at load time; an older DLL logs
 `stats entry points: MISSING` and the panels show "FFI unavailable" instead of
-numbers. `EngineBridge::statsFfiAvailable()` gates the poll.
+numbers. `EngineBridge::statsFfiAvailable()` gates the poll. The two GPU timestamp
+exports are separately optional: without them the bridge skips the toggle, logs
+`gpu timestamp entry points: MISSING` and the GPU row stays `n/a`.
 
 ### Timer and sampling policy (binding)
 
@@ -598,6 +623,15 @@ numbers. `EngineBridge::statsFfiAvailable()` gates the poll.
   `FERROUS_E_BUSY` (a synchronous command owns the engine) is not an error: the
   bridge marks the request pending, logs it once and retries on the next tick.
   It never blocks the GUI thread.
+- **GPU timestamp lifecycle.** The same gate calls
+  `ferrous_engine_set_gpu_timestamps(true)` with the first dock and `false` with
+  the last, reads the flag back with `ferrous_engine_gpu_timestamps()` and
+  exposes it as `gpuTimestamps`. `E_BUSY` is retried on the next tick. The
+  `gpu_ms` row shows `n/a (timestamps off)` **only** while the engine's
+  `gpu_timestamps` flag is false; when the flag is on but no reading has arrived
+  it shows plain `n/a` with the reason. Collection costs one
+  resolve/copy/map per composed frame, so it is off whenever both docks are
+  closed.
 - **`ferrous_outputs_get_json` at 1 Hz** — every fourth tick. The Controls dock
   keeps its own 4 Hz snapshot; this is the only additional caller.
 - **`"state":"busy"` tolerance.** A busy/starting/applying snapshot keeps the
@@ -670,11 +704,12 @@ interval, CPU/GPU percentages, memory shares, process memory of system memory).
 
 ### Known engine-side gaps
 
-- **GPU time is n/a by default.** `gpu_ms` is `null` unless GPU pass timestamps
-  are on, and the C ABI has no `set_gpu_timestamps` entry point (only
-  `ferrous_engine_set_system_monitor`). Run the engine with
-  `FERROUS_GPU_STATS=1` (or `FERROUS_PERF_LOG=1`) to get the number; until then
-  the panel shows `n/a` and says why. No value is invented.
+- **GPU time needs the toggle.** `gpu_ms` is null until GPU pass timestamps are
+  on. The Stats/Performance gate now turns them on while a dock is open and off
+  when both close; the flag is visible as `gpu_timestamps`/`gpuTimestamps`. A
+  loaded `ferrous_ffi.dll` that predates the two exports leaves the row `n/a`
+  and the bridge logs `gpu timestamp entry points: MISSING`. No value is
+  invented. (`FERROUS_GPU_STATS=1` still forces collection from process start.)
 - **No per-source array** (above).
 - **No frame-time target** in the snapshot: the frame-time bar is measured
   against the observed frame interval, not a configured fps target.
@@ -703,12 +738,167 @@ touches an operator profile. `setVisible(id, visible)` writes and syncs;
 - `74-stats-broadcast.png`, `75-performance-broadcast.png` — Broadcast.
 
 The run logs `stats bridge: … poll: 250 ms | ring: 120`, the sampled report
-(`available sampling monitor state samples stale system cores gpu json_bytes
-columns series outputs stages hidden fps render_ms`), the delta report, the row
-and visibility reports, the hidden-stat round-trip through the ini file, the
-five graph series with their lengths and axis ceilings, the top three stages,
-the encoder summary, and the sampling gate (closing both docks →
-`sampling: false | monitor: false`; reopening Stats → both true again).
+(`available sampling monitor gpu_timestamps gpu_flag state samples stale system
+cores gpu json_bytes columns series outputs stages hidden fps render_ms`), the
+delta report, the row and visibility reports, the hidden-stat round-trip through
+the ini file, the five graph series with their lengths and axis ceilings, the top
+three stages, the encoder summary, and the sampling gate (closing both docks →
+`sampling: false | monitor: false | gpu timestamps: false`; reopening Stats →
+`sampling: true | monitor: true | gpu timestamps: true` with
+`gpu available: true`, so `gpu_ms` becomes a real number).
+
+## Multiview and projector panel (configuration preview)
+
+The **`multiview`** dock (title **Multiview**, objectName `dw-multiview`) is a
+closed tab in the bottom-right Stats/Performance group, reopened from **View →
+Multiview / projectors dock**. It is a pure QML panel: no native child HWND, no
+dock beyond KDDW, no engine handle.
+
+> **This panel edits and previews configuration only.** The P1-6 auxiliary
+> renderer (the one that draws scene textures into these rectangles and opens
+> projector windows) does not exist yet. Nothing here drives a compositor, opens
+> a window or sends a command to the engine. The dock says so in a banner, and
+> each preview tile is labelled `P1-6 renders here`. The rectangles are exactly
+> what that renderer will receive.
+
+`MultiviewPanel.qml` is the dock; `multiviewbridge.{h,cpp}` is the data layer
+over `crates/ferrous-multiview-ffi` (header
+`crates/ferrous-multiview-ffi/include/ferrous_multiview.h`). The library is
+pure data and integer math, so the panel works without an engine.
+
+| File | Role |
+|---|---|
+| `multiviewbridge.h/.cpp` | loads `ferrous_multiview_ffi.dll`, owns the `ferrous.multiview/1` config, validates it, calls `geometry_json`, exposes tiles/grid/warnings/projectors |
+| `MultiviewPanel.qml` | geometry canvas, grid/label/safe-area controls, tile assignment, projector target list, errors |
+
+### Build and payload
+
+```powershell
+cargo build --release -p ferrous-multiview-ffi   # ferrous_multiview_ffi.dll
+cmake --build ui-qt\build                        # copies it next to the exe
+pwsh -File tools/package-qt.ps1                  # stages + asserts it
+```
+
+CMake copies `target\release\ferrous_multiview_ffi.dll` next to
+`ferrous_qt.exe`. `package-qt.ps1` requires, stages and asserts the DLL (present
+and non-empty), asserts the staged process loaded it **from the staging folder**,
+and asserts the Qt log names the staged path — the same pattern as the other FFI
+DLLs. The bridge loads it at startup even while the dock is closed, so the
+packaged-process check sees it.
+
+### DLL lookup, ABI and exports
+
+Lookup order: `FERROUS_MULTIVIEW_DLL` (file or directory),
+`<exe>\ferrous_multiview_ffi.dll`,
+`<exe>\..\..\target\release\ferrous_multiview_ffi.dll`, the debug tree, then
+`<cwd>\target\release`. The ABI must be `0x00010000`. A missing or incomplete DLL
+is not fatal: `available` is false, the panel shows the tried paths and the
+cargo command, and the rest of the shell is unchanged.
+
+| Export | Use |
+|---|---|
+| `ferrous_multiview_abi_version` / `_version_string` | load check and header |
+| `ferrous_multiview_config_json` | initial defaults; **Defaults** reloads them |
+| `ferrous_multiview_validate_json` | full validation with `{path, code, message}` for every error |
+| `ferrous_multiview_geometry_json(config, w, h)` | the single source of every rectangle the preview draws |
+| `ferrous_multiview_last_error` / `_string_free` | FFI failures and release of every Rust string |
+
+### Geometry is never recomputed in QML (binding)
+
+`MultiviewBridge::setCanvasSize()` forwards the preview item's logical pixel
+size (clamped to 64×36…16384). On every config change and every preview resize
+the bridge calls `ferrous_multiview_geometry_json()` and exposes a flat
+projection of the result:
+
+- `grid` — columns, rows, tile width/height, gap, margin, requested gap/margin,
+  `auto`;
+- `tiles[]` — `index`, `scene`, `fit`, `muted`, tile `x/y/width/height`,
+  `sourceX…`, `destX…`, `uv`, `labelText`, `hasLabel`, `labelX…`,
+  `safeX…`;
+- `emptyCells[]`, `safeRect`, and `warnings[]` (e.g. `gap_reduced`).
+
+QML places one clipped delegate at each tile rect and draws `dest_rect` inside
+it, so a `cover` fit overflows and is clipped exactly as the renderer will clip
+it, while `contain` letterboxes. Labels use `label_rect` + `label_text`;
+title-safe guides use `safe_area.rect` / `safe_rect`. The grid, gap, margin and
+tile size are **only** read from the bridge.
+
+### Controls
+
+- **Grid**: auto grid, or manual columns/rows (0 = derive), gap 0–64 px and
+  margin 0–256 px (clamped as the crate documents). The summary shows the
+  *actual* grid from the geometry, plus `auto`/`manual`.
+- **Labels**: on/off, corner (`top-left`, `top-right`, `bottom-left`,
+  `bottom-right`), max characters 1–128.
+- **Title-safe guides**: toggles the 5 % canvas/tile safe rects.
+- **Tiles**: append/remove; per tile the scene (editable combo fed by the
+  current collection), `contain`/`cover`/`stretch`, a label override and the
+  mute flag. Tile count drives the auto grid.
+- **Projector targets**: add/remove; id, target (`scene`, `program`,
+  `multiview`), scene for a scene projector, display id, fullscreen and the
+  window rect (x/y ±32768, width 160…16384, height 90…16384).
+- **Validation**: every change is validated by the crate. Errors are listed
+  with their paths. `loadConfigJson()` (also the verify hook) **rejects** an
+  invalid or non-JSON document, keeps the working config and exposes the
+  rejected paths in `lastLoadErrors`/`lastError`; a valid document replaces the
+  working config.
+
+### Offline evidence
+
+`--verify` cases 166–172 float the dock and log:
+
+```text
+qml: [verify] multiview bridge: true | {"available":true,"valid":true,…}
+qml: [verify] multiview defaults: valid: true | tiles: 0 | projectors: 0
+qml: [verify] multiview grid 2 tiles: 1x2 | tile: 200x167
+qml: [verify] multiview grid 4 tiles: 1x4 | tile: 200x81
+qml: [verify] multiview tile count changed grid: true
+qml: [verify] multiview geometry: {"tiles":4,"canvas":"414x733","overlap":0,
+              "outside":0,"sameSize":true,"destInside":true,"labelInside":true}
+qml: [verify] multiview invalid accepted: false
+qml: [verify] multiview invalid errors: [{"code":"unknown_field",…},
+              {"code":"out_of_range","path":"gap_px"},
+              {"code":"missing_source","path":"tiles[0].scene"}]
+qml: [verify] multiview invalid kept: true | tiles: 4 | projectors: 2
+qml: [verify] multiview remove projector: true | projectors: 1
+qml: [verify] multiview dock closed: true | panel visible: false
+qml: [verify] multiview dock reopened: true | panel visible: true
+```
+
+Screenshots (`ui-qt\build\verify\`):
+
+| File | Shows |
+|---|---|
+| `88-multiview-graphite.png` | Floating Multiview dock (760×860): 4 tiles from the geometry JSON, cover fit on tile 2, label override, safe-area guides, tile/projector editors, CONFIG PREVIEW banner |
+| `88b-multiview-graphite-root.png` | The same dock in the workspace |
+| `89-multiview-glass.png` / `89b-…-root.png` | Studio Glass |
+| `90-multiview-broadcast.png` / `90b-…-root.png` | Broadcast |
+
+The geometry check is computed from the bridge projection (not from QML
+layout): pairwise non-overlap, every tile inside the canvas, equal tile sizes,
+`dest_rect`/`label_rect` inside their tile. Tile pixel sizes follow the preview
+canvas, so the `200x…` numbers above change with the dock size; the invariants
+do not. `--verify-restore` logs the restored `multiview` dock state from the
+schema-v9 envelope.
+
+The config document lives in memory for this pass (reloaded from
+`ferrous_multiview_config_json` at startup); persisting it to a user file lands
+with the P1-6 renderer, which is the first consumer that needs it across runs.
+
+### What the P1-6 renderer still needs
+
+- The auxiliary composition pass that consumes the **same** config JSON and
+  geometry JSON: draw `dest_rect` with `uv` per tile and never recompute the
+  grid. The crate README calls this the renderer contract.
+- Real scene textures per tile (one composed frame per scene), a canvas/ring at
+  the projector's output size, and a `multiview` projector fed by
+  `geometry_json(config, projector_w, projector_h)`.
+- Projector window lifecycle: pick the display, fullscreen vs windowed, Esc /
+  double-click behaviour, and per-monitor DPI. Those are the egui shell's
+  projector semantics (`app.rs`), not part of this configuration panel.
+- GPU-budget evidence: `GPU-BUDGET.md` classifies an extra composition pass as
+  needs-proof, so P1-6 lands with render-bench and `gpu-probe` numbers before
+  the panel's "renderer available" state can be turned on.
 
 ## Preview paths
 
@@ -1309,8 +1499,9 @@ dedicated **`vst3`** panel (title **VST3**, objectName `dw-vst3`) as the second
 tab of the **Properties** group. The default layout keeps Properties current;
 **View → VST3 plugin dock** closes/reopens it. Adding this panel bumped the dock
 envelope to **schema v6** (thirteen panels); the engine-backed Controls/Mixer
-step bumped it again to **schema v7** (same manifest, new generation), and the
-Filters tab to **schema v8** (fourteen panels).
+step bumped it again to **schema v7** (same manifest, new generation), the
+Filters tab to **schema v8** (fourteen panels), and the Multiview dock to
+**schema v9** (fifteen panels).
 
 `Vst3Panel.qml` owns the picker/scan UI, the parameter list, the program
 selector, state save/load and the editor placeholder. The C++ side is split in
@@ -1610,15 +1801,15 @@ crate keep that honest by reading `ferrous-render/src/filters.rs` and
 * `revert()` reloads both chains from the scene item and clears the advanced
   toggles.
 
-> **Engine gap (not changed here).** In this branch `ferrous_source_update_json`
-> deserialises the item into `ItemPatch` (`name`, `source`, `visible`, `locked`,
-> `keep_running`, `transform`) and ignores unknown keys. The call therefore
-> returns `FERROUS_OK` but `video_filters`/`audio_filters` are not stored, and the
-> collection re-read proves it. The panel reports
-> **"not saved: the engine FFI ignores filter fields"** and keeps the local chain
-> + `dirty`, so the edit can be applied again once the FFI carries the fields.
-> The two-field `ItemPatch` change belongs to `crates/ferrous-ffi` (outside this
-> task's ownership); nothing in `ui-qt/` fakes a successful save.
+> **Float round-trip.** `ferrous_source_update_json` stores filter parameters as
+> `f32`; the collection JSON widens them back to `f64`, so `opacity: 0.9` reads
+> back as `0.9000000357627869`. Apply confirms the write by re-reading the
+> collection and comparing numeric leaves at float precision (strings, bools,
+> nulls and object keys compare exactly). A confirmed write re-adopts the
+> engine's exact chains, so `dirty` clears; a genuine no-op still reports
+> **"not saved: the collection kept the previous filter chains"** and keeps the
+> local chain. A loaded `ferrous_ffi.dll` that predates filter persistence takes
+> that same path (no state is faked).
 
 ### Parameter editors
 
@@ -1680,8 +1871,12 @@ qml: [verify] filters invalid patch (speed_x=9999): false
 qml: [verify] filters invalid path: [0].speed_x: Horizontal must be from -500 to 500 px/s
 qml: [verify] filters invalid kept the chain: […] | still valid: true | dirty: true
 qml: [verify] filters recover speed_x=40: true | status: Scroll Horizontal = 40
-qml: [verify] filters apply: false | status: not saved: the engine FFI ignores filter fields
-qml: [verify] filters reloaded video_filters: 0 | local: 3 | persisted: false | dirty: true
+qml: [verify] filters float compare 0.9 vs f32-widened: true
+qml: [verify] filters apply: true | status: applied 3 video · 0 audio filter(s) | error:
+qml: [verify] filters reloaded video_filters: 3 | local: 3 | persisted: true
+                | persisted vs pre-apply: true | dirty: false
+qml: [verify] filters opacity round-trip: local 0.9 | engine 0.9 | equal: true
+qml: [verify] filters add-with-filters: true | scene: 0 | rows: 1 | chains equal: true
 qml: [verify] filters preset save: true | saved preset 'verify-filters'
 qml: [verify] filters preset duplicate: false | a preset named 'Verify-Filters'
                 already exists (names ignore case)
@@ -1692,12 +1887,17 @@ qml: [verify] filters preset import: true | imported 1 preset(s): verify-filters
 qml: [verify] filters preset cleanup: true | presets: 0
 ```
 
-`persisted: false` is the FFI gap described above: the panel's one
-`ferrous_source_update_json` call is accepted but the collection re-read has
-`video_filters: []`, and the panel keeps the chain as unsaved. It is deliberately
-logged, not hidden.
+`persisted vs pre-apply: true` is the float-round-trip proof: the chain kept
+before Apply (`opacity: 0.9`) and the engine's copy compare equal, so a
+successful write is not reported as unsaved. The self-test
+`filters float compare 0.9 vs f32-widened: true` exercises the exact f32/f64
+pair (`0.9` vs `0.9000000357627869`) through the same comparison, and
+`add-with-filters` proves `ferrous_source_add_json` keeps a chain on a newly
+added source. With a `ferrous_ffi.dll` older than the persistence change the
+run logs `apply: false | status: not saved: the collection kept the previous
+filter chains` and keeps the local chain — deliberately, never hidden.
 
-The separate restore process accepts the v8 envelope with the new tab:
+The separate restore process accepts the v9 envelope with the new dock:
 
 ```text
 [layout] restored …\ferrous-dock-layout.json version 5
@@ -2975,7 +3175,7 @@ ui-qt/
   tiktokchatmodel.h/.cpp   bounded QAbstractListModel (400 rows) for the room feed
   Theme.qml                pragma Singleton, three palettes, glass levels, tokens
   GlassBackdrop.qml        cached Canvas bg + 3 static Glass blobs
-  Main.qml                 1440x860 window, KDDW DockingArea + fourteen docks, default layout,
+  Main.qml                 1440x860 window, KDDW DockingArea + fifteen docks, default layout,
                            save/restore/reset, preview-mode switch, verify runs
   Toolbar.qml              brand, scene, theme/glass, layout save/restore/reset, chips
   ScenesPanel.qml          engine scene list, add/remove/rename/drag-reorder

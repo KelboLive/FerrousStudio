@@ -13,7 +13,7 @@ import com.kdab.dockwidgets 2.0 as KDDW
 //
 // KDDW panel ids are the stable manifest used by docklayoutcontroller.*:
 //   scenes, sources, preview, controls, properties, mixer, stats, performance,
-//   browser, soundboard, tiktok, tiktok-chat, vst3, filters
+//   browser, soundboard, tiktok, tiktok-chat, vst3, filters, multiview
 //
 // The Browser dock (Custom Browser Dock in the egui app) is a WebView2 child
 // HWND over browserArea. It is declared but closed in the default layout and
@@ -100,6 +100,7 @@ ApplicationWindow {
     readonly property bool tiktokChatOpen: tiktokChatDw.isOpen
     readonly property bool vst3Open: vst3Dw.isOpen
     readonly property bool filtersOpen: filtersDw.isOpen
+    readonly property bool multiviewOpen: multiviewDw.isOpen
     property bool viewMenuOpen: false
 
     // Native WebView2 airspace guard: in-scene QML cannot draw over the child
@@ -206,6 +207,11 @@ ApplicationWindow {
         // TikTok LIVE Chat sits with Soundboard in the bottom-right group.
         statsDw.addDockWidgetAsTab(tiktokChatDw);
         tiktokChatDw.close();
+        // Multiview/projector configuration is out of the default layout too.
+        // The P1-6 renderer does not exist yet, so the dock edits and previews
+        // geometry only; View → Multiview / projectors dock reopens it.
+        statsDw.addDockWidgetAsTab(multiviewDw);
+        multiviewDw.close();
     }
 
     // KDDW's nested bottom split can collapse the left/right column to the
@@ -219,6 +225,95 @@ ApplicationWindow {
         const right = dockLayout.panelWidth("controls")
         if (right > 0 && right < 340)
             dockLayout.resizePanel("preview", 0, 0, right - 340, 0)
+    }
+
+    // The engine stores filter parameters as f32 and widens them back to f64 when
+    // the collection is read. A float-aware comparison keeps a successful Apply
+    // from being reported as "not saved"; strings/bools compare exactly.
+    function filterValuesEqual(a, b) {
+        if (typeof a === "number" && typeof b === "number")
+            return Math.abs(a - b) <= 1e-6 * Math.max(1, Math.abs(a), Math.abs(b))
+        if (Array.isArray(a) && Array.isArray(b)) {
+            if (a.length !== b.length)
+                return false
+            for (let i = 0; i < a.length; ++i) {
+                if (!root.filterValuesEqual(a[i], b[i]))
+                    return false
+            }
+            return true
+        }
+        if (a && b && typeof a === "object" && typeof b === "object") {
+            const keysA = Object.keys(a)
+            const keysB = Object.keys(b)
+            if (keysA.length !== keysB.length)
+                return false
+            for (let k = 0; k < keysA.length; ++k) {
+                if (!(keysA[k] in b)
+                        || !root.filterValuesEqual(a[keysA[k]], b[keysA[k]]))
+                    return false
+            }
+            return true
+        }
+        return a === b
+    }
+
+    function filterParam(chain, kind, paramId) {
+        for (let i = 0; i < chain.length; ++i) {
+            if (chain[i].kind === kind && chain[i][paramId] !== undefined)
+                return Number(chain[i][paramId])
+        }
+        return NaN
+    }
+
+    // ------------------------------------------------------------ multiview
+    // Geometry invariants checked on the bridge's projection of
+    // `ferrous.multiview.geometry/1`: no overlap, every rect inside the canvas,
+    // equal tile sizes, dest/label inside their tile.
+    function multiviewGeometryReport() {
+        const tiles = multiviewBridge.tiles
+        const w = multiviewBridge.canvasWidth
+        const h = multiviewBridge.canvasHeight
+        let overlap = 0
+        let outside = 0
+        let destOutside = 0
+        let labelOutside = 0
+        let sizeMismatch = 0
+        const firstW = tiles.length > 0 ? tiles[0].width : 0
+        const firstH = tiles.length > 0 ? tiles[0].height : 0
+        for (let i = 0; i < tiles.length; ++i) {
+            const a = tiles[i]
+            if (a.x < 0 || a.y < 0 || a.x + a.width > w || a.y + a.height > h)
+                outside += 1
+            if (a.width !== firstW || a.height !== firstH)
+                sizeMismatch += 1
+            if (a.destX < a.x || a.destY < a.y
+                    || a.destX + a.destWidth > a.x + a.width
+                    || a.destY + a.destHeight > a.y + a.height)
+                destOutside += 1
+            if (a.hasLabel && (a.labelX < a.x || a.labelY < a.y
+                    || a.labelX + a.labelWidth > a.x + a.width
+                    || a.labelY + a.labelHeight > a.y + a.height))
+                labelOutside += 1
+            for (let j = i + 1; j < tiles.length; ++j) {
+                const b = tiles[j]
+                const separated = a.x + a.width <= b.x || b.x + b.width <= a.x
+                                  || a.y + a.height <= b.y || b.y + b.height <= a.y
+                if (!separated)
+                    overlap += 1
+            }
+        }
+        const grid = multiviewBridge.grid
+        return {
+            "tiles": tiles.length,
+            "canvas": w + "x" + h,
+            "overlap": overlap,
+            "outside": outside,
+            "sameSize": sizeMismatch === 0,
+            "destInside": destOutside === 0,
+            "labelInside": labelOutside === 0,
+            "grid": (grid && grid.columns !== undefined)
+                    ? grid.columns + "x" + grid.rows : "unavailable"
+        }
     }
 
     // --------------------------------------------------------------- soundboard
@@ -497,6 +592,7 @@ ApplicationWindow {
             tiktokChatOpen: root.tiktokChatOpen
             vst3Open: root.vst3Open
             filtersOpen: root.filtersOpen
+            multiviewOpen: root.multiviewOpen
             onNativeFallbackToggled: function (value) {
                 root.nativeFallback = value
             }
@@ -541,6 +637,14 @@ ApplicationWindow {
                 else {
                     filtersDw.open()
                     dockLayout.activatePanel("filters")
+                }
+            }
+            onMultiviewToggleRequested: {
+                if (multiviewDw.isOpen)
+                    multiviewDw.close()
+                else {
+                    multiviewDw.open()
+                    dockLayout.activatePanel("multiview")
                 }
             }
             onSaveLayoutRequested: dockLayout.save()
@@ -741,6 +845,17 @@ ApplicationWindow {
                 FiltersPanel {
                     id: filtersPanel
                     selectedSourceId: root.selectedSourceId
+                }
+            }
+
+            KDDW.DockWidget {
+                id: multiviewDw
+                uniqueName: "multiview"
+                title: "Multiview"
+                objectName: "dw-multiview"
+
+                MultiviewPanel {
+                    id: multiviewPanel
                 }
             }
         }
@@ -2322,6 +2437,10 @@ ApplicationWindow {
                             "| performance visible:", performancePanel.visible,
                             "| sampling:", statsBridge.sampling,
                             "| monitor:", statsBridge.monitorActive,
+                            "| gpu timestamps:", statsBridge.gpuTimestamps,
+                            "| gpu available:", statsBridge.gpuTimestampsAvailable,
+                            "| gpu off ok:", !statsBridge.gpuTimestampsAvailable
+                                           || statsBridge.gpuTimestamps === false,
                             "|", statsBridge.verifyReport())
                 root.verifyWaitTicks = 0
                 break
@@ -2332,12 +2451,17 @@ ApplicationWindow {
                 console.log("[verify] stats reopened:", statsDw.isOpen,
                             "| visible:", statsPanel.visible,
                             "| sampling:", statsBridge.sampling,
-                            "| monitor:", statsBridge.monitorActive)
+                            "| monitor:", statsBridge.monitorActive,
+                            "| gpu timestamps:", statsBridge.gpuTimestamps,
+                            "| gpu available:", statsBridge.gpuTimestampsAvailable,
+                            "| gpu on ok:", !statsBridge.gpuTimestampsAvailable
+                                          || statsBridge.gpuTimestamps === true)
                 root.verifyWaitTicks = 0
                 break
             case 141:
                 console.log("[verify] stats sampling after reopen:", statsBridge.sampling,
                             "| monitor:", statsBridge.monitorActive,
+                            "| gpu timestamps:", statsBridge.gpuTimestamps,
                             "|", statsBridge.verifyReport())
                 if (statsDw.isOpen)
                     statsDw.close()
@@ -2643,6 +2767,11 @@ ApplicationWindow {
                     console.log("[verify] filters move 2->0:", filtersBridge.move(2, 0),
                                 "| order:", JSON.stringify(filtersBridge.rows.map(
                                                               function (row) { return row.id })))
+                    // A fractional value exercises the engine's f32 storage: the
+                    // collection reads 0.9 back as 0.9000000357627869, which the
+                    // float-aware Apply check must still accept as saved.
+                    console.log("[verify] filters set color_correction opacity=0.9:",
+                                filtersBridge.setParam(2, "opacity", 0.9))
                     console.log("[verify] filters disable row 1:",
                                 filtersBridge.setEnabled(1, false),
                                 "| enabled:", filtersBridge.rows[1].enabled)
@@ -2688,6 +2817,10 @@ ApplicationWindow {
             case 164:
                 // ---- Filters: Apply, then reload the collection ------------
                 {
+                    console.log("[verify] filters float compare 0.9 vs f32-widened:",
+                                root.filterValuesEqual([ { "opacity": 0.9 } ],
+                                                       [ { "opacity": 0.9000000357627869 } ]))
+                    const localBeforeApply = JSON.parse(filtersBridge.chainJson)
                     console.log("[verify] filters apply:", filtersBridge.apply(),
                                 "| status:", filtersBridge.status,
                                 "| error:", filtersBridge.lastError)
@@ -2698,20 +2831,73 @@ ApplicationWindow {
                     for (let s = 0; s < collection.scenes.length; ++s) {
                         const items = collection.scenes[s].items
                         for (let i = 0; i < items.length; ++i) {
-                            if (Number(items[i].id) === Number(filtersBridge.sourceId))
+                            if (Number(items[i].id) === Number(filtersBridge.sourceId)) {
                                 persisted = items[i].video_filters || []
+                            }
                         }
                     }
+                    // Numeric leaves compare at float precision: the engine stores
+                    // f32 and widens the value back to f64 on read.
+                    const same = persisted !== null
+                                 && root.filterValuesEqual(persisted, local)
+                    const sameBefore = persisted !== null
+                                       && root.filterValuesEqual(persisted, localBeforeApply)
                     console.log("[verify] filters reloaded video_filters:",
                                 persisted === null ? "source missing" : persisted.length,
                                 "| local:", local.length,
-                                "| persisted:", persisted !== null
-                                             && JSON.stringify(persisted) === JSON.stringify(local),
+                                "| persisted:", same,
+                                "| persisted vs pre-apply:", sameBefore,
                                 "| dirty:", filtersBridge.dirty)
-                    if (persisted !== null && JSON.stringify(persisted) !== JSON.stringify(local))
-                        console.log("[verify] filters apply blocked by ferrous-ffi:"
-                                    + " source_update_json's ItemPatch has no"
-                                    + " video_filters/audio_filters fields")
+                    const localOpacity = root.filterParam(local, "color_correction", "opacity")
+                    const engineOpacity = root.filterParam(persisted || [],
+                                                           "color_correction", "opacity")
+                    console.log("[verify] filters opacity round-trip: local", localOpacity,
+                                "| engine", engineOpacity,
+                                "| equal:", Math.abs(localOpacity - engineOpacity) <= 1e-6)
+                    if (!same)
+                        console.log("[verify] filters apply blocked: the loaded ferrous_ffi.dll"
+                                    + " does not persist filter chains")
+
+                    // `ferrous_source_add_json` accepts the same item JSON as
+                    // update, so an added/duplicated source keeps its chains.
+                    // The fixture carries a fractional value so the f32 storage
+                    // is exercised on the add path too.
+                    {
+                        const fixtureChain = [ { "kind": "color_correction",
+                                                 "enabled": true, "gamma": 0,
+                                                 "contrast": 0, "brightness": 0,
+                                                 "saturation": 0, "hue_shift": 0,
+                                                 "opacity": 0.9 } ]
+                        const fixtureItem = {
+                            "name": "Filtered Fixture",
+                            "source": { "kind": "color", "bgra": [0, 0, 255, 255],
+                                        "width": 16, "height": 16 },
+                            "video_filters": fixtureChain,
+                            "audio_filters": []
+                        }
+                        const added = engineBridge.addSourceJson(
+                                          engineBridge.activeScene,
+                                          JSON.stringify(fixtureItem))
+                        engineBridge.refreshCollection()
+                        const after = JSON.parse(engineBridge.collectionJson)
+                        let copyChains = null
+                        for (let s = 0; s < after.scenes.length; ++s) {
+                            const items = after.scenes[s].items
+                            for (let i = 0; i < items.length; ++i) {
+                                if (items[i].name === "Filtered Fixture")
+                                    copyChains = items[i].video_filters || []
+                            }
+                        }
+                        const copyOk = copyChains !== null
+                                       && root.filterValuesEqual(copyChains, fixtureChain)
+                        console.log("[verify] filters add-with-filters:", added,
+                                    "| scene:", engineBridge.activeScene,
+                                    "| rows:", copyChains === null ? "missing"
+                                                                  : copyChains.length,
+                                    "| chains equal:", copyOk)
+                        if (copyChains === null || !copyOk)
+                            console.log("[verify] filters add path dropped the chains")
+                    }
                 }
                 break
             case 165:
@@ -2748,12 +2934,133 @@ ApplicationWindow {
                 }
                 break
             case 166:
-                console.log("[verify] filters final:", filtersBridge.report())
+                // ---- Multiview/projector: config + geometry evidence --------
+                {
+                    console.log("[verify] filters final:", filtersBridge.report())
+                    console.log("[verify] multiview bridge:", multiviewBridge.available,
+                                "|", multiviewBridge.report())
+                    console.log("[verify] multiview defaults: valid:", multiviewBridge.valid,
+                                "| tiles:", multiviewBridge.tileCount,
+                                "| projectors:", multiviewBridge.projectorCount,
+                                "|", multiviewBridge.status)
+
+                    const sceneList = engineBridge.scenes
+                    const sceneName = sceneList.length > 0 ? sceneList[0].name : "Scene 1"
+
+                    multiviewBridge.addProjector()
+                    multiviewBridge.setProjectorTarget(0, "program")
+                    multiviewBridge.setProjectorX(0, 120)
+                    multiviewBridge.setProjectorY(0, 140)
+                    multiviewBridge.setProjectorWidth(0, 960)
+                    multiviewBridge.setProjectorHeight(0, 540)
+                    multiviewBridge.addProjector()
+                    multiviewBridge.setProjectorId(1, "scene-out")
+                    multiviewBridge.setProjectorTarget(1, "scene")
+                    multiviewBridge.setProjectorScene(1, sceneName)
+                    multiviewBridge.setProjectorFullscreen(1, false)
+                    console.log("[verify] multiview projectors:", multiviewBridge.projectorCount,
+                                "|", JSON.stringify(multiviewBridge.projectors))
+
+                    // Tile count drives the auto grid: 2 -> 4 must change it.
+                    multiviewBridge.setTileCount(2)
+                    multiviewBridge.setTileScene(0, sceneName)
+                    multiviewBridge.setTileScene(1,
+                        sceneList.length > 1 ? sceneList[1].name : sceneName)
+                    const grid2 = multiviewBridge.grid.columns + "x" + multiviewBridge.grid.rows
+                    console.log("[verify] multiview grid 2 tiles:", grid2,
+                                "| tile:", multiviewBridge.grid.tileWidth + "x"
+                                          + multiviewBridge.grid.tileHeight)
+                    multiviewBridge.setTileCount(4)
+                    for (let t = 0; t < 4; ++t) {
+                        multiviewBridge.setTileScene(t,
+                            sceneList.length > 0 ? sceneList[t % sceneList.length].name
+                                                 : ("Scene " + (t + 1)))
+                    }
+                    const grid4 = multiviewBridge.grid.columns + "x" + multiviewBridge.grid.rows
+                    console.log("[verify] multiview grid 4 tiles:", grid4,
+                                "| tile:", multiviewBridge.grid.tileWidth + "x"
+                                          + multiviewBridge.grid.tileHeight)
+                    console.log("[verify] multiview tile count changed grid:", grid2 !== grid4)
+
+                    multiviewBridge.setTileFit(1, "cover")
+                    multiviewBridge.setTileLabelOverride(0, "Multiview A")
+                    multiviewBridge.setTileMuted(2, true)
+                    multiviewBridge.setGapPx(6)
+                    multiviewBridge.setMarginPx(10)
+                    multiviewBridge.setSafeArea(true)
+                    multiviewBridge.setLabelsEnabled(true)
+
+                    if (!multiviewDw.isOpen)
+                        multiviewDw.open()
+                    dockLayout.activatePanel("multiview")
+                    if (!dockLayout.floatPanel("multiview", 760, 860))
+                        console.warn("[verify] float multiview failed:", dockLayout.lastError)
+                }
+                break
+            case 167:
+                dockLayout.captureFloating(verifyDir + "/88-multiview-graphite.png")
+                dockLayout.captureRoot(verifyDir + "/88b-multiview-graphite-root.png")
+                console.log("[verify] multiview geometry:",
+                            JSON.stringify(root.multiviewGeometryReport()))
+                console.log("[verify] multiview config:", multiviewBridge.configJson)
+                break
+            case 168:
+                // An invalid document is rejected and reports every path; the
+                // working config is kept.
+                {
+                    const bad = JSON.stringify({
+                        "schema": "ferrous.multiview/1",
+                        "auto_grid": true,
+                        "gap_px": 999,
+                        "tiles": [ { "index": 0 } ],
+                        "unknown_field": true
+                    })
+                    console.log("[verify] multiview invalid accepted:",
+                                multiviewBridge.loadConfigJson(bad))
+                    console.log("[verify] multiview invalid errors:",
+                                JSON.stringify(multiviewBridge.lastLoadErrors))
+                    console.log("[verify] multiview invalid kept:", multiviewBridge.valid,
+                                "| tiles:", multiviewBridge.tileCount,
+                                "| projectors:", multiviewBridge.projectorCount,
+                                "| error:", multiviewBridge.lastError)
+                    console.log("[verify] multiview invalid text accepted:",
+                                multiviewBridge.loadConfigJson("not json"))
+                    console.log("[verify] multiview remove projector:",
+                                multiviewBridge.removeProjector(1),
+                                "| projectors:", multiviewBridge.projectorCount)
+                }
+                break
+            case 169:
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                break
+            case 170:
+                dockLayout.captureFloating(verifyDir + "/89-multiview-glass.png")
+                dockLayout.captureRoot(verifyDir + "/89b-multiview-glass-root.png")
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 171:
+                dockLayout.captureFloating(verifyDir + "/90-multiview-broadcast.png")
+                dockLayout.captureRoot(verifyDir + "/90b-multiview-broadcast-root.png")
+                Theme.style = Theme.Style.Graphite
+                break
+            case 172:
+                // Dock open/close: the closed tab reopens from View / open().
+                if (multiviewDw.isOpen)
+                    multiviewDw.close()
+                console.log("[verify] multiview dock closed:", !multiviewDw.isOpen,
+                            "| panel visible:", multiviewPanel.visible)
+                multiviewDw.open()
+                dockLayout.activatePanel("multiview")
+                console.log("[verify] multiview dock reopened:", multiviewDw.isOpen,
+                            "| panel visible:", multiviewPanel.visible)
+                console.log("[verify] multiview final:", multiviewBridge.report())
                 console.log("[verify] verify done | obs:",
                             obsImportBridge.available,
                             "| preflight:", preflightBridge.available,
                             "| diagnostics:", diagnosticsBridge.available,
-                            "| filters:", filtersBridge.available)
+                            "| filters:", filtersBridge.available,
+                            "| multiview:", multiviewBridge.available)
                 verifyTimer.stop()
                 Qt.quit()
                 break
@@ -2912,6 +3219,11 @@ ApplicationWindow {
             case 9:
                 if (!verifyBadMode && vst3Dw.isOpen)
                     vst3Dw.close()
+                console.log(verifyBadMode ? "[verify-bad] multiview:"
+                                          : "[verify-restore] multiview:",
+                            multiviewDw.isOpen, "| tiles:", multiviewBridge.tileCount,
+                            "| projectors:", multiviewBridge.projectorCount,
+                            "| valid:", multiviewBridge.valid)
                 restoreVerifyTimer.stop()
                 Qt.quit()
                 break

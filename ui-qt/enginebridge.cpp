@@ -508,6 +508,10 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_engine_stats_json"));
     m_systemMonitor = reinterpret_cast<SystemMonitorFn>(
         m_library->resolve("ferrous_engine_set_system_monitor"));
+    m_setGpuTimestamps = reinterpret_cast<GpuTimestampsSetFn>(
+        m_library->resolve("ferrous_engine_set_gpu_timestamps"));
+    m_getGpuTimestamps = reinterpret_cast<GpuTimestampsGetFn>(
+        m_library->resolve("ferrous_engine_gpu_timestamps"));
     m_audioCount = reinterpret_cast<AudioCountFn>(
         m_library->resolve("ferrous_audio_count"));
     m_audioSnapshot = reinterpret_cast<AudioSnapshotFn>(
@@ -578,6 +582,8 @@ void EngineBridge::probe()
         {"ferrous_outputs_get_json", m_outputsJson != nullptr, false},
         {"ferrous_engine_stats_json", m_statsJson != nullptr, false},
         {"ferrous_engine_set_system_monitor", m_systemMonitor != nullptr, false},
+        {"ferrous_engine_set_gpu_timestamps", m_setGpuTimestamps != nullptr, false},
+        {"ferrous_engine_gpu_timestamps", m_getGpuTimestamps != nullptr, false},
         {"ferrous_audio_count", m_audioCount != nullptr, false},
         {"ferrous_audio_snapshot", m_audioSnapshot != nullptr, false},
         {"ferrous_audio_set_volume", m_audioSetVolume != nullptr, false},
@@ -673,6 +679,10 @@ void EngineBridge::probe()
                       << (statsFfiAvailable()
                               ? "stats_json + set_system_monitor"
                               : "MISSING (Stats/Performance panels read-only)");
+    qInfo().noquote() << "[engine] gpu timestamp entry points:"
+                      << (gpuTimestampFfiAvailable()
+                              ? "set/get_gpu_timestamps"
+                              : "MISSING (gpu_ms stays n/a)");
 
     m_state = QStringLiteral("loaded");
     m_statsTimer.start();
@@ -905,6 +915,25 @@ qint32 EngineBridge::setSystemMonitor(bool active)
     if (m_engine == nullptr || m_systemMonitor == nullptr)
         return FERROUS_E_NOT_RUNNING;
     return m_systemMonitor(m_engine, active ? 1 : 0);
+}
+
+bool EngineBridge::gpuTimestampFfiAvailable() const
+{
+    return m_library != nullptr && m_setGpuTimestamps != nullptr && m_getGpuTimestamps != nullptr;
+}
+
+qint32 EngineBridge::setGpuTimestamps(bool active)
+{
+    if (m_engine == nullptr || m_setGpuTimestamps == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    return m_setGpuTimestamps(m_engine, active ? 1 : 0);
+}
+
+qint32 EngineBridge::gpuTimestamps()
+{
+    if (m_engine == nullptr || m_getGpuTimestamps == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    return m_getGpuTimestamps(m_engine);
 }
 
 bool EngineBridge::audioFfiAvailable() const

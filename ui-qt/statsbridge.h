@@ -233,6 +233,13 @@ class StatsBridge final : public QObject
     Q_PROPERTY(bool sampling READ sampling NOTIFY samplingChanged)
     // The engine's 1 Hz system/GPU/process sampler is on.
     Q_PROPERTY(bool monitorActive READ monitorActive NOTIFY samplingChanged)
+    // GPU pass timestamp collection is on. Turned on with the first Stats or
+    // Performance dock and off with the last, next to the system sampler; the
+    // `gpu_ms` readout is only "n/a (timestamps off)" while this is false.
+    Q_PROPERTY(bool gpuTimestamps READ gpuTimestamps NOTIFY samplingChanged)
+    // True when the loaded ferrous_ffi.dll exports the GPU timestamp toggle
+    // (an older DLL leaves the readout n/a and the toggle is skipped).
+    Q_PROPERTY(bool gpuTimestampsAvailable READ gpuTimestampsAvailable NOTIFY samplingChanged)
     Q_PROPERTY(bool stale READ stale NOTIFY sampleUpdated)
     Q_PROPERTY(QString sampleState READ sampleState NOTIFY sampleUpdated)
     Q_PROPERTY(int pollMs READ pollMs CONSTANT)
@@ -263,6 +270,8 @@ public:
     QString lastError() const { return m_lastError; }
     bool sampling() const { return m_sampleTimer.isActive(); }
     bool monitorActive() const { return m_monitorApplied; }
+    bool gpuTimestamps() const { return m_gpuTimestampsApplied; }
+    bool gpuTimestampsAvailable() const;
     bool stale() const { return m_stale; }
     QString sampleState() const { return m_sampleState; }
     int pollMs() const { return kPollMs; }
@@ -361,6 +370,7 @@ private:
         quint64 vramTotal = 0;
         bool systemPresent = false;
         bool gpuValid = false;
+        bool gpuTimestamps = false;
     };
 
     struct PipelineRaw {
@@ -412,6 +422,7 @@ private:
     void onEngineStatusChanged();
     void updateSampling();
     void applyMonitorRequest();
+    void applyGpuTimestampRequest();
     void poll();
     void pollOutputs();
     void parseStats(const QJsonObject &root);
@@ -455,6 +466,10 @@ private:
     bool m_monitorDesired = false;
     bool m_monitorApplied = false;
     bool m_monitorBusyLogged = false;
+    bool m_gpuTimestampsDesired = false;
+    bool m_gpuTimestampsApplied = false;
+    bool m_gpuTimestampsBusyLogged = false;
+    bool m_gpuTimestampsMissingLogged = false;
     bool m_stale = false;
     QString m_sampleState = QStringLiteral("idle");
     QString m_statusText;

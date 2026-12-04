@@ -17,6 +17,7 @@ Rectangle {
     property bool tiktokChatOpen: false
     property bool vst3Open: false
     property bool filtersOpen: false
+    property bool multiviewOpen: false
 
     signal nativeFallbackToggled(bool value)
     signal browserToggleRequested()
@@ -25,6 +26,7 @@ Rectangle {
     signal tiktokChatToggleRequested()
     signal vst3ToggleRequested()
     signal filtersToggleRequested()
+    signal multiviewToggleRequested()
     signal menuOpenChanged(bool open)
     signal saveLayoutRequested()
     signal restoreLayoutRequested()
@@ -352,6 +354,13 @@ Rectangle {
                     checkable: true
                     checked: root.filtersOpen
                     onTriggered: root.filtersToggleRequested()
+                }
+
+                MenuItem {
+                    text: "Multiview / projectors dock"
+                    checkable: true
+                    checked: root.multiviewOpen
+                    onTriggered: root.multiviewToggleRequested()
                 }
 
                 MenuSeparator { }

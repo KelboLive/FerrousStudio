@@ -6,6 +6,7 @@
 #include "enginebridge.h"
 #include "filtersbridge.h"
 #include "mixerbridge.h"
+#include "multiviewbridge.h"
 #include "obsimportbridge.h"
 #include "preflightbridge.h"
 #include "previewcontroller.h"
@@ -419,6 +420,22 @@ int main(int argc, char *argv[])
         qInfo().noquote() << "filters detail:"
                           << filters.detail().split(QLatin1Char('\n')).constFirst();
 
+    // Multiview/projector configuration + geometry (ferrous_multiview_ffi.dll).
+    // Independent of the engine: the library is pure data/integer math. Declared
+    // before the QML engine so it outlives QML teardown; its destructor drops
+    // the QLibrary. The actual P1-6 renderer does not exist yet, so the panel
+    // edits and previews configuration only.
+    MultiviewBridge multiview;
+    qInfo().noquote() << "multiview:" << (multiview.available() ? "available" : "unavailable")
+                      << "| path:" << multiview.libraryPath()
+                      << "| ABI:" << multiview.abiVersion()
+                      << "| valid:" << multiview.valid()
+                      << "| tiles:" << multiview.tileCount()
+                      << "| projectors:" << multiview.projectorCount();
+    if (!multiview.available())
+        qInfo().noquote() << "multiview detail:"
+                          << multiview.detail().split(QLatin1Char('\n')).constFirst();
+
     QQmlApplicationEngine qml;
 
     // KDDockWidgets' shared QtQuick build ships the com/kdab/dockwidgets QML
@@ -475,6 +492,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("preflightBridge"), &preflight);
     qml.rootContext()->setContextProperty(QStringLiteral("diagnosticsBridge"), &diagnostics);
     qml.rootContext()->setContextProperty(QStringLiteral("filtersBridge"), &filters);
+    qml.rootContext()->setContextProperty(QStringLiteral("multiviewBridge"), &multiview);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
                                           verifyRestoreMode);

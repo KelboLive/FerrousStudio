@@ -32,11 +32,11 @@
 namespace {
 
 constexpr const char *kSchema = "ferrous.dock-layout";
-// v8: the Filters panel (`filters`) joins the Properties group; the manifest is
-// now fourteen ids. Bumping the version makes the validator refuse a v7 file
-// before LayoutSaver sees it, so the default layout wins over a workspace that
-// cannot name the new tab.
-constexpr int kSchemaVersion = 8;
+// v9: the Multiview panel (`multiview`) joins the workspace as a closed tab in
+// the bottom-right group; the manifest is now fifteen ids. A v8 (or older) file
+// cannot name the new dock, so it is refused before LayoutSaver sees it and the
+// default layout wins.
+constexpr int kSchemaVersion = 9;
 constexpr const char *kMainWindowName = "FerrousMain";
 
 QString kddwVersion()
@@ -74,6 +74,8 @@ QString dockTitle(const QString &name)
         return QStringLiteral("VST3");
     if (name == QStringLiteral("filters"))
         return QStringLiteral("Filters");
+    if (name == QStringLiteral("multiview"))
+        return QStringLiteral("Multiview");
     return name;
 }
 
@@ -106,7 +108,8 @@ QStringList DockLayoutController::panelNames()
              QStringLiteral("stats"), QStringLiteral("performance"),
              QStringLiteral("browser"), QStringLiteral("soundboard"),
              QStringLiteral("tiktok"), QStringLiteral("tiktok-chat"),
-             QStringLiteral("vst3"), QStringLiteral("filters") };
+             QStringLiteral("vst3"), QStringLiteral("filters"),
+             QStringLiteral("multiview") };
 }
 
 QString DockLayoutController::panelTitle(const QString &name)

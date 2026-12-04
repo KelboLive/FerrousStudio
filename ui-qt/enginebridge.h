@@ -220,6 +220,14 @@ public:
     bool statsFfiAvailable() const;
     qint32 statsJson(QString *json);
     qint32 setSystemMonitor(bool active);
+    // `ferrous_engine_set_gpu_timestamps` / `ferrous_engine_gpu_timestamps`:
+    // GPU pass timestamps are opt-in and cost one resolve/copy/map per composed
+    // frame. The Stats/Performance gate turns them on with the first dock and
+    // off with the last, exactly like the system sampler. Optional exports; a
+    // pre-timestamps DLL leaves `gpu_ms` null.
+    bool gpuTimestampFfiAvailable() const;
+    qint32 setGpuTimestamps(bool active);
+    qint32 gpuTimestamps();
 
     // ---- Audio mixer (single meter consumer lives in MixerBridge) ---------
     // `audioSnapshot` is the only entry point that calls the destructive
@@ -313,6 +321,8 @@ private:
     using OutputsJsonFn = qint32 (*)(FerrousEngine *, char **);
     using StatsJsonFn = qint32 (*)(FerrousEngine *, char **);
     using SystemMonitorFn = qint32 (*)(FerrousEngine *, quint8);
+    using GpuTimestampsSetFn = qint32 (*)(FerrousEngine *, quint8);
+    using GpuTimestampsGetFn = qint32 (*)(FerrousEngine *);
     using AudioCountFn = quint32 (*)(FerrousEngine *);
     using AudioSnapshotFn = qint32 (*)(FerrousEngine *, FerrousAudioStrip *, quint32,
                                        quint32, quint32 *, FerrousAudioLevels *);
@@ -396,6 +406,8 @@ private:
     OutputsJsonFn m_outputsJson = nullptr;
     StatsJsonFn m_statsJson = nullptr;
     SystemMonitorFn m_systemMonitor = nullptr;
+    GpuTimestampsSetFn m_setGpuTimestamps = nullptr;
+    GpuTimestampsGetFn m_getGpuTimestamps = nullptr;
     AudioCountFn m_audioCount = nullptr;
     AudioSnapshotFn m_audioSnapshot = nullptr;
     AudioSetVolumeFn m_audioSetVolume = nullptr;

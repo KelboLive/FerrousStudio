@@ -9,12 +9,12 @@
     repeatable: build ui-qt with the documented CMake/Ninja setup, run
     windeployqt, stage the pieces windeployqt does not know about (KDDockWidgets
     runtime + QML module, ferrous_ffi.dll, the TikTok, VST3, auto-tune,
-    config, OBS import, pre-flight and diagnostics FFI DLLs, licences,
+    config, OBS import, pre-flight, diagnostics and multiview FFI DLLs, licences,
     notices), launch the staged exe from a temporary
     clean profile, and only then zip the result.
 
     The Rust FFI DLLs are not built here. Run
-    `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi`
+    `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi -p ferrous-filters-ffi -p ferrous-multiview-ffi`
     (or use -SkipBuild with an existing ui-qt build) before packaging.
 
 .PARAMETER BuildDir
@@ -503,6 +503,7 @@ function Invoke-StagedLaunchCheck {
     $preflightFfi = Join-Path $StagingDir 'ferrous_preflight_ffi.dll'
     $diagnosticsFfi = Join-Path $StagingDir 'ferrous_diagnostics_ffi.dll'
     $filtersFfi = Join-Path $StagingDir 'ferrous_filters_ffi.dll'
+    $multiviewFfi = Join-Path $StagingDir 'ferrous_multiview_ffi.dll'
     $webViewLoader = Join-Path $StagingDir 'WebView2Loader.dll'
     $kddwDll = Join-Path $StagingDir 'kddockwidgets-qt62.dll'
 
@@ -512,7 +513,7 @@ function Invoke-StagedLaunchCheck {
         'FERROUS_VST3_DLL', 'FERROUS_VST3_PATHS', 'FERROUS_AUTOTUNE_DLL',
         'FERROUS_CONFIG_DLL', 'FERROUS_CONFIG_DIR',
         'FERROUS_OBSIMPORT_DLL', 'FERROUS_PREFLIGHT_DLL', 'FERROUS_DIAGNOSTICS_DLL',
-        'FERROUS_FILTERS_DLL',
+        'FERROUS_FILTERS_DLL', 'FERROUS_MULTIVIEW_DLL',
         'QT_ASSUME_STDERR_HAS_CONSOLE', 'QML_IMPORT_TRACE',
         'QML_IMPORT_PATH', 'QML2_IMPORT_PATH'
     )
@@ -544,6 +545,7 @@ function Invoke-StagedLaunchCheck {
         Remove-Item Env:FERROUS_PREFLIGHT_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_DIAGNOSTICS_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_FILTERS_DLL -ErrorAction SilentlyContinue
+        Remove-Item Env:FERROUS_MULTIVIEW_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:QML_IMPORT_PATH -ErrorAction SilentlyContinue
         Remove-Item Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
         Set-Item -Path Env:QT_ASSUME_STDERR_HAS_CONSOLE -Value '1'
@@ -683,6 +685,16 @@ function Invoke-StagedLaunchCheck {
                 "$($filtersModule.FileName) (expected $filtersFfi)")
         }
 
+        $multiviewModule = $modules | Where-Object { $_.ModuleName -ieq 'ferrous_multiview_ffi.dll' } | Select-Object -First 1
+        if (-not $multiviewModule) {
+            throw 'ferrous_multiview_ffi.dll was not loaded by the staged process.'
+        }
+        if (-not [string]::Equals([IO.Path]::GetFullPath($multiviewModule.FileName),
+                [IO.Path]::GetFullPath($multiviewFfi), [StringComparison]::OrdinalIgnoreCase)) {
+            throw ("ferrous_multiview_ffi.dll loaded from the wrong location: " +
+                "$($multiviewModule.FileName) (expected $multiviewFfi)")
+        }
+
         $webViewModule = $modules | Where-Object { $_.ModuleName -ieq 'WebView2Loader.dll' } | Select-Object -First 1
         if (-not $webViewModule) {
             throw 'WebView2Loader.dll was not loaded by the staged process.'
@@ -741,6 +753,9 @@ function Invoke-StagedLaunchCheck {
         if ($log -notmatch [regex]::Escape($filtersFfi)) {
             throw "Qt log does not reference the staged ferrous_filters_ffi.dll: $filtersFfi"
         }
+        if ($log -notmatch [regex]::Escape($multiviewFfi)) {
+            throw "Qt log does not reference the staged ferrous_multiview_ffi.dll: $multiviewFfi"
+        }
 
         # This dev build's executable still contains the compile-time
         # KDDW_QML_IMPORT_DIR fallback. Record which qmldir actually won so the
@@ -769,6 +784,7 @@ function Invoke-StagedLaunchCheck {
             "ferrous_preflight_ffi.dll=$($preflightModule.FileName)",
             "ferrous_diagnostics_ffi.dll=$($diagnosticsModule.FileName)",
             "ferrous_filters_ffi.dll=$($filtersModule.FileName)",
+            "ferrous_multiview_ffi.dll=$($multiviewModule.FileName)",
             "WebView2Loader.dll=$($webViewModule.FileName)",
             "kddw_qml_qmldir=$kddwQmlFrom",
             "staging=$StagingDir",
@@ -870,6 +886,8 @@ $diagnosticsFfiDll = Join-Path $RepoRoot 'target\release\ferrous_diagnostics_ffi
 Assert-PathExists $diagnosticsFfiDll 'ferrous_diagnostics_ffi.dll (run cargo build --release -p ferrous-diagnostics-ffi)'
 $filtersFfiDll = Join-Path $RepoRoot 'target\release\ferrous_filters_ffi.dll'
 Assert-PathExists $filtersFfiDll 'ferrous_filters_ffi.dll (run cargo build --release -p ferrous-filters-ffi)'
+$multiviewFfiDll = Join-Path $RepoRoot 'target\release\ferrous_multiview_ffi.dll'
+Assert-PathExists $multiviewFfiDll 'ferrous_multiview_ffi.dll (run cargo build --release -p ferrous-multiview-ffi)'
 # WebView2Loader is a load-time import of ferrous_qt.exe. CMake copies it into
 # the build directory; windeployqt does not know about it, so stage it here.
 $webView2Loader = Join-Path $BuildDir 'WebView2Loader.dll'
@@ -948,6 +966,9 @@ Copy-Item -LiteralPath $diagnosticsFfiDll -Destination (Join-Path $Staging 'ferr
 # closed, but the packaged-process assertion needs the module), so it is also
 # listed in the Loaded-from-staging check below.
 Copy-Item -LiteralPath $filtersFfiDll -Destination (Join-Path $Staging 'ferrous_filters_ffi.dll') -Force
+# Staged for the Multiview panel. The bridge loads it at startup, so the
+# packaged-process assertion sees it even though the dock is closed by default.
+Copy-Item -LiteralPath $multiviewFfiDll -Destination (Join-Path $Staging 'ferrous_multiview_ffi.dll') -Force
 Copy-Item -LiteralPath $webView2Loader -Destination (Join-Path $Staging 'WebView2Loader.dll') -Force
 Copy-Item -LiteralPath $kddwRuntime -Destination (Join-Path $Staging 'kddockwidgets-qt62.dll') -Force
 
@@ -971,6 +992,7 @@ Assert-StagedFile $Staging 'ferrous_obsimport_ffi.dll' 'ferrous_obsimport_ffi.dl
 Assert-StagedFile $Staging 'ferrous_preflight_ffi.dll' 'ferrous_preflight_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_diagnostics_ffi.dll' 'ferrous_diagnostics_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_filters_ffi.dll' 'ferrous_filters_ffi.dll'
+Assert-StagedFile $Staging 'ferrous_multiview_ffi.dll' 'ferrous_multiview_ffi.dll'
 Assert-StagedFile $Staging 'WebView2Loader.dll' 'WebView2Loader.dll'
 Assert-StagedFile $Staging 'kddockwidgets-qt62.dll' 'kddockwidgets-qt62.dll'
 Assert-StagedFile $Staging 'com\kdab\dockwidgets\qmldir' 'KDDW QML qmldir'
