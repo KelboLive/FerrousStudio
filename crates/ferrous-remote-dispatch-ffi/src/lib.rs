@@ -33,7 +33,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
-use ferrous_remote_dispatch::{dispatch, HostError, JsonHost, Tracker};
+use ferrous_remote_dispatch::{dispatch, HostError, JsonHost, StudioInput, Tracker};
 use serde_json::{json, Value};
 
 /// `major << 16 | minor`.
@@ -326,6 +326,76 @@ pub unsafe extern "C" fn ferrous_remote_tracker_poll(
     })
 }
 
+/// `kind` for [`ferrous_remote_tracker_studio_event`]: studio mode was switched; `enabled` is the
+/// new state.
+pub const FERROUS_DISPATCH_STUDIO_MODE: i32 = 1;
+/// `kind` for [`ferrous_remote_tracker_studio_event`]: the preview scene changed; `scene` is its
+/// name, or NULL when studio mode went off.
+pub const FERROUS_DISPATCH_STUDIO_PREVIEW: i32 = 2;
+
+/// Feeds one engine-reported studio change (`FERROUS_EV_STUDIO_MODE_CHANGED`,
+/// `FERROUS_EV_PREVIEW_SCENE_CHANGED`) to the tracker and writes the events it makes, in the same
+/// `{ "events": [...] }` shape as [`ferrous_remote_tracker_poll`] (often an empty list).
+///
+/// Optional: the poll reads the same state and never repeats a change this call already reported.
+/// Nothing is emitted before the first poll (no baseline). `kind` is one of
+/// `FERROUS_DISPATCH_STUDIO_MODE` / `FERROUS_DISPATCH_STUDIO_PREVIEW`; anything else is
+/// `FERROUS_DISPATCH_E_INVALID`. `enabled` is read for the mode kind, `scene` (NUL-terminated UTF-8,
+/// may be NULL) for the preview kind.
+///
+/// # Safety
+/// `tracker` must come from [`ferrous_remote_tracker_new`]; `scene` must be NULL or NUL-terminated;
+/// `out_events` must be writable for one `char*`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_remote_tracker_studio_event(
+    tracker: *mut FerrousRemoteTracker,
+    kind: i32,
+    enabled: u8,
+    scene: *const c_char,
+    out_events: *mut *mut c_char,
+) -> i32 {
+    guard(|| {
+        if tracker.is_null() || out_events.is_null() {
+            set_last_error("null tracker or output pointer");
+            return FERROUS_DISPATCH_E_INVALID;
+        }
+        let input = match kind {
+            FERROUS_DISPATCH_STUDIO_MODE => StudioInput::Mode {
+                enabled: enabled != 0,
+            },
+            FERROUS_DISPATCH_STUDIO_PREVIEW => {
+                let scene = if scene.is_null() {
+                    None
+                } else {
+                    // SAFETY: non-null and NUL-terminated per the contract.
+                    match unsafe { CStr::from_ptr(scene) }.to_str() {
+                        Ok(text) => Some(text.to_owned()),
+                        Err(_) => {
+                            set_last_error("the scene name is not valid UTF-8");
+                            return FERROUS_DISPATCH_E_INVALID;
+                        }
+                    }
+                };
+                StudioInput::Preview { scene }
+            }
+            _ => {
+                set_last_error("unknown studio event kind");
+                return FERROUS_DISPATCH_E_INVALID;
+            }
+        };
+        // SAFETY: the pointer came from Box::into_raw in tracker_new and is live.
+        let tracker = unsafe { &mut *tracker };
+        let events: Vec<Value> = tracker
+            .inner
+            .observe_studio(input)
+            .into_iter()
+            .map(|event| event.to_json())
+            .collect();
+        // SAFETY: out_events is writable per the contract.
+        unsafe { write_string(out_events, &json!({ "events": events }).to_string()) }
+    })
+}
+
 /// Forgets the last observed state; the next poll emits nothing. Call when the server restarts.
 ///
 /// # Safety
@@ -579,6 +649,91 @@ mod tests {
         assert_eq!(events["events"].as_array().unwrap().len(), 0);
 
         unsafe { ferrous_remote_tracker_free(tracker) };
+        MODE.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn studio_events_feed_the_tracker_without_duplicates() {
+        let _guard = mode_guard();
+        MODE.store(0, Ordering::SeqCst);
+        let call = callback();
+        let tracker = ferrous_remote_tracker_new();
+        let mut out: *mut c_char = ptr::null_mut();
+        let scene = CString::new("Main").unwrap();
+        unsafe {
+            // No baseline yet: nothing is emitted.
+            assert_eq!(
+                ferrous_remote_tracker_studio_event(
+                    tracker,
+                    FERROUS_DISPATCH_STUDIO_MODE,
+                    1,
+                    ptr::null(),
+                    &mut out
+                ),
+                FERROUS_DISPATCH_OK
+            );
+            assert_eq!(reply(out)["events"].as_array().unwrap().len(), 0);
+            assert_eq!(
+                ferrous_remote_tracker_poll(tracker, &call, &mut out),
+                FERROUS_DISPATCH_OK
+            );
+            assert_eq!(reply(out)["events"].as_array().unwrap().len(), 0);
+
+            // Studio on, as the engine reports it: mode, then preview.
+            assert_eq!(
+                ferrous_remote_tracker_studio_event(
+                    tracker,
+                    FERROUS_DISPATCH_STUDIO_MODE,
+                    1,
+                    ptr::null(),
+                    &mut out
+                ),
+                FERROUS_DISPATCH_OK
+            );
+            let mode = reply(out);
+            assert_eq!(mode["events"][0]["eventType"], "StudioModeStateChanged");
+            assert_eq!(
+                ferrous_remote_tracker_studio_event(
+                    tracker,
+                    FERROUS_DISPATCH_STUDIO_PREVIEW,
+                    0,
+                    scene.as_ptr(),
+                    &mut out
+                ),
+                FERROUS_DISPATCH_OK
+            );
+            let preview = reply(out);
+            assert_eq!(
+                preview["events"][0]["eventType"],
+                "CurrentPreviewSceneChanged"
+            );
+            assert_eq!(preview["events"][0]["eventData"]["sceneName"], "Main");
+
+            // The poll that follows sees the same state and adds nothing.
+            MODE.store(3, Ordering::SeqCst);
+            assert_eq!(
+                ferrous_remote_tracker_poll(tracker, &call, &mut out),
+                FERROUS_DISPATCH_OK
+            );
+            assert_eq!(reply(out)["events"].as_array().unwrap().len(), 0);
+
+            // Bad kind and null arguments.
+            assert_eq!(
+                ferrous_remote_tracker_studio_event(tracker, 99, 0, ptr::null(), &mut out),
+                FERROUS_DISPATCH_E_INVALID
+            );
+            assert_eq!(
+                ferrous_remote_tracker_studio_event(
+                    ptr::null_mut(),
+                    FERROUS_DISPATCH_STUDIO_MODE,
+                    0,
+                    ptr::null(),
+                    &mut out
+                ),
+                FERROUS_DISPATCH_E_INVALID
+            );
+            ferrous_remote_tracker_free(tracker);
+        }
         MODE.store(0, Ordering::SeqCst);
     }
 }

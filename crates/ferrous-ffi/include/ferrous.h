@@ -236,7 +236,8 @@ typedef int FerrousEventKind;
  * The string is independent of the struct, so the caller may keep it after the next poll.
  * The `kind` string inside the payload matches the `FERROUS_EV_*` code:
  * `info`, `error`, `engine_started`, `engine_start_failed`, `settings_applied`,
- * `settings_failed`, `events_dropped`, `output_started`, `output_stopped` or `output_failed`.
+ * `settings_failed`, `events_dropped`, `output_started`, `output_stopped`, `output_failed`,
+ * `studio_mode_state_changed` or `current_preview_scene_changed`.
  * Output events carry `subject_id` = `FERROUS_OUTPUT_*` (record/stream/replay/vcam).
  */
 typedef struct FerrousEvent {
@@ -484,6 +485,17 @@ typedef struct FerrousSharedPreview {
  * An output could not start, stop, or ended on its own; `code` says why.
  */
 #define FERROUS_EV_OUTPUT_FAILED 12
+
+/**
+ * Studio mode was switched on or off; the payload's `enabled` says which.
+ */
+#define FERROUS_EV_STUDIO_MODE_CHANGED 15
+
+/**
+ * The studio preview scene changed; the payload's `scene` is its name, or null when studio mode
+ * went off.
+ */
+#define FERROUS_EV_PREVIEW_SCENE_CHANGED 16
 
 #ifdef __cplusplus
 extern "C" {
@@ -1508,6 +1520,64 @@ FerrousCode ferrous_source_retry(struct FerrousEngine *handle, uint64_t id);
  * `ferrous_string_free`) or null.
  */
 FerrousCode ferrous_source_audio_json(struct FerrousEngine *handle, char **out);
+
+/**
+ * Writes the studio state as JSON.
+ *
+ * `{"available":bool,"enabled":bool,"preview_scene":string|null,"preview_index":int|null,
+ * "program_scene":string|null,"program_index":int|null,"recovering":bool}`. `preview_*` are `null`
+ * while studio mode is off. `recovering` is true while a GPU device rebuild is in progress: the
+ * shell should keep the preview pane but expect it to blink (the render plan republishes both
+ * targets under one epoch). Free `*out` with `ferrous_string_free`.
+ *
+ * Returns `FERROUS_E_INVALID` for a null handle or `out`, `FERROUS_E_AGAIN`/`_BUSY`/
+ * `_NOT_RUNNING` when the engine is not available.
+ *
+ * # Safety
+ * `handle` must be null or live; `out` must be null or writable for one `char*`.
+ */
+FerrousCode ferrous_studio_state_json(struct FerrousEngine *handle, char **out);
+
+/**
+ * Turns studio mode on (`enabled != 0`) or off.
+ *
+ * On: the preview scene starts at the program scene; a second call is a no-op. Refused with
+ * `FERROUS_E_UNSUPPORTED` while `available` is false. Off: the preview is cleared and the program
+ * is untouched; always allowed.
+ *
+ * # Safety
+ * `handle` must be null or live.
+ */
+FerrousCode ferrous_studio_set_enabled(struct FerrousEngine *handle, uint8_t enabled);
+
+/**
+ * Sets the preview scene by name. The program does not change.
+ *
+ * `FERROUS_E_INVALID` for a null handle or name, for studio mode being off, and for a name that is
+ * not a scene (the message names it: `unknown preview scene "X"`). Choosing the current preview
+ * again is a successful no-op and sends no event.
+ *
+ * # Safety
+ * `handle` must be null or live; `scene` must be null or NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_scene_set_preview(struct FerrousEngine *handle, const char *scene);
+
+/**
+ * Takes the preview to the program (`TriggerStudioModeTransition`).
+ *
+ * The preview scene becomes the program through the same path as `ferrous_scene_set_current`
+ * (so the collection's transition plays), then the preview becomes the scene that was the
+ * program. `FERROUS_E_INVALID` while studio mode is off. Taking when the preview already is the
+ * program changes nothing and succeeds.
+ *
+ * The two steps are not one atomic change: between them a reader can see preview == program.
+ * **Not checked here:** a take while a transition is already playing (the engine has no
+ * transition state to ask yet; `docs/DESIGN-TRANSITIONS.md` §4.1).
+ *
+ * # Safety
+ * `handle` must be null or live.
+ */
+FerrousCode ferrous_studio_trigger(struct FerrousEngine *handle);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -42,6 +42,7 @@ mod outputs;
 mod preview;
 mod scenes;
 mod strings;
+mod studio;
 
 pub use audio::{
     ferrous_audio_count, ferrous_audio_devices_json, ferrous_audio_get, ferrous_audio_levels,
@@ -79,8 +80,8 @@ pub use events::{
     FerrousEventKind, FERROUS_EV_DEVICE_LOST, FERROUS_EV_ENGINE_STARTED,
     FERROUS_EV_ENGINE_START_FAILED, FERROUS_EV_ERROR, FERROUS_EV_EVENTS_DROPPED, FERROUS_EV_INFO,
     FERROUS_EV_OUTPUT_FAILED, FERROUS_EV_OUTPUT_STARTED, FERROUS_EV_OUTPUT_STOPPED,
-    FERROUS_EV_PREVIEW_READY, FERROUS_EV_SETTINGS_APPLIED, FERROUS_EV_SETTINGS_FAILED,
-    FERROUS_EV_SOURCE_ERROR,
+    FERROUS_EV_PREVIEW_READY, FERROUS_EV_PREVIEW_SCENE_CHANGED, FERROUS_EV_SETTINGS_APPLIED,
+    FERROUS_EV_SETTINGS_FAILED, FERROUS_EV_SOURCE_ERROR, FERROUS_EV_STUDIO_MODE_CHANGED,
 };
 pub use obs::{ferrous_obs_source_types_json, ferrous_obs_source_types_refresh};
 pub use outputs::{
@@ -100,6 +101,10 @@ pub use scenes::{
     ferrous_scene_save, ferrous_scene_set_current, ferrous_source_add_json,
     ferrous_source_audio_json, ferrous_source_info, ferrous_source_move, ferrous_source_remove,
     ferrous_source_retry, ferrous_source_set_visible, ferrous_source_update_json,
+};
+pub use studio::{
+    ferrous_scene_set_preview, ferrous_studio_set_enabled, ferrous_studio_state_json,
+    ferrous_studio_trigger,
 };
 
 use std::ffi::c_char;

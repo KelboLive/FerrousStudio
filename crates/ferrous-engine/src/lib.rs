@@ -3,6 +3,9 @@
 //! outputs (stream auto-reconnect, error reporting).
 
 pub mod logging;
+pub mod studio;
+
+pub use studio::{StudioChange, StudioError, StudioState, TakePlan};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -525,6 +528,37 @@ pub struct PreviewFrame {
 pub enum EngineEvent {
     Info(String),
     Error(String),
+    /// Studio mode was switched on or off. Sent by the engine itself, once per change, whoever
+    /// made it (the FFI, the remote host or the egui shell).
+    StudioModeStateChanged {
+        enabled: bool,
+    },
+    /// The studio preview scene changed; `scene` is `None` when studio mode went off.
+    CurrentPreviewSceneChanged {
+        scene: Option<String>,
+    },
+}
+
+impl From<StudioChange> for EngineEvent {
+    fn from(change: StudioChange) -> Self {
+        match change {
+            StudioChange::Mode(enabled) => Self::StudioModeStateChanged { enabled },
+            StudioChange::Preview(scene) => Self::CurrentPreviewSceneChanged { scene },
+        }
+    }
+}
+
+/// Studio mode as one consistent reading: the flag, the preview and program scenes (name and
+/// index in the same collection) and whether the GPU is rebuilding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StudioSnapshot {
+    /// The engine publishes a preview target the shell can display ([`studio::studio_available`]).
+    pub available: bool,
+    pub enabled: bool,
+    pub preview: Option<(usize, String)>,
+    pub program: Option<(usize, String)>,
+    /// A GPU device rebuild is in progress (`EngineStatus::gpu_recovering`).
+    pub recovering: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1310,6 +1344,10 @@ struct Shared {
     sysmon: ferrous_sysmon::SystemMonitor,
     /// Studio mode preview scene index, and its rendered frame.
     studio_scene: Mutex<Option<usize>>,
+    /// Studio mode's owner: the enabled flag and the preview scene's name. `studio_scene` above is
+    /// derived from it (and from the scene list) and is what the render loop reads. Lock order is
+    /// `scenes`, then `studio`, then `studio_scene`; the render loop never holds two of them.
+    studio: Mutex<StudioState>,
     studio_preview: Mutex<Option<Arc<PreviewFrame>>>,
     preview_cfg: Mutex<PreviewConfig>,
     /// Requested shareable preview (`None` = off). The render thread creates the ring.
@@ -1810,6 +1848,7 @@ impl Engine {
             // (`set_system_monitor_active`).
             sysmon: ferrous_sysmon::SystemMonitor::start(),
             studio_scene: Mutex::new(None),
+            studio: Mutex::new(StudioState::default()),
             studio_preview: Mutex::new(None),
             preview_cfg: Mutex::new(PreviewConfig::default()),
             shared_preview_cfg: Mutex::new(None),
@@ -1960,8 +1999,107 @@ impl Engine {
     pub fn set_scenes(&self, scenes: &SceneCollection) {
         let mut s = self.shared.scenes.lock();
         if **s != *scenes {
-            *s = Arc::new(scenes.clone());
+            let new = Arc::new(scenes.clone());
+            let old = std::mem::replace(&mut *s, new.clone());
+            // Still under the `scenes` lock, so the preview index never refers to a collection the
+            // render loop cannot see yet.
+            let changes = {
+                let mut studio = self.shared.studio.lock();
+                let changes = studio.reconcile(&old, &new);
+                *self.shared.studio_scene.lock() = studio.index_in(&new);
+                changes
+            };
+            drop(s);
+            self.emit_studio(changes);
         }
+    }
+
+    fn emit_studio(&self, changes: Vec<StudioChange>) {
+        for change in changes {
+            let _ = self.shared.events.try_send(change.into());
+        }
+    }
+
+    /// Runs one studio state change under the lock order `scenes` -> `studio` -> `studio_scene`,
+    /// publishes the index the render loop reads, then reports the changes as events.
+    fn studio_update(
+        &self,
+        change: impl FnOnce(
+            &mut StudioState,
+            &SceneCollection,
+        ) -> Result<Vec<StudioChange>, StudioError>,
+    ) -> Result<(), StudioError> {
+        let changes = {
+            let scenes = self.shared.scenes.lock();
+            let mut studio = self.shared.studio.lock();
+            let changes = change(&mut studio, &**scenes)?;
+            *self.shared.studio_scene.lock() = studio.index_in(&scenes);
+            changes
+        };
+        self.emit_studio(changes);
+        Ok(())
+    }
+
+    /// Whether the engine publishes a studio preview target the shell can display.
+    pub fn studio_available(&self) -> bool {
+        studio::studio_available()
+    }
+
+    /// Studio mode, read in one go (flag, preview, program, recovery).
+    pub fn studio_snapshot(&self) -> StudioSnapshot {
+        let (enabled, preview, program) = {
+            let scenes = self.shared.scenes.lock();
+            let studio = self.shared.studio.lock();
+            let name_at = |i: usize| (i, scenes.scenes[i].name.clone());
+            (
+                studio.enabled(),
+                studio.index_in(&scenes).map(name_at),
+                studio::program_index(&scenes).map(name_at),
+            )
+        };
+        StudioSnapshot {
+            available: self.studio_available(),
+            enabled,
+            preview,
+            program,
+            recovering: self.shared.status.lock().gpu_recovering,
+        }
+    }
+
+    /// Switches studio mode on (preview = program) or off (preview cleared, program untouched).
+    /// Turning it **on** is refused with [`StudioError::Unavailable`] while the build publishes no
+    /// preview target: enabling would start the CPU studio compose and its per-frame read-back for
+    /// a pane nobody can see.
+    pub fn set_studio_enabled(&self, enabled: bool) -> Result<(), StudioError> {
+        if enabled && !self.studio_available() {
+            return Err(StudioError::Unavailable);
+        }
+        self.studio_update(|studio, scenes| {
+            if enabled {
+                studio.enable(scenes)
+            } else {
+                Ok(studio.disable())
+            }
+        })
+    }
+
+    /// Sets the preview scene by name; studio mode must be on and the scene must exist.
+    pub fn set_studio_preview(&self, name: &str) -> Result<(), StudioError> {
+        self.studio_update(|studio, scenes| studio.set_preview(scenes, name))
+    }
+
+    /// Step 1 of a take: what it will do. The caller then makes the preview scene the program
+    /// (through the collection, so the usual transition plays) and calls
+    /// [`Self::studio_take_finish`].
+    pub fn studio_take_plan(&self) -> Result<TakePlan, StudioError> {
+        let scenes = self.shared.scenes.lock();
+        self.shared.studio.lock().take_plan(&scenes)
+    }
+
+    /// Step 2 of a take: the preview becomes the scene that was the program.
+    pub fn studio_take_finish(&self, previous_program: &str) {
+        let _ =
+            self.studio_update(|studio, scenes| Ok(studio.finish_take(scenes, previous_program)));
     }
 
     /// Called from the render thread whenever a new preview frame is ready.
@@ -2059,8 +2197,12 @@ impl Engine {
     }
 
     /// Studio mode: `Some(scene)` renders that scene as the editable preview.
+    ///
+    /// Kept for the egui shell, which calls it every frame. It goes through the same state as
+    /// [`Self::set_studio_enabled`] (so the events are sent, once per change) but is **not** gated
+    /// on [`Self::studio_available`]: egui draws the CPU preview frame itself.
     pub fn set_studio_scene(&self, scene: Option<usize>) {
-        *self.shared.studio_scene.lock() = scene;
+        let _ = self.studio_update(|studio, scenes| Ok(studio.legacy_set(scenes, scene)));
     }
 
     /// Turns the multiview renderer on or off (every scene, small, a few

@@ -15,7 +15,7 @@ pub mod host;
 pub mod json_host;
 
 pub use dispatch::{dispatch, input_kind, REQUESTS};
-pub use events::{Event, OutputState, Snapshot, Tracker};
+pub use events::{Event, OutputState, Snapshot, StudioInput, Tracker};
 pub use host::{
     AudioInput, Host, HostError, HostResult, Item, Output, Outputs, Scene, Stats, Studio,
 };

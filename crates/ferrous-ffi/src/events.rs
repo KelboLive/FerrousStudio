@@ -55,6 +55,12 @@ pub const FERROUS_EV_SETTINGS_FAILED: FerrousEventKind = 10;
 pub const FERROUS_EV_EVENTS_DROPPED: FerrousEventKind = 11;
 /// An output could not start, stop, or ended on its own; `code` says why.
 pub const FERROUS_EV_OUTPUT_FAILED: FerrousEventKind = 12;
+// 13 and 14 are reserved for the transition events (`docs/DESIGN-TRANSITIONS.md` §6.2).
+/// Studio mode was switched on or off; the payload's `enabled` says which.
+pub const FERROUS_EV_STUDIO_MODE_CHANGED: FerrousEventKind = 15;
+/// The studio preview scene changed; the payload's `scene` is its name, or null when studio mode
+/// went off.
+pub const FERROUS_EV_PREVIEW_SCENE_CHANGED: FerrousEventKind = 16;
 
 /// Maximum number of engine events buffered inside one handle.
 ///
@@ -68,7 +74,8 @@ pub(crate) const EVENT_QUEUE_CAPACITY: usize = 1024;
 /// The string is independent of the struct, so the caller may keep it after the next poll.
 /// The `kind` string inside the payload matches the `FERROUS_EV_*` code:
 /// `info`, `error`, `engine_started`, `engine_start_failed`, `settings_applied`,
-/// `settings_failed`, `events_dropped`, `output_started`, `output_stopped` or `output_failed`.
+/// `settings_failed`, `events_dropped`, `output_started`, `output_stopped`, `output_failed`,
+/// `studio_mode_state_changed` or `current_preview_scene_changed`.
 /// Output events carry `subject_id` = `FERROUS_OUTPUT_*` (record/stream/replay/vcam).
 #[repr(C)]
 pub struct FerrousEvent {
@@ -97,8 +104,8 @@ pub(crate) struct QueuedEvent {
 impl QueuedEvent {
     /// Maps one engine event to its stable ABI code and JSON payload.
     ///
-    /// `EngineEvent` only has `Info` and `Error` today. The remaining `FERROUS_EV_*` values are
-    /// reserved for event kinds the engine does not emit yet.
+    /// `EngineEvent` has `Info`, `Error` and the two studio events. The remaining `FERROUS_EV_*`
+    /// values are reserved for event kinds the engine does not emit yet.
     pub(crate) fn from_engine_event(event: EngineEvent) -> Self {
         match event {
             EngineEvent::Info(message) => Self {
@@ -112,6 +119,24 @@ impl QueuedEvent {
                 code: FERROUS_E_ENGINE,
                 subject_id: 0,
                 payload_json: Some(payload("error", Some(&message))),
+            },
+            EngineEvent::StudioModeStateChanged { enabled } => Self {
+                kind: FERROUS_EV_STUDIO_MODE_CHANGED,
+                code: FERROUS_OK,
+                subject_id: 0,
+                payload_json: Some(
+                    serde_json::json!({"kind": "studio_mode_state_changed", "enabled": enabled})
+                        .to_string(),
+                ),
+            },
+            EngineEvent::CurrentPreviewSceneChanged { scene } => Self {
+                kind: FERROUS_EV_PREVIEW_SCENE_CHANGED,
+                code: FERROUS_OK,
+                subject_id: 0,
+                payload_json: Some(
+                    serde_json::json!({"kind": "current_preview_scene_changed", "scene": scene})
+                        .to_string(),
+                ),
             },
         }
     }
@@ -534,6 +559,36 @@ mod tests {
         assert_eq!(payload["kind"], "output_failed");
         assert_eq!(payload["phase"], "start");
         assert_eq!(payload["message"], "boom");
+    }
+
+    #[test]
+    fn studio_events_map_to_their_own_codes_and_payloads() {
+        let mode =
+            QueuedEvent::from_engine_event(EngineEvent::StudioModeStateChanged { enabled: true });
+        assert_eq!(mode.kind, FERROUS_EV_STUDIO_MODE_CHANGED);
+        assert_eq!(mode.code, FERROUS_OK);
+        let payload: serde_json::Value =
+            serde_json::from_str(mode.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["kind"], "studio_mode_state_changed");
+        assert_eq!(payload["enabled"], true);
+
+        let named = QueuedEvent::from_engine_event(EngineEvent::CurrentPreviewSceneChanged {
+            scene: Some("Intro".into()),
+        });
+        assert_eq!(named.kind, FERROUS_EV_PREVIEW_SCENE_CHANGED);
+        let payload: serde_json::Value =
+            serde_json::from_str(named.payload_json.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["kind"], "current_preview_scene_changed");
+        assert_eq!(payload["scene"], "Intro");
+
+        let cleared =
+            QueuedEvent::from_engine_event(EngineEvent::CurrentPreviewSceneChanged { scene: None });
+        let payload: serde_json::Value =
+            serde_json::from_str(cleared.payload_json.as_deref().unwrap()).unwrap();
+        assert!(payload["scene"].is_null());
+        // 13 and 14 stay free for the transition events.
+        assert!(![13, 14].contains(&FERROUS_EV_STUDIO_MODE_CHANGED));
+        assert!(![13, 14].contains(&FERROUS_EV_PREVIEW_SCENE_CHANGED));
     }
 
     #[test]

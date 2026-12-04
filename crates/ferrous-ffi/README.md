@@ -624,6 +624,9 @@ argument. It never blocks and is meant for a 60 Hz `QTimer` on the GUI thread.
 | `FERROUS_EV_SETTINGS_FAILED` | 10 | Async settings failed | `"settings_failed"` | `FERROUS_E_ENGINE`, `FERROUS_E_AGAIN`, `FERROUS_E_NOT_RUNNING` or `FERROUS_E_PANIC` |
 | `FERROUS_EV_EVENTS_DROPPED` | 11 | FFI event queue overflowed | `"events_dropped"` | `0` |
 | `FERROUS_EV_OUTPUT_FAILED` | 12 | An output failed to start/stop or ended on its own | `"output_failed"` | `FERROUS_E_ENGINE`, `FERROUS_E_BUSY` or `FERROUS_E_NOT_RUNNING` |
+| (13, 14) | | Reserved for the transition events (`docs/DESIGN-TRANSITIONS.md` §6.2) | - | - |
+| `FERROUS_EV_STUDIO_MODE_CHANGED` | 15 | Studio mode switched on or off | `"studio_mode_state_changed"` (`enabled`) | `0` |
+| `FERROUS_EV_PREVIEW_SCENE_CHANGED` | 16 | The studio preview scene changed (`scene` is null when studio mode went off) | `"current_preview_scene_changed"` | `0` |
 
 Engine events carry `{"kind":"info"|"error","message":"..."}`. Async completion events and the
 overflow warning carry no message unless something failed; failure payloads include `message`.

@@ -791,6 +791,9 @@ impl FerrousApp {
             match ev {
                 EngineEvent::Info(m) => self.toast(m, false),
                 EngineEvent::Error(m) => self.toast(m, true),
+                // egui drives studio mode itself and reads the engine's state directly.
+                EngineEvent::StudioModeStateChanged { .. }
+                | EngineEvent::CurrentPreviewSceneChanged { .. } => {}
             }
         }
         if let Some(outcome) = self.update_check.poll() {
