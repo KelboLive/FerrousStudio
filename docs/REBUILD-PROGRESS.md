@@ -124,7 +124,7 @@ still marked open); this page follows the commits and code comments.
 
 | Area | Scope | Uncommitted |
 |---|---|---|
-| M2 stage 1 (device loss) | Detection and reporting only: a wgpu loss is recorded, one error event is raised, `gpu_device_lost`/`gpu_loss_reason` are set; there is no rebuild yet. Committed on `m2/stage1` (`9b30ab7`, `bf85827`) and **compile-checked only**: the Windows forced-loss run panicked at `health.rs:187` because the first post-destroy error (`Buffer ... has been destroyed`) is not treated as a loss and the loop keeps using the dead device. A fix is pending on the branch. | `m2/stage1` |
+| M2 stage 1 (device loss) | `9b30ab7`, `bf85827`, `cc388c4`, merge `11f28b4` | A wgpu loss is recorded instead of panicking; the render loop holds GPU work after a loss, raises one error, and publishes `gpu_device_lost`/`gpu_loss_reason`. Verified on this machine: fmt/clippy clean, render 92 and engine 47 tests, and the real forced-loss run reports the loss with a reason, keeps 60.0 fps and does not panic. `crates/ferrous-engine/examples/device_loss_probe.rs` is the one-command gate for stages 2-5. No rebuild yet. | merged |
 | Qt remaining panels | Link/audio panel (receiver entries and `ferrous_link_quality_reset` have no UI), P1-6 multiview/projector renderer, benchmark tab, and the a11y tail (KDDW title bars, NVDA session, 125 % geometry). | None yet. |
 
 ## Next queue (dependency order)
