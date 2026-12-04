@@ -60,11 +60,14 @@ about:
 - `kddockwidgets-qt62.dll` (copied from the KDDW build/install `bin/`);
 - KDDW's `com/kdab/dockwidgets` QML module (qmldir, QML files, plugin DLL,
   qmltypes) from the KDDW build tree;
-- `ferrous_ffi.dll` and the nine feature FFI DLLs (`ferrous_tiktok_ffi.dll`,
-  `ferrous_vst3_ffi.dll`, `ferrous_autotune_ffi.dll`, `ferrous_config_ffi.dll`,
-  `ferrous_obsimport_ffi.dll`, `ferrous_preflight_ffi.dll`,
-  `ferrous_diagnostics_ffi.dll`, `ferrous_filters_ffi.dll`,
-  `ferrous_multiview_ffi.dll`) from `target\release`;
+- `ferrous_ffi.dll` and the fourteen feature FFI DLLs
+  (`ferrous_tiktok_ffi.dll`, `ferrous_vst3_ffi.dll`, `ferrous_autotune_ffi.dll`,
+  `ferrous_config_ffi.dll`, `ferrous_obsimport_ffi.dll`,
+  `ferrous_preflight_ffi.dll`, `ferrous_diagnostics_ffi.dll`,
+  `ferrous_filters_ffi.dll`, `ferrous_multiview_ffi.dll`,
+  `ferrous_migrate_ffi.dll`, `ferrous_vertical_ffi.dll`,
+  `ferrous_hotkeys_ffi.dll`, `ferrous_remote_ffi.dll`,
+  `ferrous_remote_dispatch_ffi.dll`) from `target\release`;
 - `WebView2Loader.dll` from the `ui-qt` build directory;
 - Qt and KDDW licence texts under `licenses/`;
 - `THIRD-PARTY-NOTICES.md` (and `LICENSE`).
@@ -116,8 +119,10 @@ ISCC /DAppVersion=1.1.6 installer/FerrousQt.iss
 ```
 
 Before compiling, the script asserts that the payload contains `ferrous_qt.exe`,
-all ten FFI DLLs (`ferrous_ffi`, `_tiktok_`, `_vst3_`, `_autotune_`, `_config_`,
-`_obsimport_`, `_preflight_`, `_diagnostics_`, `_filters_`, `_multiview_`),
+all fifteen FFI DLLs (`ferrous_ffi`, `_tiktok_`, `_vst3_`, `_autotune_`,
+`_config_`, `_obsimport_`, `_preflight_`, `_diagnostics_`, `_filters_`,
+`_multiview_`, `_migrate_`, `_vertical_`, `_hotkeys_`, `_remote_`,
+`_remote_dispatch_`),
 `WebView2Loader.dll`, `kddockwidgets-qt62.dll`, the
 `com\kdab\dockwidgets` QML module (`qmldir` + plugin), `qml\QtQuick\Dialogs`
 (and its `Qt6QuickDialogs2*` DLLs), `qml\QtQuick\Effects`,

@@ -74,6 +74,21 @@
 #if !FileExists(PayloadCheckDir + '\ferrous_multiview_ffi.dll')
   #error Payload is missing ferrous_multiview_ffi.dll. Run tools/package-qt.ps1 first.
 #endif
+#if !FileExists(PayloadCheckDir + '\ferrous_migrate_ffi.dll')
+  #error Payload is missing ferrous_migrate_ffi.dll. Run tools/package-qt.ps1 first.
+#endif
+#if !FileExists(PayloadCheckDir + '\ferrous_vertical_ffi.dll')
+  #error Payload is missing ferrous_vertical_ffi.dll. Run tools/package-qt.ps1 first.
+#endif
+#if !FileExists(PayloadCheckDir + '\ferrous_hotkeys_ffi.dll')
+  #error Payload is missing ferrous_hotkeys_ffi.dll. Run tools/package-qt.ps1 first.
+#endif
+#if !FileExists(PayloadCheckDir + '\ferrous_remote_ffi.dll')
+  #error Payload is missing ferrous_remote_ffi.dll. Run tools/package-qt.ps1 first.
+#endif
+#if !FileExists(PayloadCheckDir + '\ferrous_remote_dispatch_ffi.dll')
+  #error Payload is missing ferrous_remote_dispatch_ffi.dll. Run tools/package-qt.ps1 first.
+#endif
 #if !FileExists(PayloadCheckDir + '\WebView2Loader.dll')
   #error Payload is missing WebView2Loader.dll. Run tools/package-qt.ps1 first.
 #endif
@@ -183,7 +198,7 @@ Name: "vcredist"; Description: "Install the Microsoft Visual C++ 2015-2022 Redis
 #endif
 
 [Files]
-; Qt, KDDW, the ten ferrous_* FFI DLLs and all QML stay app-local under {app}
+; Qt, KDDW, the fifteen ferrous_* FFI DLLs and all QML stay app-local under {app}
 ; so they remain replaceable (LGPLv3). The redist is staged to {tmp} for the
 ; all-users task and deleted after Setup. In per-user mode a missing runtime
 ; gets a copy in {app}\redist for the operator to run.
