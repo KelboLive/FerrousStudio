@@ -10,6 +10,17 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Memory::*;
 
+/// Media Foundation is started once per process. `MFStartup` is reference-counted, so calling it
+/// on every camera start leaked a reference per start/stop cycle; one process-lifetime start
+/// (released by process exit) keeps the platform available without that growth.
+fn ensure_media_foundation() -> anyhow::Result<()> {
+    use std::sync::OnceLock;
+    static READY: OnceLock<bool> = OnceLock::new();
+    let started = *READY.get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() });
+    anyhow::ensure!(started, "Media Foundation could not be started");
+    Ok(())
+}
+
 /// A mapped view of a named file mapping.
 pub struct Mapping {
     handle: HANDLE,
@@ -97,8 +108,8 @@ impl Camera {
     /// Registers "Ferrous Studio Virtual Camera" for this session and starts
     /// it (Windows 11). Needs the camera source installed (see [`install`]).
     pub fn start() -> anyhow::Result<Camera> {
+        ensure_media_foundation()?;
         unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_FULL).context("Media Foundation")?;
             let cam = MFCreateVirtualCamera(
                 MFVirtualCameraType_SoftwareCameraSource,
                 MFVirtualCameraLifetime_Session,
