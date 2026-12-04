@@ -593,15 +593,22 @@ impl Host {
     unsafe fn create(
         &mut self,
         id: &str,
+        name: &str,
         settings: &serde_json::Value,
     ) -> anyhow::Result<(u32, u32)> {
         if !self.source.is_null() {
             bail!("this host already runs a source");
         }
+        // The caller's item name; a caller that predates `Create{name}` gets the old fixed name.
+        let name = if name.trim().is_empty() {
+            "Ferrous Studio"
+        } else {
+            name
+        };
         let data = (self.api.obs_data_create_from_json)(c(&settings.to_string()).as_ptr());
         let src = (self.api.obs_source_create)(
             c(id).as_ptr(),
-            c("Ferrous Studio").as_ptr(),
+            c(name).as_ptr(),
             data,
             std::ptr::null_mut(),
         );
@@ -973,9 +980,10 @@ fn main() {
                 },
                 Command_::Create {
                     id,
+                    name,
                     settings,
                     epoch,
-                } => match host.create(&id, &settings) {
+                } => match host.create(&id, &name, &settings) {
                     // Echo the start epoch: Ferrous uses it to tell this reply from a late one.
                     Ok((width, height)) => Reply::Created {
                         width,

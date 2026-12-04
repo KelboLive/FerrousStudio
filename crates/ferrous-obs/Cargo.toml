@@ -12,3 +12,10 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true
+
+# `Host::request`'s concurrency and timeout behaviour needs the test binary to double as the host
+# process, which a libtest harness can't be (see `tools/obs-host` for the real one).
+[[test]]
+name = "host_requests"
+path = "tests/host_requests.rs"
+harness = false

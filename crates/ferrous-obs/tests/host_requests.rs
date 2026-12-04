@@ -1,0 +1,305 @@
+//! `Host::request` is one atomic request/reply pair: concurrent callers each get their own reply, and
+//! a request that times out does not make the next caller read the stale reply.
+//!
+//! The test binary doubles as the host (like `crates/ferrous-engine/tests/obs_recovery_e2e.rs`): spawned
+//! with `FERROUS_TEST_OBS_HOST=1` it speaks the real JSON-line protocol from
+//! `crates/ferrous-obs/src/protocol.rs` and scripts the cases the tests need — echo a tag back so a
+//! swapped reply is visible, delay a reply past the 10 s timeout, exit without answering, and report
+//! the `Create{name}` it was asked for.
+//!
+//! Run with `cargo test -p ferrous-obs --test host_requests -- --nocapture`.
+
+use std::io::{BufRead, Write};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+use ferrous_obs::protocol::{Command_, Reply, TypeInfo};
+use ferrous_obs::{Host, DEFAULT_SOURCE_NAME};
+
+const FAKE_ENV: &str = "FERROUS_TEST_OBS_HOST";
+/// Callers issuing requests at once in the concurrency check.
+const THREADS: u32 = 8;
+/// Requests per caller.
+const ITERS: usize = 100;
+
+/// A check: named, and either passes or says what went wrong.
+type Check = fn() -> Result<(), String>;
+
+fn main() {
+    if std::env::var_os(FAKE_ENV).is_some() {
+        fake_host();
+        return;
+    }
+    let exe = std::env::current_exe().expect("the test binary");
+    let dir = std::env::temp_dir().join(format!("ferrous-obs-requests-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    // `Host::spawn` needs both a host binary and an OBS directory; the fake host ignores the latter.
+    std::env::set_var("FERROUS_OBS_HOST", &exe);
+    std::env::set_var("FERROUS_OBS_DIR", &dir);
+    std::env::set_var(FAKE_ENV, "1");
+
+    let checks: &[(&str, Check)] = &[
+        (
+            "concurrent callers get their own replies",
+            concurrent_requests,
+        ),
+        ("timeout then a fresh request", timeout_then_fresh),
+        ("host dies mid-request", host_dies_mid_request),
+        ("Create carries the caller's name", create_carries_name),
+    ];
+    let mut failures = 0usize;
+    println!("ferrous-obs: Host::request");
+    for (name, check) in checks {
+        match check() {
+            Ok(()) => println!("  PASS  {name}"),
+            Err(e) => {
+                failures += 1;
+                println!("  FAIL  {name}: {e}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if failures > 0 {
+        eprintln!("{failures} check(s) failed");
+        std::process::exit(1);
+    }
+    println!("all checks passed");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The stand-in host (this binary, spawned as ferrous-obs-host)
+// ---------------------------------------------------------------------------------------------------
+
+fn fake_host() {
+    let mut out = std::io::stdout().lock();
+    let ready = Reply::Ready {
+        version: "30.0.0-test".into(),
+    };
+    let _ = writeln!(out, "{}", serde_json::to_string(&ready).unwrap());
+    let _ = out.flush();
+    let mut created_name = String::new();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(cmd) = serde_json::from_str::<Command_>(&line) else {
+            continue;
+        };
+        let reply = match cmd {
+            Command_::List => Reply::Types {
+                inputs: vec![TypeInfo {
+                    id: "test.input".into(),
+                    name: "Test Input".into(),
+                    video: true,
+                    audio: false,
+                }],
+                filters: Vec::new(),
+            },
+            Command_::Create { name, epoch, .. } => {
+                created_name = name;
+                Reply::Created {
+                    width: 2,
+                    height: 2,
+                    source_id: epoch,
+                }
+            }
+            Command_::Properties => Reply::Properties {
+                properties: Vec::new(),
+                settings: serde_json::json!({ "created_name": created_name }),
+            },
+            Command_::Update { settings } => {
+                // A host that dies without answering: the caller must get an error, not a stale reply.
+                if settings
+                    .get("die")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    std::process::exit(3);
+                }
+                // A slow reply, to produce the timeout the tests exercise.
+                let delay = settings
+                    .get("delay_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                // Echo the caller's tag, so a reply handed to the wrong caller is detectable.
+                Reply::Properties {
+                    properties: Vec::new(),
+                    settings,
+                }
+            }
+            Command_::Click { .. } => Reply::Ok,
+            Command_::Quit => break,
+        };
+        if writeln!(out, "{}", serde_json::to_string(&reply).unwrap()).is_err() {
+            break;
+        }
+        let _ = out.flush();
+    }
+    std::process::exit(0);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------------------------------
+
+/// Every reply on the shared channel belongs to the caller that asked for it, asserted by echoing a
+/// per-request tag. All callers start on one barrier and then issue requests as fast as the host
+/// answers, so on the unsynchronised write-then-wait the host's in-order replies reach whichever
+/// thread got to the shared receiver first, not the thread that asked.
+///
+/// No per-round barrier: it would strand the other callers if one of them failed, hiding the failure
+/// behind a hang.
+fn concurrent_requests() -> Result<(), String> {
+    let host = Host::spawn(None).map_err(|e| format!("spawn: {e:#}"))?;
+    let barrier = Arc::new(Barrier::new(THREADS as usize));
+    let mut threads = Vec::new();
+    for thread in 0..THREADS {
+        let host = host.clone();
+        let barrier = barrier.clone();
+        threads.push(std::thread::spawn(move || -> Result<usize, String> {
+            barrier.wait();
+            for seq in 0..ITERS {
+                let tag = format!("{thread}-{seq}");
+                // A different delay per caller keeps the host's replies from all landing at once.
+                let delay_ms = (u64::from(thread) * 7 + seq as u64) % 4;
+                let r = host
+                    .request(&Command_::Update {
+                        settings: serde_json::json!({ "tag": tag, "delay_ms": delay_ms }),
+                    })
+                    .map_err(|e| format!("request {tag}: {e:#}"))?;
+                match r {
+                    Reply::Properties { settings, .. } => {
+                        let got = settings["tag"].as_str().unwrap_or("<none>");
+                        if got != tag {
+                            return Err(format!(
+                                "request {tag} received reply {got}: a reply was swapped"
+                            ));
+                        }
+                    }
+                    other => {
+                        return Err(format!("request {tag}: unexpected reply {other:?}"));
+                    }
+                }
+            }
+            Ok(ITERS)
+        }));
+    }
+    let mut answered = 0usize;
+    for t in threads {
+        answered += t.join().map_err(|_| "a requester panicked".to_string())??;
+    }
+    let expected = ITERS * THREADS as usize;
+    if answered != expected {
+        return Err(format!("{answered} replies, expected {expected}"));
+    }
+    Ok(())
+}
+
+/// A request past the timeout fails; its reply arrives afterwards and must be discarded rather than
+/// handed to the next caller.
+fn timeout_then_fresh() -> Result<(), String> {
+    let host = Host::spawn(None).map_err(|e| format!("spawn: {e:#}"))?;
+    let t = Instant::now();
+    let err = host
+        .request(&Command_::Update {
+            // Past `REQUEST_TIMEOUT` (10 s) but soon enough that the late reply reaches the next
+            // exchange while it is waiting.
+            settings: serde_json::json!({ "tag": "slow", "delay_ms": 10_400 }),
+        })
+        .expect_err("a request past the timeout must fail");
+    let waited = t.elapsed();
+    if waited < Duration::from_secs(10) {
+        return Err(format!("the timeout fired after only {waited:?}"));
+    }
+    if !err.to_string().contains("didn't answer") {
+        return Err(format!("unexpected timeout error: {err:#}"));
+    }
+    let expect = |tag: &str| -> Result<(), String> {
+        let r = host
+            .request(&Command_::Update {
+                settings: serde_json::json!({ "tag": tag, "delay_ms": 0 }),
+            })
+            .map_err(|e| format!("request {tag}: {e:#}"))?;
+        match r {
+            Reply::Properties { settings, .. } => {
+                let got = settings["tag"].as_str().unwrap_or("<none>");
+                if got == tag {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "request {tag} received reply {got}: a stale reply was read"
+                    ))
+                }
+            }
+            other => Err(format!("request {tag}: unexpected reply {other:?}")),
+        }
+    };
+    // The late "slow" reply is still on its way and is discarded here, then "fresh" is answered.
+    expect("fresh")?;
+    // The exchange is fully in sync again: the stale count was decremented exactly once.
+    expect("after")?;
+    Ok(())
+}
+
+/// A host that exits while a request is in flight fails that request at once (the reader thread sees
+/// EOF) and reports itself dead, which is what the engine's M1 backoff keys off.
+fn host_dies_mid_request() -> Result<(), String> {
+    let host = Host::spawn(None).map_err(|e| format!("spawn: {e:#}"))?;
+    let t = Instant::now();
+    let err = host
+        .request(&Command_::Update {
+            settings: serde_json::json!({ "die": true }),
+        })
+        .expect_err("a request to a host that exits must fail");
+    let waited = t.elapsed();
+    if waited >= Duration::from_secs(10) {
+        return Err(format!(
+            "the error took {waited:?}: EOF should fail the request at once, not at the timeout"
+        ));
+    }
+    if !err.to_string().contains("didn't answer") {
+        return Err(format!("unexpected error: {err:#}"));
+    }
+    if host.is_alive() {
+        return Err("a host that exited reports itself alive".into());
+    }
+    if host
+        .request(&Command_::Click {
+            property: "x".into(),
+        })
+        .is_ok()
+    {
+        return Err("a request to a dead host succeeded".into());
+    }
+    Ok(())
+}
+
+/// The name the caller asks for reaches the host (`Create{name}`); the pre-name default still works.
+fn create_carries_name() -> Result<(), String> {
+    let source = ferrous_obs::ObsSource::start_named("test.input", "My Source", "{}", None)
+        .map_err(|e| format!("start_named: {e:#}"))?;
+    let (_, settings) = source
+        .host
+        .properties()
+        .map_err(|e| format!("properties: {e:#}"))?;
+    let got = settings["created_name"].as_str().unwrap_or("<none>");
+    if got != "My Source" {
+        return Err(format!("the host was asked for {got:?}, not \"My Source\""));
+    }
+    drop(source);
+
+    let source = ferrous_obs::ObsSource::start("test.input", "{}", None)
+        .map_err(|e| format!("start: {e:#}"))?;
+    let (_, settings) = source
+        .host
+        .properties()
+        .map_err(|e| format!("properties: {e:#}"))?;
+    let got = settings["created_name"].as_str().unwrap_or("<none>");
+    if got != DEFAULT_SOURCE_NAME {
+        return Err(format!(
+            "the default start asked for {got:?}, not {DEFAULT_SOURCE_NAME:?}"
+        ));
+    }
+    Ok(())
+}

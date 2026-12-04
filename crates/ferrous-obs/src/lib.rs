@@ -73,11 +73,38 @@ pub fn obs_dir() -> Option<PathBuf> {
     }
 }
 
+/// How long a command waits for its reply.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the host may take to say `Ready` (libobs plus every plugin load).
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The OBS source name used when a caller doesn't give one.
+///
+/// [`ObsSource::start`] can't know an item's name; [`ObsSource::start_named`] is the entry point that
+/// carries one. Kept here so the fallback is one constant, not a string at the call site.
+pub const DEFAULT_SOURCE_NAME: &str = "Ferrous Studio";
+
+/// State of the one request/reply exchange in flight.
+///
+/// The host answers commands in order, one at a time, on one reply channel, so holding this across the
+/// whole write+wait is what makes a pair atomic: another caller can neither write in between nor take
+/// the reply. Correlation ids would need a protocol change on both sides and would buy nothing, since
+/// the host cannot process two commands at once (`tools/obs-host/src/main.rs`'s command loop).
+#[derive(Default)]
+struct Exchange {
+    /// Replies still owed by earlier requests that timed out. They arrive before this request's own
+    /// reply (the host is in-order), so they are discarded rather than handed to this caller.
+    stale: usize,
+}
+
 /// A running host process.
 pub struct Host {
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
     replies: Mutex<std::sync::mpsc::Receiver<Reply>>,
+    /// Held for one whole request/reply pair; see [`Exchange`].
+    exchange: Mutex<Exchange>,
     alive: Arc<AtomicBool>,
     pub latest: Arc<Mutex<Option<VideoFrame>>>,
     /// Identifies this host process among every host Ferrous has started (see [`Reply::Created`]'s
@@ -167,12 +194,13 @@ impl Host {
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             replies: Mutex::new(rx),
+            exchange: Mutex::new(Exchange::default()),
             alive,
             latest,
             epoch: HOST_EPOCH.fetch_add(1, Ordering::Relaxed) + 1,
         });
         // The host says hello once libobs is up (loading plugins takes a moment).
-        match host.wait_reply(Duration::from_secs(30))? {
+        match host.wait_reply(READY_TIMEOUT)? {
             Reply::Ready { version } => log::info!("OBS plugin host ready (libobs {version})"),
             Reply::Error { message } => bail!("OBS plugin host: {message}"),
             other => bail!("unexpected reply {other:?}"),
@@ -201,15 +229,38 @@ impl Host {
     }
 
     /// Sends a command and waits for its reply.
+    ///
+    /// One request/reply pair at a time: the caller holds [`Host::exchange`] across the write and the
+    /// wait, so two threads can never interleave a pair (the shared reply channel would otherwise let
+    /// one take the other's reply, or the engine worker's settings update take a properties reply).
+    /// The exchange lock is held for at most [`REQUEST_TIMEOUT`] and never while blocking on anything
+    /// else, so it cannot join a lock cycle with the worker.
     pub fn request(&self, cmd: &Command_) -> anyhow::Result<Reply> {
+        let mut exchange = self.exchange.lock();
         let line = serde_json::to_string(cmd)? + "\n";
+        // The stdin lock is released before waiting: `Drop` sends `quit` from another thread and must
+        // not be stuck behind a request that is waiting for its reply (it kills after 2 s anyway).
         self.stdin
             .lock()
             .write_all(line.as_bytes())
             .context("the OBS plugin host has stopped")?;
-        match self.wait_reply(Duration::from_secs(10))? {
-            Reply::Error { message } => Err(anyhow!(message)),
-            r => Ok(r),
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.wait_reply(left) {
+                // Owed to an earlier request that timed out. The host answers in order, so this
+                // cannot be this caller's reply; drop it and keep waiting for the real one.
+                Ok(_) if exchange.stale > 0 => exchange.stale -= 1,
+                Ok(Reply::Error { message }) => return Err(anyhow!(message)),
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    // The reply may still arrive after the timeout. Count it so the next request
+                    // discards it instead of taking a stale reply; only one request can be in flight
+                    // (we hold `exchange`), so exactly one reply is owed per timeout.
+                    exchange.stale += 1;
+                    return Err(e);
+                }
+            }
         }
     }
 
@@ -314,8 +365,20 @@ pub struct ObsSource {
 }
 
 impl ObsSource {
+    /// Starts a source under the host's default name ([`DEFAULT_SOURCE_NAME`]).
     pub fn start(
         type_id: &str,
+        settings: &str,
+        audio: Option<AudioSink>,
+    ) -> anyhow::Result<ObsSource> {
+        Self::start_named(type_id, DEFAULT_SOURCE_NAME, settings, audio)
+    }
+
+    /// Starts a source named `name`: plugins that display or behave by source name see it, and two
+    /// instances of one type stay distinguishable to the plugin.
+    pub fn start_named(
+        type_id: &str,
+        name: &str,
         settings: &str,
         audio: Option<AudioSink>,
     ) -> anyhow::Result<ObsSource> {
@@ -328,6 +391,7 @@ impl ObsSource {
         let epoch = host.epoch();
         let source_id = match host.request(&Command_::Create {
             id: type_id.into(),
+            name: name.into(),
             settings,
             epoch,
         })? {

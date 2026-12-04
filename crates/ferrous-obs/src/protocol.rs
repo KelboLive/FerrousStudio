@@ -9,11 +9,16 @@ pub enum Command_ {
     List,
     /// Creates the source this host runs (once).
     ///
+    /// `name` is the source name the caller wants the plugin to see. Older callers omit it and the
+    /// host falls back to its default, so the field is additive.
+    ///
     /// `epoch` identifies the start attempt on Ferrous's side; the host echoes it in
     /// [`Reply::Created::source_id`] so a reply that belongs to an older (or already dead) host can be
     /// told apart and ignored. Hosts that don't know the field simply ignore it.
     Create {
         id: String,
+        #[serde(default)]
+        name: String,
         settings: serde_json::Value,
         #[serde(default)]
         epoch: u64,
@@ -189,13 +194,28 @@ mod tests {
                 source_id: 7
             }
         );
-        // A Create without an epoch (an older Ferrous) still parses, as does one with it.
+        // A Create without an epoch (an older Ferrous) still parses, as does one with it; a Create
+        // without a name (an older Ferrous) leaves the host's default.
         let c: Command_ =
             serde_json::from_str(r#"{"cmd":"create","id":"x","settings":{}}"#).unwrap();
         assert_eq!(
             c,
             Command_::Create {
                 id: "x".into(),
+                name: String::new(),
+                settings: serde_json::json!({}),
+                epoch: 0
+            }
+        );
+        // The item's name travels with the command.
+        let c: Command_ =
+            serde_json::from_str(r#"{"cmd":"create","id":"x","name":"My Source","settings":{}}"#)
+                .unwrap();
+        assert_eq!(
+            c,
+            Command_::Create {
+                id: "x".into(),
+                name: "My Source".into(),
                 settings: serde_json::json!({}),
                 epoch: 0
             }
