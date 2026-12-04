@@ -22,6 +22,7 @@ members = [
     "crates/ferrous-preflight-ffi",
     "crates/ferrous-diagnostics-ffi",
     "crates/ferrous-filters-ffi",
+    "crates/ferrous-hotkeys-ffi",
     "crates/ferrous-link",
     "crates/ferrous-matte",
     "crates/ferrous-sysmon",

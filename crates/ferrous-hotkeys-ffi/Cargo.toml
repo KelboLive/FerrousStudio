@@ -1,0 +1,20 @@
+[package]
+name = "ferrous-hotkeys-ffi"
+description = "Hotkey model for the Qt shell: chord parsing, validation, conflicts and matching (C ABI; no OS registration)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_hotkeys_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+ferrous-core.workspace = true
+keyboard-types = "0.8"
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+global-hotkey.workspace = true
