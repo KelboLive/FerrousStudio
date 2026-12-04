@@ -2301,6 +2301,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-vertical-ffi"
+version = "1.1.6"
+dependencies = [
+ "ferrous-core",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrous-vst3"
 version = "1.1.6"
 dependencies = [
