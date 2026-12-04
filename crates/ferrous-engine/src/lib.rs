@@ -713,6 +713,9 @@ struct ExtraStream {
 
 /// The virtual camera while it's on: frames go to a worker that converts
 /// them to the camera's NV12 format and writes the shared region.
+///
+/// The worker also owns the Windows camera object (it creates, starts and removes it), so the
+/// camera never crosses threads; see [`vcam_worker`] for the apartment requirement.
 struct VirtualCamera {
     tx: crossbeam_channel::Sender<VideoFrame>,
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -721,8 +724,6 @@ struct VirtualCamera {
     /// When the camera was registered: the elapsed time in [`EngineStatus::vcam`].
     started: Instant,
     last_sent: Instant,
-    #[cfg(windows)]
-    camera: Option<ferrous_vcam::win::Camera>,
 }
 
 /// Virtual camera state for the UI.
@@ -739,11 +740,9 @@ impl Drop for VirtualCamera {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
+            // The worker removes the camera from the system before it exits, so the join also
+            // guarantees nothing is left registered.
             let _ = t.join();
-        }
-        #[cfg(windows)]
-        if let Some(c) = self.camera.take() {
-            c.stop();
         }
     }
 }
@@ -758,6 +757,60 @@ struct Outputs {
     record_path: Option<PathBuf>,
     stream: Option<Output>,
     stream_retry: Option<StreamRetry>,
+}
+
+/// The outputs that a restart of the render thread would pull out from under.
+///
+/// Every one of them is bound to the running pipeline: recording, streaming and replay hold an
+/// encoder attached to the compositor, and the virtual camera is fed by the render loop. Used by
+/// [`Engine::apply_settings`] to refuse a pipeline change while any is live.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LiveOutputs {
+    record: bool,
+    stream: bool,
+    replay: bool,
+    vcam: bool,
+}
+
+impl LiveOutputs {
+    /// Why an apply that restarts the pipeline is refused, or `None` when none is live.
+    fn restart_refusal(self) -> Option<String> {
+        let mut names = Vec::new();
+        if self.record {
+            names.push("recording");
+        }
+        if self.stream {
+            names.push("streaming");
+        }
+        if self.replay {
+            names.push("the replay buffer");
+        }
+        if self.vcam {
+            names.push("the virtual camera");
+        }
+        let last = names.pop()?;
+        let listed = if names.is_empty() {
+            last.to_string()
+        } else {
+            format!("{} and {last}", names.join(", "))
+        };
+        Some(format!(
+            "stop {listed} before changing video or audio devices"
+        ))
+    }
+}
+
+impl Outputs {
+    /// The outputs bound to the current pipeline (record, stream and its retries/destinations,
+    /// replay and its vertical twin, virtual camera).
+    fn live(&self) -> LiveOutputs {
+        LiveOutputs {
+            record: self.record.is_some(),
+            stream: self.stream.is_some() || self.stream_retry.is_some() || !self.extras.is_empty(),
+            replay: self.replay.is_some() || self.replay_vertical.is_some(),
+            vcam: self.vcam.is_some(),
+        }
+    }
 }
 
 /// A source's (size, last error) for the UI.
@@ -1302,16 +1355,31 @@ impl Engine {
         &self.settings
     }
 
-    /// Applies new settings. Video/audio pipeline changes restart the render
-    /// thread and audio devices, so they're refused while outputs are live.
+    /// Applies new settings.
+    ///
+    /// # Output lifetime
+    ///
+    /// A change to [`VideoSettings`](ferrous_core::VideoSettings) or to the audio devices restarts
+    /// the render thread and the audio engine, so it is refused while **any** output is live:
+    /// recording, streaming (including reconnecting destinations), the replay buffer, or the
+    /// virtual camera. Those outputs hold an encoder attached to the running compositor (or, for
+    /// the camera, are fed by the render loop), and the pipeline must not be taken away under
+    /// them. This is the invariant that lets [`Control`] stay a plain handle instead of having to
+    /// survive a restart: with applies and output commands serialised (as the FFI runs them on one
+    /// worker), no `Control` or output ever spans a pipeline transition. The engine does not
+    /// serialise a start running on another thread against an apply beyond this check, so a caller
+    /// that drives outputs from its own thread must not issue a pipeline apply concurrently.
+    ///
+    /// Applies that leave the pipeline alone (encoder choice, folders, volumes, stream targets,
+    /// scenes, links, …) are allowed with live outputs and keep the same audio engine and
+    /// renderer. They do change the settings a new [`Control`] would use, so a caller that keeps a
+    /// `Control` should re-acquire it after an apply rather than reuse its settings snapshot.
     pub fn apply_settings(&mut self, settings: Settings) -> anyhow::Result<()> {
         let pipeline_changed = settings.video != self.settings.video
             || audio_devices_changed(&settings, &self.settings);
         if pipeline_changed {
-            if self.is_recording() || self.is_streaming() {
-                anyhow::bail!(
-                    "stop recording and streaming before changing video or audio devices"
-                );
+            if let Some(refusal) = self.shared.outputs.lock().live().restart_refusal() {
+                anyhow::bail!(refusal);
             }
             self.shared.stop.store(true, Ordering::Relaxed);
             if let Some(h) = self.render.take() {
@@ -1671,6 +1739,16 @@ impl Engine {
 
     /// A handle for starting and stopping outputs from another thread, so the window never waits for
     /// FFmpeg or the GPU encoder to come up. It uses the settings as they are now.
+    ///
+    /// # Lifetime relative to [`Self::apply_settings`]
+    ///
+    /// A `Control` is cheap to clone and keeps the engine's shared state alive, but its `Settings`
+    /// and audio engine are a snapshot of this moment. It is valid while the engine is running and
+    /// must be re-acquired after an apply: applies that keep the pipeline (and its outputs) alive
+    /// change the snapshot a new `Control` would carry, and applies that would restart the
+    /// renderer/audio are refused while any output is live (see [`Engine::apply_settings`]). The
+    /// FFI shells call this per command and serialise commands with applies on one worker, so no
+    /// live output's controller spans a pipeline transition.
     pub fn control(&self) -> Control {
         Control {
             shared: self.shared.clone(),
@@ -1741,6 +1819,10 @@ impl Engine {
 }
 
 /// See [`Engine::control`].
+///
+/// Cloneable and cheap. It does not borrow the [`Engine`] (only its shared state), so a caller can
+/// hold it while the engine is moved or the slot is busy; re-acquire it after an apply to pick up
+/// the new settings.
 #[derive(Clone)]
 pub struct Control {
     shared: Arc<Shared>,
@@ -2062,6 +2144,11 @@ impl Control {
 
     /// [`Self::start_virtual_camera`] with a token a stop can cancel before the camera is
     /// registered. The driver call itself cannot be interrupted.
+    ///
+    /// The camera is created, started and (when it stops) removed on a dedicated
+    /// `virtual-camera` thread that owns its own COM apartment — see `vcam_worker`. `Ok` means
+    /// Windows registered the camera; `Err` means it did not (Windows 11 and the installed camera
+    /// source are required), and in that case the thread is joined and nothing is left registered.
     pub fn start_virtual_camera_cancellable(&self, cancel: &StartCancel) -> anyhow::Result<()> {
         if cancel.is_cancelled() {
             anyhow::bail!("the start was cancelled");
@@ -2069,36 +2156,48 @@ impl Control {
         if self.shared.outputs.lock().vcam.is_some() {
             return Ok(());
         }
-        #[cfg(windows)]
-        let camera = Some(ferrous_vcam::win::Camera::start()?);
         let (tx, rx) = crossbeam_channel::bounded::<VideoFrame>(1);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let status = Arc::new(VcamStats::default());
+        // The thread reports whether Windows registered the camera, so a driver failure is still
+        // this call's error and is not stored as a half-started output.
+        let (started, start) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
         let thread = {
             let (stop, status) = (stop.clone(), status.clone());
             thread::Builder::new()
                 .name("virtual-camera".into())
-                .spawn(move || vcam_worker(rx, stop, status))?
+                .spawn(move || vcam_worker(rx, stop, status, started))?
         };
-        self.shared.outputs.lock().vcam = Some(VirtualCamera {
-            tx,
-            stop,
-            thread: Some(thread),
-            status,
-            started: Instant::now(),
-            last_sent: Instant::now() - Duration::from_secs(1),
-            #[cfg(windows)]
-            camera,
-        });
-        let _ = self
-            .shared
-            .events
-            .try_send(EngineEvent::Info("Virtual camera started".into()));
-        Ok(())
+        match wait_for_vcam_start(&start, cancel) {
+            Ok(()) => {
+                self.shared.outputs.lock().vcam = Some(VirtualCamera {
+                    tx,
+                    stop,
+                    thread: Some(thread),
+                    status,
+                    started: Instant::now(),
+                    last_sent: Instant::now() - Duration::from_secs(1),
+                });
+                let _ = self
+                    .shared
+                    .events
+                    .try_send(EngineEvent::Info("Virtual camera started".into()));
+                Ok(())
+            }
+            Err(error) => {
+                // Also the cancel path: if the driver was still registering, the thread checks the
+                // flag on entry and removes the camera immediately. Joining means the caller can
+                // retry knowing the previous attempt left no thread or registration.
+                stop.store(true, Ordering::Relaxed);
+                let _ = thread.join();
+                Err(error)
+            }
+        }
     }
 
-    /// Stops the virtual camera. The camera's worker thread and its registration with the system
-    /// are released before this returns, so the completion is already satisfied.
+    /// Stops the virtual camera. The camera's worker thread removes the registration from the
+    /// system and exits before this returns, so the completion is already satisfied and the camera
+    /// can be started again immediately.
     pub fn stop_virtual_camera(&self) -> StopCompletion {
         let v = self.shared.outputs.lock().vcam.take();
         drop(v);
@@ -2491,12 +2590,110 @@ fn spawn_render(
         .expect("spawn render thread")
 }
 
-/// Converts program frames to 1080p NV12 and writes them for the camera.
+/// Waits for the camera thread to report whether Windows registered the camera.
+///
+/// Polls so a cancelled start is not stuck behind the driver call; the thread still finishes the
+/// registration and the caller joins it, so cancelling never leaks a registration.
+fn wait_for_vcam_start(
+    start: &Receiver<anyhow::Result<()>>,
+    cancel: &StartCancel,
+) -> anyhow::Result<()> {
+    loop {
+        if cancel.is_cancelled() {
+            anyhow::bail!("the start was cancelled");
+        }
+        match start.recv_timeout(Duration::from_millis(50)) {
+            Ok(result) => return result,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("the virtual-camera thread exited before registering the camera")
+            }
+        }
+    }
+}
+
+/// The virtual-camera thread: owns the camera for its whole life and feeds it program frames.
+///
+/// Media Foundation's virtual camera is a COM object bound to the apartment of the thread that
+/// created it, so one dedicated thread both initializes a multithreaded apartment (MTA) and
+/// creates, starts and removes the camera. Nothing about the camera is touched from the caller's
+/// thread (the FFI worker or the GUI), which only sends frames and a stop flag. `start` carries
+/// the registration result back once; the thread then runs [`vcam_loop`] until `stop` and removes
+/// the camera before it exits.
 fn vcam_worker(
-    rx: crossbeam_channel::Receiver<VideoFrame>,
+    rx: Receiver<VideoFrame>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     status: Arc<VcamStats>,
+    start: Sender<anyhow::Result<()>>,
 ) {
+    #[cfg(windows)]
+    {
+        let apartment = match Apartment::new() {
+            Ok(apartment) => apartment,
+            Err(error) => {
+                let _ = start.send(Err(error));
+                return;
+            }
+        };
+        let camera = match ferrous_vcam::win::Camera::start() {
+            Ok(camera) => camera,
+            Err(error) => {
+                let _ = start.send(Err(error));
+                return;
+            }
+        };
+        let _ = start.send(Ok(()));
+        vcam_loop(rx, &stop, &status);
+        // Removed on the thread that registered it, before `VirtualCamera::drop` returns.
+        camera.stop();
+        drop(apartment);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = start.send(Ok(()));
+        vcam_loop(rx, &stop, &status);
+    }
+}
+
+/// The thread's COM apartment, left when the thread exits.
+///
+/// The engine never initializes COM on its caller threads, so the camera thread initializes its
+/// own (MTA, which is what Media Foundation wants) instead of depending on the apartment of
+/// whichever thread happened to call `start_virtual_camera`.
+#[cfg(windows)]
+struct Apartment;
+
+#[cfg(windows)]
+impl Apartment {
+    fn new() -> anyhow::Result<Self> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        // SAFETY: this is a brand-new thread, so it has no apartment yet and owns this one until
+        // it exits; `CoUninitialize` is paired in `Drop`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == RPC_E_CHANGED_MODE {
+            anyhow::bail!(
+                "the virtual-camera thread is already in a single-threaded apartment; \
+                 Media Foundation needs an MTA"
+            );
+        }
+        hr.ok().map_err(|error| {
+            anyhow::anyhow!("initializing the virtual camera's COM apartment: {error}")
+        })?;
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: paired with the successful `CoInitializeEx` above, on the same thread.
+        unsafe { windows::Win32::System::Com::CoUninitialize() };
+    }
+}
+
+/// Converts program frames to 1080p NV12 and writes them for the camera.
+fn vcam_loop(rx: Receiver<VideoFrame>, stop: &std::sync::atomic::AtomicBool, status: &VcamStats) {
     let mut producer: Option<ferrous_vcam::Producer> = None;
     let mut last_try = Instant::now() - Duration::from_secs(5);
     let mut conv: Option<((u32, u32), ferrous_output::convert::Converter)> = None;
@@ -5791,5 +5988,140 @@ mod vcam_tests {
         }
         assert!(requests >= 15, "asked {requests} times for 40 frames");
         assert!(sends >= 15, "fed the camera {sends} times for 40 frames");
+    }
+}
+
+#[cfg(test)]
+mod vcam_start_tests {
+    use super::*;
+
+    /// A cancelled start returns before the driver reports, so a stop during `Starting` cannot hang
+    /// the caller on Media Foundation. `start_virtual_camera_cancellable` then joins the worker.
+    #[test]
+    fn a_cancelled_vcam_start_does_not_wait_for_the_driver() {
+        let (_tx, rx) = crossbeam_channel::bounded(1);
+        let cancel = StartCancel::new();
+        cancel.cancel();
+        let error = wait_for_vcam_start(&rx, &cancel).unwrap_err();
+        assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+    }
+
+    /// The handshake carries a driver failure back as the start's error instead of leaving an
+    /// output that reports active.
+    #[test]
+    fn a_failed_camera_registration_is_the_starts_error() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(Err(anyhow::anyhow!(
+            "Windows refused to create the virtual camera"
+        )))
+        .unwrap();
+        let error = wait_for_vcam_start(&rx, &StartCancel::new()).unwrap_err();
+        assert!(format!("{error:#}").contains("refused"), "{error:#}");
+    }
+
+    /// If the thread dies before reporting, the caller gets an error rather than waiting forever
+    /// for a camera that will never be registered.
+    #[test]
+    fn a_dead_camera_thread_fails_the_start() {
+        let (tx, rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
+        drop(tx);
+        let error = wait_for_vcam_start(&rx, &StartCancel::new()).unwrap_err();
+        assert!(format!("{error:#}").contains("exited"), "{error:#}");
+    }
+
+    /// Stopping takes the handle and joins the worker (which removes the camera on its own thread),
+    /// so a start after the stop cannot race a camera that is still registered.
+    #[test]
+    fn dropping_the_camera_handle_joins_its_worker() {
+        let (tx, _frames) = crossbeam_channel::bounded(1);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = {
+            let (stop, done) = (stop.clone(), done.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                done.store(true, Ordering::Relaxed);
+            })
+        };
+        let camera = VirtualCamera {
+            tx,
+            stop,
+            thread: Some(thread),
+            status: Arc::new(VcamStats::default()),
+            started: Instant::now(),
+            last_sent: Instant::now(),
+        };
+        drop(camera);
+        assert!(
+            done.load(Ordering::Relaxed),
+            "the stop joined the worker that removes the camera"
+        );
+    }
+}
+
+#[cfg(test)]
+mod apply_guard_tests {
+    use super::*;
+
+    /// Every live output appears in the refusal, so a caller learns what to stop. This is the
+    /// predicate `Engine::apply_settings` consults before it touches the renderer/audio engine.
+    #[test]
+    fn a_pipeline_apply_is_refused_for_every_live_output() {
+        assert_eq!(LiveOutputs::default().restart_refusal(), None);
+        for (live, name) in [
+            (
+                LiveOutputs {
+                    record: true,
+                    ..Default::default()
+                },
+                "recording",
+            ),
+            (
+                LiveOutputs {
+                    stream: true,
+                    ..Default::default()
+                },
+                "streaming",
+            ),
+            (
+                LiveOutputs {
+                    replay: true,
+                    ..Default::default()
+                },
+                "the replay buffer",
+            ),
+            (
+                LiveOutputs {
+                    vcam: true,
+                    ..Default::default()
+                },
+                "the virtual camera",
+            ),
+        ] {
+            let refusal = live.restart_refusal().expect("a live output refuses");
+            assert!(refusal.contains("before changing video or audio devices"));
+            assert!(refusal.contains(name), "{refusal} names {name}");
+        }
+        let all = LiveOutputs {
+            record: true,
+            stream: true,
+            replay: true,
+            vcam: true,
+        };
+        assert_eq!(
+            all.restart_refusal().unwrap(),
+            "stop recording, streaming, the replay buffer and the virtual camera before changing \
+             video or audio devices"
+        );
+    }
+
+    /// A fresh `Outputs` has nothing live: an apply with no output running may restart the pipeline.
+    #[test]
+    fn an_idle_engine_has_no_live_outputs() {
+        let live = Outputs::default().live();
+        assert_eq!(live, LiveOutputs::default());
+        assert_eq!(live.restart_refusal(), None);
     }
 }

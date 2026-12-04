@@ -60,7 +60,7 @@ still marked open); this page follows the commits and code comments.
 | Automation ABI | `6f94cc7` | `ferrous-automation-ffi`: `every`, `daily` (caller-supplied local day/minute), `on_output`, `on_scene`, `on_startup`, `on_watchdog` triggers with edge semantics, cooldowns persisted in a returned state document, stable order and deterministic replay. 43 tests. Actions are names only; the shell confirms destructive ones. |
 | Loudness meter | `6faf7ef`, `39c8913` | Mixer tap: mix thread copies each 10 ms chunk to an analysis thread via a recycled pool (+0.4 us on the tick), K-weighting/true peak/gating on-thread (1.16 % of a core), seqlock-published readings per track and master. FFI: valid-masked LUFS/dBTP/LRA, reset and clock. -23 dBFS sine reads -22.993 LUFS / -23.000 dBTP; mix output bit-identical with the meter on or off. |
 | Logging | `515c6c0` | Rotating 8 MiB x 3 log under `%LOCALAPPDATA%\Ferrous\logs` (env override), dedicated writer with drop-on-full, best-effort key/password/pin scrub, idempotent init that leaves the egui logger alone, and `ferrous_engine_log_path` for the diagnostics bundle. 12 tests. |
-| Output lifecycle | `cddb59c` | Stops finalise before `OUTPUT_STOPPED` (payload carries bytes/error), replay and vcam report engine status, `bytes_written` is exposed, starts are cancellable during the 3 s encoder wait, and stream starts return one report per destination. Five of the seven hooks the output ABI used to approximate are closed; `Control` lifetime and the vcam apartment stay documented. ABI suite 22 tests. |
+| Output lifecycle | `cddb59c` | Stops finalise before `OUTPUT_STOPPED` (payload carries bytes/error), replay and vcam report engine status, `bytes_written` is exposed, starts are cancellable during the 3 s encoder wait, and stream starts return one report per destination. Five of the seven hooks the output ABI used to approximate are closed in that commit; `Control` lifetime and the vcam apartment are closed by the engine change recorded under "Engine hooks the output ABI still wants". ABI suite 22 tests. |
 | Setup dialogs | `a6ece0a` | OBS import (preview with unsupported rows and reasons; import only on confirm; profile apply separate), pre-flight (five checks, 15 Hz, safe fixes, sanitized server), diagnostics (consent preview, write refused if the config changed, local zip only). Packaging stages and load-asserts the three DLLs. Verify proves the bundle members match the preview and the fixture key is absent from the archive and the logs. |
 | WinRT apartment fix | `c487586` | Root cause of the second-engine crash: `windows-rs` caches `IApiInformationStatics` in a process-wide factory whose vtable lives in `WinTypes.dll`; the WGC thread's `RoUninitialize` let COM unload the DLL, and the next capture start called the stale vtable. Hold one process-lifetime `CoIncrementMTAUsage` cookie and drop the WinRT session before `RoUninitialize`. Two-engine recording regression test added. |
 | Audio gaps closed | `6fe952c` | Solo is global per channel (mute wins, clearing the last solo restores exactly the prior audible set), master gain after the mix, and runtime device switching that keeps the previous device on failure. Hot-path structs unchanged: solo/master read from `ferrous_audio_state_json` at control rate. ABI tests land with the output-lifecycle commit (shared test file). |
@@ -113,8 +113,9 @@ still marked open); this page follows the commits and code comments.
 ## Next queue (dependency order)
 1. **Finish P1.** P1-4 is done (`36ea7d7`); next P1-1 scale+convert and P1-3 filter overhead,
    each measured against the pipeline budget gate. P1-5/P1-7 stay deferred by the GPU budget.
-2. **Output lifecycle follow-ups.** Five of the seven hooks are closed (`cddb59c`); what remains
-   is `Control`'s lifetime across a restart and the virtual-camera apartment, both documented.
+2. **Output lifecycle follow-ups — closed.** All seven hooks the output ABI used to approximate are
+   now resolved; the last two (`Control` lifetime across an apply, and the virtual-camera
+   apartment) are in the hooks list below.
 3. **Qt panels still missing:** Filters (schema ready), multiview/projector (geometry ready),
    vertical canvas, Link/audio, and the rest of Setup (benchmark tab, first-run wizard).
 4. **Remote control wiring:** thin `ferrous_remote_dispatch` C ABI over the portable dispatcher,
@@ -210,8 +211,9 @@ Appendix D, `BEYOND-OBS.md` §8, `PERFORMANCE.md`, `QT-DECISIONS.md`, `QT-PACKAG
 
 ### Engine hooks the output ABI still wants
 
-Found while verifying the queued output controls (`01aa5e0`); none of these block today's shell, but each
-shows up as an approximation in `ferrous_outputs_get_json`:
+Found while verifying the queued output controls (`01aa5e0`). All seven are now resolved: the
+first five by `cddb59c` (each bullet is the gap that commit closed) and the two lifetime hooks
+here, marked closed. The section is kept so the decisions are on record:
 
 - **Stop has no completion signal.** `Control::stop_recording/streaming/replay` spawn threads and
   return, so `OUTPUT_STOPPED` means "stop requested", not "file flushed". A `Receiver<Result<()>>`
@@ -223,6 +225,23 @@ shows up as an approximation in `ferrous_outputs_get_json`:
 - **Starts are uncancellable.** `start_zero_copy` waits up to 3 s; a stop cannot abort the wait.
 - **Partial stream starts are flattened.** `start_streaming_as` returns one result while emitting
   per-destination errors separately; a per-destination report would let the FFI set exact state.
-- **`Control` needs a `Running` engine.** Safe only because applies are refused with live outputs.
-- **Virtual-camera apartment.** The camera is created and dropped on the FFI worker; MF apartment
-  requirements are unverified on this machine.
+- **`Control` needs a `Running` engine — closed.** A `Control` stays a cheap snapshot (settings,
+  audio engine, shared state) and callers re-acquire it per command; the engine now guarantees it
+  never has to survive a pipeline transition: an apply that would restart the render thread or the
+  audio devices is refused while **any** output is live — recording, streaming (including
+  reconnecting destinations), the replay buffer and its vertical twin, or the virtual camera —
+  and the error names what to stop. Applies that leave the pipeline alone stay allowed with live
+  outputs and keep the same audio engine and renderer. `record_e2e` asserts the refusal with a live
+  recording, that a non-pipeline apply still succeeds with it live, and that the refused apply
+  goes through once it is stopped. No ABI change: the FFI already re-acquires `Control` per
+  command and runs commands and applies on one worker.
+- **Virtual-camera apartment — closed.** The camera is created, started and removed on the engine's
+  dedicated `virtual-camera` thread, which initializes its own MTA COM apartment
+  (`CoInitializeEx(MULTITHREADED)`) before `MFCreateVirtualCamera` and calls `CoUninitialize` when
+  it exits; the caller only receives the registration result and sends frames/stop. `stop` joins
+  that thread, so the camera is unregistered on the thread that registered it before the stop
+  returns. `vcam_windows_e2e` drives start→stop→start on one engine handle under a 60 s watchdog;
+  on a machine without the camera source (the current one) it asserts the documented error path,
+  that nothing reports active, and that a retry fails the same way. `vcam_start_tests` covers the
+  cancel/dead-worker handshake and the join on drop.
+

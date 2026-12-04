@@ -35,5 +35,9 @@ path = "tests/obs_recovery_e2e.rs"
 harness = false
 
 [target.'cfg(windows)'.dependencies]
-# Render-thread priority (SetThreadPriority).
-windows = { workspace = true, features = ["Win32_System_Threading", "Win32_System_Power"] }
+# Render-thread priority (SetThreadPriority), and the virtual camera's COM apartment.
+windows = { workspace = true, features = [
+    "Win32_System_Threading",
+    "Win32_System_Power",
+    "Win32_System_Com",
+] }

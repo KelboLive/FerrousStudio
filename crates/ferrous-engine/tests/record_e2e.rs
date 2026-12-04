@@ -1290,3 +1290,56 @@ fn recording_starts_from_another_thread() {
         path.display()
     );
 }
+
+/// A settings apply that would restart the renderer/audio is refused while an output is live: the
+/// output's encoder is attached to the running compositor, so it must not outlive it. Applies that
+/// leave the pipeline alone still go through, and the same apply succeeds once the output stopped.
+#[test]
+fn pipeline_apply_is_refused_with_a_live_output() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = std::env::temp_dir().join("ferrous-e2e-apply-guard");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut settings = small_settings(&dir);
+    settings.record.encoder.encoder = "libx264".into();
+    let mut scenes = SceneCollection::default();
+    scenes.add_item(
+        "Bars",
+        SourceConfig::TestPattern {
+            width: 64,
+            height: 64,
+        },
+    );
+    let mut engine = Engine::start(settings.clone(), scenes);
+    engine.start_recording().expect("start recording");
+
+    // A video change would restart the render thread under the recording.
+    let mut pipeline = settings.clone();
+    pipeline.video.base_width = 128;
+    pipeline.video.output_width = 128;
+    let error = engine
+        .apply_settings(pipeline.clone())
+        .expect_err("a pipeline apply is refused while recording");
+    assert!(
+        format!("{error:#}").contains("stop recording before changing video or audio devices"),
+        "{error:#}"
+    );
+    assert!(
+        engine.is_recording(),
+        "the refused apply kept the recording alive"
+    );
+
+    // Only the pipeline is guarded: an apply that keeps it leaves the recording running.
+    let mut live = settings.clone();
+    live.record.audio_bitrate_kbps += 32;
+    engine
+        .apply_settings(live)
+        .expect("a non-pipeline apply stays live");
+
+    drop(engine.stop_recording());
+    // The recording leaves the engine as soon as the stop is taken, so the retry applies now.
+    engine
+        .apply_settings(pipeline)
+        .expect("the apply succeeds after the output stopped");
+}
