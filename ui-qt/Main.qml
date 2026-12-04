@@ -99,6 +99,11 @@ ApplicationWindow {
     property string verifyHotkeySceneBefore: ""
     // --verify vertical canvas: the scene item whose placement is moved/applied.
     property real verifyVerticalId: 0
+    // --verify remote control: the port the server bound on port 0, so the
+    // stop/rebind evidence proves the old listener released it.
+    property int verifyRemotePort: 0
+    property bool verifyRemoteSceneAdded: false
+    property int verifyRemoteWaits: 0
     // false = shared texture + QSG item (default); true = child-HWND fallback.
     property bool nativeFallback: false
     // View → Browser reflects the Browser dock's KDDW open state.
@@ -3605,7 +3610,159 @@ ApplicationWindow {
                             "| filters:", filtersBridge.available,
                             "| multiview:", multiviewBridge.available,
                             "| vertical:", verticalBridge.available,
+                            "| remote:", remoteBridge.available,
                             "| hotkeys:", hotkeysBridge.available)
+                break
+            case 194:
+                // ---- Remote control (obs-websocket) -------------------------
+                // A second scene gives the tracker a real program-scene change
+                // to report. It is removed again before the run ends.
+                if (remoteBridge.available) {
+                    root.verifyRemoteSceneAdded = engineBridge.addScene("Remote Verify")
+                    console.log("[verify] remote fixture scene:", root.verifyRemoteSceneAdded,
+                                "| scenes:", engineBridge.sceneCount,
+                                "|", engineBridge.collectionStatus)
+                    remoteBridge.setPort(0)
+                    const started = remoteBridge.setEnabled(true)
+                    console.log("[verify] remote start (port 0):", started,
+                                "| state:", remoteBridge.state,
+                                "| port:", remoteBridge.port,
+                                "|", remoteBridge.verifyReport())
+                } else {
+                    console.log("[verify] remote bridge unavailable |",
+                                remoteBridge.detail.split("\n")[0])
+                }
+                break
+            case 195:
+                if (remoteBridge.available) {
+                    if (remoteBridge.state !== "running" && remoteBridge.state !== "failed"
+                            && root.verifyRemoteWaits < 30) {
+                        root.verifyRemoteWaits += 1
+                        root.verifyStep = 194 // re-enter this case on the next tick
+                        console.log("[verify] waiting for the remote listener:",
+                                    remoteBridge.state, "|", remoteBridge.statusText)
+                        break
+                    }
+                    root.verifyRemotePort = remoteBridge.boundPort
+                    console.log("[verify] remote running: state", remoteBridge.state,
+                                "| requested:", remoteBridge.port,
+                                "| bound:", remoteBridge.boundPort,
+                                "| clients:", remoteBridge.clients,
+                                "| password:", remoteBridge.hasPassword ? "set" : "empty",
+                                "| network:", remoteBridge.allowNetwork)
+                    // Synthetic request through the exact client path: the
+                    // dispatch FFI + this bridge's host callback.
+                    const version = JSON.parse(remoteBridge.dispatchForVerify(
+                        "{\"requestType\":\"GetVersion\"}"))
+                    const data = version.data || {}
+                    console.log("[verify] remote dispatch GetVersion: ok:",
+                                version.ok, "| rpc:", data.rpcVersion,
+                                "| platform:", data.platformDescription,
+                                "| requests:", (data.availableRequests || []).length)
+                }
+                break
+            case 196:
+                if (remoteBridge.available) {
+                    const missing = JSON.parse(remoteBridge.dispatchForVerify(
+                        "{\"requestType\":\"NoSuchRemoteRequest\"}"))
+                    console.log("[verify] remote unsupported op: ok:", missing.ok,
+                                "| code:", missing.code,
+                                "| comment:", missing.comment)
+                    const studio = JSON.parse(remoteBridge.dispatchForVerify(
+                        "{\"requestType\":\"SetStudioModeEnabled\",\"requestData\":"
+                        + "{\"studioModeEnabled\":true}}"))
+                    console.log("[verify] remote studio op: ok:", studio.ok,
+                                "| code:", studio.code,
+                                "| comment:", studio.comment)
+                    // The UI forces a password before network access: the
+                    // guard refuses and the setting stays off. No secret is
+                    // involved or logged.
+                    const networkRefused = !remoteBridge.setAllowNetwork(true)
+                    console.log("[verify] remote network guard: refused:", networkRefused,
+                                "| allowNetwork:", remoteBridge.allowNetwork,
+                                "| error:", remoteBridge.lastError)
+                }
+                break
+            case 197:
+                if (remoteBridge.available && root.verifyRemoteSceneAdded) {
+                    const switched = JSON.parse(remoteBridge.dispatchForVerify(
+                        "{\"requestType\":\"SetCurrentProgramScene\",\"requestData\":"
+                        + "{\"sceneName\":\"Remote Verify\"}}"))
+                    console.log("[verify] remote set program scene: ok:", switched.ok,
+                                "| now:", engineBridge.activeSceneName)
+                }
+                break
+            case 198:
+                if (remoteBridge.available) {
+                    console.log("[verify] remote tracker: events:", remoteBridge.eventCount,
+                                "| last:", remoteBridge.lastEvents,
+                                "| calls answered:", remoteBridge.callCount)
+                    settingsDialog.openDialog()
+                    settingsDialog.selectTab("remote")
+                    console.log("[verify] remote settings open:", settingsDialog.visible,
+                                "| tab:", settingsDialog.activeTabId)
+                }
+                break
+            case 199:
+                if (remoteBridge.available) {
+                    console.log("[verify] remote settings report:",
+                                settingsDialog.remoteSectionReport())
+                    dockLayout.captureRoot(verifyDir + "/94-remote-graphite.png")
+                    Theme.style = Theme.Style.Glass
+                    Theme.glassLevel = 2
+                }
+                break
+            case 200:
+                if (remoteBridge.available) {
+                    dockLayout.captureRoot(verifyDir + "/95-remote-glass.png")
+                    Theme.style = Theme.Style.Broadcast
+                }
+                break
+            case 201:
+                if (remoteBridge.available) {
+                    dockLayout.captureRoot(verifyDir + "/96-remote-broadcast.png")
+                    settingsDialog.closeDialog()
+                    Theme.style = Theme.Style.Graphite
+                }
+                break
+            case 202:
+                // Stopping must release the listener. Rebinding the exact port
+                // the server chose is the proof (a held socket fails here).
+                if (remoteBridge.available) {
+                    remoteBridge.stopServer()
+                    console.log("[verify] remote stopped: state", remoteBridge.state,
+                                "| bound:", remoteBridge.boundPort,
+                                "| port:", root.verifyRemotePort)
+                    remoteBridge.setPort(root.verifyRemotePort)
+                    const rebound = remoteBridge.setEnabled(true)
+                    console.log("[verify] remote rebind on the released port:",
+                                rebound, "| state:", remoteBridge.state,
+                                "| bound:", remoteBridge.boundPort,
+                                "| same port:", remoteBridge.boundPort === root.verifyRemotePort)
+                }
+                break
+            case 203:
+                if (remoteBridge.available) {
+                    console.log("[verify] remote final:", remoteBridge.verifyReport())
+                    remoteBridge.stopServer()
+                    console.log("[verify] remote shutdown: state", remoteBridge.state,
+                                "| clients:", remoteBridge.clients,
+                                "| ports released:", remoteBridge.boundPort === 0)
+                    if (root.verifyRemoteSceneAdded) {
+                        if (engineBridge.activeSceneName === "Remote Verify")
+                            engineBridge.setActiveScene(0)
+                        const collection = JSON.parse(engineBridge.collectionJson)
+                        const scenes = collection.scenes || []
+                        var remoteIndex = -1
+                        for (var i = 0; i < scenes.length; ++i) {
+                            if (scenes[i].name === "Remote Verify")
+                                remoteIndex = i
+                        }
+                        if (remoteIndex >= 0)
+                            console.log("[verify] remote fixture removed:",
+                                        engineBridge.removeScene(remoteIndex))
+                    }
+                }
                 verifyTimer.stop()
                 Qt.quit()
                 break

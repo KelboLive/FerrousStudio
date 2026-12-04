@@ -11,6 +11,7 @@
 #include "obsimportbridge.h"
 #include "preflightbridge.h"
 #include "previewcontroller.h"
+#include "remotebridge.h"
 #include "sharedpreviewcontroller.h"
 #include "soundboardstore.h"
 #include "statsbridge.h"
@@ -389,6 +390,24 @@ int main(int argc, char *argv[])
         qInfo().noquote() << "config detail:"
                           << config.detail().split(QLatin1Char('\n')).constFirst();
 
+    // Remote control (obs-websocket v5). Both DLLs are loaded at startup (the
+    // packaged launch check expects them). The server follows the settings
+    // document's remote.* values and stays off until they say enabled. The
+    // password is never logged: only whether one is set.
+    RemoteBridge remote(&bridge, &config);
+    remote.setVerifyMode(verifyMode);
+    qInfo().noquote() << "remote:" << (remote.available() ? "available" : "unavailable")
+                      << "| path:" << remote.libraryPath()
+                      << "| dispatch:" << remote.dispatchLibraryPath()
+                      << "| ABI:" << remote.abiVersion()
+                      << "| state:" << remote.state()
+                      << "| port:" << remote.port()
+                      << "| password:" << (remote.hasPassword() ? "set" : "empty")
+                      << "| network:" << remote.allowNetwork();
+    if (!remote.available())
+        qInfo().noquote() << "remote detail:"
+                          << remote.detail().split(QLatin1Char('\n')).constFirst();
+
     // OBS import, Pre-flight and Diagnostics. All three load their DLL at
     // startup (so the packaged-process check sees them) and keep the dialog
     // state in memory. Evidence runs never write into the operator profile:
@@ -526,6 +545,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("vst3Bridge"), &vst3);
     qml.rootContext()->setContextProperty(QStringLiteral("autotuneBridge"), &autotune);
     qml.rootContext()->setContextProperty(QStringLiteral("configBridge"), &config);
+    qml.rootContext()->setContextProperty(QStringLiteral("remoteBridge"), &remote);
     qml.rootContext()->setContextProperty(QStringLiteral("obsImportBridge"), &obsImport);
     qml.rootContext()->setContextProperty(QStringLiteral("preflightBridge"), &preflight);
     qml.rootContext()->setContextProperty(QStringLiteral("diagnosticsBridge"), &diagnostics);
@@ -601,6 +621,9 @@ int main(int argc, char *argv[])
     // run still in flight and bounds the wait (~3 s). The OBS import pool is
     // drained by its destructor; neither touches the engine after this point.
     preflight.stop();
+    // Close the remote listener and join its worker before the settings /
+    // engine bridges go away. The destructor repeats it (idempotent).
+    remote.stopServer();
     // Release every global hotkey while the main window still exists.
     hotkeys.unregisterAll();
     // editor_close -> plugin_destroy -> editor HWND destroy, all on the GUI

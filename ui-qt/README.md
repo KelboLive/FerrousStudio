@@ -100,6 +100,11 @@ every other control works.
   Win32 child HWND (`Vst3EditorHost`). The editor closes before the plugin is
   destroyed; a missing DLL or a plugin without a view only disables the VST3
   tab. See “VST3 plugin dock”.
+- Remote control: `RemoteBridge` hosts the obs-websocket v5 server through
+  `ferrous_remote_ffi.dll` + `ferrous_remote_dispatch_ffi.dll`, polls it at
+  30 Hz, answers requests from the engine FFI and emits tracker events.
+  Settings → Remote control owns the enable/port/password/network card. See
+  “Remote control (obs-websocket v5)”.
 
 ## Build
 
@@ -273,6 +278,19 @@ copy /Y target\release\ferrous_vertical_ffi.dll ui-qt\build\
 ```
 
 `crates/ferrous-vertical-ffi/include/ferrous_vertical.h` is committed.
+
+Remote control needs both of its DLLs beside the exe (same `QLibrary` startup
+load; a missing copy disables only remote control):
+
+```bat
+cargo build --release -p ferrous-remote-ffi -p ferrous-remote-dispatch-ffi
+copy /Y target\release\ferrous_remote_ffi.dll ui-qt\build\
+copy /Y target\release\ferrous_remote_dispatch_ffi.dll ui-qt\build\
+```
+
+`crates/ferrous-remote-ffi/include/ferrous_remote.h` and
+`crates/ferrous-remote-dispatch-ffi/include/ferrous_remote_dispatch.h` are
+committed.
 
 ## Deploy and run
 
@@ -2571,7 +2589,206 @@ zero. A final `apply()` of the unchanged, validated document completes through
   separate from Revert. The preset store is a single file and is shared with
   any other window by the service.
 
+## Remote control (obs-websocket v5)
+
+`remotebridge.{h,cpp}` is the Qt shell's host for the obs-websocket v5 server.
+The transport, the 5 s reply budget and the request semantics live in Rust:
+
+| Library | Role |
+|---|---|
+| `ferrous_remote_ffi.dll` | listener, clients (max 8), bounded request table, `ferrous_remote_emit`, status |
+| `ferrous_remote_dispatch_ffi.dll` | `{requestType, requestData}` → `{ok,data}` / `{ok,false,code,comment}`, the change tracker, one host callback |
+
+Both are loaded with `QLibrary` (`PreventUnloadHint`) in the same order as the
+other bridges:
+
+1. `FERROUS_REMOTE_DLL` / `FERROUS_REMOTE_DISPATCH_DLL` (file or directory)
+2. `<exe>\ferrous_remote_ffi.dll` / `<exe>\ferrous_remote_dispatch_ffi.dll`
+3. `<exe>\..\..\target\release\…`, then `target\debug`, then `<cwd>\target\release`
+
+The ABI must be `0x00010000`. A missing or incomplete DLL is **not fatal**:
+`available` is false, the Remote tab lists every path it tried and the build
+command, and the rest of the shell is unchanged.
+
+### Settings → Remote control
+
+The Settings window has a **Remote control** entry in its tab rail (it is not a
+schema tab). The schema's `remote` group is rendered by this card, not as plain
+rows, so there is one control surface:
+
+- **Enable remote control server** — starts/stops the listener immediately and
+  writes `remote.enabled`. A failed start leaves the toggle off and shows the
+  reason.
+- **Port** — 1024–65535 in the UI, default 4455. `0` means “let the OS pick a
+  free port” and is used by the evidence run; it is not written back to the
+  settings document. Changing it restarts a running server.
+- **Password** — a `TextField` with `TextInput.Password`. It is **never
+  pre-filled**: an empty field means “keep the stored password”. `Set` applies
+  and clears the field; `Clear` removes it (refused while network access is on).
+  The password is only ever reported as `password: set|empty`; it is never
+  logged, never a QML property and never part of the status text.
+- **Let other PCs on my network connect** — turning it on without a password is
+  refused, the checkbox snaps back and focus moves to the password field. The
+  Rust library enforces the same rule with its own message.
+- **Status** — `SERVER · running · this PC:4455 · 0 clients`, answered calls,
+  dropped calls, emitted events, the library state and the last error.
+- **Warning** — always says that remote control with network access is
+  password-protected; while network access is on it turns into the stronger
+  “every PC that can reach this port can control the studio” warning.
+- **Restart server** / **Stop server** — explicit lifecycle buttons.
+
+The card is driven by the settings document (`remote.enabled`, `remote.port`,
+`remote.password`, `remote.allow_network`), so Apply still carries the values in
+the document and any `remote.*` change made elsewhere (a preset load, the
+schema rows, the engine's applied document) restarts or stops the live server.
+A budget-free 30 Hz `QTimer` (plus the Rust wake callback) polls calls, state,
+status and the tracker while a handle exists; it stops as soon as the handle is
+freed.
+
+### Export coverage
+
+| Export | Use |
+|---|---|
+| `ferrous_remote_abi_version` / `_version_string` / `_last_error` / `_string_free` | load check, ABI, thread-local errors |
+| `ferrous_remote_start` / `_free` | one handle; `free` stops the listener, answers every pending call, joins the wake worker and releases the handle (also in `~RemoteBridge`) |
+| `ferrous_remote_poll_state` / `_status_json` | state, bound port, clients, `has_password`, `last_error`, dropped calls |
+| `ferrous_remote_poll_call` / `_reply` | drain up to 16 per tick; replies use the dispatcher's JSON unchanged |
+| `ferrous_remote_emit` | tracker events + `CustomEvent` |
+| `ferrous_remote_dispatch_json` | one request through the host callback |
+| `ferrous_remote_dispatch_last_error` / `_string_free` | dispatch failures / freeing every returned string |
+| `ferrous_remote_tracker_new` / `_poll` / `_reset` / `_free` | one poll per tick; reset on start/stop |
+
+### Host operations
+
+The callback is a static member function (`hostCallThunk`) so the dispatcher
+calls straight into C++ with no glue allocation. Reads:
+
+| Op | Source in this shell |
+|---|---|
+| `app_version` | `QCoreApplication::applicationVersion()` (`0.2.0`) |
+| `stats` | `ferrous_engine_stats_json`: `fps`, `render_ms`, `lagged_frames` |
+| `scenes` | `EngineBridge::collectionJson()` (`ferrous_engine_collection_json`) |
+| `program_scene` | the collection's `current` scene name, or null |
+| `studio` | constant `{enabled:false, preview:null}` — there is no studio mode |
+| `audio_inputs` | `ferrous_audio_state_json` (non-destructive; `MixerBridge` keeps the only meter `snapshot`) |
+| `outputs` | `ferrous_outputs_get_json` (cached 250 ms; `record`/`stream`/`replay`/`vcam`) |
+
+Actions use the same calls as the panels:
+
+| Op | Engine path |
+|---|---|
+| `set_program_scene` | `ferrous_scene_set_current` |
+| `set_scene_item_enabled` | `ferrous_source_set_visible` |
+| `set_input_source` | `ferrous_source_update_json(id, {"source": …})` for the first item with that name |
+| `set_input_muted` / `set_input_volume` | `ferrous_audio_set_muted` / `_volume` by mixer channel id |
+| `set_recording` / `set_streaming` / `set_replay_buffer` | the Controls dock's start/stop calls; `FERROUS_OK` means **accepted**, not running |
+| `save_replay` | `ferrous_replay_save` |
+| `broadcast_custom_event` | `ferrous_remote_emit("CustomEvent", General 1, eventData)` |
+
+Unsupported ops are answered with a **205** and the exact reason, never a fake
+success:
+
+| Request | Reply |
+|---|---|
+| `GetStudioModeEnabled` | `{ok:true,data:{studioModeEnabled:false}}` — a true read |
+| `SetStudioModeEnabled` | `205 "studio mode is not available in the Ferrous Qt shell (there is no preview/program scene pair yet), so set_studio_mode cannot be performed"` |
+| `SetCurrentPreviewScene`, `TriggerStudioModeTransition` | same 205 (the dispatcher's 506 studio gate usually answers first) |
+| any other request type | the dispatcher's `204 "<type> isn't supported by Ferrous Studio"` |
+
+The dispatcher owns 300 (missing/wrong field), 400 (invalid), 500 (output
+already running), 501 (not running), 506 (studio off), 600 (not found) and 204;
+this bridge only supplies data/actions and the messages above. A reply over the
+dispatcher's 64 KiB host buffer is reported as an error, never truncated.
+
+### Events
+
+`ferrous_remote_tracker_poll` runs once per tick while the server is `RUNNING`.
+Each `{eventType, eventIntent, eventData}` is forwarded through
+`ferrous_remote_emit` with exactly one `EventSubscription` bit. A program-scene
+change therefore emits `CurrentProgramSceneChanged` (Scenes 4); record, stream,
+replay-buffer, virtual-camera, mute, volume and studio-mode changes are emitted
+by the tracker's builders. The first poll after `start` establishes the
+baseline and emits nothing. Events are best-effort per client (a slow client
+drops them), as the transport documents.
+
+### Offline evidence (`--verify`)
+
+Cases 194–203 run after the mixer/vertical evidence:
+
+```text
+qml: [verify] remote fixture scene: true | scenes: 1 | add scene 'Remote Verify' OK
+qml: [verify] remote start (port 0): true | state: starting | port: 0 | {…}
+qml: [verify] remote running: state running | requested: 0 | bound: 50732 | clients: 0 | password: empty | network: false
+qml: [verify] remote dispatch GetVersion: ok: true | rpc: 1 | platform: Ferrous Studio 0.2.0 | requests: 36
+qml: [verify] remote unsupported op: ok: false | code: 204 | comment: NoSuchRemoteRequest isn't supported by Ferrous Studio
+qml: [verify] remote studio op: ok: false | code: 205 | comment: studio mode is not available in the Ferrous Qt shell …
+qml: [verify] remote network guard: refused: true | allowNetwork: false | error: Network access needs a remote password. Set a password first, then enable network access.
+qml: [verify] remote set program scene: ok: true | now: Remote Verify
+qml: [verify] remote tracker: events: 1 | last: CurrentProgramSceneChanged | calls answered: 0
+qml: [verify] remote settings report: {"open":true,"tab":"remote","available":true,"state":"running","enabled":true,"toggle":true,…}
+qml: [verify] remote stopped: state stopped | bound: 0 | port: 50732
+qml: [verify] remote rebind on the released port: true | state: starting | bound: 50732 | same port: true
+qml: [verify] remote shutdown: state stopped | clients: 0 | ports released: true
+qml: [verify] remote fixture removed: true
+```
+
+`dispatchForVerify()` runs `GetVersion`, an unsupported type, a studio action
+and `SetCurrentProgramScene` through the **same** `ferrous_remote_dispatch_json`
++ host callback path a client uses, without a socket. The rebind on the exact
+port proves `stop` released the listener; the scene-change tracker event is
+emitted after the synthetic program change and is visible in the dock.
+
+Screenshots (`ui-qt\build\verify\`):
+
+| File | Shows |
+|---|---|
+| `94-remote-graphite.png` | Settings → Remote control, server running on a picked port, toggle on, status/counters, warning |
+| `95-remote-glass.png` | The same in Studio Glass |
+| `96-remote-broadcast.png` | The same in Broadcast |
+
+No screenshot contains a password (the field is empty/masked, and the evidence
+run uses a loopback, password-free server).
+
+### Packaging
+
+```powershell
+cargo build --release -p ferrous-remote-ffi -p ferrous-remote-dispatch-ffi
+cmake --build ui-qt\build
+pwsh -File tools/package-qt.ps1
+```
+
+CMake copies both DLLs next to `ferrous_qt.exe`; `package-qt.ps1` requires,
+stages and asserts them, asserts the staged process loaded both **from the
+staging folder**, and asserts the Qt log names the staged paths.
+
+### What a real obs-websocket client still needs
+
+- **TLS.** `ferrous-remote` speaks plain `ws://` only; there is no certificate
+  or `wss://` listener yet. A client configured for secure WebSocket must be
+  pointed at `ws://127.0.0.1:4455` (or the LAN address) until the transport
+  grows TLS.
+- **Studio mode.** There is no preview/program pair, so preview-scene and
+  transition requests are refused with 205 and `GetStudioModeEnabled` is
+  always false.
+- **Virtual-camera requests.** `GetVirtualCamStatus`/`StartVirtualCam` are not
+  in the dispatcher's 36-type table; the tracker can still emit
+  `VirtualcamStateChanged` when the camera is switched from the Controls dock.
+- **Hotkeys, source transforms, filters, media transport, scene-item order,
+  input kinds and per-source audio** are not request types in the dispatcher
+  yet. Use the Qt panels (or the egui shell) for them.
+- **Scene UUIDs are synthetic** (`ferrous-scene-<index>`), `outputBytes` is 0,
+  timecodes are whole seconds, and `GetStats` constants are the dispatcher's
+  documented compatibility values — do not present them as measurements.
+- **Client cap and budget.** At most 8 clients; each waits at most 5 s for the
+  shell. The UI thread answers synchronously, so a stalled engine call shows up
+  as a 500 “the app did not handle the request”, not a hung client.
+- **Authentication.** The Rust library implements obs-websocket v5 Identify
+  authentication; the password is only needed when one is configured, and
+  `allow_network` requires one. Non-loopback listeners are plain HTTP/WS on
+  every IPv4 interface — firewall it accordingly.
+
 ## Global hotkeys (Windows registration)
+
 
 `hotkeysbridge.{h,cpp}` makes the Qt shell own the OS side of global hotkeys.
 The chord model (parsing, normalisation, validation, conflicts, matching) stays

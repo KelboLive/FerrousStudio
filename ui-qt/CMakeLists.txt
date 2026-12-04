@@ -89,6 +89,8 @@ qt_add_executable(ferrous_qt
     multiviewbridge.cpp
     verticalbridge.h
     verticalbridge.cpp
+    remotebridge.h
+    remotebridge.cpp
     statsbridge.h
     statsbridge.cpp
     tiktokchatmodel.h
@@ -187,6 +189,8 @@ target_include_directories(ferrous_qt PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-hotkeys-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-multiview-ffi/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-vertical-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-remote-ffi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../crates/ferrous-remote-dispatch-ffi/include"
 )
 
 target_link_libraries(ferrous_qt PRIVATE
@@ -466,6 +470,43 @@ else()
     message(WARNING
         "ferrous_vertical_ffi.dll not built: the Vertical panel will report "
         "'Vertical bridge unavailable'. Run cargo build --release -p ferrous-vertical-ffi.")
+endif()
+
+# Remote control (obs-websocket v5): the server and the request dispatcher.
+# Both are loaded with QLibrary at startup so the packaged-process check sees
+# them; a missing copy only disables remote control and the rest of the shell
+# is unchanged.
+set(FERROUS_REMOTE_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_remote_ffi.dll")
+if(EXISTS "${FERROUS_REMOTE_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_REMOTE_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_remote_ffi.dll"
+        COMMENT "Copying ferrous_remote_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_remote_ffi.dll not built: remote control will report "
+        "'remote control unavailable'. Run cargo build --release -p ferrous-remote-ffi.")
+endif()
+
+set(FERROUS_REMOTE_DISPATCH_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_remote_dispatch_ffi.dll")
+if(EXISTS "${FERROUS_REMOTE_DISPATCH_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_REMOTE_DISPATCH_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_remote_dispatch_ffi.dll"
+        COMMENT "Copying ferrous_remote_dispatch_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_remote_dispatch_ffi.dll not built: remote control will report "
+        "'remote control unavailable'. Run cargo build --release "
+        "-p ferrous-remote-dispatch-ffi.")
 endif()
 
 # Development-only VST3 bundle: the workspace's test effect is built by

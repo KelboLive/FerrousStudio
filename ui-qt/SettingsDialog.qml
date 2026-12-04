@@ -25,6 +25,7 @@ Popup {
 
     readonly property var activeTab: tabForId(activeTabId)
     readonly property bool hotkeysTab: activeTabId === "hotkeys"
+    readonly property bool remoteTab: activeTabId === "remote"
     readonly property int activeTabFieldCount: fieldCountForTab(activeTab)
     readonly property int activeAdvancedCount: advancedCountForTab(activeTab)
     readonly property bool searching: configBridge.searchQuery.trim() !== ""
@@ -74,11 +75,24 @@ Popup {
 
     function fieldCountForTab(tab) {
         if (tab === null)
-            return 0
+            return remoteTab ? 4 : 0
         var count = 0
         for (var g = 0; g < tab.groups.length; ++g)
             count += tab.groups[g].fields.length
+        // The Remote tab renders the schema `remote` group in its own card.
+        if (tab.id === "advanced")
+            count -= remoteGroupFieldCount(tab)
         return count
+    }
+
+    function remoteGroupFieldCount(tab) {
+        if (tab === null)
+            return 0
+        for (var g = 0; g < tab.groups.length; ++g) {
+            if (tab.groups[g].id === "remote")
+                return tab.groups[g].fields.length
+        }
+        return 0
     }
 
     function advancedCountForTab(tab) {
@@ -98,6 +112,9 @@ Popup {
     function visibleFieldsForGroup(group) {
         var out = []
         if (group === undefined || group === null)
+            return out
+        // `remote.*` is edited in the Remote tab's card, not as plain rows.
+        if (group.id === "remote")
             return out
         for (var i = 0; i < group.fields.length; ++i) {
             var field = group.fields[i]
@@ -120,6 +137,18 @@ Popup {
     function jumpToField(field) {
         if (field === undefined || field === null)
             return
+        // The schema `remote` group is rendered by the Remote tab card.
+        if (field.path !== undefined && field.path.indexOf("remote.") === 0) {
+            activeTabId = "remote"
+            if (field.advanced === true)
+                advancedOpen = true
+            highlightPath = field.path
+            configBridge.searchQuery = ""
+            searchField.text = ""
+            pendingScrollPath = field.path
+            scrollTimer.restart()
+            return
+        }
         var target = configBridge.fieldForPath(field.path)
         if (target === null || target.path === undefined) {
             lastActionText = "No Settings row for " + field.path
@@ -192,6 +221,28 @@ Popup {
         if (index < 0 || index >= configBridge.presets.length)
             return ""
         return configBridge.presets[index].name
+    }
+
+    // Evidence/status report for the Remote control card. Contains no secret:
+    // only whether a password is set.
+    function remoteSectionReport() {
+        return JSON.stringify({
+            "open": visible,
+            "tab": activeTabId,
+            "available": remoteBridge.available,
+            "state": remoteBridge.state,
+            "enabled": remoteBridge.enabled,
+            "toggle": remoteEnableBox.checked,
+            "network": remoteBridge.allowNetwork,
+            "networkToggle": remoteNetworkBox.checked,
+            "hasPassword": remoteBridge.hasPassword,
+            "port": remoteBridge.port,
+            "boundPort": remoteBridge.boundPort,
+            "clients": remoteBridge.clients,
+            "calls": remoteBridge.callCount,
+            "events": remoteBridge.eventCount,
+            "lastError": remoteBridge.lastError
+        })
     }
 
     function applyPresetToName() {
@@ -398,6 +449,18 @@ Popup {
                                 onClicked: settingsDialog.selectTab(modelData.id)
                             }
                         }
+
+                        // Remote control is not a schema tab: it has a live
+                        // server state and a masked password field the generic
+                        // SettingsField renderer cannot express.
+                        FerrousButton {
+                            width: parent.width
+                            height: 32
+                            text: "Remote control"
+                            compact: true
+                            selected: settingsDialog.remoteTab
+                            onClicked: settingsDialog.selectTab("remote")
+                        }
                     }
 
                     Rectangle {
@@ -528,6 +591,7 @@ Popup {
                                     anchors.leftMargin: 14
                                     anchors.verticalCenter: parent.verticalCenter
                                     text: settingsDialog.hotkeysTab ? "Hotkeys"
+                                          : settingsDialog.remoteTab ? "Remote control"
                                           : settingsDialog.activeTab !== null
                                             ? settingsDialog.activeTab.label : ""
                                     color: Theme.text
@@ -564,6 +628,443 @@ Popup {
                                         selected: settingsDialog.advancedOpen
                                         onClicked: settingsDialog.advancedOpen =
                                                    !settingsDialog.advancedOpen
+                                    }
+                                }
+                            }
+
+                            // ---- Remote control (live server) ----------
+                            // The settings document keeps `remote.*`; this card
+                            // is the live control surface over it. The server
+                            // follows every edit immediately, and the masked
+                            // field is never pre-filled from the document: an
+                            // empty field means "keep the stored password".
+                            Column {
+                                id: remoteSection
+                                width: parent.width
+                                visible: settingsDialog.remoteTab
+                                spacing: 0
+
+                                Item { width: 1; height: 6 }
+
+                                // Unavailable note (missing DLL).
+                                Rectangle {
+                                    width: parent.width - 28
+                                    x: 14
+                                    height: remoteUnavailable.height + 16
+                                    visible: !remoteBridge.available
+                                    color: Theme.chrome
+                                    border.width: 1
+                                    border.color: Theme.warn
+                                    radius: Theme.radiusSm
+
+                                    Text {
+                                        id: remoteUnavailable
+                                        x: 10
+                                        y: 8
+                                        width: parent.width - 20
+                                        text: "Remote control is unavailable.\n"
+                                              + remoteBridge.detail
+                                        color: Theme.warn
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: 8
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+
+                                // Live status.
+                                Rectangle {
+                                    width: parent.width - 28
+                                    x: 14
+                                    height: remoteStatusColumn.height + 16
+                                    color: Theme.panelFill
+                                    border.width: 1
+                                    border.color: Theme.lineSoft
+                                    radius: Theme.radiusSm
+
+                                    Column {
+                                        id: remoteStatusColumn
+                                        x: 10
+                                        y: 8
+                                        width: parent.width - 20
+                                        spacing: 3
+
+                                        Text {
+                                            width: parent.width
+                                            text: "SERVER · " + remoteBridge.statusText
+                                            color: Theme.text
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: 9
+                                            wrapMode: Text.WordWrap
+                                        }
+
+                                        Text {
+                                            width: parent.width
+                                            text: "calls " + remoteBridge.callCount
+                                                  + " · dropped " + remoteBridge.droppedCalls
+                                                  + " · events " + remoteBridge.eventCount
+                                                  + " · library "
+                                                  + (remoteBridge.available ? "loaded"
+                                                                            : "missing")
+                                            color: Theme.muted
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: 8
+                                            wrapMode: Text.WordWrap
+                                        }
+
+                                        Text {
+                                            width: parent.width
+                                            visible: remoteBridge.lastError !== ""
+                                            text: remoteBridge.lastError
+                                            color: Theme.warn
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: 8
+                                            wrapMode: Text.WordWrap
+                                        }
+
+                                        Text {
+                                            width: parent.width
+                                            visible: remoteBridge.lastEvents !== ""
+                                            text: "last events: " + remoteBridge.lastEvents
+                                            color: Theme.faint
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: 8
+                                            wrapMode: Text.WordWrap
+                                        }
+                                    }
+                                }
+
+                                // Enable.
+                                Item {
+                                    width: parent.width
+                                    height: 48
+
+                                    Column {
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: 14
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: 14
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        spacing: 1
+
+                                        CheckBox {
+                                            id: remoteEnableBox
+                                            text: "Enable remote control server"
+                                            checked: remoteBridge.enabled
+                                            enabled: remoteBridge.available
+                                            font.family: Theme.uiFont
+                                            font.pixelSize: 11
+                                            onClicked: {
+                                                if (!remoteBridge.setEnabled(checked))
+                                                    checked = remoteBridge.enabled
+                                                remoteNotice.text = remoteBridge.lastError
+                                            }
+                                        }
+
+                                        Text {
+                                            x: 28
+                                            text: remoteBridge.statusText
+                                            color: remoteBridge.state === "running" ? Theme.accent
+                                                   : remoteBridge.state === "failed" ? Theme.warn
+                                                                                    : Theme.muted
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: 8
+                                        }
+                                    }
+                                }
+
+                                // Port.
+                                Item {
+                                    width: parent.width
+                                    height: 48
+
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: 14
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "Port"
+                                        color: Theme.muted
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 10
+                                    }
+
+                                    TextField {
+                                        id: remotePortField
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: 118
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 88
+                                        implicitHeight: 24
+                                        selectByMouse: true
+                                        text: remoteBridge.port
+                                        enabled: remoteBridge.available
+                                        validator: IntValidator { bottom: 1024; top: 65535 }
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: 10
+                                        color: Theme.text
+                                        leftPadding: 6
+                                        rightPadding: 6
+                                        topPadding: 0
+                                        bottomPadding: 0
+                                        background: Rectangle {
+                                            color: Theme.panelFill
+                                            radius: Theme.radiusSm
+                                            border.width: 1
+                                            border.color: remotePortField.activeFocus
+                                                          ? Theme.accent : Theme.border
+                                        }
+                                        onEditingFinished: {
+                                            remoteBridge.setPort(parseInt(text))
+                                            text = remoteBridge.port
+                                            remoteNotice.text = remoteBridge.lastError
+                                        }
+                                    }
+
+                                    Text {
+                                        anchors.left: remotePortField.right
+                                        anchors.leftMargin: 10
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: 14
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "4455 is the obs-websocket default. 1024–65535; "
+                                              + "0 lets the OS pick a free port (not saved)."
+                                        color: Theme.faint
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 8
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    Connections {
+                                        target: remoteBridge
+                                        function onConfigChanged() {
+                                            if (!remotePortField.activeFocus)
+                                                remotePortField.text = remoteBridge.port
+                                        }
+                                    }
+                                }
+
+                                // Password. The field starts empty on purpose.
+                                Item {
+                                    width: parent.width
+                                    height: 54
+
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: 14
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "Password"
+                                        color: Theme.muted
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 10
+                                    }
+
+                                    TextField {
+                                        id: remotePasswordField
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: 118
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 210
+                                        implicitHeight: 24
+                                        selectByMouse: true
+                                        echoMode: TextInput.Password
+                                        enabled: remoteBridge.available
+                                        placeholderText: remoteBridge.hasPassword
+                                                         ? "set — type to replace"
+                                                         : "no password"
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: 10
+                                        color: Theme.text
+                                        leftPadding: 6
+                                        rightPadding: 6
+                                        topPadding: 0
+                                        bottomPadding: 0
+                                        background: Rectangle {
+                                            color: Theme.panelFill
+                                            radius: Theme.radiusSm
+                                            border.width: 1
+                                            border.color: remotePasswordField.activeFocus
+                                                          ? Theme.accent : Theme.border
+                                        }
+                                        onAccepted: remoteSection.commitPassword()
+                                    }
+
+                                    FerrousButton {
+                                        anchors.left: remotePasswordField.right
+                                        anchors.leftMargin: 8
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "Set"
+                                        compact: true
+                                        enabled: remoteBridge.available
+                                                 && remotePasswordField.text.length > 0
+                                        onClicked: remoteSection.commitPassword()
+                                    }
+
+                                    FerrousButton {
+                                        anchors.left: remotePasswordField.right
+                                        anchors.leftMargin: 58
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "Clear"
+                                        compact: true
+                                        danger: true
+                                        visible: remoteBridge.hasPassword
+                                        enabled: remoteBridge.available
+                                        onClicked: {
+                                            remoteNotice.text = remoteBridge.clearPassword()
+                                                ? "password cleared"
+                                                : remoteBridge.lastError
+                                        }
+                                    }
+
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: 118
+                                        anchors.top: remotePasswordField.bottom
+                                        anchors.topMargin: 2
+                                        text: remoteBridge.hasPassword
+                                              ? "a password is set (masked · never logged)"
+                                              : "no password — this PC only"
+                                        color: remoteBridge.hasPassword ? Theme.faint : Theme.warn
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 8
+                                    }
+                                }
+
+                                // Network access (needs the password above).
+                                Item {
+                                    width: parent.width
+                                    height: 34
+
+                                    CheckBox {
+                                        id: remoteNetworkBox
+                                        x: 14
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "Let other PCs on my network connect"
+                                        checked: remoteBridge.allowNetwork
+                                        enabled: remoteBridge.available
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 11
+                                        onClicked: {
+                                            if (!remoteBridge.setAllowNetwork(checked)) {
+                                                checked = remoteBridge.allowNetwork
+                                                remotePasswordField.forceActiveFocus()
+                                                remoteNotice.text = remoteBridge.lastError
+                                            } else {
+                                                remoteNotice.text = ""
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Security warning: always visible, stronger
+                                // while the listener is on every interface.
+                                Rectangle {
+                                    width: parent.width - 28
+                                    x: 14
+                                    height: remoteWarning.height + 16
+                                    color: Theme.chrome
+                                    border.width: 1
+                                    border.color: remoteBridge.allowNetwork ? Theme.warn
+                                                                           : Theme.lineSoft
+                                    radius: Theme.radiusSm
+
+                                    Text {
+                                        id: remoteWarning
+                                        x: 10
+                                        y: 8
+                                        width: parent.width - 20
+                                        text: remoteBridge.allowNetwork
+                                              ? "NETWORK ACCESS IS ON. Every PC that can reach "
+                                                + "this port can control the studio. The server "
+                                                + "requires the password above; use a long random "
+                                                + "one and treat the port as public."
+                                              : "Remote control with network access is "
+                                                + "password-protected: turning it on requires a "
+                                                + "password, and the server refuses to start on "
+                                                + "the network without one."
+                                        color: remoteBridge.allowNetwork ? Theme.warn : Theme.muted
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 9
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+
+                                // Restart / stop.
+                                Item {
+                                    width: parent.width
+                                    height: 40
+
+                                    Row {
+                                        x: 14
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        spacing: 8
+
+                                        FerrousButton {
+                                            text: "Restart server"
+                                            compact: true
+                                            enabled: remoteBridge.available
+                                            onClicked: {
+                                                if (remoteBridge.restart())
+                                                    remoteNotice.text = "server restarted"
+                                                else
+                                                    remoteNotice.text = remoteBridge.lastError
+                                            }
+                                        }
+
+                                        FerrousButton {
+                                            text: "Stop server"
+                                            compact: true
+                                            enabled: remoteBridge.available
+                                                     && remoteBridge.state !== "stopped"
+                                            onClicked: {
+                                                remoteBridge.stopServer()
+                                                remoteNotice.text = "server stopped"
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    id: remoteNotice
+                                    x: 14
+                                    width: parent.width - 28
+                                    height: 18
+                                    color: Theme.faint
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: 8
+                                    elide: Text.ElideRight
+                                }
+
+                                Item { width: 1; height: 8 }
+
+                                // Programmatic changes (Stop, Restart, a config
+                                // reload) must move the two checkboxes even
+                                // after a user click replaced their binding.
+                                Connections {
+                                    target: remoteBridge
+
+                                    function onStateChanged() {
+                                        remoteEnableBox.checked = remoteBridge.enabled
+                                    }
+
+                                    function onConfigChanged() {
+                                        remoteNetworkBox.checked = remoteBridge.allowNetwork
+                                    }
+                                }
+
+                                // Masked apply. Never log or echo the value;
+                                // the field is cleared whether the call
+                                // succeeds or fails.
+                                function commitPassword() {
+                                    var candidate = remotePasswordField.text
+                                    if (candidate.length === 0) {
+                                        remoteNotice.text = "type a password first"
+                                        return
+                                    }
+                                    if (remoteBridge.applyPassword(candidate)) {
+                                        remotePasswordField.text = ""
+                                        remoteNotice.text = "password updated (masked)"
+                                    } else {
+                                        remotePasswordField.text = ""
+                                        remoteNotice.text = remoteBridge.lastError
                                     }
                                 }
                             }
