@@ -50,6 +50,16 @@
 #define FERROUS_AUDIO_MONITOR_AND_OUTPUT 2
 
 /**
+ * Device kinds accepted by [`ferrous_audio_set_device`]: an input (Mic/Aux) device.
+ */
+#define FERROUS_AUDIO_DEVICE_INPUT 0
+
+/**
+ * An output device, captured through WASAPI loopback for Desktop Audio.
+ */
+#define FERROUS_AUDIO_DEVICE_OUTPUT 1
+
+/**
  * Capacity of `FerrousAudioChannel::id`, including the NUL.
  */
 #define FERROUS_AUDIO_ID_LEN 64
@@ -565,10 +575,51 @@ FerrousCode ferrous_audio_set_monitor(struct FerrousEngine *handle, const char *
 FerrousCode ferrous_audio_set_delay_ms(struct FerrousEngine *handle, const char *id, uint32_t delay_ms);
 
 /**
+ * Solos (non-zero) or unsolos (0) a channel.
+ *
+ * Solo is global: while any channel is soloed, the channels that are not are silent in every
+ * track send and in monitoring. Mute state and the fader are untouched, so clearing the last
+ * solo restores exactly the previous audible set (a muted channel stays silent).
+ *
+ * # Safety
+ * `handle` must be live; `id` NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_audio_set_solo(struct FerrousEngine *handle, const char *id, uint8_t solo);
+
+/**
+ * Sets the master gain applied after the per-channel mix (linear, clamped to 0.0..=2.0,
+ * 1.0 = 0 dB). NaN is rejected and changes nothing.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_audio_set_master_volume(struct FerrousEngine *handle, float volume);
+
+/**
+ * Switches the input (Mic/Aux) or output (Desktop Audio loopback) capture device at runtime.
+ *
+ * `kind` is `FERROUS_AUDIO_DEVICE_INPUT` or `_OUTPUT`; `id` is a label from
+ * [`ferrous_audio_devices_json`], or null/empty for the system default. The engine opens and
+ * starts the new stream before dropping the old one, so a failure changes nothing audible: it
+ * returns `FERROUS_E_ENGINE` and the message names the device still in use. Unknown kinds are
+ * `FERROUS_E_INVALID`, a missing device thread is `FERROUS_E_NOT_RUNNING`, and a driver that
+ * does not answer in five seconds is `FERROUS_E_TIMEOUT` (the switch may still complete).
+ *
+ * Opening a device can take hundreds of milliseconds, so call this from a worker thread, not
+ * from the GUI thread's timer. The switch is live only; it does not rewrite the settings
+ * snapshot (a later `ferrous_engine_apply_settings` with a different audio device restarts the
+ * audio engine, as before).
+ *
+ * # Safety
+ * `handle` must be live; `id` null or NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_audio_set_device(struct FerrousEngine *handle, uint8_t kind, const char *id);
+
+/**
  * The slow mixer state as JSON, non-destructive and untruncated: channels (id, name, kind,
- * volume, muted, active, monitor, tracks, delay_ms, buffered_ms), the track count and the
- * selected device names. Poll at 1-4 Hz or on change; use [`ferrous_audio_snapshot`] for the
- * per-frame fader/meter data.
+ * volume, muted, solo, active, monitor, tracks, delay_ms, buffered_ms), the track count, the
+ * master gain and the devices the engine is capturing from right now. Poll at 1-4 Hz or on
+ * change; use [`ferrous_audio_snapshot`] for the per-frame fader/meter data.
  *
  * # Safety
  * `handle` must be live; `out` writable for one `char*` (free with `ferrous_string_free`).
@@ -822,8 +873,9 @@ void ferrous_string_free(char *s);
 FerrousCode ferrous_record_start(struct FerrousEngine *handle, char **out_path);
 
 /**
- * Stops recording. The file is finalised asynchronously; completion is
- * `FERROUS_EV_OUTPUT_STOPPED` and finalisation errors arrive as engine events.
+ * Stops recording. The file is finalised asynchronously; `FERROUS_EV_OUTPUT_STOPPED` arrives only
+ * after FFmpeg has closed it (the payload carries the final `bytes`, and `error` when finalising
+ * failed).
  *
  * # Safety
  * `handle` must be live.
@@ -898,9 +950,11 @@ void ferrous_vcam_stop(struct FerrousEngine *handle);
  *
  * The object has `engine_state` plus `record`, `stream`, `replay`, `vcam` and `link` entries.
  * Each output entry has `state` (`stopped`/`starting`/`running`/`stopping`/`failed`), `active`,
- * `target`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes` (recording file size when
- * known; `null` for outputs the engine does not measure), `bitrate_kbps`, `speed`,
- * `reconnecting`, `connected` and `error`. `link` is an array of running Ferrous Link senders.
+ * `target`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes`, `bitrate_kbps`, `speed`,
+ * `reconnecting`, `connected` and `error`. `elapsed_secs`, `frames` and `bytes` come from the
+ * engine for every output while it runs (the engine's own clock and counters, not the FFI's);
+ * `bytes` is the file size on disk for a recording whose path is known. `link` is an array of
+ * running Ferrous Link senders.
  *
  * This is a cheap poll: it uses `try_lock`, so it never waits for a synchronous settings apply.
  * It also reconciles an output the engine already ended on its own and emits

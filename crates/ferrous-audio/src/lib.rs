@@ -1,6 +1,26 @@
 //! Audio: WASAPI desktop loopback + microphone capture, resampling to 48 kHz
-//! stereo, mixing with per-channel gain/mute, peak metering, and fan-out of
-//! 10 ms chunks to every active output.
+//! stereo, mixing with per-channel gain/mute/solo, a master gain, peak metering,
+//! and fan-out of 10 ms chunks to every active output.
+//!
+//! # Solo
+//! Solo is **global and per channel**, not per track: while any channel is soloed, every channel
+//! that is not soloed is silent in *all* track sends and in the monitor mix. Mute state and the
+//! fader are never modified, so clearing the last solo restores exactly the set that was audible
+//! before. A muted channel stays silent even when soloed (mute wins). The mixer re-derives the
+//! "is anything soloed" predicate from the live channel list on every 10 ms tick: one relaxed
+//! atomic load per channel, no allocation, nothing to reset.
+//!
+//! # Master gain
+//! [`Mixer::set_master_volume`] scales the summed mix of every track and the monitor mix after
+//! the per-channel faders (linear 0..=2, 1.0 = 0 dB). At unity the hot loop is unchanged
+//! (no extra multiply), so a mixer that never touches it costs nothing.
+//!
+//! # Device switching
+//! [`Mixer::set_device`] swaps the desktop (output/loopback) or microphone (input) capture
+//! stream at runtime. cpal streams are not `Send`, so they live on the engine's device thread;
+//! the call posts a command there and waits (bounded) for the answer. The new stream is opened
+//! and started *before* the old one is dropped, so a failed switch leaves the previous device
+//! running and returns the reason instead of quietly silencing the channel.
 
 pub mod filters;
 pub mod goxlr;
@@ -111,6 +131,9 @@ pub struct AudioChannel {
     pub name: Mutex<String>,
     volume: AtomicF32,
     muted: AtomicBool,
+    /// Soloed: while any channel is soloed, the ones that are not are silent in every track send
+    /// and in the monitor mix. Independent of `muted`; clearing it restores the previous set.
+    solo: AtomicBool,
     peak: AtomicF32,
     /// Post-fader levels for the mixer meters.
     pub levels: LevelTap,
@@ -136,6 +159,7 @@ impl AudioChannel {
             name: Mutex::new(name.to_string()),
             volume: AtomicF32::new(1.0),
             muted: AtomicBool::new(false),
+            solo: AtomicBool::new(false),
             peak: AtomicF32::default(),
             levels: LevelTap::default(),
             active: AtomicBool::new(false),
@@ -160,6 +184,16 @@ impl AudioChannel {
     }
     pub fn set_muted(&self, m: bool) {
         self.muted.store(m, Ordering::Relaxed)
+    }
+    /// Soloed: while any channel is soloed, a channel that is not is silent in every track send
+    /// and in monitoring.
+    pub fn solo(&self) -> bool {
+        self.solo.load(Ordering::Relaxed)
+    }
+    /// Sets solo. This never changes `muted` or the fader: clearing the last solo restores the
+    /// exact set that was audible before, so the round trip is lossless.
+    pub fn set_solo(&self, s: bool) {
+        self.solo.store(s, Ordering::Relaxed)
     }
     /// Current ducking multiplier (1.0 = none).
     pub fn duck(&self) -> f32 {
@@ -258,15 +292,89 @@ fn push_capped(buf: &Buffer, samples: &[f32]) {
     }
 }
 
+/// Which built-in capture stream a device switch targets.
+///
+/// `Output` is Desktop Audio (an output device captured through WASAPI loopback); `Input` is
+/// Mic/Aux. Extra device channels and the monitor output own their own devices and are not
+/// reachable through [`Mixer::set_device`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKind {
+    Input,
+    Output,
+}
+
+/// Why a device switch was refused. On every variant the previous device, if any, is still open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceSwitchError {
+    /// The engine's audio device thread is not running (audio was never started, or it stopped).
+    NotRunning,
+    /// The device could not be opened (not found, busy, unsupported format); `message` is the
+    /// reason and names the device that is still in use.
+    Open(String),
+    /// The device thread did not answer in time. The switch may still complete later.
+    Timeout,
+}
+
+impl std::fmt::Display for DeviceSwitchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning => write!(f, "the audio device thread is not running"),
+            Self::Open(message) => write!(f, "{message}"),
+            Self::Timeout => write!(f, "the audio device thread did not answer in time"),
+        }
+    }
+}
+
+impl std::error::Error for DeviceSwitchError {}
+
+/// The devices the engine is capturing from *right now* (not the settings snapshot, which a live
+/// switch does not rewrite). `None` means the system default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectedDevices {
+    pub desktop: Option<String>,
+    pub mic: Option<String>,
+    pub monitor: Option<String>,
+}
+
+/// One switch request, handled on the thread that owns the cpal streams.
+struct DeviceCommand {
+    kind: DeviceKind,
+    /// `None` selects the system default device.
+    device: Option<String>,
+    reply: Sender<Result<(), String>>,
+}
+
+/// How long [`Mixer::set_device`] waits for the device thread. Opening a WASAPI stream is
+/// normally milliseconds; a hung driver is reported instead of blocking the caller forever.
+const DEVICE_SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The set of mixer channels. Source channels disappear automatically once
 /// the source that feeds them is dropped.
-#[derive(Default)]
 pub struct Mixer {
     channels: Mutex<Vec<Arc<AudioChannel>>>,
     /// Per-track master peaks (L/R), for meters.
     pub master_peak: [AtomicF32; 2],
     /// Track 1 levels for a master meter.
     pub master_levels: LevelTap,
+    /// Post-mix gain for every track and the monitor mix (linear, 1.0 = 0 dB).
+    master_volume: AtomicF32,
+    /// Live device selection, updated by a successful switch.
+    devices: Mutex<SelectedDevices>,
+    /// Commands for the thread that owns the cpal streams; `None` until an engine starts.
+    device_tx: Mutex<Option<Sender<DeviceCommand>>>,
+}
+
+impl Default for Mixer {
+    fn default() -> Self {
+        Self {
+            channels: Mutex::default(),
+            master_peak: [AtomicF32::default(), AtomicF32::default()],
+            master_levels: LevelTap::default(),
+            master_volume: AtomicF32::new(1.0),
+            devices: Mutex::default(),
+            device_tx: Mutex::default(),
+        }
+    }
 }
 
 impl Mixer {
@@ -293,6 +401,73 @@ impl Mixer {
         c.set_volume(volume);
         self.channels.lock().push(c.clone());
         c
+    }
+
+    /// Master gain applied after the per-channel mix: linear, clamped to 0.0..=2.0 (1.0 = 0 dB).
+    pub fn master_volume(&self) -> f32 {
+        self.master_volume.get()
+    }
+    /// Sets the master gain (linear, clamped to 0.0..=2.0). NaN is ignored so the mix cannot
+    /// become NaN; the fader keeps its previous value.
+    pub fn set_master_volume(&self, volume: f32) {
+        if !volume.is_nan() {
+            self.master_volume.set(volume.clamp(0.0, 2.0));
+        }
+    }
+
+    /// The devices the engine is capturing from right now.
+    pub fn selected_devices(&self) -> SelectedDevices {
+        self.devices.lock().clone()
+    }
+    /// The device currently feeding `kind`; `None` means the system default (or none is open).
+    pub fn selected_device(&self, kind: DeviceKind) -> Option<String> {
+        let devices = self.devices.lock();
+        match kind {
+            DeviceKind::Input => devices.mic.clone(),
+            DeviceKind::Output => devices.desktop.clone(),
+        }
+    }
+    /// Records the live selection (device thread only).
+    fn set_selected_device(&self, kind: DeviceKind, device: Option<String>) {
+        let mut devices = self.devices.lock();
+        match kind {
+            DeviceKind::Input => devices.mic = device,
+            DeviceKind::Output => devices.desktop = device,
+        }
+    }
+
+    /// Switches the input (Mic/Aux) or output (Desktop Audio loopback) capture device.
+    ///
+    /// `device` is a label from [`list_input_devices`] / [`list_output_devices`]; `None` selects
+    /// the system default. The new stream is opened and started before the previous one is
+    /// dropped, so on failure nothing audible changes and the error says which device is still
+    /// in use. Blocks until the device thread answers (bounded by five seconds): call it from a
+    /// worker thread, not from a 60 Hz timer.
+    ///
+    /// The switch is live only: it does not rewrite the settings snapshot, so a later
+    /// `apply_settings` with a different `audio.*_device` still restarts the audio engine.
+    pub fn set_device(
+        &self,
+        kind: DeviceKind,
+        device: Option<&str>,
+    ) -> Result<(), DeviceSwitchError> {
+        let tx = self
+            .device_tx
+            .lock()
+            .clone()
+            .ok_or(DeviceSwitchError::NotRunning)?;
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        tx.send(DeviceCommand {
+            kind,
+            device: device.map(str::to_string),
+            reply,
+        })
+        .map_err(|_| DeviceSwitchError::NotRunning)?;
+        match answer.recv_timeout(DEVICE_SWITCH_TIMEOUT) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(DeviceSwitchError::Open(message)),
+            Err(_) => Err(DeviceSwitchError::Timeout),
+        }
     }
 }
 
@@ -335,16 +510,26 @@ impl AudioEngine {
         let stop = Arc::new(AtomicBool::new(false));
 
         let monitor: Arc<Mutex<Option<Sender<Chunk>>>> = Arc::default();
+        // Runtime device switches are posted here and handled on the thread that owns the cpal
+        // streams (a `cpal::Stream` is not `Send`, so it can never leave that thread).
+        let (device_tx, device_rx) = crossbeam_channel::unbounded::<DeviceCommand>();
+        *mixer.device_tx.lock() = Some(device_tx);
+        *mixer.devices.lock() = SelectedDevices {
+            desktop: non_empty(settings.desktop_device.as_deref()),
+            mic: non_empty(settings.mic_device.as_deref()),
+            monitor: non_empty(settings.monitor_device.as_deref()),
+        };
         // cpal streams live on their own thread for their whole life.
         let device_thread = {
             let stop = stop.clone();
             let monitor = monitor.clone();
+            let mixer = mixer.clone();
             let settings = settings.clone();
             thread::Builder::new()
                 .name("audio-devices".into())
                 .spawn(move || {
                     let host = cpal::default_host();
-                    let mut streams = Vec::new();
+                    let mut streams = DeviceStreams::default();
                     if settings.desktop_enabled {
                         match open_desktop(
                             &host,
@@ -353,7 +538,7 @@ impl AudioEngine {
                         ) {
                             Ok(s) => {
                                 desktop.active.store(true, Ordering::Relaxed);
-                                streams.push(s)
+                                streams.desktop = Some(s)
                             }
                             Err(e) => log::warn!("desktop audio unavailable: {e}"),
                         }
@@ -362,28 +547,32 @@ impl AudioEngine {
                         match open_mic(&host, settings.mic_device.as_deref(), mic.buffer.clone()) {
                             Ok(s) => {
                                 mic.active.store(true, Ordering::Relaxed);
-                                streams.push(s)
+                                streams.mic = Some(s)
                             }
                             Err(e) => log::warn!("microphone unavailable: {e}"),
                         }
                     }
-                    for (ch, e) in &extras {
-                        if !e.enabled || e.device.trim().is_empty() {
-                            continue;
-                        }
-                        let opened = if e.loopback {
-                            open_desktop(&host, Some(e.device.as_str()), ch.buffer.clone())
-                        } else {
-                            open_mic(&host, Some(e.device.as_str()), ch.buffer.clone())
-                        };
-                        match opened {
-                            Ok(s) => {
-                                ch.active.store(true, Ordering::Relaxed);
-                                streams.push(s)
+                    let extras_opened: Vec<(Arc<AudioChannel>, cpal::Stream)> = extras
+                        .iter()
+                        .filter(|(_, e)| e.enabled && !e.device.trim().is_empty())
+                        .filter_map(|(ch, e)| {
+                            let opened = if e.loopback {
+                                open_desktop(&host, Some(e.device.as_str()), ch.buffer.clone())
+                            } else {
+                                open_mic(&host, Some(e.device.as_str()), ch.buffer.clone())
+                            };
+                            match opened {
+                                Ok(s) => {
+                                    ch.active.store(true, Ordering::Relaxed);
+                                    Some((ch.clone(), s))
+                                }
+                                Err(e2) => {
+                                    log::warn!("\"{}\" unavailable: {e2}", e.name);
+                                    None
+                                }
                             }
-                            Err(e2) => log::warn!("\"{}\" unavailable: {e2}", e.name),
-                        }
-                    }
+                        })
+                        .collect();
                     // Monitoring output: plays the mix of channels set to monitor. Opened once at
                     // startup and kept open even when nothing is being monitored (the mixer then
                     // sends no chunks at all, so the callback just writes silence): tearing a
@@ -394,14 +583,29 @@ impl AudioEngine {
                     match open_monitor(&host, settings.monitor_device.as_deref(), mon_rx) {
                         Ok(s) => {
                             *monitor.lock() = Some(mon_tx);
-                            streams.push(s);
+                            streams.monitor = Some(s);
                         }
                         Err(e) => log::info!("audio monitoring unavailable: {e}"),
                     }
                     while !stop.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(50));
+                        match device_rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(command) => {
+                                let result = apply_device_command(
+                                    &host,
+                                    &command,
+                                    &mixer,
+                                    &desktop,
+                                    &mic,
+                                    &mut streams,
+                                );
+                                // The caller may have stopped waiting (timeout); that is fine.
+                                let _ = command.reply.send(result);
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        }
                     }
-                    drop(streams);
+                    drop((streams, extras_opened));
                 })
                 .expect("spawn audio device thread")
         };
@@ -468,17 +672,12 @@ fn mix_loop(
     }
     let period = Duration::from_millis(10);
     let mut next = Instant::now() + period;
-    let n = CHUNK_FRAMES * CHANNELS;
-    // Keep at most 60 ms queued per channel so clock drift can't build latency.
-    let max_queue = n * 6;
-    let mut scratch = vec![0f32; n];
     // This thread lives for the whole session, so the per-tick mix buffers are reused instead of
     // allocated fresh every 10 ms (that was up to 6 track buffers plus the monitor buffer, 7
     // mallocs + memsets 100 times a second). `Arc::make_mut` hands back the same `Vec` when no
     // subscriber still holds the chunk we shipped last tick, which is the normal case; if one is
     // still held it copies rather than corrupting the audio they're playing.
-    let mut chunks: Vec<Chunk> = (0..MAX_TRACKS).map(|_| Arc::new(Vec::new())).collect();
-    let mut mon: Chunk = Arc::new(Vec::new());
+    let mut pass = MixPass::new();
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if next > now {
@@ -499,7 +698,76 @@ fn mix_loop(
 
         // Only mix tracks someone consumes; track 1 always (master meters).
         let wanted = subs.lock().iter().fold(1u32, |m, sub| m | 1 << sub.track);
-        for (t, chunk) in chunks.iter_mut().enumerate() {
+        // Nothing to monitor means the monitor output has nothing to play, so don't even fill a
+        // buffer for it (the stream itself stays open: see the note where it is opened).
+        let monitor_open = monitor.lock().is_some();
+        let any_monitor = pass.tick(&mixer, &channels, wanted, monitor_open);
+
+        subs.lock().retain(
+            |sub| match sub.tx.try_send(pass.chunks[sub.track].clone()) {
+                Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => true,
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+            },
+        );
+        let mut m = monitor.lock();
+        if let Some(tx) = m.as_ref() {
+            // Only ship audio while something is being monitored. Sending silence every tick
+            // makes the output callback resample and queue 100 chunks/s for nothing, and those
+            // zero chunks also delay the first real audio by up to the queue's ~100 ms cap when
+            // monitoring is switched back on.
+            if any_monitor {
+                if let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
+                    tx.try_send(pass.monitor.clone())
+                {
+                    *m = None;
+                }
+            }
+        }
+    }
+}
+
+/// The per-tick mix buffers, allocated once per mixer thread.
+///
+/// Keeping the pass in a struct (instead of inline in [`mix_loop`]) means the tests can drive
+/// exactly the code the engine runs, with no threads and no hardware.
+struct MixPass {
+    scratch: Vec<f32>,
+    /// One chunk per track; tracks outside `wanted` stay empty.
+    chunks: Vec<Chunk>,
+    /// The monitor mix (only filled while something is monitored).
+    monitor: Chunk,
+    /// Samples per channel that may wait in a channel's queue before it is trimmed.
+    max_queue: usize,
+}
+
+impl MixPass {
+    fn new() -> Self {
+        let n = CHUNK_FRAMES * CHANNELS;
+        Self {
+            scratch: vec![0f32; n],
+            chunks: (0..MAX_TRACKS).map(|_| Arc::new(Vec::new())).collect(),
+            monitor: Arc::new(Vec::new()),
+            // Keep at most 60 ms queued per channel so clock drift can't build latency.
+            max_queue: n * 6,
+        }
+    }
+
+    /// Mixes one 10 ms tick: fills the track chunks in `wanted`, the master meters and (when
+    /// `monitor_open`) the monitor mix. Returns whether anything was mixed for monitoring.
+    ///
+    /// The solo predicate is derived from the live channel list here, once per tick: one relaxed
+    /// atomic load per channel, no allocation. Solo is global, not per track, so every track send
+    /// and the monitor mix see the same audible set.
+    fn tick(
+        &mut self,
+        mixer: &Mixer,
+        channels: &[Arc<AudioChannel>],
+        wanted: u32,
+        monitor_open: bool,
+    ) -> bool {
+        let n = self.scratch.len();
+        let any_solo = channels.iter().any(|c| c.solo());
+        for (t, chunk) in self.chunks.iter_mut().enumerate() {
             let mix = Arc::make_mut(chunk);
             if wanted & (1 << t) != 0 {
                 // `resize` then `fill` is one vectorised memset per tick; `clear`/`resize` alone
@@ -510,38 +778,44 @@ fn mix_loop(
                 mix.clear();
             }
         }
-        // Nothing to monitor means the monitor output has nothing to play, so don't even fill a
-        // buffer for it (the stream itself stays open: see the note where it is opened).
-        let monitor_open = monitor.lock().is_some();
         let mut any_monitor = false;
-        for ch in &channels {
-            drain(&ch.buffer, &mut scratch, max_queue);
+        for ch in channels {
+            drain(&ch.buffer, &mut self.scratch, self.max_queue);
             let delay = ch.delay_ms() as usize * SAMPLE_RATE as usize / 1000 * CHANNELS;
             // Delay always runs: it holds audio back by time, so it has to keep consuming
             // samples even while the channel is muted or unmuting would replay stale audio.
-            ch.delay.lock().process(&mut scratch, delay);
+            ch.delay.lock().process(&mut self.scratch, delay);
             let muted = ch.muted();
             // Keep the filter chain running while muted: stateful filters (limiters, look-ahead,
             // RNNoise) would otherwise freeze and resume with stale state, which can be audible.
-            ch.filters.lock().process(&mut scratch);
-            let gain = if muted { 0.0 } else { ch.volume() * ch.duck() };
+            ch.filters.lock().process(&mut self.scratch);
+            // Solo silences a channel without touching its mute state or fader, so clearing the
+            // last solo restores exactly the previous audible set. Mute still wins when both are
+            // set. Zeroing the post-fader buffer also zeroes the meters, which is what the UI
+            // shows.
+            let silenced = muted || (any_solo && !ch.solo());
+            let gain = if silenced {
+                0.0
+            } else {
+                ch.volume() * ch.duck()
+            };
             let mut pk = 0f32;
-            for s in scratch.iter_mut() {
+            for s in self.scratch.iter_mut() {
                 *s *= gain;
                 pk = pk.max(s.abs());
             }
             decay(&ch.peak, pk);
-            ch.levels.feed(&scratch);
+            ch.levels.feed(&self.scratch);
             let mode = ch.monitor();
             if mode != MonitorMode::Off && monitor_open {
-                let out = Arc::make_mut(&mut mon);
+                let out = Arc::make_mut(&mut self.monitor);
                 if !any_monitor {
                     // First monitored channel this tick: start from silence.
                     out.resize(n, 0.0);
                     out.fill(0.0);
                     any_monitor = true;
                 }
-                for (m, s) in out.iter_mut().zip(&scratch) {
+                for (m, s) in out.iter_mut().zip(&self.scratch) {
                     *m += *s;
                 }
             }
@@ -549,55 +823,55 @@ fn mix_loop(
                 continue;
             }
             let mask = ch.tracks() & wanted;
-            for (t, chunk) in chunks.iter_mut().enumerate() {
+            for (t, chunk) in self.chunks.iter_mut().enumerate() {
                 if mask & (1 << t) != 0 {
                     let mix = Arc::make_mut(chunk);
-                    for (m, s) in mix.iter_mut().zip(&scratch) {
+                    for (m, s) in mix.iter_mut().zip(&self.scratch) {
                         *m += *s;
                     }
                 }
             }
         }
+        // The master fader sits after the per-channel sum. At unity the samples are untouched
+        // (no extra multiply in the hot path), so a mixer that never uses it costs nothing.
+        let master = mixer.master_volume();
         let mut peaks = [0f32; 2];
-        for (t, chunk) in chunks.iter_mut().enumerate() {
+        for (t, chunk) in self.chunks.iter_mut().enumerate() {
             if wanted & (1 << t) == 0 {
                 continue;
             }
             let mix = Arc::make_mut(chunk);
-            for (i, s) in mix.iter_mut().enumerate() {
-                *s = s.clamp(-1.0, 1.0);
-                if t == 0 {
+            if master == 1.0 {
+                for s in mix.iter_mut() {
+                    *s = s.clamp(-1.0, 1.0);
+                }
+            } else {
+                for s in mix.iter_mut() {
+                    *s = (*s * master).clamp(-1.0, 1.0);
+                }
+            }
+            if t == 0 {
+                for (i, s) in mix.iter().enumerate() {
                     peaks[i % 2] = peaks[i % 2].max(s.abs());
                 }
             }
         }
-        mixer.master_levels.feed(&chunks[0][..]);
-        decay(&mixer.master_peak[0], peaks[0]);
-        decay(&mixer.master_peak[1], peaks[1]);
-
-        subs.lock()
-            .retain(|sub| match sub.tx.try_send(chunks[sub.track].clone()) {
-                Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => true,
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
-            });
-        let mut m = monitor.lock();
-        if let Some(tx) = m.as_ref() {
-            // Only ship audio while something is being monitored. Sending silence every tick
-            // makes the output callback resample and queue 100 chunks/s for nothing, and those
-            // zero chunks also delay the first real audio by up to the queue's ~100 ms cap when
-            // monitoring is switched back on.
-            if any_monitor {
-                let out = Arc::make_mut(&mut mon);
+        if any_monitor {
+            let out = Arc::make_mut(&mut self.monitor);
+            if master == 1.0 {
                 for s in out.iter_mut() {
                     *s = s.clamp(-1.0, 1.0);
                 }
-                if let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
-                    tx.try_send(mon.clone())
-                {
-                    *m = None;
+            } else {
+                for s in out.iter_mut() {
+                    *s = (*s * master).clamp(-1.0, 1.0);
                 }
             }
         }
+        mixer.master_levels.feed(&self.chunks[0][..]);
+        decay(&mixer.master_peak[0], peaks[0]);
+        decay(&mixer.master_peak[1], peaks[1]);
+        any_monitor
     }
 }
 
@@ -673,6 +947,59 @@ fn open_mic(host: &cpal::Host, name: Option<&str>, buf: Buffer) -> anyhow::Resul
     let config = device.default_input_config()?;
     log::info!("microphone: {} ({config:?})", device_label(&device));
     build_stream(&device, config, buf)
+}
+
+/// An empty device name means "system default", the same rule the extra channels use.
+fn non_empty(name: Option<&str>) -> Option<String> {
+    name.filter(|n| !n.trim().is_empty()).map(str::to_string)
+}
+
+/// The capture streams the device thread owns, one slot per switchable built-in channel.
+#[derive(Default)]
+struct DeviceStreams {
+    desktop: Option<cpal::Stream>,
+    mic: Option<cpal::Stream>,
+    monitor: Option<cpal::Stream>,
+}
+
+/// Handles one [`DeviceCommand`] on the device thread. Returns a message only on failure; the
+/// previous stream (if any) is still running in that case.
+fn apply_device_command(
+    host: &cpal::Host,
+    command: &DeviceCommand,
+    mixer: &Mixer,
+    desktop: &AudioChannel,
+    mic: &AudioChannel,
+    streams: &mut DeviceStreams,
+) -> Result<(), String> {
+    let (channel, slot) = match command.kind {
+        DeviceKind::Output => (desktop, &mut streams.desktop),
+        DeviceKind::Input => (mic, &mut streams.mic),
+    };
+    let name = command.device.as_deref();
+    let opened = match command.kind {
+        DeviceKind::Output => open_desktop(host, name, channel.buffer.clone()),
+        DeviceKind::Input => open_mic(host, name, channel.buffer.clone()),
+    };
+    match opened {
+        Ok(stream) => {
+            // The new stream is playing before the old one is dropped, so the channel never
+            // goes silent on a successful switch. The two can feed the queue for the instant
+            // between the two statements (a handful of samples at most).
+            *slot = Some(stream);
+            channel.active.store(true, Ordering::Relaxed);
+            mixer.set_selected_device(command.kind, command.device.clone());
+            Ok(())
+        }
+        Err(e) => {
+            let label = name.unwrap_or("the system default device");
+            let still = match mixer.selected_device(command.kind) {
+                Some(previous) => format!("still using \"{previous}\""),
+                None => "no device was open, so this channel is silent".to_string(),
+            };
+            Err(format!("could not open {label}: {e:#} ({still})"))
+        }
+    }
 }
 
 fn open_monitor(
@@ -845,5 +1172,238 @@ mod delay_tests {
         let mut io = vec![3.0; 4];
         d.process(&mut io, 0);
         assert_eq!(io, vec![3.0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+
+    /// Samples in one 10 ms stereo tick.
+    const N: usize = CHUNK_FRAMES * CHANNELS;
+
+    fn channel(mixer: &Mixer, id: &str) -> Arc<AudioChannel> {
+        mixer.source_channel(id, id)
+    }
+
+    /// Pushes one tick of a constant sample value into a channel.
+    fn feed(ch: &AudioChannel, value: f32) {
+        ch.push(&vec![value; N]);
+    }
+
+    fn all(samples: &[f32], expected: f32) {
+        assert_eq!(samples.len(), N);
+        for s in samples {
+            assert!((s - expected).abs() < 1e-6, "sample {s} is not {expected}");
+        }
+    }
+
+    #[test]
+    fn a_soloed_channel_silences_the_others_and_two_solos_mix_both() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let b = channel(&mixer, "b");
+        let channels = [a.clone(), b.clone()];
+        let mut pass = MixPass::new();
+
+        a.set_solo(true);
+        feed(&a, 0.25);
+        feed(&b, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.25);
+        // Solo did not touch mute: b is silent but still unmuted.
+        assert!(!b.muted() && a.solo() && !b.solo());
+
+        b.set_solo(true);
+        feed(&a, 0.25);
+        feed(&b, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.75);
+    }
+
+    #[test]
+    fn clearing_the_last_solo_restores_exactly_the_previous_set() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let b = channel(&mixer, "b");
+        let c = channel(&mixer, "c");
+        c.set_muted(true);
+        let channels = [a.clone(), b.clone(), c.clone()];
+        let mut pass = MixPass::new();
+
+        // Before solo: a and b are audible, c is muted.
+        feed(&a, 0.25);
+        feed(&b, 0.5);
+        feed(&c, 0.1);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.75);
+
+        // a alone.
+        a.set_solo(true);
+        feed(&a, 0.25);
+        feed(&b, 0.5);
+        feed(&c, 0.1);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.25);
+        assert!(
+            !a.muted() && !b.muted() && c.muted(),
+            "mute must not change"
+        );
+
+        // Clearing the solo brings back the same set, mute included, with no replay.
+        a.set_solo(false);
+        feed(&a, 0.25);
+        feed(&b, 0.5);
+        feed(&c, 0.1);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.75);
+        assert!(c.muted(), "the muted channel stays muted after solo clears");
+    }
+
+    #[test]
+    fn mute_wins_over_solo() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let b = channel(&mixer, "b");
+        let channels = [a.clone(), b.clone()];
+        let mut pass = MixPass::new();
+
+        a.set_solo(true);
+        a.set_muted(true);
+        feed(&a, 0.25);
+        feed(&b, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.0);
+        assert!(a.solo(), "solo state itself is not cleared by mute");
+    }
+
+    #[test]
+    fn master_gain_scales_the_mix() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let channels = [a.clone()];
+        let mut pass = MixPass::new();
+        assert_eq!(mixer.master_volume(), 1.0);
+
+        feed(&a, 0.4);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.4);
+
+        mixer.set_master_volume(0.5);
+        feed(&a, 0.4);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.2);
+
+        // The master is a fader like the channels: 0..=2, never NaN.
+        mixer.set_master_volume(9.0);
+        assert_eq!(mixer.master_volume(), 2.0);
+        mixer.set_master_volume(-1.0);
+        assert_eq!(mixer.master_volume(), 0.0);
+        mixer.set_master_volume(f32::NAN);
+        assert_eq!(mixer.master_volume(), 0.0, "NaN is ignored");
+    }
+
+    #[test]
+    fn the_track_mask_still_routes_under_solo() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let b = channel(&mixer, "b");
+        a.set_tracks(0b101); // tracks 1 and 3
+        b.set_tracks(0b010); // track 2
+        let channels = [a.clone(), b.clone()];
+        let mut pass = MixPass::new();
+
+        a.set_solo(true);
+        feed(&a, 0.25);
+        feed(&b, 0.5);
+        pass.tick(&mixer, &channels, 0b111, false);
+        all(&pass.chunks[0], 0.25);
+        all(&pass.chunks[1], 0.0);
+        all(&pass.chunks[2], 0.25);
+        // A track nobody asked for is not filled at all.
+        assert!(pass.chunks[3].is_empty());
+
+        // Clearing the solo restores every route exactly.
+        a.set_solo(false);
+        feed(&a, 0.25);
+        feed(&b, 0.5);
+        pass.tick(&mixer, &channels, 0b111, false);
+        all(&pass.chunks[0], 0.25);
+        all(&pass.chunks[1], 0.5);
+        all(&pass.chunks[2], 0.25);
+    }
+
+    #[test]
+    fn the_monitor_mix_follows_solo_and_the_master() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let b = channel(&mixer, "b");
+        a.set_monitor(MonitorMode::MonitorOnly);
+        b.set_monitor(MonitorMode::MonitorOnly);
+        let channels = [a.clone(), b.clone()];
+        let mut pass = MixPass::new();
+
+        b.set_solo(true);
+        feed(&a, 0.25);
+        feed(&b, 0.5);
+        assert!(pass.tick(&mixer, &channels, 0b1, true));
+        // Monitor-only channels stay out of track 1; a is silent in the monitor because b is
+        // soloed.
+        all(&pass.chunks[0], 0.0);
+        all(&pass.monitor, 0.5);
+
+        mixer.set_master_volume(0.5);
+        feed(&a, 0.25);
+        feed(&b, 0.5);
+        pass.tick(&mixer, &channels, 0b1, true);
+        all(&pass.monitor, 0.25);
+    }
+
+    #[test]
+    fn nothing_is_monitored_without_a_monitor_device() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        a.set_monitor(MonitorMode::MonitorAndOutput);
+        let channels = [a.clone()];
+        let mut pass = MixPass::new();
+
+        feed(&a, 0.5);
+        assert!(!pass.tick(&mixer, &channels, 0b1, false));
+        assert!(pass.monitor.is_empty(), "the monitor buffer is not filled");
+        all(&pass.chunks[0], 0.5);
+    }
+
+    /// Mix cost per 10 ms tick; `cargo test --release -p ferrous-audio mix_tick_cost -- --ignored
+    /// --nocapture`. The 10 ms budget is 10 000 µs.
+    #[test]
+    #[ignore = "benchmark: prints the per-tick mix cost; run with --ignored --nocapture"]
+    fn mix_tick_cost() {
+        let mixer = Mixer::default();
+        let channels: Vec<Arc<AudioChannel>> =
+            (0..8).map(|i| channel(&mixer, &format!("ch{i}"))).collect();
+        for (i, ch) in channels.iter().enumerate() {
+            ch.set_tracks(0b11_1111 >> (i % 2));
+        }
+        let mut pass = MixPass::new();
+        let feed = vec![0.1f32; N];
+        let ticks = 5_000;
+        // Feed the queues outside the timed region so the figure is the mix itself, not the
+        // producer side.
+        let mut elapsed = Duration::ZERO;
+        for _ in 0..ticks {
+            for ch in &channels {
+                ch.push(&feed);
+            }
+            let started = Instant::now();
+            pass.tick(&mixer, &channels, 0b11_1111, true);
+            elapsed += started.elapsed();
+        }
+        let per_tick = elapsed.as_secs_f64() * 1e6 / ticks as f64;
+        println!(
+            "mix tick: {per_tick:.1} µs for {} channels x {N} samples ({:.1}% of the 10 ms period)",
+            channels.len(),
+            per_tick / 10_000.0 * 100.0
+        );
+        assert!(per_tick < 10_000.0, "a tick must fit in the 10 ms period");
     }
 }

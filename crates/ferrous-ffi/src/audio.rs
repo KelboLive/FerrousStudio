@@ -24,18 +24,44 @@
 //! are at most 63 bytes in practice; a longer id would not round-trip through the struct, so use
 //! [`ferrous_audio_state_json`] (untruncated) when in doubt.
 //!
-//! ## Solo
-//! The audio engine has no solo concept (the egui mixer's solo button is not wired to anything),
-//! so this ABI has none either. Adding one means adding it to `ferrous-audio`'s mix loop first.
+//! ## Solo and the master fader
+//! Solo is **global (per channel, not per track)**: while any channel is soloed, the channels
+//! that are not are silent in every track send *and* in the monitor mix, with their mute state
+//! and fader untouched, so clearing the last solo restores exactly the previous audible set. A
+//! muted channel stays silent even when soloed. Set it with [`ferrous_audio_set_solo`]; the state
+//! is in [`ferrous_audio_state_json`] (`"solo"`).
+//!
+//! The master fader ([`ferrous_audio_set_master_volume`]) is a post-mix gain for every track and
+//! the monitor mix, linear 0.0..=2.0 like a channel fader (1.0 = 0 dB); `"master_volume"` in the
+//! JSON.
+//!
+//! ## Snapshots and struct size
+//! `FerrousAudioChannel`, `FerrousAudioLevels` and `FerrousAudioStrip` are full to the last byte
+//! and pinned by `tests/header/audio_smoke.c`; `struct_size` is validated as *at least* our size,
+//! so a shorter struct is refused, not interpreted. Solo and the master fader therefore live in
+//! the setter/JSON surface above rather than in the per-frame snapshot: adding them there needs a
+//! deliberate ABI change (new fields plus size-negotiating writes, and a new strip stride).
+//!
+//! ## Devices
+//! [`ferrous_audio_set_device`] switches the Desktop Audio (output/loopback) or Mic/Aux (input)
+//! device at runtime. It blocks while the device thread opens the new stream, so call it from a
+//! worker thread like [`ferrous_audio_devices_json`]. A failed switch keeps the previous device
+//! running and returns `FERROUS_E_ENGINE` with a message naming it.
 
 use std::ffi::c_char;
 use std::sync::Arc;
 
-use ferrous_audio::{AudioChannel, Levels, Mixer, MonitorMode, MAX_DELAY_MS, MAX_TRACKS};
+use ferrous_audio::{
+    AudioChannel, DeviceKind, DeviceSwitchError, Levels, Mixer, MonitorMode, MAX_DELAY_MS,
+    MAX_TRACKS,
+};
 use serde::Serialize;
 
 use crate::engine::{as_ref, FerrousEngine};
-use crate::error::{begin, guard, set_last_error, FerrousCode, FERROUS_E_INVALID, FERROUS_OK};
+use crate::error::{
+    begin, guard, set_last_error, FerrousCode, FERROUS_E_ENGINE, FERROUS_E_INVALID,
+    FERROUS_E_NOT_RUNNING, FERROUS_E_TIMEOUT, FERROUS_OK,
+};
 use crate::strings::{input_str, write_string};
 
 /// Channel kinds, in `FerrousAudioChannel::kind`.
@@ -55,6 +81,11 @@ pub const FERROUS_AUDIO_MONITOR_OFF: u8 = 0;
 pub const FERROUS_AUDIO_MONITOR_ONLY: u8 = 1;
 /// Play through the monitor device and into the outputs.
 pub const FERROUS_AUDIO_MONITOR_AND_OUTPUT: u8 = 2;
+
+/// Device kinds accepted by [`ferrous_audio_set_device`]: an input (Mic/Aux) device.
+pub const FERROUS_AUDIO_DEVICE_INPUT: u8 = 0;
+/// An output device, captured through WASAPI loopback for Desktop Audio.
+pub const FERROUS_AUDIO_DEVICE_OUTPUT: u8 = 1;
 
 /// Capacity of `FerrousAudioChannel::id`, including the NUL.
 pub const FERROUS_AUDIO_ID_LEN: usize = 64;
@@ -550,6 +581,126 @@ pub unsafe extern "C" fn ferrous_audio_set_delay_ms(
     })
 }
 
+/// Solos (non-zero) or unsolos (0) a channel.
+///
+/// Solo is global: while any channel is soloed, the channels that are not are silent in every
+/// track send and in monitoring. Mute state and the fader are untouched, so clearing the last
+/// solo restores exactly the previous audible set (a muted channel stays silent).
+///
+/// # Safety
+/// `handle` must be live; `id` NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_set_solo(
+    handle: *mut FerrousEngine,
+    id: *const c_char,
+    solo: u8,
+) -> FerrousCode {
+    begin();
+    guard(|| match channel_of(handle, id) {
+        Ok(ch) => {
+            ch.set_solo(solo != 0);
+            FERROUS_OK
+        }
+        Err(code) => code,
+    })
+}
+
+/// Sets the master gain applied after the per-channel mix (linear, clamped to 0.0..=2.0,
+/// 1.0 = 0 dB). NaN is rejected and changes nothing.
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_set_master_volume(
+    handle: *mut FerrousEngine,
+    volume: f32,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if volume.is_nan() {
+            set_last_error("master volume must be a number");
+            return FERROUS_E_INVALID;
+        }
+        match mixer_of(handle) {
+            Ok((mixer, _)) => {
+                mixer.set_master_volume(volume);
+                FERROUS_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// Switches the input (Mic/Aux) or output (Desktop Audio loopback) capture device at runtime.
+///
+/// `kind` is `FERROUS_AUDIO_DEVICE_INPUT` or `_OUTPUT`; `id` is a label from
+/// [`ferrous_audio_devices_json`], or null/empty for the system default. The engine opens and
+/// starts the new stream before dropping the old one, so a failure changes nothing audible: it
+/// returns `FERROUS_E_ENGINE` and the message names the device still in use. Unknown kinds are
+/// `FERROUS_E_INVALID`, a missing device thread is `FERROUS_E_NOT_RUNNING`, and a driver that
+/// does not answer in five seconds is `FERROUS_E_TIMEOUT` (the switch may still complete).
+///
+/// Opening a device can take hundreds of milliseconds, so call this from a worker thread, not
+/// from the GUI thread's timer. The switch is live only; it does not rewrite the settings
+/// snapshot (a later `ferrous_engine_apply_settings` with a different audio device restarts the
+/// audio engine, as before).
+///
+/// # Safety
+/// `handle` must be live; `id` null or NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_set_device(
+    handle: *mut FerrousEngine,
+    kind: u8,
+    id: *const c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        let kind = match kind {
+            FERROUS_AUDIO_DEVICE_INPUT => DeviceKind::Input,
+            FERROUS_AUDIO_DEVICE_OUTPUT => DeviceKind::Output,
+            other => {
+                set_last_error(format!(
+                    "audio device kind {other} is not 0 (input) or 1 (output)"
+                ));
+                return FERROUS_E_INVALID;
+            }
+        };
+        // Null or empty selects the system default; a non-empty id must be valid UTF-8.
+        let name = if id.is_null() {
+            None
+        } else {
+            // SAFETY: NUL-terminated UTF-8 per the contract; null was handled above.
+            match unsafe { input_str(id) } {
+                Ok(text) if text.trim().is_empty() => None,
+                Ok(text) => Some(text.to_string()),
+                Err(code) => return code,
+            }
+        };
+        let (mixer, _) = match mixer_of(handle) {
+            Ok(m) => m,
+            Err(code) => return code,
+        };
+        match mixer.set_device(kind, name.as_deref()) {
+            Ok(()) => FERROUS_OK,
+            Err(DeviceSwitchError::NotRunning) => {
+                set_last_error("the audio device thread is not running");
+                FERROUS_E_NOT_RUNNING
+            }
+            Err(DeviceSwitchError::Open(message)) => {
+                set_last_error(message);
+                FERROUS_E_ENGINE
+            }
+            Err(DeviceSwitchError::Timeout) => {
+                set_last_error(
+                    "the audio device thread did not answer within five seconds; \
+                     the switch may still complete",
+                );
+                FERROUS_E_TIMEOUT
+            }
+        }
+    })
+}
+
 // ---------------------------------------------------------------- JSON
 
 #[derive(Serialize)]
@@ -559,6 +710,8 @@ struct ChannelJson {
     kind: &'static str,
     volume: f32,
     muted: bool,
+    /// Soloed (global: see the module notes).
+    solo: bool,
     active: bool,
     /// 0 off, 1 monitor only, 2 monitor and output.
     monitor: u8,
@@ -579,13 +732,15 @@ struct SelectedDevices {
 struct StateJson {
     channels: Vec<ChannelJson>,
     max_tracks: usize,
+    /// Post-mix master gain (linear, 1.0 = 0 dB).
+    master_volume: f32,
     selected_devices: SelectedDevices,
 }
 
 /// The slow mixer state as JSON, non-destructive and untruncated: channels (id, name, kind,
-/// volume, muted, active, monitor, tracks, delay_ms, buffered_ms), the track count and the
-/// selected device names. Poll at 1-4 Hz or on change; use [`ferrous_audio_snapshot`] for the
-/// per-frame fader/meter data.
+/// volume, muted, solo, active, monitor, tracks, delay_ms, buffered_ms), the track count, the
+/// master gain and the devices the engine is capturing from right now. Poll at 1-4 Hz or on
+/// change; use [`ferrous_audio_snapshot`] for the per-frame fader/meter data.
 ///
 /// # Safety
 /// `handle` must be live; `out` writable for one `char*` (free with `ferrous_string_free`).
@@ -604,8 +759,9 @@ pub unsafe extern "C" fn ferrous_audio_state_json(
         let state = handle.inner.try_with_running(|engine| {
             let audio = &engine.settings().audio;
             let devices: Vec<String> = audio.extra_inputs.iter().map(|e| e.id.clone()).collect();
-            let channels = engine
-                .mixer()
+            let mixer = engine.mixer();
+            let live = mixer.selected_devices();
+            let channels = mixer
                 .channels()
                 .iter()
                 .map(|ch| ChannelJson {
@@ -614,6 +770,7 @@ pub unsafe extern "C" fn ferrous_audio_state_json(
                     kind: kind_name(kind_of(&ch.id, &devices)),
                     volume: ch.volume(),
                     muted: ch.muted(),
+                    solo: ch.solo(),
                     active: ch.active(),
                     monitor: ch.monitor() as u8,
                     tracks: ch.tracks(),
@@ -624,10 +781,13 @@ pub unsafe extern "C" fn ferrous_audio_state_json(
             StateJson {
                 channels,
                 max_tracks: MAX_TRACKS,
+                master_volume: mixer.master_volume(),
+                // The live selection, so a runtime switch (including `None` = system default)
+                // shows up here without rewriting the settings snapshot.
                 selected_devices: SelectedDevices {
-                    desktop: audio.desktop_device.clone(),
-                    mic: audio.mic_device.clone(),
-                    monitor: audio.monitor_device.clone(),
+                    desktop: live.desktop,
+                    mic: live.mic,
+                    monitor: live.monitor,
                 },
             }
         });
