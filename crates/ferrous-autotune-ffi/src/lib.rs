@@ -528,6 +528,15 @@ mod tests {
     use crate::session::Kind;
     use std::time::{Duration, Instant};
 
+    /// `RUN_ACTIVE` is process-wide, so tests that start a job must not overlap: the harness runs
+    /// them on parallel threads and a gated or detached job would make another test see a busy
+    /// slot. Every test that calls `start_job` or `RunSlot::take` holds this first.
+    static SLOT_LOCK: Mutex<()> = Mutex::new(());
+
+    fn slot_guard() -> parking_lot::MutexGuard<'static, ()> {
+        SLOT_LOCK.lock()
+    }
+
     fn wait_state(h: &FerrousAutotune) {
         let end = Instant::now() + Duration::from_secs(5);
         while h.session.state() == State::Running {
@@ -538,6 +547,7 @@ mod tests {
 
     #[test]
     fn handle_with_a_fake_job_reports_in_order() {
+        let _slot = slot_guard();
         let h = start_job(None, None, |s| {
             s.report(Progress::Probing);
             s.report(Progress::Preparing);
@@ -553,6 +563,7 @@ mod tests {
 
     #[test]
     fn free_cancels_a_running_job_and_joins() {
+        let _slot = slot_guard();
         let h = start_job(None, None, |s| {
             while !s.cancelled() {
                 std::thread::sleep(Duration::from_millis(2));
@@ -567,6 +578,7 @@ mod tests {
 
     #[test]
     fn a_stuck_job_is_detached_after_the_timeout() {
+        let _slot = slot_guard();
         let release = Arc::new(AtomicBool::new(false));
         let r = release.clone();
         let h = start_job(None, None, move |_| {
@@ -584,10 +596,25 @@ mod tests {
             "{took:?}"
         );
         release.store(true, Ordering::SeqCst);
+        // The detached worker still owns the slot until it observes the release; wait for it so
+        // the next test (which holds SLOT_LOCK after this one) starts from a free slot.
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(slot) = RunSlot::take() {
+                drop(slot);
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "the detached worker never released the run slot"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
     fn the_run_slot_is_exclusive_and_released() {
+        let _slot = slot_guard();
         let a = RunSlot::take().expect("free at first");
         assert!(RunSlot::take().is_none());
         drop(a);
@@ -596,6 +623,7 @@ mod tests {
 
     #[test]
     fn the_slot_is_released_when_the_worker_ends() {
+        let _slot = slot_guard();
         let slot = RunSlot::take().unwrap();
         let h = start_job(None, Some(slot), |_| Outcome::Cancelled).unwrap();
         wait_state(&h);
@@ -675,6 +703,7 @@ mod tests {
 
     #[test]
     fn result_json_obeys_the_state_rules() {
+        let _slot = slot_guard();
         let gate = Arc::new(AtomicBool::new(false));
         // Running.
         let running = gated(&gate, |_| Outcome::Done("{\"ok\":true}".into()));
@@ -721,6 +750,7 @@ mod tests {
 
     #[test]
     fn cancel_before_the_worker_starts_ends_cancelled() {
+        let _slot = slot_guard();
         let gate = Arc::new(AtomicBool::new(false));
         let h = gated(&gate, |s| {
             if s.cancelled() {
@@ -750,6 +780,7 @@ mod tests {
 
     #[test]
     fn cancel_after_done_changes_nothing() {
+        let _slot = slot_guard();
         let h =
             Box::into_raw(start_job(None, None, |_| Outcome::Done("{\"d\":1}".into())).unwrap());
         wait_state(unsafe { &*h });
@@ -765,6 +796,7 @@ mod tests {
 
     #[test]
     fn events_cross_the_abi_in_order_with_labels_and_counts() {
+        let _slot = slot_guard();
         let h = Box::into_raw(
             start_job(None, None, |s| {
                 s.report(Progress::Probing);
@@ -812,6 +844,7 @@ mod tests {
 
     #[test]
     fn overflow_reports_dropped_and_keeps_the_final_event() {
+        let _slot = slot_guard();
         let h = Box::into_raw(
             start_job(None, None, |s| {
                 for i in 0..200 {
@@ -854,6 +887,7 @@ mod tests {
 
     #[test]
     fn a_panic_in_the_job_is_a_failed_event_not_a_crash() {
+        let _slot = slot_guard();
         let h = Box::into_raw(start_job(None, None, |_| panic!("kaboom")).unwrap());
         wait_state(unsafe { &*h });
         let mut ev = zeroed_events(2);
