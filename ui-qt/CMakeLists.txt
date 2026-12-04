@@ -109,6 +109,19 @@ qt_add_executable(ferrous_qt
 
 set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
+# Windows exe icon. Without a .rc resource the executable carries the generic
+# Windows icon, which is what the taskbar, Alt-Tab, the installer and the
+# Start-menu shortcut show. The .ico is copied next to the generated .rc so the
+# resource compiler resolves the bare filename wherever the build tree lives;
+# app/windows/ferrous.ico stays the single source (the egui shell embeds it too).
+if(WIN32)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/../app/windows/ferrous.ico"
+                   "${CMAKE_CURRENT_BINARY_DIR}/ferrous.ico" COPYONLY)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/ferrous_qt.rc.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/ferrous_qt.rc" @ONLY)
+    target_sources(ferrous_qt PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ferrous_qt.rc")
+endif()
+
 set(FERROUS_QML_FILES
     Main.qml
     Theme.qml
