@@ -123,8 +123,8 @@ still marked open); this page follows the commits and code comments.
    then the Qt host and Settings toggle.
 5. **M2 device loss.** After the window-device ownership question; M1 and the WinRT apartment pin
    are done.
-6. **Startup P0s still open.** S1 GPU preview default on DX12 (with fallback), S2 lazy blend
-   pipelines, S6 deferred plugin load, and a rotating log file so diagnostics can carry a log tail.
+6. **Startup budget remainder.** S1 GPU preview default on DX12 (with a CPU/window fallback) and
+   the rest of `docs/STARTUP-UI-BUDGET.md`; S6 plugin discovery and the log file are done.
 7. **Validation / hardware matrix.** The runbook is in `docs/VALIDATION.md`; P0-3 async and
    B-frames on hardware; P1-2 10-minute static; B1 two-profile sharing; B2/B3/B4 at 4K plus parity;
    Qt DPR 1.25/floating docks; then P2-4 as a CI `render_bench` mode.
