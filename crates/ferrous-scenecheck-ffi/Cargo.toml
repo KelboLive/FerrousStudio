@@ -1,0 +1,22 @@
+[package]
+name = "ferrous-scenecheck-ffi"
+description = "Scene collection doctor for the Qt shell: validate a SceneCollection and apply only safe, opt-in repairs (C ABI; no engine, no rendering)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_scenecheck_ffi"
+# cdylib: the Qt shell loads ferrous_scenecheck_ffi.dll. staticlib/rlib keep the crate linkable from
+# Rust tests and from a future fully static shell.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# The collection is handled as a JSON value, so a source kind or a filter this build does not know
+# is carried through a repair untouched instead of being dropped by a typed round trip.
+# ferrous-core supplies the display label of a source kind (for filling an empty name) and, in the
+# tests, proves that a repaired collection still loads as a real `SceneCollection`.
+[dependencies]
+ferrous-core.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
