@@ -333,3 +333,37 @@ reconnect and the first-packet-is-IDR check), and any change to M3's own policy.
 NVENC for the zero-copy cases; it prints `SKIP` otherwise) plus the unit tests in `ferrous-engine`. It prints
 every rebuild's gap, outputs restarted and frames repeated: those lines are where the observed gap budget
 comes from.
+
+## 12. Stage 2 fix: what a rebuild must release (branch `m2/stage3-fix`)
+
+Stage 2's resource acceptance failed: 11 well-spaced forced rebuilds grew dedicated VRAM 614.8 to
+1024.8 MB (~37 MB each) and handles 1050 to 1166 (~10 each) with no preview lease held. Two causes were
+found by reading the code and wgpu-core 30's source; neither was measured with a profiler, so the probe's
+own gate (below) is what confirms the fix.
+
+1. **A destroyed wgpu device frees nothing until it is polled.** `Device::destroy()` only marks the
+   device invalid. The release of its textures and buffers, and of what its in-flight submissions
+   hold (the shared-preview ring, canvases, read-back and conversion targets), happens in the next
+   `maintain` (a `poll`) on that device with an empty queue, and the destruction it schedules is
+   processed by the poll after that. The old compositor was dropped right after the loss without a
+   further poll, so each rebuild kept one dead device's memory and its shared NT handles.
+   `GpuCompositor::teardown_after_loss` now runs `destroy()` (a no-op when already destroyed) and two
+   polls on the rebuild path, waiting at most 250 ms for the queue; a lent window device is never
+   destroyed or polled (egui owns it).
+2. **The engine's published-preview hold pinned the old ring while it was retired.**
+   `PublishedSharedPreview` takes a lease on the generation it publishes. `rebuild_compositors` retired
+   the ring with that lease still held, so the keeper retained it until a later prune. The rebuild now
+   drops the publication first (a consumer that acquired the generation keeps its own lease), and the
+   keeper is pruned whenever a lease ends (`release_shared_preview`), a generation is replaced
+   (`publish_shared_preview`) or a ring is disabled, so a loss storm cannot accumulate rings.
+
+The rebuild logs one line per rebuild: `GPU rebuild retire: N retired shared ring(s) kept [...]; device
+teardown: main {...}, vertical {...}` (each ring's generation and `users`; whether the teardown polled,
+how it ended and how long it took). With no consumer lease the list is empty. Epoch and rebuild
+semantics are unchanged.
+
+`device_loss_probe` now measures itself: at `PROBE-BASELINE` and `PROBE-AFTER` it reads this process's
+handle count and its dedicated VRAM (DXGI `QueryVideoMemoryInfo`, local segment) and fails with exit
+code 9 unless both are within 2 % of the baseline, printing both sets of numbers and the retired rings
+still kept. Run it as `PROBE_HOLD_SECS=0 PROBE_CYCLES=10 FERROUS_FORCE_DEVICE_LOSS=60,90` and as
+`PROBE_HOLD_SECS=3 PROBE_CYCLES=10 FERROUS_FORCE_DEVICE_LOSS=60,400`.

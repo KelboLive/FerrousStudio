@@ -2207,6 +2207,63 @@ fn keep_retired_rings(rings: impl IntoIterator<Item = SharedCanvasRing>) {
     keeper.retain(SharedCanvasRing::in_use);
 }
 
+/// A retired shared-preview ring that is still kept, for the per-rebuild log line and the probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetiredRingInfo {
+    pub generation: u64,
+    /// Leases still held on it (a Qt consumer's acquire, or the engine's published-preview hold).
+    pub users: usize,
+}
+
+/// The retired rings still kept (empty off Windows). Does not prune.
+pub fn retired_shared_rings() -> Vec<RetiredRingInfo> {
+    #[cfg(windows)]
+    {
+        RETIRED_SHARED_RINGS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|r| RetiredRingInfo {
+                generation: r.generation(),
+                users: r.users(),
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Drops every retired ring that nobody holds any more (their textures, fences and shared NT handles
+/// go with them) and returns the ones still kept. The engine calls this whenever a lease ends, so a
+/// ring is freed when its last consumer lets go instead of waiting for the next rebuild.
+pub fn prune_retired_shared_rings() -> Vec<RetiredRingInfo> {
+    #[cfg(windows)]
+    prune_retired_rings();
+    retired_shared_rings()
+}
+
+/// How long [`GpuCompositor::teardown_after_loss`] may wait for the dead device's queue to drain.
+/// A removed device signals its fences at once, and a destroyed one only has the frames that were in
+/// flight; the cap is for a driver that never answers.
+#[cfg(windows)]
+const TEARDOWN_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What [`GpuCompositor::teardown_after_loss`] did (one line in the rebuild log).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceTeardown {
+    /// The device is the shell's: left alone (the shell owns and polls it).
+    pub lent: bool,
+    /// `device.destroy()` and a final poll ran.
+    pub polled: bool,
+    /// How the poll ended: `queue-empty` (everything was released), `wait-succeeded`, `poll`,
+    /// `timeout`, `poll-after-error` or `error`. Empty when no poll ran.
+    pub poll_result: &'static str,
+    /// Milliseconds the teardown took.
+    pub took_ms: u64,
+}
+
 pub struct GpuCompositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -2881,6 +2938,62 @@ impl GpuCompositor {
             crate::health::LossKind::DeviceLost,
             "Destroyed: forced by FERROUS_FORCE_DEVICE_LOSS",
         );
+    }
+
+    /// Releases the GPU resources of a device that was lost (or destroyed on purpose) before this
+    /// compositor is dropped, which is the last thing that can still reach it.
+    ///
+    /// `Device::destroy()` only marks a wgpu device invalid. Its textures, buffers and the resources
+    /// its submissions still hold (the shared-preview ring, the canvases, the read-back and
+    /// conversion targets, about 37 MB at 1080p) are destroyed by the next `poll` of that device,
+    /// when its queue is empty. A rebuild dropped the old compositor without ever polling it again,
+    /// so every rebuild kept one dead device's memory and shared NT handles (M2 stage 2's failing
+    /// resource acceptance). This runs that poll once, on the rebuild path only: it waits at most
+    /// [`TEARDOWN_POLL_TIMEOUT`] for the dead device's queue and never runs on a frame.
+    ///
+    /// The shell's own (lent) device is never destroyed or polled here: egui owns it.
+    pub fn teardown_after_loss(&self) -> DeviceTeardown {
+        #[cfg(windows)]
+        {
+            if self.on_window {
+                return DeviceTeardown {
+                    lent: true,
+                    ..DeviceTeardown::default()
+                };
+            }
+            let started = std::time::Instant::now();
+            // A no-op on a device that is already destroyed or removed; a device that is merely
+            // marked lost still needs it so that the poll below is allowed to release everything.
+            self.device.destroy();
+            let wait = wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(TEARDOWN_POLL_TIMEOUT),
+            };
+            let poll_result = match self.device.poll(wait) {
+                Ok(wgpu::PollStatus::QueueEmpty) => "queue-empty",
+                Ok(wgpu::PollStatus::WaitSucceeded) => "wait-succeeded",
+                Ok(wgpu::PollStatus::Poll) => "poll",
+                Err(wgpu::PollError::Timeout) => "timeout",
+                // A removed device can refuse the wait: a plain poll still triages what finished.
+                Err(_) => match self.device.poll(wgpu::PollType::Poll) {
+                    Ok(_) => "poll-after-error",
+                    Err(_) => "error",
+                },
+            };
+            // The first poll releases the device's resources into the queue's destruction list;
+            // the second one frees what that list was waiting on.
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            DeviceTeardown {
+                lent: false,
+                polled: true,
+                poll_result,
+                took_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            DeviceTeardown::default()
+        }
     }
 
     /// True when this compositor draws on the device the shell lent it (`share_window_device`), not on
@@ -9086,5 +9199,88 @@ mod shared_preview_tests {
 
         drop(readers);
         compositor.disable_shared_preview();
+    }
+
+    /// M2 stage 2 fix: a compositor that goes away leaves no ring behind unless a consumer holds a
+    /// lease on it, and a held ring is freed as soon as the lease is released and the keeper pruned.
+    #[test]
+    fn a_dropped_compositor_keeps_only_leased_rings() {
+        let mut generations = Vec::new();
+        let mut lease = None;
+        for leased in [false, true] {
+            let Some((adapter, device, queue)) = preview_test_device("ferrous-retire-test") else {
+                return;
+            };
+            let mut compositor =
+                match GpuCompositor::from_device(&adapter, device, queue, W, H, false) {
+                    Ok(compositor) => compositor,
+                    Err(error) => {
+                        eprintln!("skip retire test: {error:#}");
+                        return;
+                    }
+                };
+            if compositor.shared_preview_supported().is_err() {
+                eprintln!("skip retire test: not Direct3D 12");
+                return;
+            }
+            compositor
+                .enable_shared_preview(SharedPreviewFormat::Bgra8)
+                .expect("shared ring");
+            let ring = compositor.shared_ring.as_ref().expect("ring");
+            generations.push(ring.generation());
+            if leased {
+                let held = ring.lifetime();
+                held.acquire();
+                lease = Some(held);
+            }
+            drop(compositor);
+        }
+        let kept = retired_shared_rings();
+        assert!(
+            !kept.iter().any(|r| r.generation == generations[0]),
+            "an unleased ring must be gone with its compositor: {kept:?}"
+        );
+        assert!(
+            kept.iter()
+                .any(|r| r.generation == generations[1] && r.users == 1),
+            "a leased ring must be kept with its lease: {kept:?}"
+        );
+        lease.expect("lease").release();
+        let kept = prune_retired_shared_rings();
+        assert!(
+            !kept.iter().any(|r| r.generation == generations[1]),
+            "a released ring must be freed by the prune: {kept:?}"
+        );
+    }
+
+    /// M2 stage 2 fix: the teardown of a destroyed device runs its poll, and leaves a lent device
+    /// alone.
+    #[test]
+    fn teardown_after_loss_polls_an_owned_device_and_spares_a_lent_one() {
+        for lent in [false, true] {
+            let Some((adapter, device, queue)) = preview_test_device("ferrous-teardown-test")
+            else {
+                return;
+            };
+            let compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, lent) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    eprintln!("skip teardown test: {error:#}");
+                    return;
+                }
+            };
+            if !lent {
+                compositor.force_device_loss();
+            }
+            let teardown = compositor.teardown_after_loss();
+            assert_eq!(teardown.lent, lent, "{teardown:?}");
+            assert_eq!(teardown.polled, !lent, "{teardown:?}");
+            if !lent {
+                assert!(
+                    matches!(teardown.poll_result, "queue-empty" | "wait-succeeded"),
+                    "an idle destroyed device drains at once: {teardown:?}"
+                );
+            }
+        }
     }
 }

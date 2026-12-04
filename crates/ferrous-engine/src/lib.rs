@@ -1796,6 +1796,9 @@ impl Engine {
         }
         drop(leases);
         lifetime.release();
+        // The last consumer of a retired generation lets go: free its ring now, not at the next
+        // rebuild.
+        let _ = ferrous_render::prune_retired_shared_rings();
         true
     }
     /// Whether the active renderer can host the shared preview (and why not when it cannot).
@@ -3282,10 +3285,15 @@ fn publish_shared_preview(shared: &Shared, preview: SharedPreview) {
     }
     preview.lifetime.acquire();
     let hold = PublishedGeneration(preview.lifetime.clone());
-    *published = Some(PublishedSharedPreview {
+    // Replacing the publication ends the previous generation's hold (when `previous` drops, off the
+    // lock); prune after that, so a retired ring only this hold kept alive is freed at once.
+    let previous = published.replace(PublishedSharedPreview {
         preview,
         _hold: hold,
     });
+    drop(published);
+    drop(previous);
+    let _ = ferrous_render::prune_retired_shared_rings();
 }
 
 /// Whether GPU pass timestamps start collected: `FERROUS_GPU_STATS` or `FERROUS_PERF_LOG` is set to
@@ -3446,7 +3454,8 @@ fn render_loop(
             let plan = rebuild_policy.on_loss(started);
             let prefer_gpu = plan == ferrous_render::RebuildPlan::Gpu
                 && video.renderer != ferrous_core::RendererMode::Cpu;
-            let gpu_error = rebuild_compositors(&mut compositor, &mut vertical, prefer_gpu);
+            let gpu_error =
+                rebuild_compositors(&shared, &mut compositor, &mut vertical, prefer_gpu);
             // The capability answers can change with a new adapter, so ask again (the same helper the
             // start used).
             let probe = probe_compositor(&shared, &video, &mut compositor);
@@ -3995,8 +4004,10 @@ fn render_loop(
                     }
                 },
                 None => {
-                    compositor.disable_shared_preview();
+                    // End the engine's hold first: a ring that is disabled while still held is kept
+                    // as retired until something prunes it.
                     *shared.shared_preview.lock() = None;
+                    compositor.disable_shared_preview();
                 }
             }
             applied_shared = requested_shared;
@@ -4801,15 +4812,28 @@ fn device_healths(
 /// textures, fences, read-back caches, encoder groups, NVENC sessions); nothing waits on a consumer's
 /// lease. Returns why the GPU could not be used, when it could not.
 fn rebuild_compositors(
+    shared: &Shared,
     compositor: &mut Renderer,
     vertical: &mut Option<((u32, u32), Renderer)>,
     prefer_gpu: bool,
 ) -> Option<String> {
+    // The published preview holds a lease on the old generation's ring. That ring is about to be
+    // retired and the device it lives on is dead, so nothing may still be pinning it when it gets
+    // there: drop the publication first. A consumer that acquired the generation keeps its own lease
+    // (and the ring with it) until it releases; only the engine's hold goes.
+    *shared.shared_preview.lock() = None;
     // The shell's own device is dead too when the compositor drew on it: stop lending it.
     if compositor.uses_window_device() {
         ferrous_render::share_window_device(None);
     }
     let (w, h) = compositor.base_size();
+    // A destroyed or lost wgpu device frees nothing until it is polled once more, and the old
+    // compositor is the last thing that can poll it. Do that before it is dropped (a lent window
+    // device is left alone).
+    let main_teardown = compositor.teardown_after_loss();
+    let vertical_teardown = vertical
+        .as_ref()
+        .and_then(|(_, vr)| vr.teardown_after_loss());
     drop(std::mem::replace(compositor, Renderer::new(w, h, false).0));
     if let Some((size, vr)) = vertical.as_mut() {
         drop(std::mem::replace(
@@ -4817,6 +4841,15 @@ fn rebuild_compositors(
             Renderer::new(size.0, size.1, false).0,
         ));
     }
+    // Rings nobody holds are gone now; the ones listed are held by a consumer's lease.
+    let kept = ferrous_render::prune_retired_shared_rings();
+    log::info!(
+        "GPU rebuild retire: {} retired shared ring(s) kept {:?}; device teardown: main {:?}, vertical {:?}",
+        kept.len(),
+        kept,
+        main_teardown,
+        vertical_teardown
+    );
     let (new, gpu_error) = Renderer::new(w, h, prefer_gpu);
     *compositor = new;
     if let Some((size, vr)) = vertical.as_mut() {
