@@ -7,7 +7,9 @@
 ;
 ; Build the payload first:
 ;   pwsh -File tools/package-qt.ps1 -SkipBuild
-; Then compile from the repository root:
+; The payload file list (and the compile-time guard below) comes from
+; installer/payload.manifest.json; installer/payload.files.iss is generated from
+; it by tools/update-payload-files.ps1. Then compile from the repository root:
 ;   ISCC /DAppVersion=1.1.6 installer/FerrousQt.iss
 ;
 ; The output is written to target\qt-package (never to the shipping release\).
@@ -38,121 +40,15 @@
   #define PayloadCheckDir QtPayload
 #endif
 
-; Fail the compile when the package is incomplete. This mirrors the staged-tree
-; assertions in tools/package-qt.ps1; a stale target\qt-package is the most
-; likely cause. Payload layout is documented in docs/QT-PACKAGING.md.
-#if !FileExists(PayloadCheckDir + '\ferrous_qt.exe')
-  #error Payload is missing ferrous_qt.exe. Run tools/package-qt.ps1 first.
-#endif
-; Bundled so a clean machine can record on first launch (docs/FFMPEG-STRATEGY.md).
-#if !FileExists(PayloadCheckDir + '\ffmpeg.exe')
-  #error Payload is missing ffmpeg.exe. Run tools/package-qt.ps1 with the pinned FFmpeg.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_ffi.dll')
-  #error Payload is missing ferrous_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_tiktok_ffi.dll')
-  #error Payload is missing ferrous_tiktok_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_vst3_ffi.dll')
-  #error Payload is missing ferrous_vst3_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_autotune_ffi.dll')
-  #error Payload is missing ferrous_autotune_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_config_ffi.dll')
-  #error Payload is missing ferrous_config_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_obsimport_ffi.dll')
-  #error Payload is missing ferrous_obsimport_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_preflight_ffi.dll')
-  #error Payload is missing ferrous_preflight_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_diagnostics_ffi.dll')
-  #error Payload is missing ferrous_diagnostics_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_filters_ffi.dll')
-  #error Payload is missing ferrous_filters_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_multiview_ffi.dll')
-  #error Payload is missing ferrous_multiview_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_migrate_ffi.dll')
-  #error Payload is missing ferrous_migrate_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_vertical_ffi.dll')
-  #error Payload is missing ferrous_vertical_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_hotkeys_ffi.dll')
-  #error Payload is missing ferrous_hotkeys_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_remote_ffi.dll')
-  #error Payload is missing ferrous_remote_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous_remote_dispatch_ffi.dll')
-  #error Payload is missing ferrous_remote_dispatch_ffi.dll. Run tools/package-qt.ps1 first.
-#endif
-; Virtual camera source (ferrous-vcam-source's cdylib, staged as ferrous_vcam.dll)
-; and the OBS plugin host. Neither is loaded at launch, so nothing else notices
-; if they are dropped; the installer registers the camera below.
-#if !FileExists(PayloadCheckDir + '\ferrous_vcam.dll')
-  #error Payload is missing ferrous_vcam.dll (virtual camera source). Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\ferrous-obs-host.exe')
-  #error Payload is missing ferrous-obs-host.exe (OBS plugin host). Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\WebView2Loader.dll')
-  #error Payload is missing WebView2Loader.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\kddockwidgets-qt62.dll')
-  #error Payload is missing kddockwidgets-qt62.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\com\kdab\dockwidgets\qmldir')
-  #error Payload is missing com\kdab\dockwidgets\qmldir. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\com\kdab\dockwidgets\kddockwidgetsplugin.dll')
-  #error Payload is missing com\kdab\dockwidgets\kddockwidgetsplugin.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\qml\QtQuick\Dialogs\qmldir')
-  #error Payload is missing qml\QtQuick\Dialogs (Settings path browse). Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\Qt6QuickDialogs2.dll')
-  #error Payload is missing Qt6QuickDialogs2.dll (Settings path browse). Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\Qt6QuickDialogs2QuickImpl.dll')
-  #error Payload is missing Qt6QuickDialogs2QuickImpl.dll (Settings path browse). Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\qml\QtQuick\Effects\qmldir')
-  #error Payload is missing qml\QtQuick\Effects (PreviewPanel MultiEffect). Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\Qt6Core.dll')
-  #error Payload is missing Qt6Core.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\Qt6Quick.dll')
-  #error Payload is missing Qt6Quick.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\Qt6QuickEffects.dll')
-  #error Payload is missing Qt6QuickEffects.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\platforms\qwindows.dll')
-  #error Payload is missing platforms\qwindows.dll. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\licenses\Qt-LGPL-3.0.txt')
-  #error Payload is missing licenses\Qt-LGPL-3.0.txt. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\licenses\Qt-GPL-3.0.txt')
-  #error Payload is missing licenses\Qt-GPL-3.0.txt. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\licenses\KDDockWidgets-LICENSE.txt')
-  #error Payload is missing licenses\KDDockWidgets-LICENSE.txt. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\THIRD-PARTY-NOTICES.md')
-  #error Payload is missing THIRD-PARTY-NOTICES.md. Run tools/package-qt.ps1 first.
-#endif
-#if !FileExists(PayloadCheckDir + '\LICENSE')
-  #error Payload is missing LICENSE. Run tools/package-qt.ps1 first.
-#endif
+; Fail the compile when the package is incomplete. The guards are generated
+; from installer/payload.manifest.json into installer/payload.files.iss (Inno
+; Setup cannot parse JSON at compile time); regenerate that include after a
+; manifest edit with:
+;   pwsh -NoProfile -File tools/update-payload-files.ps1
+; tools/check-payload-parity.ps1 fails when the include and the manifest drift.
+; A stale target\qt-package is the most likely cause of a failed compile.
+; Payload layout is documented in docs/QT-PACKAGING.md.
+#include "payload.files.iss"
 
 ; windeployqt only copies vc_redist.x64.exe when it runs under vcvars64.bat.
 ; If the payload has no redist, the installer still compiles and simply leaves
@@ -219,11 +115,13 @@ Name: "vcredist"; Description: "Install the Microsoft Visual C++ 2015-2022 Redis
 #endif
 
 [Files]
-; Qt, KDDW, ffmpeg.exe, the fifteen ferrous_* FFI DLLs, ferrous_vcam.dll,
-; ferrous-obs-host.exe and all QML stay app-local under {app}
-; so they remain replaceable (LGPLv3). The redist is staged to {tmp} for the
-; all-users task and deleted after Setup. In per-user mode a missing runtime
-; gets a copy in {app}\redist for the operator to run.
+; Everything the manifest lists (Qt, KDDW, ffmpeg.exe, the fifteen ferrous_*
+; FFI DLLs, ferrous_vcam.dll, ferrous-obs-host.exe, licences and all QML) stays
+; app-local under {app} so it remains replaceable (LGPLv3). The payload list is
+; installer/payload.manifest.json; this wildcard copies that staged folder. The
+; redist is staged to {tmp} for the all-users task and deleted after Setup. In
+; per-user mode a missing runtime gets a copy in {app}\redist for the operator
+; to run.
 Source: "{#QtPayload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "vc_redist.x64.exe,*.pdb,*.lib,*.exp,*.ilk"
 #ifdef HAVE_VCREDIST
 Source: "{#QtPayload}\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall

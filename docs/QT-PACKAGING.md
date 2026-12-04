@@ -28,6 +28,14 @@ pwsh -File tools/package-qt.ps1 -SkipBuild
 on demand when `target\release` lacks them, so a `-SkipBuild` run still produces
 a complete payload; the FFI DLLs are never built here.
 
+Before zipping, the script runs `tools/check-payload.ps1` against the staged
+folder. Run that audit alone against any payload with:
+
+```powershell
+pwsh -NoProfile -File tools/check-payload.ps1 `
+  -PayloadDir target\qt-package\FerrousStudio-Qt
+```
+
 Defaults:
 
 | Parameter | Default |
@@ -56,27 +64,68 @@ target\qt-package\
   windeployqt.log
 ```
 
+## What ships, and the one list that says so
+
+The payload list lives in **`installer/payload.manifest.json`**. It is the single
+source of truth for every file the Qt shell ships:
+
+- the executable, the fifteen FFI DLLs (`ferrous_ffi` plus fourteen feature
+  bridges), `ferrous_vcam.dll`, `ferrous-obs-host.exe`, `WebView2Loader.dll`,
+  `kddockwidgets-qt62.dll` and `ffmpeg.exe`;
+- the KDD DockWidgets QML module, the bundled browser home page and the test
+  VST3 bundle;
+- the Qt runtime/QML anchors windeployqt must have deployed (`Qt6Core.dll`,
+  `Qt6Quick.dll`, `Qt6QuickEffects.dll`, `platforms\qwindows.dll`,
+  `qml\QtQuick\Effects`, `qml\QtQuick\Dialogs`, ...);
+- every licence and notice text, with the component each one covers.
+
+Each entry records who stages it (`package-qt` or `windeployqt`), where it comes
+from, and which licence ids apply. `tools/package-qt.ps1` stages exactly the
+`package-qt` entries: a manifest entry with no source resolver fails before the
+staging folder is created, and a staged DLL that is not in the manifest fails
+the audit. There is no second copy of the staging list in the script.
+
+Editing the manifest:
+
+```powershell
+# 1. edit installer/payload.manifest.json
+# 2. regenerate the installer's compile-time guard (checked in)
+pwsh -NoProfile -File tools/update-payload-files.ps1
+# 3. prove the derived copies still agree
+pwsh -NoProfile -File tools/check-payload-parity.ps1
+```
+
+`installer/payload.files.iss` is generated from the manifest because Inno Setup
+cannot parse JSON at compile time. It is a build artefact, not a second list:
+`tools/check-payload-parity.ps1` fails when its bytes differ from the manifest.
+
+### The copies that remain, and why
+
+| File | What it holds | State |
+|---|---|---|
+| `ui-qt/CMakeLists.txt` | post-build copies next to the **development** exe, so `ui-qt\build\ferrous_qt.exe` runs without packaging | out of this task's file set (UI work owns it); `check-payload-parity.ps1` compares its fifteen FFI destinations with the manifest and fails on drift |
+| `.github/workflows/qt.yml` | the `-p` crate build/test lists and two snapshot `$required` arrays | the crate lists are checked against the manifest; the snapshot arrays are reported as warnings (they omit `ferrous_vcam.dll`, `ferrous-obs-host.exe` and `ffmpeg.exe`). The workflow is outside this task's file set |
+
+`ferrous_qt.exe`, `kddockwidgets-qt62.dll`, `WebView2Loader.dll`, the KDDW QML
+module, `ffmpeg.exe`, `ferrous_vcam.dll`, `ferrous-obs-host.exe` and the licence
+texts are not FFI DLLs, so the CMake and CI lists never covered them. The
+manifest does.
+
 ## What the script stages beyond windeployqt
 
 `windeployqt --release --qmldir ui-qt` handles Qt DLLs, plugins (including
-`platforms\qwindows.dll`) and the standard `qml/` tree. It does **not** know
-about:
+`platforms\qwindows.dll`), the `qml/` tree and `vc_redist.x64.exe` when it runs
+under `vcvars64.bat`. The manifest's `package-qt` entries cover the rest:
 
-- `kddockwidgets-qt62.dll` (copied from the KDDW build/install `bin/`);
+- `kddockwidgets-qt62.dll` (from the KDDW build/install `bin/`);
 - KDDW's `com/kdab/dockwidgets` QML module (qmldir, QML files, plugin DLL,
-  qmltypes) from the KDDW build tree;
-- `ferrous_ffi.dll` and the fourteen feature FFI DLLs
-  (`ferrous_tiktok_ffi.dll`, `ferrous_vst3_ffi.dll`, `ferrous_autotune_ffi.dll`,
-  `ferrous_config_ffi.dll`, `ferrous_obsimport_ffi.dll`,
-  `ferrous_preflight_ffi.dll`, `ferrous_diagnostics_ffi.dll`,
-  `ferrous_filters_ffi.dll`, `ferrous_multiview_ffi.dll`,
-  `ferrous_migrate_ffi.dll`, `ferrous_vertical_ffi.dll`,
-  `ferrous_hotkeys_ffi.dll`, `ferrous_remote_ffi.dll`,
-  `ferrous_remote_dispatch_ffi.dll`) from `target\release`;
+  qmltypes) copied as a directory;
+- `ferrous_ffi.dll` and the fourteen feature FFI DLLs from `target\release`;
 - `WebView2Loader.dll` from the `ui-qt` build directory;
 - `ffmpeg.exe` (the pinned GPL build; `ffprobe` is test-only and is not staged),
-  resolved from `-FfmpegPath`, `FFMPEG_BIN`, `dist\ffmpeg.exe` or `PATH`, and its
-  licence under `licenses/ffmpeg-LICENSE.txt` when available;
+  resolved from `-FfmpegPath`, `FFMPEG_BIN`, `dist\ffmpeg.exe` or `PATH`, plus
+  `licenses/ffmpeg-LICENSE.txt` (from `FFMPEG_LICENSE`, `dist\ffmpeg\LICENSE.txt`
+  or the repository's canonical GPL-3.0 text — it is required, not optional);
 - `ferrous_vcam.dll` — the Media Foundation virtual-camera source, built as
   `ferrous-vcam-source`'s cdylib (`target\release\ferrous_vcam_source.dll`, built
   on demand when absent) and staged under the name the app and the Windows Frame
@@ -87,26 +136,50 @@ about:
   root beside the shell because `ferrous_obs::host_path()` resolves
   `<exe>\ferrous-obs-host.exe` (or `FERROUS_OBS_HOST`). It still needs a local
   OBS Studio 30-32 install for its `libobs`;
-- Qt and KDDW licence texts under `licenses/`;
-- `THIRD-PARTY-NOTICES.md` (and `LICENSE`).
-
-That payload list is written down four times: this script (what it stages and
-what it asserts), the post-build copies in `ui-qt/CMakeLists.txt`, the
-compile-time `FileExists` guard in `installer/FerrousQt.iss`, and the FFI crate
-lists in `.github/workflows/qt.yml`. `tools/check-payload-parity.ps1` extracts
-all six sets, maps cargo crate names to DLL names and exits 1 with the missing
-names and `file:line` when they disagree (2 if a list cannot be parsed). The Qt
-workflow runs it immediately after checkout, so a new FFI DLL that misses one
-list fails the PR instead of producing an installer that silently does not check
-it. `ffmpeg.exe`, `ferrous_vcam.dll` and `ferrous-obs-host.exe` are not FFI
-DLLs, so they have no crate row; the same script checks each of them for all
-three of stage, assert and installer guard.
+- the licence index and texts under `licenses/`, `THIRD-PARTY-NOTICES.md` and
+  `LICENSE`.
 
 The KDDW `.exp`, `.lib`, `.pdb` and `.ilk` files from the build tree are not
-shipped. `Qt6QuickEffects.dll` and its `qml/QtQuick/Effects` module are required
-by `PreviewPanel.qml`; the script checks they were deployed.
+shipped, and the audit rejects them anywhere in the payload.
 
 ## Verification
+
+### Payload audit (`tools/check-payload.ps1`)
+
+The audit runs before the zip and fails the package, naming the file and the
+reason, when:
+
+- a manifest file is missing, empty or a directory (including the Qt/QML files
+  windeployqt was supposed to deploy);
+- the payload contains `*.pdb`, `*.lib`, `*.exp`, `*.ilk`, or a `verify`/
+  `obj`/`CMakeFiles`/`.rcc` directory;
+- a DLL is neither in the manifest nor matched by an `allowedDllRules` entry.
+  The allowed rules are the Qt runtime (`Qt6*.dll`), Qt plugin directories,
+  QML module plugins, the RHI/D3D compiler DLLs and the MSVC runtime. Anything
+  else — a stray `ferrous_*` DLL, an SDK DLL, an old build artefact — fails;
+- `ferrous_qt.exe`, every staged `ferrous_*_ffi.dll`, `ferrous_vcam.dll` or
+  `ferrous-obs-host.exe` imports a DLL that is neither beside the shell nor in
+  `%SystemRoot%\System32`. API-set contracts (`api-ms-win-*`, `ext-ms-*`) are
+  treated as system-provided. Imports are read with `dumpbin /dependents` when
+  MSVC tools are on PATH, otherwise with `llvm-readobj --coff-imports`;
+- a GPL-only Qt module (Charts, Quick3D, Graphs, Virtual Keyboard, Timeline,
+  Lottie) is staged;
+- a bundled component's licence text is missing or truncated, or the text does
+  not match its name (Qt LGPL/GPL, KDDockWidgets GPL-2.0/3.0, FFmpeg GPL).
+
+The audit prints the file count, total size and every DLL before it passes, so
+the payload numbers are reproduced in the packaging log rather than quoted from
+memory. Example from a 6.8.3 build:
+
+```text
+files   : 1439 (377.5 MB)
+DLLs    : 105
+install : ferrous_vcam.dll -> regsvr32 (installer, machine-wide)
+licences: 13 declared
+payload check passed: manifest complete, no undeclared DLL, imports resolved, licences present.
+```
+
+### Staged process
 
 The staged exe is launched from a temporary working directory with `APPDATA`,
 `LOCALAPPDATA`, `TEMP` and `TMP` redirected to a disposable profile. It starts
@@ -148,19 +221,18 @@ ISCC /DAppVersion=1.1.6 installer/FerrousQt.iss
 # output: target\qt-package\FerrousStudio-Qt-1.1.6-Setup.exe
 ```
 
-Before compiling, the script asserts that the payload contains `ferrous_qt.exe`,
-all fifteen FFI DLLs (`ferrous_ffi`, `_tiktok_`, `_vst3_`, `_autotune_`,
-`_config_`, `_obsimport_`, `_preflight_`, `_diagnostics_`, `_filters_`,
-`_multiview_`, `_migrate_`, `_vertical_`, `_hotkeys_`, `_remote_`,
-`_remote_dispatch_`), `ferrous_vcam.dll`, `ferrous-obs-host.exe`,
-`WebView2Loader.dll`, `kddockwidgets-qt62.dll`, the
-`com\kdab\dockwidgets` QML module (`qmldir` + plugin), `qml\QtQuick\Dialogs`
-(and its `Qt6QuickDialogs2*` DLLs), `qml\QtQuick\Effects`,
-`platforms\qwindows.dll`, `Qt6Core.dll`, `Qt6Quick.dll`, `Qt6QuickEffects.dll`,
-the two Qt licence texts, the KDDockWidgets licence, `THIRD-PARTY-NOTICES.md`
-and `LICENSE`. A stale `target\qt-package` fails the compile with the missing
-file named, instead of producing an installer that cannot start on a clean
-machine.
+Before compiling, Inno Setup runs the guards in `installer/payload.files.iss`,
+generated from `installer/payload.manifest.json` by
+`tools/update-payload-files.ps1`. That covers `ferrous_qt.exe`, `ffmpeg.exe`,
+all fifteen FFI DLLs, `ferrous_vcam.dll`, `ferrous-obs-host.exe`,
+`WebView2Loader.dll`, `kddockwidgets-qt62.dll`, the `com\kdab\dockwidgets` QML
+module (`qmldir` + plugin + qmltypes), `qml\QtQuick\Dialogs`,
+`qml\QtQuick\Effects`, `platforms\qwindows.dll`, the Qt runtime DLLs, every
+licence text, `THIRD-PARTY-NOTICES.md` and `LICENSE`. A stale
+`target\qt-package` fails the compile with the missing file named (exit code 2),
+instead of producing an installer that cannot start on a clean machine.
+`tools/check-payload-parity.ps1` fails when the include and the manifest drift;
+there is no hand-written `FileExists` list in the `.iss` any more.
 
 Install defaults:
 
@@ -370,10 +442,27 @@ one PowerShell session open, because the later steps reuse `$rec`.
   plugin DLL is still staged. Keep the upstream qmldir line and re-test if the
   frontend/build changes.
 - **Qt licence text download.** The aqt Qt package used here does not install
-  `LGPL-3.0-only.txt`. The script downloads the canonical LGPLv3 text from
-  `gnu.org` (the GPLv3 text is sourced locally). For an offline/reproducible CI
-  run, put the texts in the Qt prefix's `LICENSES/` directory or pass
-  `-QtLicenseDir`.
+  `LGPL-3.0-only.txt`. The script prefers `-QtLicenseDir`, then the Qt install
+  tree, then the repository's `licenses/`, and only downloads from `gnu.org` as
+  a last resort. For an offline/reproducible CI run, put the texts in the Qt
+  prefix's `LICENSES/` directory or pass `-QtLicenseDir`.
+- **FFmpeg licence text.** `licenses/ffmpeg-LICENSE.txt` is required now; the
+  resolver uses `FFMPEG_LICENSE`, then `dist\ffmpeg\LICENSE.txt`, then the
+  repository's canonical `licenses/GPL-3.0-only.txt`. The corresponding-source
+  offer ships as `licenses/FFmpeg-SOURCE.txt`. A payload with `ffmpeg.exe` and
+  no GPL text fails the audit.
+- **KDDockWidgets licence is a pointer.** Its `LICENSE.txt` names the GPLv2/GPLv3
+  texts in `LICENSES/`; the manifest requires those texts too, not just the
+  411-byte pointer file.
+- **Undeclared DLL.** If the audit reports one, it is either a new runtime
+  component (add it to the manifest with a licence) or a stray build artefact
+  (remove it from the source folder). Do not add a broad `allowedDllRules`
+  pattern to silence it.
+- **Import not resolvable.** The message names the importing file and the
+  missing import. If the import is a system DLL, run the check on a machine with
+  the VC++ 2015-2022 runtime installed (the installer handles a clean machine
+  with `vc_redist.x64.exe`). If it is a payload DLL, it is missing from the
+  manifest or from the stage list.
 - **MSVC runtime.** Running `windeployqt` under `vcvars64.bat` deploys
   `vc_redist.x64.exe` (about 19 MB). `FerrousQt.iss` excludes it from `{app}`:
   an all-users install offers it as a visible Runtime task, while a per-user
@@ -392,7 +481,10 @@ one PowerShell session open, because the later steps reuse `$rec`.
   `com\kdab\dockwidgets\kddockwidgetsplugin.dll`, the licence texts or
   `THIRD-PARTY-NOTICES.md` are missing. Also assert the process smoke test and
   scan for forbidden GPL-only Qt modules (`qml\QtQuick3D`, `Timeline`,
-  `VirtualKeyboard`).
+  `VirtualKeyboard`). **Partly done:** `tools/package-qt.ps1` now runs
+  `tools/check-payload.ps1`, which covers all of that plus the import closure
+  and undeclared DLLs. What remains is wiring the CI step to the checker output
+  instead of its own `$required` snapshot list.
 - Wire `installer/FerrousQt.iss` into CI after this script: compile it, publish
   the setup EXE and its SHA-256, and run the manual acceptance script above on a
   clean VM. The shipping `installer/FerrousStudio.iss` still installs `..\dist\*`

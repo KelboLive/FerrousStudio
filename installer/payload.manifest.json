@@ -1,0 +1,557 @@
+{
+  "$comment": [
+    "Single source of truth for the Qt shell payload. tools/package-qt.ps1 stages",
+    "what this file lists, tools/check-payload.ps1 audits the staged folder against",
+    "it, tools/check-payload-parity.ps1 compares the remaining derived copies, and",
+    "installer/payload.files.iss (generated) is the installer's compile-time guard.",
+    "Regenerate the include after an edit:",
+    "  pwsh -NoProfile -File tools/update-payload-files.ps1",
+    "Paths are forward-slash, relative to the payload root (the folder that holds",
+    "ferrous_qt.exe). stagedBy names the producer: package-qt (this repo's script),",
+    "windeployqt (Qt runtime/QML), or installer-check (listed for the guard only)."
+  ],
+  "manifestVersion": 1,
+  "product": "Ferrous Studio Qt Preview",
+  "executable": "ferrous_qt.exe",
+  "payloadFolder": "FerrousStudio-Qt",
+  "forbiddenExtensions": [".pdb", ".lib", ".exp", ".ilk"],
+  "forbiddenDirectories": ["verify", "obj", "CMakeFiles", ".rcc"],
+  "ffiCrates": [
+    { "crate": "ferrous-ffi", "dll": "ferrous_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-tiktok-ffi", "dll": "ferrous_tiktok_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-vst3-ffi", "dll": "ferrous_vst3_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-autotune-ffi", "dll": "ferrous_autotune_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-config-ffi", "dll": "ferrous_config_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-obsimport-ffi", "dll": "ferrous_obsimport_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-preflight-ffi", "dll": "ferrous_preflight_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-diagnostics-ffi", "dll": "ferrous_diagnostics_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-migrate-ffi", "dll": "ferrous_migrate_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-filters-ffi", "dll": "ferrous_filters_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-multiview-ffi", "dll": "ferrous_multiview_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-vertical-ffi", "dll": "ferrous_vertical_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-hotkeys-ffi", "dll": "ferrous_hotkeys_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-remote-ffi", "dll": "ferrous_remote_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-remote-dispatch-ffi", "dll": "ferrous_remote_dispatch_ffi.dll", "loadedAtLaunch": true }
+  ],
+  "files": [
+    {
+      "path": "ferrous_qt.exe",
+      "kind": "exe",
+      "stagedBy": "package-qt",
+      "source": "build",
+      "sourceName": "ferrous_qt.exe",
+      "licences": ["GPL-3.0-or-later"],
+      "note": "the Qt shell; the module list of this file is walked for imports"
+    },
+    {
+      "path": "ferrous_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_ffi.dll",
+      "licences": ["GPL-3.0-or-later"],
+      "note": "engine ABI; loaded at launch"
+    },
+    {
+      "path": "ferrous_tiktok_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_tiktok_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_vst3_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_vst3_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_autotune_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_autotune_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_config_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_config_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_obsimport_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_obsimport_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_preflight_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_preflight_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_diagnostics_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_diagnostics_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_migrate_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_migrate_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_filters_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_filters_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_multiview_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_multiview_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_vertical_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_vertical_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_hotkeys_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_hotkeys_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_remote_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_remote_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_remote_dispatch_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_remote_dispatch_ffi.dll",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ffmpeg.exe",
+      "kind": "exe",
+      "stagedBy": "package-qt",
+      "source": "ffmpeg",
+      "licences": ["FFmpeg-GPL", "FFmpeg-SOURCE"],
+      "note": "pinned GPL build; the shell records through this process, it is never linked"
+    },
+    {
+      "path": "ferrous_vcam.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "target",
+      "sourceName": "ferrous_vcam_source.dll",
+      "licences": ["GPL-3.0-or-later"],
+      "installerAction": "regsvr32",
+      "note": "Media Foundation camera source; inert until the installer registers it"
+    },
+    {
+      "path": "ferrous-obs-host.exe",
+      "kind": "exe",
+      "stagedBy": "package-qt",
+      "source": "target",
+      "sourceName": "ferrous-obs-host.exe",
+      "licences": ["GPL-3.0-or-later"],
+      "note": "out-of-process OBS plugin host; ferrous_obs::host_path resolves it beside the shell"
+    },
+    {
+      "path": "WebView2Loader.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "build",
+      "sourceName": "WebView2Loader.dll",
+      "licences": ["WebView2-SDK", "WebView2-NOTICE"],
+      "note": "load-time import of ferrous_qt.exe; the Browser dock needs it"
+    },
+    {
+      "path": "kddockwidgets-qt62.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "kddw-runtime",
+      "licences": ["KDDockWidgets-GPL", "KDDockWidgets-GPL-2.0", "KDDockWidgets-GPL-3.0"],
+      "note": "KDDockWidgets runtime; windeployqt does not know it"
+    },
+    {
+      "path": "web/browser-home.html",
+      "kind": "data",
+      "stagedBy": "package-qt",
+      "source": "uigt",
+      "sourceName": "web/browser-home.html",
+      "note": "Browser dock home page served from https://ferrous.local"
+    },
+    {
+      "path": "vst3-plugins/FerrousTestGain.vst3/Contents/x86_64-win/FerrousTestGain.vst3",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "build",
+      "sourceName": "vst3-plugins/FerrousTestGain.vst3/Contents/x86_64-win/FerrousTestGain.vst3",
+      "licences": ["MIT", "Apache-2.0"],
+      "note": "workspace test effect copied as a real bundle so the VST3 dock scans one offline"
+    },
+    {
+      "path": "com/kdab/dockwidgets/qmldir",
+      "kind": "qml",
+      "stagedBy": "package-qt",
+      "via": "kddw-qml-module",
+      "source": "kddw-qml",
+      "sourceName": "qmldir",
+      "licences": ["KDDockWidgets-GPL"],
+      "note": "KDDW QML module; the build-tree module is copied as a directory"
+    },
+    {
+      "path": "com/kdab/dockwidgets/kddockwidgetsplugin.dll",
+      "kind": "qml",
+      "stagedBy": "package-qt",
+      "via": "kddw-qml-module",
+      "source": "kddw-qml",
+      "sourceName": "kddockwidgetsplugin.dll",
+      "licences": ["KDDockWidgets-GPL"],
+      "note": "QML plugin for the module; optional at runtime because the shell links KDDW"
+    },
+    {
+      "path": "com/kdab/dockwidgets/kddockwidgets.qmltypes",
+      "kind": "qml",
+      "stagedBy": "package-qt",
+      "via": "kddw-qml-module",
+      "source": "kddw-qml",
+      "sourceName": "kddockwidgets.qmltypes",
+      "licences": ["KDDockWidgets-GPL"],
+      "note": "QML type information for the module"
+    },
+
+    {
+      "path": "Qt6Core.dll",
+      "kind": "dll",
+      "stagedBy": "windeployqt",
+      "licences": ["LGPL-3.0-only", "Qt-SOURCE"],
+      "note": "Qt 6 runtime"
+    },
+    {
+      "path": "Qt6Gui.dll",
+      "kind": "dll",
+      "stagedBy": "windeployqt",
+      "licences": ["LGPL-3.0-only", "Qt-SOURCE"]
+    },
+    {
+      "path": "Qt6Qml.dll",
+      "kind": "dll",
+      "stagedBy": "windeployqt",
+      "licences": ["LGPL-3.0-only", "Qt-SOURCE"]
+    },
+    {
+      "path": "Qt6Quick.dll",
+      "kind": "dll",
+      "stagedBy": "windeployqt",
+      "licences": ["LGPL-3.0-only", "Qt-SOURCE"]
+    },
+    {
+      "path": "Qt6QuickControls2.dll",
+      "kind": "dll",
+      "stagedBy": "windeployqt",
+      "licences": ["LGPL-3.0-only", "Qt-SOURCE"]
+    },
+    {
+      "path": "Qt6QuickEffects.dll",
+      "kind": "dll",
+      "stagedBy": "windeployqt",
+      "licences": ["LGPL-3.0-only", "Qt-SOURCE"],
+      "note": "PreviewPanel.qml MultiEffect"
+    },
+    {
+      "path": "Qt6QuickDialogs2.dll",
+      "kind": "dll",
+      "stagedBy": "windeployqt",
+      "licences": ["LGPL-3.0-only", "Qt-SOURCE"],
+      "note": "Settings path browse"
+    },
+    {
+      "path": "Qt6QuickDialogs2QuickImpl.dll",
+      "kind": "dll",
+      "stagedBy": "windeployqt",
+      "licences": ["LGPL-3.0-only", "Qt-SOURCE"]
+    },
+    {
+      "path": "platforms/qwindows.dll",
+      "kind": "dll",
+      "stagedBy": "windeployqt",
+      "licences": ["LGPL-3.0-only", "Qt-SOURCE"],
+      "note": "the app cannot start without the platform plugin"
+    },
+    {
+      "path": "qml/QtQuick/Effects/qmldir",
+      "kind": "qml",
+      "stagedBy": "windeployqt",
+      "licences": ["LGPL-3.0-only", "Qt-SOURCE"]
+    },
+    {
+      "path": "qml/QtQuick/Dialogs/qmldir",
+      "kind": "qml",
+      "stagedBy": "windeployqt",
+      "licences": ["LGPL-3.0-only", "Qt-SOURCE"]
+    },
+
+    {
+      "path": "THIRD-PARTY-NOTICES.md",
+      "kind": "notice",
+      "stagedBy": "package-qt",
+      "source": "repo",
+      "sourceName": "THIRD-PARTY-NOTICES.md",
+      "licences": []
+    },
+    {
+      "path": "LICENSE",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "repo",
+      "sourceName": "LICENSE",
+      "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "licenses/COMPONENTS.md",
+      "kind": "notice",
+      "stagedBy": "package-qt",
+      "source": "installer",
+      "sourceName": "licenses/COMPONENTS.md",
+      "licences": [],
+      "note": "licence index for every bundled component"
+    },
+    {
+      "path": "licenses/Qt-LGPL-3.0.txt",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "license-qt",
+      "licences": ["LGPL-3.0-only"],
+      "note": "written by Copy-QtLicenses"
+    },
+    {
+      "path": "licenses/Qt-GPL-3.0.txt",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "license-qt",
+      "licences": ["GPL-3.0-only"],
+      "note": "written by Copy-QtLicenses; the GPL option for Qt"
+    },
+    {
+      "path": "licenses/Qt-SOURCE.md",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "installer",
+      "sourceName": "licenses/Qt-SOURCE.md",
+      "licences": ["Qt-SOURCE"],
+      "note": "LGPLv3 source offer for the shipped Qt version"
+    },
+    {
+      "path": "licenses/KDDockWidgets-LICENSE.txt",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "license-kddw",
+      "licences": ["KDDockWidgets-GPL"],
+      "note": "written by Copy-KddwLicenses"
+    },
+    {
+      "path": "licenses/KDDockWidgets-LICENSES/GPL-2.0-only.txt",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "license-kddw",
+      "licences": ["KDDockWidgets-GPL-2.0"],
+      "note": "KDDW's pointer LICENSE.txt names these texts; they must ship with it"
+    },
+    {
+      "path": "licenses/KDDockWidgets-LICENSES/GPL-3.0-only.txt",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "license-kddw",
+      "licences": ["KDDockWidgets-GPL-3.0"]
+    },
+    {
+      "path": "licenses/ffmpeg-LICENSE.txt",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "ffmpeg-license",
+      "licences": ["FFmpeg-GPL"],
+      "note": "GPLv3 text for the bundled FFmpeg build"
+    },
+    {
+      "path": "licenses/FFmpeg-SOURCE.txt",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "installer",
+      "sourceName": "licenses/FFmpeg-SOURCE.txt",
+      "licences": ["FFmpeg-SOURCE"],
+      "note": "pinned build, hash and corresponding-source offer"
+    },
+    {
+      "path": "licenses/WebView2-LICENSE.txt",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "installer",
+      "sourceName": "licenses/WebView2-LICENSE.txt",
+      "licences": ["WebView2-SDK"]
+    },
+    {
+      "path": "licenses/WebView2-NOTICE.txt",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "installer",
+      "sourceName": "licenses/WebView2-NOTICE.txt",
+      "licences": ["WebView2-NOTICE"]
+    },
+    {
+      "path": "licenses/MIT.txt",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "repo",
+      "sourceName": "vendor/egui/LICENSE-MIT",
+      "licences": ["MIT"]
+    },
+    {
+      "path": "licenses/Apache-2.0.txt",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "repo",
+      "sourceName": "vendor/egui/LICENSE-APACHE",
+      "licences": ["Apache-2.0"]
+    }
+  ],
+  "licences": [
+    {
+      "id": "GPL-3.0-or-later",
+      "file": "LICENSE",
+      "component": "Ferrous Studio (Qt shell and FFI DLLs)",
+      "spdx": "GPL-3.0-or-later"
+    },
+    {
+      "id": "LGPL-3.0-only",
+      "file": "licenses/Qt-LGPL-3.0.txt",
+      "component": "Qt 6 (dynamic, app-local)",
+      "spdx": "LGPL-3.0-only"
+    },
+    {
+      "id": "GPL-3.0-only",
+      "file": "licenses/Qt-GPL-3.0.txt",
+      "component": "Qt 6 GPL option",
+      "spdx": "GPL-3.0-only"
+    },
+    {
+      "id": "Qt-SOURCE",
+      "file": "licenses/Qt-SOURCE.md",
+      "component": "Qt 6 corresponding source offer"
+    },
+    {
+      "id": "KDDockWidgets-GPL",
+      "file": "licenses/KDDockWidgets-LICENSE.txt",
+      "component": "KDDockWidgets",
+      "spdx": "GPL-2.0-or-later OR GPL-3.0-only"
+    },
+    {
+      "id": "KDDockWidgets-GPL-2.0",
+      "file": "licenses/KDDockWidgets-LICENSES/GPL-2.0-only.txt",
+      "component": "KDDockWidgets (GPLv2 text)",
+      "spdx": "GPL-2.0-only"
+    },
+    {
+      "id": "KDDockWidgets-GPL-3.0",
+      "file": "licenses/KDDockWidgets-LICENSES/GPL-3.0-only.txt",
+      "component": "KDDockWidgets (GPLv3 text)",
+      "spdx": "GPL-3.0-only"
+    },
+    {
+      "id": "FFmpeg-GPL",
+      "file": "licenses/ffmpeg-LICENSE.txt",
+      "component": "FFmpeg (bundled ffmpeg.exe)",
+      "spdx": "GPL-3.0-only"
+    },
+    {
+      "id": "FFmpeg-SOURCE",
+      "file": "licenses/FFmpeg-SOURCE.txt",
+      "component": "FFmpeg corresponding source offer"
+    },
+    {
+      "id": "WebView2-SDK",
+      "file": "licenses/WebView2-LICENSE.txt",
+      "component": "Microsoft WebView2 SDK (WebView2Loader.dll)",
+      "spdx": "BSD-3-Clause"
+    },
+    {
+      "id": "WebView2-NOTICE",
+      "file": "licenses/WebView2-NOTICE.txt",
+      "component": "Microsoft WebView2 SDK third-party notice"
+    },
+    {
+      "id": "MIT",
+      "file": "licenses/MIT.txt",
+      "component": "vst3-test-gain (and other MIT-licensed Rust crates)",
+      "spdx": "MIT"
+    },
+    {
+      "id": "Apache-2.0",
+      "file": "licenses/Apache-2.0.txt",
+      "component": "vst3-test-gain (and other Apache-2.0 Rust crates)",
+      "spdx": "Apache-2.0"
+    }
+  ],
+  "allowedDllRules": [
+    {
+      "pattern": "^Qt6[A-Za-z0-9_]*\\.dll$",
+      "reason": "Qt 6 runtime, deployed by windeployqt"
+    },
+    {
+      "pattern": "^(platforms|styles|imageformats|iconengines|tls|networkinformation|generic|egldeviceintegrations|multimedia|audio|bearer|canbus|designer|geometryloaders|position|printsupport|qmltooling|renderers|sceneparsers|texttospeech|webview|assetimporters)/[^/]+\\.dll$",
+      "reason": "Qt 6 plugin, deployed by windeployqt"
+    },
+    {
+      "pattern": "^qml/.+\\.dll$",
+      "reason": "QML module plugin, deployed by windeployqt"
+    },
+    {
+      "pattern": "^(opengl32sw|d3dcompiler_47|dxcompiler|dxil)\\.dll$",
+      "reason": "Qt RHI software fallback / D3D compiler, deployed by windeployqt"
+    },
+    {
+      "pattern": "^(vcruntime140|vcruntime140_1|msvcp140|msvcp140_1|msvcp140_2|concrt140|vccorlib140)\\.dll$",
+      "reason": "MSVC runtime, only when windeployqt is run with the compiler runtime enabled"
+    }
+  ],
+  "forbiddenQtModules": {
+    "dllPattern": "^Qt6(Charts|Quick3D|Graphs|VirtualKeyboard|QuickTimeline|Lottie)[^/]*\\.dll$",
+    "qmlPattern": "^qml/(QtCharts|QtQuick3D|QtGraphs|QtLottie)/|^qml/QtQuick/(VirtualKeyboard|Timeline)/",
+    "reason": "GPL-only Qt modules; the shell ships under LGPLv3 and must not stage them"
+  }
+}
