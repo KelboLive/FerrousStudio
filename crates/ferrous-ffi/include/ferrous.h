@@ -766,6 +766,9 @@ FerrousCode ferrous_engine_status_json(struct FerrousEngine *handle, char **out)
  * does not carry (GPU time, GPU wait/stalls, lagged frames, worst frame time), the full pipeline
  * counters with the frame count they cover, and per-destination stream state.
  *
+ * `"gpu_timestamps"` is the collection flag (see [`ferrous_engine_set_gpu_timestamps`]) and
+ * `"gpu_ms"` is null while collection is off or no frame has reported a reading yet.
+ *
  * Work counters accumulate since the engine started; divide a counter by `frames` for a
  * per-frame figure. Gauges (`vram_bytes`, `encoder_sessions`, `compose_width`, ...) describe the
  * moment of the call. Polling is cheap and never blocks the render thread: a `try_lock` miss
@@ -790,6 +793,37 @@ FerrousCode ferrous_engine_stats_json(struct FerrousEngine *handle, char **out);
  * `handle` must be live.
  */
 FerrousCode ferrous_engine_set_system_monitor(struct FerrousEngine *handle, uint8_t active);
+
+/**
+ * Turns GPU pass timestamp collection on or off (P1-4).
+ *
+ * Collection starts off, so a composition does no timestamp query resolve/copy/map/read work
+ * unless something reads the GPU time. The Stats/Performance dock should turn it on while it is
+ * visible and off when it closes; while it is on, every compositor adds one resolve/copy/map
+ * (and read) per composed frame. The reading appears in `ferrous_engine_stats_json` as
+ * `"gpu_ms"`; the status block is published once per second, so allow up to about a second (and
+ * a composed frame) before it becomes non-null. On an adapter without timestamp-query support
+ * the flag is still remembered and reported, but `"gpu_ms"` stays null. `"gpu_timestamps"` in
+ * the same JSON is the authoritative flag.
+ *
+ * Cheap and non-blocking: it uses `try_lock` and reports `FERROUS_E_BUSY` while a synchronous
+ * command owns the engine, so calling it every UI frame is safe.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_engine_set_gpu_timestamps(struct FerrousEngine *handle, uint8_t active);
+
+/**
+ * Returns 1 while GPU pass timestamps are being collected, 0 while they are off, or a negative
+ * `FERROUS_E_*` code for a null/busy/failed handle.
+ *
+ * Mirrors [`ferrous_engine_set_gpu_timestamps`]: cheap, non-blocking and safe on the GUI thread.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+int32_t ferrous_engine_gpu_timestamps(struct FerrousEngine *handle);
 
 /**
  * Returns the most recent error recorded on this handle as a Rust-owned UTF-8 string.

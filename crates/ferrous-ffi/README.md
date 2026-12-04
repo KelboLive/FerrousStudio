@@ -507,6 +507,26 @@ from the 1-4 Hz JSON and keeps its own copy of the controls it set.
 `ferrous_audio_devices_json` is unchanged: it still returns `{"outputs":[...],"inputs":[...]}`;
 `set_device` matches those labels exactly, as the engine does at startup.
 
+## GPU timestamps (Stats/Performance)
+
+GPU pass timestamps are opt-in. The engine starts with collection off (unless `FERROUS_GPU_STATS=1`
+or `FERROUS_PERF_LOG=1` was set at process start), so a composition does no timestamp query work.
+The Stats/Performance dock should enable collection while it is visible and disable it when it
+closes:
+
+| Call | Result |
+|---|---|
+| `ferrous_engine_set_gpu_timestamps(handle, active)` | `FERROUS_OK`; `active` is 0/1 |
+| `ferrous_engine_gpu_timestamps(handle)` | 1 on, 0 off, or a negative `FERROUS_E_*` |
+
+Both mirror `ferrous_engine_set_system_monitor`: they use `try_lock`, report `FERROUS_E_BUSY` while
+a synchronous command owns the engine, and are safe to call every UI frame. While collection is on,
+each compositor adds **one resolve/copy/map (and read) per composed frame**; off costs nothing.
+`ferrous_engine_stats_json` reports `"gpu_timestamps": bool` (so "off" is distinguishable from "no
+data yet") and `"gpu_ms"` (null while off, before the first reading, or on an adapter without
+timestamp-query support). The status block is published once per second, so after enabling allow up
+to about a second and a composed frame for `gpu_ms` to become non-null.
+
 ## Events
 
 `ferrous_engine_poll_event` drains `Engine::drain_events()` into a bounded queue inside the
@@ -612,10 +632,11 @@ Implemented against the real `ferrous_engine::Engine`:
   "attempt N/5";
 - `ferrous_engine_settings_json`, `ferrous_engine_collection_json`,
   `ferrous_engine_scene_count`, `ferrous_engine_status_json` (includes `state`/`ready`),
-  `ferrous_engine_stats_json` (the Stats/Performance dock: GPU time/wait/stalls, lagged frames,
-  worst frame time, the frame count, per-destination stream state and the full pipeline counters —
-  divide a work counter by `frames` for a per-frame figure; a `try_lock` miss reports
-  `"state":"busy"` with zeroed counters instead of waiting), `ferrous_engine_renderer`;
+  `ferrous_engine_stats_json` (the Stats/Performance dock: GPU time/wait/stalls, the
+  `gpu_timestamps` collection flag, lagged frames, worst frame time, the frame count,
+  per-destination stream state and the full pipeline counters — divide a work counter by `frames`
+  for a per-frame figure; a `try_lock` miss reports `"state":"busy"` with zeroed counters instead
+  of waiting), `ferrous_engine_renderer`;
 - `ferrous_engine_poll_event` with the real bounded event queue and stable event codes;
 - outputs: recording, streaming, replay, virtual camera and the `ferrous_outputs_get_json`
   snapshot, with the async state machine, completion events and runtime reconciliation described

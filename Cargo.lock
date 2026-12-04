@@ -2212,6 +2212,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-streamservices-ffi"
+version = "1.1.6"
+dependencies = [
+ "ferrous-core",
+ "ferrous-encode",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrous-sysmon"
 version = "1.1.6"
 dependencies = [

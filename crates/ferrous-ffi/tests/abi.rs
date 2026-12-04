@@ -151,6 +151,14 @@ fn null_handles_and_pointers_are_rejected_without_crashing() {
         );
         assert_eq!(ferrous_engine_scene_count(ptr::null_mut()), 0);
         assert_eq!(
+            ferrous_engine_gpu_timestamps(ptr::null_mut()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_engine_set_gpu_timestamps(ptr::null_mut(), 1),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
             ferrous_engine_renderer(ptr::null_mut(), ptr::null_mut()),
             FERROUS_E_INVALID
         );
@@ -1233,6 +1241,10 @@ fn stats_json_reports_pipeline_counters_and_rejects_null_arguments() {
         assert!(json["fps"].is_number(), "fps must be a number");
         assert!(json["frames"].is_number(), "frames must be a number");
         assert!(
+            json["gpu_timestamps"].is_boolean(),
+            "gpu_timestamps must be a flag"
+        );
+        assert!(
             json["destinations"].is_array(),
             "destinations must be a list"
         );
@@ -1255,6 +1267,120 @@ fn stats_json_reports_pipeline_counters_and_rejects_null_arguments() {
                 "pipeline.{key} must be a number, got {}",
                 pipeline[key]
             );
+        }
+    }
+}
+
+/// Reads and parses one `ferrous_engine_stats_json` sample.
+unsafe fn stats_value(handle: *mut FerrousEngine) -> serde_json::Value {
+    let mut stats: *mut c_char = ptr::null_mut();
+    // SAFETY: the handle is live and `stats` is writable.
+    assert_eq!(
+        unsafe { ferrous_engine_stats_json(handle, &mut stats) },
+        FERROUS_OK
+    );
+    // SAFETY: the ABI returned a Rust-owned string, copied and freed by `take_string`.
+    serde_json::from_str(&unsafe { take_string(stats) }).expect("stats JSON parses")
+}
+
+/// Enables a small program preview so the render thread actually composes (and therefore can
+/// report GPU timestamps). Retries a short while for a transient `try_lock` miss.
+unsafe fn enable_test_preview(handle: *mut FerrousEngine) {
+    let config = FerrousPreviewConfig {
+        struct_size: std::mem::size_of::<FerrousPreviewConfig>() as u32,
+        width: 0,
+        height: 0,
+        main: 1,
+        vertical: 0,
+        max_fps: 30,
+        width_px: 320,
+        vertical_width_px: 0,
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: the handle is live and `config` is a valid, initialised struct.
+        let rc = unsafe { ferrous_preview_set_config(handle, &config) };
+        if rc == FERROUS_OK {
+            return;
+        }
+        assert_eq!(rc, FERROUS_E_BUSY, "preview config failed with {rc}");
+        assert!(Instant::now() < deadline, "engine stayed busy");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn gpu_timestamps_toggle_gates_gpu_ms_and_reports_the_flag() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        // Collection is off unless a stats consumer was enabled at process start
+        // (`FERROUS_GPU_STATS`/`FERROUS_PERF_LOG`).
+        let env_started = ["FERROUS_GPU_STATS", "FERROUS_PERF_LOG"]
+            .iter()
+            .any(|name| {
+                std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
+            });
+        assert_eq!(
+            ferrous_engine_gpu_timestamps(handle),
+            i32::from(env_started),
+            "collection follows the startup env flag"
+        );
+
+        // Normalise to off so the rest of the test is deterministic on any machine.
+        assert_eq!(ferrous_engine_set_gpu_timestamps(handle, 0), FERROUS_OK);
+        assert_eq!(ferrous_engine_gpu_timestamps(handle), 0);
+        let stats = stats_value(handle);
+        assert_eq!(stats["gpu_timestamps"], false);
+        assert!(
+            stats["gpu_ms"].is_null(),
+            "collection off must not report a GPU time"
+        );
+
+        // A composition is what produces a timestamp; with no preview/output the render thread
+        // stays idle, so ask for a small program preview first.
+        enable_test_preview(handle);
+        assert_eq!(ferrous_engine_set_gpu_timestamps(handle, 1), FERROUS_OK);
+        assert_eq!(ferrous_engine_gpu_timestamps(handle), 1);
+
+        // The flag is immediate; the reading is published with the 1 Hz status block (and only
+        // after a composed frame). A GPU-less/software compositor never produces one, so the
+        // value is best-effort here: assert the flag, and only sanity-check a value that exists.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_ms = None;
+        while Instant::now() < deadline {
+            let stats = stats_value(handle);
+            assert_eq!(stats["gpu_timestamps"], true);
+            if let Some(ms) = stats["gpu_ms"].as_f64() {
+                saw_ms = Some(ms);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(ms) = saw_ms {
+            assert!(ms >= 0.0, "gpu_ms must not be negative: {ms}");
+        }
+
+        // Turning it off clears the reading again (the status block is published once a second,
+        // so poll for the null rather than reading it immediately).
+        assert_eq!(ferrous_engine_set_gpu_timestamps(handle, 0), FERROUS_OK);
+        assert_eq!(ferrous_engine_gpu_timestamps(handle), 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let stats = stats_value(handle);
+            assert_eq!(stats["gpu_timestamps"], false);
+            if stats["gpu_ms"].is_null() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "gpu_ms was not cleared after collection was turned off"
+            );
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
