@@ -24,6 +24,7 @@ install or build it. The documents here go deeper.
 | [PLUGIN-ISOLATION.md](PLUGIN-ISOLATION.md) | Plugin-host crash recovery and D3D device-loss recovery: milestones, watchdogs, tests and blockers. |
 | [QT-DECISIONS.md](QT-DECISIONS.md) | Phase-1 Qt shell decisions: QML, the Rust FFI, KDDW docking, the shared-texture preview and WebView2. |
 | [QT-UI-INVENTORY.md](QT-UI-INVENTORY.md) | Every dock, widget, theme token and platform feature mapped to QML, with effort and risks. |
+| [A11Y-AUDIT.md](A11Y-AUDIT.md) | Read-only accessibility and DPI audit of the Qt shell: keyboard paths and focus rings, focus order and traps, integer `font.pixelSize`, WCAG contrast ratios for all three themes, `Accessible` coverage, reduced motion, native-child DPI, and the prioritised fix list. |
 | [QT-ENGINE-ABI.md](QT-ENGINE-ABI.md) | The C ABI between the Rust engine and a C++/QML shell: lifecycle, events, preview and threading. |
 | [QT-LICENSING.md](QT-LICENSING.md) | Shipping Qt under LGPLv3 in a GPL-3.0 app: modules, obligations, deployment and a release checklist. |
 | [QT-PACKAGING.md](QT-PACKAGING.md) | Packaging the Qt shell: `windeployqt`, the KDDW QML module, licences and the portable zip. |
