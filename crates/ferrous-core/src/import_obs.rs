@@ -582,6 +582,12 @@ pub fn import_json(text: &str) -> anyhow::Result<(SceneCollection, ImportReport)
                 color: None,
                 show_transition: None,
                 hide_transition: None,
+                // OBS groups stay nested scenes (see the module note in `groups.rs`): an OBS group
+                // can carry rotation, a non-uniform scale, crop, bounds and filters, which a v1
+                // group refuses, and its members' alignment resolves against source sizes this
+                // importer does not have.
+                parent: None,
+                collapsed: false,
             });
             report.items += 1;
         }

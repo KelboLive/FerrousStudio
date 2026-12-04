@@ -110,6 +110,7 @@ fn input_kind(src: &SourceConfig) -> std::borrow::Cow<'static, str> {
         SourceConfig::Text { .. } => "text_gdiplus_v3",
         SourceConfig::Scene { .. } => "scene",
         SourceConfig::Clone { .. } => "source_clone",
+        SourceConfig::Group => "group",
         SourceConfig::Browser { .. } => "browser_source",
         SourceConfig::Plugin { .. } => "ferrous_plugin_source",
         SourceConfig::LinkReceiver { .. } => "teleport-source",

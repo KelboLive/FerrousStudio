@@ -127,6 +127,7 @@ pub fn input_kind(src: &SourceConfig) -> Cow<'static, str> {
         SourceConfig::Text { .. } => "text_gdiplus_v3",
         SourceConfig::Scene { .. } => "scene",
         SourceConfig::Clone { .. } => "source_clone",
+        SourceConfig::Group => "group",
         SourceConfig::Browser { .. } => "browser_source",
         SourceConfig::Plugin { .. } => "ferrous_plugin_source",
         SourceConfig::LinkReceiver { .. } => "teleport-source",
@@ -542,7 +543,7 @@ fn apply_settings(source: &mut SourceConfig, s: &Value) -> Result<(), Fail> {
             return Err((
                 status::INVALID_REQUEST_FIELD,
                 "this input's settings can't be changed remotely".into(),
-            ))
+            ));
         }
     }
     Ok(())

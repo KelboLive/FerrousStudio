@@ -237,8 +237,8 @@ pub fn create_source(
             ferrous_plugins::Instance::new(plugin, settings, ferrous_plugins::Kind::VideoSource)?,
         )),
         // Nested scenes are composed by the engine, not created here.
-        SourceConfig::Scene { .. } | SourceConfig::Clone { .. } => {
-            anyhow::bail!("scene and clone sources are rendered by the engine")
+        SourceConfig::Scene { .. } | SourceConfig::Clone { .. } | SourceConfig::Group => {
+            anyhow::bail!("scene, clone and group items are composed by the engine")
         }
         SourceConfig::Media {
             input,

@@ -687,7 +687,7 @@ impl FerrousApp {
             .filter(|(_, i)| {
                 !matches!(
                     i.source,
-                    SourceConfig::Scene { .. } | SourceConfig::Clone { .. }
+                    SourceConfig::Scene { .. } | SourceConfig::Clone { .. } | SourceConfig::Group
                 )
             })
             .map(|(s, i)| (i.id, format!("{} › {}", s.name, i.name)))
@@ -5214,6 +5214,13 @@ impl FerrousApp {
                             ui.add(egui::DragValue::new(width).range(16..=7680));
                             ui.add(egui::DragValue::new(height).range(16..=4320));
                         });
+                    }
+                    SourceConfig::Group => {
+                        ui.label(
+                            RichText::new("Groups are edited in the Sources list: move items in or out, and this item's transform applies to the whole group.")
+                                .small()
+                                .color(theme::muted()),
+                        );
                     }
                 }
                 ui.separator();

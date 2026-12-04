@@ -3,6 +3,7 @@
 pub mod cpu;
 pub mod filters;
 pub mod frame;
+pub mod groups;
 pub mod import_obs;
 pub mod library;
 pub mod paths;
@@ -12,6 +13,7 @@ pub mod source_id;
 
 pub use cpu::{CpuMode, Topology};
 pub use frame::{nv12_to_bgra, FramePool, SharedFence, SharedFrame, VideoFrame};
+pub use groups::{GroupMap, GroupState, SceneWalk, MAX_GROUP_DEPTH, SCHEMA_VERSION};
 pub use scene::{
     BlendMode, HandleDrag, ItemTransition, ItemTransitionKind, ScaleFilter, Scene, SceneCollection,
     SceneItem, SourceConfig, TextAlign, Transform, Transition, TransitionDirection, TransitionKind,

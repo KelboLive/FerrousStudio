@@ -623,6 +623,11 @@ source_catalog! {
         true, true,
         "composed by the engine; shows another item's picture without capturing it again"
     ),
+    Group { } => (
+        vec![],
+        true, true,
+        "a container; its members have this item as their parent. Position and uniform scale only, and its volume and mute apply to its members"
+    ),
     Browser { url: String::from("https://"), width: 1920u32, height: 1080u32, fps: 30u32, css: String::new() } => (
         vec![
             text("url", "URL"),
@@ -774,11 +779,17 @@ mod tests {
                 kind.default_config["kind"],
                 Value::String(kind.kind.clone())
             );
-            assert!(
-                !kind.fields.is_empty(),
-                "{} has no editable fields",
-                kind.kind
-            );
+            // A kind either has editable fields, or it is composed by the engine and says why it
+            // has none. `group` is the second case: its transform is the transform section and its
+            // members are the Sources tree, so an empty form is correct rather than a missing one.
+            if kind.fields.is_empty() {
+                assert!(kind.engine_owned, "{} has no editable fields", kind.kind);
+                assert!(
+                    kind.note.is_some(),
+                    "{} has no fields and no explanation",
+                    kind.kind
+                );
+            }
         }
     }
 
@@ -843,7 +854,7 @@ mod tests {
             .filter(|k| k.engine_owned)
             .map(|k| k.kind.as_str())
             .collect();
-        assert_eq!(engine_owned, ["scene", "clone"]);
+        assert_eq!(engine_owned, ["scene", "clone", "group"]);
     }
 
     #[test]

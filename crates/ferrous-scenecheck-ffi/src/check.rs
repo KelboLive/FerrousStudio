@@ -498,6 +498,35 @@ pub fn check(c: &Value, o: &Options, cap: usize) -> Report {
             }
         }
     }
+    // Groups: parent links and the v1 restrictions, with the model's own path-named message. Only
+    // looked at when the collection has a group (or a `parent`), so a v1 collection costs one scan.
+    let has_groups = scenes.iter().any(|sc| {
+        sc.get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|i| {
+                    i.get("parent").is_some()
+                        || i.get("source")
+                            .and_then(|s| s.get("kind"))
+                            .and_then(Value::as_str)
+                            == Some("group")
+                })
+            })
+    });
+    if has_groups {
+        // A collection that does not even parse is described by the other findings.
+        if let Ok(typed) = serde_json::from_value::<ferrous_core::SceneCollection>(c.clone()) {
+            if let Err(message) = typed.validate_groups() {
+                s.add(
+                    "group_invalid",
+                    Severity::Error,
+                    "scenes".into(),
+                    message,
+                    None,
+                );
+            }
+        }
+    }
     Report {
         findings: s.findings,
         errors: s.errors,

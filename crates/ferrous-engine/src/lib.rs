@@ -777,6 +777,17 @@ impl AudioBlock {
         }
     }
 
+    /// The block as the channel should hear it with its groups above it: the faders multiply (the
+    /// product stays inside the mixer's 0 to 2 range) and any muted group mutes the member. The
+    /// item itself is not changed, so ungrouping or unmuting the group restores its own settings.
+    fn through_groups(mut self, groups: Option<&(f32, bool)>) -> Self {
+        if let Some(&(volume, muted)) = groups {
+            self.volume = (self.volume * volume).clamp(0.0, 2.0);
+            self.muted |= muted;
+        }
+        self
+    }
+
     /// Writes the block to the channel: fader, mute, balance, tracks, monitoring and sync offset.
     /// Balance is a post-fader pan in `ferrous-audio`, applied before the meters, the monitor sum
     /// and the track sends, so it changes the channel's contribution and never the fader's range.
@@ -894,11 +905,13 @@ fn shown_items_for(
             return;
         }
         seen.push(&sc.name);
-        for item in sc.items.iter().filter(|i| match canvases {
+        // `walk` expands groups in place and skips the members of a hidden group; a scene without
+        // groups iterates its items as before.
+        for (item, _) in sc.walk().filter(|(i, group)| match canvases {
             None => i.visible,
             Some(c) => {
                 (c.main && i.visible)
-                    || (c.vertical && sc.vertical_layout(i, (1, 1), (1, 1)).1)
+                    || (c.vertical && sc.vertical_layout_in(i, group, (1, 1), (1, 1)).1)
                     || (i.visible && may_have_audio(&i.source))
             }
         }) {
@@ -2845,7 +2858,7 @@ impl Control {
                 let (server, key) = match session_keys.get(&d.name) {
                     Some((server, key)) => (server.clone(), key.clone()),
                     None if d.ask_each_time => {
-                        return Err("needs this session's server URL and stream key".to_string())
+                        return Err("needs this session's server URL and stream key".to_string());
                     }
                     None => (d.server.clone(), d.key.clone()),
                 };
@@ -2856,7 +2869,7 @@ impl Control {
                 let (bw, bh) = match (vertical, s.video.vertical) {
                     (true, Some(v)) => v,
                     (true, None) => {
-                        return Err("turn on the vertical canvas in Settings > Video".to_string())
+                        return Err("turn on the vertical canvas in Settings > Video".to_string());
                     }
                     (false, _) => (s.video.base_width, s.video.base_height),
                 };
@@ -6091,10 +6104,18 @@ fn scene_layers<'a>(
     )> = Vec::new();
     let mut ids: Vec<u64> = Vec::new();
     let mut jobs: Vec<FilterJob<'_>> = Vec::new();
-    for item in &scene.items {
+    // Groups expand in place into their members (a scene without one iterates `items` as is).
+    for (item, group) in scene.walk() {
         // Shown or hidden with a transition: still drawn while it plays, with its animated transform.
         let Some(transform) = presence(cache, item) else {
             continue;
+        };
+        // A member sits inside its group(s): position and uniform scale compose exactly, so this is
+        // the same layer as an item placed there by hand. No pass, texture or copy is added.
+        let transform = if group.grouped {
+            group.map.apply(&transform)
+        } else {
+            transform
         };
         // Item layouts are authored on the base canvas. When P0-6 composes below base, move the
         // placement into the smaller space; crop/rotation/opacity/blend stay untouched.
@@ -6301,7 +6322,7 @@ fn compose_vertical<'a>(
     )> = Vec::new();
     let mut ids: Vec<u64> = Vec::new();
     let mut jobs: Vec<FilterJob<'_>> = Vec::new();
-    for item in &scene.items {
+    for (item, group) in scene.walk() {
         let nested = matches!(item.source, SourceConfig::Scene { .. });
         let frame = if let SourceConfig::Scene { name } = &item.source {
             all.scenes
@@ -6327,7 +6348,7 @@ fn compose_vertical<'a>(
         if let Some(c) = cache.get_mut(&item.id) {
             c.size = (f.width, f.height);
         }
-        let (t, visible) = scene.vertical_layout(item, canvas, main);
+        let (t, visible) = scene.vertical_layout_in(item, &group, canvas, main);
         if visible {
             let mut plan = Vec::new();
             if item.video_filters.iter().any(|f| f.enabled) {
@@ -6478,6 +6499,8 @@ fn sync_sources(
             }
         }
     }
+    // What the groups above a member do to its fader and mute (empty when there are no groups).
+    let group_audio = scenes.group_audio();
     let mut wanted: HashMap<u64, &ferrous_core::SceneItem> = HashMap::new();
     for scene in &scenes.scenes {
         for item in &scene.items {
@@ -6525,7 +6548,7 @@ fn sync_sources(
             || item.audio_monitor != 0
             || matches!(
                 config,
-                SourceConfig::Scene { .. } | SourceConfig::Clone { .. }
+                SourceConfig::Scene { .. } | SourceConfig::Clone { .. } | SourceConfig::Group
             );
         let sleeping = if needed {
             entry.idle_since = None;
@@ -6567,9 +6590,9 @@ fn sync_sources(
         }
         if matches!(
             config,
-            SourceConfig::Scene { .. } | SourceConfig::Clone { .. }
+            SourceConfig::Scene { .. } | SourceConfig::Clone { .. } | SourceConfig::Group
         ) {
-            continue; // composed by the engine itself
+            continue; // composed by the engine itself (a group draws nothing of its own)
         }
         // A plugin the background scan hasn't published yet is *pending*, not broken: leave the
         // source alone for a frame (the scan publishes as it loads, so this normally lasts no
@@ -6644,7 +6667,7 @@ fn sync_sources(
             ch.filters.lock().set(&item.audio_filters);
             // Apply the item's audio block only when it changed since the last pass: a channel-only
             // edit then sticks, while a collection reload/import/undo still reaches the channel.
-            let block = AudioBlock::of(item);
+            let block = AudioBlock::of(item).through_groups(group_audio.get(&id));
             if entry.audio_applied != Some(block) {
                 block.apply(ch);
                 entry.audio_applied = Some(block);

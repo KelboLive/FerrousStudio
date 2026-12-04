@@ -1533,6 +1533,26 @@ FerrousCode ferrous_source_move(struct FerrousEngine *handle, uint64_t id, uint3
 FerrousCode ferrous_source_set_visible(struct FerrousEngine *handle, uint64_t id, uint8_t visible);
 
 /**
+ * Moves a source into a group, or out of one.
+ *
+ * `parent_id` is the id of a `{"kind":"group"}` item **in the same scene**, or `0` for top level.
+ * A non-zero `keep_visual` rewrites the item's placement so it stays where it appears on screen
+ * (what a drag in the Sources panel wants: a member dragged out of a moved or scaled group must
+ * not jump); zero keeps the placement as written, which now means "relative to the new group".
+ *
+ * The item keeps its place in the list, which is its draw order inside the group. Refused with
+ * `FERROUS_E_INVALID` and a message through `ferrous_engine_last_error`, changing nothing: an
+ * unknown id, a parent that is not a group of the same scene, an item put inside itself or its own
+ * member, and a chain deeper than 16. An item's vertical placement is dropped (members follow
+ * their group on the vertical canvas). Moving a group moves its members with it by construction
+ * (they follow the group's position in the draw order).
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_source_set_parent(struct FerrousEngine *handle, uint64_t id, uint64_t parent_id, uint8_t keep_visual);
+
+/**
  * Reads a source's current size and last error.
  *
  * `width`/`height` receive the source's native size as last reported by the render thread, or

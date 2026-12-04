@@ -141,6 +141,7 @@ impl Kind {
                 Kind::Obs(type_id.clone(), name.clone())
             }
             SourceConfig::Clone { .. } => return None,
+            SourceConfig::Group => return None,
         })
     }
 }

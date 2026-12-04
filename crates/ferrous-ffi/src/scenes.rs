@@ -73,6 +73,14 @@ struct ItemPatch {
     audio_tracks: Option<i64>,
     audio_monitor: Option<i64>,
     audio_sync_ms: Option<i64>,
+    /// The group this item belongs to: the id of a `{"kind":"group"}` item in the same scene, or
+    /// `0` for top level. Sets membership **only**: the item's placement is kept as written and now
+    /// means "relative to that group", so the picture can jump. To move an item in or out of a
+    /// group without it moving on screen use `ferrous_source_set_parent`. Refused when the parent
+    /// is not a group of the same scene, would put a group inside itself, or is nested too deep.
+    parent: Option<u64>,
+    /// Collapse state of a group row in the Sources panel (not used for drawing).
+    collapsed: Option<bool>,
 }
 
 impl ItemPatch {
@@ -329,6 +337,10 @@ fn build_item(id: u64, patch: ItemPatch, source: SourceConfig) -> Result<SceneIt
         color: None,
         show_transition: None,
         hide_transition: None,
+        // Membership is checked against the target scene by `ferrous_source_add_json` (the whole
+        // collection is validated before an edit is stored), `0` meaning top level.
+        parent: patch.parent.filter(|p| *p != 0),
+        collapsed: patch.collapsed.unwrap_or(false),
     })
 }
 
@@ -769,6 +781,16 @@ pub unsafe extern "C" fn ferrous_source_update_json(
                     .apply(item.transform)
                     .map_err(|message| remember_invalid(handle, message))?;
             }
+            if let Some(collapsed) = patch.collapsed {
+                item.collapsed = collapsed;
+            }
+            if let Some(parent) = patch.parent {
+                // Through the model so the same rules apply as for `ferrous_source_set_parent`
+                // (same scene, no cycle, depth), without re-basing the placement.
+                collection
+                    .set_parent(id, (parent != 0).then_some(parent), false)
+                    .map_err(|message| remember_invalid(handle, message))?;
+            }
             Ok(audio)
         }) {
             Ok(audio) => {
@@ -799,9 +821,14 @@ fn apply_live_audio(handle: &FerrousEngine, id: u64, audio: AudioValues) {
     let Some(channel) = engine.mixer().channel(&format!("source-{id}")) else {
         return;
     };
-    channel.set_volume(audio.volume);
+    // The groups above a member scale and mute it; the item itself keeps its own values.
+    let (group_volume, group_muted) = handle
+        .inner
+        .with_collection(|c| c.group_audio().get(&id).copied())
+        .unwrap_or((1.0, false));
+    channel.set_volume((audio.volume * group_volume).clamp(0.0, 2.0));
     channel.set_balance(audio.balance);
-    channel.set_muted(audio.muted);
+    channel.set_muted(audio.muted || group_muted);
     channel.set_tracks(audio.tracks);
     channel.set_monitor(match audio.monitor {
         1 => ferrous_audio::MonitorMode::MonitorOnly,
@@ -831,12 +858,11 @@ pub unsafe extern "C" fn ferrous_source_remove(handle: *mut FerrousEngine, id: u
             Err(code) => return code,
         };
         match handle.inner.mutate_collection(|collection| {
-            let (scene, item) = locate(collection, id)
+            // A group takes its members (and theirs) with it, as in OBS; everything else removes
+            // just itself. Their vertical placements go too.
+            collection
+                .remove_item(id)
                 .ok_or_else(|| remember_invalid(handle, format!("source id {id} was not found")))?;
-            collection.scenes[scene].items.remove(item);
-            collection.scenes[scene]
-                .vertical
-                .retain(|placement| placement.item_id != id);
             Ok(())
         }) {
             Ok(()) => FERROUS_OK,
@@ -883,6 +909,27 @@ pub unsafe extern "C" fn ferrous_source_move(
                     ),
                 ));
             }
+            if from_scene != target {
+                // A group and its members stay in one scene. A member leaving takes its picture
+                // with it (placement re-based to top level); a group with members cannot go.
+                if !collection.descendants(id).is_empty() {
+                    return Err(remember_invalid(
+                        handle,
+                        format!(
+                            "source id {id} is a group with members; move or remove its members \
+                             first (a group and its members stay in one scene)"
+                        ),
+                    ));
+                }
+                if collection.scenes[from_scene].items[from_item]
+                    .parent
+                    .is_some()
+                {
+                    collection
+                        .set_parent(id, None, true)
+                        .map_err(|message| remember_invalid(handle, message))?;
+                }
+            }
             let item = collection.scenes[from_scene].items.remove(from_item);
             if from_scene != target {
                 collection.scenes[from_scene]
@@ -928,6 +975,47 @@ pub unsafe extern "C" fn ferrous_source_set_visible(
                 .ok_or_else(|| remember_invalid(handle, format!("source id {id} was not found")))?;
             collection.scenes[scene].items[item].visible = visible;
             Ok(())
+        }) {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Moves a source into a group, or out of one.
+///
+/// `parent_id` is the id of a `{"kind":"group"}` item **in the same scene**, or `0` for top level.
+/// A non-zero `keep_visual` rewrites the item's placement so it stays where it appears on screen
+/// (what a drag in the Sources panel wants: a member dragged out of a moved or scaled group must
+/// not jump); zero keeps the placement as written, which now means "relative to the new group".
+///
+/// The item keeps its place in the list, which is its draw order inside the group. Refused with
+/// `FERROUS_E_INVALID` and a message through `ferrous_engine_last_error`, changing nothing: an
+/// unknown id, a parent that is not a group of the same scene, an item put inside itself or its own
+/// member, and a chain deeper than 16. An item's vertical placement is dropped (members follow
+/// their group on the vertical canvas). Moving a group moves its members with it by construction
+/// (they follow the group's position in the draw order).
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_source_set_parent(
+    handle: *mut FerrousEngine,
+    id: u64,
+    parent_id: u64,
+    keep_visual: u8,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        match handle.inner.mutate_collection(|collection| {
+            collection
+                .set_parent(id, (parent_id != 0).then_some(parent_id), keep_visual != 0)
+                .map_err(|message| remember_invalid(handle, message))
         }) {
             Ok(()) => FERROUS_OK,
             Err(code) => code,

@@ -1518,6 +1518,9 @@ fn the_known_kinds_are_exactly_the_core_source_kinds() {
             SourceConfig::Text { .. } => "text",
             SourceConfig::Scene { .. } => "scene",
             SourceConfig::Clone { .. } => "clone",
+            // Not a template kind: a template carries no groups in v1 (member `parent` ids would
+            // need remapping), so `Group` is deliberately absent from `KNOWN_KINDS` and `samples`.
+            SourceConfig::Group => "group",
             SourceConfig::Browser { .. } => "browser",
             SourceConfig::LinkReceiver { .. } => "link_receiver",
             SourceConfig::Plugin { .. } => "plugin",
