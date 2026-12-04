@@ -12,6 +12,7 @@ mod health;
 pub mod matte;
 mod shared;
 pub mod transitions;
+mod usage;
 
 use ferrous_core::{Transform, VideoFrame};
 use rayon::prelude::*;
@@ -19,15 +20,16 @@ use rayon::prelude::*;
 pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
 pub use gpu::{
-    prune_retired_shared_rings, retired_shared_rings, share_window_device, DeviceTeardown,
-    EncoderAttachment, EncoderGroupKey, EncoderGroupOptions, EncoderSlotFormat, GpuCompositor,
-    PipelineCounters, RetiredRingInfo,
+    prune_retired_shared_rings, rebuild_experiments, retired_shared_rings, share_window_device,
+    DeviceTeardown, EncoderAttachment, EncoderGroupKey, EncoderGroupOptions, EncoderSlotFormat,
+    GpuCompositor, PipelineCounters, RetiredRingInfo,
 };
 pub use health::{
     classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
     LossGuard, LossKind, LossReport, RebuildPlan, RebuildPolicy,
 };
 pub use shared::{SharedPreview, SharedPreviewFormat, SharedPreviewLifetime};
+pub use usage::{process_usage, ProcessUsage};
 pub use wgpu;
 
 pub struct Composed {

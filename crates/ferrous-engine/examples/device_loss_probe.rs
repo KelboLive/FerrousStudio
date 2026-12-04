@@ -34,6 +34,12 @@
 //! and `retired_rings` lists the shared-preview rings still kept after the last rebuild (a ring that is
 //! still there with `users` above 0 is a lease nobody released). Windows only.
 //!
+//! Each rebuild also prints `GPU rebuild resources, <phase>: ...` lines (handles, threads, dedicated
+//! VRAM before the teardown poll, after it, after the old compositors are dropped, after the rings are
+//! pruned and after the new ones exist), so a leak shows which phase keeps it. `FERROUS_REBUILD_EXPERIMENT=
+//! shared-instance` reuses one wgpu instance for every rebuild; `WGPU_DEBUG=0 WGPU_VALIDATION=0` run
+//! without the D3D12 debug layer: run the probe both ways to tell a layer cost from a real leak.
+//!
 //! Exit codes: 0 pass, 2 a cycle did not complete in time, 3 the epoch skipped or repeated, 4 the ring
 //! generation did not advance, 5 frames stopped, 6 engine left lost/recovering or fell back to the CPU,
 //! 7 event counts are wrong, 8 the hook is not configured, 9 handles or VRAM grew past 2 %.
@@ -62,6 +68,7 @@ fn announce(label: &str, secs: u64, engine: &ferrous_engine::Engine) {
 #[derive(Clone, Copy, Debug)]
 struct Usage {
     handles: u32,
+    threads: u32,
     vram_bytes: u64,
 }
 
@@ -71,52 +78,12 @@ impl Usage {
     }
 }
 
-#[cfg(windows)]
 fn sample() -> Option<Usage> {
-    use windows::core::Interface;
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-
-    let mut vram_bytes = 0u64;
-    {
-        // SAFETY: plain DXGI queries on objects created and dropped here.
-        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
-        let mut index = 0;
-        while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
-            index += 1;
-            let hardware = unsafe { adapter.GetDesc1() }
-                .map(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-                .unwrap_or(false);
-            if !hardware {
-                continue;
-            }
-            let Ok(adapter) = adapter.cast::<IDXGIAdapter3>() else {
-                continue;
-            };
-            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            if unsafe {
-                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
-            }
-            .is_ok()
-            {
-                vram_bytes += info.CurrentUsage;
-            }
-        }
-    }
-    let mut handles = 0u32;
-    unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut handles) }.ok()?;
-    Some(Usage {
-        handles,
-        vram_bytes,
+    ferrous_render::process_usage().map(|u| Usage {
+        handles: u.handles,
+        threads: u.threads,
+        vram_bytes: u.vram_bytes,
     })
-}
-
-#[cfg(not(windows))]
-fn sample() -> Option<Usage> {
-    None
 }
 
 /// Largest allowed growth over the baseline, as a fraction (the acceptance is 2 %).
@@ -172,6 +139,10 @@ fn main() {
     if std::env::var_os("FERROUS_REBUILD_STORM").is_none() {
         std::env::set_var("FERROUS_REBUILD_STORM", "1,3");
     }
+    // Each rebuild prints its handles/threads/VRAM per phase on stderr (`GPU rebuild resources, ...`).
+    if std::env::var_os("FERROUS_REBUILD_TRACE").is_none() {
+        std::env::set_var("FERROUS_REBUILD_TRACE", "1");
+    }
 
     // The first DXGI/handle query loads its libraries; do that before the baseline is read.
     let _ = sample();
@@ -205,8 +176,9 @@ fn main() {
     let baseline = sample();
     if let Some(b) = baseline {
         println!(
-            "PROBE-RESOURCES baseline: handles={} vram={:.1} MB",
+            "PROBE-RESOURCES baseline: handles={} threads={} vram={:.1} MB",
             b.handles,
+            b.threads,
             b.mb()
         );
     } else {
@@ -340,10 +312,12 @@ fn main() {
     let rings = ferrous_render::retired_shared_rings();
     if let (Some(b), Some(a)) = (baseline, after) {
         println!(
-            "PROBE-RESOURCES after: handles={} ({:+}, {:+.2} %) vram={:.1} MB ({:+.1} MB, {:+.2} %); limit {:.0} %; retired_rings={:?}",
+            "PROBE-RESOURCES after: handles={} ({:+}, {:+.2} %) threads={} ({:+}) vram={:.1} MB ({:+.1} MB, {:+.2} %); limit {:.0} %; retired_rings={:?}",
             a.handles,
             i64::from(a.handles) - i64::from(b.handles),
             pct(f64::from(a.handles), f64::from(b.handles)),
+            a.threads,
+            i64::from(a.threads) - i64::from(b.threads),
             a.mb(),
             a.mb() - b.mb(),
             pct(a.vram_bytes as f64, b.vram_bytes as f64),

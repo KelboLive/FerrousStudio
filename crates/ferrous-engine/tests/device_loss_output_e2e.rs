@@ -453,7 +453,8 @@ fn ten_forced_losses_while_recording_leave_playable_segments() {
     record_through_losses(true, env_u32("E2E_CYCLES", 10), env_u32("E2E_EVERY", 180));
 }
 
-/// The replay buffer after a rebuild: it restarts from a clean ring and Save returns a playable clip.
+/// The replay buffer after a rebuild: it restarts from a clean ring, a Save pressed while it restarts is
+/// QUEUED (not refused) and written from the restarted ring, and a Save after the restart works too.
 #[cfg(windows)]
 #[test]
 fn replay_saves_a_valid_clip_after_a_device_loss() {
@@ -480,35 +481,47 @@ fn replay_saves_a_valid_clip_after_a_device_loss() {
         return;
     }
     let mut events = Vec::new();
-    // Save is refused while the buffer restarts; note whether the window was observed.
-    let mut refused_while_restarting = false;
     let deadline = Instant::now() + Duration::from_secs(40);
     while engine.status().gpu_resets < 1 {
         assert!(Instant::now() < deadline, "the loss never happened");
         std::thread::sleep(Duration::from_millis(40));
     }
-    let rebuilt_at = Instant::now();
     let restarted = engine.status().gpu_outputs_restarted;
-    while Instant::now() < rebuilt_at + Duration::from_secs(5) {
-        if let Err(e) = engine.save_replay() {
-            refused_while_restarting |= format!("{e:#}").contains("restarting");
-        }
-        events.extend(engine.drain_events());
-        std::thread::sleep(Duration::from_millis(100));
-        if events
-            .iter()
-            .any(|e| matches!(e, EngineEvent::Info(m) if m.contains("Replay buffer restarted")))
-        {
+    // The contract: a Save pressed while the buffer is reconnecting is accepted and queued, never
+    // refused. It returns the clip's path and a completion at once; the clip is written from the
+    // restarted ring after it has filled for a moment.
+    let window = Instant::now() + Duration::from_secs(10);
+    let mut queued = None;
+    while Instant::now() < window {
+        if engine.status().replay.reconnecting {
+            queued = Some(
+                engine
+                    .save_replay_with_completion()
+                    .expect("a Save while the replay buffer restarts is queued, not refused"),
+            );
             break;
         }
+        std::thread::sleep(Duration::from_millis(5));
     }
     println!(
-        "replay: outputs restarted by the rebuild: {restarted}; Save refused while restarting: {refused_while_restarting}"
+        "replay: outputs restarted by the rebuild: {restarted}; Save queued during the restart: {}",
+        queued.is_some()
     );
-    // The new ring fills; saving it must give a playable clip from the rebuild onward.
-    std::thread::sleep(Duration::from_secs(5));
-    let path = engine.save_replay().expect("save after the rebuild");
-    wait_saved(&engine, "Replay saved", &mut events);
+    // Whether the restart window was caught or was too short to catch, the clip must be valid.
+    let (path, done) = match queued {
+        Some(q) => q,
+        None => {
+            std::thread::sleep(Duration::from_secs(5));
+            engine
+                .save_replay_with_completion()
+                .expect("save after the rebuild")
+        }
+    };
+    let finished = done
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the queued save completes");
+    finished.expect("the queued save succeeds");
+    events.extend(engine.drain_events());
     let (frames, duration) = frames_and_duration(&path);
     println!(
         "replay clip {}: {frames} frames, {duration:.2} s",
@@ -516,6 +529,23 @@ fn replay_saves_a_valid_clip_after_a_device_loss() {
     );
     assert!(frames > 0, "the clip has no video");
     assert!(duration > 0.3, "the clip is {duration:.2} s");
+
+    // A second Save, once the new ring has been running, works the usual way.
+    std::thread::sleep(Duration::from_secs(4));
+    let (path2, done2) = engine
+        .save_replay_with_completion()
+        .expect("save after the restart");
+    done2
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the second save completes")
+        .expect("the second save succeeds");
+    let (frames2, duration2) = frames_and_duration(&path2);
+    println!(
+        "replay clip {}: {frames2} frames, {duration2:.2} s",
+        path2.display()
+    );
+    assert!(frames2 > 0 && duration2 > 0.3);
+    events.extend(engine.drain_events());
     let _ = engine.stop_replay();
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
@@ -523,7 +553,7 @@ fn replay_saves_a_valid_clip_after_a_device_loss() {
 
 /// The contract the stream path relies on, which needs no ingest: a rebuild fails an in-process
 /// encoder output as a `device` failure that M3 treats as recoverable, and the restart's keyframe request
-/// reaches the encoder control. (What a live RTMP/SRT ingest would add: seeing the reconnect and that the
+/// reaches the new output's encoder control. (What a live RTMP/SRT ingest would add: seeing the reconnect and that the
 /// first video packet after it is an IDR; this harness has no ingest to stand in.)
 #[test]
 fn a_rebuild_failure_is_a_recoverable_device_failure_and_restarts_with_an_idr() {
@@ -568,6 +598,7 @@ fn a_rebuild_failure_is_a_recoverable_device_failure_and_restarts_with_an_idr() 
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
     let (tx, rx) = crossbeam_channel::unbounded();
+    let restart_cfg = cfg.clone();
     let (out, _sink) = ferrous_output::Output::start_encoded_with_keyframe(
         cfg,
         vec![rx],
@@ -596,16 +627,54 @@ fn a_rebuild_failure_is_a_recoverable_device_failure_and_restarts_with_an_idr() 
     );
     assert!(failure.message.starts_with("GPU device rebuilt"));
 
-    // The restart (`restart` in the engine) asks the new output for an IDR before its first packet.
+    // The contract for the dead output: it is stopped, so the request is refused and nothing is
+    // forwarded (its session died with the device; an intent is not queued for a session that cannot
+    // come back).
     assert_eq!(
         out.request_keyframe(),
-        ferrous_output::KeyframeOutcome::Requested
+        ferrous_output::KeyframeOutcome::NotRunning
     );
     assert_eq!(
         hits.load(Ordering::Relaxed),
-        1,
-        "the encoder control was called"
+        0,
+        "a stopped output forwards nothing to the old session"
     );
     let _ = out.stop();
+
+    // The restart (M3) starts a new output on the new compositor's session and forces its IDR through
+    // the engine's helper: that is what makes a rebuild always open on an IDR.
+    let restarted_hits = Arc::new(AtomicUsize::new(0));
+    let r = restarted_hits.clone();
+    let (restarted_tx, restarted_rx) = crossbeam_channel::unbounded();
+    let (restarted, _restarted_sink) = ferrous_output::Output::start_encoded_with_keyframe(
+        ferrous_output::OutputConfig {
+            target: ferrous_output::Target::File {
+                path: dir.join("contract-restarted.mkv"),
+                format: RecordingFormat::Mkv,
+            },
+            ..restart_cfg
+        },
+        vec![restarted_rx],
+        "h264",
+        Some(Arc::new(move || {
+            r.fetch_add(1, Ordering::Relaxed);
+        })),
+    )
+    .expect("the restarted encoded output starts");
+    for _ in 0..8 {
+        let _ = restarted_tx.send(Arc::new(vec![0f32; 480 * 2]));
+    }
+    assert!(restarted.is_running());
+    assert_eq!(
+        ferrous_engine::force_restart_idr(&restarted),
+        ferrous_output::KeyframeOutcome::Requested,
+        "a restarted zero-copy output is asked for an IDR"
+    );
+    assert_eq!(
+        restarted_hits.load(Ordering::Relaxed),
+        1,
+        "the new session's encoder control was called exactly once"
+    );
+    let _ = restarted.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }

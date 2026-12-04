@@ -367,3 +367,39 @@ handle count and its dedicated VRAM (DXGI `QueryVideoMemoryInfo`, local segment)
 code 9 unless both are within 2 % of the baseline, printing both sets of numbers and the retired rings
 still kept. Run it as `PROBE_HOLD_SECS=0 PROBE_CYCLES=10 FERROUS_FORCE_DEVICE_LOSS=60,90` and as
 `PROBE_HOLD_SECS=3 PROBE_CYCLES=10 FERROUS_FORCE_DEVICE_LOSS=60,400`.
+
+### 12.1 Round 2: the device-level leak that remained, the IDR contract and the queued replay save
+
+The first fix freed the ring (`retired_rings=[]`), but 11 rebuilds still grew dedicated VRAM
+198.4 -> 356.4 MB (~14 MB each) and handles 672 -> 1132. That is device-level, and it is not yet
+explained, so this round adds the instrumentation rather than another guess:
+
+- Each rebuild prints `GPU rebuild resources, <phase>: handles=.. threads=.. vram=.. MB (phase +h handles,
+  +t threads, +v MB)` for: before the teardown poll, after it, after the old compositors are dropped,
+  after the retired rings are pruned and after the new compositors exist, then a whole-rebuild line (the
+  log always; stderr when `FERROUS_REBUILD_TRACE` is set, which the probe sets). A phase whose delta is
+  not close to zero or negative is where the memory stays; "after new compositors created" growing from
+  one rebuild to the next is a leak in what `Renderer::new` creates.
+- `FERROUS_REBUILD_EXPERIMENT=shared-instance` creates every compositor from one process-wide wgpu
+  `Instance` (a new `Instance` per rebuild loads the DXGI factory, the debug layer and the shader
+  compiler). It is off by default; run the probe both ways.
+- `WGPU_DEBUG=0 WGPU_VALIDATION=0` run the probe without the D3D12 debug layer. The loss hook only exists
+  in debug builds, so a leak that disappears here is the layer's bookkeeping, not ours.
+- `teardown_after_loss` already runs `destroy()` and two polls on the old device (a lost device is
+  released by the poll, not by `destroy()`); its `poll_result` is in the `GPU rebuild retire:` line.
+- The probe reads handles, threads and VRAM itself (`ferrous_render::process_usage`) and keeps its 2 %
+  gate.
+
+**`request_keyframe` on a stopped output.** The contract is unchanged and tested: a stopped or failed
+output returns `NotRunning` and forwards nothing (its encoder session died with the device; an intent
+cannot be queued for a session that will not return). A restart never asks the dead output: it starts a
+*new* output on the new compositor's session and asks that one (`force_restart_idr`, used by the record,
+stream, extra-stream and replay restarts), which forwards `FORCEIDR` to the session so a restart that
+joins a session mid-GOP still opens on an IDR. The e2e test now checks both halves.
+
+**Save during a replay restart is queued.** `Control::save_replay_with_completion` while the replay
+buffer is restarting returns at once with the clip's path and a completion, and emits an Info event. The
+supervisor runs the save when the restarted ring has filled for `QUEUED_SAVE_SETTLE` (3 s, so the first
+segment exists), or cancels it ("the replay buffer could not be restarted" / "was stopped") with an Error
+event and an `Err` on the completion. One save can be queued at a time; a second press is refused with a
+clear message.

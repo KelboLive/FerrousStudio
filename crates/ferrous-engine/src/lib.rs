@@ -972,6 +972,134 @@ struct Outputs {
     record_retry: Option<OutputRecovery>,
     replay_retry: Option<OutputRecovery>,
     replay_vertical_retry: Option<OutputRecovery>,
+    /// A Save pressed while the replay buffer restarts (after a rebuild or an error): it runs once the
+    /// restarted ring has been filling for [`QUEUED_SAVE_SETTLE`].
+    replay_queued_save: Option<QueuedReplaySave>,
+}
+
+/// How long a restarted replay ring fills before a queued Save runs: long enough for the first
+/// segment to be finished, so the clip is the picture since the restart and not an empty ring.
+const QUEUED_SAVE_SETTLE: Duration = Duration::from_millis(1500 * REPLAY_SEGMENT_SECS as u64);
+
+/// A Save the user asked for while the replay buffer was restarting. The path and the completion were
+/// handed back at once; the clip is written when the new ring exists (`take_due_replay_save`).
+struct QueuedReplaySave {
+    /// Set when the restarted ring first exists: the save runs after it has filled for a moment.
+    not_before: Option<Instant>,
+    /// Writes the clip(s) from the restarted ring (and the vertical ring, when there is one).
+    run: Box<dyn FnOnce(PathBuf, Option<PathBuf>) + Send>,
+    /// Reports that the save will never run (the buffer was stopped or could not come back).
+    cancel: Box<dyn FnOnce(String) + Send>,
+}
+
+/// What the supervisor does with a queued Save on this pass.
+enum QueuedSaveStep {
+    Wait,
+    Run(QueuedReplaySave, PathBuf, Option<PathBuf>),
+    Cancel(QueuedReplaySave),
+}
+
+/// Decides, under the outputs lock, whether the queued Save runs, waits or is given up.
+fn take_due_replay_save(o: &mut Outputs, now: Instant) -> QueuedSaveStep {
+    if o.replay_queued_save.is_none() {
+        return QueuedSaveStep::Wait;
+    }
+    let Some((_, dir)) = o.replay.as_ref() else {
+        // No ring: wait while a restart is pending; give up when none is.
+        if o.replay_retry.is_none() {
+            if let Some(queued) = o.replay_queued_save.take() {
+                return QueuedSaveStep::Cancel(queued);
+            }
+        }
+        return QueuedSaveStep::Wait;
+    };
+    let dir = dir.clone();
+    if o.replay_vertical_retry.is_some() {
+        return QueuedSaveStep::Wait;
+    }
+    let vdir = o.replay_vertical.as_ref().map(|(_, d)| d.clone());
+    let Some(queued) = o.replay_queued_save.as_mut() else {
+        return QueuedSaveStep::Wait;
+    };
+    match queued.not_before {
+        None => {
+            queued.not_before = Some(now + QUEUED_SAVE_SETTLE);
+            QueuedSaveStep::Wait
+        }
+        Some(due) if now < due => QueuedSaveStep::Wait,
+        Some(_) => match o.replay_queued_save.take() {
+            Some(queued) => QueuedSaveStep::Run(queued, dir, vdir),
+            None => QueuedSaveStep::Wait,
+        },
+    }
+}
+
+/// Everything a replay save needs besides the ring directories, so it can run now or later.
+struct ReplaySaveJob {
+    ffmpeg: PathBuf,
+    secs: u32,
+    fmt: ferrous_core::RecordingFormat,
+    events: Sender<EngineEvent>,
+    path: PathBuf,
+    vertical_path: PathBuf,
+    result: Sender<anyhow::Result<()>>,
+}
+
+/// Writes the clip from `dir` (and the vertical clip from `vdir`) in the background; the result goes
+/// to the job's completion once both are done.
+fn spawn_replay_save(job: ReplaySaveJob, dir: PathBuf, vdir: Option<PathBuf>) {
+    let ReplaySaveJob {
+        ffmpeg,
+        secs,
+        fmt,
+        events,
+        path,
+        vertical_path,
+        result,
+    } = job;
+    let finaliser = Arc::new(Finaliser::new(result, 1 + usize::from(vdir.is_some())));
+    if let Some(vdir) = vdir {
+        let (ffmpeg, events, finaliser) = (ffmpeg.clone(), events.clone(), finaliser.clone());
+        thread::spawn(move || {
+            let result = ferrous_output::save_replay(
+                &ffmpeg,
+                &vdir,
+                secs,
+                REPLAY_SEGMENT_SECS,
+                &vertical_path,
+                fmt,
+            );
+            match &result {
+                Ok(()) => {
+                    let _ = events.try_send(EngineEvent::Info(format!(
+                        "Vertical clip saved: {}",
+                        vertical_path.display()
+                    )));
+                }
+                Err(e) => {
+                    let _ =
+                        events.try_send(EngineEvent::Error(format!("Vertical clip failed: {e}")));
+                }
+            }
+            finaliser.finish(result);
+        });
+    }
+    thread::spawn(move || {
+        let result =
+            ferrous_output::save_replay(&ffmpeg, &dir, secs, REPLAY_SEGMENT_SECS, &path, fmt);
+        match &result {
+            Ok(()) => {
+                let _ = events.try_send(EngineEvent::Info(format!(
+                    "Replay saved: {}",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                let _ = events.try_send(EngineEvent::Error(format!("Replay save failed: {e}")));
+            }
+        }
+        finaliser.finish(result);
+    });
 }
 
 /// The outputs fed by the program picture: record, stream, replay and the non-vertical extra
@@ -2639,15 +2767,22 @@ impl Control {
     /// segment file is closed and its directory removed.
     pub fn stop_replay(&self) -> StopCompletion {
         self.shared.release_encoder_leases(EncoderKind::Replay);
-        let (vertical, main) = {
+        let (vertical, main, queued) = {
             let mut o = self.shared.outputs.lock();
             // A stop during a recovery gap cancels the pending restart and forgets its configs.
             o.replay_retry = None;
             o.replay_vertical_retry = None;
             o.replay_cfg = None;
             o.replay_vertical_cfg = None;
-            (o.replay_vertical.take(), o.replay.take())
+            (
+                o.replay_vertical.take(),
+                o.replay.take(),
+                o.replay_queued_save.take(),
+            )
         };
+        if let Some(queued) = queued {
+            (queued.cancel)("the replay buffer was stopped".into());
+        }
         let pending = usize::from(vertical.is_some()) + usize::from(main.is_some());
         if pending == 0 {
             return finished(Ok(()));
@@ -2676,17 +2811,22 @@ impl Control {
     /// not block; the path is valid immediately. The completion is `Ok` once both the main clip and,
     /// when the vertical buffer is on, the vertical clip are finalised, or the first error.
     pub fn save_replay_with_completion(&self) -> anyhow::Result<(PathBuf, StopCompletion)> {
-        let (dir, vdir) = {
+        // A Save pressed while the buffer restarts is queued, not refused: the user pressed the
+        // button, and the restarted ring is what there will be to save (see `QueuedReplaySave`).
+        let dirs = {
             let o = self.shared.outputs.lock();
             match &o.replay {
-                Some((_, dir)) => (
+                Some((_, dir)) => Some((
                     dir.clone(),
                     o.replay_vertical.as_ref().map(|(_, d)| d.clone()),
-                ),
+                )),
                 None if o.replay_retry.is_some() || o.replay_vertical_retry.is_some() => {
-                    anyhow::bail!(
-                        "the replay buffer is restarting after an error; try again in a moment"
-                    )
+                    if o.replay_queued_save.is_some() {
+                        anyhow::bail!(
+                            "a replay save is already queued; it runs when the buffer is back"
+                        );
+                    }
+                    None
                 }
                 None => anyhow::bail!("the replay buffer isn't running"),
             }
@@ -2698,61 +2838,45 @@ impl Control {
             .record
             .folder
             .join(format!("{stem}.{}", s.replay.format.extension()));
-        let (ffmpeg, secs, fmt, events, path) = (
-            self.ffmpeg(),
-            s.replay.seconds,
-            s.replay.format,
-            self.shared.events.clone(),
-            out.clone(),
-        );
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let finaliser = Arc::new(Finaliser::new(tx, 1 + usize::from(vdir.is_some())));
-        if let Some(vdir) = vdir {
-            let vpath = s
+        let job = ReplaySaveJob {
+            ffmpeg: self.ffmpeg(),
+            secs: s.replay.seconds,
+            fmt: s.replay.format,
+            events: self.shared.events.clone(),
+            path: out.clone(),
+            vertical_path: s
                 .record
                 .folder
-                .join(format!("{stem} (vertical).{}", s.replay.format.extension()));
-            let (ffmpeg, events, finaliser) = (ffmpeg.clone(), events.clone(), finaliser.clone());
-            thread::spawn(move || {
-                let result = ferrous_output::save_replay(
-                    &ffmpeg,
-                    &vdir,
-                    secs,
-                    REPLAY_SEGMENT_SECS,
-                    &vpath,
-                    fmt,
-                );
-                match &result {
-                    Ok(()) => {
-                        let _ = events.try_send(EngineEvent::Info(format!(
-                            "Vertical clip saved: {}",
-                            vpath.display()
-                        )));
-                    }
-                    Err(e) => {
-                        let _ = events
-                            .try_send(EngineEvent::Error(format!("Vertical clip failed: {e}")));
-                    }
+                .join(format!("{stem} (vertical).{}", s.replay.format.extension())),
+            result: tx.clone(),
+        };
+        match dirs {
+            Some((dir, vdir)) => spawn_replay_save(job, dir, vdir),
+            None => {
+                let events = self.shared.events.clone();
+                let mut o = self.shared.outputs.lock();
+                if o.replay_queued_save.is_some() {
+                    anyhow::bail!(
+                        "a replay save is already queued; it runs when the buffer is back"
+                    );
                 }
-                finaliser.finish(result);
-            });
-        }
-        thread::spawn(move || {
-            let result =
-                ferrous_output::save_replay(&ffmpeg, &dir, secs, REPLAY_SEGMENT_SECS, &path, fmt);
-            match &result {
-                Ok(()) => {
-                    let _ = events.try_send(EngineEvent::Info(format!(
-                        "Replay saved: {}",
-                        path.display()
-                    )));
-                }
-                Err(e) => {
-                    let _ = events.try_send(EngineEvent::Error(format!("Replay save failed: {e}")));
-                }
+                let cancel_events = events.clone();
+                o.replay_queued_save = Some(QueuedReplaySave {
+                    not_before: None,
+                    run: Box::new(move |dir, vdir| spawn_replay_save(job, dir, vdir)),
+                    cancel: Box::new(move |why| {
+                        let _ = cancel_events
+                            .try_send(EngineEvent::Error(format!("Replay save cancelled: {why}")));
+                        let _ = tx.send(Err(anyhow::anyhow!(why)));
+                    }),
+                });
+                drop(o);
+                let _ = events.try_send(EngineEvent::Info(
+                    "The replay buffer is restarting: your Save is queued and runs as soon as the new buffer has filled for a moment".into(),
+                ));
             }
-            finaliser.finish(result);
-        });
+        }
         Ok((out, rx))
     }
 
@@ -2808,11 +2932,16 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // A pending M3 restart must not spawn an output while the engine is going away; a restart
         // thread already running sees the cleared recovery and drops what it started.
+        let queued;
         {
             let mut o = self.shared.outputs.lock();
             o.record_retry = None;
             o.replay_retry = None;
             o.replay_vertical_retry = None;
+            queued = o.replay_queued_save.take();
+        }
+        if let Some(queued) = queued {
+            (queued.cancel)("the engine is shutting down".into());
         }
         self.stop_streaming();
         if let Some((r, dir)) = self.shared.outputs.lock().replay_vertical.take() {
@@ -4827,6 +4956,7 @@ fn rebuild_compositors(
         ferrous_render::share_window_device(None);
     }
     let (w, h) = compositor.base_size();
+    let mut phases = RebuildPhases::start();
     // A destroyed or lost wgpu device frees nothing until it is polled once more, and the old
     // compositor is the last thing that can poll it. Do that before it is dropped (a lent window
     // device is left alone).
@@ -4834,6 +4964,7 @@ fn rebuild_compositors(
     let vertical_teardown = vertical
         .as_ref()
         .and_then(|(_, vr)| vr.teardown_after_loss());
+    phases.mark("after teardown poll");
     drop(std::mem::replace(compositor, Renderer::new(w, h, false).0));
     if let Some((size, vr)) = vertical.as_mut() {
         drop(std::mem::replace(
@@ -4841,21 +4972,96 @@ fn rebuild_compositors(
             Renderer::new(size.0, size.1, false).0,
         ));
     }
+    phases.mark("after old compositors dropped");
     // Rings nobody holds are gone now; the ones listed are held by a consumer's lease.
     let kept = ferrous_render::prune_retired_shared_rings();
-    log::info!(
+    phases.mark("after retired rings pruned");
+    rebuild_trace(&format!(
         "GPU rebuild retire: {} retired shared ring(s) kept {:?}; device teardown: main {:?}, vertical {:?}",
         kept.len(),
         kept,
         main_teardown,
         vertical_teardown
-    );
+    ));
     let (new, gpu_error) = Renderer::new(w, h, prefer_gpu);
     *compositor = new;
     if let Some((size, vr)) = vertical.as_mut() {
         *vr = Renderer::new(size.0, size.1, prefer_gpu).0;
     }
+    phases.mark("after new compositors created");
+    phases.finish();
     gpu_error
+}
+
+/// Asks a restarted output for an IDR (M2 stage 3, M3's restarts).
+///
+/// The contract is on the *new* output. A stopped or failed [`Output`] reports `NotRunning` and calls
+/// nothing (its session died with the device, so there is nothing to ask), and the restart never asks
+/// it: it starts a new output first, which is running as soon as it exists, and asks that one. A
+/// zero-copy output forwards the request to its session's encoder (`Requested`), so a restart that
+/// joined a session already mid-GOP still opens on an IDR; an FFmpeg-process output starts a fresh
+/// encoder whose first picture is an IDR already (`RestartRequired`, nothing to do).
+pub fn force_restart_idr(out: &Output) -> ferrous_output::KeyframeOutcome {
+    if out.encoded() {
+        out.request_keyframe()
+    } else {
+        ferrous_output::KeyframeOutcome::RestartRequired
+    }
+}
+
+/// One line of the rebuild's resource trace: always in the log, and on stderr when
+/// `FERROUS_REBUILD_TRACE` is set (the device-loss probe sets it, so its output carries the phases).
+fn rebuild_trace(line: &str) {
+    log::info!("{line}");
+    if std::env::var_os("FERROUS_REBUILD_TRACE").is_some_and(|v| !v.is_empty() && v != "0") {
+        eprintln!("{line}");
+    }
+}
+
+/// Handles, threads and dedicated VRAM around each phase of a rebuild, so the phase that leaves
+/// resources behind shows up in the numbers instead of being guessed (`rebuild_trace`). One DXGI
+/// factory per reading, on a path that runs once per device loss.
+struct RebuildPhases {
+    last: Option<ferrous_render::ProcessUsage>,
+    first: Option<ferrous_render::ProcessUsage>,
+}
+
+impl RebuildPhases {
+    fn start() -> Self {
+        let now = ferrous_render::process_usage();
+        if let Some(u) = now {
+            rebuild_trace(&format!(
+                "GPU rebuild resources, before teardown: {u} (experiments: '{}')",
+                ferrous_render::rebuild_experiments()
+            ));
+        }
+        Self {
+            last: now,
+            first: now,
+        }
+    }
+
+    fn mark(&mut self, phase: &str) {
+        let Some(now) = ferrous_render::process_usage() else {
+            return;
+        };
+        if let Some(prev) = self.last {
+            let (h, t, v) = now.since(&prev);
+            rebuild_trace(&format!(
+                "GPU rebuild resources, {phase}: {now} (phase {h:+} handles, {t:+} threads, {v:+.1} MB)"
+            ));
+        }
+        self.last = Some(now);
+    }
+
+    fn finish(&self) {
+        if let (Some(first), Some(last)) = (self.first, self.last) {
+            let (h, t, v) = last.since(&first);
+            rebuild_trace(&format!(
+                "GPU rebuild resources, whole rebuild: {h:+} handles, {t:+} threads, {v:+.1} MB (this is what the old device freed minus what the new one took)"
+            ));
+        }
+    }
 }
 
 /// What a rebuild did to the running outputs, for the status and the event.
@@ -5957,6 +6163,15 @@ fn plan_recovery(
 /// at state: starting FFmpeg (and, for zero-copy, asking this very thread for a GPU encoder) happens on
 /// a helper thread, and the outputs lock is never held while something starts.
 fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
+    // A Save queued during a replay restart: run it once the new ring has filled, or give it up.
+    let step = take_due_replay_save(&mut shared.outputs.lock(), Instant::now());
+    match step {
+        QueuedSaveStep::Wait => {}
+        QueuedSaveStep::Run(queued, dir, vdir) => (queued.run)(dir, vdir),
+        QueuedSaveStep::Cancel(queued) => {
+            (queued.cancel)("the replay buffer could not be restarted".into())
+        }
+    }
     let mut starts: Vec<Restart> = Vec::new();
     // Failed outputs are stopped off the render thread: dropping one waits for its FFmpeg
     // process/threads (up to the 15 s stop grace), which would freeze every output and the UI.
@@ -6361,9 +6576,7 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
                     // mid-GOP (it can share the encoder with a recording): ask for an IDR now
                     // rather than waiting for the natural one. An FFmpeg-process output starts a
                     // fresh encoder, so its first picture is an IDR already.
-                    if out.encoded() {
-                        let _ = out.request_keyframe();
-                    }
+                    let _ = force_restart_idr(&out);
                     let _ = shared.events.try_send(EngineEvent::Info(format!(
                         "Reconnecting (attempt {attempt})…"
                     )));
@@ -6404,9 +6617,7 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
             e.starting = false;
             match started {
                 Ok(out) => {
-                    if out.encoded() {
-                        let _ = out.request_keyframe();
-                    }
+                    let _ = force_restart_idr(&out);
                     e.output = Some(out);
                     e.retry_at = None;
                     let _ = shared.events.try_send(EngineEvent::Info(format!(
@@ -6449,9 +6660,7 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
             retry.starting = false;
             match started {
                 Ok(out) if record_free => {
-                    if out.encoded() {
-                        let _ = out.request_keyframe();
-                    }
+                    let _ = force_restart_idr(&out);
                     let class = retry.failure.class;
                     retry.healthy_at = Some(Instant::now() + RECOVERY_PROBATION);
                     o.record = Some(out);
@@ -6535,9 +6744,7 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
             retry.starting = false;
             match started {
                 Ok(out) => {
-                    if out.encoded() {
-                        let _ = out.request_keyframe();
-                    }
+                    let _ = force_restart_idr(&out);
                     let class = retry.failure.class;
                     retry.generation = generation;
                     retry.healthy_at = Some(Instant::now() + RECOVERY_PROBATION);
@@ -6570,6 +6777,53 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod queued_save_tests {
+    use super::*;
+
+    fn queued() -> (QueuedReplaySave, Arc<AtomicBool>) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        (
+            QueuedReplaySave {
+                not_before: None,
+                run: Box::new(|_, _| {}),
+                cancel: Box::new(move |_| flag.store(true, Ordering::Relaxed)),
+            },
+            cancelled,
+        )
+    }
+
+    #[test]
+    fn nothing_queued_means_nothing_to_do() {
+        let mut o = Outputs::default();
+        assert!(matches!(
+            take_due_replay_save(&mut o, Instant::now()),
+            QueuedSaveStep::Wait
+        ));
+    }
+
+    #[test]
+    fn a_queued_save_is_given_up_when_no_restart_is_pending() {
+        let mut o = Outputs::default();
+        let (q, cancelled) = queued();
+        o.replay_queued_save = Some(q);
+        // No ring and no restart pending: the buffer is not coming back.
+        match take_due_replay_save(&mut o, Instant::now()) {
+            QueuedSaveStep::Cancel(q) => (q.cancel)("gone".into()),
+            _ => panic!("expected the save to be cancelled"),
+        }
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(o.replay_queued_save.is_none());
+    }
+
+    #[test]
+    fn the_settle_time_is_a_few_segments_long() {
+        assert!(QUEUED_SAVE_SETTLE >= Duration::from_secs(REPLAY_SEGMENT_SECS.into()));
+        assert!(QUEUED_SAVE_SETTLE <= Duration::from_secs(10));
     }
 }
 

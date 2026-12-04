@@ -1033,7 +1033,9 @@ impl Output {
     /// * FFmpeg-process outputs have no reliable in-place control (see [`crate::KeyframeOutcome`])
     ///   and return [`KeyframeOutcome::RestartRequired`]; the engine should restart the process or
     ///   cut a segment. This is reported, never faked.
-    /// * A stopped/failed output returns [`KeyframeOutcome::NotRunning`] and calls nothing.
+    /// * A stopped/failed output returns [`KeyframeOutcome::NotRunning`] and calls nothing: its
+    ///   session is gone, so the request is not queued. A restart starts a *new* output and asks that
+    ///   one (the engine's `force_restart_idr`).
     pub fn request_keyframe(&self) -> KeyframeOutcome {
         if !self.is_running() {
             return KeyframeOutcome::NotRunning;

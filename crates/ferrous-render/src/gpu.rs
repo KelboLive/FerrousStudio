@@ -2439,6 +2439,36 @@ impl Drop for GpuCompositor {
     }
 }
 
+/// Rebuild experiments (`FERROUS_REBUILD_EXPERIMENT`, a comma list; read once). Debug aids for
+/// finding what a device rebuild leaves behind; nothing is on by default.
+///
+/// * `shared-instance`: every compositor of the process is created from one wgpu `Instance` instead
+///   of a new one per rebuild (adapters are cheap to keep, the instance loads the DXGI factory, the
+///   debug layer and the shader compiler).
+pub fn rebuild_experiments() -> &'static str {
+    static EXPERIMENTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EXPERIMENTS.get_or_init(|| std::env::var("FERROUS_REBUILD_EXPERIMENT").unwrap_or_default())
+}
+
+fn rebuild_experiment_instance(desc: wgpu::InstanceDescriptor) -> wgpu::Instance {
+    static SHARED: std::sync::Mutex<Vec<(wgpu::Backends, wgpu::Instance)>> =
+        std::sync::Mutex::new(Vec::new());
+    if !rebuild_experiments()
+        .split(',')
+        .any(|e| e.trim() == "shared-instance")
+    {
+        return wgpu::Instance::new(desc);
+    }
+    let mut shared = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, instance)) = shared.iter().find(|(b, _)| *b == desc.backends) {
+        return instance.clone();
+    }
+    let backends = desc.backends;
+    let instance = wgpu::Instance::new(desc);
+    shared.push((backends, instance.clone()));
+    instance
+}
+
 /// One wgpu instance/device creation at a time in tests.
 ///
 /// Every test builds its own D3D12 device, and in a debug build wgpu turns the D3D12 debug layer on
@@ -2511,7 +2541,7 @@ impl GpuCompositor {
             // which on some machines crashed the process while the main window was starting.
             desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12;
         }
-        let instance = wgpu::Instance::new(desc);
+        let instance = rebuild_experiment_instance(desc);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
