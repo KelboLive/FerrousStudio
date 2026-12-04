@@ -18,57 +18,50 @@ a normal user downloads.
 
 ### 1.1 What the beta includes
 
-Verified against `ui-qt/**` on 2026-12-04 at HEAD `0e4821e`, plus the uncommitted `ui-qt/**` edits in
-the tree that day. Every row below is committed at that HEAD; "working tree" would mean wired but
-not yet committed, and only ships if that work lands before the freeze. The tree still carries
-uncommitted `ui-qt/**` and `crates/**` work from other tasks, so freeze a commit you can name rather
-than shipping a half-committed tree (§8.5).
+Verified against the tree on 2026-12-04 at HEAD `6e0ae14`, **including the branches that must merge
+before the freeze**: `feat/source-editor` (data-driven Add Source and the per-source editor),
+`feat/obs-properties` (OBS properties/click). A row marked *branch* ships only if that branch is
+merged and re-verified; the release must name the commit it was built from.
 
 | Area | In the beta | State |
 |---|---|---|
-| Engine lifecycle, event pump, shared-texture preview | real engine (`ferrous_ffi.dll`), async start, 60 fps preview, LUID check | committed |
-| Scenes / Sources / Properties | engine-backed lists and CRUD, four source kinds (Color, Test Pattern, Display Capture, Application Audio), X/Y/Scale/Opacity | committed |
-| Vertical canvas | 9:16 placement editor per scene over the placement ABI; the panel is a schematic and there is no live vertical preview (KI-02) | committed |
-| Controls | record, stream (saved or custom credentials), replay buffer, virtual camera; queued start/stop with real completion | committed |
-| Mixer | channels, faders, mute, tracks, monitor, delay; read-only device list | committed |
-| Mixer solo, master fader, master loudness meter, live device switching | engine ABI wired into the dock | committed (`6bcce9b`) |
-| Stats / Performance | engine stats, per-destination table, 30 s graphs, system sampler, GPU pass timings | committed |
-| Filters | schema-generated chain editor, Apply/Revert, shared presets | committed |
-| VST3 | scan, parameters, programs, state, embedded plugin editor (hosting only, not an insert) | committed |
-| Browser | WebView2 dock with airspace guard (needs the Evergreen runtime) | committed |
-| Soundboard | pads, editor, persistence; **plays no audio** | committed |
-| TikTok LIVE + chat | managed room hand-off, no key ever shown or stored; read-only chat feed | committed |
-| Setup & Benchmark, Pre-flight, Import from OBS, Save diagnostics | all four dialogs over their ABIs | committed |
-| First-run migration | imports settings and the scene collection from the classic app; the classic dock layout is listed only, not applied (KI-08) | committed |
-| Global hotkeys | Settings records chords; `RegisterHotKey`/`WM_HOTKEY` dispatch; a Soundboard Hold pad is one-shot (KI-22) | committed |
-| Remote control | obs-websocket-compatible server started from Settings (`ws://` only, 36 request types, no Studio Mode; KI-17/KI-18) | committed |
-| Diagnostics log tail | engine log path passed to the bundle; the zip carries the engine tail (F-07) | committed (`6bcce9b`) |
-| Settings | 8 tabs generated from `ferrous.config.schema/1`, search, validation, presets, masked secrets | committed |
-| Docks and themes | 15 docks, save/restore/reset layout, three themes | committed |
+| Engine lifecycle, event pump, shared-texture preview | real engine (`ferrous_ffi.dll`), async start, 60 fps preview, LUID check; the CPU mirror preview is disabled while the ring is the source | committed |
+| Persistence | Qt-owned store (`%APPDATA%\Ferrous\Ferrous Studio Qt Shell`), atomic writes, crash-safe, `.bak`/`.bad`, migration adopts the classic files once | committed (`d3238e8`) |
+| Scenes / Sources / Properties | data-driven Add Source from the catalog with grouped menu and pick-first creation, generated per-source editor, monitor/window/camera/audio/scene/file pickers, stable device ids, missing-device banner with Re-pick | branch (`feat/source-editor`) |
+| Nested scenes and clones | filters apply, rename rewrites references, cycles refused, depth truncation reported, clone removal pinned | committed (`4947bb5`) |
+| Transitions | picker for all eight engine kinds (cut, fade, fade_to_color, swipe, slide, stinger, track matte, luma wipe), collection default plus per-scene override | committed (`6e0ae14`) |
+| Controls | record, stream, replay, virtual camera; queued lifecycle with real completion; a failed start points at Diagnostics | committed |
+| Mixer | channels, faders, mute, solo, master, loudness, live devices, per-source audio block (volume/mute/tracks/monitor/sync) and balance | committed (`a161b18`, `50e6430`, `eadb1b8`) |
+| Outputs | recovery into a new segment, forced IDR, replay restart with queued Save, recovered segments joined into one `(joined)` file | committed (`30e6dea`, `06ec912`) |
+| GPU device loss | detection, rebuild, output survival, `gpu` stats, Qt banner and preview re-open | committed (`9b30ab7`..`35a2f1e`) |
+| FFmpeg | pinned GPL build bundled, licence + source offer, pre-flight at launch and Start gate before Record | committed (`eb26560`, `2ff262c`) |
+| Virtual camera and OBS plugin host | `ferrous_vcam.dll` registered as an MF source, `ferrous-obs-host.exe` staged, one-start failure for unsupported OBS | committed (`32b0c39`, `0772d45`) |
+| OBS plugin sources | type list + properties/click ABI, status and Retry UX | branch (`8fadce3`, `feat/obs-properties`) |
+| Remote control | 36 requests, opt-in `wss://`, preview-scene event/fields, clear 506s until studio exists | committed (`cb91799`, `e40c7f9`) |
+| Hotkeys | record-a-chord, conflicts, retry, one-shot global Hold | committed |
+| UI | design tokens, dock rails, grouped toolbar, Phase 2 Settings/dialogs, dev chrome behind diagnostics | committed (`b47f2af`, `6e0ae14`) |
+| Docks and themes | 16 docks, save/restore/reset layout, three themes | committed |
+| Link | sender/receiver panel with quality and reset | in flight |
 
-The known gaps inside those areas (no settings or scene persistence, four source kinds
-only, output-only preview, KDDW tab-order and side-bar limits) are user-visible and belong in
-the release note and on [KNOWN-ISSUES.md](KNOWN-ISSUES.md); see §6.
+The known gaps inside those areas belong in the release note and
+[KNOWN-ISSUES.md](KNOWN-ISSUES.md); see §6.
 
 ### 1.2 What is explicitly not in the beta
 
-Each row was checked against the tree. None of these may be claimed in the release note.
+Owner decision, 2026-12-04: **the beta is the merged P0 set plus the OBS plugin UI, the
+accessibility/DPI pass, and a package + soak.** The items below are post-beta even where parts exist.
 
 | Deferred item | What the tree actually has | Why it is post-beta |
 |---|---|---|
-| Multiview / projector **output** (P1-6) | `MultiviewPanel.qml` + `multiviewbridge` edit and preview the `ferrous.multiview/1` geometry only; `Main.qml` states the renderer does not exist | No auxiliary renderer or projector window |
-| GPU device-loss recovery (M2) | `enginebridge.cpp` reports `FERROUS_EV_DEVICE_LOST` as `GPU device lost`; nothing rebuilds | A GPU reset means restart the app |
-| HDR / 10-bit (P2-3) | Preview is BGRA8; `enginepreviewsource.cpp` notes `RGBA16F` is reserved for a future HDR canvas and refused | Product decision still open in `REBUILD-PROGRESS.md` |
-| Templates | No panel; `ferrous-templates-ffi` is not among the fifteen staged in `tools/package-qt.ps1` | Library only |
-| Scene doctor | No panel; `ferrous-scenecheck-ffi` not staged | Library only |
-| Watchdog incidents | No panel; `ferrous-watchdog-ffi` not staged; nothing acts on incidents | Library only |
-| Loudness gain advice / targets | The meter is in the mixer (committed); the loudness crate's advice and the `-14/-16/-23 LUFS` targets have no panel (KI-11) | Library only |
-| Automation | No panel; `ferrous-automation-ffi` not staged | Library only |
-| Chat rules / commands / gifts | Chat dock is a read-only feed; `ferrous-chatrules-ffi` not staged | Library only |
-| Stream services (key validation, bitrate ladder, platform catalog) | `Settings → Stream → Service` fills a server; no validation call; crate not staged (KI-16) | Library only |
-| Scene and engine-settings persistence | The engine starts from defaults and nothing writes settings or scenes back; only the dock layout, TikTok settings, VST3 state, browser profile and the two shared preset stores persist (KI-07) | Deliberate beta cut |
-| Signed update check | No update call; `ferrous-update-ffi` not staged | Not wired |
-| Studio Mode, transitions, projector, browser JS bridge | Absent | Roadmap |
+| Multiview / projector **output** (P1-6) | config v2 (`projectors[]`, `output`) validates and previews; no renderer or projector window | 114-148 h; needs the target set and a GPU-budget proof |
+| Studio mode | engine state, preview routing, events and FFI landed; `available:false` until a preview ring exists; three remote requests still 506 | Render half pending (target set + measurement) |
+| Transitions GPU mix pass | the picker and the CPU blend ship; a GPU mix pass would remove two read-backs and a re-compose | Quality/perf, not parity |
+| Scene groups | nested scenes and clones work; groups are designed (`DESIGN-SCENE-GROUPS.md`) but not implemented | 80-122 h |
+| OBS plugin **form** polish | properties/click ABI and the generated form plan | Needs the form built on the source editor |
+| Panels for library ABIs | templates, scene doctor, watchdog, loudness advice, automation, chat rules, stream services, update: ABIs exist, no panels | Library-only |
+| HDR / 10-bit (P2-3) | preview is BGRA8; RGBA16F reserved and refused | Product decision |
+| Real TDR / hardware matrix | forced-loss testing only; no real TDR on this machine yet | Hardware day |
+| Signed update check | no update call; `ferrous-update-ffi` not staged | Not wired |
 
 **Rule for the owner:** if a bullet in §6 or the release note is not in the left table of §1.1,
 it is a bug in the note, not a feature.
