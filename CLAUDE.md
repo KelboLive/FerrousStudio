@@ -76,12 +76,17 @@ cmake --build ui-qt\build
 
 ## Current queue (check REBUILD-PROGRESS for the live version)
 
-P0-6 compose at output resolution; B1 encoder fabric (after P0-1/P0-2); M1 plugin crash recovery;
-Qt browser dock, Soundboard wiring, TikTok FFI/docks, vertical canvas; startup-budget remainder;
-hardware validation matrix.
+P1 remainder (scale/convert, filter overhead); output lifecycle hooks (stop completion, replay/vcam
+status, bytes, cancellable starts); Qt Settings, Stats/Performance and the rest of the docks;
+vertical canvas; startup-budget remainder; hardware validation matrix. 1.1.6 artifacts predate all
+of this and are rebuilt only when preparing a release.
 
 ## Gotchas
 
+- If `cargo` panics in `tract-linalg`'s build script with a missing path under `x86_64/...`, the
+  registry extraction is corrupt (seen twice on this PC, likely antivirus scanning): delete that
+  one directory under `D:\Rust\cargo\registry\src\index.crates.io-*\tract-linalg-0.23.11` and
+  rebuild; the `.crate` in the cache is intact.
 - `target/` is disposable and may have been cleaned; a full Rust rebuild takes several minutes.
 - KDDW's `com/kdab/dockwidgets` is **not** installed by `windeployqt`; `package-qt.ps1` stages it.
 - Qt 6.8.3 `qml.exe` silently fails on fractional `font.pixelSize`; use integers.
