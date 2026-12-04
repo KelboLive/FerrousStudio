@@ -1250,6 +1250,15 @@ unsafe fn outputs_value(handle: *mut FerrousEngine) -> serde_json::Value {
     serde_json::from_str(&unsafe { take_string(out) }).expect("outputs JSON")
 }
 
+/// The handle's last error, for asserting the message a failed call reported. The ABI returns 1
+/// because an error has been recorded (0 would mean none).
+unsafe fn handle_error(handle: *mut FerrousEngine) -> String {
+    let mut out: *mut c_char = ptr::null_mut();
+    assert_eq!(unsafe { ferrous_engine_last_error(handle, &mut out) }, 1);
+    // SAFETY: `take_string` frees the Rust-owned string.
+    unsafe { take_string(out) }
+}
+
 /// Asserts every key the Qt Controls panel reads exists in one output object.
 fn assert_output_schema(output: &serde_json::Value) {
     for key in [
@@ -1652,6 +1661,155 @@ fn outputs_snapshot_reports_every_output_and_rejects_null_arguments() {
             ferrous_outputs_get_json(handle, ptr::null_mut()),
             FERROUS_E_INVALID
         );
+    }
+}
+
+#[test]
+fn link_receiver_quality_is_in_the_outputs_json_and_resets_by_id_or_name() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        // A null handle or name is rejected without dereferencing anything.
+        assert_eq!(
+            ferrous_link_quality_reset(ptr::null_mut(), ptr::null()),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_link_quality_reset(handle, ptr::null()),
+            FERROUS_E_INVALID
+        );
+        let empty = CString::new("").unwrap();
+        assert_eq!(
+            ferrous_link_quality_reset(handle, empty.as_ptr()),
+            FERROUS_E_INVALID
+        );
+
+        // An unknown source says so, and a source that is not a Link receiver says that instead.
+        let unknown = CString::new("no such source").unwrap();
+        assert_eq!(
+            ferrous_link_quality_reset(handle, unknown.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        assert!(
+            handle_error(handle).contains("no source named"),
+            "{}",
+            handle_error(handle)
+        );
+
+        let color = CString::new(
+            r#"{"name":"Red","source":{"kind":"color","bgra":[0,0,255,255],"width":10,"height":20}}"#,
+        )
+        .unwrap();
+        let mut color_id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, color.as_ptr(), &mut color_id),
+            FERROUS_OK
+        );
+        let color_name = CString::new("Red").unwrap();
+        assert_eq!(
+            ferrous_link_quality_reset(handle, color_name.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        assert!(
+            handle_error(handle).contains("not a Ferrous Link receiver"),
+            "{}",
+            handle_error(handle)
+        );
+
+        // A hidden Link receiver never starts: it is a link receiver, but not running.
+        let hidden = CString::new(
+            r#"{"name":"Hidden PC","source":{"kind":"link_receiver","sender":"127.0.0.1:2","pin":""},"visible":false}"#,
+        )
+        .unwrap();
+        let mut hidden_id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, hidden.as_ptr(), &mut hidden_id),
+            FERROUS_OK
+        );
+        let hidden_name = CString::new("Hidden PC").unwrap();
+        assert_eq!(
+            ferrous_link_quality_reset(handle, hidden_name.as_ptr()),
+            FERROUS_E_ENGINE
+        );
+        assert!(
+            handle_error(handle).contains("not running"),
+            "{}",
+            handle_error(handle)
+        );
+
+        // A shown Link receiver starts (it is connecting to nothing here); once it is running it
+        // appears in the `link` array with its serialized quality window.
+        let link = CString::new(
+            r#"{"name":"Gaming PC","source":{"kind":"link_receiver","sender":"127.0.0.1:1","pin":""}}"#,
+        )
+        .unwrap();
+        let mut link_id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, link.as_ptr(), &mut link_id),
+            FERROUS_OK
+        );
+        let mut entry = None;
+        for _ in 0..100 {
+            let outputs = outputs_value(handle);
+            entry = outputs["link"]
+                .as_array()
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|e| e["role"] == "receiver" && e["source_id"] == link_id)
+                })
+                .cloned();
+            if entry.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let entry = entry.expect("a running link receiver appears in the link array");
+        assert_eq!(entry["name"], "Gaming PC");
+        assert_eq!(entry["sender"], "127.0.0.1:1");
+        assert_eq!(entry["receiver_quality"]["samples"], 0);
+        for key in [
+            "jitter_ms_p95",
+            "jitter_ms_std",
+            "loss_permille",
+            "late_permille",
+            "decode_p50_ms",
+            "decode_p95_ms",
+            "decode_p99_ms",
+            "reordered",
+            "window_ms",
+            "samples",
+            "displayed",
+            "decodes",
+        ] {
+            assert!(
+                entry["receiver_quality"].get(key).is_some(),
+                "receiver_quality is missing {key}"
+            );
+        }
+
+        // Reset by id and by name both reach the running receiver.
+        let id_text = CString::new(link_id.to_string()).unwrap();
+        assert_eq!(
+            ferrous_link_quality_reset(handle, id_text.as_ptr()),
+            FERROUS_OK
+        );
+        let name = CString::new("gaming pc").unwrap();
+        assert_eq!(
+            ferrous_link_quality_reset(handle, name.as_ptr()),
+            FERROUS_OK
+        );
+
+        // The snapshot stays additive: every key it had before is still there.
+        let outputs = outputs_value(handle);
+        for key in ["engine_state", "record", "stream", "replay", "vcam", "link"] {
+            assert!(outputs.get(key).is_some(), "missing {key}");
+        }
+        assert_output_schema(&outputs["record"]);
     }
 }
 

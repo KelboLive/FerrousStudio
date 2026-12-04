@@ -76,10 +76,10 @@ pub use events::{
     FERROUS_EV_SOURCE_ERROR,
 };
 pub use outputs::{
-    ferrous_outputs_get_json, ferrous_record_start, ferrous_record_stop, ferrous_replay_save,
-    ferrous_replay_start, ferrous_replay_stop, ferrous_stream_start, ferrous_stream_stop,
-    ferrous_vcam_start, ferrous_vcam_stop, FERROUS_OUTPUT_RECORD, FERROUS_OUTPUT_REPLAY,
-    FERROUS_OUTPUT_STREAM, FERROUS_OUTPUT_VCAM,
+    ferrous_link_quality_reset, ferrous_outputs_get_json, ferrous_record_start,
+    ferrous_record_stop, ferrous_replay_save, ferrous_replay_start, ferrous_replay_stop,
+    ferrous_stream_start, ferrous_stream_stop, ferrous_vcam_start, ferrous_vcam_stop,
+    FERROUS_OUTPUT_RECORD, FERROUS_OUTPUT_REPLAY, FERROUS_OUTPUT_STREAM, FERROUS_OUTPUT_VCAM,
 };
 pub use preview::{
     ferrous_preview_copy_rgba, ferrous_preview_set_config, ferrous_preview_shared_acquire,

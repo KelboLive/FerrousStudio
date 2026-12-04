@@ -800,23 +800,62 @@ fn engine_state_name(slot: &EngineSlot) -> &'static str {
 }
 
 fn link_json(engine: &Engine) -> Vec<serde_json::Value> {
-    engine
+    let mut entries: Vec<serde_json::Value> = engine
         .link_stats()
         .into_iter()
-        .map(|(name, port, stats)| {
-            serde_json::json!({
-                "name": name,
-                "port": port,
-                "clients": stats.clients.load(Ordering::Relaxed),
-                "frames_sent": stats.frames_sent.load(Ordering::Relaxed),
-                "frames_dropped": stats.frames_dropped.load(Ordering::Relaxed),
-                "frames_skipped": stats.frames_skipped.load(Ordering::Relaxed),
-                "bytes_sent": stats.bytes_sent.load(Ordering::Relaxed),
-                "kbps": stats.kbps.load(Ordering::Relaxed),
-                "quality": stats.quality.load(Ordering::Relaxed),
-            })
-        })
-        .collect()
+        .map(|(name, port, stats)| sender_link_json(name, port, &stats))
+        .collect();
+    // Receiving sources share the array: a sender entry never has `role`, so a consumer that only
+    // knows the old fields is unaffected. A receiver entry carries the serialized `LinkQuality`.
+    entries.extend(engine.link_receivers().iter().map(receiver_link_json));
+    entries
+}
+
+/// One running Link sender as a `link` array entry. The keys are unchanged from before receivers
+/// appeared in the array.
+fn sender_link_json(
+    name: String,
+    port: u16,
+    stats: &ferrous_engine::SenderStats,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "port": port,
+        "clients": stats.clients.load(Ordering::Relaxed),
+        "frames_sent": stats.frames_sent.load(Ordering::Relaxed),
+        "frames_dropped": stats.frames_dropped.load(Ordering::Relaxed),
+        "frames_skipped": stats.frames_skipped.load(Ordering::Relaxed),
+        "bytes_sent": stats.bytes_sent.load(Ordering::Relaxed),
+        "kbps": stats.kbps.load(Ordering::Relaxed),
+        "quality": stats.quality.load(Ordering::Relaxed),
+    })
+}
+
+/// One running Link receiver as a `link` array entry (additive: senders keep their keys).
+///
+/// `receiver_quality` is the link crate's `LinkQuality`: `jitter_ms_p95`, `jitter_ms_std`,
+/// `loss_permille`, `late_permille`, `decode_p50_ms`, `decode_p95_ms`, `decode_p99_ms`,
+/// `reordered`, `window_ms`, `samples`, `displayed`, `decodes`.
+fn receiver_link_json(info: &ferrous_engine::LinkReceiverQuality) -> serde_json::Value {
+    serde_json::json!({
+        "role": "receiver",
+        "name": info.name,
+        "source_id": info.id,
+        "sender": info.sender,
+        "receiver_quality": info.quality,
+    })
+}
+
+/// The code a failed quality read/reset maps to: a bad id/name or a non-link source is an invalid
+/// argument; a link receiver that isn't running is an engine-state error.
+fn link_quality_code(error: &ferrous_engine::LinkQualityError) -> FerrousCode {
+    use ferrous_engine::LinkQualityError;
+    match error {
+        LinkQualityError::UnknownSource(_) | LinkQualityError::NotALinkReceiver(_) => {
+            FERROUS_E_INVALID
+        }
+        LinkQualityError::NotRunning(_) => FERROUS_E_ENGINE,
+    }
 }
 
 /// Reconciles a phase the engine has already ended on its own (FFmpeg exit, device loss).
@@ -1137,7 +1176,12 @@ pub unsafe extern "C" fn ferrous_vcam_stop(handle: *mut FerrousEngine) {
 /// `reconnecting`, `connected` and `error`. `elapsed_secs`, `frames` and `bytes` come from the
 /// engine for every output while it runs (the engine's own clock and counters, not the FFI's);
 /// `bytes` is the file size on disk for a recording whose path is known. `link` is an array of
-/// running Ferrous Link senders.
+/// running Ferrous Link entries: senders keep their keys (`name`, `port`, `clients`, `frames_sent`,
+/// `frames_dropped`, `frames_skipped`, `bytes_sent`, `kbps`, `quality`), and each running receiver
+/// adds an entry with `"role": "receiver"`, `source_id`, `sender` and `receiver_quality` (the
+/// serialized `LinkQuality`: `jitter_ms_p95`, `jitter_ms_std`, `loss_permille`, `late_permille`,
+/// `decode_p50_ms`, `decode_p95_ms`, `decode_p99_ms`, `reordered`, `window_ms`, `samples`,
+/// `displayed`, `decodes`). Receiver entries are additive: nothing about a sender entry changed.
 ///
 /// This is a cheap poll: it uses `try_lock`, so it never waits for a synchronous settings apply.
 /// It also reconciles an output the engine already ended on its own and emits
@@ -1194,6 +1238,57 @@ pub unsafe extern "C" fn ferrous_outputs_get_json(
         });
         // SAFETY: `out_json` is writable per the contract.
         unsafe { write_string(out_json, &json.to_string()) }
+    })
+}
+
+/// Forgets one running Ferrous Link receiver's connection-quality window.
+///
+/// `source_id_or_name` is a scene item id (`"7"`) or an item name (`"Gaming PC"`), matching the
+/// `source_id`/`name` of a `link` entry with `"role": "receiver"`. Only the quality window is
+/// cleared (jitter, loss, late, decode percentiles and the timestamp reference); the receiver keeps
+/// running and its lifetime frame counters and advertised frame rate are untouched.
+///
+/// Returns `FERROUS_E_INVALID` for a null/empty argument, an unknown source or a source that is not
+/// a Link receiver; `FERROUS_E_ENGINE` when the receiver is not running (not shown yet or stopped
+/// while idle); `FERROUS_E_NOT_RUNNING`/`FERROUS_E_BUSY` from the engine handle.
+///
+/// # Safety
+/// `handle` must be live; `source_id_or_name` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_link_quality_reset(
+    handle: *mut FerrousEngine,
+    source_id_or_name: *const c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // SAFETY: see above.
+        let source = match unsafe { input_str(source_id_or_name) } {
+            Ok(source) => source,
+            Err(code) => return code,
+        };
+        if source.trim().is_empty() {
+            remember_error(handle, "empty source id or name".to_string());
+            return FERROUS_E_INVALID;
+        }
+        match handle
+            .inner
+            .try_with_running(|engine| engine.reset_link_receiver_quality(source))
+        {
+            Ok(Ok(())) => FERROUS_OK,
+            Ok(Err(error)) => {
+                remember_error(
+                    handle,
+                    format!("could not reset the Ferrous Link quality: {error}"),
+                );
+                link_quality_code(&error)
+            }
+            Err(code) => code,
+        }
     })
 }
 
@@ -1390,5 +1485,115 @@ mod tests {
             failed.1
         );
         assert!(failed.1.contains("Vertical: no server URL"), "{}", failed.1);
+    }
+
+    /// The `link` array's sender entries keep every key and value they had before receivers were
+    /// added: a shell that only knows senders reads the same object.
+    #[test]
+    fn a_sender_link_entry_keeps_its_documented_keys() {
+        let stats = ferrous_engine::SenderStats::default();
+        stats.clients.store(2, Ordering::Relaxed);
+        stats.frames_sent.store(900, Ordering::Relaxed);
+        stats.frames_dropped.store(3, Ordering::Relaxed);
+        stats.frames_skipped.store(4, Ordering::Relaxed);
+        stats.bytes_sent.store(5_000, Ordering::Relaxed);
+        stats.kbps.store(6_000, Ordering::Relaxed);
+        stats.quality.store(80, Ordering::Relaxed);
+
+        let value = sender_link_json("To the stream PC".to_string(), 47_778, &stats);
+        for key in [
+            "name",
+            "port",
+            "clients",
+            "frames_sent",
+            "frames_dropped",
+            "frames_skipped",
+            "bytes_sent",
+            "kbps",
+            "quality",
+        ] {
+            assert!(value.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(value["name"], "To the stream PC");
+        assert_eq!(value["port"], 47_778);
+        assert_eq!(value["clients"], 2);
+        assert_eq!(value["quality"], 80);
+        assert!(value.get("role").is_none(), "a sender entry is unchanged");
+        assert!(value.get("receiver_quality").is_none());
+    }
+
+    /// A receiver entry is additive: it carries the serialized `LinkQuality` unchanged, key by key.
+    #[test]
+    fn a_receiver_link_entry_carries_the_serialized_quality_window() {
+        let quality = ferrous_engine::LinkQuality {
+            jitter_ms_p95: 1.5,
+            jitter_ms_std: 0.25,
+            loss_permille: 7,
+            late_permille: 9,
+            decode_p50_ms: 3.0,
+            decode_p95_ms: 4.0,
+            decode_p99_ms: 12.0,
+            reordered: 1,
+            window_ms: 4_950.0,
+            samples: 298,
+            displayed: 297,
+            decodes: 296,
+        };
+        let info = ferrous_engine::LinkReceiverQuality {
+            id: 12,
+            name: "Gaming PC".to_string(),
+            sender: "10.0.0.2:47778".to_string(),
+            quality,
+        };
+        let value = receiver_link_json(&info);
+        assert_eq!(value["role"], "receiver");
+        assert_eq!(value["name"], "Gaming PC");
+        assert_eq!(value["source_id"], 12);
+        assert_eq!(value["sender"], "10.0.0.2:47778");
+
+        let serialized = serde_json::to_value(quality).unwrap();
+        assert_eq!(value["receiver_quality"], serialized);
+        for key in [
+            "jitter_ms_p95",
+            "jitter_ms_std",
+            "loss_permille",
+            "late_permille",
+            "decode_p50_ms",
+            "decode_p95_ms",
+            "decode_p99_ms",
+            "reordered",
+            "window_ms",
+            "samples",
+            "displayed",
+            "decodes",
+        ] {
+            assert!(
+                value["receiver_quality"].get(key).is_some(),
+                "receiver_quality is missing {key}"
+            );
+        }
+    }
+
+    /// A bad id/name is an invalid argument; a link receiver that isn't running is an engine-state
+    /// error. Both keep the message the engine's error carries.
+    #[test]
+    fn link_quality_errors_map_to_documented_codes() {
+        use ferrous_engine::LinkQualityError;
+
+        assert_eq!(
+            link_quality_code(&LinkQualityError::UnknownSource("nobody".into())),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            link_quality_code(&LinkQualityError::NotALinkReceiver("Red".into())),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            link_quality_code(&LinkQualityError::NotRunning("Gaming PC".into())),
+            FERROUS_E_ENGINE
+        );
+        assert!(LinkQualityError::NotRunning("Gaming PC".into())
+            .to_string()
+            .contains("not running"));
     }
 }

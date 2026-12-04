@@ -16,6 +16,7 @@ use ferrous_audio::soundboard::SoundboardEngine;
 use ferrous_audio::{AudioEngine, Mixer};
 use ferrous_capture::Source;
 use ferrous_core::{SceneCollection, Settings, SourceConfig, VideoFrame};
+pub use ferrous_link::{LinkQuality, SenderStats};
 use ferrous_output::{Output, OutputConfig, Target};
 use ferrous_render::{Layer, PipelineCounters, Renderer};
 use parking_lot::Mutex;
@@ -35,6 +36,76 @@ pub struct SourcePerf {
     /// Helper processes (FFmpeg, browser) whose CPU/GPU belongs to this source.
     pub pids: Vec<u32>,
 }
+
+/// A running Ferrous Link receiver's connection-quality window, with the scene item it belongs to.
+///
+/// `quality` is the link crate's [`ferrous_link::LinkQuality`]: jitter (p95 and standard deviation),
+/// missing frame slots, reordered frames, late pictures and decode p50/p95/p99 over the receiver's
+/// last 300 frames. All of it is measured at the receiver; nothing crosses the wire.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkReceiverQuality {
+    /// Scene item id (unique within the collection).
+    pub id: u64,
+    /// Scene item name, as shown in the Sources list.
+    pub name: String,
+    /// The configured sender target (a discovered name, `host` or `host:port`).
+    pub sender: String,
+    /// The last 300 frames of connection quality.
+    pub quality: LinkQuality,
+}
+
+/// Why a Link receiver's quality could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkQualityError {
+    /// No scene item has that id or name.
+    UnknownSource(String),
+    /// The item exists but its source is not a [`SourceConfig::LinkReceiver`].
+    NotALinkReceiver(String),
+    /// It is a Link receiver, but no receiver is running for it (hidden and stopped, still
+    /// connecting, or the source failed to start).
+    NotRunning(String),
+}
+
+impl std::fmt::Display for LinkQualityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownSource(query) => write!(
+                f,
+                "no source named \"{query}\": pass a scene item id or its name"
+            ),
+            Self::NotALinkReceiver(name) => {
+                write!(f, "\"{name}\" is not a Ferrous Link receiver")
+            }
+            Self::NotRunning(name) => write!(
+                f,
+                "the Ferrous Link receiver \"{name}\" is not running (the item is hidden, or the source has not started)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LinkQualityError {}
+
+/// What the engine needs from a live Link receiver: its quality window. Implemented by the link
+/// crate's [`ferrous_link::ReceiverStats`]; a test can substitute a fixed snapshot.
+pub(crate) trait LinkQualitySource: Send + Sync {
+    fn quality(&self) -> LinkQuality;
+    fn reset_quality(&self);
+}
+
+impl LinkQualitySource for ferrous_link::ReceiverStats {
+    fn quality(&self) -> LinkQuality {
+        self.quality_snapshot()
+    }
+
+    fn reset_quality(&self) {
+        ferrous_link::ReceiverStats::reset_quality(self);
+    }
+}
+
+/// Running Link receivers by scene item id. Published by the render thread (which owns the
+/// sources) and read by the UI thread; a receiver leaves the map when its source stops.
+pub(crate) type LinkReceivers = HashMap<u64, Arc<dyn LinkQualitySource>>;
 
 /// What the UI wants from the preview: whether to make one at all, how
 /// often (every rendered frame, or a lower cap), and how wide (the size it
@@ -933,6 +1004,9 @@ struct Shared {
     shared_preview_support: Mutex<SharedPreviewSupport>,
     /// Sources the UI asked to retry (a plugin host that gave up). Drained by `sync_sources`.
     source_retry: Arc<Mutex<HashSet<u64>>>,
+    /// Running Link receivers by scene item id. The render thread publishes them from
+    /// `sync_sources`; the UI thread reads the quality window through [`Engine::link_receivers`].
+    link_receivers: Arc<Mutex<LinkReceivers>>,
     /// Generations acquired by consumers but not released yet (keeps retired rings alive).
     shared_preview_leases: Mutex<HashMap<u64, SharedPreviewLease>>,
     /// The last few seconds of frame timings.
@@ -1400,6 +1474,7 @@ impl Engine {
             shared_preview: Mutex::new(None),
             shared_preview_support: Mutex::new(SharedPreviewSupport::default()),
             source_retry: Arc::new(Mutex::new(HashSet::new())),
+            link_receivers: Arc::new(Mutex::new(HashMap::new())),
             shared_preview_leases: Mutex::new(HashMap::new()),
             frame_times: Mutex::new(std::collections::VecDeque::with_capacity(FRAME_HISTORY)),
             frame_notify: Mutex::new(None),
@@ -1699,6 +1774,56 @@ impl Engine {
             .iter()
             .map(|l| (l.cfg.name.clone(), l.sender.port, l.sender.stats.clone()))
             .collect()
+    }
+
+    /// One running Ferrous Link receiver's connection-quality window, by scene item id or name.
+    ///
+    /// `source` is a scene item id (`"7"`) or an item name (`"Gaming PC"`, case-insensitive). The
+    /// quality is measured by the receiver; this only reads the window the render thread published.
+    /// Returns [`LinkQualityError::UnknownSource`] when no item matches,
+    /// [`LinkQualityError::NotALinkReceiver`] when the item is not a link receiver, and
+    /// [`LinkQualityError::NotRunning`] when it is one but its source isn't running.
+    pub fn link_receiver_quality(
+        &self,
+        source: &str,
+    ) -> Result<LinkReceiverQuality, LinkQualityError> {
+        let scenes = self.shared.scenes.lock().clone();
+        let receivers = self.shared.link_receivers.lock().clone();
+        let (item, stats) = resolve_link_receiver(&scenes, &receivers, source)?;
+        Ok(link_receiver_quality_of(item, &*stats))
+    }
+
+    /// Forgets one running Link receiver's quality window (jitter, loss, late, decode percentiles
+    /// and the timestamp reference). The lifetime frame counters and the advertised frame rate are
+    /// untouched, so measuring continues at the same cadence.
+    ///
+    /// Fails like [`Engine::link_receiver_quality`]; nothing is reset when it fails.
+    pub fn reset_link_receiver_quality(&self, source: &str) -> Result<(), LinkQualityError> {
+        let scenes = self.shared.scenes.lock().clone();
+        let receivers = self.shared.link_receivers.lock().clone();
+        let (_, stats) = resolve_link_receiver(&scenes, &receivers, source)?;
+        stats.reset_quality();
+        Ok(())
+    }
+
+    /// Every running Link receiver and its quality window, ordered by scene item id (the shape
+    /// `ferrous_outputs_get_json`'s `link` array adds as `receiver_quality` entries).
+    pub fn link_receivers(&self) -> Vec<LinkReceiverQuality> {
+        let scenes = self.shared.scenes.lock().clone();
+        let receivers = self.shared.link_receivers.lock().clone();
+        let mut out: Vec<LinkReceiverQuality> = scenes
+            .scenes
+            .iter()
+            .flat_map(|scene| &scene.items)
+            .filter(|item| matches!(item.source, SourceConfig::LinkReceiver { .. }))
+            .filter_map(|item| {
+                receivers
+                    .get(&item.id)
+                    .map(|stats| link_receiver_quality_of(item, &**stats))
+            })
+            .collect();
+        out.sort_by_key(|r| r.id);
+        out
     }
 
     /// Smoothed per-source cost by scene item id.
@@ -3090,6 +3215,7 @@ fn render_loop(
         mixer: audio.mixer.clone(),
         events: shared.events.clone(),
         retry: shared.source_retry.clone(),
+        link_receivers: shared.link_receivers.clone(),
     };
     let mut next = Instant::now();
     let mut serial = 0u64;
@@ -4934,6 +5060,66 @@ struct SourceEnv {
     events: Sender<EngineEvent>,
     /// Scene items the UI asked to retry; drained here, on the render thread.
     retry: Arc<Mutex<HashSet<u64>>>,
+    /// Running Link receivers by scene item id, so the UI thread can read their quality window.
+    link_receivers: Arc<Mutex<LinkReceivers>>,
+}
+
+/// Finds the scene item `query` names (by id or case-insensitive name) and the running receiver
+/// published for it.
+fn resolve_link_receiver<'a>(
+    scenes: &'a SceneCollection,
+    receivers: &LinkReceivers,
+    query: &str,
+) -> Result<(&'a ferrous_core::SceneItem, Arc<dyn LinkQualitySource>), LinkQualityError> {
+    let query = query.trim();
+    let by_id = query.parse::<u64>().ok();
+    let item = scenes
+        .scenes
+        .iter()
+        .flat_map(|scene| &scene.items)
+        .find(|item| by_id.is_some_and(|id| item.id == id) || item.name.eq_ignore_ascii_case(query))
+        .ok_or_else(|| LinkQualityError::UnknownSource(query.to_string()))?;
+    if !matches!(item.source, SourceConfig::LinkReceiver { .. }) {
+        return Err(LinkQualityError::NotALinkReceiver(item.name.clone()));
+    }
+    let stats = receivers
+        .get(&item.id)
+        .cloned()
+        .ok_or_else(|| LinkQualityError::NotRunning(item.name.clone()))?;
+    Ok((item, stats))
+}
+
+/// One Link receiver's snapshot for the UI: the item identity plus the quality window right now.
+fn link_receiver_quality_of(
+    item: &ferrous_core::SceneItem,
+    stats: &dyn LinkQualitySource,
+) -> LinkReceiverQuality {
+    LinkReceiverQuality {
+        id: item.id,
+        name: item.name.clone(),
+        sender: match &item.source {
+            SourceConfig::LinkReceiver { sender, .. } => sender.clone(),
+            _ => String::new(),
+        },
+        quality: stats.quality(),
+    }
+}
+
+/// Publishes (or clears) the receiver handle for one scene item after a source sync pass. Holding a
+/// source's stats keeps no source it doesn't already own alive: `ReceiverStats` is an `Arc` the
+/// receiver shares with its thread, and a cleared entry is dropped here.
+fn publish_link_receiver(env: &SourceEnv, id: u64, source: Option<&dyn Source>) {
+    let stats = source.and_then(Source::link_receiver_stats);
+    let mut receivers = env.link_receivers.lock();
+    match stats {
+        Some(stats) => {
+            let stats: Arc<dyn LinkQualitySource> = stats;
+            receivers.insert(id, stats);
+        }
+        None => {
+            receivers.remove(&id);
+        }
+    }
 }
 
 /// Creates, recreates and drops sources so the cache matches every item in
@@ -4971,6 +5157,7 @@ fn sync_sources(
         .collect();
     for id in gone {
         if let Some(c) = cache.remove(&id) {
+            env.link_receivers.lock().remove(&id);
             retired_entries.push(c);
         }
     }
@@ -5014,6 +5201,7 @@ fn sync_sources(
             // Release the mixer channel too: otherwise its filters keep processing silence forever.
             entry.audio = None;
             entry.config = config.clone();
+            env.link_receivers.lock().remove(&id);
             continue;
         }
         if entry.config != *config {
@@ -5118,6 +5306,9 @@ fn sync_sources(
                 *ch.name.lock() = item.name.clone();
             }
         }
+        // A running link receiver's quality is published for the UI thread; any other source (and a
+        // link receiver that stopped) clears its entry.
+        publish_link_receiver(env, id, entry.source.as_deref());
     }
     if !retired_sources.is_empty() || !retired_entries.is_empty() {
         let _ = std::thread::Builder::new()
@@ -5393,6 +5584,7 @@ mod idle_tests {
             mixer: Arc::new(Mixer::default()),
             events,
             retry: Arc::new(Mutex::new(HashSet::new())),
+            link_receivers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -5747,6 +5939,176 @@ mod idle_tests {
         cache.get_mut(&hidden).unwrap().last_attempt = Instant::now() - Duration::from_secs(60); // past the retry throttle
         sync_sources(&mut cache, &c, &env, &on_screen);
         assert!(cache[&hidden].source.is_some());
+    }
+
+    // ---- Ferrous Link receiver quality (published for the shell) ----
+
+    /// A synthetic quality window: every field a value a test can recognise.
+    fn synthetic_quality() -> LinkQuality {
+        LinkQuality {
+            jitter_ms_p95: 1.5,
+            jitter_ms_std: 0.75,
+            loss_permille: 12,
+            late_permille: 34,
+            decode_p50_ms: 2.0,
+            decode_p95_ms: 5.0,
+            decode_p99_ms: 9.0,
+            reordered: 3,
+            window_ms: 4_950.0,
+            samples: 298,
+            displayed: 297,
+            decodes: 296,
+        }
+    }
+
+    /// A fixed snapshot, so the engine path can be tested without a real receiver.
+    struct FixedQuality(LinkQuality);
+
+    impl LinkQualitySource for FixedQuality {
+        fn quality(&self) -> LinkQuality {
+            self.0
+        }
+
+        fn reset_quality(&self) {}
+    }
+
+    /// A window a test can clear, to prove a reset touches only the measurement.
+    struct ResettableQuality(Mutex<LinkQuality>);
+
+    impl LinkQualitySource for ResettableQuality {
+        fn quality(&self) -> LinkQuality {
+            *self.0.lock()
+        }
+
+        fn reset_quality(&self) {
+            *self.0.lock() = LinkQuality::default();
+        }
+    }
+
+    /// A source that only has a receiver's stats (no capture), like a real `LinkSource`.
+    struct FakeLink(Arc<ferrous_link::ReceiverStats>);
+
+    impl Source for FakeLink {
+        fn latest_frame(&mut self) -> Option<VideoFrame> {
+            None
+        }
+
+        fn link_receiver_stats(&self) -> Option<Arc<ferrous_link::ReceiverStats>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// One scene with a Link receiver (id returned) and a colour source.
+    fn link_collection() -> (SceneCollection, u64, u64) {
+        let mut c = SceneCollection::default();
+        c.scenes = vec![ferrous_core::Scene::new("A")];
+        let link = c.add_item_to(
+            0,
+            "Gaming PC",
+            SourceConfig::LinkReceiver {
+                sender: "10.0.0.2:47778".into(),
+                pin: String::new(),
+            },
+        );
+        let colour = c.add_item_to(0, "Red", color());
+        (c, link, colour)
+    }
+
+    #[test]
+    fn receiver_quality_resolves_by_id_and_name_with_the_live_window() {
+        let (c, id, _) = link_collection();
+        let mut receivers: LinkReceivers = HashMap::new();
+        receivers.insert(id, Arc::new(FixedQuality(synthetic_quality())));
+
+        for query in [id.to_string(), "Gaming PC".into(), "gaming pc".into()] {
+            let (item, stats) =
+                resolve_link_receiver(&c, &receivers, &query).expect("the receiver by id or name");
+            let info = link_receiver_quality_of(item, &*stats);
+            assert_eq!(info.id, id);
+            assert_eq!(info.name, "Gaming PC");
+            assert_eq!(info.sender, "10.0.0.2:47778");
+            assert_eq!(info.quality, synthetic_quality(), "query {query:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_wrong_or_stopped_source_reports_which_it_is() {
+        let (c, _, colour) = link_collection();
+        let mut receivers: LinkReceivers = HashMap::new();
+
+        match resolve_link_receiver(&c, &receivers, "no such source") {
+            Err(LinkQualityError::UnknownSource(query)) => assert_eq!(query, "no such source"),
+            _ => panic!("an unknown name must be UnknownSource"),
+        }
+        assert!(LinkQualityError::UnknownSource("no such source".into())
+            .to_string()
+            .contains("no source named"));
+
+        match resolve_link_receiver(&c, &receivers, &colour.to_string()) {
+            Err(LinkQualityError::NotALinkReceiver(name)) => assert_eq!(name, "Red"),
+            _ => panic!("a colour source must be NotALinkReceiver"),
+        }
+        let message = LinkQualityError::NotALinkReceiver("Red".into()).to_string();
+        assert!(message.contains("not a Ferrous Link receiver"), "{message}");
+
+        // A configured link receiver with no published stats is not running.
+        match resolve_link_receiver(&c, &receivers, "Gaming PC") {
+            Err(LinkQualityError::NotRunning(name)) => assert_eq!(name, "Gaming PC"),
+            _ => panic!("a receiver that hasn't started must be NotRunning"),
+        }
+
+        // Publishing it makes the same query succeed.
+        let id = c.scenes[0]
+            .items
+            .iter()
+            .find(|i| i.name == "Gaming PC")
+            .unwrap()
+            .id;
+        receivers.insert(id, Arc::new(FixedQuality(LinkQuality::default())));
+        assert!(resolve_link_receiver(&c, &receivers, "Gaming PC").is_ok());
+    }
+
+    #[test]
+    fn a_running_source_publishes_its_receiver_and_stopping_clears_it() {
+        let env = test_env();
+        let stats = Arc::new(ferrous_link::ReceiverStats::default());
+        let link = FakeLink(stats.clone());
+
+        publish_link_receiver(&env, 7, Some(&link));
+        {
+            let receivers = env.link_receivers.lock();
+            assert!(
+                receivers.contains_key(&7),
+                "a link source publishes its stats"
+            );
+            assert_eq!(receivers[&7].quality(), LinkQuality::default());
+        }
+
+        // A non-link source (and a link source that stopped) owns no entry.
+        publish_link_receiver(&env, 7, None);
+        assert!(!env.link_receivers.lock().contains_key(&7));
+    }
+
+    #[test]
+    fn reset_clears_only_the_quality_window() {
+        let (c, id, _) = link_collection();
+        let window = Arc::new(ResettableQuality(Mutex::new(synthetic_quality())));
+        let mut receivers: LinkReceivers = HashMap::new();
+        receivers.insert(id, window.clone() as Arc<dyn LinkQualitySource>);
+
+        let (item, stats) = resolve_link_receiver(&c, &receivers, "Gaming PC").unwrap();
+        link_receiver_quality_of(item, &*stats);
+        stats.reset_quality();
+
+        let (item, stats) = resolve_link_receiver(&c, &receivers, "Gaming PC")
+            .expect("the receiver is still published: only its window was cleared");
+        let info = link_receiver_quality_of(item, &*stats);
+        assert_eq!(info.quality, LinkQuality::default());
+        assert_eq!(info.id, id);
+        assert_eq!(info.name, "Gaming PC");
+        assert_eq!(info.sender, "10.0.0.2:47778");
+        // Only the measurement was cleared: the receiver is still published, same handle.
+        assert!(receivers.contains_key(&id));
     }
 }
 

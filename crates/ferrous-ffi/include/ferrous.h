@@ -729,7 +729,7 @@ void ferrous_engine_destroy(struct FerrousEngine *handle);
  *
  * The JSON must be a whole settings object (it is deserialised, not merged). This may block:
  * changing video/audio-device settings restarts the render thread and audio, and is refused
- * (`FERROUS_E_ENGINE`) while recording/streaming. Call it from a worker thread, or use
+ * (`FERROUS_E_ENGINE`) while any output is live (record, stream, replay or vcam);
  * [`ferrous_engine_apply_settings_async`].
  *
  * # Safety
@@ -1055,7 +1055,12 @@ void ferrous_vcam_stop(struct FerrousEngine *handle);
  * `reconnecting`, `connected` and `error`. `elapsed_secs`, `frames` and `bytes` come from the
  * engine for every output while it runs (the engine's own clock and counters, not the FFI's);
  * `bytes` is the file size on disk for a recording whose path is known. `link` is an array of
- * running Ferrous Link senders.
+ * running Ferrous Link entries: senders keep their keys (`name`, `port`, `clients`, `frames_sent`,
+ * `frames_dropped`, `frames_skipped`, `bytes_sent`, `kbps`, `quality`), and each running receiver
+ * adds an entry with `"role": "receiver"`, `source_id`, `sender` and `receiver_quality` (the
+ * serialized `LinkQuality`: `jitter_ms_p95`, `jitter_ms_std`, `loss_permille`, `late_permille`,
+ * `decode_p50_ms`, `decode_p95_ms`, `decode_p99_ms`, `reordered`, `window_ms`, `samples`,
+ * `displayed`, `decodes`). Receiver entries are additive: nothing about a sender entry changed.
  *
  * This is a cheap poll: it uses `try_lock`, so it never waits for a synchronous settings apply.
  * It also reconciles an output the engine already ended on its own and emits
@@ -1065,6 +1070,23 @@ void ferrous_vcam_stop(struct FerrousEngine *handle);
  * `handle` must be live; `out_json` writable for one `char*`.
  */
 FerrousCode ferrous_outputs_get_json(struct FerrousEngine *handle, char **out_json);
+
+/**
+ * Forgets one running Ferrous Link receiver's connection-quality window.
+ *
+ * `source_id_or_name` is a scene item id (`"7"`) or an item name (`"Gaming PC"`), matching the
+ * `source_id`/`name` of a `link` entry with `"role": "receiver"`. Only the quality window is
+ * cleared (jitter, loss, late, decode percentiles and the timestamp reference); the receiver keeps
+ * running and its lifetime frame counters and advertised frame rate are untouched.
+ *
+ * Returns `FERROUS_E_INVALID` for a null/empty argument, an unknown source or a source that is not
+ * a Link receiver; `FERROUS_E_ENGINE` when the receiver is not running (not shown yet or stopped
+ * while idle); `FERROUS_E_NOT_RUNNING`/`FERROUS_E_BUSY` from the engine handle.
+ *
+ * # Safety
+ * `handle` must be live; `source_id_or_name` must be NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_link_quality_reset(struct FerrousEngine *handle, const char *source_id_or_name);
 
 /**
  * Applies a preview configuration.

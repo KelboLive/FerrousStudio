@@ -35,6 +35,24 @@ pub use ffsource::{list_audio_devices, list_video_devices, FfmpegSource};
 /// Video and audio from another Ferrous (Ferrous Link). Reconnects by itself.
 pub struct LinkSource(ferrous_link::LinkReceiver);
 
+impl LinkSource {
+    /// The receiver's connection-quality window (arrival jitter, missing slots, reorders, late
+    /// pictures and decode percentiles over the last 300 frames). Forwards to
+    /// [`ferrous_link::LinkReceiver::quality`]; see `ferrous_link::quality`.
+    ///
+    /// Cheap enough for a timer or a stats dock, not for a per-frame call: it copies and sorts the
+    /// window.
+    pub fn quality(&self) -> ferrous_link::LinkQuality {
+        self.0.quality()
+    }
+
+    /// Forgets the receiver's quality window (a user asking for fresh numbers). The lifetime frame
+    /// counters and the advertised frame rate stay; the next session resets it anyway.
+    pub fn reset_quality(&self) {
+        self.0.stats.reset_quality();
+    }
+}
+
 impl Source for LinkSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
         self.0.latest_frame()
@@ -44,6 +62,12 @@ impl Source for LinkSource {
     /// [`ferrous_core::VideoFrame::src_nv12`]); `None` for the other link codecs.
     fn latest_gpu_frame(&mut self) -> Option<VideoFrame> {
         self.0.latest_nv12_frame()
+    }
+
+    /// Lets the engine publish this receiver's stats so the shell can read the quality window while
+    /// the source itself lives on the render thread (see [`Source::link_receiver_stats`]).
+    fn link_receiver_stats(&self) -> Option<Arc<ferrous_link::ReceiverStats>> {
+        Some(self.0.stats.clone())
     }
 }
 
@@ -122,6 +146,16 @@ pub trait Source: Send {
     /// Helper processes this source runs (for per-source CPU/GPU accounting).
     fn pids(&self) -> Vec<u32> {
         Vec::new()
+    }
+    /// The live Ferrous Link receiver behind this source, when it is a
+    /// [`SourceConfig::LinkReceiver`]: the receiver's own stats, including the connection-quality
+    /// window ([`ferrous_link::ReceiverStats::quality_snapshot`]).
+    ///
+    /// The engine publishes this handle while the source runs, so the shell can read the quality
+    /// without owning the source (which only the render thread may touch). `None` for every other
+    /// source.
+    fn link_receiver_stats(&self) -> Option<Arc<ferrous_link::ReceiverStats>> {
+        None
     }
     /// Applies changed settings in place (no restart). Returns false if the
     /// source must be recreated instead.
