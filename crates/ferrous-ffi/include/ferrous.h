@@ -819,6 +819,12 @@ FerrousCode ferrous_engine_status_json(struct FerrousEngine *handle, char **out)
  * `"gpu_timestamps"` is the collection flag (see [`ferrous_engine_set_gpu_timestamps`]) and
  * `"gpu_ms"` is null while collection is off or no frame has reported a reading yet.
  *
+ * `"gpu"` carries the device epoch and recovery state (M2): `epoch` (1 before any rebuild, +1 per
+ * compositor rebuild; anything opened from the device under an earlier epoch is dead), `resets`
+ * (completed rebuilds), `recovering` (true between a confirmed loss and the publish), `cpu_fallback`
+ * (the last recovery fell back to the CPU compositor) and `reason` (the last loss reason, or null).
+ * While the status cannot be read the object reports the startup values, not a loss.
+ *
  * Work counters accumulate since the engine started; divide a counter by `frames` for a
  * per-frame figure. Gauges (`vram_bytes`, `encoder_sessions`, `compose_width`, ...) describe the
  * moment of the call. Polling is cheap and never blocks the render thread: a `try_lock` miss

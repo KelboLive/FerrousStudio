@@ -838,12 +838,35 @@ pub unsafe extern "C" fn ferrous_engine_status_json(
     })
 }
 
+/// The `"gpu"` object of the stats JSON (M2 stage 4): the device epoch and recovery state.
+///
+/// Built from the same [`EngineStatus`] sample as the rest of the statistics, so it costs nothing
+/// extra. `epoch` is clamped to 1 because a status that has never been published (async
+/// start/apply, a `try_lock` miss) reads 0; the shell must be able to treat `epoch` as a real
+/// generation and `1` is the value the engine starts at. Nothing here invents a loss: `reason` is
+/// the engine's own last reason (null when it has none).
+fn gpu_stats_json(status: &EngineStatus) -> serde_json::Value {
+    serde_json::json!({
+        "epoch": status.gpu_epoch.max(1),
+        "resets": status.gpu_resets,
+        "recovering": status.gpu_recovering,
+        "cpu_fallback": status.gpu_cpu_fallback,
+        "reason": status.gpu_loss_reason,
+    })
+}
+
 /// A JSON statistics snapshot for the Stats and Performance docks: everything the status line
 /// does not carry (GPU time, GPU wait/stalls, lagged frames, worst frame time), the full pipeline
 /// counters with the frame count they cover, and per-destination stream state.
 ///
 /// `"gpu_timestamps"` is the collection flag (see [`ferrous_engine_set_gpu_timestamps`]) and
 /// `"gpu_ms"` is null while collection is off or no frame has reported a reading yet.
+///
+/// `"gpu"` carries the device epoch and recovery state (M2): `epoch` (1 before any rebuild, +1 per
+/// compositor rebuild; anything opened from the device under an earlier epoch is dead), `resets`
+/// (completed rebuilds), `recovering` (true between a confirmed loss and the publish), `cpu_fallback`
+/// (the last recovery fell back to the CPU compositor) and `reason` (the last loss reason, or null).
+/// While the status cannot be read the object reports the startup values, not a loss.
 ///
 /// Work counters accumulate since the engine started; divide a counter by `frames` for a
 /// per-frame figure. Gauges (`vram_bytes`, `encoder_sessions`, `compose_width`, ...) describe the
@@ -973,6 +996,9 @@ pub unsafe extern "C" fn ferrous_engine_stats_json(
         }
         pipeline.insert("compose_width".into(), p.compose_width.into());
         pipeline.insert("compose_height".into(), p.compose_height.into());
+        // M2 stage 4: the device epoch and recovery state the Qt shell consumes (`recovering`/
+        // `epoch` are the contract).
+        let gpu = gpu_stats_json(&status);
         let json = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "abi_version": FERROUS_ABI_VERSION,
@@ -986,6 +1012,7 @@ pub unsafe extern "C" fn ferrous_engine_stats_json(
             "gpu_ms": status.gpu_ms,
             "gpu_wait_ms": status.gpu_wait_ms,
             "gpu_stalls": status.gpu_stalls,
+            "gpu": gpu,
             "lagged_frames": status.lagged_frames,
             "frames": status.pipeline_frames,
             "recording": status.recording.active,
@@ -1294,5 +1321,46 @@ fn run_apply(inner: &EngineInner, settings: Box<Settings>) {
                 .events
                 .push(QueuedEvent::settings_failed(FERROUS_E_PANIC, message));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// M2 stage 4: the `"gpu"` object is built from [`EngineStatus`], adds no engine fields, and a
+    /// status that was never published reports the startup values (epoch 1) rather than 0 or a
+    /// fabricated loss. This is the state the `starting`/`busy` paths of the stats call use.
+    #[test]
+    fn gpu_stats_json_defaults_to_the_startup_epoch_without_a_loss() {
+        let gpu = gpu_stats_json(&EngineStatus::default());
+        assert_eq!(gpu["epoch"], 1);
+        assert_eq!(gpu["resets"], 0);
+        assert_eq!(gpu["recovering"], false);
+        assert_eq!(gpu["cpu_fallback"], false);
+        assert!(gpu["reason"].is_null());
+        assert_eq!(gpu.as_object().expect("gpu object").len(), 5);
+    }
+
+    /// The object mirrors a published status one-for-one: the epoch moves with a rebuild, the
+    /// counters/flags are the engine's own values and the reason is the last loss text.
+    #[test]
+    fn gpu_stats_json_mirrors_a_published_status() {
+        let status = EngineStatus {
+            gpu_epoch: 12,
+            gpu_resets: 11,
+            gpu_recovering: true,
+            gpu_cpu_fallback: true,
+            gpu_loss_reason: Some("DXGI_ERROR_DEVICE_REMOVED".to_string()),
+            ..EngineStatus::default()
+        };
+        let gpu = gpu_stats_json(&status);
+        assert_eq!(gpu["epoch"], 12);
+        assert_eq!(gpu["resets"], 11);
+        assert_eq!(gpu["recovering"], true);
+        assert_eq!(gpu["cpu_fallback"], true);
+        assert_eq!(gpu["reason"], "DXGI_ERROR_DEVICE_REMOVED");
+        assert!(gpu["epoch"].is_u64());
+        assert!(gpu["resets"].is_u64());
     }
 }

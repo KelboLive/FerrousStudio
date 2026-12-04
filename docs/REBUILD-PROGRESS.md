@@ -125,7 +125,7 @@ still marked open); this page follows the commits and code comments.
 
 | Area | Scope | Uncommitted |
 |---|---|---|
-| M2 stage 2+3 (rebuild, outputs) | `5fce990`, `9291077`, `eb00fe0` | The render loop rebuilds after a loss (retires the ring, re-applies every setter, re-runs capability probes, bumps epoch and ring generation, one loss + one rebuilt event per rebuild), and running outputs survive it: zero-copy re-attaches and forces an IDR, FFmpeg outputs get the last frame repeated for the ~0.5 s gap, recording rolls a new segment, replay restarts into a fresh ring and a Save pressed during the restart is queued and written from the new ring. Verified: e2e 5/5 (recovered clip 120 frames/4.02 s; 10 losses with a 886 ms worst picture gap; IDR contract), render 99, engine 52, output 40, clippy/fmt clean, and 10 further rebuilds measure **-0.70 % handles / 0.00 % VRAM** against a warm baseline (each rebuild nets -9 handles and -85 MB; the earlier "leak" was the gate comparing a cold process with the steady state). | merged |
+| M2 stage 2+4 (rebuild, outputs, FFI stats) | `5fce990`, `9291077`, `eb00fe0` | The render loop rebuilds after a loss (retires the ring, re-applies every setter, re-runs capability probes, bumps epoch and ring generation, one loss + one rebuilt event per rebuild), and running outputs survive it: zero-copy re-attaches and forces an IDR, FFmpeg outputs get the last frame repeated for the ~0.5 s gap, recording rolls a new segment, replay restarts into a fresh ring and a Save pressed during the restart is queued and written from the new ring. Verified: e2e 5/5 (recovered clip 120 frames/4.02 s; 10 losses with a 886 ms worst picture gap; IDR contract), render 99, engine 52, output 40, clippy/fmt clean, and 10 further rebuilds measure **-0.70 % handles / 0.00 % VRAM** against a warm baseline (each rebuild nets -9 handles and -85 MB; the earlier "leak" was the gate comparing a cold process with the steady state). **Stage 4** (uncommitted): `ferrous_engine_stats_json` gains the additive `"gpu"` object (`epoch`, `resets`, `recovering`, `cpu_fallback`, `reason`) read from the existing `EngineStatus`; ABI unchanged, header doc-only regen. Verified: ferrous-ffi lib 34/34, abi 29/29 (shape/type assertions only - the loss hook is debug-engine-only and this crate runs none), clippy `-D warnings`, fmt, `check.bat` C11/C++17. | merged; stage 4 pending commit |
 | Qt remaining panels | Link/audio panel (receiver entries and `ferrous_link_quality_reset` have no UI), P1-6 multiview/projector renderer, benchmark tab, and the a11y tail (KDDW title bars, NVDA session, 125 % geometry). | None yet. |
 
 ## Next queue (dependency order)
@@ -144,8 +144,10 @@ still marked open); this page follows the commits and code comments.
    does not own yet (filters, transforms, media transport, scene-item order).
 5. **M2 device loss.** Stages 1-3 are done and merged (`9b30ab7`..`eb00fe0`): detection and
    reporting, the rebuild with a warm-baseline 2 % gate, and running outputs surviving it (new
-   segment, forced IDR, replay restart with a queued Save). Stage 4 (FFI epoch/stats fields) and
-   stage 5 (Qt banner + preview re-open) remain; both are small and `ui-qt` is free now.
+   segment, forced IDR, replay restart with a queued Save). Stage 4 (FFI epoch/stats fields) is
+   written and tested in the working tree (`"gpu"` in `ferrous_engine_stats_json`, ABI unchanged),
+   pending commit. Stage 5 (Qt banner + preview re-open) remains; it is small and `ui-qt` is free
+   now.
 6. **Startup budget remainder.** S1 GPU preview default on DX12 (with a CPU/window fallback) and
    the rest of `docs/STARTUP-UI-BUDGET.md`; S6 plugin discovery and the log file are done.
 7. **Validation / hardware matrix.** The runbook is in `docs/VALIDATION.md`; P0-3 async and

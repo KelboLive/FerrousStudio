@@ -398,6 +398,26 @@ fn async_start_and_settings_apply_signal_completion_events() {
             Some("starting" | "running" | "applying" | "busy" | "failed")
         ));
 
+        // Stats answer during the same window (M2 stage 4): a status that cannot be read reports
+        // the startup epoch and no loss rather than omitting `gpu` or inventing one.
+        let mut stats_json: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            ferrous_engine_stats_json(handle, &mut stats_json),
+            FERROUS_OK
+        );
+        let stats: serde_json::Value = serde_json::from_str(&take_string(stats_json)).unwrap();
+        let gpu = &stats["gpu"];
+        assert!(gpu.is_object(), "gpu must be an object while starting");
+        assert!(
+            gpu["epoch"].as_u64().is_some_and(|epoch| epoch >= 1),
+            "epoch is at least 1 even before the render thread publishes it, got {}",
+            gpu["epoch"]
+        );
+        assert!(gpu["resets"].is_u64());
+        assert!(gpu["recovering"].is_boolean());
+        assert!(gpu["cpu_fallback"].is_boolean());
+        assert!(gpu["reason"].is_null());
+
         // Queue a settings apply while the start is still in flight. The worker must run it
         // after the start and report completion through events, in submission order.
         let default_settings =
@@ -1529,6 +1549,67 @@ fn stats_json_reports_pipeline_counters_and_rejects_null_arguments() {
         assert!(
             json["destinations"].is_array(),
             "destinations must be a list"
+        );
+        // M2 stage 4 is additive: every key the docks already read is still present.
+        for key in [
+            "version",
+            "abi_version",
+            "state",
+            "ready",
+            "renderer",
+            "fps",
+            "render_ms",
+            "max_frame_ms",
+            "gpu_timestamps",
+            "gpu_ms",
+            "gpu_wait_ms",
+            "gpu_stalls",
+            "lagged_frames",
+            "frames",
+            "recording",
+            "streaming",
+            "recording_path",
+            "scene_count",
+            "current_scene",
+            "destinations",
+            "system",
+            "pipeline",
+        ] {
+            assert!(json.get(key).is_some(), "stats.{key} must still be present");
+        }
+        assert!(json["fps"].is_number(), "fps must be a number");
+        assert!(json["render_ms"].is_number(), "render_ms must be a number");
+        assert!(
+            json["lagged_frames"].is_number(),
+            "lagged_frames must be a number"
+        );
+        // The device epoch/recovery object: all five keys, the documented types, and the startup
+        // values on a healthy engine (no loss can be forced from this crate, so shape only).
+        let gpu = &json["gpu"];
+        assert!(gpu.is_object(), "gpu must be an object, got {gpu}");
+        for key in ["epoch", "resets", "recovering", "cpu_fallback", "reason"] {
+            assert!(gpu.get(key).is_some(), "gpu.{key} must be present");
+        }
+        assert_eq!(
+            gpu.as_object().expect("gpu object").len(),
+            5,
+            "gpu carries exactly the five documented keys"
+        );
+        assert!(
+            gpu["epoch"].as_u64().is_some_and(|epoch| epoch >= 1),
+            "epoch starts at 1, got {}",
+            gpu["epoch"]
+        );
+        assert!(gpu["resets"].is_u64(), "resets must be an unsigned integer");
+        assert!(gpu["recovering"].is_boolean(), "recovering must be a flag");
+        assert!(
+            gpu["cpu_fallback"].is_boolean(),
+            "cpu_fallback must be a flag"
+        );
+        assert!(
+            gpu["reason"].is_null(),
+            "a healthy engine has no loss reason, got {}",
+            gpu["reason"]
         );
         let pipeline = &json["pipeline"];
         for key in [

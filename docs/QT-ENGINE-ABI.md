@@ -259,6 +259,23 @@ int32_t ferrous_link_quality_reset(FerrousEngine* handle, const char* source_id_
 The Qt shell does not resolve `ferrous_link_quality_reset` yet: there is no Link/audio panel. The
 export ships in the staged `ferrous_ffi.dll`, so a panel can bind it without a payload change.
 
+### 2.3 Stats JSON: the `gpu` object (M2 stage 4)
+
+`ferrous_engine_stats_json` also carries the device epoch and recovery state as
+`"gpu": {"epoch": 12, "resets": 11, "recovering": false, "cpu_fallback": false, "reason": "..."|null}`
+(additive: no ABI version change and no new entry point). `epoch` is the device generation behind
+the shared preview: 1 before any rebuild and +1 per compositor rebuild, so everything opened from
+the device under an earlier epoch (shared textures, fences, encoder groups) is dead and the shell
+re-opens its preview when the number changes - a rebuild also advances the ring's `generation`, but
+ordinary preview toggles/resizes advance only that generation, so compare the epoch for recovery
+and the acquired generation for re-open. `resets` counts completed rebuilds; `recovering` is true
+from a confirmed loss until the publish (keep drawing the last frame, which stays valid through its
+lease, and `ferrous_preview_shared_acquire` keeps returning its existing not-ready code meanwhile);
+`cpu_fallback` says the last recovery gave up on the GPU, so the CPU compositor is in use until
+restart; `reason` is the last loss text or null. The object is always present - when the status
+cannot be read (async start/apply, `try_lock` miss) it reports `epoch: 1, resets: 0, recovering:
+false, cpu_fallback: false, reason: null` rather than inventing a loss.
+
 ## 3. GPU handoff: recommendation
 
 | Option | Mechanism | Qt 6.8 risk | HDR | Resize | Vsync | Device loss |
