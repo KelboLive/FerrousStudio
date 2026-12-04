@@ -2008,6 +2008,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-migrate-ffi"
+version = "1.1.6"
+dependencies = [
+ "dirs",
+ "ferrous-core",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrous-nvenc"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,312 @@
+{
+  "scenes": [
+    {
+      "name": "Game",
+      "items": [
+        {
+          "id": 1,
+          "name": "Main Display",
+          "source": {
+            "kind": "display_capture",
+            "monitor_index": 0,
+            "capture_cursor": true,
+            "max_fps": 0
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_sync_ms": 0,
+          "legacy_flag": true
+        },
+        {
+          "id": 2,
+          "name": "Overlay scene",
+          "source": {
+            "kind": "scene",
+            "name": "Overlay"
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_sync_ms": 0
+        },
+        {
+          "id": 3,
+          "name": "Display clone",
+          "source": {
+            "kind": "clone",
+            "source": 1
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_sync_ms": 0
+        },
+        {
+          "id": 4,
+          "name": "Hologram",
+          "source": {
+            "kind": "hologram",
+            "depth": 3
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_sync_ms": 0
+        },
+        {
+          "id": 5,
+          "name": "Clone of hologram",
+          "source": {
+            "kind": "clone",
+            "source": 4
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_sync_ms": 0
+        },
+        {
+          "id": 6,
+          "name": "Remote cam",
+          "source": {
+            "kind": "link_receiver",
+            "sender": "studio-pc",
+            "pin": "LEGACY-LINK-PIN-88"
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_sync_ms": 0
+        },
+        {
+          "id": 8,
+          "name": "Broken capture",
+          "source": {
+            "kind": "display_capture",
+            "capture_cursor": true
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_sync_ms": 0
+        },
+        {
+          "id": 9,
+          "name": "Missing scene",
+          "source": {
+            "kind": "scene",
+            "name": "Nowhere"
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_sync_ms": 0
+        }
+      ]
+    },
+    {
+      "name": "Overlay",
+      "items": [
+        {
+          "id": 7,
+          "name": "Title",
+          "source": {
+            "kind": "text",
+            "text": "Hello",
+            "size": 48.0,
+            "bgra": [
+              255,
+              255,
+              255,
+              255
+            ]
+          },
+          "visible": true,
+          "locked": false,
+          "keep_running": false,
+          "transform": {
+            "x": 0.0,
+            "y": 0.0,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "crop": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "opacity": 1.0
+          },
+          "video_filters": [],
+          "audio_filters": [],
+          "audio_tracks": 1,
+          "audio_monitor": 0,
+          "audio_volume": 1.0,
+          "audio_muted": false,
+          "audio_sync_ms": 0
+        }
+      ]
+    }
+  ],
+  "current": 9,
+  "next_id": 3,
+  "transition": {
+    "kind": {
+      "kind": "fade"
+    },
+    "duration_ms": 300
+  }
+}

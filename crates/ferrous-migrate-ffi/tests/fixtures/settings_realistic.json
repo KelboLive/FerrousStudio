@@ -1,0 +1,187 @@
+{
+  "video": {
+    "base_width": 1920,
+    "base_height": 1080,
+    "output_width": 1920,
+    "output_height": 1080,
+    "fps": 60,
+    "renderer": "Auto",
+    "vertical": null,
+    "gpu_priority": true,
+    "zero_copy_encoding": true,
+    "gpu_preview": false,
+    "gpu_link_frames": false,
+    "legacy_scaler": "bicubic"
+  },
+  "stream": {
+    "service": "Twitch",
+    "server": "rtmp://live.twitch.tv/app",
+    "key": "LEGACY-STREAM-KEY-7f3a9c",
+    "encoder": {
+      "encoder": "libx264",
+      "rate_control": "Cbr",
+      "bitrate_kbps": 6500,
+      "quality": 23,
+      "preset": "veryfast",
+      "keyframe_interval_secs": 2,
+      "b_frames": 2,
+      "custom_args": ""
+    },
+    "audio_bitrate_kbps": 160,
+    "audio_track": 0
+  },
+  "record": {
+    "folder": "C:\\Users\\Streamer\\Videos",
+    "format": "Mkv",
+    "same_as_stream": false,
+    "encoder": {
+      "encoder": "libx264",
+      "rate_control": "Quality",
+      "bitrate_kbps": 40000,
+      "quality": 20,
+      "preset": "veryfast",
+      "keyframe_interval_secs": 2,
+      "b_frames": 2,
+      "custom_args": ""
+    },
+    "audio_codec": "Aac",
+    "audio_bitrate_kbps": 192,
+    "filename_format": "%Y-%m-%d %H-%M-%S",
+    "audio_tracks": 1,
+    "output_size": null
+  },
+  "audio": {
+    "desktop_device": null,
+    "desktop_enabled": true,
+    "mic_device": null,
+    "mic_enabled": true,
+    "desktop_volume": 1.0,
+    "mic_volume": 1.0,
+    "desktop_name": "",
+    "mic_name": "",
+    "desktop_muted": false,
+    "mic_muted": false,
+    "desktop_filters": [],
+    "mic_filters": [],
+    "desktop_tracks": 1,
+    "mic_tracks": 1,
+    "desktop_monitor": 0,
+    "mic_monitor": 0,
+    "desktop_delay_ms": 0,
+    "mic_delay_ms": 0,
+    "monitor_device": null,
+    "extra_inputs": []
+  },
+  "ffmpeg_path": "",
+  "replay": {
+    "seconds": 30,
+    "format": "Mp4",
+    "vertical_too": false
+  },
+  "hotkeys": [
+    {
+      "keys": "Ctrl+Shift+R",
+      "action": "toggle_recording"
+    },
+    {
+      "keys": "F9",
+      "action": "switch_scene",
+      "scene": "Game"
+    },
+    {
+      "keys": "Alt + 1",
+      "action": "play_sound",
+      "pad": "p1"
+    }
+  ],
+  "remote": {
+    "enabled": true,
+    "port": 4455,
+    "password": "LEGACY-REMOTE-PW-q9",
+    "allow_network": false
+  },
+  "destinations": [
+    {
+      "enabled": true,
+      "name": "YouTube",
+      "server": "rtmp://a.rtmp.youtube.com/live2",
+      "key": "LEGACY-DEST-KEY-b81d",
+      "ask_each_time": false,
+      "canvas": "Main",
+      "output_width": 0,
+      "output_height": 0,
+      "encoder": {
+        "encoder": "libx264",
+        "rate_control": "Cbr",
+        "bitrate_kbps": 6000,
+        "quality": 23,
+        "preset": "veryfast",
+        "keyframe_interval_secs": 2,
+        "b_frames": 2,
+        "custom_args": ""
+      },
+      "audio_bitrate_kbps": 160,
+      "audio_track": 0
+    }
+  ],
+  "links": [
+    {
+      "enabled": true,
+      "name": "Laptop",
+      "pin": "LEGACY-PIN-4471",
+      "port": 5000
+    }
+  ],
+  "cpu_mode": "auto",
+  "ui": {
+    "docks": {
+      "stats": "Docked"
+    },
+    "hidden_stats": [],
+    "recent_sources": [],
+    "perf_current_scene_only": false,
+    "setup_done": false,
+    "layout": "(surfaces:[Main((nodes:[Linear((rect:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),dir:Horizontal,children:[(1),(2),(3)],shares:[0.19,0.5994,0.2106],fully_collapsed:false,collapsed_leaf_count:0)),Leaf((rect:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),viewport:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),tabs:[Scenes,Sources],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false)),Leaf((rect:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),viewport:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),tabs:[Preview],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false)),Leaf((rect:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),viewport:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),tabs:[Controls,Mixer,Stats],active:(1),scroll:0.0,collapsed:false,tab_bar_hidden:false))],focused_node:Some((2)),collapsed:false,collapsed_leaf_count:0)),Window((nodes:[Leaf((rect:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),viewport:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),tabs:[Soundboard,Custom(3)],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false))],focused_node:None,collapsed:false,collapsed_leaf_count:0),(screen_rect:Some((min:(x:300.0,y:200.0),max:(x:940.0,y:580.0))),dragged:false,next_position:None,next_size:None,expanded_height:None,new:false,minimized:false))],focused_surface:Some((0)))",
+    "saved_layouts": {
+      "Streaming": "(surfaces:[Main((nodes:[Horizontal((rect:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),fraction:0.25,fully_collapsed:false,collapsed_leaf_count:0)),Leaf((rect:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),viewport:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),tabs:[Scenes],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false)),Vertical((rect:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),fraction:0.7,fully_collapsed:false,collapsed_leaf_count:0)),Empty,Empty,Leaf((rect:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),viewport:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),tabs:[Preview],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false)),Leaf((rect:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),viewport:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),tabs:[Mixer],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false))],focused_node:None,collapsed:false,collapsed_leaf_count:0))],focused_surface:Some((0)))"
+    },
+    "lock_layout": false,
+    "mixer_vertical": true,
+    "custom_docks": [
+      {
+        "id": 3,
+        "name": "Chat",
+        "url": "https://chat.example.test/popout"
+      }
+    ],
+    "preview_enabled": true,
+    "preview_max_fps": 0,
+    "vertical_preview_detail": 0,
+    "preview_slow_when_inactive": true,
+    "layout_rev": 2,
+    "theme": "thunderhead",
+    "glass": 0,
+    "motion": 0,
+    "simple_mode": false,
+    "advanced_layout": null,
+    "ui_scale": 1.0,
+    "high_contrast": false,
+    "meter_patterns": false,
+    "tour_done": false,
+    "preflight": true,
+    "max_fps": 60,
+    "mixer_collapsed_groups": [],
+    "check_updates": true,
+    "reduce_motion": true
+  },
+  "recording_presets": [],
+  "soundboard": {
+    "pads": [],
+    "duck_db": 0.0,
+    "duck_channels": [
+      "mic"
+    ],
+    "starters_added": false
+  },
+  "obs_compat_mode": true
+}

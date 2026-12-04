@@ -1,0 +1,17 @@
+[package]
+name = "ferrous-migrate-ffi"
+description = "Discovery and conversion of an existing egui profile into what the Qt shell can apply (C ABI; read-only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_migrate_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+dirs.workspace = true
+ferrous-core.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -21,6 +21,7 @@ members = [
     "crates/ferrous-obsimport-ffi",
     "crates/ferrous-preflight-ffi",
     "crates/ferrous-diagnostics-ffi",
+    "crates/ferrous-migrate-ffi",
     "crates/ferrous-filters-ffi",
     "crates/ferrous-hotkeys-ffi",
     "crates/ferrous-link",
