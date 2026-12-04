@@ -21,7 +21,7 @@ Not in this build — plainly:
 | Missing | What happens today |
 |---|---|
 | Settings and scene persistence | Engine settings and scenes are not saved between runs. The engine starts from defaults every launch; applied settings last until you exit (save a Settings **preset** to keep them); scenes and sources are gone after a restart. The dock layout, TikTok settings, VST3 state and presets do persist. |
-| Migration from the egui profile | No migration, no prompt, nothing imported. There is nothing to decline. |
+| Migration from the egui profile | Opt-in: the first launch offers **Migrate from the classic app…** (settings + scene collection); the dock layout is reported but not applied. |
 | Window / game / camera / media / text / browser sources | Add Source offers Color, Test Pattern, Display Capture and Application Audio only. |
 | Canvas editing | The preview is output only. Move and scale a source from Properties, not by dragging in the preview. |
 | Templates, scene doctor, loudness meter, watchdog incidents, stream-key validation, bitrate ladder, update check | The Rust libraries exist; none of them has a panel in this shell. |
@@ -90,16 +90,13 @@ in one of these places, checked in this order:
 
 ### Migration from the egui profile
 
-There is no migration in this build. The Qt shell does not read the egui profile, the egui
-`settings.json`, a profile folder or a `collections\*.json` file, and it does not offer a consent
-dialog. The `ferrous-migrate-ffi` library (which can convert an egui profile and map its dock
-layout) exists in the repository but has no panel here.
+The first launch offers a one-time **Migrate from the classic app…** dialog (also in `View → Settings…`): it reads the egui profile, imports the settings and/or the scene collection you tick, lists the fields it drops, the unsupported sources and the dock layout it found (the layout is reported only — the dock-arrangement mapping is not implemented yet), and never changes anything until you press Import.
 
 The only files the two shells share are the preset stores in `%APPDATA%\Ferrous Studio`:
 `settings-presets.json` and `filter-presets.json`. A preset saved in one shell appears in the
 other. Nothing else crosses over.
 
-Because nothing is migrated and scenes are not saved, treat the beta as a scratch workspace: keep the
+Because scenes are not saved, treat the beta as a scratch workspace: keep the
 egui app for work you need to keep, and a Settings preset plus a saved dock layout for anything you
 want to reproduce here.
 
@@ -746,7 +743,7 @@ Each row names the library that exists and the panel that does not.
 | Area | State |
 |---|---|
 | Profile/collection persistence, profiles, named layouts | Not implemented. Layout only. |
-| First-run migration (`ferrous-migrate-ffi`) | Library only; no panel, no consent dialog, nothing imported. |
+| First-run migration (`ferrous-migrate-ffi`) | Opt-in first-run wizard (settings + scene collection); the dock layout is reported only. |
 | OBS import extras | One collection per pass; no encoder choice from the profile; no multi-collection pass. |
 | Scene templates and collection merge (`ferrous-templates-ffi`) | Library only. |
 | Scene doctor (`ferrous-scenecheck-ffi`) | Library only. |

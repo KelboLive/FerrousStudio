@@ -16,6 +16,11 @@ import QtQuick.Layouts
 Popup {
     id: settingsDialog
 
+    // Settings → "Migrate from the classic app…": the shell opens the first-run
+    // wizard again. Settings stays a generic schema window; the migration
+    // dialog owns the consent, so this is only a request signal.
+    signal migrateRequested()
+
     property string activeTabId: "general"
     property bool advancedOpen: false
     property string highlightPath: ""
@@ -33,7 +38,7 @@ Popup {
     parent: Overlay.overlay
     anchors.centerIn: parent
     width: 720
-    height: 560
+    height: 590
     modal: true
     dim: true
     focus: true
@@ -270,7 +275,7 @@ Popup {
 
     contentItem: Item {
         implicitWidth: 720
-        implicitHeight: 560
+        implicitHeight: 590
 
         Column {
             anchors.fill: parent
@@ -1349,7 +1354,7 @@ Popup {
             // ------------------------------------------------------------ footer
             Item {
                 width: parent.width
-                height: 94
+                height: 124
 
                 Column {
                     anchors.fill: parent
@@ -1358,6 +1363,42 @@ Popup {
                     anchors.topMargin: 6
                     anchors.bottomMargin: 6
                     spacing: 3
+
+                    // Migration is not a schema field: it is a separate, one-time
+                    // consent that reads the classic egui profile. Settings only
+                    // asks for it; the wizard owns the decision.
+                    RowLayout {
+                        width: parent.width
+                        height: 26
+                        spacing: 8
+
+                        Text {
+                            text: "CLASSIC APP"
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: 8
+                            font.letterSpacing: 1
+                        }
+
+                        FerrousButton {
+                            text: "Migrate from the classic app…"
+                            compact: true
+                            enabled: !configBridge.busy
+                            onClicked: settingsDialog.migrateRequested()
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: "Re-run the first-run import wizard. Settings and the scene "
+                                  + "collection are offered; the dock layout is reported only."
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: 9
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    Rectangle { width: parent.width; height: 1; color: Theme.lineSoft }
 
                     // Error summary + document actions.
                     RowLayout {

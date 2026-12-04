@@ -92,6 +92,10 @@ ApplicationWindow {
     property int verifyScenesBefore: 0
     property bool verifyObsImportStarted: false
     property bool verifyPreflightStarted: false
+    // --verify first-run migration: engine scene count and names before the
+    // dialog is opened, so "nothing changes until Import" is provable.
+    property int verifyMigrateScenesBefore: 0
+    property string verifyMigrateNamesBefore: ""
     // --verify global hotkeys: ids posted through WM_HOTKEY, and the scene
     // before the synthetic dispatch so the switch is provable.
     property int verifyHotkeyId: 0
@@ -136,6 +140,7 @@ ApplicationWindow {
                || obsImportDialog.visible
                || preflightDialog.visible
                || diagnosticsDialog.visible
+               || firstRunDialog.visible
     }
 
     // The VST3 editor is a native child HWND over `vst3Panel.editorItem`, so it
@@ -154,6 +159,7 @@ ApplicationWindow {
                || obsImportDialog.visible
                || preflightDialog.visible
                || diagnosticsDialog.visible
+               || firstRunDialog.visible
     }
 
     onNativeFallbackChanged: {
@@ -948,6 +954,10 @@ ApplicationWindow {
         // Seed the Stats/Performance gate from the default layout (the panels
         // become visible on the first layout pass; visibleChanged covers later).
         root.updateStatsVisibility()
+
+        // First-run migration: only when the run is allowed to prompt (never
+        // --verify/--bench). The offer lands a moment later, after discovery.
+        migrateBridge.startAutoPrompt()
 
         startupLayoutTimer.start()
     }
@@ -3611,6 +3621,7 @@ ApplicationWindow {
                             "| multiview:", multiviewBridge.available,
                             "| vertical:", verticalBridge.available,
                             "| remote:", remoteBridge.available,
+                            "| migrate:", migrateBridge.available,
                             "| hotkeys:", hotkeysBridge.available)
                 break
             case 194:
@@ -3763,6 +3774,176 @@ ApplicationWindow {
                                         engineBridge.removeScene(remoteIndex))
                     }
                 }
+                break
+            case 204:
+                // ---- First-run migration -----------------------------------
+                // A fixture classic profile is written into the evidence config
+                // folder (FERROUS_CONFIG_DIR is already pointed there by
+                // main.cpp), never into an operator profile. The done flag is
+                // cleared so the run starts unanswered; the dialog is only
+                // opened explicitly (auto-prompt is off in evidence runs).
+                root.verifyWaitTicks = 0
+                console.log("[verify] migrate fixture:",
+                            migrateBridge.writeFixtureForVerify(verifyDir + "/config"))
+                console.log("[verify] migrate cleared done:",
+                            migrateBridge.clearDone(), "| done:", migrateBridge.done)
+                migrateBridge.refresh(false)
+                break
+            case 205:
+                if (migrateBridge.busy && root.verifyWaitTicks < 20) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 204 // re-enter this case on the next tick
+                    console.log("[verify] waiting for migration discovery")
+                    break
+                }
+                console.log("[verify] migrate plan:", migrateBridge.verifyReport())
+                console.log("[verify] migrate secret leaks:", migrateBridge.planSecretLeaks(),
+                            "| redacted secrets:", migrateBridge.secrets.length,
+                            "| plan bytes:", migrateBridge.planJson.length)
+                console.log("[verify] migrate dropped fields:",
+                            JSON.stringify(migrateBridge.willDrop))
+                console.log("[verify] migrate skipped sources:",
+                            JSON.stringify(migrateBridge.skippedSources))
+                console.log("[verify] migrate layout:",
+                            JSON.stringify(migrateBridge.layout.mapped),
+                            "| cannot carry over:",
+                            JSON.stringify(migrateBridge.layout.cannotCarryOver))
+                // Evidence runs must never auto-open the wizard.
+                console.log("[verify] migrate auto-opened in evidence run:",
+                            firstRunDialog.visible)
+                root.verifyMigrateScenesBefore = engineBridge.sceneCount
+                {
+                    const collection = JSON.parse(engineBridge.collectionJson)
+                    root.verifyMigrateNamesBefore = (collection.scenes || [])
+                        .map(function (scene) { return scene.name }).join(" / ")
+                }
+                console.log("[verify] migrate scenes before any choice:",
+                            root.verifyMigrateScenesBefore,
+                            "|", root.verifyMigrateNamesBefore)
+                firstRunDialog.openDialog(false)
+                break
+            case 206:
+                console.log("[verify] migrate dialog graphite: open:", firstRunDialog.visible,
+                            "| found:", migrateBridge.found,
+                            "| settings:", migrateBridge.wantSettings,
+                            "| collection:", migrateBridge.wantCollection,
+                            "| overwrite required:", migrateBridge.overwriteRequired)
+                dockLayout.captureRoot(verifyDir + "/97-migration-graphite.png")
+                firstRunDialog.closeDialog()
+                console.log("[verify] migrate dialog closed:", !firstRunDialog.visible)
+                Theme.style = Theme.Style.Glass
+                Theme.glassLevel = 2
+                break
+            case 207:
+                firstRunDialog.openDialog(false)
+                break
+            case 208:
+                console.log("[verify] migrate dialog glass: open:", firstRunDialog.visible,
+                            "| style:", Theme.themeName)
+                dockLayout.captureRoot(verifyDir + "/98-migration-glass.png")
+                firstRunDialog.closeDialog()
+                Theme.style = Theme.Style.Broadcast
+                break
+            case 209:
+                firstRunDialog.openDialog(false)
+                break
+            case 210:
+                console.log("[verify] migrate dialog broadcast: open:", firstRunDialog.visible,
+                            "| style:", Theme.themeName)
+                dockLayout.captureRoot(verifyDir + "/99-migration-broadcast.png")
+                firstRunDialog.closeDialog()
+                Theme.style = Theme.Style.Graphite
+                Theme.glassLevel = 2
+                break
+            case 211:
+                // Import. The engine already has the verify run's own scenes, so
+                // the overwrite confirmation is required and given explicitly.
+                root.verifyWaitTicks = 0
+                console.log("[verify] migrate overwrite required:",
+                            migrateBridge.overwriteRequired,
+                            "| scenes before:", engineBridge.sceneCount,
+                            "| unchanged since the dialog opened:",
+                            engineBridge.sceneCount === root.verifyMigrateScenesBefore,
+                            "| settings path:", migrateBridge.settingsPath,
+                            "| collection path:", migrateBridge.collectionPath)
+                migrateBridge.overwriteConfirmed = true
+                console.log("[verify] migrate import accepted:",
+                            migrateBridge.importNow(),
+                            "| state:", migrateBridge.importState)
+                break
+            case 212:
+                if ((migrateBridge.importState === "converting"
+                        || migrateBridge.importState === "settings"
+                        || migrateBridge.importState === "collection")
+                        && root.verifyWaitTicks < 40) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 211 // re-enter this case on the next tick
+                    break
+                }
+                console.log("[verify] migrate import result:", migrateBridge.importState,
+                            "|", migrateBridge.importText)
+                console.log("[verify] migrate done:", migrateBridge.done,
+                            "| reason:", migrateBridge.doneReason,
+                            "| at:", migrateBridge.doneAt)
+                {
+                    const collection = JSON.parse(engineBridge.collectionJson)
+                    const scenes = collection.scenes || []
+                    const names = scenes.map(function (scene) { return scene.name })
+                    console.log("[verify] migrate engine scenes:", names.join(" / "),
+                                "| current:", collection.current,
+                                "| count:", names.length)
+                    console.log("[verify] migrate imported scenes present:",
+                                names.indexOf("Verify Game") >= 0
+                                && names.indexOf("Verify Overlay") >= 0)
+                }
+                {
+                    // Only the two proof fields are read: the document itself
+                    // carries the imported secrets and is never logged.
+                    const settings = JSON.parse(engineBridge.settingsJson())
+                    console.log("[verify] migrate settings proof: fps:",
+                                settings.video ? settings.video.fps : "?",
+                                "| size:", settings.video
+                                          ? settings.video.output_width + "x"
+                                            + settings.video.output_height : "?")
+                }
+                break
+            case 213:
+                // Skip persistence: clear the answer (verify-only), skip, then
+                // re-read the INI the shell persisted.
+                console.log("[verify] migrate skip clear:", migrateBridge.clearDone(),
+                            "| done before skip:", migrateBridge.done)
+                migrateBridge.skipNow()
+                console.log("[verify] migrate skip persisted:", migrateBridge.reloadDone(),
+                            "| reason:", migrateBridge.doneReason,
+                            "| at:", migrateBridge.doneAt)
+                break
+            case 214:
+                // Re-run from Settings: an explicit open ignores the done flag.
+                settingsDialog.openDialog()
+                settingsDialog.migrateRequested()
+                break
+            case 215:
+                if (migrateBridge.busy && root.verifyWaitTicks < 20) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 214 // re-enter this case on the next tick
+                    break
+                }
+                console.log("[verify] migrate rerun from settings: settings open:",
+                            settingsDialog.visible,
+                            "| wizard open:", firstRunDialog.visible,
+                            "| found:", migrateBridge.found,
+                            "| plan:", migrateBridge.planId)
+                dockLayout.captureRoot(verifyDir + "/100-migration-rerun.png")
+                firstRunDialog.closeDialog()
+                break
+            case 216:
+                console.log("[verify] migrate final:", migrateBridge.verifyReport())
+                console.log("[verify] migrate final done:",
+                            migrateBridge.reloadDone(),
+                            "| reason:", migrateBridge.doneReason,
+                            "| settings open:", settingsDialog.visible,
+                            "| wizard open:", firstRunDialog.visible,
+                            "| theme:", Theme.themeName)
                 verifyTimer.stop()
                 Qt.quit()
                 break
@@ -3953,6 +4134,10 @@ ApplicationWindow {
     // Ctrl+, opens it. It is an in-window Popup, not a dock.
     SettingsDialog {
         id: settingsDialog
+        onMigrateRequested: {
+            settingsDialog.closeDialog()
+            firstRunDialog.openDialog(true)
+        }
     }
 
     // Import from OBS, Pre-flight checks and Save diagnostics. All three are
@@ -3968,6 +4153,18 @@ ApplicationWindow {
 
     DiagnosticsDialog {
         id: diagnosticsDialog
+    }
+
+    // First-run migration consent. An in-window Popup; shown once on a first
+    // launch when a classic profile exists and the migration is unanswered.
+    // View → Settings… → "Migrate from the classic app…" re-runs it.
+    FirstRunDialog {
+        id: firstRunDialog
+    }
+
+    Connections {
+        target: migrateBridge
+        function onPromptWanted() { firstRunDialog.openDialog(false) }
     }
 
     // Global hotkeys that address the Soundboard. `RegisterHotKey` has no

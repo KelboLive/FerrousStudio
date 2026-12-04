@@ -9,12 +9,13 @@
     repeatable: build ui-qt with the documented CMake/Ninja setup, run
     windeployqt, stage the pieces windeployqt does not know about (KDDockWidgets
     runtime + QML module, ferrous_ffi.dll, the TikTok, VST3, auto-tune,
-    config, OBS import, pre-flight, diagnostics, multiview and vertical FFI DLLs, licences,
+    config, OBS import, pre-flight, diagnostics, migration, multiview and
+    vertical FFI DLLs, licences,
     notices), launch the staged exe from a temporary
     clean profile, and only then zip the result.
 
     The Rust FFI DLLs are not built here. Run
-    `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi -p ferrous-filters-ffi -p ferrous-multiview-ffi -p ferrous-vertical-ffi -p ferrous-hotkeys-ffi -p ferrous-remote-ffi -p ferrous-remote-dispatch-ffi`
+    `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi -p ferrous-migrate-ffi -p ferrous-filters-ffi -p ferrous-multiview-ffi -p ferrous-vertical-ffi -p ferrous-hotkeys-ffi -p ferrous-remote-ffi -p ferrous-remote-dispatch-ffi`
     (or use -SkipBuild with an existing ui-qt build) before packaging.
 
 .PARAMETER BuildDir
@@ -502,6 +503,7 @@ function Invoke-StagedLaunchCheck {
     $obsImportFfi = Join-Path $StagingDir 'ferrous_obsimport_ffi.dll'
     $preflightFfi = Join-Path $StagingDir 'ferrous_preflight_ffi.dll'
     $diagnosticsFfi = Join-Path $StagingDir 'ferrous_diagnostics_ffi.dll'
+    $migrateFfi = Join-Path $StagingDir 'ferrous_migrate_ffi.dll'
     $filtersFfi = Join-Path $StagingDir 'ferrous_filters_ffi.dll'
     $multiviewFfi = Join-Path $StagingDir 'ferrous_multiview_ffi.dll'
     $verticalFfi = Join-Path $StagingDir 'ferrous_vertical_ffi.dll'
@@ -517,6 +519,7 @@ $hotkeysFfi = Join-Path $StagingDir 'ferrous_hotkeys_ffi.dll'
         'FERROUS_VST3_DLL', 'FERROUS_VST3_PATHS', 'FERROUS_AUTOTUNE_DLL',
         'FERROUS_CONFIG_DLL', 'FERROUS_CONFIG_DIR',
         'FERROUS_OBSIMPORT_DLL', 'FERROUS_PREFLIGHT_DLL', 'FERROUS_DIAGNOSTICS_DLL',
+        'FERROUS_MIGRATE_DLL',
         'FERROUS_FILTERS_DLL', 'FERROUS_MULTIVIEW_DLL', 'FERROUS_VERTICAL_DLL',
         'FERROUS_HOTKEYS_DLL', 'FERROUS_REMOTE_DLL', 'FERROUS_REMOTE_DISPATCH_DLL',
         'QT_ASSUME_STDERR_HAS_CONSOLE', 'QML_IMPORT_TRACE',
@@ -549,6 +552,7 @@ $hotkeysFfi = Join-Path $StagingDir 'ferrous_hotkeys_ffi.dll'
         Remove-Item Env:FERROUS_OBSIMPORT_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_PREFLIGHT_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_DIAGNOSTICS_DLL -ErrorAction SilentlyContinue
+        Remove-Item Env:FERROUS_MIGRATE_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_FILTERS_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_MULTIVIEW_DLL -ErrorAction SilentlyContinue
         Remove-Item Env:FERROUS_VERTICAL_DLL -ErrorAction SilentlyContinue
@@ -684,6 +688,16 @@ $hotkeysFfi = Join-Path $StagingDir 'ferrous_hotkeys_ffi.dll'
                 "$($diagnosticsModule.FileName) (expected $diagnosticsFfi)")
         }
 
+        $migrateModule = $modules | Where-Object { $_.ModuleName -ieq 'ferrous_migrate_ffi.dll' } | Select-Object -First 1
+        if (-not $migrateModule) {
+            throw 'ferrous_migrate_ffi.dll was not loaded by the staged process.'
+        }
+        if (-not [string]::Equals([IO.Path]::GetFullPath($migrateModule.FileName),
+                [IO.Path]::GetFullPath($migrateFfi), [StringComparison]::OrdinalIgnoreCase)) {
+            throw ("ferrous_migrate_ffi.dll loaded from the wrong location: " +
+                "$($migrateModule.FileName) (expected $migrateFfi)")
+        }
+
         $filtersModule = $modules | Where-Object { $_.ModuleName -ieq 'ferrous_filters_ffi.dll' } | Select-Object -First 1
         if (-not $filtersModule) {
             throw 'ferrous_filters_ffi.dll was not loaded by the staged process.'
@@ -799,6 +813,9 @@ $hotkeysFfi = Join-Path $StagingDir 'ferrous_hotkeys_ffi.dll'
         if ($log -notmatch [regex]::Escape($diagnosticsFfi)) {
             throw "Qt log does not reference the staged ferrous_diagnostics_ffi.dll: $diagnosticsFfi"
         }
+        if ($log -notmatch [regex]::Escape($migrateFfi)) {
+            throw "Qt log does not reference the staged ferrous_migrate_ffi.dll: $migrateFfi"
+        }
         if ($log -notmatch [regex]::Escape($filtersFfi)) {
             throw "Qt log does not reference the staged ferrous_filters_ffi.dll: $filtersFfi"
         }
@@ -845,6 +862,7 @@ $hotkeysFfi = Join-Path $StagingDir 'ferrous_hotkeys_ffi.dll'
             "ferrous_obsimport_ffi.dll=$($obsImportModule.FileName)",
             "ferrous_preflight_ffi.dll=$($preflightModule.FileName)",
             "ferrous_diagnostics_ffi.dll=$($diagnosticsModule.FileName)",
+            "ferrous_migrate_ffi.dll=$($migrateModule.FileName)",
             "ferrous_filters_ffi.dll=$($filtersModule.FileName)",
             "ferrous_multiview_ffi.dll=$($multiviewModule.FileName)",
             "ferrous_hotkeys_ffi.dll=$($hotkeysModule.FileName)",
@@ -950,6 +968,8 @@ $preflightFfiDll = Join-Path $RepoRoot 'target\release\ferrous_preflight_ffi.dll
 Assert-PathExists $preflightFfiDll 'ferrous_preflight_ffi.dll (run cargo build --release -p ferrous-preflight-ffi)'
 $diagnosticsFfiDll = Join-Path $RepoRoot 'target\release\ferrous_diagnostics_ffi.dll'
 Assert-PathExists $diagnosticsFfiDll 'ferrous_diagnostics_ffi.dll (run cargo build --release -p ferrous-diagnostics-ffi)'
+$migrateFfiDll = Join-Path $RepoRoot 'target\release\ferrous_migrate_ffi.dll'
+Assert-PathExists $migrateFfiDll 'ferrous_migrate_ffi.dll (run cargo build --release -p ferrous-migrate-ffi)'
 $filtersFfiDll = Join-Path $RepoRoot 'target\release\ferrous_filters_ffi.dll'
 Assert-PathExists $filtersFfiDll 'ferrous_filters_ffi.dll (run cargo build --release -p ferrous-filters-ffi)'
 $multiviewFfiDll = Join-Path $RepoRoot 'target\release\ferrous_multiview_ffi.dll'
@@ -1046,6 +1066,10 @@ Copy-Item -LiteralPath $configFfiDll -Destination (Join-Path $Staging 'ferrous_c
 Copy-Item -LiteralPath $obsImportFfiDll -Destination (Join-Path $Staging 'ferrous_obsimport_ffi.dll') -Force
 Copy-Item -LiteralPath $preflightFfiDll -Destination (Join-Path $Staging 'ferrous_preflight_ffi.dll') -Force
 Copy-Item -LiteralPath $diagnosticsFfiDll -Destination (Join-Path $Staging 'ferrous_diagnostics_ffi.dll') -Force
+# Staged for the first-run migration wizard. The bridge loads it at startup
+# (discovery is deferred to the dialog), so the packaged-process assertion sees
+# it and the Qt log names the staged path.
+Copy-Item -LiteralPath $migrateFfiDll -Destination (Join-Path $Staging 'ferrous_migrate_ffi.dll') -Force
 # Staged for the Filters panel. The bridge loads it at startup (the panel may be
 # closed, but the packaged-process assertion needs the module), so it is also
 # listed in the Loaded-from-staging check below.
@@ -1096,6 +1120,7 @@ Assert-StagedFile $Staging 'ferrous_config_ffi.dll' 'ferrous_config_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_obsimport_ffi.dll' 'ferrous_obsimport_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_preflight_ffi.dll' 'ferrous_preflight_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_diagnostics_ffi.dll' 'ferrous_diagnostics_ffi.dll'
+Assert-StagedFile $Staging 'ferrous_migrate_ffi.dll' 'ferrous_migrate_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_filters_ffi.dll' 'ferrous_filters_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_multiview_ffi.dll' 'ferrous_multiview_ffi.dll'
 Assert-StagedFile $Staging 'ferrous_vertical_ffi.dll' 'ferrous_vertical_ffi.dll'
@@ -1185,6 +1210,7 @@ Write-Host "  Config FFI  : staged with the FFI payload"
 Write-Host "  OBS import  : staged with the FFI payload"
 Write-Host "  Pre-flight  : staged with the FFI payload"
 Write-Host "  Diagnostics : staged with the FFI payload"
+Write-Host "  Migration   : staged with the FFI payload"
 Write-Host "  Remote      : staged with the FFI payload"
 Write-Host "  KDDW qmldir : $($evidence.KddwQmlFrom)"
 if ($evidence.KddwQmlFrom -ne 'staging') {

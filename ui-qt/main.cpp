@@ -7,6 +7,7 @@
 #include "filtersbridge.h"
 #include "hotkeysbridge.h"
 #include "mixerbridge.h"
+#include "migratebridge.h"
 #include "multiviewbridge.h"
 #include "obsimportbridge.h"
 #include "preflightbridge.h"
@@ -422,6 +423,24 @@ int main(int argc, char *argv[])
         qInfo().noquote() << "obs import detail:"
                           << obsImport.detail().split(QLatin1Char('\n')).constFirst();
 
+    // First-run migration: discovery + consent over ferrous_migrate_ffi.dll.
+    // The bridge only reads the classic profile; the answer (imported/skipped)
+    // is recorded in the shell's QSettings. Evidence runs use a disposable INI
+    // beside the layout fixture and never auto-open the dialog.
+    MigrateBridge migrate(&bridge);
+    migrate.setVerifyMode(verifyMode);
+    migrate.setAutoPromptAllowed(!restoreMode && !benchMode);
+    if (restoreMode || benchMode)
+        migrate.setStoragePath(QDir(verifyDir).filePath(QStringLiteral("migrate-settings.ini")));
+    qInfo().noquote() << "migrate:" << (migrate.available() ? "available" : "unavailable")
+                      << "| path:" << migrate.libraryPath()
+                      << "| ABI:" << migrate.abiVersion()
+                      << "| version:" << migrate.versionString()
+                      << "| store:" << migrate.storagePath();
+    if (!migrate.available())
+        qInfo().noquote() << "migrate detail:"
+                          << migrate.detail().split(QLatin1Char('\n')).constFirst();
+
     PreflightBridge preflight(&bridge, &config);
     qInfo().noquote() << "preflight:" << (preflight.available() ? "available" : "unavailable")
                       << "| path:" << preflight.libraryPath()
@@ -549,6 +568,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("obsImportBridge"), &obsImport);
     qml.rootContext()->setContextProperty(QStringLiteral("preflightBridge"), &preflight);
     qml.rootContext()->setContextProperty(QStringLiteral("diagnosticsBridge"), &diagnostics);
+    qml.rootContext()->setContextProperty(QStringLiteral("migrateBridge"), &migrate);
     qml.rootContext()->setContextProperty(QStringLiteral("filtersBridge"), &filters);
     qml.rootContext()->setContextProperty(QStringLiteral("multiviewBridge"), &multiview);
     qml.rootContext()->setContextProperty(QStringLiteral("verticalBridge"), &vertical);

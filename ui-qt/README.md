@@ -256,6 +256,17 @@ checks the loaded module path of all three. The headers are committed under
 `crates/ferrous-{obsimport,preflight,diagnostics}-ffi/include/`, so no Rust
 toolchain is needed to compile the shell.
 
+The first-run migration wizard needs `ferrous_migrate_ffi.dll` beside the exe
+(loaded with `QLibrary` at startup, so a missing copy only disables migration):
+
+```bat
+cargo build --release -p ferrous-migrate-ffi
+copy /Y target\release\ferrous_migrate_ffi.dll ui-qt\build\
+```
+
+CMake copies it when present; `package-qt.ps1` requires, stages and asserts it.
+The header `crates/ferrous-migrate-ffi/include/ferrous_migrate.h` is committed.
+
 The Multiview dock needs `ferrous_multiview_ffi.dll` beside the exe (loaded with
 `QLibrary` at startup, so a missing copy disables only that dock):
 
@@ -329,6 +340,80 @@ modules are not.
 If a deployment omits the module, the app fails at QML load with
 `module "com.kdab.dockwidgets" is not installed`. That is the packaging gotcha
 the `qt-dock-spike` identified.
+
+## First-run migration (classic profile)
+
+`migratebridge.{h,cpp}` binds `ferrous_migrate_ffi.dll` (header
+`crates/ferrous-migrate-ffi/include/ferrous_migrate.h`) for the Qt shell's
+first-run wizard. Discovery and the consent plan run on demand on a one-thread
+pool (both read files); nothing in the library writes.
+
+- `refresh()` calls `ferrous_migrate_discover_json` and
+  `ferrous_migrate_plan_json` and exposes what the dialog shows: found/absent
+  profiles and collections, counts, fields that will be dropped (by path),
+  settings that gain defaults or are clamped, unsupported/skipped sources,
+  warnings, `blocking[]`, and the **redacted** plan document (`planJson`).
+  `secrets[]` carries only paths and `"redacted"`/`"empty"`.
+- `settingsJson()` / `collectionJson()` are the conversions the import uses.
+  They contain secrets (they are the data to apply) and are never displayed or
+  logged; `importNow()` runs them on the worker, holds them in memory, applies
+  the settings through `EngineBridge::applySettingsAsync`, waits for the
+  engine's `settings_applied` / `settings_failed` event, then applies the
+  collection through `EngineBridge::setCollectionJson` and waits until the
+  engine's scene list shows the imported scenes.
+- `layoutPlan()` (and the plan's `layout` block) is **reported but not
+  applied**. The KDDW mapping is not implemented; the dialog states that in a
+  banner and lists the mapped docks, the default placement, the closed docks,
+  floating windows, Simple mode and the `cannot_carry_over[]` limits.
+
+`FirstRunDialog.qml` is an in-window `Popup` (no KDDW dock, no native child
+HWND, integer `font.pixelSize` only). It is offered once when a legacy profile
+is found and the migration is unanswered. It shows what was found, what will be
+imported (settings and scene collection, both ticked by default), what will be
+dropped, unsupported sources, warnings, the reported-only layout and the
+secrets count. **Nothing changes until Import.** When the engine already has
+scenes beyond the default, the dialog requires an explicit "replace the scene
+collection" confirmation; a non-empty Qt profile is never overwritten silently.
+
+- **Skip** is permanent for launch: the answer (`imported`/`skipped`) is stored
+  under `migration/*` in the shell's normal `QSettings`. `--verify` and
+  `--verify-restore` use `<verify-dir>/migrate-settings.ini`, and evidence runs
+  never auto-open the dialog.
+- **Re-run**: `View → Settings… → Migrate from the classic app…` opens the same
+  dialog explicitly; the done flag does not block it.
+- On success the dialog reports the result and marks the migration done. A
+  failed settings apply or a refused collection reports the engine's own reason
+  and records nothing.
+
+```powershell
+cargo build --release -p ferrous-migrate-ffi   # ferrous_migrate_ffi.dll
+cmake --build ui-qt\build                      # copies it next to the exe
+pwsh -File tools/package-qt.ps1                # requires, stages and asserts it
+```
+
+CMake copies `target\release\ferrous_migrate_ffi.dll` next to `ferrous_qt.exe`;
+`package-qt.ps1` requires it, stages it, asserts it is present and loaded from
+the staging folder, and asserts the Qt log names the staged path. A missing DLL
+is not fatal: `available` is false, the dialog lists the paths tried, and the
+rest of the shell is unchanged.
+
+### Offline evidence
+
+`--verify` writes a fixture classic profile into `<verify-dir>/config` (pointed
+at by `FERROUS_CONFIG_DIR`; never an operator profile) with unknown fields, an
+unsupported source plus a clone of it, and four distinctive secret values. The
+run then logs:
+
+- the plan report (counts, `drop=2`, `skipped=2`, `layout=mapped:7`,
+  `secrets=4 | secretLeaks=0`) and the dropped paths;
+- the three-theme dialog shots `97-migration-graphite.png`,
+  `98-migration-glass.png`, `99-migration-broadcast.png`, closing between each;
+- the import proof: state `applied`, engine scenes
+  `Verify Game / Verify Overlay`, and `settings.video.fps = 30`,
+  `1280x720` read back from the engine (the settings document itself is never
+  logged);
+- skip persistence (`reloadDone()` reads the INI back as `skipped`);
+- the explicit re-run from Settings (`100-migration-rerun.png`).
 
 To see Qt/QML diagnostics from the GUI-subsystem exe:
 
