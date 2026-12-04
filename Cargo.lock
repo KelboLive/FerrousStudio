@@ -2222,6 +2222,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-scenecheck-ffi"
+version = "1.1.6"
+dependencies = [
+ "ferrous-core",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrous-streamservices-ffi"
 version = "1.1.6"
 dependencies = [
