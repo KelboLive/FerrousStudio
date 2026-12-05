@@ -626,6 +626,25 @@ int main(int argc, char *argv[])
     dockLayout.setStoragePath(layoutFile);
     qInfo().noquote() << "dock layout:" << QDir::toNativeSeparators(layoutFile);
 
+    // `--settings <file>`: the document is read here rather than in QML because Qt 6 blocks file://
+    // XMLHttpRequest unless QML_XHR_ALLOW_FILE_READ is set, and a security switch is the wrong price
+    // for a test and evidence flag. Main.qml merges it over the live settings and applies it.
+    {
+        const int seedIndex = arguments.indexOf(QStringLiteral("--settings"));
+        if (seedIndex >= 0 && seedIndex + 1 < arguments.size()) {
+            QFile seedFile(arguments.at(seedIndex + 1));
+            if (seedFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                const QString seed = QString::fromUtf8(seedFile.readAll());
+                qml.rootContext()->setContextProperty(QStringLiteral("settingsSeedJson"), seed);
+                qInfo().noquote() << "[settings] seed document read from"
+                                  << arguments.at(seedIndex + 1) << "(" << seed.size() << "bytes )";
+            } else {
+                qWarning().noquote() << "[settings] cannot read seed"
+                                     << arguments.at(seedIndex + 1) << ":" << seedFile.errorString();
+            }
+        }
+    }
+
     qml.rootContext()->setContextProperty(QStringLiteral("engineBridge"), &bridge);
     qml.rootContext()->setContextProperty(QStringLiteral("controlsBridge"), &controls);
     qml.rootContext()->setContextProperty(QStringLiteral("hotkeysBridge"), &hotkeys);

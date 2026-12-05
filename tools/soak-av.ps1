@@ -1742,6 +1742,20 @@ try {
         WorkingDirectory = (Split-Path -Parent $ExePath)
         PassThru         = $true
     }
+    if ($ShellMode -eq "qt" -and $PSBoundParameters.ContainsKey("Encoder")) {
+        # The Qt shell does not read the profile this script writes, so an encoder chosen here has to
+        # arrive as a settings seed. The shell merges it over the live document and applies it through
+        # the same call the Settings dialog uses.
+        $seed = @{
+            stream = @{ encoder = @{ encoder = $Encoder; preset = $Preset; quality = $Quality } }
+            record = @{ same_as_stream = $false
+                        encoder = @{ encoder = $Encoder; preset = $Preset; quality = $Quality } }
+        } | ConvertTo-Json -Depth 6
+        $seedPath = Join-Path $WorkDir "soak-settings.json"
+        [System.IO.File]::WriteAllText($seedPath, $seed)
+        $startParams.ArgumentList = @("--settings", $seedPath)
+        Write-Step ("settings seed: {0} preset {1} quality {2} -> {3}" -f $Encoder, $Preset, $Quality, $seedPath)
+    }
     if ($script:DeviceLossActive) {
         # The hook is process environment and is read once at start. Keep the
         # designed cadence out of RebuildPolicy's storm rule (3 in 30 s): the

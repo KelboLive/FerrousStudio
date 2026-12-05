@@ -87,6 +87,89 @@ ApplicationWindow {
         const i = args.indexOf("--verify-to")
         return (i >= 0 && i + 1 < args.length) ? Number(args[i + 1]) : 0
     }
+    // `--settings <file>`: apply a settings document at startup, merged over whatever the engine
+
+    // currently has. Used by the soak and by evidence runs to select an encoder deterministically;
+
+    // the Settings dialog goes through exactly the same applySettingsAsync call.
+
+    readonly property string settingsSeedPath: {
+
+        const args = Qt.application.arguments
+
+        const i = args.indexOf("--settings")
+
+        return (i >= 0 && i + 1 < args.length) ? String(args[i + 1]) : ""
+
+    }
+
+    property bool settingsSeedApplied: false
+
+
+
+    // The seed document is read in main.cpp (`--settings <file>`) and arrives as settingsSeedJson:
+    // Qt 6 blocks file:// XMLHttpRequest without QML_XHR_ALLOW_FILE_READ, and a security switch is the
+    // wrong price for a test flag.
+    function applySeedText(text) {
+        var base = {}
+        try { base = JSON.parse(engineBridge.settingsJson()) } catch (e) { base = {} }
+        var seed = {}
+        try { seed = JSON.parse(text) } catch (e) {
+            console.warn("[settings] seed is not JSON:", e)
+            return false
+        }
+        function mergeInto(target, patch) {
+            for (const key in patch) {
+                if (patch[key] !== null && typeof patch[key] === "object"
+                        && !Array.isArray(patch[key])
+                        && target[key] !== null && typeof target[key] === "object") {
+                    mergeInto(target[key], patch[key])
+                } else {
+                    target[key] = patch[key]
+                }
+            }
+            return target
+        }
+        const merged = mergeInto(base, seed)
+        console.log("[settings] seed merged record.encoder="
+                    + (merged.record !== undefined && merged.record.encoder !== undefined
+                       ? merged.record.encoder.encoder : "?")
+                    + " same_as_stream="
+                    + (merged.record !== undefined ? merged.record.same_as_stream : "?")
+                    + " bytes=" + JSON.stringify(merged).length)
+        engineBridge.applySettingsAsync(JSON.stringify(merged))
+        return true
+    }
+
+    function seedSettings() {
+        if (root.settingsSeedPath === "" || root.settingsSeedApplied || !engineBridge.ready)
+            return
+        root.settingsSeedApplied = true
+        const text = (typeof settingsSeedJson === "undefined") ? "" : settingsSeedJson
+        if (text === "") {
+            console.warn("[settings] --settings given but the document is empty")
+            return
+        }
+        if (root.applySeedText(text))
+            console.log("[settings] seeded from", root.settingsSeedPath)
+    }
+    Connections {
+
+        target: engineBridge
+
+        function onStatusChanged() { root.seedSettings() }
+
+    }
+
+    // Covers the race where the engine signalled ready before this document finished loading. Only
+    // runs when --settings was passed, and stops the moment the seed is applied.
+    Timer {
+        interval: 400
+        repeat: true
+        running: root.settingsSeedPath !== "" && !root.settingsSeedApplied
+        onTriggered: root.seedSettings()
+    }
+
     property bool verifySmoke: Qt.application.arguments.indexOf("--verify-smoke") >= 0
     property int verifyPreludeEnd: {
         const args = Qt.application.arguments
