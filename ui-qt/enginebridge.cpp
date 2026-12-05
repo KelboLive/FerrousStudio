@@ -4621,6 +4621,8 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
         const QString text = message.isEmpty()
                 ? object.value(QStringLiteral("message")).toString()
                 : message;
+        if (!text.isEmpty())
+            m_lastSourceErrorText = text;
         // A capture error arrives with subject 0 and its source name as the message prefix
         // ("Missing camera: device not found: ..."). Attribute it by name so the row can show it.
         QString attributed = text;

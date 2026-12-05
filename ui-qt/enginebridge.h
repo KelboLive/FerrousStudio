@@ -99,6 +99,9 @@ class EngineBridge final : public QObject
     Q_PROPERTY(qulonglong lastGroupId READ lastGroupId NOTIFY collectionChanged)
     Q_PROPERTY(int activeScene READ activeScene NOTIFY collectionChanged)
     Q_PROPERTY(QString activeSceneName READ activeSceneName NOTIFY collectionChanged)
+    // The last FERROUS_EV_SOURCE_ERROR text as the engine sent it. The row prefers the
+    // attributed cache, but this is what the engine actually reported, for evidence.
+    Q_PROPERTY(QString lastSourceErrorText READ lastSourceErrorText NOTIFY sourceStatesChanged)
     Q_PROPERTY(QString collectionJson READ collectionJson NOTIFY collectionChanged)
     Q_PROPERTY(QString collectionStatus READ collectionStatus NOTIFY collectionChanged)
 
@@ -174,6 +177,7 @@ public:
     qulonglong lastGroupId() const { return m_lastGroupId; }
     int activeScene() const { return m_activeScene; }
     QString activeSceneName() const { return m_activeSceneName; }
+    QString lastSourceErrorText() const { return m_lastSourceErrorText; }
     QString collectionJson() const { return m_collectionJsonText; }
     QString collectionStatus() const { return m_collectionStatus; }
 
@@ -852,6 +856,7 @@ private:
     // Per-source error text from FERROUS_EV_SOURCE_ERROR. `ferrous_source_info` is silent for a
     // source that never opened, so without this the row had no reason to show why it was dead.
     mutable QHash<qulonglong, QString> m_sourceErrorText;
+    QString m_lastSourceErrorText;
     QHash<qulonglong, QString> m_obsTreeFixture;
     QHash<qulonglong, QString> m_obsClickFixture;
     int m_obsVerifyDelayMs = 0;
