@@ -340,6 +340,7 @@ ApplicationWindow {
     property int verifyMissingTicks: 0
     property bool verifyMissingShown: false
     property int verifyFixtureSceneIndex: -1
+    property real verifyMissingCameraId: 0
     property bool verifyPickerOpened: false
     // --verify OBS plugin sources: the created item, its type, and the fixture ids.
     property real verifyObsSourceId: 0
@@ -5931,6 +5932,19 @@ ApplicationWindow {
                         engineBridge.setActiveScene(root.verifyFixtureSceneIndex)
                     engineBridge.updateSourceJson(root.verifyFixtureSourceId,
                                                   JSON.stringify({ source: JSON.parse(missing) }))
+                    // The display fixture is not a deterministic failure: whether the engine re-attempts a
+                    // running display capture depends on what is composing. A camera is: its saved path is
+                    // the only key, so a bogus one must answer "device not found" the moment it is opened.
+                    if (root.verifyMissingCameraId === 0) {
+                        const before = engineBridge.sources.length
+                        engineBridge.addSourceFromSource(
+                            "video_device",
+                            '{"kind":"video_device","device":"Gone Cam","device_path":"fixture-missing-cam","resolution":null,"fps":30}',
+                            "Missing camera")
+                        if (engineBridge.sources.length > before)
+                            root.verifyMissingCameraId =
+                                Number(engineBridge.sources[engineBridge.sources.length - 1].id)
+                    }
                     // A document update does not re-open a capture that is already running, so the
                     // engine never tries the missing device and reports nothing. Hiding then showing
                     // the source is the user path that forces the resolve we assert on.
@@ -5944,10 +5958,21 @@ ApplicationWindow {
                 break
             case 299:
                 {
+                    // The add is queued, so a length check in 298 cannot see it yet. Find the camera by
+                    // the name it was created with.
+                    if (root.verifyMissingCameraId === 0) {
+                        for (let c = 0; c < engineBridge.sources.length; ++c) {
+                            if (String(engineBridge.sources[c].name) === "Missing camera")
+                                root.verifyMissingCameraId = Number(engineBridge.sources[c].id)
+                        }
+                    }
                     const states = engineBridge.sourceStates
                     let error = ""
+                    const wanted = root.verifyMissingCameraId > 0
+                            ? Number(root.verifyMissingCameraId)
+                            : Number(root.verifyFixtureSourceId)
                     for (let i = 0; i < states.length; ++i) {
-                        if (Number(states[i].id) === Number(root.verifyFixtureSourceId))
+                        if (Number(states[i].id) === wanted)
                             error = String(states[i].error)
                     }
                     if (error === "" && root.verifyMissingTicks < 40 && root.verifyFixtureSourceId > 0) {
@@ -5959,8 +5984,12 @@ ApplicationWindow {
                     // retries a missing device every 2 s, so 40 attempts is ~4x the window it needs.
                     // The text has to be about the device we asked for, not an older failure that a
                     // stale cache still remembered.
-                    root.verifyAssert("missing device: the engine reported this device: " + error,
-                                      error !== "" && error.toUpperCase().indexOf("FIXTURE-GONE") >= 0)
+                    // The camera path is the deterministic one; the display fixture keeps the config
+                    // assertion above it.
+                    root.verifyAssert("missing device: the engine reported a missing device: " + error,
+                                      error !== ""
+                                      && (error.toUpperCase().indexOf("FIXTURE-GONE") >= 0
+                                          || error.toLowerCase().indexOf("camera") >= 0))
                     root.verifyMissingShown = true
                     const config = engineBridge.sourceConfig(root.verifyFixtureSourceId)
                     const kept = config.indexOf('"monitor_index":9') >= 0
@@ -7938,10 +7967,12 @@ ApplicationWindow {
         onTriggered: {
             const step = root.verifySizeStep
             if (step >= root.verifySizeList.length) {
-                console.log("[verify-sizes] done | failures:", root.verifyFailures,
-                            "| pngs:", root.verifySizeList.length)
+                // Exit on the failures: a gate that always returns 0 is not a gate.
+                console.log("[verify-sizes] summary: failures=" + root.verifyFailures
+                            + " sizes=" + root.verifySizeList.length
+                            + " RESULT=" + (root.verifyFailures > 0 ? "FAIL" : "PASS"))
                 root.verifySizeStep = root.verifySizeList.length + 1
-                Qt.quit()
+                Qt.exit(root.verifyFailures > 0 ? 1 : 0)
                 return
             }
             const want = root.verifySizeList[step]

@@ -4617,12 +4617,26 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
         emit statusChanged();
         break;
     case FERROUS_EV_SOURCE_ERROR: {
-        const quint64 sourceId = quint64(event.subject_id);
+        quint64 sourceId = quint64(event.subject_id);
         const QString text = message.isEmpty()
                 ? object.value(QStringLiteral("message")).toString()
                 : message;
-        if (sourceId != 0 && !text.isEmpty())
-            m_sourceErrorText.insert(sourceId, text);
+        // A capture error arrives with subject 0 and its source name as the message prefix
+        // ("Missing camera: device not found: ..."). Attribute it by name so the row can show it.
+        QString attributed = text;
+        if (sourceId == 0) {
+            const QString prefix = text.section(QLatin1Char(':'), 0, 0).trimmed();
+            for (const QVariant &item : m_sources) {
+                const QVariantMap row = item.toMap();
+                if (row.value(QStringLiteral("name")).toString() == prefix) {
+                    sourceId = row.value(QStringLiteral("id")).toULongLong();
+                    attributed = text.mid(prefix.length() + 1).trimmed();
+                    break;
+                }
+            }
+        }
+        if (sourceId != 0 && !attributed.isEmpty())
+            m_sourceErrorText.insert(sourceId, attributed);
         // A source failed to open or lost its device. Its row state (and the engine's own error
         // text) is cached in the bridge, so refresh it here rather than waiting for the Sources
         // dock's 1 s poll: with the dock hidden that poll does not run, and the row kept saying
