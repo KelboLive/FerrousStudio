@@ -44,6 +44,8 @@ carries a value; anything a user reads at speed is 12 px or larger. Integer `fon
 ring, 2 px offset, keyboard only), disabled (40 % opacity, no hover). A muted meter freezes at the floor; a soloed strip
 rings the whole strip.
 
+**Invalid is amber, never red.** Red is reserved for on-air and destructive actions; a validation error uses the same colour as every other thing that needs a decision.
+
 **Meaning.** An output is *armed* with a tally key (34 × 30, or 26 × 24 compact) that fills with its own colour. A switch
 is only allowed for an immediate preference. Selection is a 2 px accent bar plus a 10–15 % wash; text selection is a
 32 % accent wash that never changes the foreground colour.
