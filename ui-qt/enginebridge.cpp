@@ -3499,6 +3499,13 @@ QVariantMap EngineBridge::sourceStateFor(qulonglong id, const QString &kind) con
     } else if (code != FERROUS_OK) {
         error = threadError();
     }
+    if (error.isEmpty()) {
+        const auto cached = m_sourceErrorText.constFind(id);
+        if (cached != m_sourceErrorText.constEnd())
+            error = *cached;
+    } else if (width > 0 && height > 0) {
+        m_sourceErrorText.remove(id);
+    }
     state.insert(QStringLiteral("width"), static_cast<int>(width));
     state.insert(QStringLiteral("height"), static_cast<int>(height));
     state.insert(QStringLiteral("error"), error);
@@ -4072,6 +4079,7 @@ bool EngineBridge::removeSource(qulonglong id)
         recordMutationError(QStringLiteral("remove source"), FERROUS_E_UNSUPPORTED);
         return false;
     }
+    m_sourceErrorText.remove(id);
     return enqueueMutation(QStringLiteral("remove source %1").arg(id),
                            [this, id]() { return m_sourceRemove(m_engine, quint64(id)); });
 }
@@ -4358,6 +4366,9 @@ bool EngineBridge::updateSourceJson(qulonglong id, const QString &itemJson)
         return false;
     }
     const QByteArray utf8 = itemJson.toUtf8();
+    // The old text described the old config. Until the new one is tried, the row should say
+    // "opening", not repeat an error that may no longer be true.
+    m_sourceErrorText.remove(id);
     return enqueueMutation(QStringLiteral("update source %1").arg(id),
                            [this, id, utf8]() {
                                return m_sourceUpdate(m_engine, quint64(id), utf8.constData());
@@ -4605,7 +4616,13 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
         updateStatus();
         emit statusChanged();
         break;
-    case FERROUS_EV_SOURCE_ERROR:
+    case FERROUS_EV_SOURCE_ERROR: {
+        const quint64 sourceId = quint64(event.subject_id);
+        const QString text = message.isEmpty()
+                ? object.value(QStringLiteral("message")).toString()
+                : message;
+        if (sourceId != 0 && !text.isEmpty())
+            m_sourceErrorText.insert(sourceId, text);
         // A source failed to open or lost its device. Its row state (and the engine's own error
         // text) is cached in the bridge, so refresh it here rather than waiting for the Sources
         // dock's 1 s poll: with the dock hidden that poll does not run, and the row kept saying
@@ -4613,6 +4630,7 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
         // that only fires when a source actually breaks.
         refreshSourceStates();
         break;
+    }
     default:
         break;
     }

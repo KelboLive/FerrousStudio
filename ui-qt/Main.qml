@@ -339,6 +339,7 @@ ApplicationWindow {
     property real verifyFixtureSourceId: 0
     property int verifyMissingTicks: 0
     property bool verifyMissingShown: false
+    property int verifyFixtureSceneIndex: -1
     property bool verifyPickerOpened: false
     // --verify OBS plugin sources: the created item, its type, and the fixture ids.
     property real verifyObsSourceId: 0
@@ -5814,6 +5815,13 @@ ApplicationWindow {
                     const added = engineBridge.sources.length > before
                     const row = engineBridge.sources[engineBridge.sources.length - 1]
                     root.verifyFixtureSourceId = added ? Number(row.id) : 0
+                    // Remember which scene holds it: the row list (and so the state the case reads)
+                    // is scoped to the active scene.
+                    root.verifyFixtureSceneIndex = -1
+                    for (let s = 0; s < engineBridge.scenes.length; ++s) {
+                        if (String(engineBridge.scenes[s].name) === engineBridge.activeSceneName)
+                            root.verifyFixtureSceneIndex = s
+                    }
                     const config = added ? engineBridge.sourceConfig(Number(row.id)) : ""
                     const ok = added && config.indexOf('"monitor_index":1') >= 0
                             && config.indexOf('"fixture-display-b"') >= 0
@@ -5919,8 +5927,15 @@ ApplicationWindow {
                     // text on the row and in the editor; the engine retries every 2 s.
                     const missing =
                         '{"kind":"display_capture","monitor_index":9,"display_id":{"path":"fixture-gone","device_name":"FIXTURE-GONE"},"capture_cursor":true,"max_fps":0}'
+                    if (root.verifyFixtureSceneIndex >= 0)
+                        engineBridge.setActiveScene(root.verifyFixtureSceneIndex)
                     engineBridge.updateSourceJson(root.verifyFixtureSourceId,
                                                   JSON.stringify({ source: JSON.parse(missing) }))
+                    // A document update does not re-open a capture that is already running, so the
+                    // engine never tries the missing device and reports nothing. Hiding then showing
+                    // the source is the user path that forces the resolve we assert on.
+                    engineBridge.setSourceVisible(root.verifyFixtureSourceId, false)
+                    engineBridge.setSourceVisible(root.verifyFixtureSourceId, true)
                     // Do NOT reset the retry counter here: 299 re-enters at 295, so this case runs
                     // on every attempt and a reset would make the bound unreachable (it hung the
                     // whole suite). The counter is seeded before the first pass and only grows.
@@ -5942,14 +5957,23 @@ ApplicationWindow {
                     }
                     // Out of attempts: fail the assertion instead of looping forever. The engine
                     // retries a missing device every 2 s, so 40 attempts is ~4x the window it needs.
-                    root.verifyAssert("missing device: the engine reported an error",
-                                      error !== "")
+                    // The text has to be about the device we asked for, not an older failure that a
+                    // stale cache still remembered.
+                    root.verifyAssert("missing device: the engine reported this device: " + error,
+                                      error !== "" && error.toUpperCase().indexOf("FIXTURE-GONE") >= 0)
                     root.verifyMissingShown = true
                     const config = engineBridge.sourceConfig(root.verifyFixtureSourceId)
                     const kept = config.indexOf('"monitor_index":9') >= 0
                             && config.indexOf('"fixture-gone"') >= 0
                     console.log("[verify] missing device error:", error !== "",
                                 "| config kept:", kept, "| error:", error)
+                    {
+                        var ids = []
+                        for (var j = 0; j < states.length; ++j)
+                            ids.push(Number(states[j].id))
+                        console.log("[verify] missing ids: fixture", Number(root.verifyFixtureSourceId),
+                                    "| states:", ids.join(","), "| rows:", engineBridge.sources.length)
+                    }
                     console.log("[verify] missing row state:",
                                 sourcesPanel.stateText(root.verifyFixtureSourceId, false))
                     if (error === "" || !kept)
@@ -7683,9 +7707,14 @@ ApplicationWindow {
                         return c.model.length === 4 && c.model[3] === "centre" })
                     root.verifyMig.vtMode = mode
                     if (mode !== null && verticalBridge.available) {
+                        // Drive the bridge through two values. A single setMode can early-return when
+                        // the value is unchanged, and if the combo and the bridge already disagreed
+                        // that makes the assertion measure nothing.
                         root.verifyMig.vtBefore = mode.currentText
-                        verticalBridge.setMode(mode.currentText === "fill" ? "fit" : "fill")
-                        root.verifyMig.vtWant = mode.currentText === "fill" ? "fit" : "fill"
+                        const want = mode.currentText === "fill" ? "fit" : "fill"
+                        verticalBridge.setMode(want === "fit" ? "fill" : "fit")
+                        verticalBridge.setMode(want)
+                        root.verifyMig.vtWant = want
                     }
                 }
                 dockLayout.captureFloating(verifyDir + "/mig-05-vertical-graphite.png")
@@ -7894,6 +7923,62 @@ ApplicationWindow {
         visible: false
     }
 
+    // --verify-sizes: the gap in the evidence run. Every capture was at 1440x860, so nothing proved the
+    // docks still fit when the window shrinks, grows or is clamped by the screen. This walks four sizes,
+    // captures the whole window at each, and asserts every open docked panel stays inside it.
+    property bool verifySizesMode: Qt.application.arguments.indexOf("--verify-sizes") >= 0
+    property int verifySizeStep: 0
+    property bool verifySizePending: false
+    readonly property var verifySizeList: [[720, 520], [1100, 700], [1440, 860], [1920, 1080]]
+
+    Timer {
+        interval: 1100
+        repeat: true
+        running: root.verifySizesMode && engineBridge.ready && root.verifySizeStep <= root.verifySizeList.length
+        onTriggered: {
+            const step = root.verifySizeStep
+            if (step >= root.verifySizeList.length) {
+                console.log("[verify-sizes] done | failures:", root.verifyFailures,
+                            "| pngs:", root.verifySizeList.length)
+                root.verifySizeStep = root.verifySizeList.length + 1
+                Qt.quit()
+                return
+            }
+            const want = root.verifySizeList[step]
+            // Screen may clamp the request (1920 on a 1440 panel), so apply once and then measure
+            // whatever the window actually became instead of waiting for equality forever.
+            if (!root.verifySizePending) {
+                root.verifySizePending = true
+                root.width = want[0]
+                root.height = want[1]
+                return  // next tick measures after the relayout
+            }
+            root.verifySizePending = false
+            const w = Math.round(root.width)
+            const h = Math.round(root.height)
+            dockLayout.captureRoot(verifyDir + "/size-" + w + "x" + h + ".png")
+            const report = JSON.parse(dockLayout.panelReport())
+            let bad = 0
+            for (let i = 0; i < report.panels.length; ++i) {
+                const panel = report.panels[i]
+                if (!panel.open || panel.floating)
+                    continue
+                const r = panel.rect !== undefined ? panel.rect : null
+                if (r === null)
+                    continue
+                const inside = r.x >= -1 && r.y >= -1
+                        && r.x + r.width <= w + 1 && r.y + r.height <= h + 1
+                if (!inside) {
+                    ++bad
+                    console.log("[verify-sizes] out of bounds", w + "x" + h, panel.name,
+                                JSON.stringify(r))
+                }
+            }
+            root.verifyFailures += bad
+            console.log("[verify-sizes]", w + "x" + h, "panels:", report.panels.length, "bad:", bad)
+            root.verifySizeStep = step + 1
+        }
+    }
     // Fresh-process restore evidence: `--verify-restore` starts a new process,
     // loads the envelope saved by --verify, captures the restored tab group and
     // floating group, then exits.

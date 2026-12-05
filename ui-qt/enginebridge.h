@@ -849,6 +849,9 @@ private:
     // Settings written but not yet visible to a fresh tree: one short single-shot re-read.
     QSet<qulonglong> m_obsWriteRefresh;
     bool m_obsInjected = false;
+    // Per-source error text from FERROUS_EV_SOURCE_ERROR. `ferrous_source_info` is silent for a
+    // source that never opened, so without this the row had no reason to show why it was dead.
+    mutable QHash<qulonglong, QString> m_sourceErrorText;
     QHash<qulonglong, QString> m_obsTreeFixture;
     QHash<qulonglong, QString> m_obsClickFixture;
     int m_obsVerifyDelayMs = 0;

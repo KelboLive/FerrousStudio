@@ -377,6 +377,17 @@ QtObject {
     readonly property color live: "#e5484d"
     readonly property color rec: "#e5484d"
     readonly property color ok: "#46c97a"
+
+    // ---- design-kit aliases -------------------------------------------------------------
+    // The mockups and the wave-1 components use the kit's names. These are aliases, not new
+    // values: one place to change if the kit's vocabulary is renamed again. The kit's radius
+    // ladder (3/6/8/12/14) maps onto badge (3-6), control (4-10), inner (control) and panel
+    // (6-14) because each theme style has its own corner values.
+    readonly property color line: lineSoft
+    readonly property color good: ok
+    readonly property color bad: live
+    readonly property real radiusMd: radiusSm
+    readonly property real radiusLg: radius
     readonly property color warn: "#f2c04a"
 
     // ------------------------------------------------- shell compatibility API
