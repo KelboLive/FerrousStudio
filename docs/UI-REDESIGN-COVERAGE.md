@@ -37,7 +37,7 @@ all 17.
 | TikTok LIVE | `TikTokDock.qml` 509 | **PASS** | three states mocked: signed out, ready, on air; six metrics replace a generic viewer count |
 | TikTok chat | `TikTokChatDock.qml` 326 | **PASS** | event stream by kind, gem pills, 13 px text at 14.5:1, moderation on the row |
 | VST3 | `Vst3Panel.qml` 464 | **OUT (editor)** | plugin editor is third-party; frame + parameter list are ours |
-| Filters | `FiltersPanel.qml` 622, `FilterParamRow.qml` 380 | **PASS** | ordered chain with enable keys (no switches), one expanded block, A/B preview, picker, frame-cost line |
+| Filters | `FiltersPanel.qml` 622, `FilterParamRow.qml` 380 | **PASS** | **dock removed**: Filters is a dialog from the source menu (OBS behaviour), with the ordered chain, enable keys, one expanded block, A/B preview, picker and frame cost. The column goes to the preview |
 | Multiview | `MultiviewPanel.qml` 870 | **PASS** | 3×2 preview with PGM/PVW and safe areas, numbered tile list, projector card that states the renderer is absent |
 | Vertical | `VerticalPanel.qml` 796 | **PASS** | 9:16 canvas with 8 handles, named trim bands and an overlap warning, platform targets, schematic labelled twice |
 

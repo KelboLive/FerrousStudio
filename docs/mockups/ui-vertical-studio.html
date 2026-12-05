@@ -276,17 +276,7 @@
           </div>
         </div>
 
-        <div class="dockh" style="border-top:1px solid var(--line)"><span class="kicker">Filters</span><span style="font:9px var(--mono);color:#4c5566;margin-left:6px">2</span><span class="grow"></span><span class="kicker">+</span></div>
-        <div class="rows" style="padding:3px 0 4px">
-          <div class="row" style="display:flex;align-items:center;height:26px;padding:0 9px;gap:8px">
-            <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px">Color Correction</span>
-            <span style="width:22px;text-align:right;font:9px var(--mono);color:#9aa6bd">on</span>
-          </div>
-          <div class="row dim" style="display:flex;align-items:center;height:26px;padding:0 9px;gap:8px">
-            <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px">Chroma Key</span>
-            <span style="width:22px;text-align:right;font:9px var(--mono);color:#5f6a7d">off</span>
-          </div>
-        </div>
+        
       </div>
 
       <!-- preview -->
@@ -454,11 +444,98 @@
         <span style="font:9px var(--mono);color:#5d6779">transform</span>
         <span style="color:#c3cde0">Edit Transform, from the same menu — the panel in <code style="font:9.5px var(--mono)">ui-vertical-workspace.html</code> §4.</span>
         <span style="font:9px var(--mono);color:#5d6779">filters</span>
-        <span style="color:#c3cde0">Its own dock stays; the menu row focuses the selected source in it.</span>
+        <span style="color:#c3cde0">Also a dialog: <b style="color:#c9d3e4">Filters…</b> opens the chain for the selected source. The dock is gone.</span>
         <span style="font:9px var(--mono);color:#5d6779">shown on</span>
         <span style="color:#c3cde0">A per-canvas visibility row, so hiding a source on one canvas no longer needs the panel.</span>
         <span style="font:9px var(--mono);color:#5d6779">why</span>
         <span style="color:#c3cde0">A dock that only ever serves one selected source costs a column on every screen. OBS keeps it a dialog for the same reason.</span>
+      </div>
+    </div>
+  </div>
+  <div class="pduo">
+    <div>
+      <span class="kicker" style="display:block;margin-bottom:7px">Filters is a dialog too — the dock is gone</span>
+      <div style="width:540px;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel);
+                  box-shadow:0 40px 80px -50px #000">
+        <div style="display:flex;align-items:center;gap:7px;height:34px;padding:0 10px;border-bottom:1px solid var(--line);background:var(--shell)">
+          <span style="font-size:11.5px;font-weight:650">Filters</span>
+          <span class="chip" style="padding:1px 5px">Cam A</span>
+          <span style="flex:1"></span>
+          <span class="btn ghost" style="height:22px">+</span>
+          <span class="chip" style="padding:1px 5px">✕</span>
+        </div>
+        <div style="display:grid;grid-template-columns:214px 1fr;gap:10px;padding:10px">
+          <div style="display:grid;gap:1px;align-content:start">
+            <div style="display:flex;align-items:center;gap:7px;height:28px;padding:0 6px;border-radius:6px;
+                        background:rgba(95,139,255,.14);box-shadow:inset 2px 0 0 var(--accent)">
+              <span style="font:9px var(--mono);color:#333b49">⋮⋮</span>
+              <span style="width:24px;height:20px;border-radius:6px;display:grid;place-items:center;
+                           background:rgba(95,139,255,.16);border:1px solid rgba(95,139,255,.5);color:#cfdcff;font-size:9px"><svg viewBox="0 0 24 24" style="width:10px;height:10px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round"><path d="M12 5v7"/><path d="M7.5 7.5a7 7 0 1010 0"/></svg></span>
+              <span style="flex:1;font-size:11px">Color Correction</span>
+              <span style="font:9px var(--mono);color:#6d7789">COLOR</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:7px;height:28px;padding:0 6px;border-radius:6px">
+              <span style="font:9px var(--mono);color:#333b49">⋮⋮</span>
+              <span style="width:24px;height:20px;border-radius:6px;display:grid;place-items:center;
+                           background:rgba(95,139,255,.16);border:1px solid rgba(95,139,255,.5);color:#cfdcff;font-size:9px"><svg viewBox="0 0 24 24" style="width:10px;height:10px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round"><path d="M12 5v7"/><path d="M7.5 7.5a7 7 0 1010 0"/></svg></span>
+              <span style="flex:1;font-size:11px">Chroma Key</span>
+              <span style="font:9px var(--mono);color:#6d7789">KEY</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:7px;height:28px;padding:0 6px;border-radius:6px">
+              <span style="font:9px var(--mono);color:#333b49">⋮⋮</span>
+              <span style="width:24px;height:20px;border-radius:6px;display:grid;place-items:center;
+                           background:#0b0e18;border:1px solid #1d2434;color:#4c5566;font-size:9px"><svg viewBox="0 0 24 24" style="width:10px;height:10px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round"><path d="M12 5v7"/><path d="M7.5 7.5a7 7 0 1010 0"/></svg></span>
+              <span style="flex:1;font-size:11px;color:#5d6779">Scroll</span>
+              <span style="font:9px var(--mono);color:#4c5566">MOTION</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;height:26px;margin-top:3px;padding:0 7px;border-radius:6px;
+                        border:1px dashed #202839;color:#7c8799;font-size:10px">+ Add filter</div>
+          </div>
+
+          <div style="display:grid;gap:8px;align-content:start">
+            <div style="display:flex;align-items:center;gap:6px">
+              <span style="font-size:10.5px;color:#c9d3e4">Color Correction</span>
+              <span class="chip" style="padding:1px 5px">enabled</span>
+              <span style="flex:1"></span>
+              <span style="font:9.5px var(--mono);color:#9db4ff">Reset</span>
+            </div>
+            <div style="display:grid;gap:6px">
+              <div style="display:grid;grid-template-columns:64px 1fr 46px;align-items:center;gap:8px;font-size:10px;color:#9aa6bd">
+                <span>Gamma</span><div style="height:3px;border-radius:2px;background:#05070d;position:relative"><span style="position:absolute;left:0;right:48%;top:0;bottom:0;border-radius:2px;background:#5f8bff"></span></div><span style="font:10px var(--mono);color:#eef2fa;text-align:right">1.05</span>
+              </div>
+              <div style="display:grid;grid-template-columns:64px 1fr 46px;align-items:center;gap:8px;font-size:10px;color:#9aa6bd">
+                <span>Contrast</span><div style="height:3px;border-radius:2px;background:#05070d;position:relative"><span style="position:absolute;left:0;right:40%;top:0;bottom:0;border-radius:2px;background:#5f8bff"></span></div><span style="font:10px var(--mono);color:#eef2fa;text-align:right">1.12</span>
+              </div>
+              <div style="display:grid;grid-template-columns:64px 1fr 46px;align-items:center;gap:8px;font-size:10px;color:#9aa6bd">
+                <span>Saturation</span><div style="height:3px;border-radius:2px;background:#05070d;position:relative"><span style="position:absolute;left:0;right:56%;top:0;bottom:0;border-radius:2px;background:#5f8bff"></span></div><span style="font:10px var(--mono);color:#eef2fa;text-align:right">0.92</span>
+              </div>
+            </div>
+            <div style="font-size:10px;line-height:1.5;color:var(--faint)">
+              Order is draw order. Reorder with the grip, enable with the key. The chain costs frame time: two filters here.
+            </div>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;padding:9px 10px;border-top:1px solid var(--line);background:var(--shell)">
+          <span style="font:9px var(--mono);color:#4c5566">2 filters · +0.42 ms</span>
+          <span style="flex:1"></span>
+          <span class="btn ghost" style="height:24px">Close</span>
+          <span class="btn pri" style="height:24px">Apply</span>
+        </div>
+      </div>
+      <div style="font:9px var(--mono);color:#4c5566;margin-top:6px">no dock · opened from Filters… in the source menu</div>
+    </div>
+
+    <div style="display:grid;gap:9px;align-content:start">
+      <span class="kicker">Why it left the dock strip</span>
+      <div style="display:grid;grid-template-columns:92px 1fr;gap:8px;font-size:10.5px;line-height:1.55;color:#8b95a4">
+        <span style="font:9px var(--mono);color:#5d6779">one source</span>
+        <span style="color:#c3cde0">A filter chain belongs to the selected source, so the dock was only ever showing one thing at a time.</span>
+        <span style="font:9px var(--mono);color:#5d6779">space</span>
+        <span style="color:#c3cde0">The column it held is preview now — the same trade as Properties.</span>
+        <span style="font:9px var(--mono);color:#5d6779">ob</span>
+        <span style="color:#c3cde0">OBS's Filters is a window for this reason; matching it removes a difference we would otherwise have to explain.</span>
+        <span style="font:9px var(--mono);color:#5d6779">staging</span>
+        <span style="color:#c3cde0">Apply commits the chain, Close discards it. Same staged-diff language as Settings, Filters and the transform editors.</span>
       </div>
     </div>
   </div>
