@@ -1,0 +1,750 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — the canvas switch, and direct manipulation</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d; --raise2:#151a26;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.14);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1440px;margin:0 auto;padding:24px 18px 64px}
+
+  h1{font-size:20px;font-weight:600;margin:0;letter-spacing:-.01em}
+  .phead{display:flex;align-items:flex-end;gap:14px;margin-bottom:4px}
+  .ptags{display:flex;gap:6px;margin-left:auto}
+  .lede{color:#7f8a9c;font-size:12.5px;line-height:1.6;max-width:880px;margin:6px 0 0}
+  .tok{font:9.5px var(--mono);color:#59637a;letter-spacing:.04em;margin-top:8px}
+
+  .sec{margin-top:30px;border-top:1px solid var(--line-soft);padding-top:18px}
+  .sh{display:flex;align-items:center;gap:9px;margin-bottom:2px}
+  .num{width:20px;height:20px;border-radius:6px;background:var(--raise);border:1px solid var(--line);
+       display:grid;place-items:center;font:600 10px var(--mono);color:var(--muted);flex:none}
+  .sh h2{font-size:14px;font-weight:600;margin:0}
+  .sh .file{font:9.5px var(--mono);color:#4d566a;margin-left:auto}
+  .stag{font-size:11.5px;color:#6d7787;margin:0 0 12px 29px}
+
+  .kicker{font-size:9px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .chip{font:600 9.5px var(--mono);letter-spacing:.04em;padding:3px 7px;border-radius:999px;
+        border:1px solid var(--line);color:var(--muted);white-space:nowrap;display:inline-flex;align-items:center;gap:4px}
+  .chip.good{color:var(--good);border-color:rgba(55,224,160,.42);background:rgba(55,224,160,.1)}
+  .chip.warn{color:var(--warn);border-color:rgba(255,192,77,.42);background:rgba(255,192,77,.09)}
+  .chip.live{color:#fff;background:var(--live);border-color:transparent;box-shadow:0 0 14px -3px rgba(255,77,109,.8)}
+  .chip.acc{color:#b9caff;border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .chip.ghost{background:transparent}
+  .btn{height:25px;padding:0 9px;border-radius:6px;display:inline-flex;align-items:center;gap:5px;
+       font-size:11px;background:var(--raise);border:1px solid var(--line);color:var(--text);white-space:nowrap}
+  .btn.sm{height:21px;padding:0 7px;font-size:10px}
+  .btn.ghost{background:transparent;color:var(--muted)}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650}
+  .i{width:12px;height:12px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .i.sm{width:10px;height:10px}
+  .dot{width:6px;height:6px;border-radius:999px;flex:none;background:#3a4353}
+  .dot.good{background:var(--good);box-shadow:0 0 7px rgba(55,224,160,.8)}
+  .dot.live{background:var(--live);box-shadow:0 0 7px rgba(255,77,109,.85)}
+
+  /* ---------- the window ---------- */
+  .win{width:1360px;max-width:100%;background:var(--bg);border:1px solid #202839;border-radius:14px;overflow:hidden;
+       box-shadow:0 40px 90px -50px #000}
+  .bar{height:36px;display:flex;align-items:center;gap:9px;padding:0 10px;border-bottom:1px solid var(--line);background:#06080f}
+  .mark{width:18px;height:18px;border-radius:6px;background:linear-gradient(145deg,#6d96ff,#22d3ee);flex:none;
+        display:grid;place-items:center;color:#04050a;font:800 10px var(--mono)}
+  .bar .name{font-size:11.5px;font-weight:650;letter-spacing:-.01em}
+  .bar .sp{flex:1}
+  .kbd{font:9.5px var(--mono);border:1px solid #232c3e;border-radius:3px;padding:1px 4px;color:#9aa6bd;background:#0b0e18}
+
+  /* the canvas switch: the thing this page is about */
+  .switch{display:flex;align-items:center;gap:2px;background:#05070d;border:1px solid #232c3e;border-radius:6px;padding:2px}
+  .switch span{display:flex;align-items:center;gap:5px;padding:3px 9px;border-radius:3px;font-size:10.5px;color:#7f8ea8}
+  .switch span.on{background:var(--raise2);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.5)}
+  .switch .g{width:8px;height:8px;border:1px solid currentColor;border-radius:2px;opacity:.9}
+  .switch span.on .g{border-color:#9db4ff}
+  .switch .g.v{width:5px;height:9px}
+
+  .body{display:grid;grid-template-columns:196px 236px 1fr 300px;gap:8px;padding:8px;height:566px;align-items:stretch}
+  .dock{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column;min-height:0}
+  .dh{display:flex;align-items:center;gap:6px;height:30px;padding:0 8px;border-bottom:1px solid var(--line);background:var(--shell);flex:none}
+  .dh .ttl{font-size:11px;font-weight:650}
+  .dh .sp{flex:1}
+  .db{padding:7px;display:grid;gap:2px;align-content:start;overflow:hidden}
+  .row{display:grid;align-items:center;gap:6px;height:27px;padding:0 6px;border-radius:6px;border-left:2px solid transparent;font-size:11px}
+  .row:hover{background:rgba(255,255,255,.04)}
+  .row.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .row .g{font:9px var(--mono);color:#333b49;letter-spacing:-1px}
+  .row .tag{margin-left:auto;font:700 9px var(--mono);color:#7f8ea8;letter-spacing:.05em}
+  .row .tag.v{color:#9db4ff}
+  .row .tag.b{color:#5d6779}
+  .row.dim{color:#5d6779}
+  .foot{padding:6px 7px;border-top:1px solid var(--line-soft);display:flex;gap:5px;align-items:center;font:9px var(--mono);color:#5d6779;margin-top:auto}
+
+  /* 9:16 canvas */
+  .stagecol{display:grid;place-items:center;background:#05060c;border:1px solid #12172a;border-radius:12px;padding:10px}
+  .canvas{position:relative;width:290px;aspect-ratio:9/16;border-radius:8px;border:1px solid var(--line);
+          background:#080b12;overflow:hidden;align-self:start}
+  .canvas.h{width:300px;aspect-ratio:16/9}
+  /* free manipulation: crop box, rotate handle */
+  .cropbox{position:absolute;border:1px dashed rgba(34,211,238,.9);z-index:5;background:rgba(34,211,238,.05)}
+  .cropbox i{position:absolute;width:6px;height:6px;background:var(--accent2);border-radius:2px;box-shadow:0 0 0 1px rgba(0,0,0,.5)}
+  .rot{position:absolute;left:50%;top:-19px;margin-left:-5px;width:10px;height:10px;border-radius:999px;
+       background:#eaf1ff;border:1px solid rgba(0,0,0,.55);z-index:6}
+  .rot::after{content:"";position:absolute;left:4px;top:10px;width:1px;height:7px;background:rgba(234,241,255,.65)}
+  .verbrow{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:12px}
+  .vcard{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:8px 9px}
+  .vcard b{display:block;font-size:10px;color:#dbe2ee;font-weight:650;margin-bottom:2px}
+  .vcard span{font-size:9.5px;line-height:1.55;color:#7e8899}
+  .vcard code{font:9.5px var(--mono);color:#9fb2d8}
+  .canvas .art{position:absolute;inset:0;background:
+      radial-gradient(120% 80% at 70% 12%,#23415f,#0d1622 58%),
+      linear-gradient(180deg,transparent 58%,#101b17 58%,#0a120f 100%)}
+  .canvas .hud{position:absolute;left:8px;top:7px;display:flex;gap:5px;z-index:4}
+  .canvas .thirds{position:absolute;inset:0;
+      background:repeating-linear-gradient(90deg,transparent 0 calc(33.33% - .5px),rgba(255,255,255,.045) calc(33.33% - .5px) 33.33%),
+                 repeating-linear-gradient(0deg,transparent 0 calc(33.33% - .5px),rgba(255,255,255,.045) calc(33.33% - .5px) 33.33%)}
+  .band{position:absolute;left:0;right:0;z-index:3;pointer-events:none;
+        background:linear-gradient(180deg,rgba(255,192,77,.10),rgba(255,192,77,.03));
+        border-bottom:1px dashed rgba(255,192,77,.45);font:9px var(--mono);color:#c9a35a;
+        display:flex;align-items:flex-start;justify-content:center;padding:2px}
+  .band.btm{border-bottom:0;border-top:1px dashed rgba(255,192,77,.45);align-items:flex-end;padding-bottom:2px;
+            background:linear-gradient(0deg,rgba(255,192,77,.10),rgba(255,192,77,.03))}
+
+  /* placements */
+  .pl{position:absolute;border-radius:3px;display:grid;place-items:center;font:9px var(--mono);color:#c9d7f5;
+       border:1px solid rgba(95,139,255,.35);background:rgba(95,139,255,.12)}
+  .pl.quiet{border-color:rgba(154,166,189,.25);background:rgba(154,166,189,.06);color:#98a3b6}
+  .pl.sel{border:1.5px solid var(--accent);background:rgba(95,139,255,.18);color:#eaf0ff;
+          box-shadow:0 0 0 1px rgba(95,139,255,.25),0 8px 22px -10px rgba(95,139,255,.9)}
+  .pl .lab{position:absolute;left:5px;top:4px;font-size:9px}
+  .h{position:absolute;width:6px;height:6px;background:#eaf1ff;border-radius:2px;box-shadow:0 0 0 1px rgba(0,0,0,.55)}
+  .h.tl{left:-4px;top:-4px}.h.tr{right:-4px;top:-4px}.h.bl{left:-4px;bottom:-4px}.h.br{right:-4px;bottom:-4px}
+  .h.tc{left:50%;top:-4px;margin-left:-3px}.h.bc{left:50%;bottom:-4px;margin-left:-3px}
+  .h.ml{left:-4px;top:50%;margin-top:-3px}.h.mr{right:-4px;top:50%;margin-top:-3px}
+
+  .sizebadge{position:absolute;z-index:6;font:9px var(--mono);color:#dfe8ff;background:rgba(10,14,24,.92);
+             border:1px solid rgba(95,139,255,.5);border-radius:3px;padding:2px 5px;white-space:nowrap}
+  .guide{position:absolute;z-index:5;background:rgba(34,211,238,.55)}
+  .guide.h{left:0;right:0;height:1px}
+  .guide.v{top:0;bottom:0;width:1px}
+  .snap{position:absolute;z-index:6;font:9px var(--mono);color:#d8fbff;background:rgba(34,211,238,.16);
+        border:1px solid rgba(34,211,238,.5);border-radius:3px;padding:1px 4px;white-space:nowrap}
+
+  /* properties */
+  .prop{display:grid;gap:7px;padding:8px}
+  .fld{display:grid;grid-template-columns:56px minmax(0,1fr);align-items:center;gap:7px;font-size:10px;color:#9aa6bd;min-height:24px}
+  .fld .f{height:24px;border-radius:6px;background:#05070d;border:1px solid var(--line);display:flex;align-items:center;padding:0 7px;
+          font:10.5px var(--mono);color:var(--text)}
+  .fld .f .u{margin-left:auto;font:9px var(--mono);color:#4c5566}
+  .seg3{display:flex;background:#05070d;border:1px solid var(--line);border-radius:6px;padding:2px;gap:2px}
+  .seg3 span{flex:1;text-align:center;font-size:10px;padding:2px 3px;border-radius:3px;color:#7f8ea8}
+  .seg3 span.on{background:var(--raise2);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.5)}
+  .hint{font-size:9.5px;line-height:1.5;color:#5f6a7d}
+
+  /* mixer strip band */
+  .mixer{height:126px;border-top:1px solid var(--line);background:var(--shell);display:grid;
+         grid-template-columns:repeat(2,1fr) 190px;gap:8px;padding:8px 9px}
+  .ch{display:grid;grid-template-columns:56px 1fr 56px 26px;align-items:center;gap:7px;font-size:10px;color:var(--muted)}
+  .ch .nm{color:#c9d3e4}
+  .ch .m{position:relative;height:6px;border-radius:999px;background:#05070d;border:1px solid #10151f;overflow:hidden}
+  .ch .m .sc{position:absolute;inset:0;opacity:.22;
+             background:linear-gradient(90deg,var(--good) 0 58%,var(--warn) 66% 82%,var(--live) 90%)}
+  .ch .m .li{position:absolute;inset:0;background:linear-gradient(90deg,var(--good) 0 58%,var(--warn) 66% 82%,var(--live) 90%)}
+  .ch .db{font:9.5px var(--mono);color:#9aa6bd;text-align:right}
+  .ch .key{width:24px;height:20px;border-radius:6px;border:1px solid #232c3e;background:#0b0e18;
+           display:grid;place-items:center;font:700 9px var(--mono);color:#6d7789}
+
+  /* small frames for sections 2 and 3 */
+  .duo{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}
+  .tri{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;align-items:start}
+  .frame{background:#05060c;border:1px solid #12172a;border-radius:12px;padding:10px;display:grid;gap:8px;justify-items:center}
+  .frame .cap{font:9px var(--mono);color:#556079;letter-spacing:.05em;justify-self:start}
+  .mini{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .mini .dh{height:26px}
+  .mini .row{height:25px;font-size:10.5px}
+
+  .notes{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-top:10px;font-size:11px;line-height:1.6;color:#8b95a4}
+  .notes b{display:block;color:#dbe2ee;font-weight:600;margin-bottom:2px}
+
+  .rail{display:grid;gap:10px}
+  .rcard{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:10px 11px}
+  .rcard h3{font:9px var(--mono);letter-spacing:.12em;text-transform:uppercase;margin:0 0 8px;color:#5d6779}
+  .rl{display:grid;grid-template-columns:78px 1fr;gap:8px;padding:5px 0;border-bottom:1px dashed var(--line-soft);font-size:10.5px;line-height:1.45}
+  .rl:last-child{border-bottom:0}
+  .rl .k{color:#5f6a7d;font:9px var(--mono);padding-top:1px}
+  .rl .v{color:#c3cde0}
+  .rl .v code{font:9.5px var(--mono);color:#9fb2d8}
+  .rnote{font-size:10.5px;line-height:1.55;color:#7e8899;margin:0}
+  .rnote b{color:#c9d3e4;font-weight:600}
+  .align{display:grid;grid-template-columns:repeat(3,1fr);gap:2px;width:52px}
+  .align i{height:14px;border:1px solid #232c3e;border-radius:2px;background:#05070d}
+  .align i.on{background:rgba(95,139,255,.55);border-color:rgba(95,139,255,.8)}
+  .cropdiag{position:relative;width:104px;height:58px;border:1px solid #2a3446;border-radius:3px;background:#05070d}
+  .cropdiag .in{position:absolute;left:12px;right:16px;top:9px;bottom:7px;border:1px dashed rgba(34,211,238,.8);border-radius:2px}
+  .cropdiag span{position:absolute;font:9px var(--mono);color:#7f8ea8}
+  .cropdiag .l{left:2px;top:50%;margin-top:-6px;color:#22d3ee}
+  .cropdiag .r{right:2px;top:50%;margin-top:-6px;color:#22d3ee}
+  .cropdiag .t{left:50%;top:1px;margin-left:-4px;color:#22d3ee}
+  .cropdiag .b{left:50%;bottom:1px;margin-left:-4px;color:#22d3ee}
+  .mini4{display:grid;grid-template-columns:repeat(4,1fr);gap:5px}
+  .mini4 .cell{display:grid;gap:2px}
+  .mini4 .cell span{font:9px var(--mono);color:#5d6779}
+  .mini4 .cell .f{height:22px;border-radius:6px;background:#05070d;border:1px solid var(--line);display:flex;align-items:center;
+                  justify-content:flex-end;padding:0 5px;font:10px var(--mono);color:var(--text)}
+  /* context menu, OBS set */
+  .menu{width:286px;border:1px solid #232c3e;border-radius:8px;background:#0c0f18;padding:4px;
+        box-shadow:0 24px 50px -28px #000}
+  .mit{display:grid;grid-template-columns:16px 1fr auto;align-items:center;gap:8px;height:27px;padding:0 7px;
+       border-radius:6px;font-size:11px;color:var(--text)}
+  .mit:hover{background:var(--accent-soft)}
+  .mit .k{font:9px var(--mono);color:#5d6779}
+  .mit .ar{color:#5d6779;font:9px var(--mono)}
+  .mit.dim{color:#4d5568}
+  .mit.dim .k{color:#3d4453}
+  .mit.danger{color:#ff9dac}
+  .mit.danger:hover{background:rgba(255,77,109,.12)}
+  .msep{height:1px;background:var(--line);margin:5px 4px}
+  .mgrp{font:9px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:#4e586a;padding:6px 8px 3px}
+  .subwrap{position:relative}
+  .sub{width:250px;border:1px solid #232c3e;border-radius:8px;background:#0c0f18;padding:4px;
+       box-shadow:0 24px 50px -28px #000}
+  .sub .mit{height:26px}
+  .align9{display:grid;grid-template-columns:repeat(3,1fr);gap:2px;width:78px;margin:2px 7px 4px}
+  .align9 i{height:20px;border:1px solid #232c3e;border-radius:2px;background:#05070d}
+  .align9 i:hover{border-color:rgba(95,139,255,.6);background:rgba(95,139,255,.2)}
+  .align9 i.on{background:rgba(95,139,255,.5);border-color:rgba(95,139,255,.8)}
+  .pair{display:grid;grid-template-columns:minmax(0,1fr) 318px;gap:16px;align-items:start}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="phead">
+    <h1>The canvas switch — what it looks like, and how it behaves</h1>
+    <div class="ptags"><span class="chip acc">proposal</span><span class="chip">vertical-first</span></div>
+  </div>
+  <p class="lede">
+    One collection, two canvases. The switch changes what the editors edit — not what is streaming. Each source keeps one
+    capture and gains a placement per canvas, plus a "shown on" rule. Vertical scenes are the same scene list with a
+    tag, so the vertical workspace is a filter rather than a second project to maintain. And every source on the canvas
+    you are looking at is movable, exactly as OBS lets you move it.
+  </p>
+  <div class="tok">one collection · per-canvas placement and visibility · shared capture and audio · move and scale on both canvases, always</div>
+
+  <!-- ================= 1 · THE WINDOW IN VERTICAL MODE ================= -->
+  <section class="sec">
+    <div class="sh"><span class="num">1</span><h2>Vertical, as you would work in it</h2><span class="file">Main.qml · Toolbar · ScenesPanel · SourcesPanel · PreviewPanel · PropertiesPanel</span></div>
+    <p class="stag">The switch sits in the app bar. Everything below it — lists, canvas, properties — is scoped to the canvas you picked.</p>
+
+    <div class="win">
+      <div class="bar">
+        <span class="mark">F</span><span class="name">Ferrous Studio</span>
+        <span class="chip ghost">TikTok · Gameplay</span>
+        <span class="sp"></span>
+
+        <div class="switch" title="Which canvas the editors edit">
+          <span><i class="g"></i>Horizontal</span>
+          <span class="on"><i class="g v"></i>Vertical</span>
+        </div>
+        <span class="kbd">Ctrl+Alt+V</span>
+
+        <span class="sp"></span>
+        <span class="chip ghost">View</span><span class="chip ghost">Layout</span>
+        <span class="chip good"><span class="dot good" style="width:5px;height:5px"></span>Ready</span>
+        <span class="chip live">● REC</span>
+        <span class="btn pri">Stream</span>
+      </div>
+
+      <div class="body">
+        <!-- scenes -->
+        <div class="dock">
+          <div class="dh"><span class="ttl">Scenes</span><span class="chip acc" style="padding:1px 5px">V</span><span class="sp"></span><span class="chip ghost">+</span></div>
+          <div class="db">
+            <div class="row on"><span class="g">⋮⋮</span><span>Gameplay</span><span class="tag v">V</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Just chatting</span><span class="tag v">V</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Starting soon</span><span class="tag b">BOTH</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Full screen game</span><span class="tag">H</span></div>
+            <div class="row dim"><span class="g">⋮⋮</span><span>BRB</span><span class="tag v">V</span></div>
+          </div>
+          <div class="foot">2 scenes hidden here · Horizontal only</div>
+        </div>
+
+        <!-- sources -->
+        <div class="dock">
+          <div class="dh"><span class="ttl">Sources</span><span class="sp"></span><span class="chip">6</span></div>
+          <div class="db">
+            <div class="row on"><span class="g">⋮⋮</span><span>Camera</span><span class="tag v">V</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Gameplay</span><span class="tag b">BOTH</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Chat</span><span class="tag v">V</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Alerts</span><span class="tag b">BOTH</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Microphone</span><span class="tag b">BOTH</span></div>
+            <div class="row dim"><span class="g">⋮⋮</span><span>Full-bleed game</span><span class="tag">H</span></div>
+          </div>
+          <div class="foot">1 hidden here · add source</div>
+        </div>
+
+        <!-- vertical program -->
+        <div class="stagecol">
+          <div class="canvas">
+            <div class="art"></div>
+            <div class="thirds"></div>
+            <div class="band" style="top:0;height:11.5%">220 px</div>
+            <div class="band btm" style="bottom:0;height:21.9%">420 px</div>
+
+            <div class="hud">
+              <span class="chip live" style="padding:1px 5px">● LIVE</span>
+              <span class="chip" style="padding:1px 5px">1080 × 1920</span>
+            </div>
+
+            <div class="pl" style="left:4%;right:4%;top:14%;height:42%"><span class="lab">Gameplay</span>fit · fill</div>
+            <div class="pl quiet" style="left:4%;top:60%;width:44%;height:24%"><span class="lab">Chat</span>40 %</div>
+            <div class="pl sel" style="right:4%;top:60%;width:44%;height:24%">
+              <span class="h tl"></span><span class="h tr"></span><span class="h tc"></span>
+              <span class="h bl"></span><span class="h br"></span><span class="h bc"></span>
+              <span class="h ml"></span><span class="h mr"></span>
+              <span class="lab">Camera</span>pip · fill
+            </div>
+            <div class="sizebadge" style="right:4%;top:calc(60% - 20px)">Camera · x 512 y 1152 · 476 × 461</div>
+          </div>
+        </div>
+
+        <!-- properties -->
+        <div class="dock">
+          <div class="dh"><span class="ttl">Properties</span><span class="sp"></span><span class="kicker">Camera</span></div>
+          <div class="prop">
+            <div style="display:flex;gap:4px;align-items:center">
+              <span class="chip acc">Shown on</span>
+              <div class="seg3" style="flex:1">
+                <span>Both</span><span>H</span><span class="on">V</span>
+              </div>
+            </div>
+            <div class="fld"><span>X</span><div class="f">512<span class="u">px</span></div></div>
+            <div class="fld"><span>Y</span><div class="f">1152<span class="u">px</span></div></div>
+            <div class="fld"><span>Width</span><div class="f">476<span class="u">px</span></div></div>
+            <div class="fld"><span>Height</span><div class="f">461<span class="u">px</span></div></div>
+            <div class="fld"><span>Fit</span><div class="f">Fill<span class="u">centre</span></div></div>
+            <div class="hint">Drag on the canvas, or type here. Values are this canvas only — switching to Horizontal shows its own numbers.</div>
+          </div>
+          <div class="foot" style="justify-content:space-between"><span>2 changes staged</span><span class="chip acc" style="padding:1px 5px">Apply</span></div>
+        </div>
+      </div>
+
+      <div class="mixer">
+        <div style="display:grid;gap:6px">
+          <div class="ch"><span class="nm">Desktop</span><div class="m"><span class="sc"></span><span class="li" style="clip-path:inset(0 58% 0 0)"></span></div><span class="db">−14.2</span><span class="key">M</span></div>
+          <div class="ch"><span class="nm">Mic / Aux</span><div class="m"><span class="sc"></span><span class="li" style="clip-path:inset(0 44% 0 0)"></span></div><span class="db">−6.0</span><span class="key">M</span></div>
+          <div class="ch"><span class="nm">Soundboard</span><div class="m"><span class="sc"></span><span class="li" style="clip-path:inset(0 88% 0 0)"></span></div><span class="db">−∞</span><span class="key">M</span></div>
+        </div>
+        <div style="display:grid;gap:6px">
+          <div class="ch"><span class="nm">Camera</span><div class="m"><span class="sc"></span><span class="li" style="display:none"></span></div><span class="db">−∞</span><span class="key">M</span></div>
+          <div class="ch"><span class="nm">Chat</span><div class="m"><span class="sc"></span><span class="li" style="display:none"></span></div><span class="db">−∞</span><span class="key">M</span></div>
+          <div class="ch"><span class="nm">Master</span><div class="m"><span class="sc"></span><span class="li" style="clip-path:inset(0 34% 0 0)"></span></div><span class="db">−3.4</span><span class="key" style="color:#fff;background:linear-gradient(180deg,#ff6b81,#e0344f);border-color:transparent">M</span></div>
+        </div>
+        <div style="display:grid;gap:6px;align-content:center">
+          <span class="chip good" style="justify-self:start"><span class="dot live" style="width:5px;height:5px"></span>vertical · 1080 × 1920</span>
+          <span class="chip ghost" style="justify-self:start">horizontal · idle</span>
+          <span class="hint">Audio is one mixer for both canvases. The vertical encoder is its own session.</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="notes">
+      <div><b>The switch is a view, not a mode</b>Both canvases render regardless. Switching changes the scene list, the source list, the canvas and the properties panel — never what is being encoded.</div>
+      <div><b>Tags say where a thing lives</b>A source can be <i>both</i>, <i>H only</i> or <i>V only</i>; the list you are looking at hides the ones that do not belong, with a count so nothing feels lost.</div>
+      <div><b>One capture, two placements</b>Gameplay is captured once and has a rectangle on each canvas. That is why the vertical canvas costs no second capture and why the GPU budget stays honest.</div>
+    </div>
+  </section>
+
+  <!-- ================= 2 · WHAT CHANGES WHEN YOU SWITCH ================= -->
+  <section class="sec">
+    <div class="sh"><span class="num">2</span><h2>Switching, side by side</h2><span class="file">ScenesPanel · SourcesPanel</span></div>
+    <p class="stag">Same collection, two filters. Nothing is duplicated and nothing moves between lists — the tags decide what each side shows.</p>
+
+    <div class="tri">
+      <div class="frame">
+        <span class="cap">HORIZONTAL — the lists you see</span>
+        <div class="mini">
+          <div class="dh"><span class="ttl" style="font-size:10px">Scenes</span><span class="chip" style="padding:1px 5px">H</span><span class="sp" style="flex:1"></span><span class="chip ghost" style="padding:1px 5px">+</span></div>
+          <div style="padding:5px;display:grid;gap:1px">
+            <div class="row"><span class="g">⋮⋮</span><span>Full screen game</span><span class="tag">H</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Starting soon</span><span class="tag b">BOTH</span></div>
+          </div>
+          <div style="border-top:1px solid var(--line-soft);padding:5px 7px;font:9px var(--mono);color:#5d6779">3 hidden · vertical only</div>
+        </div>
+        <div class="mini">
+          <div class="dh"><span class="ttl" style="font-size:10px">Sources</span><span class="sp" style="flex:1"></span><span class="chip" style="padding:1px 5px">4</span></div>
+          <div style="padding:5px;display:grid;gap:1px">
+            <div class="row"><span class="g">⋮⋮</span><span>Gameplay</span><span class="tag b">BOTH</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Alerts</span><span class="tag b">BOTH</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Microphone</span><span class="tag b">BOTH</span></div>
+          </div>
+          <div style="border-top:1px solid var(--line-soft);padding:5px 7px;font:9px var(--mono);color:#5d6779">2 hidden · Camera, Chat</div>
+        </div>
+        <span class="cap" style="color:#4c5566">the camera row is absent, not greyed — it is not part of this canvas</span>
+      </div>
+
+      <div class="frame">
+        <span class="cap">VERTICAL — the lists you see</span>
+        <div class="mini">
+          <div class="dh"><span class="ttl" style="font-size:10px">Scenes</span><span class="chip acc" style="padding:1px 5px">V</span><span class="sp" style="flex:1"></span><span class="chip ghost" style="padding:1px 5px">+</span></div>
+          <div style="padding:5px;display:grid;gap:1px">
+            <div class="row on"><span class="g">⋮⋮</span><span>Gameplay</span><span class="tag v">V</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Just chatting</span><span class="tag v">V</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Starting soon</span><span class="tag b">BOTH</span></div>
+          </div>
+          <div style="border-top:1px solid var(--line-soft);padding:5px 7px;font:9px var(--mono);color:#5d6779">2 hidden · horizontal only</div>
+        </div>
+        <div class="mini">
+          <div class="dh"><span class="ttl" style="font-size:10px">Sources</span><span class="sp" style="flex:1"></span><span class="chip" style="padding:1px 5px">5</span></div>
+          <div style="padding:5px;display:grid;gap:1px">
+            <div class="row on"><span class="g">⋮⋮</span><span>Camera</span><span class="tag v">V</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Gameplay</span><span class="tag b">BOTH</span></div>
+            <div class="row"><span class="g">⋮⋮</span><span>Chat</span><span class="tag v">V</span></div>
+          </div>
+          <div style="border-top:1px solid var(--line-soft);padding:5px 7px;font:9px var(--mono);color:#5d6779">1 hidden · Full-bleed game</div>
+        </div>
+        <span class="cap" style="color:#4c5566">the camera only exists here; its capture is still one instance</span>
+      </div>
+
+      <div class="frame">
+        <span class="cap">THE DATA — one row per source</span>
+        <table style="width:100%;border-collapse:collapse;font-size:10px">
+          <tr><th style="text-align:left;font:9px var(--mono);color:#5b6578;padding:4px 5px;border-bottom:1px solid var(--line)">source</th>
+              <th style="text-align:left;font:9px var(--mono);color:#5b6578;padding:4px 5px;border-bottom:1px solid var(--line)">capture</th>
+              <th style="text-align:left;font:9px var(--mono);color:#5b6578;padding:4px 5px;border-bottom:1px solid var(--line)">H</th>
+              <th style="text-align:left;font:9px var(--mono);color:#5b6578;padding:4px 5px;border-bottom:1px solid var(--line)">V</th></tr>
+          <tr><td style="padding:4px 5px;color:#c9d3e4">Camera</td><td style="padding:4px 5px;color:#7f8ea8">one</td><td style="padding:4px 5px;color:#4c5566">—</td><td style="padding:4px 5px;color:#9db4ff">pip</td></tr>
+          <tr><td style="padding:4px 5px;color:#c9d3e4">Gameplay</td><td style="padding:4px 5px;color:#7f8ea8">one</td><td style="padding:4px 5px;color:#9aa6bd">full</td><td style="padding:4px 5px;color:#9aa6bd">fill</td></tr>
+          <tr><td style="padding:4px 5px;color:#c9d3e4">Chat</td><td style="padding:4px 5px;color:#7f8ea8">one</td><td style="padding:4px 5px;color:#4c5566">—</td><td style="padding:4px 5px;color:#9aa6bd">left</td></tr>
+          <tr><td style="padding:4px 5px;color:#c9d3e4">Alerts</td><td style="padding:4px 5px;color:#7f8ea8">one</td><td style="padding:4px 5px;color:#9aa6bd">top</td><td style="padding:4px 5px;color:#9aa6bd">top</td></tr>
+        </table>
+        <span class="cap" style="color:#4c5566">the capture column never has a second instance</span>
+      </div>
+    </div>
+
+    <div class="notes">
+      <div><b>Why not two collections</b>Two projects would mean two camera captures, two game captures, and two things to keep in sync. Here a source is one capture with up to two placements — which is also why the GPU cost does not double.</div>
+      <div><b>Scenes carry a tag, not a copy</b>A scene is tagged both / H / V. The list you see is filtered, so "vertical scenes" are a view of the same collection rather than a second one to maintain.</div>
+      <div><b>The honest limit</b>One scene is active at a time. If you ever want horizontal and vertical <i>live at once</i> with different content, that needs paired scenes — a different model, and a much bigger change.</div>
+    </div>
+  </section>
+
+  <!-- ================= 3 · MANIPULATION ================= -->
+  <section class="sec">
+    <div class="sh"><span class="num">3</span><h2>Manipulation — anything on the canvas, any way you choose</h2><span class="file">VerticalPanel · PreviewPanel</span></div>
+    <p class="stag">OBS parity: move, scale from any handle, crop with Alt, rotate with a handle, nudge with arrows. Both canvases behave identically. The canvas clips; nothing refuses you.</p>
+
+    <div class="pair">
+      <div>
+        <div class="duo">
+          <div class="frame">
+            <span class="cap">VERTICAL — move, snapping to the trim</span>
+            <div class="canvas" style="width:232px">
+              <div class="art"></div>
+              <div class="thirds"></div>
+              <div class="band" style="top:0;height:11.5%">220</div>
+              <div class="band btm" style="bottom:0;height:21.9%">420</div>
+              <div class="pl" style="left:4%;right:4%;top:14%;height:42%"><span class="lab">Gameplay</span></div>
+              <div class="pl quiet" style="left:4%;top:60%;width:44%;height:24%"><span class="lab">Chat</span></div>
+              <div class="pl sel" style="right:4%;top:56%;width:44%;height:24%;opacity:.6;border-style:dashed">
+                <span class="lab" style="color:#b9caff">moving</span>
+              </div>
+              <div class="guide h" style="top:56%"></div>
+              <div class="guide v" style="left:52%"></div>
+              <div class="snap" style="right:4%;top:calc(56% - 18px)">snap · bottom trim 420</div>
+            </div>
+            <span class="cap" style="color:#4c5566">edges · centre · other items · both trim bands · Alt disables</span>
+          </div>
+
+          <div class="frame">
+            <span class="cap">HORIZONTAL — scale, crop and rotate at once</span>
+            <div class="canvas h" style="width:340px;height:191px">
+              <div class="art" style="background:radial-gradient(120% 90% at 30% 20%,#1d3a5e,#0b1420 66%)"></div>
+              <div class="band" style="display:none"></div>
+              <div class="pl quiet" style="right:4%;top:8%;width:22%;height:34%"><span class="lab">Camera</span></div>
+              <div class="pl sel" style="left:4%;top:12%;width:56%;height:46%;transform:rotate(-2deg)">
+                <span class="rot"></span>
+                <span class="h tl"></span><span class="h tr"></span><span class="h tc"></span>
+                <span class="h bl"></span><span class="h br"></span><span class="h bc"></span>
+                <span class="h ml"></span><span class="h mr"></span>
+                <div class="cropbox" style="left:8%;right:12%;top:10%;bottom:14%">
+                  <i style="left:-3px;top:-3px"></i><i style="right:-3px;top:-3px"></i>
+                  <i style="left:-3px;bottom:-3px"></i><i style="right:-3px;bottom:-3px"></i>
+                </div>
+                <span class="lab">Gameplay</span>
+              </div>
+              <div class="sizebadge" style="left:4%;top:calc(12% - 22px)">1280 × 720 · −2.0° · crop 1050 × 560</div>
+            </div>
+            <span class="cap" style="color:#4c5566">white = scale · cyan = crop (Alt) · dot above = rotate (Shift snaps 15°)</span>
+          </div>
+        </div>
+
+        <div class="verbrow">
+          <div class="vcard"><b>Move</b><span>Drag anywhere inside it. Arrows nudge 1 px, <code>Shift</code> 10 px. Negative coordinates are allowed — slide it half off the frame.</span></div>
+          <div class="vcard"><b>Scale</b><span>Eight handles, any size, any ratio. <code>Shift</code> locks the ratio, <code>Alt</code> scales from the centre.</span></div>
+          <div class="vcard"><b>Crop</b><span><code>Alt</code> + edge or corner crops the source without scaling it — the way a 16:9 capture becomes 9:16.</span></div>
+          <div class="vcard"><b>Rotate</b><span>Drag the dot above the box; <code>Shift</code> snaps 15°. Also a number in Transform when you want it exact.</span></div>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Free, with honest edges</h3>
+          <div class="rl"><span class="k">canvas</span><span class="v">Clips. A placement can sit outside it, partly or wholly; nothing is refused and nothing is silently resized.</span></div>
+          <div class="rl"><span class="k">trim</span><span class="v">Overlapping a band is <i>marked</i> — a hairline and a count — not blocked. You decide.</span></div>
+          <div class="rl"><span class="k">undo</span><span class="v">Every gesture stages a diff; <code>Ctrl+Z</code> reverts it before Apply.</span></div>
+          <div class="rl"><span class="k">canvases</span><span class="v">A drag writes only the canvas you are on. The other canvas keeps its own rectangle.</span></div>
+        </div>
+        <div class="rcard">
+          <h3>What exists today</h3>
+          <div class="rl"><span class="k">vertical</span><span class="v">Move works (<code>DragHandler</code>). No handles, no crop, no rotate, no snapping; guides are display-only.</span></div>
+          <div class="rl"><span class="k">horizontal</span><span class="v">Nothing — the preview is output-only. This is the piece to build, and it is the same box as vertical.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+  <!-- ================= 4 · THE WHOLE TRANSFORM SET ================= -->
+  <section class="sec">
+    <div class="sh"><span class="num">4</span><h2>The whole transform set — standard, not optional</h2><span class="file">TransformRow · EditTransform.qml (new)</span></div>
+    <p class="stag">Everything OBS calls Transform: bounding-box modes with a 3×3 alignment, exact position and size, rotation, crop per edge, opacity, scaling filter, blend, flip, reset. The canvas handles do it by hand; this does it by number.</p>
+
+    <div class="tri" style="grid-template-columns:320px 1fr 318px">
+
+      <div class="frame" style="justify-items:stretch;align-content:start">
+        <span class="cap">IN PROPERTIES — the short form</span>
+        <div class="prop">
+          <div class="fld" style="grid-template-columns:76px minmax(0,1fr)"><span>Bounding box</span>
+            <div class="f" style="justify-content:space-between">Scale to outer<span class="u">▾</span></div></div>
+          <div style="display:flex;align-items:center;gap:8px;padding-left:76px">
+            <div class="align">
+              <i></i><i></i><i></i><i></i><i class="on"></i><i></i><i></i><i></i><i></i>
+            </div>
+            <span class="hint" style="margin:0">alignment<br>inside the box</span>
+          </div>
+          <div class="fld" style="grid-template-columns:76px minmax(0,1fr)"><span>Position</span><div class="f">640, 420<span class="u">px</span></div></div>
+          <div class="fld" style="grid-template-columns:76px minmax(0,1fr)"><span>Size</span><div class="f">1280 × 720<span class="u">px</span></div></div>
+          <div class="fld" style="grid-template-columns:76px minmax(0,1fr)"><span>Rotation</span><div class="f">−2.0<span class="u">°</span></div></div>
+          <div class="fld" style="grid-template-columns:76px minmax(0,1fr)"><span>Crop</span><div class="f">0 · 0 · 0 · 0<span class="u">LTRB</span></div></div>
+          <div class="fld" style="grid-template-columns:76px minmax(0,1fr)"><span>Opacity</span><div class="f">100<span class="u">%</span></div></div>
+          <div class="fld" style="grid-template-columns:76px minmax(0,1fr)"><span>Scaling</span><div class="f">Bicubic<span class="u">▾</span></div></div>
+          <div class="fld" style="grid-template-columns:76px minmax(0,1fr)"><span>Blend</span><div class="f">Normal<span class="u">▾</span></div></div>
+          <div style="display:flex;gap:5px;align-items:center">
+            <span class="btn sm ghost">Flip H</span><span class="btn sm ghost">Flip V</span>
+            <span style="flex:1"></span><span class="btn sm ghost">Reset</span>
+          </div>
+          <div style="display:flex"><span class="btn sm" style="flex:1;justify-content:center">Edit transform…</span></div>
+        </div>
+      </div>
+
+      <div class="frame" style="justify-items:stretch;align-content:start">
+        <span class="cap">EDIT TRANSFORM — exact numbers, live preview</span>
+        <div style="border:1px solid #202839;border-radius:12px;overflow:hidden;background:var(--panel)">
+          <div style="display:flex;align-items:center;gap:6px;height:30px;padding:0 9px;border-bottom:1px solid var(--line);background:var(--shell)">
+            <span style="font-size:11px;font-weight:650">Edit transform</span>
+            <span class="chip ghost">Gameplay</span>
+            <span style="flex:1"></span>
+            <span class="chip ghost">✕</span>
+          </div>
+          <div style="display:grid;grid-template-columns:220px 1fr;gap:10px;padding:9px">
+            <div class="canvas h" style="width:220px;height:124px;align-self:start">
+              <div class="art" style="background:radial-gradient(120% 90% at 30% 20%,#1d3a5e,#0b1420 66%)"></div>
+              <div class="pl sel" style="left:6%;top:12%;width:60%;height:50%">
+                <span class="h tl"></span><span class="h tr"></span><span class="h bl"></span><span class="h br"></span>
+                <span class="lab">Gameplay</span>
+              </div>
+            </div>
+            <div style="display:grid;gap:7px">
+              <div class="fld"><span>Position</span><div class="f">640, 420<span class="u">px</span></div></div>
+              <div class="fld"><span>Size</span><div class="f">1280 × 720<span class="u">px</span></div></div>
+              <div class="fld"><span>Rotation</span><div class="f">−2.0<span class="u">°</span></div></div>
+              <div style="display:flex;gap:8px;align-items:center">
+                <div class="cropdiag">
+                  <div class="in"></div>
+                  <span class="l">L</span><span class="t">T</span><span class="r">R</span><span class="b">B</span>
+                </div>
+                <div class="mini4" style="flex:1">
+                  <div class="cell"><span>L</span><div class="f">0</div></div>
+                  <div class="cell"><span>T</span><div class="f">0</div></div>
+                  <div class="cell"><span>R</span><div class="f">0</div></div>
+                  <div class="cell"><span>B</span><div class="f">0</div></div>
+                </div>
+              </div>
+              <div class="fld" style="grid-template-columns:64px minmax(0,1fr)"><span>Bounding</span><div class="f" style="justify-content:space-between">Scale to outer<span class="u">▾</span></div></div>
+              <div style="display:flex;align-items:center;gap:8px;padding-left:64px">
+                <div class="align">
+                  <i></i><i></i><i></i><i></i><i class="on"></i><i></i><i></i><i></i><i></i>
+                </div>
+                <span class="hint" style="margin:0">3×3 alignment</span>
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;padding:8px 9px;border-top:1px solid var(--line);background:var(--shell)">
+            <span class="btn sm ghost">Reset</span>
+            <span style="flex:1"></span>
+            <span class="btn sm ghost">Cancel</span><span class="btn sm pri">Apply</span>
+          </div>
+        </div>
+        <span class="cap" style="color:#4c5566">the same fields, with a preview that shows the crop, not just the numbers</span>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>What the model carries</h3>
+          <div class="rl"><span class="k">ready</span><span class="v"><code>x · y · scale · rotation · crop[l,t,r,b] · opacity · scale filter · blend</code> — all in <code>Transform</code>, none in the Qt UI.</span></div>
+          <div class="rl"><span class="k">bounds</span><span class="v">Modelled on the item, unexposed. OBS bounds modes map onto it; the 3×3 alignment is the same field.</span></div>
+          <div class="rl"><span class="k">flip</span><span class="v">No field. OBS flips with a negative scale; either add <code>flip: [bool;2]</code> or allow negative <code>scale_x/y</code> and say so in the tooltip. This is the one gap.</span></div>
+          <div class="rl"><span class="k">crop</span><span class="v">Source pixels, clipped inside the box — it never rescales, which is why 16:9 → 9:16 is a crop, not a squeeze.</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="notes">
+      <div><b>Bounds is the OBS idea that saves vertical work</b>“Scale to outer” with a 9:16 box means a 16:9 capture fills the frame and crops, instead of letterboxing. Set it once on the vertical placement and every scene behaves.</div>
+      <div><b>Crop and scale are different tools</b>Crop clips what part of the source is used; scale changes how big it draws. Both are needed: crop a widescreen capture to portrait, then scale the result to the frame.</div>
+      <div><b>One honest gap</b>Flip has no field in the model today. It is the only item on this list that is not just wiring the existing <code>Transform</code> into the panel — everything else is UI over data that already exists.</div>
+    </div>
+  </section>
+  <!-- ================= 5 · CONTEXT MENU ================= -->
+  <section class="sec">
+    <div class="sh"><span class="num">5</span><h2>Right-click — the OBS menu, whole</h2><span class="file">SourcesPanel · PreviewPanel · SourceContextMenu.qml (new)</span></div>
+    <p class="stag">The same menu from the canvas and from the source list. Right-clicking the canvas selects what is under the pointer first, then opens — so you are never acting on the wrong source.</p>
+
+    <div class="tri" style="grid-template-columns:286px 250px 1fr">
+
+      <div class="frame" style="justify-items:start;align-content:start">
+        <span class="cap">SOURCE MENU</span>
+        <div class="menu">
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 8h10M4 16h10"/><path d="M18 5v14"/></svg><span>Edit transform…</span><span class="k">Ctrl+E</span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1014-5"/><path d="M18 4v5h-5"/></svg><span>Reset transform</span><span class="k"></span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M8 9l3 3-3 3"/></svg><span>Fit to screen</span><span class="k">Ctrl+F</span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M4 12h16"/></svg><span>Stretch to screen</span><span class="k">Ctrl+S</span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 4v3M12 17v3M4 12h3M17 12h3"/></svg><span>Center to screen</span><span class="k">Ctrl+D</span></div>
+          <div class="msep"></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg><span>Transform</span><span class="ar">▸</span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M5 9l7-4 7 4-7 4z"/><path d="M5 15l7 4 7-4"/></svg><span>Order</span><span class="ar">▸</span></div>
+          <div class="msep"></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h6"/></svg><span>Scale filtering</span><span class="ar">▸</span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><circle cx="8" cy="12" r="4"/><circle cx="16" cy="12" r="4"/></svg><span>Blending mode</span><span class="ar">▸</span></div>
+          <div class="msep"></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><path d="M9 7v10M15 7v10"/></svg><span>Filters…</span><span class="k"></span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 7h16v10H4z"/><path d="M9 12h6"/></svg><span>Properties</span><span class="k"></span></div>
+          <div class="msep"></div>
+          <div class="mit dim"><span></span><span>Copy filters</span><span class="k"></span></div>
+          <div class="mit dim"><span></span><span>Paste filters</span><span class="k">none</span></div>
+          <div class="msep"></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg><span>Lock</span><span class="k">L</span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.5"/></svg><span>Visible</span><span class="k">V</span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 6h7v7H4zM13 11h7v7h-7z"/></svg><span>Group</span><span class="ar">▸</span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 16l5-5 4 4 3-3 4 4"/><path d="M4 4h16v16H4z"/></svg><span>Rename</span><span class="k">F2</span></div>
+          <div class="mit danger"><svg class="i sm" viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3M6 7l1 13h10l1-13"/></svg><span>Remove</span><span class="k">Del</span></div>
+        </div>
+        <span class="cap" style="color:#4c5566">from the list: same menu. From the canvas: selects, then opens.</span>
+      </div>
+
+      <div class="frame" style="justify-items:start;align-content:start">
+        <span class="cap">TRANSFORM ▸ (the one that matters)</span>
+        <div class="sub">
+          <div class="mit"><span></span><span>Edit transform…</span><span class="k"></span></div>
+          <div class="mit"><span></span><span>Reset transform</span><span class="k"></span></div>
+          <div class="mit"><span></span><span>Fit to screen</span><span class="k"></span></div>
+          <div class="mit"><span></span><span>Stretch to screen</span><span class="k"></span></div>
+          <div class="mit"><span></span><span>Center to screen</span><span class="k"></span></div>
+          <div class="mgrp">align</div>
+          <div class="align9">
+            <i></i><i></i><i></i>
+            <i></i><i class="on"></i><i></i>
+            <i></i><i></i><i></i>
+          </div>
+          <div class="mit"><span></span><span>Rotate 90° CW</span><span class="k"></span></div>
+          <div class="mit"><span></span><span>Rotate 90° CCW</span><span class="k"></span></div>
+          <div class="mit"><span></span><span>Flip horizontal</span><span class="k">H</span></div>
+          <div class="mit"><span></span><span>Flip vertical</span><span class="k">V</span></div>
+        </div>
+        <span class="cap" style="color:#4c5566">nine text rows become a 3×3 grid — same actions, one glance</span>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>What each group is</h3>
+          <div class="rl"><span class="k">transform</span><span class="v">Fit, stretch, centre and the nine alignments are pure math on the placement — nothing new in the engine.</span></div>
+          <div class="rl"><span class="k">order</span><span class="v">Move up / down / top / bottom, with the group's children kept contiguous.</span></div>
+          <div class="rl"><span class="k">filter·blend</span><span class="v">Scale filtering and blending exist in <code>Transform</code>; this menu is the first UI for them.</span></div>
+          <div class="rl"><span class="k">lock·visible</span><span class="v">Per canvas: a source can be visible on vertical and hidden on horizontal, so both keys act on the canvas you are looking at.</span></div>
+          <div class="rl"><span class="k">group</span><span class="v">Group / ungroup / add to group, reusing the scene-groups tree.</span></div>
+          <div class="rl"><span class="k">flip</span><span class="v">The only entry with no model field. See section 4.</span></div>
+        </div>
+        <div class="rcard">
+          <h3>Rule</h3>
+          <p class="rnote">
+            A menu item that cannot act is <b>dimmed with its reason</b> — “Paste filters · none” — never hidden, so the
+            menu does not change shape between sources. Destructive items are last, red, and separated.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div class="notes">
+      <div><b>Order is a real menu, not drag only</b>“Move to top” and “Move to bottom” are the fast path on a 20-source scene; drag stays for the fine work. Both write the same list.</div>
+      <div><b>Filters and Properties keep their docks</b>The menu opens the dock and focuses the source; it does not become a second editor.</div>
+      <div><b>Per canvas</b>Lock and Visible apply to the canvas in front of you. A source locked on vertical is still movable on horizontal, which is what makes a vertical-first workflow safe.</div>
+    </div>
+  </section>
+  <!-- ================= 6 · HIDING THE PREVIEW ================= -->
+  <section class="sec">
+    <div class="sh"><span class="num">6</span><h2>Hiding the preview — and what still runs</h2><span class="file">PreviewPanel · Main.qml (View) · engine preview width</span></div>
+    <p class="stag">OBS's preview right-click, made honest: hide the surface, scale it down, and say whether the engine is still composing. Hiding is a GPU decision, so it has to report its own cost.</p>
+
+    <div class="duo">
+      <div class="frame" style="justify-items:start;align-content:start">
+        <span class="cap">PREVIEW ▸ RIGHT-CLICK</span>
+        <div class="menu">
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12z"/><path d="M4 20L20 4"/></svg><span>Hide preview</span><span class="k">Ctrl+Shift+P</span></div>
+          <div class="msep"></div>
+          <div class="mit"><span></span><span>Preview scaling</span><span class="ar">▸</span></div>
+          <div class="mgrp">scale</div>
+          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:3px;padding:0 6px 5px">
+            <span class="chip acc" style="justify-content:center">100</span>
+            <span class="chip" style="justify-content:center">75</span>
+            <span class="chip" style="justify-content:center">50</span>
+            <span class="chip" style="justify-content:center">25 %</span>
+          </div>
+          <div class="msep"></div>
+          <div class="mit dim"><span></span><span>Fullscreen projector</span><span class="k">post-beta</span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 5h16v10H4z"/><path d="M9 19h6M12 15v4"/></svg><span>Keep on top</span><span class="k"></span></div>
+        </div>
+        <span class="cap" style="color:#4c5566">same menu from the View menu; the shortcut is global</span>
+      </div>
+
+      <div class="frame" style="justify-items:stretch;align-content:start">
+        <span class="cap">HIDDEN — the state, not a blank box</span>
+        <div class="dock" style="min-height:0">
+          <div class="dh"><span class="ttl">Preview</span><span class="chip">hidden</span><span class="sp"></span><span class="chip ghost">Show</span></div>
+          <div style="padding:14px;display:grid;justify-items:center;gap:7px;text-align:center">
+            <svg class="i" viewBox="0 0 24 24" style="width:20px;height:20px;color:#5d6779"><path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12z"/><path d="M4 20L20 4"/></svg>
+            <div style="font-size:12px;font-weight:650">Preview hidden</div>
+            <div class="hint" style="max-width:260px">The engine is still composing at 1080 × 1920 because a stream is running. Nothing is being drawn to this window.</div>
+            <div style="display:flex;gap:5px;margin-top:2px">
+              <span class="btn sm">Show preview</span><span class="btn sm ghost">Preview settings</span>
+            </div>
+          </div>
+          <div class="foot" style="justify-content:space-between">
+            <span>consumer stopped · texture released</span>
+            <span class="chip warn" style="padding:1px 5px">composing for output</span>
+          </div>
+        </div>
+        <span class="cap" style="color:#4c5566">when nothing encodes, the same state says <b>compositor idle</b> — and the status bar agrees</span>
+      </div>
+    </div>
+
+    <div class="notes">
+      <div><b>Hide ≠ stop the stream</b>Hiding the surface stops the texture consumer and the blit. It does not stop the encoder — the output is the thing you asked for. The dock says which of the two is happening.</div>
+      <div><b>Scaling is the real lever</b>The engine already takes a preview width, so 50 % is half the pixels to publish and read. It belongs in this menu, next to the thing it makes cheaper.</div>
+      <div><b>Idle stays idle</b>With the preview hidden and no output running, the compositor should stop between changes rather than render a frame nobody sees. That is the one place this control earns GPU back.</div>
+    </div>
+  </section>
+</div>
+</body>
+</html>

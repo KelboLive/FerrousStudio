@@ -1,0 +1,1070 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrous Studio — chrome: palette, dialog frame, status bar, toast, icons</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d; --raise2:#151a26;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.15);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d; --accent-ink:#04060d;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{background:#030407;color:var(--text);font-family:var(--font);font-size:12px;line-height:1.5}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1440px;margin:0 auto;padding:26px 18px 72px}
+  h1{font-size:19px;font-weight:600;margin:0 0 6px;letter-spacing:-.01em}
+  .lede{color:#7c8698;font-size:12px;line-height:1.7;max-width:880px;margin:0 0 14px}
+  .lede b{color:#c9d2e0;font-weight:600}
+  .mean{display:flex;flex-wrap:wrap;gap:6px 14px;margin:0 0 4px}
+  .mean span{display:inline-flex;align-items:center;gap:6px;font-size:10px;color:var(--faint)}
+  .mean i{width:6px;height:6px;border-radius:999px;display:inline-block;flex:none}
+
+  .layout{display:grid;grid-template-columns:minmax(0,1fr) 276px;gap:26px;align-items:start;margin-top:22px}
+  .main{min-width:0}
+  .rail{position:sticky;top:14px;display:grid;gap:10px}
+
+  h2.sec{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:600;margin:34px 0 4px;
+         padding-top:16px;border-top:1px solid var(--line)}
+  .main h2.sec:first-child{margin-top:0;padding-top:0;border-top:0}
+  h2.sec .n{font:10px var(--mono);color:var(--accent);border:1px solid rgba(95,139,255,.4);
+            border-radius:3px;padding:1px 5px;letter-spacing:.04em}
+  h2.sec .meta{margin-left:auto;font:9px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--faint)}
+  .sectag{font-size:12px;color:#8b95a4;margin:0 0 13px;max-width:900px;line-height:1.6}
+
+  .lbl{font:9px var(--mono);letter-spacing:.13em;text-transform:uppercase;color:#5b6579}
+  .spec{font:9px var(--mono);letter-spacing:.02em;color:var(--faint)}
+  .pill{display:inline-flex;align-items:center;gap:6px;height:20px;padding:0 8px;border-radius:999px;
+        border:1px solid var(--line);color:var(--faint);font:10px var(--mono);background:var(--panel);white-space:nowrap}
+  .pill.acc{color:var(--accent);border-color:rgba(95,139,255,.4);background:rgba(95,139,255,.08)}
+  .pill.warn{color:var(--warn);border-color:rgba(255,192,77,.4);background:rgba(255,192,77,.07)}
+
+  .ic{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.7;
+      stroke-linecap:round;stroke-linejoin:round}
+  .s12{width:12px;height:12px} .s14{width:14px;height:14px} .s16{width:16px;height:16px}
+  .s20{width:20px;height:20px} .s24{width:24px;height:24px}
+
+  .btn{height:28px;padding:0 11px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;
+       gap:7px;font-size:12px;background:var(--raise);border:1px solid var(--line);color:var(--text);white-space:nowrap}
+  .btn.sm{height:24px;padding:0 9px;font-size:11px;gap:6px}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:var(--accent-ink);font-weight:650;
+           box-shadow:0 6px 18px -10px rgba(95,139,255,.9)}
+  .btn.ghost{background:transparent}
+  .btn.danger{background:var(--live);border-color:transparent;color:#1b0410;font-weight:650;
+              box-shadow:0 6px 18px -10px rgba(255,77,109,.85)}
+  .btn.off{opacity:.4;box-shadow:none}
+  kbd{font:10px var(--mono);border:1px solid var(--line);border-radius:3px;padding:1px 5px;color:var(--muted);background:#05070d;white-space:nowrap}
+
+  /* ---------------------------------------------------------------- palette */
+  .staterow{display:grid;grid-template-columns:minmax(0,1fr) 296px;gap:18px;align-items:start;margin-bottom:22px}
+  .stage{background:#05070d;border:1px solid var(--line-soft);border-radius:12px;padding:14px;
+         display:flex;flex-direction:column;align-items:center;gap:10px}
+  .stagecap{display:flex;align-items:center;gap:10px;width:100%;max-width:640px}
+  .stagecap .cap{margin-left:auto;font:9px var(--mono);color:#4d5568;letter-spacing:.03em;text-align:right}
+  .pal{width:640px;max-width:100%;background:var(--panel);border:1px solid var(--line);border-radius:14px;
+       box-shadow:0 30px 70px -40px #000, 0 1px 0 rgba(255,255,255,.03) inset;overflow:hidden}
+  .pal-search{display:grid;grid-template-columns:20px minmax(0,1fr) auto;align-items:center;gap:10px;height:48px;
+              padding:0 12px 0 14px;border-bottom:1px solid var(--line)}
+  .pal-search > .ic{color:var(--faint)}
+  .qwrap{display:flex;align-items:center;min-width:0;font-size:16px;line-height:1}
+  .caret{width:1px;height:18px;background:var(--accent);margin-right:2px;flex:none}
+  .qwrap .text{color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .qwrap .ph{color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .pal-esc{display:flex;gap:3px}
+
+  .pal-body{padding:6px}
+  .gh{display:flex;align-items:center;gap:8px;height:24px;padding:0 8px;font:9px var(--mono);
+      letter-spacing:.14em;color:#5b6579}
+  .gh .c{margin-left:auto;letter-spacing:.04em;color:#465063;font-size:9px}
+  .prow{position:relative;display:grid;grid-template-columns:20px minmax(0,1fr) auto auto;align-items:center;
+        gap:10px;height:30px;padding:0 8px;border-radius:6px}
+  .prow .pi{display:grid;place-items:center;width:20px;color:var(--faint)}
+  .prow .pl{font-size:12px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .prow .it{font:10px var(--mono);letter-spacing:.03em;color:var(--faint)}
+  .prow .it::before{content:"↵ ";opacity:.6}
+  .prow .it.arm{color:var(--warn)}
+  .prow .it.do{color:var(--accent)}
+  .prow .it.open{color:var(--faint)}
+  .prow.sel{background:rgba(95,139,255,.13)}
+  .prow.sel::before{content:"";position:absolute;left:0;top:5px;bottom:5px;width:2px;border-radius:2px;background:var(--accent)}
+  .prow.sel .pl{color:#fff}
+  .prow.sel .pi{color:var(--accent)}
+  .prow.sel .it.arm{color:#ffd98a}
+  .prow.sel .it.do{color:#9db4ff}
+  .prow.hover{background:rgba(255,255,255,.04)}
+  mark{background:rgba(95,139,255,.2);color:#dbe6ff;border-radius:2px;padding:0 1px;font-weight:600}
+
+  .armline{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:10px;align-items:center;
+           margin:4px 8px 6px;padding:8px 10px;border-radius:8px;line-height:1.45;
+           border:1px solid rgba(255,192,77,.38);background:rgba(255,192,77,.07);font-size:11px;color:#ffe3b0}
+  .armline .recdot{width:6px;height:6px;border-radius:999px;background:var(--live);margin:0 auto;
+                   box-shadow:0 0 8px rgba(255,77,109,.85)}
+  .armline .akeys{display:flex;align-items:center;gap:4px;white-space:nowrap}
+  .armline b{font-weight:600;color:#fff2d4}
+
+  .pal-foot{display:flex;align-items:center;gap:12px;height:34px;padding:0 12px;border-top:1px solid var(--line);
+            background:var(--shell);color:var(--faint);font-size:10px}
+  .pal-foot .hint{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+  .pal-foot .count{margin-left:auto;font:9px var(--mono);letter-spacing:.06em;color:#5b6579;white-space:nowrap}
+
+  .nores{display:grid;justify-items:center;gap:7px;padding:30px 20px 26px;text-align:center}
+  .nores > .ic{color:#3f4960}
+  .nores h3{font-size:13px;font-weight:600;margin:4px 0 0}
+  .nores p{font-size:11px;color:var(--faint);margin:0;max-width:400px;line-height:1.6}
+  .nores .acts{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:7px}
+
+  .annot{display:grid;gap:10px;align-content:start;padding-top:2px}
+  .annot h4{font-size:12px;font-weight:600;margin:0}
+  .annot p{font-size:11px;line-height:1.65;color:#8b95a4;margin:0}
+  .annot p b{color:#dbe2ee;font-weight:600}
+  .annot .note{border-left:2px solid var(--line);border-radius:2px;padding-left:9px}
+  .annot .note.acc{border-left-color:var(--accent)}
+  .annot .note.warn{border-left-color:var(--warn)}
+
+  /* ---------------------------------------------------------------- dialogs */
+  .dlgrow{display:grid;grid-template-columns:560px minmax(0,1fr);gap:20px;align-items:start;margin-bottom:14px}
+  .dlg{width:560px;max-width:100%;border:1px solid var(--line);border-radius:14px;background:var(--panel);
+       box-shadow:0 40px 80px -40px #000;overflow:hidden}
+  .dh{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;height:52px;
+      padding:0 12px 0 20px;border-bottom:1px solid var(--line-soft)}
+  .dtitle{font-size:16px;font-weight:600;letter-spacing:-.005em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dsub{font-size:11px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .x{width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--faint);background:var(--raise);
+     border:1px solid var(--line)}
+  .x.hover{background:var(--raise2);color:var(--text)}
+  .db{padding:16px 20px;display:grid;gap:12px}
+  .flab{font-size:11px;color:var(--muted);margin-bottom:5px;display:flex;justify-content:space-between;gap:8px}
+  .flab .h{color:var(--faint);font:9px var(--mono);letter-spacing:.03em}
+  .inp{height:28px;border-radius:6px;border:1px solid var(--line);background:#05070d;display:flex;align-items:center;
+       gap:8px;padding:0 9px;font-size:12px;min-width:0}
+  .inp .val{flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:11px var(--mono);color:var(--text)}
+  .inp .suf{font:10px var(--mono);color:var(--faint)}
+  .inp .caret{margin:0 0 0 1px}
+  .inp .grow{flex:1}
+  .inp.foc{border-color:var(--accent);box-shadow:0 0 0 2px rgba(95,139,255,.22)}
+  .inp.bad{border-color:rgba(255,77,109,.75);box-shadow:0 0 0 2px rgba(255,77,109,.16)}
+  .rowgap{display:flex;gap:8px;align-items:center}
+  .rowgap .inp{flex:1}
+  .metarow{display:flex;flex-wrap:wrap;gap:6px}
+  .chip{font:600 10px var(--mono);letter-spacing:.05em;padding:2px 7px;border-radius:999px;border:1px solid var(--line);
+        color:var(--muted);background:var(--raise);white-space:nowrap}
+  .chip.acc{color:var(--accent);border-color:rgba(95,139,255,.45);background:rgba(95,139,255,.09)}
+  .df{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;height:52px;
+      padding:0 12px 0 20px;border-top:1px solid var(--line-soft);background:var(--shell)}
+  .fnote{font-size:10px;color:var(--faint);text-align:right;line-height:1.45}
+  .warnline{display:flex;gap:9px;align-items:flex-start;padding:9px 10px;border-radius:8px;line-height:1.5;
+            border:1px solid rgba(255,192,77,.32);background:rgba(255,192,77,.07);font-size:11px;color:#ffe3b0}
+  .warnline .ic{color:var(--warn);margin-top:1px}
+  .msg{font-size:10px;color:#ff9dac;display:flex;align-items:center;gap:5px}
+  .msg .ic{width:12px;height:12px;color:#ff9dac}
+
+  .pcard{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:11px 12px;display:grid;gap:8px}
+  .pcard > .lbl{color:#7a8499}
+  .prop{display:grid;grid-template-columns:70px minmax(0,1fr);gap:10px;font-size:11px;color:#8b95a4;line-height:1.5;
+        padding-bottom:8px;border-bottom:1px solid var(--line-soft)}
+  .prop:last-child{padding-bottom:0;border-bottom:0}
+  .prop b{font:10px var(--mono);color:var(--accent);letter-spacing:.03em;font-weight:400}
+  .prop .mono{font-family:var(--mono);font-size:10px;color:var(--muted)}
+
+  .specwrap{display:grid;gap:10px}
+  .errband{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:10px;align-items:start;padding:10px 11px;
+           border-radius:8px;border:1px solid rgba(255,77,109,.42);background:rgba(255,77,109,.08)}
+  .errband .ic{color:var(--live);margin-top:1px}
+  .errband .et{font-size:12px;font-weight:600;color:#ffd7de}
+  .errband .ed{font:10px var(--mono);color:#ffb0bd;line-height:1.55;margin-top:3px;word-break:break-word}
+  .errband .ea{display:flex;gap:6px;align-items:center}
+
+  /* ------------------------------------------------------------- status bar */
+  .barbox{display:grid;gap:7px;margin-bottom:14px}
+  .barbox .bh{display:flex;align-items:center;gap:8px}
+  .barbox .bh .d{margin-left:auto;font:9px var(--mono);color:#4d5568}
+  .sbar{display:flex;align-items:center;gap:8px;height:26px;padding:0 8px 0 10px;border:1px solid var(--line);
+        border-radius:2px;background:var(--shell);font:10px var(--mono);color:var(--faint);
+        font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;line-height:1}
+  .sdot{width:6px;height:6px;border-radius:999px;flex:none}
+  .sdot.g{background:var(--good);box-shadow:0 0 7px rgba(55,224,160,.8)}
+  .sdot.w{background:var(--warn);box-shadow:0 0 7px rgba(255,192,77,.8)}
+  .sbar .eng{font:600 10px var(--font);color:var(--muted)}
+  .sbar .vsep{width:1px;height:10px;background:var(--line);flex:none}
+  .sbar .fps{color:var(--accent2)}
+  .sbar .n{color:var(--muted)}
+  .sbar .dim{color:var(--faint)}
+  .sbar .spacer{flex:1;min-width:8px}
+  .sbar .last{color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .sbar .sbtn{width:20px;height:20px;border-radius:3px;display:grid;place-items:center;color:var(--faint);flex:none}
+  .wlink{display:inline-flex;align-items:center;gap:5px;height:18px;padding:0 5px;border-radius:3px;
+         border:1px solid rgba(255,192,77,.3);background:rgba(255,192,77,.09);color:var(--warn);flex:none}
+  .wlink .ic{color:var(--warn)}
+  .wlink .dock{color:#ffd98a;font:9px var(--mono);letter-spacing:.04em;border-left:1px solid rgba(255,192,77,.35);
+               padding-left:6px;margin-left:1px}
+  .wlink .chev{color:#ffd98a}
+  .wlink.hover{background:rgba(255,192,77,.17);border-color:rgba(255,192,77,.55)}
+  .wcount{color:#5b6579;font-size:9px}
+
+  .fadegrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+  .fadecell{border:1px solid var(--line-soft);border-radius:8px;background:#05070d;padding:9px 10px;display:grid;gap:6px}
+  .fadecell .v{font:10px var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .fadecell .ghostline{height:10px;border-radius:2px;background:rgba(155,166,189,.07);width:64%}
+
+  /* ------------------------------------------------------------------ toast */
+  .tgrid{display:grid;grid-template-columns:minmax(0,1fr) 296px;gap:18px;align-items:start}
+  .tstage{border:1px solid var(--line);border-radius:12px;background:#05070d;padding:14px;display:grid;gap:10px}
+  .tstack{display:grid;gap:8px;justify-items:center}
+  .toast{display:grid;grid-template-columns:16px minmax(0,1fr) auto auto;gap:10px;align-items:center;
+         width:420px;max-width:100%;min-height:42px;padding:0 6px 0 12px;border-radius:8px;font-size:12px;
+         background:#12161f;border:1px solid #232b3d;box-shadow:0 18px 40px -26px #000}
+  .toast .ic{margin-left:-2px}
+  .toast.ok{box-shadow:inset 2px 0 0 var(--good),0 18px 40px -26px #000}
+  .toast.warn{box-shadow:inset 2px 0 0 var(--warn),0 18px 40px -26px #000}
+  .toast.ok .ic{color:var(--good)}
+  .toast.warn .ic{color:var(--warn)}
+  .toast .tt{min-width:0;line-height:1.4;padding:5px 0}
+  .toast .tt b{font-weight:600}
+  .toast .undo{font:600 10px var(--mono);letter-spacing:.07em;color:var(--accent);white-space:nowrap}
+  .toast .undo.off{color:#465063}
+  .toast .x{width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--faint);
+            border:0;background:transparent}
+  .toast.fading{opacity:.45}
+  .toast.strike{position:relative;opacity:.5}
+  .toast.strike::after{content:"";position:absolute;left:10px;right:10px;top:50%;height:2px;border-radius:2px;
+                       background:var(--live);transform:rotate(-2deg)}
+  .tgap{display:flex;align-items:center;gap:8px;font:9px var(--mono);color:#4d5568;justify-content:center}
+  .tgap i{flex:1;height:1px;background:var(--line-soft)}
+  .mixer{border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+  .mhead{display:flex;align-items:center;gap:8px;height:30px;padding:0 10px;border-bottom:1px solid var(--line-soft);
+         font:9px var(--mono);letter-spacing:.13em;color:var(--faint)}
+  .mhead .spacer{flex:1}
+  .mstrips{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:9px 10px}
+  .mstrip{display:grid;gap:5px}
+  .mstrip .nm{font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mstrip .meterrow{display:flex;align-items:center;gap:6px}
+  .mstrip .meter{height:4px;border-radius:2px;background:#161b28;flex:1;overflow:hidden}
+  .mstrip .meter i{display:block;height:100%;background:var(--good);border-radius:2px}
+  .mstrip .fad{height:3px;border-radius:2px;background:#161b28;position:relative}
+  .mstrip .fad i{position:absolute;top:-2px;width:8px;height:7px;border-radius:2px;background:#39445a}
+  .never{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;margin-top:14px;align-items:start}
+  .banner{display:flex;gap:9px;align-items:flex-start;padding:9px 10px;border-radius:8px;font-size:11px;line-height:1.5}
+  .banner .ic{margin-top:1px}
+  .banner .act{margin-left:auto;font:600 10px var(--mono);white-space:nowrap;align-self:center}
+  .banner.err{background:rgba(255,77,109,.1);border:1px solid rgba(255,77,109,.4);color:#ffc9d2}
+  .banner.err .ic,.banner.err .act{color:#ff9dac}
+  .tc{display:grid;gap:8px}
+  .tc p{font-size:11px;line-height:1.6;color:#8b95a4;margin:0}
+  .tc p b{color:#dbe2ee;font-weight:600}
+
+  /* ------------------------------------------------------------------ icons */
+  .istyle{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--line);
+          border-radius:8px;background:var(--panel);margin-bottom:14px}
+  .istyle .spacer{flex:1}
+  .igroup{margin-bottom:14px}
+  .igroup .ighead{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .igroup .ighead .c{margin-left:auto;font:9px var(--mono);color:#4d5568}
+  .igrid{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px}
+  .icx{display:grid;justify-items:center;gap:5px;padding:8px 4px 6px;border:1px solid var(--line-soft);
+       border-radius:6px;background:#080a12}
+  .isw{width:32px;height:32px;display:grid;place-items:center;border-radius:6px;background:var(--raise);
+       border:1px solid var(--line);color:var(--text);flex:none}
+  .inm{font:10px var(--mono);color:#8b95a4;text-align:center;line-height:1.2}
+  .ladder{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+  .lad{display:grid;justify-items:center;gap:6px;padding:10px 6px;border:1px solid var(--line-soft);
+       background:#080a12;border-radius:8px;text-align:center}
+  .lad .isw{width:40px;height:40px}
+  .lad .sz{font:10px var(--mono);color:var(--text)}
+  .lad .use{font-size:9px;color:var(--faint);line-height:1.5}
+  .fillrow{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:12px}
+  .fcell{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:12px;display:grid;
+         gap:8px;justify-items:center;text-align:center}
+  .fcell .isw{width:44px;height:44px}
+  .fcell .cap{font-size:12px;font-weight:600;color:var(--text)}
+  .fcell p{font-size:10px;line-height:1.55;color:#8b95a4;margin:0}
+  .tally{width:34px;height:30px;border-radius:8px;display:grid;place-items:center;position:relative;
+         background:linear-gradient(180deg,#141a27,#0d111b);border:1px solid #232b3d;color:#6f7a90;
+         box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+  .tally::after{content:"";position:absolute;left:6px;right:6px;bottom:4px;height:2px;border-radius:1px;background:#1b2231}
+  .tally.on{color:#fff;border-color:transparent}
+  .tally.rec.on{background:linear-gradient(180deg,#ff6b81,#e0344f);
+                box-shadow:0 0 16px -3px rgba(255,77,109,.9),inset 0 1px 0 rgba(255,255,255,.35)}
+  .rules{display:grid;gap:7px}
+  .rule{display:grid;grid-template-columns:14px minmax(0,1fr);gap:8px;font-size:11px;line-height:1.55;color:#8b95a4}
+  .rule b{color:#dbe2ee;font-weight:600}
+  .rule .ic{color:var(--accent);margin-top:2px}
+
+  /* ------------------------------------------------------------------- rail */
+  .rcard{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:11px 12px}
+  .rlbl{font:9px var(--mono);letter-spacing:.14em;color:var(--faint);text-transform:uppercase;margin-bottom:7px;
+        display:flex;align-items:center;gap:6px}
+  .rlbl .m{margin-left:auto;color:#465063;letter-spacing:.02em;font-size:9px}
+  .krow{display:grid;grid-template-columns:88px minmax(0,1fr);gap:8px;align-items:baseline;padding:5px 0;
+        border-bottom:1px solid var(--line-soft);font-size:11px;color:#9aa6bd;line-height:1.45}
+  .krow:last-child{border-bottom:0;padding-bottom:0}
+  .krow .keys{display:flex;gap:3px;flex-wrap:wrap}
+  .krow kbd{padding:1px 4px;font-size:9px}
+  .rcard p{font-size:11px;line-height:1.6;color:#8b95a4;margin:0 0 6px}
+  .rcard p:last-child{margin-bottom:0}
+  .rcard p b{color:#dbe2ee;font-weight:600}
+  .crows{display:grid;gap:2px}
+  .crow{display:grid;grid-template-columns:10px minmax(0,1fr);gap:8px;align-items:center;font-size:11px;color:#9aa6bd;
+        padding:2px 0}
+  .csw{width:8px;height:8px;border-radius:3px}
+
+  .notes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin-top:18px}
+  .notes div{font-size:11px;line-height:1.65;color:#8b95a4}
+  .notes b{display:block;font-size:12px;color:#dbe2ee;font-weight:600;margin-bottom:2px}
+
+  @media (max-width:1240px){
+    .layout{grid-template-columns:minmax(0,1fr)}
+    .rail{position:static;grid-template-columns:repeat(2,minmax(0,1fr))}
+    .staterow,.tgrid{grid-template-columns:minmax(0,1fr)}
+    .dlgrow{grid-template-columns:minmax(0,1fr)}
+  }
+  @media (max-width:820px){
+    .rail,.notes,.never,.fillrow{grid-template-columns:minmax(0,1fr)}
+    .igrid{grid-template-columns:repeat(4,minmax(0,1fr))}
+    .ladder{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .df{grid-template-columns:auto auto;height:auto;padding:10px 12px;gap:8px}
+    .df .fnote{display:none}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Chrome</h1>
+  <p class="lede">
+    The five surfaces the shell draws <b>around</b> the docks: the command palette, the dialog frame every modal inherits,
+    the status bar, the toast and the icon vocabulary. Same palette, type ramp and states as the rest of the family; the
+    additions here are the keyboard model, the arm/open distinction, and an icon set that can actually be implemented.
+  </p>
+  <div class="mean">
+    <span><i style="background:var(--accent)"></i>accent = action</span>
+    <span><i style="background:var(--accent2)"></i>cyan = reporting state</span>
+    <span><i style="background:var(--live)"></i>red = on air / destructive</span>
+    <span><i style="background:var(--warn)"></i>amber = needs a decision</span>
+    <span><i style="background:var(--good)"></i>green = healthy</span>
+  </div>
+
+  <div class="layout">
+    <div class="main">
+
+      <!-- ============================================================ 1 PALETTE -->
+      <h2 class="sec"><span class="n">01</span>Command palette <span class="meta">Ctrl+K · 640 px</span></h2>
+      <p class="sectag">
+        One overlay for every command, drawn at its real width. Rows say what Enter will do <em>before</em> it is pressed:
+        <b>do</b> runs, <b>open</b> navigates, <b>arm</b> asks for a second Enter. The palette is the only place a scene can be
+        taken, an output started and a settings page opened without moving the pointer. It sits on the same 55 % scrim as a
+        dialog: one overlay language, not two.
+      </p>
+
+      <!-- A · idle -->
+      <div class="staterow">
+        <div class="stage">
+          <div class="stagecap"><span class="lbl">A · idle with recents</span><span class="cap">first row selected on open</span></div>
+          <div class="pal">
+            <div class="pal-search">
+              <svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></svg>
+              <div class="qwrap"><span class="caret"></span><span class="ph">Search scenes, sources, actions, settings…</span></div>
+              <span class="pal-esc"><kbd>Ctrl</kbd><kbd>K</kbd></span>
+            </div>
+            <div class="pal-body">
+              <div class="gh">Recent<span class="c">3</span></div>
+              <div class="prow sel">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.8"/></svg></span>
+                <span class="pl">Start recording</span><span class="it arm">arm</span><kbd>Ctrl+Alt+R</kbd>
+              </div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 11-2.4-5.7"/><path d="M20 4v4h-4"/><path d="M12 8v4.5l3 1.8"/></svg></span>
+                <span class="pl">Toggle replay buffer</span><span class="it do">do</span><span></span>
+              </div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.4M12 18.6V21M3 12h2.4M18.6 12H21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7"/></svg></span>
+                <span class="pl">Settings · Output</span><span class="it open">open</span><kbd>Ctrl+,</kbd>
+              </div>
+
+              <div class="gh">Scenes<span class="c">2</span></div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l8 4-8 4-8-4z"/><path d="M4 11.5l8 4 8-4"/><path d="M4 16l8 4 8-4"/></svg></span>
+                <span class="pl">Main Scene <span class="spec" style="color:var(--accent2)">· live</span></span><span class="it do">take</span><span></span>
+              </div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l8 4-8 4-8-4z"/><path d="M4 11.5l8 4 8-4"/><path d="M4 16l8 4 8-4"/></svg></span>
+                <span class="pl">Starting Soon</span><span class="it do">take</span><span></span>
+              </div>
+
+              <div class="gh">Sources<span class="c">2</span></div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6.5" width="12.5" height="11" rx="2"/><path d="M15 10.5l5.5-3v9l-5.5-3"/></svg></span>
+                <span class="pl">Cam A</span><span class="it do">show</span><span></span>
+              </div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 5.5h15v10h-11l-4 3.5z"/></svg></span>
+                <span class="pl">Chat overlay</span><span class="it do">show</span><span></span>
+              </div>
+
+              <div class="gh">Actions<span class="c">3</span></div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M7.8 7.8a6 6 0 000 8.4M16.2 7.8a6 6 0 010 8.4M4.8 4.8a10 10 0 000 14.4M19.2 4.8a10 10 0 010 14.4"/></svg></span>
+                <span class="pl">Go live · Twitch main</span><span class="it arm">arm</span><span></span>
+              </div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v9.5M8.5 10.5l3.5 3.5 3.5-3.5"/><path d="M4.5 19.5h15"/></svg></span>
+                <span class="pl">Save replay clip</span><span class="it do">do</span><kbd>Ctrl+Alt+S</kbd>
+              </div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="8" width="11" height="9.5" rx="2"/><path d="M13 12l4-2v6l-4-2"/><path d="M19.5 5.5a8 8 0 010 13"/></svg></span>
+                <span class="pl">Start virtual camera</span><span class="it arm">arm</span><span></span>
+              </div>
+
+              <div class="gh">Settings<span class="c">2</span></div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V9M9.5 19V5M15 19v-7M20.5 19v-4"/></svg></span>
+                <span class="pl">Output · encoder</span><span class="it open">open</span><span></span>
+              </div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="10.5" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v3.5M9 20.5h6"/></svg></span>
+                <span class="pl">Audio · sample rate</span><span class="it open">open</span><span></span>
+              </div>
+            </div>
+            <div class="pal-foot">
+              <span class="hint"><kbd>↑</kbd><kbd>↓</kbd>move</span>
+              <span class="hint"><kbd>Tab</kbd>group</span>
+              <span class="hint"><kbd>Enter</kbd>run · arm</span>
+              <span class="hint"><kbd>Esc</kbd>close</span>
+              <span class="count">13 rows · 5 groups</span>
+            </div>
+          </div>
+        </div>
+        <div class="annot">
+          <h4>It opens on your last commands</h4>
+          <p><b>Recent</b> is the last five commands run <em>from the palette</em>, not a feed of engine events — that is the
+            status bar's job. Empty input is never an empty panel.</p>
+          <p class="note acc"><b>The arm row is chosen, not pressed.</b> It is selected so <kbd>Enter</kbd> <kbd>Enter</kbd>
+            starts a recording without any pointer work; the second line only appears once you have armed.</p>
+          <h4>Groups, not a flat list</h4>
+          <p>Scenes, Sources, Actions and Settings always keep that order, so <kbd>Tab</kbd> is predictable. A group with no
+            match disappears; its header never floats over the next group.</p>
+        </div>
+      </div>
+
+      <!-- B · query -->
+      <div class="staterow">
+        <div class="stage">
+          <div class="stagecap"><span class="lbl">B · query with matches</span><span class="cap">armed row · Enter twice</span></div>
+          <div class="pal">
+            <div class="pal-search">
+              <svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></svg>
+              <div class="qwrap"><span class="text">record</span><span class="caret"></span></div>
+              <span class="pal-esc"><kbd>Esc</kbd></span>
+            </div>
+            <div class="pal-body">
+              <div class="gh">Actions<span class="c">3</span></div>
+              <div class="prow sel">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.8"/></svg></span>
+                <span class="pl">Start <mark>record</mark>ing</span><span class="it arm">arm</span><kbd>Ctrl+Alt+R</kbd>
+              </div>
+              <div class="armline">
+                <span class="recdot"></span>
+                <span><b>Arm REC</b> · writes to D:\Captures\2026-12-04 20-41-07.mkv · 1080p60 · NVENC HEVC</span>
+                <span class="akeys"><kbd>Enter</kbd>start<kbd>Esc</kbd>cancel</span>
+              </div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></span>
+                <span class="pl">Stop <mark>record</mark>ing</span><span class="it arm">arm</span><span></span>
+              </div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 8.5a2 2 0 012-2h3.8l2 2h7.2a2 2 0 012 2v7a2 2 0 01-2 2h-13a2 2 0 01-2-2z"/><path d="M3.5 11.5h17"/></svg></span>
+                <span class="pl">Open <mark>record</mark>ings folder</span><span class="it do">do</span><span></span>
+              </div>
+
+              <div class="gh">Scenes<span class="c">1</span></div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l8 4-8 4-8-4z"/><path d="M4 11.5l8 4 8-4"/><path d="M4 16l8 4 8-4"/></svg></span>
+                <span class="pl"><mark>Record</mark>ing layout</span><span class="it do">take</span><span></span>
+              </div>
+
+              <div class="gh">Settings<span class="c">2</span></div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.4M12 18.6V21M3 12h2.4M18.6 12H21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7"/></svg></span>
+                <span class="pl">Output · <mark>Record</mark>ing</span><span class="it open">open</span><span></span>
+              </div>
+              <div class="prow">
+                <span class="pi"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M8 5v14M16 5v14M2.5 12h19"/></svg></span>
+                <span class="pl"><mark>Record</mark>ing · file format</span><span class="it open">open</span><span></span>
+              </div>
+            </div>
+            <div class="pal-foot">
+              <span class="hint"><kbd>Enter</kbd>once arms</span>
+              <span class="hint"><kbd>Enter</kbd>twice starts</span>
+              <span class="hint"><kbd>Esc</kbd>disarms</span>
+              <span class="count">6 results · 3 groups</span>
+            </div>
+          </div>
+        </div>
+        <div class="annot">
+          <h4>Arming is visible and local</h4>
+          <p>The armed row states the output, the path it writes, the codec and where it will cost you. The second
+            <kbd>Enter</kbd> is the whole confirmation — there is no modal on top of the palette.</p>
+          <p class="note warn"><b>Esc unwinds one step.</b> It disarms first, closes second. Nothing starts because
+            <kbd>Enter</kbd> was held.</p>
+          <h4>Matches are literal</h4>
+          <p>Word-prefix matches score first, then substrings; the query is highlighted in place so a fuzzy hit can be
+            judged before it runs. No “did you mean”.</p>
+          <p class="note">Groups with no match are gone, not dimmed: a palette that lists groups you cannot use is noise.</p>
+        </div>
+      </div>
+
+      <!-- C · no results -->
+      <div class="staterow">
+        <div class="stage">
+          <div class="stagecap"><span class="lbl">C · no results</span><span class="cap">never a dead end</span></div>
+          <div class="pal">
+            <div class="pal-search">
+              <svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></svg>
+              <div class="qwrap"><span class="text">bitrate ladder</span><span class="caret"></span></div>
+              <span class="pal-esc"><kbd>Esc</kbd></span>
+            </div>
+            <div class="pal-body">
+              <div class="nores">
+                <svg class="ic s24" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/><path d="M8 8l5 5M13 8l-5 5"/></svg>
+                <h3>No command matches “bitrate ladder”</h3>
+                <p>Commands are matched by their name and by the dock they belong to. Try a scene, a source, an action or a
+                  settings page — “encoder” finds Output · Encoder.</p>
+                <div class="acts">
+                  <span class="btn sm"><svg class="ic s14" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>Clear search</span>
+                  <span class="btn sm pri">Search Settings for it</span>
+                </div>
+              </div>
+            </div>
+            <div class="pal-foot">
+              <span class="hint"><kbd>Ctrl+K</kbd>clear</span>
+              <span class="hint"><kbd>Esc</kbd>close</span>
+              <span class="hint">typing still filters</span>
+              <span class="count">0 results</span>
+            </div>
+          </div>
+        </div>
+        <div class="annot">
+          <h4>The way out is explicit</h4>
+          <p><b>Clear</b> returns to recents; <b>Search Settings</b> carries the query into the Settings search field instead of
+            dropping it. <kbd>Esc</kbd> still closes, so the keyboard never has to find a button.</p>
+          <h4>What the index can answer</h4>
+          <p>Names only. A palette that indexed every field inside every dock would promise a search it cannot keep when a
+            dock is closed — see the questions at the foot of the page.</p>
+          <p class="note">A miss is not an error colour. No red, no warning triangle: “nothing matched” is a normal result.</p>
+        </div>
+      </div>
+
+      <!-- ============================================================ 2 DIALOG -->
+      <h2 class="sec"><span class="n">02</span>Dialog frame <span class="meta">FerrousDialog · 52 / 52</span></h2>
+      <p class="sectag">
+        One frame for all seven dialogs: a 52 px header with title, subtitle slot and close; a body slot; a 52 px footer with
+        the secondary action on the left, quiet text in the middle and the primary on the right. One small dialog is
+        assembled from it below, then the destructive variant, then the error slot.
+      </p>
+
+      <div class="dlgrow">
+        <div class="dlg">
+          <div class="dh">
+            <div>
+              <div class="dtitle">Save replay clip</div>
+              <div class="dsub">Last 120 s · NVENC HEVC · 1080p60 · 18.4 MB</div>
+            </div>
+            <span class="x"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></span>
+          </div>
+          <div class="db">
+            <div>
+              <div class="flab"><span>File name</span><span class="h">.mkv survives a crash</span></div>
+              <div class="inp foc"><span class="val">2026-12-04 20-41-07 replay</span><span class="caret"></span><span class="grow"></span><span class="suf">.mkv</span></div>
+            </div>
+            <div>
+              <div class="flab"><span>Save to</span><span class="h">this session only</span></div>
+              <div class="rowgap">
+                <div class="inp"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 8.5a2 2 0 012-2h3.8l2 2h7.2a2 2 0 012 2v7a2 2 0 01-2 2h-13a2 2 0 01-2-2z"/></svg><span class="val">D:\Captures\Replays</span></div>
+                <span class="btn sm ghost">Browse…</span>
+              </div>
+            </div>
+            <div class="metarow">
+              <span class="chip">01:58</span><span class="chip">18.4 MB</span><span class="chip acc">HEVC</span><span class="chip">VFR off</span>
+            </div>
+          </div>
+          <div class="df">
+            <span class="btn ghost">Cancel</span>
+            <span class="fnote">Saves without stopping the recording · Ctrl+Alt+S</span>
+            <span class="btn pri">Save clip</span>
+          </div>
+        </div>
+
+        <div class="specwrap">
+          <div class="pcard">
+            <div class="lbl">The frame, measured</div>
+            <div class="prop"><b>52 HEADER</b><span>Title 16/600, subtitle 11 muted, close 24; header actions sit left of the close.</span></div>
+            <div class="prop"><b>BODY</b><span>20 px padding, one slot, scrolls before the frame does. Never nests a second surface.</span></div>
+            <div class="prop"><b>52 FOOTER</b><span>Secondary left, quiet note centre, primary right. <kbd>Return</kbd> accepts from anywhere.</span></div>
+            <div class="prop"><b>SKIN</b><span>Radius 14, 1 px line, 55 % scrim, three stacked shadows — no blur pass.</span></div>
+            <div class="prop"><b>KEYS</b><span><kbd>Esc</kbd> closes (cancel), <kbd>Tab</kbd> cycles inside, focus starts on the body.</span></div>
+          </div>
+          <div class="pcard">
+            <div class="lbl">Why the footer is asymmetric</div>
+            <p style="font-size:11px;line-height:1.6;color:#8b95a4;margin:0">
+              Cancel is the cheap exit and sits where reading starts. The primary sits at the far edge so it is never
+              adjacent to Cancel — a double-click on “Save clip” cannot land on “Cancel”.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="dlgrow">
+        <div class="dlg">
+          <div class="dh">
+            <div>
+              <div class="dtitle">Delete “Main Scene”</div>
+              <div class="dsub">This cannot be undone.</div>
+            </div>
+            <span class="x"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></span>
+          </div>
+          <div class="db">
+            <div class="warnline">
+              <svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 9.5v4"/><circle cx="12" cy="16.8" r=".9" fill="currentColor" stroke="none"/></svg>
+              <span><b>3 sources stay in the pool.</b> The scene's layout and its 2 filters are removed. Nothing is deleted from disk.</span>
+            </div>
+            <div>
+              <div class="flab"><span>Type Main Scene to confirm</span><span class="h">case-sensitive</span></div>
+              <div class="inp bad"><span class="val">Main Scen</span><span class="caret"></span></div>
+              <div class="msg" style="margin-top:5px">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.8 8.8l6.4 6.4M15.2 8.8l-6.4 6.4"/></svg>
+                The name does not match yet.
+              </div>
+            </div>
+          </div>
+          <div class="df">
+            <span class="btn ghost">Cancel</span>
+            <span class="fnote">The red button stays disabled until the name matches exactly.</span>
+            <span class="btn danger off">
+              <svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M9 7V4.5h6V7M6.5 7l.8 13h9.4l.8-13"/></svg>
+              Delete scene
+            </span>
+          </div>
+        </div>
+
+        <div class="specwrap">
+          <div class="pcard">
+            <div class="lbl">Destructive rules</div>
+            <div class="prop"><b>RED PRIMARY</b><span>The only place a solid red button is allowed. Dark ink on it, 6.1:1.</span></div>
+            <div class="prop"><b>CONFIRM</b><span>Pasted text is accepted; autofill is not. The field never starts pre-filled.</span></div>
+            <div class="prop"><b>NO DEFAULT</b><span>Enter in the body does nothing while the primary is disabled. No accidental accept.</span></div>
+            <div class="prop"><b>SCOPE</b><span>The body says what survives, because “delete scene” sounds like it deletes sources too.</span></div>
+          </div>
+          <div class="pcard">
+            <div class="lbl">Primary, before and after the match</div>
+            <div class="rowgap" style="justify-content:space-between">
+              <span class="spec">“Main Scen” — no match</span>
+              <span class="btn sm danger off">Delete scene</span>
+            </div>
+            <div class="rowgap" style="justify-content:space-between">
+              <span class="spec" style="color:#ffd7de">“Main Scene” — exact</span>
+              <span class="btn sm danger">Delete scene</span>
+            </div>
+          </div>
+          <div class="pcard">
+            <div class="lbl">Colour on red</div>
+            <p style="font-size:11px;line-height:1.6;color:#8b95a4;margin:0">
+              <b style="color:#dbe2ee">#ff4d6d</b> is reserved for on air and destructive. It is never a focus ring, a link,
+              an error count or a hover wash. Dark ink <b style="color:#dbe2ee">#1b0410</b> on it is 6.1:1.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="dlgrow" style="grid-template-columns:560px minmax(0,1fr)">
+        <div>
+          <div class="lbl" style="margin-bottom:6px">The inline error slot — body bottom, engine text verbatim</div>
+          <div class="pcard" style="padding:12px">
+            <div class="errband">
+              <svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 9.5v4"/><circle cx="12" cy="16.8" r=".9" fill="currentColor" stroke="none"/></svg>
+              <div>
+                <div class="et">Could not save the clip</div>
+                <div class="ed">ferrous-output: CreateFileW("D:\Captures\2026-12-04 20-41-07.mkv") → 0x80070005 (access denied)</div>
+              </div>
+              <div class="ea"><span class="btn sm">Retry</span><span class="btn sm ghost">Change folder</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="specwrap">
+          <div class="pcard">
+            <div class="lbl">Error slot rules</div>
+            <div class="prop"><b>STAYS PUT</b><span>It lives in the dialog that failed, above the footer. Closing throws it away.</span></div>
+            <div class="prop"><b>ENGINE TEXT</b><span>The mono line is the engine's own string, copied, not re-worded.</span></div>
+            <div class="prop"><b>RETRY ONLY</b><span>A Retry appears only when retrying is meaningful; otherwise one way forward.</span></div>
+            <div class="prop"><b>NO TOAST</b><span>An error that vanishes cannot be read. See the toast section.</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================================================= 3 STATUS -->
+      <h2 class="sec"><span class="n">03</span>Status bar <span class="meta">26 px · resting surface</span></h2>
+      <p class="sectag">
+        The one line the shell always shows. It reports engine, frame rate, encoder and drops; a warning is a link into the
+        dock that owns it, and the last action is a sentence that fades instead of a log that grows.
+      </p>
+
+      <div class="barbox">
+        <div class="bh"><span class="lbl">A · healthy</span><span class="d">idle: no output running</span></div>
+        <div class="sbar">
+          <span class="sdot g"></span><span class="eng">Engine ready</span>
+          <span class="vsep"></span><span class="fps">59.8 fps</span>
+          <span class="vsep"></span><span class="n">NVENC HEVC</span><span class="n">6.02 Mb/s</span><span class="dim">0 dropped</span>
+          <span class="spacer"></span>
+          <span class="last">Replay saved · 00:38</span>
+          <span class="sbtn"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-6 4 12 2.5-6h5"/></svg></span>
+        </div>
+      </div>
+
+      <div class="barbox">
+        <div class="bh"><span class="lbl">B · warning</span><span class="d">each warning names its dock</span></div>
+        <div class="sbar">
+          <span class="sdot g"></span><span class="eng">Engine ready</span>
+          <span class="vsep"></span><span class="fps">58.4 fps</span>
+          <span class="vsep"></span>
+          <span class="wlink">
+            <svg class="ic s12" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 9.5v4"/><circle cx="12" cy="16.8" r=".9" fill="currentColor" stroke="none"/></svg>
+            Display 1 · device not found<span class="dock">Sources</span><span class="chev">›</span>
+          </span>
+          <span class="wlink hover">
+            <svg class="ic s12" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 9.5v4"/><circle cx="12" cy="16.8" r=".9" fill="currentColor" stroke="none"/></svg>
+            Disk 1.2 GB free<span class="dock">Recording</span><span class="chev">›</span>
+          </span>
+          <span class="wcount">+1</span>
+          <span class="spacer"></span>
+          <span class="last">Replay saved · 00:38</span>
+          <span class="sbtn"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-6 4 12 2.5-6h5"/></svg></span>
+        </div>
+      </div>
+
+      <div class="barbox">
+        <div class="bh"><span class="lbl">C · engine starting</span><span class="d">samples == 0 is “no data”</span></div>
+        <div class="sbar">
+          <span class="sdot w"></span><span class="eng">Engine starting…</span>
+          <span class="dim">step 2 of 3 · opening capture</span>
+          <span class="vsep"></span><span class="dim">— fps</span>
+          <span class="vsep"></span><span class="dim">encoder —</span><span class="dim">dropped —</span>
+          <span class="spacer"></span>
+          <span class="last">no frame yet · 1.2 s</span>
+          <span class="sbtn"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-6 4 12 2.5-6h5"/></svg></span>
+        </div>
+      </div>
+
+      <div class="barbox">
+        <div class="bh"><span class="lbl">D · the last action fades</span><span class="d">4 s dwell · 600 ms fade · then gone</span></div>
+        <div class="fadegrid">
+          <div class="fadecell"><span class="spec">t + 0 s</span><span class="v">Replay saved · 00:38</span></div>
+          <div class="fadecell"><span class="spec">t + 4 s · fading</span><span class="v" style="opacity:.55">Replay saved · 00:38</span></div>
+          <div class="fadecell"><span class="spec">t + 5 s</span><span class="ghostline"></span><span class="spec">slot empty</span></div>
+        </div>
+      </div>
+
+      <div class="notes" style="margin-top:4px">
+        <div><b>Warning is a link</b>The whole chip is the hit target, it names the dock it opens, and hover brightens rather than
+          underlines. Clicking focuses that dock; it never opens a dialog about the dock.</div>
+        <div><b>No data is printed as no data</b>Starting shows em dashes, not <span class="spec">0 fps</span>. The moment a frame
+          arrives the number replaces the dash; nothing counts up from zero.</div>
+        <div><b>The last action is not a log</b>It is one sentence with a timestamp, overwritten by the next action. Its fade is
+          the only movement on the bar, and it is triggered by the action, not by a clock in the idle path.</div>
+      </div>
+
+      <!-- ============================================================== 4 TOAST -->
+      <h2 class="sec"><span class="n">04</span>Toast <span class="meta">4 s · max 3 · above the mixer</span></h2>
+      <p class="sectag">
+        The result of something you just did, for four seconds. Bottom centre, 12 px above the mixer's top rail, newest at the
+        bottom. An action that can be undone carries <b>UNDO</b>; an error never appears here at all.
+      </p>
+
+      <div class="tgrid">
+        <div class="tstage">
+          <div class="stagecap" style="max-width:none">
+            <span class="lbl">Three stacked · the maximum</span>
+            <span class="cap">oldest on top, newest nearest the mixer</span>
+          </div>
+          <div class="tstack">
+            <div class="toast ok">
+              <svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4.5 4.5L19 7"/></svg>
+              <span class="tt">Clip saved · 00:38 · 18.4 MB</span>
+              <span class="undo">UNDO</span>
+              <span class="x"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></span>
+            </div>
+            <div class="toast ok">
+              <svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.5a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2h2"/></svg>
+              <span class="tt">Screenshot copied to the clipboard</span>
+              <span class="undo off"></span>
+              <span class="x"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></span>
+            </div>
+            <div class="toast warn">
+              <svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 9.5v4"/><circle cx="12" cy="16.8" r=".9" fill="currentColor" stroke="none"/></svg>
+              <span class="tt">Replay buffer restarted · <b>4 s lost</b></span>
+              <span class="undo off"></span>
+              <span class="x"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></span>
+            </div>
+          </div>
+          <div class="tgap"><i></i>12 px above the mixer<i></i></div>
+          <div class="mixer">
+            <div class="mhead">Mixer<span class="spacer"></span>4 of 6 strips</div>
+            <div class="mstrips">
+              <div class="mstrip"><span class="nm">Mic / Aux</span><span class="meterrow"><span class="meter"><i style="width:62%"></i></span><span class="spec">-12</span></span><span class="fad"><i style="left:64%"></i></span></div>
+              <div class="mstrip"><span class="nm">Game</span><span class="meterrow"><span class="meter"><i style="width:78%"></i></span><span class="spec">-8</span></span><span class="fad"><i style="left:72%"></i></span></div>
+              <div class="mstrip"><span class="nm">Chat</span><span class="meterrow"><span class="meter"><i style="width:34%"></i></span><span class="spec">-24</span></span><span class="fad"><i style="left:48%"></i></span></div>
+              <div class="mstrip"><span class="nm">Music</span><span class="meterrow"><span class="meter"><i style="width:12%"></i></span><span class="spec">-40</span></span><span class="fad"><i style="left:30%"></i></span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tc">
+          <div class="pcard">
+            <div class="lbl">Timing</div>
+            <p><b>4 s</b> from the moment it lands. Hover pauses the timer — the toast is pinned while the pointer is on it,
+              with a small <span class="chip">pinned</span> chip, and resumes on leave.</p>
+            <p><b>120 ms</b> to leave. No countdown bar: a bar that drains is an animation the engine would have to keep alive
+              for no information (the toast is already leaving).</p>
+          </div>
+          <div class="pcard">
+            <div class="lbl">Stacking</div>
+            <p>Three is the ceiling. A fourth evicts the oldest immediately, so the newest result is never pushed off screen.
+              Newest sits lowest, closest to where the eye already is.</p>
+            <p class="note" style="border-left:2px solid var(--line);padding-left:9px">UNDO is available for the life of the
+              toast and no longer. If the action cannot be undone, the slot stays empty; a dead “UNDO” is worse than none.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="never">
+        <div>
+          <div class="lbl" style="margin-bottom:6px">Never a toast</div>
+          <div class="toast err strike">
+            <svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.8 8.8l6.4 6.4M15.2 8.8l-6.4 6.4"/></svg>
+            <span class="tt">Recording stopped: encoder lost</span>
+            <span class="undo off"></span><span class="x"></span>
+          </div>
+          <p style="font-size:11px;line-height:1.6;color:#8b95a4;margin:6px 0 0">
+            An error has to be readable ten seconds later, with Retry, in the dock that owns it. A toast is a receipt, not a
+            record.
+          </p>
+        </div>
+        <div>
+          <div class="lbl" style="margin-bottom:6px">Always a banner</div>
+          <div class="banner err">
+            <svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 9.5v4"/><circle cx="12" cy="16.8" r=".9" fill="currentColor" stroke="none"/></svg>
+            <div><b>Recording stopped.</b> NVENC session limit reached; the file up to this point is intact.<br>
+              <span class="spec">ferrous-nvenc: open_session → NV_ENC_ERR_INVALID_DEVICE</span></div>
+            <span class="act">RETRY</span>
+          </div>
+          <p style="font-size:11px;line-height:1.6;color:#8b95a4;margin:6px 0 0">
+            Banners sit in the dock body and persist until dismissed or fixed. This is the only home for red.
+          </p>
+        </div>
+      </div>
+
+      <!-- ============================================================= 5 ICONS -->
+      <h2 class="sec"><span class="n">05</span>Icon set <span class="meta">24 viewBox · 1.7 · round</span></h2>
+      <p class="sectag">
+        One vocabulary so a dock, a menu and the palette cannot disagree about what “replay” looks like. Every glyph is inline
+        SVG on a 24 viewBox, stroked at 1.7 with round caps and joins; only a state dot is filled. The shell currently draws
+        these from Segoe MDL2 glyphs — this sheet is the replacement.
+      </p>
+
+      <div class="istyle">
+        <span class="pill acc">viewBox 0 0 24 24</span>
+        <span class="pill">stroke-width 1.7</span>
+        <span class="pill">round cap · round join</span>
+        <span class="pill">fill none</span>
+        <span class="spacer"></span>
+        <span class="spec">the stroke does not get thicker at 12 px to fake weight</span>
+      </div>
+
+      <div class="igroup">
+        <div class="ighead"><span class="lbl">Scenes &amp; sources</span><span class="c">14</span></div>
+        <div class="igrid">
+          <div class="icx" data-icon="scene"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l8 4-8 4-8-4z"/><path d="M4 11.5l8 4 8-4"/><path d="M4 16l8 4 8-4"/></svg></span><span class="inm">scene</span></div>
+          <div class="icx" data-icon="scene-new"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="12.5" height="12.5" rx="2"/><path d="M17.5 14.5v6M14.5 17.5h6"/></svg></span><span class="inm">scene-new</span></div>
+          <div class="icx" data-icon="group"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="7.5" width="12" height="12" rx="2"/><path d="M7.5 4.5h13v12"/></svg></span><span class="inm">group</span></div>
+          <div class="icx" data-icon="display"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></svg></span><span class="inm">display</span></div>
+          <div class="icx" data-icon="window"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M3 9h18"/><path d="M6 6.8h.01M8.5 6.8h.01"/></svg></span><span class="inm">window</span></div>
+          <div class="icx" data-icon="game"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 8.5h7a4.5 4.5 0 014.4 5.4l-.5 2.3a2 2 0 01-3.4 1L14 15h-4l-2 2.2a2 2 0 01-3.4-1l-.5-2.3a4.5 4.5 0 014.4-5.4z"/><path d="M8 11.5v3M6.5 13h3"/><circle cx="16.5" cy="13" r="1" fill="currentColor" stroke="none"/></svg></span><span class="inm">game</span></div>
+          <div class="icx" data-icon="camera"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6.5" width="12.5" height="11" rx="2"/><path d="M15 10.5l5.5-3v9l-5.5-3"/></svg></span><span class="inm">camera</span></div>
+          <div class="icx" data-icon="capture"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="7.5" width="19" height="9" rx="2"/><path d="M6.5 11v2M10 11v2M13.5 11v2M17 11v2"/></svg></span><span class="inm">capture</span></div>
+          <div class="icx" data-icon="browser"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.3 2.4 3.5 5.3 3.5 8.5s-1.2 6.1-3.5 8.5c-2.3-2.4-3.5-5.3-3.5-8.5S9.7 5.9 12 3.5z"/></svg></span><span class="inm">browser</span></div>
+          <div class="icx" data-icon="media"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M8 5v14M16 5v14M2.5 12h19"/></svg></span><span class="inm">media</span></div>
+          <div class="icx" data-icon="text"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6.5V5h14v1.5M12 5v14M9 19h6"/></svg></span><span class="inm">text</span></div>
+          <div class="icx" data-icon="image"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2"/><circle cx="8.5" cy="9.5" r="1.4"/><path d="M3.5 17.5l4.5-4.5 3 3L15 12l5.5 5.5"/></svg></span><span class="inm">image</span></div>
+          <div class="icx" data-icon="alert"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5a6 6 0 0112 0v4l2 3H4l2-3v-4z"/><path d="M9.5 19.5a2.5 2.5 0 005 0"/></svg></span><span class="inm">alert</span></div>
+          <div class="icx" data-icon="colour"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5c3.4 4.2 6 6.6 6 9.7a6 6 0 11-12 0c0-3.1 2.6-5.5 6-9.7z"/></svg></span><span class="inm">colour</span></div>
+        </div>
+      </div>
+
+      <div class="igroup">
+        <div class="ighead"><span class="lbl">Transports</span><span class="c">10</span></div>
+        <div class="igrid">
+          <div class="icx" data-icon="record"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.8"/></svg></span><span class="inm">record</span></div>
+          <div class="icx" data-icon="stream"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M7.8 7.8a6 6 0 000 8.4M16.2 7.8a6 6 0 010 8.4M4.8 4.8a10 10 0 000 14.4M19.2 4.8a10 10 0 010 14.4"/></svg></span><span class="inm">stream</span></div>
+          <div class="icx" data-icon="replay"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 11-2.4-5.7"/><path d="M20 4v4h-4"/><path d="M12 8v4.5l3 1.8"/></svg></span><span class="inm">replay</span></div>
+          <div class="icx" data-icon="stop"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></span><span class="inm">stop</span></div>
+          <div class="icx" data-icon="pause"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5v14M15 5v14"/></svg></span><span class="inm">pause</span></div>
+          <div class="icx" data-icon="play"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 4.5l12 7.5-12 7.5z"/></svg></span><span class="inm">play</span></div>
+          <div class="icx" data-icon="snapshot"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l1.5-2h7L17 8h3v10.5H4z"/><circle cx="12" cy="13" r="3"/></svg></span><span class="inm">snapshot</span></div>
+          <div class="icx" data-icon="virtual-camera"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="8" width="11" height="9.5" rx="2"/><path d="M13 12l4-2v6l-4-2"/><path d="M19.5 5.5a8 8 0 010 13"/></svg></span><span class="inm">virtual-camera</span></div>
+          <div class="icx" data-icon="on-air"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5.5" width="18" height="13" rx="2"/><circle cx="12" cy="12" r="2.8"/></svg></span><span class="inm">on-air</span></div>
+          <div class="icx" data-icon="replay-save"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v9.5M8.5 10.5l3.5 3.5 3.5-3.5"/><path d="M4.5 19.5h15"/></svg></span><span class="inm">replay-save</span></div>
+        </div>
+      </div>
+
+      <div class="igroup">
+        <div class="ighead"><span class="lbl">Audio</span><span class="c">8</span></div>
+        <div class="igrid">
+          <div class="icx" data-icon="microphone"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="10.5" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v3.5M9 20.5h6"/></svg></span><span class="inm">microphone</span></div>
+          <div class="icx" data-icon="mic-off"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="10.5" rx="3"/><path d="M6 11a6 6 0 009.2 5.1M12 17v3.5M9 20.5h6"/><path d="M4 4l16 16"/></svg></span><span class="inm">mic-off</span></div>
+          <div class="icx" data-icon="headphones"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15v-2.5a8 8 0 0116 0V15"/><rect x="3.5" y="13.5" width="4" height="7" rx="1.8"/><rect x="16.5" y="13.5" width="4" height="7" rx="1.8"/></svg></span><span class="inm">headphones</span></div>
+          <div class="icx" data-icon="speaker"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3L11 6v12l-4-3.5H4z"/><path d="M14.5 9.5a3.5 3.5 0 010 5M17 7a7 7 0 010 10"/></svg></span><span class="inm">speaker</span></div>
+          <div class="icx" data-icon="level"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 20V10M9.5 20V5M14.5 20v-7M19.5 20v-4"/></svg></span><span class="inm">level</span></div>
+          <div class="icx" data-icon="fader"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8.5h18M3 16h18"/><rect x="7" y="6" width="4" height="5" rx="1.6"/><rect x="13" y="13.5" width="4" height="5" rx="1.6"/></svg></span><span class="inm">fader</span></div>
+          <div class="icx" data-icon="soundboard"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3.5" width="7.5" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7.5" height="7" rx="1.8"/><rect x="3" y="13.5" width="7.5" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7.5" height="7" rx="1.8"/></svg></span><span class="inm">soundboard</span></div>
+          <div class="icx" data-icon="sync"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0113.4-5.9"/><path d="M18 3.5v3.2h-3.2"/><path d="M20 12a8 8 0 01-13.4 5.9"/><path d="M6 20.5v-3.2h3.2"/></svg></span><span class="inm">sync</span></div>
+        </div>
+      </div>
+
+      <div class="igroup">
+        <div class="ighead"><span class="lbl">Files</span><span class="c">8</span></div>
+        <div class="igrid">
+          <div class="icx" data-icon="folder"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 8a2 2 0 012-2h4l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2h-13a2 2 0 01-2-2z"/></svg></span><span class="inm">folder</span></div>
+          <div class="icx" data-icon="file"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 3.5h7l4 4v13h-11z"/><path d="M13.5 3.5v4h4"/></svg></span><span class="inm">file</span></div>
+          <div class="icx" data-icon="open"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 8.5a2 2 0 012-2h3.8l2 2h7.2a2 2 0 012 2v7a2 2 0 01-2 2h-13a2 2 0 01-2-2z"/><path d="M3.5 11.5h17"/></svg></span><span class="inm">open</span></div>
+          <div class="icx" data-icon="save"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5h11.5L20 8v11.5H5z"/><path d="M8.5 4.5v5h7v-5M8.5 19.5v-5.5h7v5.5"/></svg></span><span class="inm">save</span></div>
+          <div class="icx" data-icon="import"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v9M8.5 9.5L12 13l3.5-3.5"/><path d="M4.5 19.5h15"/></svg></span><span class="inm">import</span></div>
+          <div class="icx" data-icon="export"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 13V4M8.5 7.5L12 4l3.5 3.5"/><path d="M4.5 19.5h15"/></svg></span><span class="inm">export</span></div>
+          <div class="icx" data-icon="copy"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.5a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2h2"/></svg></span><span class="inm">copy</span></div>
+          <div class="icx" data-icon="link"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 13.5a4 4 0 005.7 0l2.8-2.8a4 4 0 00-5.7-5.7L11.8 6.5"/><path d="M13.5 10.5a4 4 0 00-5.7 0L5 13.3a4 4 0 005.7 5.7l1.5-1.5"/></svg></span><span class="inm">link</span></div>
+        </div>
+      </div>
+
+      <div class="igroup">
+        <div class="ighead"><span class="lbl">Status</span><span class="c">12</span></div>
+        <div class="igrid">
+          <div class="icx" data-icon="check"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4.5 4.5L19 7"/></svg></span><span class="inm">check</span></div>
+          <div class="icx" data-icon="warning"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 9.5v4"/><circle cx="12" cy="16.8" r=".9" fill="currentColor" stroke="none"/></svg></span><span class="inm">warning</span></div>
+          <div class="icx" data-icon="error"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.8 8.8l6.4 6.4M15.2 8.8l-6.4 6.4"/></svg></span><span class="inm">error</span></div>
+          <div class="icx" data-icon="info"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r=".9" fill="currentColor" stroke="none"/></svg></span><span class="inm">info</span></div>
+          <div class="icx" data-icon="live"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/><path d="M6.5 6.5a8 8 0 000 11M17.5 6.5a8 8 0 010 11"/></svg></span><span class="inm">live</span></div>
+          <div class="icx" data-icon="lock"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 017 0v2.5"/></svg></span><span class="inm">lock</span></div>
+          <div class="icx" data-icon="eye"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.6-6 9.5-6 9.5 6 9.5 6-3.6 6-9.5 6-9.5-6-9.5-6z"/><circle cx="12" cy="12" r="2.5"/></svg></span><span class="inm">eye</span></div>
+          <div class="icx" data-icon="eye-off"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 3.5l17 17"/><path d="M10.5 6.2A9.6 9.6 0 0112 6c5.9 0 9.5 6 9.5 6a17 17 0 01-3.1 3.7M6.6 7.7A16 16 0 002.5 12s3.6 6 9.5 6a10.4 10.4 0 004.3-.9"/><path d="M10.1 10.1a2.7 2.7 0 003.8 3.8"/></svg></span><span class="inm">eye-off</span></div>
+          <div class="icx" data-icon="shield"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l7 2.5v5.4c0 4.4-2.9 7.5-7 9.1-4.1-1.6-7-4.7-7-9.1V6z"/><path d="M9 11.8l2.2 2.2 4.3-4.3"/></svg></span><span class="inm">shield</span></div>
+          <div class="icx" data-icon="clock"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3.5 2"/></svg></span><span class="inm">clock</span></div>
+          <div class="icx" data-icon="offline"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18.5h10a4 4 0 001-7.9 5.6 5.6 0 00-10.6-1.5A4.4 4.4 0 007 18.5z"/><path d="M3.5 3.5l17 17"/></svg></span><span class="inm">offline</span></div>
+          <div class="icx" data-icon="disk"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M3 12h18"/><circle cx="7.2" cy="15.6" r=".9" fill="currentColor" stroke="none"/></svg></span><span class="inm">disk</span></div>
+        </div>
+      </div>
+
+      <div class="igroup">
+        <div class="ighead"><span class="lbl">Size ladder</span><span class="c">12 / 14 / 16 / 20 / 24</span></div>
+        <div class="ladder">
+          <div class="lad"><span class="isw"><svg class="ic" style="width:12px;height:12px" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="10.5" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v3.5M9 20.5h6"/></svg></span><span class="sz">12</span><span class="use">inline in a chip, a kbd hint, a meter label</span></div>
+          <div class="lad"><span class="isw"><svg class="ic" style="width:14px;height:14px" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="10.5" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v3.5M9 20.5h6"/></svg></span><span class="sz">14</span><span class="use">dense list rows, tray menu (new token)</span></div>
+          <div class="lad"><span class="isw"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="10.5" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v3.5M9 20.5h6"/></svg></span><span class="sz">16</span><span class="use">default: dock rail, menus, palette rows</span></div>
+          <div class="lad"><span class="isw"><svg class="ic s20" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="10.5" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v3.5M9 20.5h6"/></svg></span><span class="sz">20</span><span class="use">section header, empty state, dialog rail</span></div>
+          <div class="lad"><span class="isw"><svg class="ic s24" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="10.5" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v3.5M9 20.5h6"/></svg></span><span class="sz">24</span><span class="use">one hero glyph per surface, no smaller copy of it</span></div>
+        </div>
+      </div>
+
+      <div class="lbl" style="margin:14px 0 6px">Stroked vs filled</div>
+      <div class="fillrow">
+        <div class="fcell">
+          <span class="isw" style="color:#8b95a4"><svg class="ic s24" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.8"/></svg></span>
+          <span class="cap">idle</span>
+          <p>Stroked means “you can start this”. Every available command is stroked, whatever colour it takes on hover.</p>
+        </div>
+        <div class="fcell">
+          <span class="isw"><svg class="ic s24" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4" fill="#ff4d6d" stroke="none"/></svg></span>
+          <span class="cap">running</span>
+          <p>The dot fills and takes the output's colour. The ring stays stroked: a filled glyph at 16 px is a blob.</p>
+        </div>
+        <div class="fcell">
+          <span class="tally rec on"><svg class="ic s16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5" fill="#fff" stroke="none"/></svg></span>
+          <span class="cap">armed</span>
+          <p>A tally key fills as a block because it is a surface, not a glyph. That is the one wholesale fill in the set.</p>
+        </div>
+      </div>
+
+      <div class="rules">
+        <div class="rule"><svg class="ic s14" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4.5 4.5L19 7"/></svg><span><b>Only a report dot fills.</b> Record, live, dirty and the disk LED are 2 r circles; everything else stays stroked even when active.</span></div>
+        <div class="rule"><svg class="ic s14" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4.5 4.5L19 7"/></svg><span><b>Off is a slash, not a fill.</b> <span class="spec">mic-off</span>, <span class="spec">eye-off</span> and <span class="spec">offline</span> cross the glyph; they never invert it.</span></div>
+        <div class="rule"><svg class="ic s14" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4.5 4.5L19 7"/></svg><span><b>No filled badges at 12 px.</b> Below 16 the dot is dropped and the row's text carries the state; a 3 px dot is not a badge.</span></div>
+        <div class="rule"><svg class="ic s14" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4.5 4.5L19 7"/></svg><span><b>Icons never carry a colour of their own.</b> The row or the state paints them; the sheet is monochrome.</span></div>
+      </div>
+
+      <div class="notes">
+        <div><b>What the palette indexes</b>This page assumes live scene and source names, the command list, and settings page
+          titles — not every field inside a dock, and not filter names. That is the scope decision a palette needs before the
+          search code is written.</div>
+        <div><b>Arming has a time limit</b>An armed row is disarmed by moving off it, <kbd>Esc</kbd>, or 5 s of no input. The
+          page shows the state; the timeout is a product call (it is the difference between a safety and a prank).</div>
+        <div><b>One new type step, one new size</b>9–13 keeps the ramp. This page uses 16 for the palette query (already the
+          dialog-title size) and adds 14 to the icon ladder; if 14 is not adopted, dense rows stay at 16.</div>
+      </div>
+
+    </div>
+
+    <!-- ================================================================= RAIL -->
+    <aside class="rail">
+      <div class="rcard">
+        <div class="rlbl">Keyboard <span class="m">palette</span></div>
+        <div class="krow"><span class="keys"><kbd>Ctrl</kbd><kbd>K</kbd></span><span>open · close, from anywhere</span></div>
+        <div class="krow"><span class="keys"><kbd>↑</kbd><kbd>↓</kbd></span><span>move one row; wraps at the ends</span></div>
+        <div class="krow"><span class="keys"><kbd>Tab</kbd></span><span>next group header</span></div>
+        <div class="krow"><span class="keys"><kbd>Shift</kbd><kbd>Tab</kbd></span><span>previous group header</span></div>
+        <div class="krow"><span class="keys"><kbd>Enter</kbd></span><span>do · take · open in one press</span></div>
+        <div class="krow"><span class="keys"><kbd>Enter</kbd><kbd>Enter</kbd></span><span>arm, then fire an output</span></div>
+        <div class="krow"><span class="keys"><kbd>Esc</kbd></span><span>disarm first, close second</span></div>
+        <div class="krow"><span class="keys"><kbd>Ctrl</kbd><kbd>,</kbd></span><span>Settings directly, no palette</span></div>
+      </div>
+
+      <div class="rcard">
+        <div class="rlbl">Arm vs open</div>
+        <p><b>arm</b> — record, go live, virtual camera, delete. <kbd>Enter</kbd> once shows what will happen and where it
+          writes; <kbd>Enter</kbd> again starts it.</p>
+        <p><b>open</b> — settings pages, docks, panels. One <kbd>Enter</kbd>; nothing starts.</p>
+        <p><b>do · take</b> — replay save, screenshot, mute, a scene switch. Immediate, and a scene take is undoable by
+          taking another scene.</p>
+        <p style="color:var(--faint);font-size:10px">An armed row is never a modal: it expands in place, and the turn away is
+          always <kbd>Esc</kbd>.</p>
+      </div>
+
+      <div class="rcard">
+        <div class="rlbl">Motion <span class="m">event only</span></div>
+        <p><b>140 ms</b> palette, dialog, dock open. <b>90 ms</b> hover. <b>60 ms</b> press. <b>120 ms</b> toast leave.</p>
+        <p><b>4 s</b> last-action dwell, then a <b>600 ms</b> fade. Nothing loops: no breathing glow, no toast countdown bar, no
+          caret blink in a surface that is not focused.</p>
+        <p style="color:var(--faint);font-size:10px">Every one of these is a response to an event. Idle stays idle — the
+          engine forbids ambient work and the chrome must not invent it.</p>
+      </div>
+
+      <div class="rcard">
+        <div class="rlbl">Meaning</div>
+        <div class="crows">
+          <div class="crow"><span class="csw" style="background:var(--accent)"></span><span>accent — the action you can take</span></div>
+          <div class="crow"><span class="csw" style="background:var(--accent2)"></span><span>cyan — a reported number</span></div>
+          <div class="crow"><span class="csw" style="background:var(--live)"></span><span>red — on air, or destructive</span></div>
+          <div class="crow"><span class="csw" style="background:var(--warn)"></span><span>amber — needs a decision</span></div>
+          <div class="crow"><span class="csw" style="background:var(--good)"></span><span>green — healthy</span></div>
+        </div>
+      </div>
+
+      <div class="rcard">
+        <div class="rlbl">Rules this page keeps</div>
+        <p style="font-size:10px;color:#8b95a4">No iOS-style toggle anywhere: an output is a tally key, an immediate preference is
+          a segmented control or a check.</p>
+        <p style="font-size:10px;color:#8b95a4">Radii are 2 · 3 · 6 · 8 · 12 · 14 · 999 only. Type is integer and stops at 9.</p>
+        <p style="font-size:10px;color:#8b95a4">Inline SVG, no network assets, no icon font in the new surfaces.</p>
+      </div>
+    </aside>
+  </div>
+</div>
+</body>
+</html>

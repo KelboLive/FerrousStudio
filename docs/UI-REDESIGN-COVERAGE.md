@@ -49,17 +49,17 @@ the *content* language inside them.
 | Surface | File | Status | Notes |
 |---|---|---|---|
 | Settings | `SettingsDialog.qml` 1624, `SettingsField.qml` 686, `SettingsDragSpin.qml` 208, `SettingsListField.qml` 196 | **PASS** | mocked: rail + cards + staged diff |
-| First run | `FirstRunDialog.qml` 776 | **NONE** | the first thing a new user sees — highest value after Settings |
-| Setup / auto-tune | `SetupDialog.qml` 736 | **NONE** | benchmark progress, results table |
-| Pre-flight | `PreflightDialog.qml` 334 | **NONE** | pass/warn/fail list, fix links |
-| Diagnostics | `DiagnosticsDialog.qml` 427 | **NONE** | log tail, toggles, copy report |
-| OBS import | `ObsImportDialog.qml` 689 | **NONE** | tree with checkboxes, report |
+| First run | `FirstRunDialog.qml` 776 | **PASS** | migration consent with the real `importState` sequence, counts per category, an explicit “if you skip”, and the engine-failed state with the bridge's own wording |
+| Setup / auto-tune | `SetupDialog.qml` 736 | **PASS** | five real phases, candidate progress (never a fake percentage), measured results table with `no data` rows, staged diff of the recommendation |
+| Pre-flight | `PreflightDialog.qml` 334 | **PASS** | blocked / all-green / checking; every fail and warn names the fix and owns exactly one action |
+| Diagnostics | `DiagnosticsDialog.qml` 427 | **PASS** | mono tail with severity, follow/pause, environment block, the four evidence switches as read-once keys (not toggles), empty and engine-stopped states |
+| OBS import | `ObsImportDialog.qml` 689 | **PASS** | tri-state tree, three conflict answers, unsupported rows with the importer's own sentences, and a per-item report that adds up |
 | Rename | `RenameDialog.qml` 91 | **SYS** | inherits; one screenshot to confirm |
-| Scene transition | `SceneTransitionDialog.qml` 126, `TransitionEditor.qml` 589 | **NONE** | kind picker + per-kind params |
+| Scene transition | `SceneTransitionDialog.qml` 126, `TransitionEditor.qml` 589 | **PASS** | all eight kinds, stinger scrubber with the cut marker, missing-file state; audio is shown disabled because the engine has no stinger track |
 | Add source | `AddSourceMenu.qml` 326 | **PASS** | grouped, pick-first; needs the icon set |
 | Source picker | `SourcePicker.qml` 401 | **PASS** | list, sections, filter; needs empty/loading |
-| Pad editor | `PadEditor.qml` 447 | **NONE** | colour, slot, retrigger |
-| OBS properties | `ObsPropertyForm.qml` 651 | **NONE** | generated form, 12 node kinds |
+| Pad editor | `PadEditor.qml` 447 | **PASS** | drawn inside the soundboard page: trim handles, waveform, retrigger words, colour swatches with the chosen ring |
+| OBS properties | `ObsPropertyForm.qml` 651 | **PASS** | generated tree with a revealed conditional row, modified dots, staged footer, and a host-down state with the real backoff text |
 
 ## 3b · Files and surfaces the tables above never named
 
@@ -68,12 +68,12 @@ it and nobody owns it.
 
 | Surface | File | Status | Notes |
 |---|---|---|---|
-| Source editor | `SourceEditor.qml` 632, `SourceField.qml` 570 | **NONE** | the per-kind form behind Properties: Source/Transform tabs, the engine-error panel, 12 source kinds. "Properties PASS" covers the dock, not this |
+| Source editor | `SourceEditor.qml` 632, `SourceField.qml` 570 | **PASS** | the per-kind form behind Properties: Source/Transform tabs, the engine-error panel, 12 source kinds. "Properties PASS" covers the dock, not this |
 | Soundboard preview | `SoundboardPreview.qml` 532 | **NONE** | what the board shows while a pad plays |
-| Dialog frame | `FerrousDialog.qml` 217 | **NONE** | the 52 px header/footer every dialog inherits; never drawn |
+| Dialog frame | `FerrousDialog.qml` 217 | **PASS** | the 52 px header/footer every dialog inherits; never drawn |
 | Glass backdrop | `GlassBackdrop.qml` 71 | **NONE** | Studio Glass is a blur, i.e. a GPU pass. Needs a measured decision, not only a look |
-| Command palette | — | **NONE** | the app bar has a command *field*; there is no overlay (grouped results, recents, keyboard model) |
-| Icon set | — | **NONE** | icons are drawn ad hoc per mockup; there is no sheet, size rule or vocabulary to implement from |
+| Command palette | — | **PASS** | the app bar has a command *field*; there is no overlay (grouped results, recents, keyboard model) |
+| Icon set | — | **PASS** | icons are drawn ad hoc per mockup; there is no sheet, size rule or vocabulary to implement from |
 | About / update / crash | — | **NONE** | no surface in QML and none in the mockups |
 | Uninstaller page | `installer/FerrousQt.iss` | **NONE** | the owner asked for "remove old profiles/settings/temp, keep recordings"; that page is undrawn |
 | Projector window | native child | **OUT (chrome)** | the dock is designed; the window is a native child (airspace) |
@@ -84,9 +84,9 @@ it and nobody owns it.
 |---|---|---|---|
 | Toolbar | `Toolbar.qml` 439 | **PASS** | becomes the app bar: wordmark, context chips, command field, status, tally |
 | Dock rail | `DockRail.qml` 149 | **PASS** | icon + label, active bar |
-| Status bar | `StatusBar.qml` 165 | **NONE** | the resting surface: engine, fps, encoder, warnings, last action |
+| Status bar | `StatusBar.qml` 165 | **PASS** | healthy / warning / starting, warnings click through to the owning dock, last action fades |
 | Window frame | native | **OUT** | native title bar; we do not draw one |
-| Toast | `Main.qml` (`toastText`) | **NONE** | transient result of an action |
+| Toast | `Main.qml` (`toastText`) | **PASS** | success, warning, UNDO, 3-stack above the mixer; errors are banners, never toasts |
 | Tab strip / splitters | KDDW QML | **PASS** | restyle once for all docks |
 
 ## 5 · Components that must be finished first

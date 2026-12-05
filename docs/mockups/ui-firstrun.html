@@ -1,0 +1,933 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — First run, Setup, Pre-flight (polished)</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d; --raise2:#151a26;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.14);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1440px;margin:0 auto;padding:24px 18px 64px}
+
+  /* page chrome */
+  .phead{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:4px}
+  h1{font-size:20px;font-weight:600;margin:0;letter-spacing:-.01em}
+  .ptags{display:flex;gap:6px;margin-left:auto;align-items:center}
+  .lede{color:#7f8a9c;font-size:12px;line-height:1.6;max-width:860px;margin:6px 0 0}
+  .tok{font:9px var(--mono);color:#59637a;letter-spacing:.04em;margin-top:8px}
+
+  /* section frame */
+  .sec{margin-top:30px;border-top:1px solid var(--line-soft);padding-top:18px}
+  .sh{display:flex;align-items:center;gap:9px;margin-bottom:2px}
+  .num{width:20px;height:20px;border-radius:6px;background:var(--raise);border:1px solid var(--line);
+       display:grid;place-items:center;font:600 10px var(--mono);color:var(--muted);flex:none}
+  .sh h2{font-size:14px;font-weight:600;margin:0}
+  .sh .file{font:9px var(--mono);color:#4d566a;margin-left:auto}
+  .stag{font-size:11px;color:#6d7787;margin:0 0 12px 29px;line-height:1.5}
+
+  .pair{display:grid;grid-template-columns:minmax(0,1fr) 318px;gap:16px;align-items:start}
+  .stage{background:#05060c;border:1px solid #12172a;border-radius:14px;padding:13px;
+         background-image:radial-gradient(120% 80% at 20% 0%,rgba(95,139,255,.045),transparent 60%);
+         display:grid;grid-template-columns:1fr;gap:13px}
+  .stagecap{display:flex;gap:6px;align-items:center;flex-wrap:wrap;
+            font:9px var(--mono);color:#556079;letter-spacing:.05em}
+  .stack{display:grid;gap:14px;justify-items:center}
+  .stateblock{width:100%;max-width:720px}
+  .stateblock.wide{max-width:820px}
+  .stateblock.full{max-width:900px}
+  .statehd{display:flex;align-items:center;gap:7px;font:9px var(--mono);letter-spacing:.1em;
+           text-transform:uppercase;color:#5b6578;margin-bottom:6px}
+  .statehd .tag{color:#7f8b9e}
+  .statehd .rule{flex:1;height:1px;background:#12172a}
+
+  /* chips / buttons / icons */
+  .chip{font:600 9px var(--mono);letter-spacing:.04em;padding:3px 7px;border-radius:999px;
+        border:1px solid var(--line);color:var(--muted);white-space:nowrap;display:inline-flex;align-items:center;gap:4px}
+  .chip.good{color:var(--good);border-color:rgba(55,224,160,.42);background:rgba(55,224,160,.1)}
+  .chip.warn{color:var(--warn);border-color:rgba(255,192,77,.42);background:rgba(255,192,77,.09)}
+  .chip.bad{color:#ff8fa0;border-color:rgba(255,77,109,.45);background:rgba(255,77,109,.1)}
+  .chip.info{color:var(--accent2);border-color:rgba(34,211,238,.4);background:rgba(34,211,238,.09)}
+  .chip.acc{color:#b9caff;border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .chip.ghost{background:transparent}
+  .btn{height:28px;padding:0 11px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;gap:5px;
+       font-size:11px;background:var(--raise);border:1px solid var(--line);color:var(--text);white-space:nowrap}
+  .btn.sm{height:22px;padding:0 8px;font-size:10px}
+  .btn.ghost{background:transparent;color:var(--muted)}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650}
+  .btn.dis{opacity:.4}
+  .btn .i{width:12px;height:12px}
+  .i{width:12px;height:12px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .i.sm{width:10px;height:10px}
+  .dot{width:6px;height:6px;border-radius:999px;flex:none}
+  .dot.good{background:var(--good);box-shadow:0 0 7px rgba(55,224,160,.85)}
+  .dot.warn{background:var(--warn);box-shadow:0 0 7px rgba(255,192,77,.8)}
+  .dot.bad{background:var(--live);box-shadow:0 0 7px rgba(255,77,109,.85)}
+  .dot.none{background:#333b4a}
+  .lbl{font:9px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:#6b7691}
+  .mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+
+  /* rail */
+  .rail{display:grid;gap:10px}
+  .rcard{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:10px 11px}
+  .rcard h3{font:9px var(--mono);letter-spacing:.12em;text-transform:uppercase;
+            margin:0 0 8px;color:#5d6779}
+  .rl{display:grid;grid-template-columns:82px 1fr;gap:8px;padding:5px 0;border-bottom:1px dashed var(--line-soft);
+      font-size:10px;line-height:1.5}
+  .rl:last-child{border-bottom:0}
+  .rl .k{color:#5f6a7d;font:9px var(--mono);letter-spacing:.03em;padding-top:1px}
+  .rl .v{color:#c3cde0}
+  .rl .v code{font:9px var(--mono);color:#9fb2d8}
+  .rnote{font-size:10px;line-height:1.55;color:#7e8899;margin:0}
+  .rnote b{color:#c9d3e4;font-weight:600}
+  .states{display:grid;gap:6px}
+  .st{display:flex;align-items:center;gap:6px;min-height:26px;padding:3px 7px;border:1px solid var(--line);
+      border-radius:6px;background:#0b0e17;font-size:10px;color:#8b95a6}
+  .st .sp{flex:1}
+  .st .m{font:9px var(--mono);color:#5d6779}
+
+  /* ------------------------------------------------------------- dialog */
+  .dlg{width:720px;background:var(--panel);border:1px solid var(--line);border-radius:14px;
+       box-shadow:0 30px 60px -34px #000;overflow:hidden}
+  .dlg.wide{width:820px}
+  .dlg.full{width:900px}
+  .dlgh{display:flex;align-items:flex-start;gap:10px;min-height:56px;padding:9px 14px 9px 20px;
+        border-bottom:1px solid var(--line-soft);background:var(--shell)}
+  .dlgh .tt{min-width:0;flex:1}
+  .dlgt{font-size:16px;font-weight:600;letter-spacing:-.01em;line-height:1.25}
+  .dlgs{font-size:11px;color:var(--muted);line-height:1.45;margin-top:2px}
+  .dlgh .ha{display:flex;align-items:center;gap:6px;flex:none;padding-top:2px}
+
+  .steps{display:flex;align-items:center;padding:8px 20px;border-bottom:1px solid var(--line-soft);
+         background:#080a12;flex-wrap:wrap;gap:0}
+  .step{display:flex;align-items:center;gap:6px;font-size:11px;letter-spacing:0;color:#5b6578}
+  .step .m{width:16px;height:16px;border-radius:999px;border:1px solid var(--line);
+           display:grid;place-items:center;font:9px var(--mono);color:#6b7691;flex:none}
+  .step.on{color:#dbe6ff}
+  .step.on .m{background:rgba(95,139,255,.18);border-color:rgba(95,139,255,.62);color:#cfdcff}
+  .step.done{color:#8d97a8}
+  .step.done .m{background:rgba(55,224,160,.12);border-color:rgba(55,224,160,.42);color:var(--good)}
+  .step.bad{color:#ff9aa9}
+  .step.bad .m{background:rgba(255,77,109,.14);border-color:rgba(255,77,109,.5);color:#ff8fa0}
+  .step .conn{width:20px;height:1px;background:#2a3345;margin:0 7px;flex:none}
+  .steps .src{margin-left:auto;font:9px var(--mono);color:#4d566a;letter-spacing:.05em}
+
+  .dlgb{padding:14px 20px 14px;display:grid;gap:12px}
+  .dlgf{display:flex;align-items:center;gap:12px;min-height:56px;padding:9px 14px 9px 20px;
+        border-top:1px solid var(--line-soft);background:var(--shell)}
+  .dlgf .txt{font-size:10px;line-height:1.5;color:var(--faint);max-width:400px}
+  .dlgf .txt.warn{color:#ffd28a}
+  .dlgf .acts{margin-left:auto;display:flex;gap:8px;align-items:center;flex:none}
+
+  .welcome{display:grid;gap:4px}
+  .welcome .kick{font:9px var(--mono);letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .welcome h3{margin:0;font-size:16px;font-weight:600;letter-spacing:-.01em}
+  .welcome p{margin:0;font-size:11px;line-height:1.6;color:var(--muted);max-width:600px}
+  .welcome p b{color:#d6dfef;font-weight:600}
+
+  .facts{display:grid;gap:0;border:1px solid var(--line);border-radius:8px;background:#080b13;overflow:hidden}
+  .fact{display:flex;align-items:flex-start;gap:8px;padding:6px 9px;border-bottom:1px solid var(--line-soft);font-size:11px;line-height:1.45;color:var(--muted)}
+  .fact:last-child{border-bottom:0}
+  .fact .fi{width:14px;height:14px;border-radius:3px;background:rgba(95,139,255,.12);border:1px solid rgba(95,139,255,.35);
+            color:#b9caff;font:9px var(--mono);display:grid;place-items:center;flex:none;margin-top:1px}
+  .fact b{color:var(--text);font-weight:600}
+
+  .icards{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .icard{border:1px solid var(--line);border-radius:8px;background:var(--raise);padding:8px 9px;display:grid;gap:5px}
+  .icard.on{border-color:rgba(95,139,255,.42);background:rgba(95,139,255,.06)}
+  .icard .top{display:flex;align-items:center;gap:7px}
+  .chk{width:13px;height:13px;border-radius:3px;border:1px solid #2a3446;background:#05070d;
+       display:grid;place-items:center;flex:none;color:#04060d}
+  .chk.on{background:var(--accent);border-color:var(--accent)}
+  .chk .i{width:9px;height:9px;stroke-width:1.8}
+  .icard .nm{font-size:12px;font-weight:600}
+  .icard .role{font:9px var(--mono);color:#7d899d;margin-left:auto}
+  .icard .cnt{font:10px var(--mono);line-height:1.5;color:var(--muted)}
+  .icard .path{font:9px var(--mono);color:#525b6d;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .icard .meta{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+
+  .note{border:1px solid var(--line);border-radius:6px;background:#080b13;padding:6px 8px;
+        font-size:10px;line-height:1.55;color:#7e8899}
+  .note b{color:#c9d3e4;font-weight:600}
+  .skipnote{border-left:2px solid rgba(255,192,77,.6);background:rgba(255,192,77,.06);
+            border-radius:6px;padding:7px 9px;display:grid;gap:2px}
+  .skipnote .h{font:9px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--warn)}
+  .skipnote p{margin:0;font-size:10px;line-height:1.55;color:#c9d3e4}
+  .skipnote p b{color:var(--text)}
+
+  .errbox{border:1px solid rgba(255,77,109,.4);border-left:2px solid var(--live);border-radius:8px;
+          background:rgba(255,77,109,.07);padding:8px 10px;display:grid;gap:5px}
+  .errbox .h{display:flex;align-items:center;gap:6px;font:9px var(--mono);letter-spacing:.1em;
+             text-transform:uppercase;color:#ff8fa0}
+  .errbox .msg{font-size:12px;line-height:1.5;color:var(--text)}
+  .errbox .det{font:9px var(--mono);line-height:1.6;color:#c9a6ae;word-break:break-word}
+  .errbox .row{display:flex;gap:6px;align-items:center;margin-top:1px}
+
+  .dim{opacity:.55}
+
+  /* setup */
+  .sysline{padding:8px 20px;border-bottom:1px solid var(--line-soft);display:grid;gap:2px}
+  .sysline .a{font:10px var(--mono);color:var(--muted)}
+  .sysline .b{font:9px var(--mono);color:var(--faint)}
+  .setup{padding:12px 20px;display:grid;gap:10px}
+  .sweepline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .sweepline .k{font:9px var(--mono);letter-spacing:.1em;color:#5b6578}
+  .sweepline .v{font:10px var(--mono);color:var(--text)}
+  .runc{display:flex;align-items:center;gap:8px;height:34px}
+  .runc .sp{flex:1}
+  .runc .st{font:10px var(--mono);color:var(--faint)}
+
+  .plabel{display:flex;align-items:center;gap:8px}
+  .phasechip{height:20px;padding:0 8px;border-radius:999px;display:inline-flex;align-items:center;gap:5px;
+             font:9px var(--mono);letter-spacing:.08em;border:1px solid rgba(95,139,255,.45);
+             background:rgba(95,139,255,.12);color:#cfdcff}
+  .plabel .txt{font-size:11px;color:var(--text)}
+  .plabel .el{margin-left:auto;font:10px var(--mono);color:var(--muted)}
+
+  .bar{height:6px;border-radius:999px;background:#05070d;border:1px solid #10151f;position:relative;overflow:hidden}
+  .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:999px;
+         background:linear-gradient(90deg,rgba(95,139,255,.6),#5f8bff)}
+  .barcap{display:flex;justify-content:space-between;font:9px var(--mono);color:#525b6d;letter-spacing:.04em}
+
+  .phases{display:grid;grid-template-columns:repeat(5,1fr);gap:1px;background:var(--line);
+          border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .phase{background:#080b13;padding:6px 7px;display:grid;gap:2px}
+  .phase .n{font:9px var(--mono);letter-spacing:.07em;color:#5b6578}
+  .phase .s{font:10px var(--mono);color:var(--muted);white-space:nowrap}
+  .phase.on{background:rgba(95,139,255,.09)}
+  .phase.on .n{color:#8fa9e8}
+  .phase.on .s{color:#dbe6ff}
+  .phase.done .s{color:var(--good)}
+  .phase.pend .s{color:#4d566a}
+
+  .rec{border:1px solid rgba(95,139,255,.4);border-radius:8px;background:rgba(95,139,255,.06);padding:8px 10px;display:grid;gap:4px}
+  .rec .top{display:flex;align-items:center;gap:8px}
+  .rec .top .k{font:9px var(--mono);letter-spacing:.1em;color:#8fa9e8}
+  .rec .top .nm{font-size:13px;font-weight:600}
+  .rec .top .sp{flex:1}
+  .rec .grid6{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin-top:2px}
+  .rec .cell{display:grid;gap:1px}
+  .rec .cell .k{font:9px var(--mono);letter-spacing:.07em;color:#5b6578}
+  .rec .cell .v{font:11px var(--mono);color:var(--text)}
+  .rec .why{font-size:10px;line-height:1.5;color:var(--muted);margin:3px 0 0}
+
+  .ctbl{width:100%;border-collapse:collapse;font-size:11px}
+  .ctbl th{font:9px var(--mono);letter-spacing:.07em;color:#5b6578;text-align:left;padding:4px 6px;
+           border-bottom:1px solid var(--line);white-space:nowrap;text-transform:uppercase}
+  .ctbl th.r{text-align:right}
+  .ctbl td{padding:4px 6px;border-bottom:1px solid var(--line-soft);color:var(--muted);white-space:nowrap}
+  .ctbl td.n{font:11px var(--mono);color:var(--text);text-align:right;font-variant-numeric:tabular-nums}
+  .ctbl td.nd{font:11px var(--mono);color:#59637a;font-style:italic;text-align:right}
+  .ctbl td.st{font:9px var(--mono);letter-spacing:.05em}
+  .ctbl td.st.ok{color:var(--good)}
+  .ctbl td.st.warn{color:var(--warn)}
+  .ctbl td.st.skip{color:#5a6478}
+  .ctbl td.st.live{color:var(--accent2)}
+  .ctbl tr:last-child td{border-bottom:0}
+  .ctbl tbody tr:hover td{background:rgba(255,255,255,.035)}
+  .ctbl tr.pick td{background:rgba(95,139,255,.1)}
+  .ctbl tr.pick td:first-child{box-shadow:inset 2px 0 0 var(--accent)}
+  .ctbl tr.live td{background:rgba(34,211,238,.06)}
+  .ctbl tr.live td:first-child{box-shadow:inset 2px 0 0 var(--accent2)}
+
+  .staged{border:1px solid var(--line);border-radius:8px;background:#080b13;overflow:hidden}
+  .staged .hd{display:flex;align-items:center;gap:7px;height:26px;padding:0 9px;
+              background:var(--shell);border-bottom:1px solid var(--line-soft)}
+  .staged .hd .k{font:9px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:#5b6578}
+  .staged .hd .sp{flex:1}
+  .staged .hd .n{font:9px var(--mono);color:#8b95a6}
+  .srow{display:grid;grid-template-columns:118px 1fr auto;gap:9px;align-items:center;
+        padding:5px 9px;border-bottom:1px solid var(--line-soft)}
+  .srow:last-child{border-bottom:0}
+  .srow .k{font:9px var(--mono);letter-spacing:.04em;color:#6b7691;text-transform:uppercase}
+  .srow .d{font:11px var(--mono);color:var(--muted);line-height:1.5}
+  .srow .d b{color:var(--text);font-weight:400}
+  .srow .d .old{color:#5f6a7d;text-decoration:line-through}
+  .srow .d .arr{color:#4d566a;padding:0 3px}
+  .srow .rv{font-size:10px}
+  .srow.rev .d b{color:#8b95a6}
+  .srow.rev .rv{color:#4d566a}
+
+  /* preflight */
+  .pf-sum{padding:9px 24px;display:grid;gap:2px}
+  .pf-sum .a{font-size:12px;color:var(--text)}
+  .pf-sum .b{font:9px var(--mono);color:var(--faint);line-height:1.5;word-break:break-word}
+  .prows{display:grid}
+  .prow{display:grid;grid-template-columns:8px minmax(0,1fr) auto;gap:12px;align-items:center;
+        padding:7px 24px;min-height:54px;border-top:1px solid var(--line-soft)}
+  .prow .dot{margin-top:2px;align-self:start;width:8px;height:8px}
+  .prow .nm{font-size:12px;font-weight:600;color:var(--text)}
+  .prow .hd{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+  .prow .stt{font:9px var(--mono);letter-spacing:.08em}
+  .prow .stt.ok{color:var(--good)}
+  .prow .stt.warn{color:var(--warn)}
+  .prow .stt.bad{color:#ff8fa0}
+  .prow .det{font-size:10px;line-height:1.5;color:var(--muted);margin-top:1px}
+  .prow .det b{color:#d6dfef;font-weight:600}
+  .prow .todo{font-size:10px;line-height:1.45;color:#a9b8d6;margin-top:2px}
+  .prow .todo::before{content:"Do this · ";color:#5f6a7d;font:9px var(--mono);letter-spacing:.04em;text-transform:uppercase}
+  .prow .act{display:flex;gap:6px;align-items:center}
+  .pf-note{padding:6px 24px 9px;font-size:10px;line-height:1.5;color:var(--faint);
+           border-top:1px solid var(--line-soft)}
+  .pf-note b{color:#aab4c6;font-weight:600}
+
+  .insets{width:100%;max-width:900px;display:grid;grid-template-columns:1fr 1fr;gap:13px;align-items:start}
+  .inset{display:grid;gap:0}
+  .dlg.mini{width:auto}
+  .dlg.mini .dlgh{min-height:0;padding:8px 12px 8px 14px;align-items:center}
+  .dlg.mini .dlgt{font-size:13px}
+  .dlg.mini .dlgs{display:none}
+  .dlg.mini .dlgf{min-height:0;padding:7px 12px}
+  .dlg.mini .dlgf .txt{max-width:250px;font-size:9px}
+  .dlg.mini .pf-sum{padding:7px 14px}
+  .dlg.mini .pf-sum .a{font-size:11px}
+  .dlg.mini .prow{padding:5px 14px;min-height:0;gap:9px}
+  .dlg.mini .prow .nm{font-size:11px}
+  .dlg.mini .prow .det{font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dlg.mini .prow .stt{font-size:9px}
+  .dlg.mini .pf-note{display:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="phead">
+    <h1>First run · Setup · Pre-flight</h1>
+    <div class="ptags"><span class="chip info">polished</span><span class="chip">dialogs</span></div>
+  </div>
+  <p class="lede">
+    The three screens a new machine passes through: the consent screen for a classic profile, one measured sweep
+    that picks an encoder, and the checks that decide whether Start will work. Same tokens as the docks; the only
+    new decisions are how a first launch earns trust and how a measurement is reported without dressing it up.
+  </p>
+  <div class="tok">tokens · Theme.qml palette · radius 2 / 3 / 6 / 8 / 12 / 14 / 999 · type floor 9 px · dialogs 720 / 820 / 900 wide · measured 2026-12-04</div>
+
+  <!-- ============ 1 FIRST RUN ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">1</span><h2>First run</h2><span class="file">FirstRunDialog.qml · 900 × 700 in the shell</span></div>
+    <p class="stag">Not a wizard: one review page for the classic profile, a phase strip that tells the truth while the import
+      runs, and a second state for the engine that did not start.</p>
+
+    <div class="pair">
+      <div class="stage">
+        <div class="stack">
+
+          <!-- state A -->
+          <div class="stateblock">
+            <div class="statehd"><span class="tag">state · review (idle)</span><span class="rule"></span><span>nothing written yet</span></div>
+            <div class="dlg">
+              <div class="dlgh">
+                <div class="tt">
+                  <div class="dlgt">Migrate from the classic Ferrous Studio app</div>
+                  <div class="dlgs">One-time import of your egui profile. Nothing is changed until you press Import.</div>
+                </div>
+                <div class="ha"><span class="btn sm ghost">Close</span></div>
+              </div>
+
+              <div class="steps">
+                <span class="step on"><span class="m">1</span>Review</span><span class="conn"></span>
+                <span class="step"><span class="m">2</span>Converting</span><span class="conn"></span>
+                <span class="step"><span class="m">3</span>Settings</span><span class="conn"></span>
+                <span class="step"><span class="m">4</span>Scenes</span><span class="conn"></span>
+                <span class="step"><span class="m">5</span>Applied</span>
+                <span class="src">importState · idle</span>
+              </div>
+
+              <div class="dlgb">
+                <div class="welcome">
+                  <span class="kick">First launch · Qt shell</span>
+                  <h3>Your classic profile is still here.</h3>
+                  <p>
+                    A settings file and a scene collection were found. This screen copies what you choose into this
+                    profile through the engine — it does not move, delete or edit the classic files.
+                  </p>
+                </div>
+
+                <div class="facts">
+                  <div class="fact"><span class="fi">1</span><div><b>Read in place.</b> The classic app keeps its settings and scenes; this profile gets its own copy.</div></div>
+                  <div class="fact"><span class="fi">2</span><div><b>Two choices, both on.</b> Settings carries outputs and hotkeys; the scene collection carries scenes, sources and filters.</div></div>
+                  <div class="fact"><span class="fi">3</span><div><b>Nothing before Import.</b> Closing or skipping leaves every file exactly as it is.</div></div>
+                </div>
+
+                <div class="icards">
+                  <div class="icard on">
+                    <div class="top">
+                      <span class="chk on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                      <span class="nm">Settings</span><span class="role">ACTIVE · ok</span>
+                    </div>
+                    <div class="cnt">3 destination(s) · 12 hotkey(s) · 1 link(s)<br>2 recording preset(s) · 8 pad(s)</div>
+                    <div class="path" title="settings.json">…\Roaming\FerrousStudio\settings.json</div>
+                  </div>
+                  <div class="icard on">
+                    <div class="top">
+                      <span class="chk on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                      <span class="nm">Scene collection</span><span class="role">ACTIVE · ok</span>
+                    </div>
+                    <div class="cnt">4 scene(s) · 11 source(s)<br>2 video filter(s) · 3 audio filter(s)</div>
+                    <div class="path" title="scenes.json">…\Roaming\FerrousStudio\scenes.json</div>
+                  </div>
+                </div>
+
+                <div class="note">
+                  <b>Not carried over:</b> tab order inside a KDDW group, collapsed side bars, and custom docks. The body
+                  lists all 8 layout limits and every dropped field before you import.
+                </div>
+
+                <div class="skipnote">
+                  <span class="h">If you skip</span>
+                  <p>
+                    This profile starts with the default <b>Scene</b> and no destinations or hotkeys. The classic profile stays
+                    untouched, and your answer is remembered — this screen will not appear again on launch. You can reopen it
+                    from <b>View → Settings… → Migrate from the classic app…</b>
+                  </p>
+                </div>
+              </div>
+
+              <div class="dlgf">
+                <div class="txt">Nothing is changed until you press Import. Skip is remembered.</div>
+                <div class="acts">
+                  <span class="btn ghost">Skip for now</span>
+                  <span class="btn pri">Import</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- state B -->
+          <div class="stateblock">
+            <div class="statehd"><span class="tag">state · import failed — engine did not start</span><span class="rule"></span><span>nothing applied</span></div>
+            <div class="dlg">
+              <div class="dlgh">
+                <div class="tt">
+                  <div class="dlgt">Migrate from the classic Ferrous Studio app</div>
+                  <div class="dlgs">One-time import of your egui profile. Nothing is changed until you press Import.</div>
+                </div>
+                <div class="ha"><span class="btn sm ghost">Close</span></div>
+              </div>
+
+              <div class="steps">
+                <span class="step done"><span class="m"><svg class="i sm" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>Review</span><span class="conn"></span>
+                <span class="step bad"><span class="m">2</span>Converting</span><span class="conn"></span>
+                <span class="step"><span class="m">3</span>Settings</span><span class="conn"></span>
+                <span class="step"><span class="m">4</span>Scenes</span><span class="conn"></span>
+                <span class="step"><span class="m">5</span>Applied</span>
+                <span class="src">importState · failed</span>
+              </div>
+
+              <div class="dlgb">
+                <div class="errbox">
+                  <span class="h"><svg class="i sm" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4"/><circle cx="12" cy="17" r=".6"/></svg>Import failed</span>
+                  <div class="msg">The engine is not running.</div>
+                  <div class="det">engine: start failed · state: failed · not ready<br>DLL: D:\Ferrous Studio\ferrous_ffi.dll</div>
+                  <div class="row">
+                    <span class="btn sm">Re-scan</span>
+                    <span class="btn sm pri dis">Import</span>
+                    <span style="font-size:10px;color:#ffb3be">Import needs a running engine.</span>
+                  </div>
+                </div>
+
+                <div class="icards dim">
+                  <div class="icard on">
+                    <div class="top">
+                      <span class="chk on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                      <span class="nm">Settings</span><span class="role">ready</span>
+                    </div>
+                    <div class="cnt">3 destination(s) · 12 hotkey(s) · 1 link(s) · 2 preset(s)</div>
+                  </div>
+                  <div class="icard on">
+                    <div class="top">
+                      <span class="chk on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                      <span class="nm">Scene collection</span><span class="role">ready</span>
+                    </div>
+                    <div class="cnt">4 scene(s) · 11 source(s) · 2 video filter(s)</div>
+                  </div>
+                </div>
+
+                <div class="note">
+                  The read side worked — both files parsed. Only the write through the engine failed, so the answer is not
+                  saved and this screen returns on the next launch. The shell itself keeps running: the status bar reads
+                  <b>No engine</b> and the workspace stays usable.
+                </div>
+              </div>
+
+              <div class="dlgf">
+                <div class="txt warn">The engine did not accept the import. Re-scan after it starts, or skip and import later from Settings.</div>
+                <div class="acts">
+                  <span class="btn ghost">Skip for now</span>
+                  <span class="btn pri dis">Import</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>dialogs 720 px · 900 × 700 in the shell, same chrome</span><span style="color:#2a3141">|</span>
+          <span>no engine picker and no “continue without engine” button — see the rail</span><span style="color:#2a3141">|</span>
+          <span>long body scrolls: layout limits, dropped fields and unsupported sources below the fold</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">no wizard</span><span class="v">The QML has no steps. Import is one review page; the strip prints the five real <code>importState</code> phases, so a slow import has a position instead of a spinner.</span></div>
+          <div class="rl"><span class="k">two choices</span><span class="v">Settings and Scene collection are the only choices. Both default on; a file that did not parse disables its own checkbox and says “no settings file to import”.</span></div>
+          <div class="rl"><span class="k">skip</span><span class="v">Skip is an answer, not a dismissal. <code>skipNow()</code> records it permanently, and the only cost is a profile with the default Scene.</span></div>
+          <div class="rl"><span class="k">profile</span><span class="v">The active classic profile is shown with its role and parse state (<code>ACTIVE · ok</code>), never a picker: the crate already decided which one is active.</span></div>
+          <div class="rl"><span class="k">read only</span><span class="v">The classic files are read in place; only this Qt profile changes, and only after Import.</span></div>
+        </div>
+
+        <div class="rcard">
+          <h3>States</h3>
+          <div class="states">
+            <div class="st"><span class="dot good"></span>review · nothing written<span class="sp"></span><span class="m">idle</span></div>
+            <div class="st"><span class="dot good"></span>importing<span class="sp"></span><span class="m">converting → settings → collection</span></div>
+            <div class="st"><span class="dot good"></span>applied<span class="sp"></span><span class="m">answer saved</span></div>
+            <div class="st"><span class="dot bad"></span>failed · engine not running<span class="sp"></span><span class="m">not saved</span></div>
+            <div class="st"><span class="dot warn"></span>bridge missing<span class="sp"></span><span class="m">MIGRATION UNAVAILABLE</span></div>
+            <div class="st"><span class="dot none"></span>skipped<span class="sp"></span><span class="m">remembered</span></div>
+          </div>
+          <p class="rnote" style="margin-top:8px">
+            A failed import keeps its engine text verbatim and puts Retry next to it. The bridge-missing state lists the
+            paths it tried in the same red block.
+          </p>
+        </div>
+
+        <div class="rcard">
+          <h3>What is not invented</h3>
+          <p class="rnote" style="margin-bottom:6px">
+            There is no engine choice in this dialog and no “continue without engine” control in the shell: a failed
+            start is reported in the toolbar and status bar and is <b>never fatal</b> (<code>enginebridge.h</code>).
+            The honest path is Skip or Close, with the workspace already usable.
+          </p>
+          <p class="rnote">
+            <b>Re-scan</b> here is the status-bar Diagnostics action (<code>engineBridge.probe()</code>), surfaced in the
+            dialog because the fix belongs next to the error.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 SETUP ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">2</span><h2>Setup / auto-tune</h2><span class="file">SetupDialog.qml · 820 × 664 in the shell</span></div>
+    <p class="stag">One sweep on a worker thread. The phases are the engine's, the numbers carry units, and the recommendation
+      arrives as a staged diff rather than a silent rewrite.</p>
+
+    <div class="pair">
+      <div class="stage">
+        <div class="stack">
+
+          <!-- running -->
+          <div class="stateblock wide">
+            <div class="statehd"><span class="tag">state · sweep in progress</span><span class="rule"></span><span>candidate 3 of 5 · 41.8 s</span></div>
+            <div class="dlg wide">
+              <div class="dlgh">
+                <div class="tt">
+                  <div class="dlgt">Setup &amp; Benchmark</div>
+                  <div class="dlgs">Auto-tune this PC — pick an encoder your machine can sustain</div>
+                </div>
+                <div class="ha"><span class="btn sm ghost">Close</span></div>
+              </div>
+
+              <div class="sysline">
+                <span class="a">Renderer GPU · Direct3D 11</span>
+                <span class="b">Engine 1.1.6   |   Auto-tune 1.0.0   |   ferrous_autotune_ffi.dll</span>
+              </div>
+
+              <div class="setup">
+                <div class="sweepline">
+                  <span class="k">SWEEP</span>
+                  <span class="v">1920x1080  -  60 fps  -  3.0 s clip  -  1.3x headroom  -  90 s budget  -  CQP 20</span>
+                  <span class="btn sm ghost" style="margin-left:auto">Advanced</span>
+                </div>
+
+                <div class="runc">
+                  <span class="btn sm dis">Start sweep</span>
+                  <span class="btn sm" style="color:#ff9aa9;border-color:rgba(255,77,109,.45)">Cancel</span>
+                  <span style="font:10px var(--mono);color:#5d6779">sweep in progress</span>
+                  <span class="sp"></span>
+                  <span class="st">Cancel stops it after the step in flight</span>
+                </div>
+
+                <div class="plabel">
+                  <span class="phasechip"><span class="dot" style="width:5px;height:5px;background:#5f8bff"></span>ENCODING</span>
+                  <span class="txt">ENCODING 3/5 — QSV H.264 · CQ 20</span>
+                  <span class="el">41.8 s</span>
+                </div>
+
+                <div class="bar"><i style="width:40%"></i></div>
+                <div class="barcap"><span>candidates finished 2 / 5 · current 3</span><span>elapsed 41.8 s of a 90 s budget</span></div>
+
+                <div class="phases">
+                  <div class="phase done"><span class="n">PROBING</span><span class="s">1.4 s</span></div>
+                  <div class="phase done"><span class="n">PREPARING</span><span class="s">0.8 s</span></div>
+                  <div class="phase on"><span class="n">ENCODING</span><span class="s">3 / 5</span></div>
+                  <div class="phase pend"><span class="n">MEASURING</span><span class="s">—</span></div>
+                  <div class="phase pend"><span class="n">VERIFYING</span><span class="s">—</span></div>
+                </div>
+
+                <table class="ctbl">
+                  <thead><tr><th>encoder</th><th class="r">resolution</th><th class="r">fps</th><th class="r">bitrate</th><th class="r">quality</th><th>status</th></tr></thead>
+                  <tbody>
+                    <tr><td class="n" style="text-align:left">NVENC H.264 · p5</td><td class="n">1920x1080</td><td class="n">60</td><td class="n">11400 kbps</td><td class="n">PSNR 41.9 / 38.0</td><td class="st ok">ok</td></tr>
+                    <tr><td class="n" style="text-align:left">NVENC HEVC · p5</td><td class="n">1920x1080</td><td class="n">60</td><td class="n">9800 kbps</td><td class="n">PSNR 41.2 / 38.0</td><td class="st ok">ok</td></tr>
+                    <tr class="live"><td class="n" style="text-align:left">QSV H.264</td><td class="n">1920x1080</td><td class="n">60</td><td class="nd">no data yet</td><td class="nd">no data yet</td><td class="st live">running</td></tr>
+                  </tbody>
+                </table>
+                <div class="barcap"><span>rows appear as each candidate finishes; 2 remain queued</span><span>queued: x264 · veryfast, NVENC AV1 · p6</span></div>
+              </div>
+
+              <div class="dlgf">
+                <div class="txt">The sweep runs on its own thread; the UI stays responsive. Cancel stops it after the step in flight.</div>
+                <div class="acts">
+                  <span style="font:10px var(--mono);color:#525b6d">no result yet</span>
+                  <span class="btn pri dis">Apply</span>
+                  <span class="btn ghost dis">Discard</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- results -->
+          <div class="stateblock wide">
+            <div class="statehd"><span class="tag">state · results</span><span class="rule"></span><span>DONE · 61.0 s run</span></div>
+            <div class="dlg wide">
+              <div class="dlgh">
+                <div class="tt">
+                  <div class="dlgt">Setup &amp; Benchmark</div>
+                  <div class="dlgs">Auto-tune this PC — pick an encoder your machine can sustain</div>
+                </div>
+                <div class="ha"><span class="btn sm ghost">Close</span></div>
+              </div>
+
+              <div class="sysline">
+                <span class="a">Renderer GPU · Direct3D 11</span>
+                <span class="b">Engine 1.1.6   |   Auto-tune 1.0.0   |   ferrous_autotune_ffi.dll</span>
+              </div>
+
+              <div class="setup">
+                <div class="sweepline">
+                  <span class="k">SWEEP</span>
+                  <span class="v">1920x1080  -  60 fps  -  3.0 s clip  -  1.3x headroom  -  90 s budget  -  CQP 20</span>
+                  <span class="btn sm ghost" style="margin-left:auto">Advanced</span>
+                </div>
+
+                <div class="runc">
+                  <span class="btn sm pri">Start sweep</span>
+                  <span class="btn sm dis" style="color:#ff9aa9;border-color:rgba(255,77,109,.45)">Cancel</span>
+                  <span class="sp"></span>
+                  <span class="st">5 candidates · 1 skipped · 61.0 s</span>
+                </div>
+
+                <div class="rec">
+                  <div class="top">
+                    <span class="k">RECOMMENDATION</span>
+                    <span class="nm">NVENC HEVC (H.265)</span>
+                    <span class="chip acc">hevc_nvenc</span>
+                    <span class="sp"></span>
+                    <span class="chip good">meets target</span>
+                  </div>
+                  <div class="grid6">
+                    <div class="cell"><span class="k">RESOLUTION</span><span class="v">1920x1080</span></div>
+                    <div class="cell"><span class="k">FPS</span><span class="v">60 <span style="color:#6b7691">(59.6 real)</span></span></div>
+                    <div class="cell"><span class="k">BITRATE</span><span class="v">9800 kbps</span></div>
+                    <div class="cell"><span class="k">QUALITY</span><span class="v">PSNR 41.2 / 38.0</span></div>
+                    <div class="cell"><span class="k">SPEED</span><span class="v">1.18x</span></div>
+                    <div class="cell"><span class="k">HEADROOM</span><span class="v">1.32x</span></div>
+                  </div>
+                  <p class="why">
+                    3 of 5 candidates held 60 fps at 1080p with at least 1.3x headroom. HEVC matched the H.264 quality
+                    target at 14 % lower bitrate, and NVENC left the compositor inside its 16.7 ms deadline.
+                  </p>
+                </div>
+
+                <table class="ctbl">
+                  <thead><tr><th>encoder</th><th class="r">resolution</th><th class="r">fps</th><th class="r">bitrate</th><th class="r">quality</th><th>status</th></tr></thead>
+                  <tbody>
+                    <tr class="pick"><td class="n" style="text-align:left">NVENC HEVC · p5</td><td class="n">1920x1080</td><td class="n">60</td><td class="n">9800 kbps</td><td class="n">PSNR 41.2 / 38.0</td><td class="st ok">ok</td></tr>
+                    <tr><td class="n" style="text-align:left">NVENC H.264 · p5</td><td class="n">1920x1080</td><td class="n">60</td><td class="n">11400 kbps</td><td class="n">PSNR 41.9 / 38.0</td><td class="st ok">ok</td></tr>
+                    <tr><td class="n" style="text-align:left">x264 · veryfast</td><td class="n">1920x1080</td><td class="n">60</td><td class="n">8600 kbps</td><td class="n">PSNR 41.4 / 38.0</td><td class="st ok">ok</td></tr>
+                    <tr><td class="n" style="text-align:left">QSV H.264</td><td class="n">1920x1080</td><td class="n">60</td><td class="n">12200 kbps</td><td class="n">PSNR 40.1 / 38.0</td><td class="st warn">no fit</td></tr>
+                    <tr><td class="n" style="text-align:left">NVENC AV1 · p6</td><td class="n">1920x1080</td><td class="n">60</td><td class="nd">no data</td><td class="nd">no data</td><td class="st skip">skipped · driver</td></tr>
+                  </tbody>
+                </table>
+
+                <div class="staged">
+                  <div class="hd"><span class="k">Staged changes</span><span class="chip acc">4</span><span class="sp"></span><span class="n">same control as Settings</span></div>
+                  <div class="srow">
+                    <span class="k">Video encoder</span>
+                    <span class="d"><span class="old">NVENC H.264 · p5</span><span class="arr">→</span><b>NVENC HEVC · p5</b></span>
+                    <span class="btn sm ghost rv">Revert</span>
+                  </div>
+                  <div class="srow">
+                    <span class="k">Rate control</span>
+                    <span class="d"><span class="old">CBR</span><span class="arr">→</span><b>CQP</b></span>
+                    <span class="btn sm ghost rv">Revert</span>
+                  </div>
+                  <div class="srow">
+                    <span class="k">Quality</span>
+                    <span class="d"><span class="old">CQ 18</span><span class="arr">→</span><b>CQ 20</b></span>
+                    <span class="btn sm ghost rv">Revert</span>
+                  </div>
+                  <div class="srow">
+                    <span class="k">Bitrate</span>
+                    <span class="d"><span class="old">6000 kbps</span><span class="arr">→</span><b>9800 kbps</b></span>
+                    <span class="btn sm ghost rv">Revert</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="dlgf">
+                <div class="txt">Recommendations are measured on this machine — nothing is applied until you press Apply.</div>
+                <div class="acts">
+                  <span class="btn pri">Apply 4 changes</span>
+                  <span class="btn ghost">Discard</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>dialog 820 px</span><span style="color:#2a3141">|</span>
+          <span>the bar counts candidates, not seconds</span><span style="color:#2a3141">|</span>
+          <span>a skipped candidate says “no data”, never “0”</span><span style="color:#2a3141">|</span>
+          <span>staged diff reused from Settings; Apply sends one settings document</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">phases</span><span class="v">PROBING · PREPARING · ENCODING · MEASURING · VERIFYING, straight from the bridge. ENCODING and MEASURING are determinate (<code>phaseDone / phaseTotal</code>); PROBING, PREPARING and VERIFYING report <code>-1</code>.</span></div>
+          <div class="rl"><span class="k">bar</span><span class="v">2 / 5 is candidates finished, current 3, printed beside the bar. No time estimate and no invented percentage.</span></div>
+          <div class="rl"><span class="k">units</span><span class="v">bitrate in kbps, quality as PSNR value vs target, speed and headroom as ×. The table never mixes a configured 60 fps with the measured 59.6.</span></div>
+          <div class="rl"><span class="k">no data</span><span class="v">A skipped or unmeasurable candidate keeps its row and prints <code>no data</code>; its reason lives in NOTES, not in a fake zero.</span></div>
+          <div class="rl"><span class="k">staged</span><span class="v">Apply is one document. Each staged row reverts itself and the footer count follows, exactly like Settings.</span></div>
+          <div class="rl"><span class="k">disabled</span><span class="v">Apply is disabled until a result exists; during a run the reason is the running sweep, not a grey button with no text.</span></div>
+        </div>
+
+        <div class="rcard">
+          <h3>States</h3>
+          <div class="states">
+            <div class="st"><span class="dot none"></span>no sweep yet<span class="sp"></span><span class="m">Apply off</span></div>
+            <div class="st"><span class="dot good"></span>ENCODING 3 / 5<span class="sp"></span><span class="m">41.8 s</span></div>
+            <div class="st"><span class="dot good"></span>DONE · recommendation<span class="sp"></span><span class="m">61.0 s</span></div>
+            <div class="st"><span class="dot warn"></span>CANCELLED<span class="sp"></span><span class="m">after step in flight</span></div>
+            <div class="st"><span class="dot bad"></span>FAILED<span class="sp"></span><span class="m">engine text + errorText</span></div>
+          </div>
+          <p class="rnote" style="margin-top:8px">
+            A missing DLL is not a zero result: the dialog says <b>Auto-tune is disabled — nothing was measured</b> and
+            prints the library paths it tried.
+          </p>
+        </div>
+
+        <div class="rcard">
+          <h3>Numbers</h3>
+          <div class="rl"><span class="k">plausible</span><span class="v">At 1080p60, HEVC near CQ 20 lands around 9–10 Mb/s, H.264 around 11–12 Mb/s, x264 larger and slower. These are illustrative measurements, not placeholders for a value the bridge cannot produce.</span></div>
+          <div class="rl"><span class="k">speed</span><span class="v"><code>speed_x</code> is encode wall time against clip length; <code>headroom</code> is achieved against required. Both are ratios, so both print with an ×.</span></div>
+          <div class="rl"><span class="k">re-run</span><span class="v">A second sweep replaces the result set; the staged diff is discarded first so an old recommendation cannot be applied to a new machine state.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 PRE-FLIGHT ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">3</span><h2>Pre-flight</h2><span class="file">PreflightDialog.qml · 900 × 620 in the shell</span></div>
+    <p class="stag">Five checks that decide whether Start works. A failing row carries the engine's own detail and exactly one
+      safe action; the healthy and in-flight states sit underneath at the same scale.</p>
+
+    <div class="pair">
+      <div class="stage">
+        <div class="stack">
+
+          <div class="stateblock full">
+            <div class="statehd"><span class="tag">state · blocked</span><span class="rule"></span><span>2 ok · 1 warning · 2 failed · 812 ms</span></div>
+            <div class="dlg full">
+              <div class="dlgh">
+                <div class="tt">
+                  <div class="dlgt">Pre-flight checks</div>
+                  <div class="dlgs">FFmpeg, encoders, ingest reachability, recording folder and the OBS plugin host</div>
+                </div>
+                <div class="ha">
+                  <span class="chip bad"><span class="dot bad" style="width:5px;height:5px"></span>BLOCKED</span>
+                  <span class="btn sm ghost">Close</span>
+                </div>
+              </div>
+
+              <div class="pf-sum">
+                <span class="a">2 ok  -  1 warning(s)  -  2 failed  -  812 ms</span>
+                <span class="b">ffmpeg: C:\Program Files\Ferrous Studio\ffmpeg.exe  -  folder: D:\Recordings  -  server: rtmp://ingest.example/live  -  1920x1080@60  -  9800 kbps</span>
+              </div>
+
+              <div class="prows">
+                <div class="prow">
+                  <span class="dot bad"></span>
+                  <div>
+                    <div class="hd"><span class="nm">FFmpeg</span><span class="stt bad">FAIL</span></div>
+                    <div class="det">ffmpeg not found at <b>C:\Program Files\Ferrous Studio\ffmpeg.exe</b> and not on PATH.</div>
+                    <div class="todo">Set ffmpeg_path in Settings → Advanced, or put ffmpeg.exe next to the app.</div>
+                  </div>
+                  <div class="act"><span class="btn sm">Open Settings</span></div>
+                </div>
+
+                <div class="prow">
+                  <span class="dot warn"></span>
+                  <div>
+                    <div class="hd"><span class="nm">Video and audio encoders</span><span class="stt warn">WARN</span></div>
+                    <div class="det">NVENC HEVC unavailable on driver 566.03; H.264 p5 available. AV1 not offered by this build.</div>
+                    <div class="todo">Update the NVIDIA driver, or accept H.264 (the sweep measured it).</div>
+                  </div>
+                  <div class="act"><span class="btn sm">Open Settings</span></div>
+                </div>
+
+                <div class="prow">
+                  <span class="dot bad"></span>
+                  <div>
+                    <div class="hd"><span class="nm">Streaming server</span><span class="stt bad">FAIL</span></div>
+                    <div class="det">Could not resolve <b>ingest.example</b> — DNS 11001 (host not found).</div>
+                    <div class="todo">Check the server URL and key in Settings → Stream; the key is not shown back.</div>
+                  </div>
+                  <div class="act"><span class="btn sm">Open Settings</span></div>
+                </div>
+
+                <div class="prow">
+                  <span class="dot good"></span>
+                  <div>
+                    <div class="hd"><span class="nm">Recording folder</span><span class="stt ok">OK</span></div>
+                    <div class="det">D:\Recordings · 412 GB free · writable · MKV</div>
+                  </div>
+                  <div class="act"><span class="btn sm ghost">Open folder</span></div>
+                </div>
+
+                <div class="prow">
+                  <span class="dot good"></span>
+                  <div>
+                    <div class="hd"><span class="nm">OBS plugin host</span><span class="stt ok">OK</span></div>
+                    <div class="det">OBS 31.1.2 host loaded · 14 source types · plugin API 3</div>
+                  </div>
+                  <div class="act"></div>
+                </div>
+              </div>
+
+              <div class="pf-note">
+                The run only reads. Fix buttons open Settings, focus a field, or show the folder; the one write the service
+                does is creating a missing recording folder.
+              </div>
+
+              <div class="dlgf">
+                <div class="txt warn">Recording and streaming are refused until the failed checks pass. Start shows the same text in the dock banner.</div>
+                <div class="acts">
+                  <span class="btn pri">Re-run</span>
+                  <span class="btn">Close</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="insets">
+            <div class="inset">
+              <div class="statehd"><span class="tag">inset · all green</span><span class="rule"></span></div>
+              <div class="dlg mini">
+                <div class="dlgh">
+                  <div class="tt"><div class="dlgt">Pre-flight checks</div></div>
+                  <div class="ha"><span class="chip good">READY</span></div>
+                </div>
+                <div class="pf-sum"><span class="a">5 ok  -  0 warning(s)  -  0 failed  -  640 ms</span></div>
+                <div class="prows">
+                  <div class="prow"><span class="dot good"></span><div><div class="hd"><span class="nm">FFmpeg</span><span class="stt ok">OK</span></div><div class="det">ffmpeg 7.1 · C:\Program Files\Ferrous Studio\ffmpeg.exe</div></div><div class="act"></div></div>
+                  <div class="prow"><span class="dot good"></span><div><div class="hd"><span class="nm">Video and audio encoders</span><span class="stt ok">OK</span></div><div class="det">NVENC HEVC + AAC · same LUID as the compositor</div></div><div class="act"></div></div>
+                  <div class="prow"><span class="dot good"></span><div><div class="hd"><span class="nm">Streaming server</span><span class="stt ok">OK</span></div><div class="det">rtmp://ingest.example/live · reachable · 42 ms</div></div><div class="act"><span class="btn sm ghost">Open Settings</span></div></div>
+                  <div class="prow"><span class="dot good"></span><div><div class="hd"><span class="nm">Recording folder</span><span class="stt ok">OK</span></div><div class="det">D:\Recordings · 412 GB free</div></div><div class="act"><span class="btn sm ghost">Open folder</span></div></div>
+                  <div class="prow"><span class="dot good"></span><div><div class="hd"><span class="nm">OBS plugin host</span><span class="stt ok">OK</span></div><div class="det">OBS 31.1.2 · 14 source types</div></div><div class="act"></div></div>
+                </div>
+                <div class="dlgf">
+                  <div class="txt">All five checks read once, no writes.</div>
+                  <div class="acts"><span class="btn sm pri">Re-run</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="inset">
+              <div class="statehd"><span class="tag">inset · checking</span><span class="rule"></span></div>
+              <div class="dlg mini">
+                <div class="dlgh">
+                  <div class="tt"><div class="dlgt">Pre-flight checks</div></div>
+                  <div class="ha"><span class="chip info">CHECKING</span></div>
+                </div>
+                <div class="pf-sum"><span class="a">Running 5 checks…</span></div>
+                <div class="prows">
+                  <div class="prow"><span class="dot good"></span><div><div class="hd"><span class="nm">FFmpeg</span><span class="stt ok">OK</span></div><div class="det">ffmpeg 7.1 · resolved</div></div><div class="act"></div></div>
+                  <div class="prow"><span class="dot good"></span><div><div class="hd"><span class="nm">Video and audio encoders</span><span class="stt ok">OK</span></div><div class="det">NVENC HEVC · same LUID</div></div><div class="act"></div></div>
+                  <div class="prow"><span class="dot none"></span><div><div class="hd"><span class="nm">Streaming server</span><span class="stt" style="color:#6b7691">PENDING</span></div><div class="det">resolving ingest.example…</div></div><div class="act"></div></div>
+                  <div class="prow"><span class="dot none"></span><div><div class="hd"><span class="nm">Recording folder</span><span class="stt" style="color:#6b7691">PENDING</span></div><div class="det">waiting</div></div><div class="act"></div></div>
+                  <div class="prow"><span class="dot none"></span><div><div class="hd"><span class="nm">OBS plugin host</span><span class="stt" style="color:#6b7691">PENDING</span></div><div class="det">waiting</div></div><div class="act"></div></div>
+                </div>
+                <div class="dlgf">
+                  <div class="txt">Re-run is the only primary; it reads “Checking…” and is disabled while the run is in flight.</div>
+                  <div class="acts"><span class="btn sm pri dis">Checking…</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>dialog 900 px · insets 444 px each</span><span style="color:#2a3141">|</span>
+          <span>verdict is a pill, not a colour on the title</span><span style="color:#2a3141">|</span>
+          <span>row order is the crate's: ffmpeg, encoders, ingest, disk, OBS host</span><span style="color:#2a3141">|</span>
+          <span>one action per failing row, none on a passing one</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">five rows</span><span class="v">The labels are the bridge's: FFmpeg · Video and audio encoders · Streaming server · Recording folder · OBS plugin host.</span></div>
+          <div class="rl"><span class="k">one action</span><span class="v">A warn or fail row shows the crate's own fix string (falling back to “Open Settings”). Disk also offers “Open folder”; a passing row stays quiet.</span></div>
+          <div class="rl"><span class="k">verdict</span><span class="v"><code>ok → READY</code>, <code>warn → READY WITH WARNINGS</code>, <code>fail → BLOCKED</code>, <code>cancelled → CANCELLED</code>, else NOT RUN.</span></div>
+          <div class="rl"><span class="k">gate</span><span class="v">The dock's Start refuses with the same <code>mediaProblem</code> text and links here; the dialog is not a second opinion.</span></div>
+          <div class="rl"><span class="k">disabled</span><span class="v">Re-run is never disabled by a bad verdict — that would remove the fix loop. It is disabled only while a run is in flight, and then its label says “Checking…”.</span></div>
+          <div class="rl"><span class="k">read only</span><span class="v">The only write the service performs is creating a missing recording folder, stated at the bottom.</span></div>
+        </div>
+
+        <div class="rcard">
+          <h3>States</h3>
+          <div class="states">
+            <div class="st"><span class="dot good"></span>READY<span class="sp"></span><span class="m">5 ok</span></div>
+            <div class="st"><span class="dot warn"></span>READY WITH WARNINGS<span class="sp"></span><span class="m">warn ≥ 1</span></div>
+            <div class="st"><span class="dot bad"></span>BLOCKED<span class="sp"></span><span class="m">any fail</span></div>
+            <div class="st"><span class="dot info" style="background:#22d3ee"></span>CHECKING<span class="sp"></span><span class="m">rows hold place</span></div>
+            <div class="st"><span class="dot none"></span>CANCELLED<span class="sp"></span><span class="m">keep result</span></div>
+          </div>
+          <p class="rnote" style="margin-top:8px">
+            The summary counts are <code>summary.ok / warn / fail</code>; a pending row is not counted until it resolves.
+          </p>
+        </div>
+
+        <div class="rcard">
+          <h3>Copy</h3>
+          <p class="rnote" style="margin-bottom:6px">
+            The detail line is the engine's, not a rewrite. Where it names a path or a host, the row bolds it; where the
+            crate found no message, the row says what it checked instead of inventing a cause.
+          </p>
+          <p class="rnote">
+            <b>812 ms</b> is the measured run time from <code>elapsedMs</code>, printed in both the summary and the footer.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+</body>
+</html>

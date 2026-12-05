@@ -1,0 +1,1136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — Diagnostics, OBS import, Scene transition</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d; --raise2:#151a26;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.14);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d; --bad-ink:#ff8fa0;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1440px;margin:0 auto;padding:24px 18px 64px}
+
+  /* page chrome */
+  .phead{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:4px}
+  h1{font-size:20px;font-weight:600;margin:0;letter-spacing:-.01em}
+  .ptags{display:flex;gap:6px;margin-left:auto;align-items:center}
+  .lede{color:#7f8a9c;font-size:12px;line-height:1.6;max-width:880px;margin:6px 0 0}
+  .tok{font:9px var(--mono);color:#59637a;letter-spacing:.04em;margin-top:8px}
+
+  .sec{margin-top:30px;border-top:1px solid var(--line-soft);padding-top:18px}
+  .sh{display:flex;align-items:center;gap:9px;margin-bottom:2px}
+  .num{width:20px;height:20px;border-radius:6px;background:var(--raise);border:1px solid var(--line);
+       display:grid;place-items:center;font:600 10px var(--mono);color:var(--muted);flex:none}
+  .sh h2{font-size:14px;font-weight:600;margin:0}
+  .sh .file{font:9px var(--mono);color:#4d566a;margin-left:auto}
+  .stag{font-size:11px;color:#6d7787;margin:0 0 12px 29px}
+
+  .pair{display:grid;grid-template-columns:minmax(0,1fr) 318px;gap:16px;align-items:start}
+  .stage{background:#05060c;border:1px solid #12172a;border-radius:14px;padding:13px;
+         background-image:radial-gradient(120% 80% at 20% 0%,rgba(95,139,255,.045),transparent 60%);
+         display:flex;flex-wrap:wrap;gap:13px;align-items:flex-start}
+  .stage.solo{display:block}
+  .stage.solo > * + *{margin-top:13px}
+  .stagecap{flex:0 0 100%;display:flex;gap:6px;align-items:center;flex-wrap:wrap;
+            font:9px var(--mono);color:#556079;letter-spacing:.05em}
+  .stagecap .b{color:#2a3141}
+
+  /* atoms */
+  .chip{font:600 9px var(--mono);letter-spacing:.04em;padding:3px 7px;border-radius:999px;
+        border:1px solid var(--line);color:var(--muted);white-space:nowrap;display:inline-flex;
+        align-items:center;gap:4px}
+  .chip.good{color:var(--good);border-color:rgba(55,224,160,.42);background:rgba(55,224,160,.1)}
+  .chip.warn{color:var(--warn);border-color:rgba(255,192,77,.42);background:rgba(255,192,77,.09)}
+  .chip.bad{color:var(--bad-ink);border-color:rgba(255,143,160,.45);background:rgba(255,143,160,.1)}
+  .chip.info{color:var(--accent2);border-color:rgba(34,211,238,.4);background:rgba(34,211,238,.09)}
+  .chip.acc{color:#b9caff;border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .chip.ghost{background:transparent}
+  .chip.tiny{padding:1px 5px;font-size:9px}
+
+  .btn{height:26px;padding:0 9px;border-radius:6px;display:inline-flex;align-items:center;gap:5px;
+       font-size:11px;background:var(--raise);border:1px solid var(--line);color:var(--text);white-space:nowrap}
+  .btn.sm{height:22px;padding:0 7px;font-size:10px}
+  .btn.md{height:28px;padding:0 11px;font-size:12px}
+  .btn.ghost{background:transparent;color:var(--muted)}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650}
+  .btn.off{opacity:.4}
+  .btn.danger{color:var(--bad-ink)}
+
+  .i{width:12px;height:12px;flex:none;stroke:currentColor;fill:none;stroke-width:1.6;
+     stroke-linecap:round;stroke-linejoin:round}
+  .i.sm{width:10px;height:10px}
+  .i.lg{width:18px;height:18px}
+  .i.xl{width:22px;height:22px}
+  .dot{width:6px;height:6px;border-radius:999px;flex:none}
+  .dot.good{background:var(--good);box-shadow:0 0 7px rgba(55,224,160,.85)}
+  .dot.warn{background:var(--warn);box-shadow:0 0 7px rgba(255,192,77,.8)}
+  .dot.bad{background:var(--live);box-shadow:0 0 7px rgba(255,77,109,.85)}
+  .dot.none{background:#333b4a}
+  .dot.info{background:var(--accent2);box-shadow:0 0 6px rgba(34,211,238,.8)}
+  .lbl{font:9px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:#6b7691}
+  .lnk{font-size:10px;color:#9db4ff;border-bottom:1px solid rgba(95,139,255,.35);white-space:nowrap}
+  .mono{font-family:var(--mono)}
+  .dim{color:#5d6779}
+  .dim2{color:#4e586a}
+  .sp{flex:1;min-width:1px}
+  .elide{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .hline{height:1px;background:var(--line-soft)}
+
+  /* dialog frame (FerrousDialog: 56 header, 56 footer, radius 12) */
+  .dlg{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;
+       box-shadow:0 30px 60px -40px #000;display:flex;flex-direction:column;flex:none}
+  .dhead{height:56px;flex:none;padding:0 14px 0 24px;display:flex;align-items:center;gap:10px;
+         border-bottom:1px solid var(--line-soft)}
+  .dhtxt{flex:1;min-width:0}
+  .dtitle{font-size:16px;font-weight:600;letter-spacing:-.01em;line-height:20px}
+  .dsub{font-size:11px;color:var(--muted);line-height:16px;margin-top:1px;
+        overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .dbody{flex:1;min-height:0;padding:12px 16px;display:flex;flex-direction:column;gap:8px}
+  .dfoot{height:56px;flex:none;border-top:1px solid var(--line-soft);padding:0 14px 0 24px;
+         display:flex;align-items:center;gap:8px}
+  .dfoot .ft{flex:1;min-width:0;font-size:10px;line-height:1.4;color:var(--faint)}
+
+  /* keys: state, never an iOS switch */
+  .key{width:16px;height:16px;border-radius:3px;border:1px solid #2a3446;background:#05070d;
+       display:grid;place-items:center;flex:none;color:transparent}
+  .key .i{width:9px;height:9px;stroke-width:1.8}
+  .key.on{color:#d5e2ff;background:rgba(95,139,255,.22);border-color:rgba(95,139,255,.68)}
+  .key.mixed{color:#a9c0ff;background:rgba(95,139,255,.12);border-color:rgba(95,139,255,.42)}
+  .key.off{opacity:.4}
+
+  /* segmented control */
+  .seg{display:flex;background:#05070d;border:1px solid var(--line);border-radius:6px;padding:2px;gap:2px;flex:none}
+  .seg span{display:inline-flex;align-items:center;justify-content:center;gap:4px;
+            padding:2px 8px;border-radius:3px;font-size:10px;color:#7f8ea8;white-space:nowrap}
+  .seg span.on{background:var(--raise2);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.5)}
+  .seg.tight span{padding:2px 7px;font-size:9px}
+
+  /* ================= 1 diagnostics ================= */
+  .dlg.diag{width:760px;height:560px}
+
+  .env{border:1px solid var(--line);border-radius:8px;background:#0b0e18;padding:8px 10px 9px;
+       display:grid;gap:5px;flex:none}
+  .envhead{height:12px;display:flex;align-items:center;gap:6px}
+  .enveng{display:flex;align-items:center;gap:7px;height:20px;min-width:0;font-size:11px;color:#c9d3e4}
+  .enveng .etxt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .enveng b{color:var(--text);font-weight:600}
+  .enveng .meta{font:9px var(--mono);color:#5d6779;white-space:nowrap}
+  .envgrid{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px}
+  .ecell{display:grid;gap:0;min-width:0;height:22px}
+  .ecell .k{font:9px var(--mono);line-height:10px;letter-spacing:.1em;color:#4e586a}
+  .ecell .v{font:11px var(--mono);color:#c9d3e4;line-height:12px;
+            overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+  .logblock{flex:1;min-height:0;display:flex;flex-direction:column;border:1px solid var(--line);
+            border-radius:8px;background:#06080e;overflow:hidden}
+  .loghead{height:26px;flex:none;display:flex;align-items:center;gap:7px;padding:0 6px 0 9px;
+           border-bottom:1px solid var(--line-soft);background:#090c15}
+  .loghead .lgt{font-size:11px;font-weight:650}
+  .loghead .lgf{font:9px var(--mono);color:#6b7691}
+  .loghead .lgc{font:9px var(--mono);color:#4e586a}
+  .loglist{flex:1;min-height:0;position:relative;overflow:hidden}
+  .lcols{display:grid;grid-template-columns:48px 42px 104px 1fr;gap:8px;height:16px;align-items:center;
+         padding:0 14px 0 10px;font:9px var(--mono);letter-spacing:.08em;color:#4e586a;
+         border-bottom:1px solid var(--line-soft);background:#05070d}
+  .lrow{display:grid;grid-template-columns:48px 42px 104px 1fr;gap:8px;height:22px;align-items:center;
+        padding:0 14px 0 10px;font:11px var(--mono);white-space:nowrap;line-height:22px}
+  .lrow .t{color:#5d6779}
+  .lrow .lv{letter-spacing:.02em;font-weight:600}
+  .lrow .lv.info{color:#7f8ea8}
+  .lrow .lv.warn{color:var(--warn)}
+  .lrow .lv.err{color:var(--bad-ink)}
+  .lrow .lv.dbg{color:#4e586a}
+  .lrow .tg{color:#6b7691;overflow:hidden;text-overflow:ellipsis}
+  .lrow .m{color:#c3cde0;overflow:hidden;text-overflow:ellipsis}
+  .lrow.warn .m{color:#e8d5ad}
+  .lrow.err{box-shadow:inset 2px 0 0 var(--bad-ink)}
+  .lrow.err .m{color:#ffd7dd}
+  .lrow.dbg .m{color:#7f8ea8}
+  .lscroll{position:absolute;right:3px;top:34%;height:36%;width:4px;border-radius:2px;background:#2a3446}
+
+  .ev{border:1px solid var(--line);border-radius:8px;background:#0b0e18;padding:8px 10px;
+      display:grid;gap:6px;flex:none}
+  .evhead{height:14px;display:flex;align-items:center;gap:7px}
+  .evhead .note{font-size:9px;color:#5d6779}
+  .evgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+  .evrow{display:flex;align-items:center;gap:6px;height:30px;min-width:0}
+  .evrow .evtxt{display:grid;gap:1px;min-width:0}
+  .evrow .nm{font:10px var(--mono);color:var(--text);letter-spacing:.02em;
+             overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .evrow .evs{font-size:9px;color:var(--faint);white-space:nowrap}
+  .evrow .evs.set{color:var(--accent2)}
+
+  .insets{width:269px;display:grid;gap:13px;align-content:start}
+  .dlg.mini{width:269px}
+  .mhead{height:30px;flex:none;display:flex;align-items:center;gap:6px;padding:0 9px;
+         background:var(--shell);border-bottom:1px solid var(--line);font-size:11px;font-weight:650}
+  .mbody{padding:10px;display:grid;gap:8px}
+  .mfoot{height:28px;flex:none;display:flex;align-items:center;gap:6px;padding:0 9px;
+         border-top:1px solid var(--line-soft);font:9px var(--mono);color:#4e586a}
+  .empty{display:grid;justify-items:center;gap:6px;padding:14px 10px;border:1px dashed var(--line);
+         border-radius:8px;text-align:center;color:#5d6779}
+  .empty .t{font-size:12px;font-weight:650;color:var(--text)}
+  .empty .d{font-size:10px;line-height:1.5;color:#6d7787;max-width:200px}
+  .mini .stline{display:flex;align-items:center;gap:6px;height:22px;font-size:11px;color:#c9d3e4}
+  .mini .mnote{font-size:10px;line-height:1.5;color:#7e8899;margin:0}
+  .mini .mnote .mono{font-size:9px;color:#9fb2d8}
+  .kvmini{display:grid;gap:6px;border-top:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft);
+          padding:7px 0}
+  .kvmini .r{display:flex;align-items:center;gap:8px;font-size:10px}
+  .kvmini .r .k{font:9px var(--mono);letter-spacing:.08em;color:#4e586a;width:56px;flex:none}
+  .kvmini .r .v{font:10px var(--mono);color:#c9d3e4}
+
+  /* ================= 2 OBS import ================= */
+  .dlg.obs{width:100%;height:640px}
+  .detect{height:48px;flex:none;display:flex;align-items:center;gap:9px;padding:0 16px;
+          background:var(--shell);border-bottom:1px solid var(--line-soft)}
+  .detect .dt{font-size:11px;color:var(--text);line-height:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .detect .dn{font-size:9px;color:var(--faint);line-height:12px;margin-top:1px;
+              overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .obsbody{flex:1;min-height:0;display:flex}
+  .obstree{width:300px;flex:none;padding:10px 8px 10px 12px;display:flex;flex-direction:column;min-height:0}
+  .obsdiv{width:1px;flex:none;background:var(--line-soft)}
+  .obsreview{flex:1;min-width:0;padding:10px 14px;display:flex;flex-direction:column;gap:8px}
+  .paneh{height:24px;display:flex;align-items:center;gap:7px;flex:none}
+  .paneh .dim2{font-size:9px}
+
+  .tree{display:grid;gap:0}
+  .trow{display:flex;align-items:center;gap:6px;height:24px;padding:0 5px;border-radius:6px;
+        font-size:11px;border-left:2px solid transparent}
+  .trow:hover{background:rgba(255,255,255,.04)}
+  .trow .tn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .trow .tm{font:9px var(--mono);color:#5d6779;white-space:nowrap}
+  .trow .tm.good{color:#5dbd96}
+  .trow .tm.warn{color:var(--warn)}
+  .trow.root{background:#0b0e18;border:1px solid var(--line);border-radius:6px;height:26px}
+  .trow.d1{padding-left:19px}
+  .trow.d2{padding-left:38px}
+  .trow.off .tn{color:#5d6779}
+  .trow .key{width:14px;height:14px;border-radius:3px}
+  .trow .key .i{width:8px;height:8px}
+  .treehint{font-size:9px;line-height:1.5;color:#6b7691;margin:6px 1px 0}
+  .profile{margin-top:auto;border-top:1px solid var(--line-soft);padding-top:8px;display:grid;gap:5px}
+  .profile .prow{display:flex;align-items:center;gap:6px}
+  .profile .pname{font:10px var(--mono);color:#c9d3e4;flex:1;min-width:0;
+                  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .profile .pnote{font-size:10px;line-height:1.45;color:#6b7691;margin:0}
+
+  .reviewsum{border:1px solid var(--line);border-radius:8px;background:#0b0e18;padding:7px 9px;
+             display:grid;gap:6px;flex:none}
+  .rs1{font-size:11px;color:#c9d3e4;line-height:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rs1 b{color:var(--text);font-size:12px;font-weight:600}
+  .chips{display:flex;flex-wrap:wrap;gap:4px}
+
+  .crow{display:flex;align-items:center;gap:10px;height:56px;border-top:1px solid var(--line-soft)}
+  .ci{width:176px;flex:none;min-width:0}
+  .cn{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text);
+      overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .kindt{font:9px var(--mono);letter-spacing:.08em;color:#5d6779;flex:none}
+  .cm{font-size:9px;color:#6b7691;margin-top:2px;
+      overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cc{flex:1;min-width:0;display:grid;gap:3px}
+  .csegline{display:flex;align-items:center;gap:8px}
+  .cnote{font-size:10px;color:#6b7691;line-height:1.35;
+         overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cnote.choose{color:#e0c78f}
+  .renamef{display:flex;align-items:center;gap:6px}
+  .renamef .rk{font:9px var(--mono);color:#4e586a;flex:none}
+  .renamef .fin{flex:1;min-width:0;max-width:340px;height:20px;display:flex;align-items:center;padding:0 6px;
+                font:10px var(--mono);color:#e5edff;background:#05070d;border-radius:3px;
+                border:1px solid rgba(95,139,255,.5);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .renamef .ok{font:9px var(--mono);color:#7f8ea8;flex:none}
+
+  .urow{display:flex;align-items:flex-start;gap:9px;padding:6px 0;border-top:1px solid var(--line-soft)}
+  .urow .ui{width:110px;flex:none;min-width:0}
+  .urow .un{font-size:11px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .urow .uk{font:9px var(--mono);color:#6b7691;margin-top:1px}
+  .urow .ur{flex:1;font-size:10px;line-height:1.45;color:#c9a86a}
+  .obsnote{font-size:10px;line-height:1.5;color:#6b7691;margin-top:auto;padding-top:6px;
+           border-top:1px solid var(--line-soft)}
+  .obsnote b{color:#c9d3e4;font-weight:600}
+
+  .row2{display:flex;gap:13px;align-items:flex-start}
+  .dlg.report{width:700px}
+  .rsum{border:1px solid var(--line);border-radius:8px;background:#0b0e18;padding:7px 9px;
+        display:grid;gap:6px;flex:none}
+  .rlist{display:grid}
+  .rrow{display:grid;grid-template-columns:146px 104px 78px 1fr;gap:8px;align-items:center;
+        height:22px;padding:0 4px;border-top:1px solid var(--line-soft);font-size:10px}
+  .rrow .ri{color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rrow .rk2{font:9px var(--mono);color:#6b7691;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rrow .rn{font-size:10px;color:#6b7691;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .res{display:inline-flex;align-items:center;gap:4px;font:600 9px var(--mono);letter-spacing:.02em;
+       padding:2px 5px;border-radius:3px;border:1px solid transparent;white-space:nowrap}
+  .res.imp{color:#7fe3bd;background:rgba(55,224,160,.1);border-color:rgba(55,224,160,.3)}
+  .res.ren{color:#b9caff;background:rgba(95,139,255,.14);border-color:rgba(95,139,255,.38)}
+  .res.mer{color:var(--accent2);background:rgba(34,211,238,.09);border-color:rgba(34,211,238,.32)}
+  .res.skp{color:#8b95a6;background:rgba(154,166,189,.08);border-color:rgba(154,166,189,.24)}
+  .res.uns{color:var(--warn);background:rgba(255,192,77,.09);border-color:rgba(255,192,77,.34)}
+  .skipbox{border:1px solid var(--line);border-radius:8px;background:#0b0e18;padding:2px 8px 6px}
+  .skrow{display:grid;grid-template-columns:96px 120px 1fr;gap:8px;align-items:baseline;
+         padding:5px 0;border-top:1px solid var(--line-soft)}
+  .skrow:first-child{border-top:0}
+  .skrow .sk{font:9px var(--mono);color:#7f8ea8}
+  .skrow .sw{font-size:10px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .skrow .sr{font-size:10px;line-height:1.4;color:#7e8899}
+
+  .sumdock{width:329px}
+  .dock{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;
+        box-shadow:0 24px 48px -34px #000}
+  .dh{display:flex;align-items:center;gap:7px;height:30px;padding:0 9px;border-bottom:1px solid var(--line);
+      background:var(--shell)}
+  .dh .ttl{font-size:11px;font-weight:650}
+  .dh .sp{flex:1}
+  .db{padding:9px;display:grid;gap:8px}
+  .kvr{display:flex;align-items:baseline;gap:8px;font-size:10px;padding:4px 0;
+       border-bottom:1px dashed var(--line-soft)}
+  .kvr:last-child{border-bottom:0}
+  .kvr .k{color:#7e8899;flex:1}
+  .kvr .v{font:11px var(--mono);color:var(--text)}
+  .kvr .v em{font:9px var(--mono);font-style:normal;color:#5d6779;margin-left:4px}
+  .banner{display:flex;gap:6px;align-items:flex-start;padding:6px 7px;border-radius:6px;font-size:10px;
+          line-height:1.45;background:rgba(255,192,77,.08);border:1px solid rgba(255,192,77,.34);
+          color:#ffe3b0}
+  .banner .i{color:var(--warn);margin-top:1px}
+
+  /* ================= 3 scene transition ================= */
+  .dlg.trans{width:560px}
+  .defrow{display:flex;align-items:center;gap:7px;height:26px;flex:none;font-size:11px}
+  .defrow .defv{margin-left:auto;font:9px var(--mono);color:#6b7691}
+  .kindhead{display:flex;align-items:center;gap:7px;height:14px;flex:none}
+  .kinds{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;flex:none}
+  .kind{border:1px solid #1c2434;border-radius:6px;background:#0b0e18;padding:7px;
+        display:grid;gap:3px;align-content:center;min-height:52px;min-width:0}
+  .kind .kh{display:flex;align-items:center;gap:5px;min-width:0}
+  .kind .kh .i{color:#8b9ab3}
+  .kind .kn{font-size:11px;font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .kind .ks{font:9px var(--mono);color:#6b7691;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .kind.on{border-color:rgba(95,139,255,.85);background:rgba(95,139,255,.13);
+           box-shadow:inset 0 0 0 1px rgba(95,139,255,.25)}
+  .kind.on .kh .i{color:#c7d6ff}
+  .kind.on .ks{color:#9fb2d8}
+  .kind.off{opacity:.4}
+
+  .frow{display:flex;align-items:center;gap:10px;min-height:30px}
+  .fl{width:104px;flex:none;font-size:11px;color:var(--muted)}
+  .fin{flex:1;min-width:0;height:30px;display:flex;align-items:center;gap:6px;padding:0 6px 0 8px;
+       border:1px solid var(--line);border-radius:6px;background:#05070d;font:11px var(--mono);color:#dfe8ff}
+  .fin .i{color:#7f8ea8}
+  .fin .fp{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .fin .fs{font:9px var(--mono);color:#5d6779;flex:none}
+  .fin .btn{flex:none}
+  .note9{font-size:10px;line-height:1.5;color:#6b7691;margin:0}
+  .note9 .mono{color:#9fb2d8;font-size:9px}
+
+  .audio{flex:1;min-width:0;height:30px;display:flex;align-items:center;gap:8px;padding:0 8px;
+         border:1px solid var(--line);border-radius:6px;background:#05070d;opacity:.6}
+  .audio .vt{flex:1;min-width:30px;height:3px;border-radius:2px;background:#151a26;position:relative}
+  .audio .vt i{position:absolute;left:0;top:0;bottom:0;width:62%;border-radius:2px;background:#41506a}
+  .audio .vt b{position:absolute;top:-3.5px;left:62%;width:10px;height:10px;margin-left:-5px;
+               border-radius:999px;background:#59657a;border:1px solid #7a869c}
+  .audio .dbv{font:10px var(--mono);color:#8b95a6;flex:none}
+  .audio .i{color:#59657a}
+
+  .cutblock{display:grid;gap:5px}
+  .cuthead{display:flex;align-items:baseline;gap:8px;font-size:11px}
+  .cuthead .cu{font:10px var(--mono);color:#dfe8ff}
+  .cuthead .cl{font:9px var(--mono);color:#5d6779;margin-left:auto}
+  .scrub{position:relative;padding-top:2px}
+  .strip{position:relative;height:22px;border-radius:3px;border:1px solid #1c2434;background:#05070d;
+         overflow:hidden}
+  .strip .ticks{position:absolute;inset:0;
+    background:repeating-linear-gradient(90deg,rgba(255,255,255,.055) 0 1px,transparent 1px 90px)}
+  .strip .fill{position:absolute;left:0;top:0;bottom:0;width:156px;
+               background:linear-gradient(90deg,rgba(95,139,255,.1),rgba(95,139,255,.42));
+               border-right:1px solid rgba(95,139,255,.7)}
+  .strip .mk{position:absolute;top:-2px;bottom:-2px;left:156px;width:2px;background:var(--warn);
+             box-shadow:0 0 0 1px rgba(255,192,77,.25)}
+  .strip .mkv{position:absolute;top:3px;left:156px;margin-left:7px;font:9px var(--mono);color:#ffe0a0}
+  .saxis{display:flex;justify-content:space-between;font:9px var(--mono);color:#4e586a;padding:0 1px}
+
+  .spin{width:84px;flex:none;height:30px;display:flex;align-items:center;justify-content:flex-end;
+        gap:4px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:#05070d;
+        font:11px var(--mono);color:var(--text)}
+  .spin em{font:9px var(--mono);font-style:normal;color:#4e586a}
+
+  .prev{border:1px solid var(--line);border-radius:8px;background:#0b0e18;padding:7px 9px 8px;
+        display:grid;gap:5px;flex:none}
+  .prevh{display:flex;align-items:center;gap:7px}
+  .prevt{font-size:10px;line-height:1.5;color:#c3cde0;margin:0}
+  .prevt b{color:var(--text);font-weight:600}
+  .prevn{font-size:9px;line-height:1.4;color:#6b7691;margin:0}
+
+  .dlg.frag{width:469px}
+  .tcol{width:469px;display:grid;gap:13px;align-content:start}
+  .tlbar{display:flex;height:28px;border-radius:3px;overflow:hidden;border:1px solid #1c2434}
+  .tlbar .a{flex:0 0 43.4%;background:rgba(95,139,255,.14);border-right:2px solid var(--warn);
+            display:flex;align-items:center;padding:0 7px;font:9px var(--mono);color:#c3d3ff;
+            white-space:nowrap;overflow:hidden}
+  .tlbar .b{flex:1;background:rgba(34,211,238,.1);display:flex;align-items:center;justify-content:flex-end;
+            padding:0 7px;font:9px var(--mono);color:#8fe6f4;white-space:nowrap;overflow:hidden}
+  .tlaxis{position:relative;display:flex;justify-content:space-between;font:9px var(--mono);color:#4e586a;padding:0 1px}
+  .tlaxis .tcut{position:absolute;left:43.4%;transform:translateX(-50%);color:#e0c78f}
+  .frag .dhead{height:50px;padding-left:16px}
+  .frag .dtitle{font-size:13px}
+  .frag .dsub{font-size:10px}
+  .frag .fbody{padding:12px 14px 14px;display:grid;gap:8px}
+  .fin.err{border-color:rgba(255,192,77,.6);background:rgba(255,192,77,.05)}
+  .fin.err .i{color:var(--warn)}
+  .ierr{display:flex;gap:6px;align-items:flex-start;padding:6px 7px;border-radius:6px;
+        background:rgba(255,192,77,.08);border:1px solid rgba(255,192,77,.34);
+        font-size:10px;line-height:1.5;color:#ffe3b0}
+  .ierr .i{color:var(--warn);margin-top:1px}
+  .ierr .mono{font-size:9px;color:#ffd08a;word-break:break-all}
+  .fixrow{display:flex;align-items:center;gap:6px}
+
+  /* rail */
+  .rail{display:grid;gap:10px}
+  .rcard{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:10px 11px}
+  .rcard h3{font:9px var(--mono);letter-spacing:.12em;text-transform:uppercase;margin:0 0 8px;color:#5d6779}
+  .rl{display:grid;grid-template-columns:74px 1fr;gap:8px;padding:5px 0;border-bottom:1px dashed var(--line-soft);
+      font-size:10px;line-height:1.45}
+  .rl:last-child{border-bottom:0}
+  .rl .k{color:#5f6a7d;font:9px var(--mono);letter-spacing:.03em;padding-top:1px}
+  .rl .v{color:#c3cde0}
+  .rl .v code{font:9px var(--mono);color:#9fb2d8}
+  .rnote{font-size:10px;line-height:1.55;color:#7e8899;margin:0}
+  .rnote b{color:#c9d3e4;font-weight:600}
+  .rnote code{font:9px var(--mono);color:#9fb2d8}
+  .states{display:grid;gap:6px}
+  .st{display:flex;align-items:center;gap:6px;height:26px;padding:0 7px;border:1px solid var(--line);
+      border-radius:6px;background:#0b0e17;font-size:10px;color:#8b95a6;min-width:0}
+  .st .sp{flex:1}
+  .st .mono{font-size:9px;color:#5d6779;white-space:nowrap}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="phead">
+    <h1>Diagnostics · OBS import · Scene transition</h1>
+    <div class="ptags"><span class="chip info">polished</span><span class="chip">recovery</span></div>
+  </div>
+  <p class="lede">
+    Three dialogs for the moments that are not editing: something is wrong and you need the machine's own words, a
+    collection is moving from OBS and half of it will not map, or a scene change needs a shape. Each one shows the
+    consequence before the action, and says what it cannot do instead of drawing a control that will not work.
+  </p>
+  <div class="tok">tokens · Theme.qml palette · radius 2 / 3 / 6 / 8 / 12 / 14 / 999 · 9 px floor · 760 × 560 diagnostics · 8 transition kinds, none invented · 2026-12-04</div>
+
+  <!-- ============ 1 DIAGNOSTICS ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">1</span><h2>Diagnostics</h2><span class="file">Diagnostics.qml — proposed · logging.rs · ferrous-diagnostics-ffi</span></div>
+    <p class="stag">A 760 × 560 read-only modal: the five facts a report is triaged on, the end of the engine's own log, and the four evidence switches reported as they really are.</p>
+
+    <div class="pair">
+      <div class="stage">
+        <div class="dlg diag">
+          <div class="dhead">
+            <div class="dhtxt">
+              <div class="dtitle">Diagnostics</div>
+              <div class="dsub">What this build is, what the engine is doing, and the end of its log.</div>
+            </div>
+            <span class="chip good"><span class="dot good" style="width:5px;height:5px"></span>engine running</span>
+            <span class="btn ghost md">Close</span>
+          </div>
+
+          <div class="dbody">
+            <div class="env">
+              <div class="envhead"><span class="lbl">Environment</span><span class="sp"></span><span class="lnk">Copy</span></div>
+              <div class="enveng">
+                <span class="dot good"></span>
+                <span class="etxt"><b>Engine running</b> · scene <span class="mono">Gameplay</span> · 60 fps · GPU epoch 4</span>
+                <span class="meta">log 2.1 MB · 18:04:51 UTC</span>
+              </div>
+              <div class="envgrid">
+                <div class="ecell"><span class="k">VERSIONS</span><span class="v">App 1.1.6 · ferrous_ffi 1.1.6 · Qt 6.8.3</span></div>
+                <div class="ecell"><span class="k">RENDERER</span><span class="v">NVIDIA GeForce RTX 4070 Ti SUPER</span></div>
+                <div class="ecell"><span class="k">ENCODER</span><span class="v">NVENC · HEVC · 1920×1080</span></div>
+                <div class="ecell"><span class="k">LOG</span><span class="v">…\AppData\Local\Ferrous\logs\ferrous-studio.log</span></div>
+              </div>
+            </div>
+
+            <div class="logblock">
+              <div class="loghead">
+                <span class="lgt">Log tail</span>
+                <span class="lgf">ferrous-studio.log</span>
+                <span class="lgc">200 of 4,812 lines</span>
+                <span class="sp"></span>
+                <span class="chip ghost">UTC</span>
+                <div class="seg">
+                  <span class="on"><span class="dot info" style="width:5px;height:5px"></span>Follow</span>
+                  <span>Pause</span>
+                </div>
+              </div>
+              <div class="loglist">
+                <div class="lcols"><span>TIME</span><span>LEVEL</span><span>TARGET</span><span>MESSAGE</span></div>
+                <div class="lrow"><span class="t">18:02:11</span><span class="lv info">INFO</span><span class="tg">ferrous_engine</span><span class="m">[startup] ENGINE_STARTED 812 ms (process)</span></div>
+                <div class="lrow"><span class="t">18:02:11</span><span class="lv info">INFO</span><span class="tg">ferrous_engine</span><span class="m">first frame presented 1431 ms; preview publishing</span></div>
+                <div class="lrow"><span class="t">18:02:12</span><span class="lv info">INFO</span><span class="tg">ferrous_capture</span><span class="m">display 1: WGC 2560×1440, path gpu, held 3</span></div>
+                <div class="lrow warn"><span class="t">18:02:14</span><span class="lv warn">WARN</span><span class="tg">ferrous_capture</span><span class="m">webcam: 2 frames dropped while the ring was full</span></div>
+                <div class="lrow"><span class="t">18:02:45</span><span class="lv dbg">DEBUG</span><span class="tg">ferrous_render</span><span class="m">damage: 11 tiles of 4080, compose 0.006 ms</span></div>
+                <div class="lrow"><span class="t">18:02:45</span><span class="lv info">INFO</span><span class="tg">ferrous_engine</span><span class="m">pipe/frame: passes 1.00 copies 0.00 readbacks 0.00</span></div>
+                <div class="lrow"><span class="t">18:03:02</span><span class="lv info">INFO</span><span class="tg">ferrous_output</span><span class="m">output "Stream": NVENC session shared, 1 copy/frame</span></div>
+                <div class="lrow err"><span class="t">18:04:12</span><span class="lv err">ERROR</span><span class="tg">ferrous_engine</span><span class="m">stinger: The system cannot find the file specified. (os error 2)</span></div>
+                <span class="lscroll"></span>
+              </div>
+            </div>
+
+            <div class="ev">
+              <div class="evhead">
+                <span class="lbl">Evidence switches</span>
+                <span class="note">read once by the process, so the key reports it — it cannot change it</span>
+                <span class="sp"></span>
+                <span class="lnk">Copy setx line</span>
+              </div>
+              <div class="evgrid">
+                <div class="evrow" title="Read once at process start">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <span class="evtxt"><span class="nm">FERROUS_PERF_LOG</span><span class="evs set">set · since launch</span></span>
+                </div>
+                <div class="evrow" title="Read once at process start">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <span class="evtxt"><span class="nm">FERROUS_GPU_STATS</span><span class="evs set">set · since launch</span></span>
+                </div>
+                <div class="evrow" title="Read once when a capture source opens">
+                  <span class="key off"></span>
+                  <span class="evtxt"><span class="nm">FERROUS_CAPTURE_STATS</span><span class="evs">not set · relaunch</span></span>
+                </div>
+                <div class="evrow" title="Read once at process start">
+                  <span class="key off"></span>
+                  <span class="evtxt"><span class="nm">FERROUS_STARTUP_LOG</span><span class="evs">not set · relaunch</span></span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="dfoot">
+            <span class="ft">Copy report copies this screen and the last 200 log lines. Nothing is sent; lines can hold your user name or a stream URL.</span>
+            <span class="btn md">Open log folder</span>
+            <span class="btn md pri">Copy report</span>
+          </div>
+        </div>
+
+        <div class="insets">
+          <div class="dlg mini">
+            <div class="mhead">Log tail<span class="sp"></span><span class="chip">0 lines</span></div>
+            <div class="mbody">
+              <div class="empty">
+                <svg class="i lg" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h9"/></svg>
+                <span class="t">The log is empty</span>
+                <span class="d">ferrous-studio.log exists and holds no lines yet. It fills when the engine writes its first one.</span>
+                <span class="btn sm ghost">Open log folder</span>
+              </div>
+            </div>
+            <div class="mfoot"><span>0 bytes</span><span class="sp"></span><span>created 18:02:09</span></div>
+          </div>
+
+          <div class="dlg mini">
+            <div class="mhead">Diagnostics<span class="sp"></span><span class="chip">stopped</span></div>
+            <div class="mbody">
+              <div class="stline"><span class="dot none"></span><span>The engine is not running.</span></div>
+              <p class="mnote">This tail is from the previous run, closed at 18:04:52. Versions and the renderer are still the shell's; fps, scene and epoch are not available.</p>
+              <div class="kvmini">
+                <div class="r"><span class="k">ENGINE</span><span class="v">not running</span></div>
+                <div class="r"><span class="k">TAIL</span><span class="v">previous run</span></div>
+              </div>
+              <p class="mnote">Copy report and Open log folder still work. Nothing here starts the engine.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>dialog · 760 × 560</span><span class="b">|</span>
+          <span>severity tints, never <span style="color:#8d97a8">#ff4d6d</span> — that stays the Program tally</span><span class="b">|</span>
+          <span>times are UTC, cut from the line's own ISO stamp</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">order</span><span class="v">Five facts triage a report: build, renderer, encoder, engine state, log path.</span></div>
+          <div class="rl"><span class="k">the list</span><span class="v">It is the file's tail, not a rebuilt event list. <code>200 of 4,812</code> says what it holds.</span></div>
+          <div class="rl"><span class="k">severity</span><span class="v">Only the level is coloured. ERROR uses the <code>#ff8fa0</code> tint; <code>#ff4d6d</code> stays the tally.</span></div>
+          <div class="rl"><span class="k">follow</span><span class="v">Follow moves with the file; Pause freezes it and counts what arrived.</span></div>
+          <div class="rl"><span class="k">switches</span><span class="v">All four are read once — at process start, or when a capture source opens. A disabled key says so; <code>Copy setx line</code> is the action.</span></div>
+        </div>
+
+        <div class="rcard">
+          <h3>States</h3>
+          <div class="states">
+            <div class="st"><span class="dot good"></span><span>following</span><span class="sp"></span><span class="mono">200 / 4,812</span></div>
+            <div class="st"><span class="dot warn"></span><span>paused</span><span class="sp"></span><span class="chip ghost tiny">+38 new</span></div>
+            <div class="st"><span class="dot none"></span><span>log empty</span><span class="sp"></span><span class="mono">0 bytes</span></div>
+            <div class="st"><span class="dot none"></span><span>engine stopped</span><span class="sp"></span><span class="mono">last run</span></div>
+            <div class="st"><span class="dot warn"></span><span>rotated</span><span class="sp"></span><span class="mono">.1.log</span></div>
+          </div>
+          <p class="rnote" style="margin-top:8px">A paused list holds its place; an empty file says so; a stopped engine says the tail is last run's. None is an error, so none is red.</p>
+        </div>
+
+        <div class="rcard">
+          <h3>Read, not sent</h3>
+          <p class="rnote">This dialog reads and copies. The bundle is still <b>Save diagnostics…</b>, the consent preview that lists every member before it writes one .zip.</p>
+          <div class="rl" style="border:0"><span class="k">copy</span><span class="v">Plain text: the environment block plus <code>200</code> lines. Unlike the bundle, a copy is not scrubbed — the footer says so, and the paste is the person's own.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 OBS IMPORT ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">2</span><h2>OBS import</h2><span class="file">ObsImportDialog.qml · ObsImportBridge · obsimport-ffi</span></div>
+    <p class="stag">A migration in two states: choose what comes across and settle every name that already exists, then read the per-item result. Unsupported kinds are listed with the reason, never dropped.</p>
+
+    <div class="pair">
+      <div class="stage solo">
+        <div class="dlg obs">
+          <div class="dhead">
+            <div class="dhtxt">
+              <div class="dtitle">Import from OBS</div>
+              <div class="dsub">Preview a scene collection and review what will not map. Nothing changes until you press Import.</div>
+            </div>
+            <span class="btn ghost md">Close</span>
+          </div>
+
+          <div class="detect">
+            <span class="dot good"></span>
+            <div style="flex:1;min-width:0">
+              <div class="dt">OBS 31.0.2 found · 3 collections · previewing <span class="mono">Main — 2026-11-28.json</span></div>
+              <div class="dn">No file is written to the OBS folders. The imported collection is kept in memory until you confirm.</div>
+            </div>
+            <span class="btn sm">Scan folder…</span>
+            <span class="btn sm">Browse file…</span>
+          </div>
+
+          <div class="obsbody">
+            <div class="obstree">
+              <div class="paneh"><span class="lbl">Scenes and sources (3 / 4)</span><span class="sp"></span><span class="lnk">All</span><span class="lnk">None</span></div>
+
+              <div class="tree">
+                <div class="trow root">
+                  <span class="key mixed"><svg class="i" viewBox="0 0 24 24"><path d="M7 12h10"/></svg></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#7f8ea8"><path d="M4 6h16v5H4zM4 13h16v5H4z"/></svg>
+                  <span class="tn">Main — 2026-11-28</span><span class="tm">3 / 4</span>
+                </div>
+                <div class="trow d1">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#8b9ab3"><path d="M4 6h16v5H4zM4 13h16v5H4z"/></svg>
+                  <span class="tn">Gameplay</span><span class="tm">5</span>
+                </div>
+                <div class="trow d2">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#7f8ea8"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+                  <span class="tn">Display Capture</span><span class="tm good">mapped</span>
+                </div>
+                <div class="trow d2">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#7f8ea8"><rect x="3" y="8" width="18" height="9" rx="4"/><path d="M8 12.5h3M9.5 11v3M16 12.5h.5"/></svg>
+                  <span class="tn">Game Capture</span><span class="tm good">mapped</span>
+                </div>
+                <div class="trow d2">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#7f8ea8"><rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 10l5-3v10l-5-3z"/></svg>
+                  <span class="tn">Webcam</span><span class="tm good">mapped</span>
+                </div>
+                <div class="trow d2">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#7f8ea8"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg>
+                  <span class="tn">Mic/Aux</span><span class="tm good">mapped</span>
+                </div>
+                <div class="trow d2">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#c9a86a"><path d="M4 14v-4M8 16V8M12 18V6M16 16V8M20 14v-4"/></svg>
+                  <span class="tn">Spectralizer</span><span class="tm warn">unsupported</span>
+                </div>
+                <div class="trow d1">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#8b9ab3"><path d="M4 6h16v5H4zM4 13h16v5H4z"/></svg>
+                  <span class="tn">Starting Soon</span><span class="tm">3</span>
+                </div>
+                <div class="trow d1">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#8b9ab3"><path d="M4 6h16v5H4zM4 13h16v5H4z"/></svg>
+                  <span class="tn">Group: Overlays</span><span class="tm">2</span>
+                </div>
+                <div class="trow d2">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#7f8ea8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 11h10M7 15h6"/></svg>
+                  <span class="tn">Alerts</span><span class="tm good">mapped</span>
+                </div>
+                <div class="trow d2">
+                  <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#c9a86a"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18"/></svg>
+                  <span class="tn">Chat</span><span class="tm warn">unsupported</span>
+                </div>
+                <div class="trow d1 off">
+                  <span class="key off"></span>
+                  <svg class="i sm" viewBox="0 0 24 24" style="color:#5d6779"><path d="M4 6h16v5H4zM4 13h16v5H4z"/></svg>
+                  <span class="tn">Break</span><span class="tm">not selected</span>
+                </div>
+              </div>
+
+              <p class="treehint">Break is unchecked, so its 2 sources are not imported. Chat is unsupported but stays checked: it is kept through the OBS plugin bridge and listed, not dropped.</p>
+
+              <div class="profile">
+                <span class="lbl">Profile (separate choice)</span>
+                <div class="prow"><span class="pname">1080p60 · NVENC · 6000 kb/s</span><span class="btn sm">Apply profile (separate)</span></div>
+                <p class="pnote">Optional. Merges canvas, frame rate, bitrate and service onto Settings. Your stream key is not read from OBS.</p>
+              </div>
+            </div>
+
+            <div class="obsdiv"></div>
+
+            <div class="obsreview">
+              <div class="reviewsum">
+                <div class="rs1">Main — 2026-11-28 <span class="dim">·</span> <b>3 scenes · 10 sources · 2 unsupported</b></div>
+                <div class="chips">
+                  <span class="chip">4 scenes in file</span>
+                  <span class="chip">12 sources in file</span>
+                  <span class="chip good">7 mapped</span>
+                  <span class="chip warn">3 name conflicts</span>
+                  <span class="chip">2 not selected</span>
+                </div>
+              </div>
+
+              <div class="paneh">
+                <span class="lbl">Name conflicts (3)</span>
+                <span class="chip warn tiny">needs bridge</span>
+                <span class="sp"></span>
+                <span class="dim2">every row has to end in a choice</span>
+              </div>
+
+              <div class="crow">
+                <div class="ci">
+                  <div class="cn"><span class="kindt">SCENE</span>Gameplay</div>
+                  <div class="cm">5 sources · already in this collection</div>
+                </div>
+                <div class="cc">
+                  <div class="csegline">
+                    <div class="seg tight"><span class="on">Rename</span><span>Merge</span><span>Skip</span></div>
+                    <span class="cnote">both are kept; nothing merges</span>
+                  </div>
+                  <div class="renamef"><span class="rk">new name</span><span class="fin">Gameplay (OBS)</span><span class="ok">↵</span></div>
+                </div>
+              </div>
+
+              <div class="crow">
+                <div class="ci">
+                  <div class="cn"><span class="kindt">SOURCE</span>Mic/Aux</div>
+                  <div class="cm">audio input · the device is not in the file</div>
+                </div>
+                <div class="cc">
+                  <div class="csegline">
+                    <div class="seg tight"><span>Rename</span><span class="on">Merge</span><span>Skip</span></div>
+                    <span class="cnote">one channel, not two</span>
+                  </div>
+                  <div class="cnote">OBS' device settings are not applied; the item points at the existing channel.</div>
+                </div>
+              </div>
+
+              <div class="crow">
+                <div class="ci">
+                  <div class="cn"><span class="kindt">SOURCE</span>Webcam</div>
+                  <div class="cm">video device · already in this collection</div>
+                </div>
+                <div class="cc">
+                  <div class="csegline">
+                    <div class="seg tight"><span>Rename</span><span>Merge</span><span class="on">Skip</span></div>
+                    <span class="cnote choose">you chose Skip</span>
+                  </div>
+                  <div class="cnote">Keeps the existing Webcam; the OBS source is not imported.</div>
+                </div>
+              </div>
+
+              <div class="paneh">
+                <span class="lbl">Unsupported (2)</span>
+                <span class="sp"></span>
+                <span class="dim2">listed, never silently dropped</span>
+              </div>
+
+              <div class="urow">
+                <div class="ui"><div class="un">Spectralizer</div><div class="uk">spectralizer</div></div>
+                <div class="ur">Not a source Ferrous has natively (probably an OBS plugin). It is kept with its settings and runs on OBS Studio's libobs through the plugin bridge, so OBS Studio and that plugin must stay installed.</div>
+              </div>
+              <div class="urow">
+                <div class="ui"><div class="un">Chat</div><div class="uk">browser_source</div></div>
+                <div class="ur">An OBS built-in source with no native Ferrous source. It is kept with its settings and runs on OBS Studio's libobs through the plugin bridge, so OBS Studio must stay installed.</div>
+              </div>
+
+              <p class="obsnote"><b>Nothing is written to the OBS folders.</b> The two bridged sources render only while OBS Studio is installed; that is a dependency, not a silent failure.</p>
+            </div>
+          </div>
+
+          <div class="dfoot">
+            <span class="ft">Preview is mandatory: the live collection is untouched until Import collection is pressed.</span>
+            <span class="chip info">→ 3 scenes · 9 sources</span>
+            <span class="btn md">Clear preview</span>
+            <span class="btn md pri">Import collection</span>
+          </div>
+        </div>
+
+        <div class="row2">
+          <div class="dlg report">
+            <div class="dhead">
+              <div class="dhtxt">
+                <div class="dtitle">Import from OBS</div>
+                <div class="dsub">Main — 2026-11-28 · imported at 18:04:31. The live collection was replaced.</div>
+              </div>
+              <span class="chip good">imported</span>
+              <span class="btn ghost md">Close</span>
+            </div>
+            <div class="dbody" style="gap:7px">
+              <div class="rsum">
+                <div class="rs1" style="font:11px var(--mono);color:#c9d3e4">3 scene(s), 10 item(s), 7 mapped, 2 unsupported, 3 skipped, 0 warning(s)</div>
+                <div class="chips">
+                  <span class="chip good">1 renamed</span>
+                  <span class="chip info">1 merged</span>
+                  <span class="chip">1 skipped by you</span>
+                  <span class="chip">2 not selected</span>
+                  <span class="chip warn">2 via the bridge</span>
+                </div>
+              </div>
+
+              <div class="paneh">
+                <span class="lbl">Per-item result (13)</span>
+                <span class="sp"></span>
+                <span class="dim2">7 mapped (1 merged) · 2 bridged · 1 skipped</span>
+              </div>
+
+              <div class="rlist">
+                <div class="rrow"><span class="ri">Gameplay (OBS)</span><span class="rk2">scene</span><span><span class="res ren">renamed</span></span><span class="rn">was Gameplay</span></div>
+                <div class="rrow"><span class="ri">Starting Soon</span><span class="rk2">scene</span><span><span class="res imp">imported</span></span><span class="rn">3 items kept their order</span></div>
+                <div class="rrow"><span class="ri">Overlays</span><span class="rk2">group</span><span><span class="res imp">imported</span></span><span class="rn">an OBS group becomes a nested scene</span></div>
+                <div class="rrow"><span class="ri">Display Capture</span><span class="rk2">display_capture</span><span><span class="res imp">imported</span></span><span class="rn">→ Display 1</span></div>
+                <div class="rrow"><span class="ri">Game Capture</span><span class="rk2">game_capture</span><span><span class="res imp">imported</span></span><span class="rn">→ Game · captures whichever game is in front</span></div>
+                <div class="rrow"><span class="ri">Webcam</span><span class="rk2">video_device</span><span><span class="res skp">skipped</span></span><span class="rn">you chose Skip; the existing Webcam is kept</span></div>
+                <div class="rrow"><span class="ri">Mic/Aux</span><span class="rk2">wasapi_input</span><span><span class="res mer">merged</span></span><span class="rn">kept Ferrous' device; not a second channel</span></div>
+                <div class="rrow"><span class="ri">Spectralizer</span><span class="rk2">spectralizer</span><span><span class="res uns">unsupported</span></span><span class="rn">kept with settings; runs on OBS libobs</span></div>
+                <div class="rrow"><span class="ri">Countdown</span><span class="rk2">text</span><span><span class="res imp">imported</span></span><span class="rn">→ Text · the OBS font is mapped</span></div>
+                <div class="rrow"><span class="ri">Logo</span><span class="rk2">image_source</span><span><span class="res imp">imported</span></span><span class="rn">→ Image · copied path</span></div>
+                <div class="rrow"><span class="ri">Intro</span><span class="rk2">ffmpeg_source</span><span><span class="res imp">imported</span></span><span class="rn">→ Media · looping off</span></div>
+                <div class="rrow"><span class="ri">Alerts</span><span class="rk2">image_source</span><span><span class="res imp">imported</span></span><span class="rn">→ Alerts</span></div>
+                <div class="rrow"><span class="ri">Chat</span><span class="rk2">browser_source</span><span><span class="res uns">unsupported</span></span><span class="rn">kept with settings; runs on OBS libobs</span></div>
+              </div>
+
+              <div class="paneh" style="margin-top:2px">
+                <span class="lbl">Skipped (3 importer) · warnings (0)</span>
+                <span class="sp"></span>
+                <span class="btn sm ghost">Show skipped</span>
+              </div>
+
+              <div class="skipbox">
+                <div class="skrow"><span class="sk">filter</span><span class="sw">Color Correction</span><span class="sr">Ferrous has no equivalent of this OBS filter; the filter was left out and the source kept.</span></div>
+                <div class="skrow"><span class="sk">transition</span><span class="sw">Stinger</span><span class="sr">Ferrous has no equivalent of this transition; Fade is used instead.</span></div>
+                <div class="skrow"><span class="sk">audio_device</span><span class="sw">Desktop Audio</span><span class="sr">OBS's global audio devices are not part of a scene collection; set yours in Ferrous Studio.</span></div>
+              </div>
+              <p class="note9">Two more were left unticked in the tree (Break's 2 sources). They were never in the import, so they are not in this list.</p>
+            </div>
+            <div class="dfoot">
+              <span class="ft">Nothing was written to the OBS folders. The two bridged sources need OBS Studio installed to render.</span>
+              <span class="btn md">Clear preview</span>
+              <span class="btn md off">Imported</span>
+            </div>
+          </div>
+
+          <div class="dock sumdock">
+            <div class="dh"><span class="ttl">What changed</span><span class="sp"></span><span class="chip good">replaced</span></div>
+            <div class="db">
+              <div class="kvr"><span class="k">Scenes added</span><span class="v">3<em>1 renamed</em></span></div>
+              <div class="kvr"><span class="k">Sources added</span><span class="v">8<em>6 native · 2 bridged</em></span></div>
+              <div class="kvr"><span class="k">Merged into an existing source</span><span class="v">1<em>Mic/Aux</em></span></div>
+              <div class="kvr"><span class="k">Skipped, all reasons</span><span class="v">6<em>3 importer · 1 choice · 2 unticked</em></span></div>
+              <div class="kvr"><span class="k">Names renamed</span><span class="v">1<em>Gameplay</em></span></div>
+              <div class="banner" style="margin-top:2px">
+                <svg class="i sm" viewBox="0 0 24 24"><path d="M12 4.5l8.5 15H3.5z"/><path d="M12 10v4M12 16.5v.5"/></svg>
+                <div><b>OBS Studio stays a dependency</b> for 2 bridged sources. Remove OBS and they stop rendering; the collection still imports.</div>
+              </div>
+              <p class="rnote" style="font-size:9px">The counts are the report's own: 7 mapped (1 merged) + 2 bridged + 1 skipped = the 10 selected. Nothing here is recalculated by the dialog.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>import dialog · 640 tall · full stage width</span><span class="b">|</span>
+          <span>report dialog 700 + summary 329</span><span class="b">|</span>
+          <span>selection and conflicts are the proposed part; the mapping report is real</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">tri-state</span><span class="v">A parent key means its children: checked = all, dash = some, empty = none. The dash is not a check with a tint.</span></div>
+          <div class="rl"><span class="k">conflicts</span><span class="v">Rename / Merge / Skip, one choice per row, and each row states its consequence. Rename shows the new name; Merge says what is discarded.</span></div>
+          <div class="rl"><span class="k">unsupported</span><span class="v">Listed in amber with the importer's own sentence. Bridged sources stay checked, because they still import and still render through OBS.</span></div>
+          <div class="rl"><span class="k">counts</span><span class="v">The headline is <code>3 scenes · 10 sources · 2 unsupported</code> — the three numbers that change the decision. Everything else is a chip.</span></div>
+          <div class="rl"><span class="k">result</span><span class="v">The report is the same dialog, not a second one: per item, then skipped with the reason. The import button becomes <b>Imported</b> and stops being clickable.</span></div>
+        </div>
+
+        <div class="rcard">
+          <h3>States</h3>
+          <div class="states">
+            <div class="st"><span class="dot good"></span><span>preview ready</span><span class="sp"></span><span class="mono">10 / 12</span></div>
+            <div class="st"><span class="dot warn"></span><span>3 conflicts</span><span class="sp"></span><span class="mono">choice needed</span></div>
+            <div class="st"><span class="dot info"></span><span>importing</span><span class="sp"></span><span class="mono">busy</span></div>
+            <div class="st"><span class="dot good"></span><span>imported</span><span class="sp"></span><span class="mono">per item</span></div>
+            <div class="st"><span class="dot none"></span><span>bridge unavailable</span><span class="sp"></span><span class="mono">no detect</span></div>
+          </div>
+          <p class="rnote" style="margin-top:8px">With the bridge unavailable the dialog still opens and says <b>“OBS import bridge unavailable —”</b> plus the detail; every action is disabled with that reason, not hidden.</p>
+        </div>
+
+        <div class="rcard">
+          <h3>Found while drawing</h3>
+          <div class="banner" style="margin-bottom:7px">
+            <svg class="i sm" viewBox="0 0 24 24"><path d="M12 4.5l8.5 15H3.5z"/><path d="M12 10v4M12 16.5v.5"/></svg>
+            <div>The importer still writes <b>“no equivalent … Fade is used instead”</b> for a Stinger, while §3 shows the engine playing all eight kinds. One of the two is stale.</div>
+          </div>
+          <div class="rl"><span class="k">bridge</span><span class="v">Selection and conflicts are not in <code>ObsImportBridge</code> today: it imports the whole previewed collection. They need a selection list, a conflict policy and a per-item result.</span></div>
+          <div class="rl" style="border:0"><span class="k">real</span><span class="v">Detection, counts, unsupported rows, skipped reasons and <b>Show skipped</b> already exist and are drawn from their real strings.</span></div>
+        </div>
+
+        <div class="rcard">
+          <h3>Reading the report</h3>
+          <div class="rl"><span class="k">mapped</span><span class="v"><b>7</b> of the 10 selected. A <b>merged</b> source counts here — it is in the collection, just pointed at an existing channel.</span></div>
+          <div class="rl"><span class="k">bridged</span><span class="v">The 2 <b>unsupported</b> sources still land. They render through OBS's libobs, so their row says unsupported, never skipped and never dropped.</span></div>
+          <div class="rl" style="border:0"><span class="k">skipped</span><span class="v"><b>6</b> = 3 the importer dropped (filter, transition, audio device) + 1 you chose + 2 never ticked. Each one names its reason; nothing disappears into a count.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 SCENE TRANSITION ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">3</span><h2>Scene transition</h2><span class="file">SceneTransitionDialog.qml · TransitionEditor.qml · transitions.rs</span></div>
+    <p class="stag">One scene's override: eight kinds the renderer really implements as cards, then the stinger's own fields — a path, a cut point, a duration, and a preview that states what the next switch will do.</p>
+
+    <div class="pair">
+      <div class="stage">
+        <div class="dlg trans">
+          <div class="dhead">
+            <div class="dhtxt">
+              <div class="dtitle">Scene transition</div>
+              <div class="dsub">Gameplay · overrides the collection default while this scene is live.</div>
+            </div>
+            <span class="chip acc">scene override</span>
+            <span class="btn ghost md">Close</span>
+          </div>
+
+          <div class="dbody">
+            <div class="defrow">
+              <span class="key"></span>
+              <span>Use collection default</span>
+              <span class="defv">Collection: Fade · 300 ms</span>
+            </div>
+
+            <div class="kindhead">
+              <span class="lbl">Kind</span>
+              <span class="dim2" style="font-size:9px">every one is a <span class="mono">TransitionKind</span> in the renderer</span>
+            </div>
+
+            <div class="kinds">
+              <div class="kind">
+                <span class="kh"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="7" height="12" rx="1"/><rect x="14" y="6" width="7" height="12" rx="1"/></svg><span class="kn">Cut</span></span>
+                <span class="ks">instant · no duration</span>
+              </div>
+              <div class="kind">
+                <span class="kh"><svg class="i" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M12 5v14M16 8v8M20 10v4"/></svg><span class="kn">Fade</span></span>
+                <span class="ks">lerp 0 → 1</span>
+              </div>
+              <div class="kind">
+                <span class="kh"><svg class="i" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9h8v6H8z"/></svg><span class="kn">Fade to Color</span></span>
+                <span class="ks">bgra fill</span>
+              </div>
+              <div class="kind">
+                <span class="kh"><svg class="i" viewBox="0 0 24 24"><path d="M4 12h11"/><path d="M11 8l4 4-4 4"/><path d="M20 5v14"/></svg><span class="kn">Swipe</span></span>
+                <span class="ks">incoming moves</span>
+              </div>
+              <div class="kind">
+                <span class="kh"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="7" width="8" height="10" rx="1"/><rect x="13" y="7" width="8" height="10" rx="1"/><path d="M10 12h4"/></svg><span class="kn">Slide</span></span>
+                <span class="ks">both move</span>
+              </div>
+              <div class="kind on">
+                <span class="kh"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9l5 3-5 3z"/></svg><span class="kn">Stinger</span></span>
+                <span class="ks">video · cut point</span>
+              </div>
+              <div class="kind">
+                <span class="kh"><svg class="i" viewBox="0 0 24 24"><rect x="4" y="6" width="11" height="11" rx="2"/><rect x="9" y="9" width="11" height="11" rx="2"/></svg><span class="kn">Track Matte</span></span>
+                <span class="ks">mask from video</span>
+              </div>
+              <div class="kind">
+                <span class="kh"><svg class="i" viewBox="0 0 24 24"><path d="M3 15c3-6 6 6 9 0s6-6 9 0"/><path d="M3 20h18"/></svg><span class="kn">Luma Wipe</span></span>
+                <span class="ks">wipe map</span>
+              </div>
+            </div>
+
+            <div class="frow">
+              <span class="fl">Video</span>
+              <div class="fin">
+                <svg class="i" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 5v14M17 5v14"/></svg>
+                <span class="fp">…\stingers\slam.webm</span>
+                <span class="fs">1.20 s · alpha</span>
+                <span class="btn sm">Browse…</span>
+              </div>
+            </div>
+
+            <div class="frow" style="align-items:flex-start">
+              <span class="fl" style="padding-top:8px">Audio</span>
+              <div style="flex:1;display:grid;gap:4px">
+                <div class="audio">
+                  <svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg>
+                  <div class="vt"><i></i><b></b></div>
+                  <span class="dbv">0.0 dB</span>
+                  <span class="chip tiny">no field</span>
+                </div>
+                <p class="note9"><span class="mono">TransitionKind::Stinger</span> is <span class="mono">{ path, cut_point_ms }</span>: no track and no volume. Drawn disabled so the gap is visible, not hidden.</p>
+              </div>
+            </div>
+
+            <div class="cutblock">
+              <div class="cuthead">
+                <span class="fl" style="width:auto">Cut at</span>
+                <span class="cu">520 ms</span>
+                <span class="cl">of the 1.20 s clip</span>
+              </div>
+              <div class="scrub">
+                <div class="strip">
+                  <span class="ticks"></span>
+                  <span class="fill"></span>
+                  <span class="mk"></span>
+                  <span class="mkv">switch here</span>
+                </div>
+                <div class="saxis"><span>0</span><span>300</span><span>600</span><span>900</span><span>1.20 s</span></div>
+              </div>
+            </div>
+
+            <div class="frow">
+              <span class="fl">Duration</span>
+              <span class="spin">1200 <em>ms</em></span>
+              <span class="note9">0 ms cuts instantly; the engine eases the rest. 0–5000, step 50.</span>
+            </div>
+
+            <div class="prev">
+              <div class="prevh">
+                <span class="lbl">Preview</span>
+                <span class="chip tiny">next switch</span>
+                <span class="sp"></span>
+                <span class="btn sm off">Play preview</span>
+              </div>
+              <p class="prevt">On the next Program switch: <b>0–520 ms</b> Gameplay under the stinger video, a hard cut to the incoming scene, then <b>520–1200 ms</b> of the video over it. Audio is not part of it.</p>
+              <p class="prevn">Nothing plays on demand: the ABI has no transition preview call, so this is a statement of the saved value, not a button that pretends.</p>
+            </div>
+          </div>
+
+          <div class="dfoot">
+            <span class="ft" style="color:var(--warn)">Changes are not saved yet.</span>
+            <span class="btn md">Cancel</span>
+            <span class="btn md pri">Apply</span>
+          </div>
+        </div>
+
+        <div class="tcol">
+          <div class="dlg frag">
+          <div class="dhead">
+            <div class="dhtxt">
+              <div class="dtitle">Scene transition</div>
+              <div class="dsub">Gameplay · the stinger file moved after the transition was saved.</div>
+            </div>
+            <span class="chip warn">file missing</span>
+          </div>
+          <div class="fbody">
+            <div class="frow">
+              <span class="fl">Video</span>
+              <div class="fin err">
+                <svg class="i" viewBox="0 0 24 24"><path d="M12 4.5l8.5 15H3.5z"/><path d="M12 10v4M12 16.5v.5"/></svg>
+                <span class="fp">D:\…\stingers\slam.webm</span>
+                <span class="btn sm">Browse…</span>
+              </div>
+            </div>
+            <div class="ierr">
+              <svg class="i" viewBox="0 0 24 24"><path d="M12 4.5l8.5 15H3.5z"/><path d="M12 10v4M12 16.5v.5"/></svg>
+              <div>The stinger video is not there. The path is kept, so nothing else is lost.<br><span class="mono">stinger: The system cannot find the file specified. (os error 2)</span></div>
+            </div>
+            <p class="note9" style="font-size:10px;color:#c3cde0">The switch still runs: the outgoing scene is held until 520 ms, then the incoming scene is shown. No video plays, and the log carries one <span class="mono">stinger:</span> line.</p>
+            <div class="frow">
+              <span class="fl">Fix</span>
+              <div class="fixrow">
+                <span class="btn sm pri">Browse…</span>
+                <span class="btn sm ghost">Use Cut instead</span>
+                <span class="dim2" style="font-size:9px">the 520 ms cut and 1200 ms duration are kept</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+          <div class="dock" style="width:469px">
+            <div class="dh"><span class="ttl">Frame by frame</span><span class="sp"></span><span class="chip">1200 ms</span></div>
+            <div class="db" style="gap:7px">
+              <div class="tlbar">
+                <span class="a" style="flex-basis:43.4%">outgoing under the video</span>
+                <span class="b">incoming under</span>
+              </div>
+              <div class="tlaxis"><span>0</span><span class="tcut">520 ms · cut</span><span>1.20 s</span></div>
+              <p class="rnote" style="font-size:9px">The stinger video is one layer over whichever scene is underneath. At 520 ms the layer below changes; nothing cross-fades.</p>
+            </div>
+          </div>
+
+          <div class="dock" style="width:469px">
+            <div class="dh"><span class="ttl">Scene transition</span><span class="sp"></span><span class="chip">collection default</span></div>
+            <div class="db" style="gap:7px">
+              <div class="defrow" style="height:22px">
+                <span class="key on"><svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></span>
+                <span>Use collection default</span>
+                <span class="defv">Collection: Fade · 300 ms</span>
+              </div>
+              <p class="note9">Checked, the scene writes no <span class="mono">transition</span> key, so it follows the collection — including the next change made there. The kind cards and the editor are not shown at all.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>560 wide · content height · the QML's own 560 × 320 grows for the card grid</span><span class="b">|</span>
+          <span>amber marker = the cut, a point not a duration</span><span class="b">|</span>
+          <span>the missing-file state is the same row; the <span style="color:#5d6779">1.20 s</span> badge needs a media probe (no ABI yet)</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">kinds</span><span class="v">Exactly eight, and all the renderer's own: Cut, Fade, Fade to Color, Swipe, Slide, Stinger, Track Matte, Luma Wipe.</span></div>
+          <div class="rl"><span class="k">cut point</span><span class="v">The video does not cut; the picture under it does. Before 520 ms the outgoing scene sits under it, after the incoming one.</span></div>
+          <div class="rl"><span class="k">default</span><span class="v"><b>Use collection default</b> writes no <code>transition</code> key; the collection's live value is printed beside it.</span></div>
+          <div class="rl"><span class="k">duration</span><span class="v">0–5000 ms, step 50; 0 is a cut. The cut spin steps 10 because it is a point.</span></div>
+          <div class="rl"><span class="k">preview</span><span class="v">A sentence, not a play button: no ABI plays a transition on demand.</span></div>
+        </div>
+
+        <div class="rcard">
+          <h3>States</h3>
+          <div class="states">
+            <div class="st"><span class="dot good"></span><span>collection default</span><span class="sp"></span><span class="mono">Fade 300</span></div>
+            <div class="st"><span class="dot info"></span><span>scene override</span><span class="sp"></span><span class="mono">dirty</span></div>
+            <div class="st"><span class="dot warn"></span><span>file missing</span><span class="sp"></span><span class="mono">plays anyway</span></div>
+            <div class="st"><span class="dot warn"></span><span>cut past the end</span><span class="sp"></span><span class="mono">holds</span></div>
+            <div class="st"><span class="dot none"></span><span>preview</span><span class="sp"></span><span class="mono">no ABI</span></div>
+          </div>
+          <p class="rnote" style="margin-top:8px">A cut past the clip's end is legal: the outgoing scene holds, and a shorter duration drops the tail. The axis prints the length so both are visible.</p>
+        </div>
+
+        <div class="rcard">
+          <h3>Not in the build</h3>
+          <div class="rl"><span class="k">audio</span><span class="v">No stinger audio, so the volume row is disabled with the reason. That is a product decision, not an omission.</span></div>
+          <div class="rl"><span class="k">preload</span><span class="v">The media opens inline on the render thread at the first switch (<code>lib.rs:4180</code>); a path-keyed cache is DESIGN-TRANSITIONS §3.2.</span></div>
+          <div class="rl" style="border:0"><span class="k">bridge</span><span class="v">Only the whole-collection JSON carries a transition today; preview needs an explicit call.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+</body>
+</html>

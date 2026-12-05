@@ -1,0 +1,1017 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — Source editor and OBS property form</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d; --raise2:#151a26;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.14);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1440px;margin:0 auto;padding:24px 18px 64px}
+
+  /* page chrome */
+  .phead{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:4px}
+  h1{font-size:20px;font-weight:600;margin:0;letter-spacing:-.01em}
+  .ptags{display:flex;gap:6px;margin-left:auto;align-items:center}
+  .lede{color:#7f8a9c;font-size:12.5px;line-height:1.6;max-width:880px;margin:6px 0 0}
+  .tok{font:9.5px var(--mono);color:#59637a;letter-spacing:.04em;margin-top:8px}
+
+  .sec{margin-top:30px;border-top:1px solid var(--line-soft);padding-top:18px}
+  .sh{display:flex;align-items:center;gap:9px;margin-bottom:2px}
+  .num{width:20px;height:20px;border-radius:6px;background:var(--raise);border:1px solid var(--line);
+       display:grid;place-items:center;font:600 10px var(--mono);color:var(--muted);flex:none}
+  .sh h2{font-size:14px;font-weight:600;margin:0}
+  .sh .file{font:9.5px var(--mono);color:#4d566a;margin-left:auto}
+  .stag{font-size:11.5px;color:#6d7787;margin:0 0 12px 29px;max-width:900px;line-height:1.55}
+
+  .pair{display:grid;grid-template-columns:minmax(0,1fr) 318px;gap:16px;align-items:start}
+  .stage{background:#05060c;border:1px solid #12172a;border-radius:14px;padding:13px;
+         background-image:radial-gradient(120% 80% at 20% 0%,rgba(95,139,255,.045),transparent 60%);
+         display:flex;flex-wrap:wrap;gap:13px;align-items:flex-start}
+  .stagecap{flex:0 0 100%;display:flex;gap:6px;align-items:center;flex-wrap:wrap;
+            font:9px var(--mono);color:#556079;letter-spacing:.05em}
+  .stagecap .b{color:#2a3141}
+
+  /* dock chrome */
+  .dock{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;
+        box-shadow:0 24px 48px -34px #000}
+  .dh{display:flex;align-items:center;gap:7px;height:30px;padding:0 9px;border-bottom:1px solid var(--line);background:var(--shell)}
+  .dh .ttl{font-size:11.5px;font-weight:650;letter-spacing:-.005em}
+  .dh .kicker{font-size:9px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .dh .sp{flex:1}
+  .db{padding:9px;display:grid;gap:9px}
+  .lbl{font:9px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:#5d6779}
+
+  .chip{font:600 9.5px var(--mono);letter-spacing:.04em;padding:3px 7px;border-radius:999px;
+        border:1px solid var(--line);color:var(--muted);white-space:nowrap;display:inline-flex;align-items:center;gap:4px}
+  .chip.good{color:var(--good);border-color:rgba(55,224,160,.42);background:rgba(55,224,160,.1)}
+  .chip.warn{color:var(--warn);border-color:rgba(255,192,77,.42);background:rgba(255,192,77,.09)}
+  .chip.bad{color:#ff8fa0;border-color:rgba(255,77,109,.45);background:rgba(255,77,109,.1)}
+  .chip.info{color:var(--accent2);border-color:rgba(34,211,238,.4);background:rgba(34,211,238,.09)}
+  .chip.acc{color:#b9caff;border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .chip.ghost{background:transparent}
+  .btn{height:26px;padding:0 9px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;gap:5px;
+       font-size:11px;background:var(--raise);border:1px solid var(--line);color:var(--text);white-space:nowrap}
+  .btn.sm{height:21px;padding:0 7px;font-size:10px}
+  .btn.ghost{background:transparent;color:var(--muted)}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650}
+  .btn.off{color:#48505f;background:#0c0f18}
+  .i{width:12px;height:12px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .i.sm{width:10px;height:10px}
+  .dot{width:6px;height:6px;border-radius:999px;flex:none}
+  .dot.good{background:var(--good);box-shadow:0 0 7px rgba(55,224,160,.85)}
+  .dot.warn{background:var(--warn);box-shadow:0 0 7px rgba(255,192,77,.8)}
+  .dot.bad{background:var(--live);box-shadow:0 0 7px rgba(255,77,109,.85)}
+  .dot.none{background:#333b4a}
+  .dot.acc{background:var(--accent);box-shadow:0 0 7px rgba(95,139,255,.85)}
+  .lnk{color:#9db4ff;border-bottom:1px solid rgba(95,139,255,.35)}
+  .tag{font:700 9px var(--mono);letter-spacing:.07em;border-radius:3px;padding:1px 4px;white-space:nowrap}
+  .tag.prop{color:var(--warn);border:1px dashed rgba(255,192,77,.5);background:rgba(255,192,77,.06)}
+
+  /* ---------------- source editor panel ---------------- */
+  .sx{width:420px}
+  .sx .dh{padding:0 6px 0 10px;gap:6px}
+  .dh .nm{font-size:11.5px;font-weight:650;letter-spacing:-.005em;max-width:120px;overflow:hidden;
+          text-overflow:ellipsis;white-space:nowrap}
+  .kicker{font-size:9px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .kind{font:9px var(--mono);letter-spacing:.04em;color:#a9b7d0;border:1px solid var(--line);
+        border-radius:3px;padding:2px 5px;white-space:nowrap;background:#0b0e17}
+  .dh .sp{flex:1}
+  .hkeys{display:flex;gap:2px;align-items:center}
+  .hkey{width:22px;height:18px;border-radius:3px;display:grid;place-items:center;color:#4c5566;border:1px solid transparent}
+  .hkey .i{width:11px;height:11px}
+  .hkey.on{color:#cfdcff;background:rgba(95,139,255,.16);border-color:rgba(95,139,255,.4)}
+  .hkey.lock{color:#9aa6bd}
+  .lkw{font:9px var(--mono);color:#5d6779}
+
+  .tabs{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:8px 8px 0 12px}
+  .tab{height:24px;border-radius:6px;display:grid;place-items:center;font-size:11px;background:#0b0e17;
+       border:1px solid var(--line);color:var(--muted)}
+  .tab.on{background:rgba(95,139,255,.2);border-color:rgba(95,139,255,.42);color:var(--text);font-weight:600}
+
+  .sbody{padding:10px 8px 11px 12px;display:grid;gap:10px}
+  .srow{display:grid;gap:4px}
+  .slab{display:flex;align-items:center;gap:5px;font-size:10px;color:var(--muted);line-height:1.3}
+  .slab .sp{flex:1}
+  .atag{font:9px var(--mono);color:#7d8ca6;border:1px solid var(--line);border-radius:3px;padding:1px 4px;background:#0c1019}
+  .t12{font-size:12px;font-weight:600;color:var(--text);letter-spacing:-.005em}
+  .trow{display:flex;align-items:center;gap:6px}
+  .trow .sp{flex:1}
+  .nchip{font:9px var(--mono);color:var(--faint);border:1px solid var(--line);border-radius:3px;
+         padding:2px 5px;background:#0c1019;white-space:nowrap}
+  .help{font-size:10px;line-height:1.5;color:#7e8899;margin:0}
+  .note{font:9px var(--mono);color:#6f7b90;line-height:1.5;margin:0}
+  .note.warn{color:#ffd08a}
+  .note b{color:#c9d3e4;font-weight:400}
+
+  .ctl{height:26px;border-radius:6px;background:#05070d;border:1px solid var(--line);display:flex;
+       align-items:center;gap:6px;padding:0 7px;font-size:11px;color:var(--text);min-width:0}
+  .ctl .v{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ctl.mono{font-family:var(--mono);font-size:11px}
+  .ctl .u{margin-left:auto;font:9px var(--mono);color:var(--faint);white-space:nowrap}
+  .ctl .ph{color:#5d6779}
+  .ctl.dim{opacity:.4}
+  .ctl.bad{border-color:rgba(255,192,77,.55)}
+  .chev{color:#5d6779;font:9px var(--mono);margin-left:auto}
+  .combo{display:grid;grid-template-columns:minmax(0,1fr) 62px 26px;gap:4px;align-items:center}
+  .mini{height:26px;padding:0 7px;border-radius:6px;border:1px solid var(--line);background:var(--raise);
+        color:#c3cde0;font-size:10px;display:flex;align-items:center;justify-content:center;white-space:nowrap}
+  .mini.ic{padding:0;font-size:11px}
+  .numrow{display:grid;grid-template-columns:24px minmax(0,1fr) 24px 22px;gap:4px;align-items:center}
+  .step{height:26px;border-radius:6px;border:1px solid var(--line);background:var(--raise);
+        display:grid;place-items:center;font-size:12px;color:var(--muted)}
+  .nf{height:26px;border-radius:6px;background:#05070d;border:1px solid var(--line);display:flex;
+       align-items:center;justify-content:flex-end;padding:0 7px;font:11px var(--mono);color:var(--text)}
+  .unit{font:9px var(--mono);color:var(--faint);text-align:left;padding-left:2px}
+  .checkrow{display:flex;align-items:center;gap:8px;height:24px;font-size:11.5px;color:var(--text)}
+  .keyb{width:18px;height:18px;border-radius:3px;border:1px solid var(--line);display:grid;place-items:center;flex:none}
+  .keyb .i{width:10px;height:10px;stroke-width:2.4;color:#07101f;opacity:0}
+  .keyb.on{background:var(--accent);border-color:transparent}
+  .keyb.on .i{opacity:1}
+  .keyb.off{background:transparent}
+
+  .err{border-radius:8px;border:1px solid rgba(255,192,77,.5);background:rgba(255,192,77,.12);
+       padding:6px;display:grid;gap:3px}
+  .err .h{font-size:9px;font-weight:700;color:var(--warn)}
+  .err .t{font:9px var(--mono);color:var(--text);line-height:1.45;word-break:break-all}
+  .err .a{display:flex;align-items:center;gap:8px;margin-top:2px}
+  .err .why{font:9px var(--mono);color:#b9c3d4;line-height:1.45}
+
+  .size{display:flex;align-items:center;gap:6px}
+  .size .f{width:64px;height:26px;border-radius:6px;background:#05070d;border:1px solid var(--line);
+           display:flex;align-items:center;justify-content:flex-end;padding:0 6px;font:11px var(--mono)}
+  .size .x{font:9px var(--mono);color:var(--faint)}
+  .cklabel{font-size:11px;color:var(--muted)}
+
+  .trow2{display:grid;grid-template-columns:1fr 58px;gap:8px;align-items:center;font-size:11px;color:var(--muted)}
+  .tr{display:grid;gap:3px}
+  .tr .lr{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .tr .lb{font-size:11.5px;color:var(--muted)}
+  .tr .val{height:26px;min-width:64px;border-radius:6px;border:1px solid var(--line);background:var(--raise2);
+           display:flex;align-items:center;justify-content:center;padding:0 8px;font:11px var(--mono);color:var(--text)}
+  .trk{position:relative;height:22px;display:flex;align-items:center}
+  .trk .rail{position:absolute;left:0;right:0;height:3px;border-radius:999px;background:#0a0e18;border:1px solid #10151f}
+  .trk .fill{position:absolute;left:0;height:3px;border-radius:999px;background:linear-gradient(90deg,rgba(95,139,255,.5),#5f8bff)}
+  .trk .hnd{position:absolute;width:10px;height:10px;margin-left:-5px;border-radius:999px;
+            background:#8d9ab0;border:1px solid #b3c0d4;box-shadow:0 1px 3px rgba(0,0,0,.6)}
+  .tr.dim .lb,.tr.dim .val{opacity:.4}
+  .tr.dim .trk{opacity:.4}
+  .reason{font:9px var(--mono);color:#ffd08a;line-height:1.45}
+
+  .shead{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--text)}
+  .shead::after{content:"";flex:1;height:1px;background:var(--line-soft)}
+  .foot{border-top:1px solid var(--line);padding:8px 8px 9px 12px;display:grid;gap:6px}
+  .frow2{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+  .status{font:9px var(--mono);color:#5d6779;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .status.bad{color:#ffb3bf}
+
+  /* OBS form header + rows */
+  .obshead{display:flex;align-items:center;gap:6px;border-bottom:1px solid var(--line-soft);padding-bottom:6px}
+  .obshead .k{font:700 9px var(--mono);letter-spacing:.12em;color:var(--faint)}
+  .obshead .ty{font:9px var(--mono);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .obshead .pid{font:9px var(--mono);color:#4d566a;white-space:nowrap}
+  .obrow{display:grid;gap:3px;padding-left:10px;border-left:1px solid transparent}
+  .obrow.revealed{border-left-color:rgba(95,139,255,.55);background:rgba(95,139,255,.06);
+                  margin-left:-2px;padding-left:11px;border-radius:0 6px 6px 0}
+  .obrow.dis{opacity:.4}
+  .obl{display:flex;align-items:center;gap:6px;font-size:10px;color:var(--muted);font-family:var(--mono)}
+  .obl .spr{flex:1}
+  .obd{font:9px var(--mono);color:#5d6779;line-height:1.4}
+  .mdot{width:5px;height:5px;border-radius:999px;background:var(--warn);flex:none}
+  .grp{display:flex;align-items:center;gap:6px;font:600 10px var(--mono);color:var(--text);letter-spacing:.03em}
+  .grp::after{content:"";flex:1;height:1px;background:var(--line-soft)}
+  .grp .n{font:9px var(--mono);color:#5d6779;font-weight:400}
+  .revtag{font:9px var(--mono);color:#9db4ff;white-space:nowrap}
+  .fontline{font:9px var(--mono);color:#6f7b90;line-height:1.45;word-break:break-all}
+  .pbody{padding:9px 8px 10px 12px;display:grid;gap:9px}
+
+  /* staged diff footer */
+  .fhead{display:flex;align-items:center;gap:6px}
+  .fcount{font:600 9.5px var(--mono);letter-spacing:.04em;color:var(--warn);border:1px solid rgba(255,192,77,.4);
+          background:rgba(255,192,77,.08);border-radius:999px;padding:2px 6px}
+  .drow{display:grid;grid-template-columns:64px minmax(0,1fr) 16px;gap:8px;align-items:baseline;
+        font:9px var(--mono);color:#8b95a6;line-height:1.5}
+  .drow .dn{color:#c3cde0;overflow:hidden;text-overflow:ellipsis}
+  .drow .dv{color:#8b95a6;word-break:break-word}
+  .drow .dv b{color:#e6ecf9;font-weight:400}
+  .drow .rv{color:#9db4ff;text-align:right}
+
+  /* kinds table */
+  .kinds{display:grid;grid-template-columns:1fr 1fr;gap:0 18px}
+  .kt{width:100%;border-collapse:collapse;table-layout:fixed}
+  .kt th{font:9px var(--mono);letter-spacing:.07em;color:#5b6578;text-align:left;
+         padding:4px 5px;border-bottom:1px solid var(--line);text-transform:uppercase}
+  .kt th.r{text-align:right}
+  .kt td{padding:3px 5px;border-bottom:1px solid var(--line-soft);vertical-align:top}
+  .kt tr:last-child td{border-bottom:0}
+  .kt td.k{font:9.5px var(--mono);color:#9fb2d8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .kt td.l{font-size:10px;color:#c3cde0;line-height:1.35}
+  .kt td.f{font:9px var(--mono);color:#6f7b90;line-height:1.5;padding-right:8px}
+  .kt td.f .ty{color:#4f5a6d}
+  .kt td.a{font:9px var(--mono);color:#5d6779;text-align:right;white-space:nowrap}
+
+  /* legend: 12 node kinds */
+  .leg{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+  .lc{border:1px solid var(--line);border-radius:8px;background:#0b0e17;padding:7px 8px;display:grid;gap:5px}
+  .lc .lt{display:flex;align-items:center;gap:5px;font:600 9.5px var(--mono);color:#c3cde0;letter-spacing:.03em}
+  .lc .lt .ct{margin-left:auto;font:9px var(--mono);color:#4d566a;font-weight:400}
+  .lc .ld{font:9px var(--mono);color:#6f7b90;line-height:1.45}
+  .lrow{display:flex;align-items:center;gap:6px;min-height:22px}
+  .lbox{height:22px;border-radius:6px;background:#05070d;border:1px solid var(--line);display:flex;
+        align-items:center;padding:0 6px;font:9px var(--mono);color:var(--text);white-space:nowrap;
+        overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+  .lsl{position:relative;flex:1;height:22px;display:flex;align-items:center}
+  .lsl .rail{position:absolute;left:0;right:0;height:3px;border-radius:999px;background:#0a0e18;border:1px solid #10151f}
+  .lsl .fill{position:absolute;left:0;height:3px;border-radius:999px;background:#5f8bff}
+  .lsl .hnd{position:absolute;width:9px;height:9px;margin-left:-4px;border-radius:999px;background:#8d9ab0;border:1px solid #b3c0d4}
+  .lsw{width:22px;height:18px;border-radius:3px;border:1px solid rgba(255,255,255,.14);flex:none}
+  .lmini{font:9px var(--mono);color:#9fb2d8;border:1px solid var(--line);background:var(--raise);
+         border-radius:6px;padding:1px 5px;white-space:nowrap}
+  .lk{width:14px;height:14px;border-radius:3px;background:var(--accent);display:grid;place-items:center;flex:none}
+  .lk .i{width:9px;height:9px;stroke-width:2.6;color:#07101f}
+  .lrule{display:flex;align-items:center;gap:5px;font:9px var(--mono);color:#9aa6bd}
+  .lrule::after{content:"";flex:1;height:1px;background:var(--line-soft)}
+  .lind{font:9px var(--mono);color:#4d566a;padding-left:10px}
+
+  /* rail */
+  .rail{display:grid;gap:10px}
+  .rcard{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:10px 11px}
+  .rcard h3{font:9px var(--mono);letter-spacing:.12em;text-transform:uppercase;margin:0 0 8px;color:#5d6779}
+  .rl{display:grid;grid-template-columns:64px 1fr;gap:8px;padding:5px 0;border-bottom:1px dashed var(--line-soft);
+      font-size:10.5px;line-height:1.45}
+  .rl:last-child{border-bottom:0}
+  .rl .k{color:#5f6a7d;font:9px var(--mono);letter-spacing:.03em;padding-top:1px}
+  .rl .v{color:#c3cde0}
+  .rl .v code{font:9.5px var(--mono);color:#9fb2d8}
+  .rnote{font-size:10.5px;line-height:1.55;color:#7e8899;margin:0}
+  .rnote b{color:#c9d3e4;font-weight:600}
+  .states{display:grid;gap:5px}
+  .st{display:flex;align-items:center;gap:6px;min-height:24px;padding:2px 7px;border:1px solid var(--line);
+      border-radius:6px;background:#0b0e17;font-size:10px;color:#8b95a6;line-height:1.4}
+  .st .sp{flex:1}
+  .st .n{font:9px var(--mono);color:#4d566a}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="phead">
+    <h1>Source editor · OBS property form</h1>
+    <div class="ptags"><span class="chip info">polished</span><span class="chip">canonical</span></div>
+  </div>
+  <p class="lede">
+    The panel behind Properties and the form a plugin fills in. Both are generated — the catalog says which fields a
+    source kind has, the plugin says which fields it wants — so neither one is a page of hand-written controls. Same
+    rows, same 26 px inputs, same footer. What differs is who owns the draft: the catalog form applies the whole source
+    once, the plugin form talks to a host that can be down.
+  </p>
+  <div class="tok">tokens · Theme.qml palette · radius 2 / 3 / 6 / 8 / 12 / 14 · micro type 9 px floor · rows read from
+    SourceEditor.qml · SourceField.qml · ObsPropertyForm.qml · measured 2026-12-04</div>
+
+  <!-- ============ 1 SOURCE EDITOR ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">1</span><h2>Source editor</h2><span class="file">SourceEditor.qml · SourceField.qml · PropertiesPanel.qml</span></div>
+    <p class="stag">
+      One form for eighteen kinds. The header says what is selected, the Source tab is generated from the catalog's
+      <code>fields</code>, the Transform tab is four rows, and the engine's own words appear above the rows it is talking
+      about.
+    </p>
+
+    <div class="pair">
+      <div class="stage">
+
+        <!-- ---------- A: display capture, edited ---------- -->
+        <div class="dock sx">
+          <div class="dh">
+            <span class="nm">Display 1</span>
+            <span class="kind">Display Capture</span>
+            <span class="sp"></span>
+            <span class="hkeys">
+              <span class="hkey on" title="Visible"><svg class="i" viewBox="0 0 24 24"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/></svg></span>
+              <span class="hkey" title="Unlocked"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 014-4"/></svg></span>
+              <span class="hkey" title="Panel menu"><svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></span>
+            </span>
+          </div>
+          <div class="tabs"><span class="tab on">Source</span><span class="tab">Transform</span></div>
+          <div class="sbody">
+            <div class="trow"><span class="t12">Display Capture</span><span class="sp"></span><span class="nchip">2560 × 1440</span></div>
+            <p class="help">Everything on one monitor.</p>
+
+            <div class="srow">
+              <div class="slab"><span>Monitor</span><span class="sp"></span></div>
+              <div class="combo">
+                <span class="ctl"><span class="v">DELL U2720Q · display 2</span><svg class="i sm chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></span>
+                <span class="mini">Select…</span>
+                <span class="mini ic" title="Refresh the display list">⟳</span>
+              </div>
+              <p class="note">picked from the enumerated displays; the pick stores the monitor's stable id</p>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Capture cursor</span></div>
+              <div class="checkrow"><span class="keyb on"><svg class="i" viewBox="0 0 24 24"><path d="M5 13l5 5L20 7"/></svg></span><span>On</span></div>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Max FPS</span></div>
+              <div class="numrow"><span class="step">−</span><span class="nf">120</span><span class="step">+</span><span class="unit">fps</span></div>
+              <p class="note">0 = automatic (a little above the canvas rate)</p>
+            </div>
+          </div>
+          <div class="foot">
+            <div class="frow2"><span class="btn">Revert</span><span class="btn pri">Apply</span></div>
+            <span class="status">edited · Apply writes the whole source once</span>
+          </div>
+        </div>
+
+        <!-- ---------- B: camera, device missing ---------- -->
+        <div class="dock sx">
+          <div class="dh">
+            <span class="nm">Cam A</span>
+            <span class="kind">Video Capture Device</span>
+            <span class="sp"></span>
+            <span class="hkeys">
+              <span class="hkey on" title="Visible"><svg class="i" viewBox="0 0 24 24"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/></svg></span>
+              <span class="hkey lock" title="Locked"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg></span>
+              <span class="lkw">locked</span>
+              <span class="hkey" title="Panel menu"><svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></span>
+            </span>
+          </div>
+          <div class="tabs"><span class="tab on">Source</span><span class="tab">Transform</span></div>
+          <div class="sbody">
+            <p class="help">A webcam or capture card.</p>
+
+            <div class="err">
+              <span class="h">The engine reports:</span>
+              <span class="t">device not found: camera "Logitech BRIO" (path \\?\usb#vid_046d&amp;pid_085e&amp;mi_00#7&amp;2c9f…</span>
+              <div class="a"><span class="btn sm">Re-pick…</span><span class="why">writes a new device path on this item</span></div>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Device</span><span class="sp"></span></div>
+              <div class="combo">
+                <span class="ctl bad"><span class="v">Logitech BRIO</span><svg class="i sm chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></span>
+                <span class="mini">Select…</span>
+                <span class="mini ic" title="Refresh the camera list">⟳</span>
+              </div>
+              <p class="note warn">stored value kept — no device on this machine matches the saved path</p>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Resolution</span></div>
+              <div class="size">
+                <span class="checkrow" style="height:26px"><span class="keyb off"><svg class="i" viewBox="0 0 24 24"><path d="M5 13l5 5L20 7"/></svg></span><span class="cklabel">Auto</span></span>
+                <span class="f">1920</span><span class="x">×</span><span class="f">1080</span>
+              </div>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Frame rate</span></div>
+              <div class="numrow"><span class="step">−</span><span class="nf">30</span><span class="step">+</span><span class="unit">fps</span></div>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Audio device</span><span class="sp"></span><span class="atag">optional</span></div>
+              <div class="combo">
+                <span class="ctl"><span class="v ph">Choose…</span><svg class="i sm chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></span>
+                <span class="mini">Select…</span>
+                <span class="mini ic" title="Refresh the audio device list">⟳</span>
+              </div>
+              <p class="note">capture-card audio; leave empty for a webcam</p>
+            </div>
+          </div>
+          <div class="foot">
+            <div class="frow2"><span class="btn off">Revert</span><span class="btn off">Apply</span></div>
+            <span class="status">No edit to apply · the stored config is never cleared</span>
+          </div>
+        </div>
+
+        <!-- ---------- C: text, engine error ---------- -->
+        <div class="dock sx">
+          <div class="dh">
+            <span class="nm">Score bug</span>
+            <span class="kind">Text</span>
+            <span class="sp"></span>
+            <span class="hkeys">
+              <span class="hkey on" title="Visible"><svg class="i" viewBox="0 0 24 24"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/></svg></span>
+              <span class="hkey" title="Unlocked"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 014-4"/></svg></span>
+              <span class="hkey" title="Panel menu"><svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></span>
+            </span>
+          </div>
+          <div class="tabs"><span class="tab on">Source</span><span class="tab">Transform</span></div>
+          <div class="sbody">
+            <div class="trow"><span class="t12">Text</span><span class="sp"></span><span class="nchip">1920 × 1080</span></div>
+            <p class="help">Text drawn by the CPU: type, file, outline and alignment.</p>
+
+            <div class="err">
+              <span class="h">The engine reports:</span>
+              <span class="t">font "Bahnschrift SemiBold" not found</span>
+              <div class="a"><span class="lnk" style="font:9px var(--mono)">Go to Font</span><span class="why">no pick field on this kind, so there is nothing to re-pick</span></div>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Text</span></div>
+              <div class="ctl" style="height:64px;align-items:flex-start;padding:6px 7px">
+                <span class="v" style="white-space:normal;line-height:1.45">BRB — back in 5</span>
+              </div>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Text file</span><span class="sp"></span><span class="atag">optional</span></div>
+              <div class="combo" style="grid-template-columns:minmax(0,1fr) 62px">
+                <span class="ctl mono"><span class="v ph">optional</span></span>
+                <span class="mini">Browse…</span>
+              </div>
+              <p class="note">re-read every second; replaces the text above</p>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Font</span></div>
+              <div class="ctl mono bad"><span class="v">Bahnschrift SemiBold</span></div>
+              <p class="note warn">the engine reports this file is missing</p>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Size</span></div>
+              <div class="numrow"><span class="step">−</span><span class="nf">48.00</span><span class="step">+</span><span class="unit">px</span></div>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Color</span></div>
+              <div class="combo" style="grid-template-columns:44px minmax(0,1fr) 62px">
+                <span class="lsw" style="width:44px;height:22px;background:#f4f7ff"></span>
+                <span class="ctl mono" style="height:22px;border:0;background:transparent;padding:0"><span class="v" style="color:#6f7b90">BGRA 255, 255, 255, 255</span></span>
+                <span class="mini" style="height:22px">Choose…</span>
+              </div>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Outline</span></div>
+              <div class="size">
+                <span class="lsw" style="width:44px;height:22px;background:#000000"></span>
+                <span class="f" style="width:56px">0</span><span class="x">px</span>
+              </div>
+              <p class="note">colour and width; width 0 = no outline</p>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Background</span></div>
+              <div class="combo" style="grid-template-columns:44px minmax(0,1fr) 62px">
+                <span class="lsw" style="width:44px;height:22px;background:transparent"></span>
+                <span class="ctl mono" style="height:22px;border:0;background:transparent;padding:0"><span class="v" style="color:#6f7b90">BGRA 0, 0, 0, 0</span></span>
+                <span class="mini" style="height:22px">Choose…</span>
+              </div>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Alignment</span></div>
+              <div class="combo" style="grid-template-columns:minmax(0,1fr)">
+                <span class="ctl"><span class="v">Left</span><svg class="i sm chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></span>
+              </div>
+            </div>
+
+            <div class="srow">
+              <div class="slab"><span>Wrap width</span></div>
+              <div class="numrow"><span class="step">−</span><span class="nf">0</span><span class="step">+</span><span class="unit">px</span></div>
+              <p class="note">0 = no wrapping</p>
+            </div>
+          </div>
+          <div class="foot">
+            <div class="frow2"><span class="btn off">Revert</span><span class="btn off">Apply</span></div>
+            <span class="status">No edit to apply · an Apply does not clear the engine's error</span>
+          </div>
+        </div>
+
+        <!-- ---------- D: group, transform tab ---------- -->
+        <div class="dock sx">
+          <div class="dh">
+            <span class="nm">Lower third</span>
+            <span class="kind">Group</span>
+            <span class="sp"></span>
+            <span class="hkeys">
+              <span class="hkey on" title="Visible"><svg class="i" viewBox="0 0 24 24"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/></svg></span>
+              <span class="hkey" title="Unlocked"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 014-4"/></svg></span>
+              <span class="hkey" title="Panel menu"><svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></span>
+            </span>
+          </div>
+          <div class="tabs"><span class="tab">Source</span><span class="tab on">Transform</span></div>
+          <div class="sbody">
+            <div class="trow"><span style="font-size:13px;font-weight:600">Lower third</span><span class="sp"></span><span class="nchip">Group</span></div>
+            <p class="note" style="color:#5d6779">group · native size not reported yet</p>
+
+            <div class="shead">Transform</div>
+            <p class="note" style="font-family:var(--font);font-size:10px;color:#6f7b90;line-height:1.5">
+              Position and uniform scale only. Rotation, crop, blend, opacity, filters and audio channels belong to the members.
+            </p>
+
+            <div class="tr">
+              <div class="lr"><span class="lb">X</span><span class="val">0 px</span></div>
+              <div class="trk"><span class="rail"></span><span class="fill" style="width:50%"></span><span class="hnd" style="left:50%"></span></div>
+            </div>
+            <div class="tr">
+              <div class="lr"><span class="lb">Y</span><span class="val">0 px</span></div>
+              <div class="trk"><span class="rail"></span><span class="fill" style="width:50%"></span><span class="hnd" style="left:50%"></span></div>
+            </div>
+            <div class="tr">
+              <div class="lr"><span class="lb">Scale</span><span class="val">1.00</span></div>
+              <div class="trk"><span class="rail"></span><span class="fill" style="width:32%"></span><span class="hnd" style="left:32%"></span></div>
+            </div>
+            <div class="tr dim">
+              <div class="lr"><span class="lb">Opacity</span><span class="val">1.00</span></div>
+              <div class="trk"><span class="rail"></span><span class="fill" style="width:100%"></span><span class="hnd" style="right:0"></span></div>
+            </div>
+            <p class="reason">transform.opacity: a group has no picture to fade; set opacity on its members</p>
+
+            <div class="shead">Audio (applies to members)</div>
+            <div class="tr">
+              <div class="lr"><span class="lb">Volume</span><span class="val">1.00</span></div>
+              <div class="trk"><span class="rail"></span><span class="fill" style="width:50%"></span><span class="hnd" style="left:50%"></span></div>
+            </div>
+            <div class="checkrow"><span class="keyb off"><svg class="i" viewBox="0 0 24 24"><path d="M5 13l5 5L20 7"/></svg></span><span style="color:var(--muted)">Mute group</span></div>
+          </div>
+          <div class="foot">
+            <div class="frow2"><span class="btn off">Revert</span><span class="btn pri">Apply</span></div>
+            <span class="status">position and uniform scale only · committed 140 ms after the drag</span>
+          </div>
+        </div>
+
+        <!-- ---------- E: group, engine-owned empty ---------- -->
+        <div class="dock" style="width:318px">
+          <div class="dh">
+            <span class="nm">Lower third</span>
+            <span class="kind">Group</span>
+            <span class="sp"></span>
+            <span class="hkeys">
+              <span class="hkey on" title="Visible"><svg class="i" viewBox="0 0 24 24"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/></svg></span>
+              <span class="hkey" title="Unlocked"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 014-4"/></svg></span>
+            </span>
+          </div>
+          <div class="tabs"><span class="tab on">Source</span><span class="tab">Transform</span></div>
+          <div class="sbody">
+            <p style="font-size:12px;line-height:1.5;margin:0">No fields: this source has no settings of its own.</p>
+            <p style="font-size:10px;line-height:1.55;color:var(--muted);margin:0">
+              a container; its members have this item as their parent. Position and uniform scale only, and its volume and
+              mute apply to its members
+            </p>
+            <p class="note" style="line-height:1.55">Position and scale are on the Transform tab; members are in the Sources list.</p>
+          </div>
+        </div>
+
+        <!-- ---------- error / retry decision ---------- -->
+        <div class="dock" style="width:700px">
+          <div class="dh">
+            <span class="ttl">One error block, three fixes</span>
+            <span class="chip warn">needs a decision</span>
+            <span class="sp"></span>
+            <span class="kicker">engine text first</span>
+          </div>
+          <div class="db" style="gap:10px">
+            <div class="erow">
+              <div class="err" style="flex:1">
+                <span class="h">The engine reports:</span>
+                <span class="t">device not found: display \\.\DISPLAY2 (path \\?\DISPLAY#GSM5B7F#5&amp;…</span>
+                <div class="a"><span class="btn sm">Re-pick…</span></div>
+              </div>
+              <div class="etxt">
+                <b>The address stopped resolving.</b> Re-pick writes a new stable id beside the legacy value on the same
+                item — nothing is deleted and re-added, and the transform survives.
+              </div>
+            </div>
+
+            <div class="erow">
+              <div class="err" style="flex:1">
+                <span class="h">The engine reports:</span>
+                <span class="t">OBS plugin host restarting (attempt 4/5), next in 3.2 s</span>
+                <div class="a"><span class="btn sm pri">Retry</span><span class="btn sm ghost">Refresh</span></div>
+              </div>
+              <div class="etxt">
+                <b>This source owns a retry loop.</b> <code>ferrous_source_retry</code> only wakes a worker that gave up,
+                so the button belongs exactly where a worker exists — the OBS host, and nowhere else.
+              </div>
+            </div>
+
+            <div class="erow">
+              <div class="err" style="flex:1">
+                <span class="h">The engine reports:</span>
+                <span class="t">font "Bahnschrift SemiBold" not found</span>
+                <div class="a"><span class="lnk" style="font:9px var(--mono)">Go to Font</span></div>
+              </div>
+              <div class="etxt">
+                <b>The fix is a value in the form.</b> Image, media, browser and text have no pick field, so the
+                <code>Re-pick…</code> the code offers on every kind opens nothing on these four.
+              </div>
+            </div>
+
+            <p class="note" style="line-height:1.55">
+              Retry is not a universal fix: an unplugged camera has nothing to wake, and re-picking is what actually
+              changes its address. One block, one action, chosen by what the kind can do.
+            </p>
+          </div>
+        </div>
+
+        <!-- ---------- kind coverage ---------- -->
+        <div class="dock" style="flex:1 1 100%">
+          <div class="dh">
+            <span class="ttl">Every kind the Source tab generates</span>
+            <span class="chip">18 kinds</span>
+            <span class="sp"></span>
+            <span class="kicker">no kind is named in QML</span>
+          </div>
+          <div class="db" style="gap:10px">
+            <div class="kinds">
+              <table class="kt">
+                <tr><th style="width:27%">kind</th><th style="width:21%">label</th><th>fields · type · unit</th><th class="r" style="width:68px">add</th></tr>
+                <tr><td class="k">display_capture</td><td class="l">Display Capture</td><td class="f">monitor_index <span class="ty">choice</span> · capture_cursor <span class="ty">bool</span> · max_fps <span class="ty">int fps</span></td><td class="a">pick-first</td></tr>
+                <tr><td class="k">dxgi_display_capture</td><td class="l">Display Capture (DXGI)</td><td class="f">same three, max_fps ≤ 60 · cursor is parity only</td><td class="a">pick-first</td></tr>
+                <tr><td class="k">window_capture</td><td class="l">Window Capture</td><td class="f">title_contains <span class="ty">choice</span> · capture_cursor <span class="ty">bool</span> · max_fps <span class="ty">int fps</span></td><td class="a">pick-first</td></tr>
+                <tr><td class="k">game_capture</td><td class="l">Game Capture</td><td class="f">program <span class="ty">choice addr</span> · capture_cursor <span class="ty">bool</span> · capture_audio <span class="ty">bool</span> · max_fps <span class="ty">int fps</span></td><td class="a">immediate</td></tr>
+                <tr><td class="k">video_device</td><td class="l">Video Capture Device</td><td class="f">device <span class="ty">choice</span> · resolution <span class="ty">size</span> · fps <span class="ty">int fps</span> · audio_device <span class="ty">choice</span></td><td class="a">pick-first</td></tr>
+                <tr><td class="k">application_audio</td><td class="l">Application Audio</td><td class="f">process <span class="ty">choice addr</span></td><td class="a">pick-first</td></tr>
+                <tr><td class="k">image</td><td class="l">Image</td><td class="f">path <span class="ty">path addr</span> · png jpg bmp gif webp ico</td><td class="a">pick-first</td></tr>
+                <tr><td class="k">media</td><td class="l">Media Source</td><td class="f">input <span class="ty">path addr url</span> · looping <span class="ty">bool</span> · hw_decode <span class="ty">bool</span></td><td class="a">pick-first</td></tr>
+                <tr><td class="k">text</td><td class="l">Text</td><td class="f">text <span class="ty">multiline</span> · from_file <span class="ty">path</span> · font <span class="ty">text</span> · size <span class="ty">float px</span> · bgra <span class="ty">colour</span> · outline <span class="ty">outline</span> · background <span class="ty">colour</span> · align <span class="ty">choice</span> · wrap_width <span class="ty">int px</span></td><td class="a">immediate</td></tr>
+              </table>
+              <table class="kt">
+                <tr><th style="width:27%">kind</th><th style="width:21%">label</th><th>fields · type · unit</th><th class="r" style="width:68px">add</th></tr>
+                <tr><td class="k">color</td><td class="l">Color</td><td class="f">bgra <span class="ty">colour</span> · width <span class="ty">int px</span> · height <span class="ty">int px</span></td><td class="a">immediate</td></tr>
+                <tr><td class="k">test_pattern</td><td class="l">Test Pattern</td><td class="f">width <span class="ty">int px</span> · height <span class="ty">int px</span></td><td class="a">immediate</td></tr>
+                <tr><td class="k">scene</td><td class="l">Scene</td><td class="f">name <span class="ty">choice addr</span></td><td class="a">pick-first</td></tr>
+                <tr><td class="k">clone</td><td class="l">Source Clone</td><td class="f">source <span class="ty">item id addr</span></td><td class="a">pick-first</td></tr>
+                <tr><td class="k">group</td><td class="l">Group</td><td class="f">none — <span class="ty">engine_owned</span>, the Transform tab is the editor</td><td class="a">immediate</td></tr>
+                <tr><td class="k">browser</td><td class="l">Browser</td><td class="f">url <span class="ty">text addr</span> · width <span class="ty">int px</span> · height <span class="ty">int px</span> · fps <span class="ty">int fps</span> · css <span class="ty">multiline</span></td><td class="a">pick-first</td></tr>
+                <tr><td class="k">link_receiver</td><td class="l">Ferrous Link</td><td class="f">sender <span class="ty">text addr</span> · pin <span class="ty">text secret</span></td><td class="a">pick-first</td></tr>
+                <tr><td class="k">plugin</td><td class="l">Plugin Source</td><td class="f">plugin <span class="ty">choice addr</span> · settings <span class="ty">json</span></td><td class="a">pick-first</td></tr>
+                <tr><td class="k">obs_plugin</td><td class="l">OBS Plugin Source</td><td class="f">type_id <span class="ty">choice addr</span> · name <span class="ty">text</span> · settings <span class="ty">json</span> → the property form (below)</td><td class="a">pick-first</td></tr>
+              </table>
+            </div>
+            <p class="note" style="line-height:1.6">
+              No microphone and no output-device kind: audio comes from a camera's optional <b>audio_device</b>, from
+              Application Audio (one app's loopback), or from the mixer — which is an output, not a source. An “audio
+              input” and an “audio output” source would be two new catalog entries, not two new forms: the form is
+              generated from <b>fields</b> either way.
+            </p>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>panels 420 · 420 · 420 · 420 · 318 · 700 px</span><span class="b">|</span>
+          <span>26 px inputs · mono numbers with their unit printed beside them</span><span class="b">|</span>
+          <span>the address tag appears only where the catalog sets <code>address</code></span><span class="b">|</span>
+          <span>the “Go to Font” action and the header keys are new (see the rail)</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">header</span><span class="v">Name, kind chip, eye and lock in one 30 px row — the same two keys the Sources tree uses. Today identity is split: KDDW's title bar, the 28 px rail (kind · name), and a Visible button inside the Transform tab.</span></div>
+          <div class="rl"><span class="k">rows</span><span class="v">Every row is <code>fields[]</code> from the catalog, in catalog order. Adding a kind adds no QML: there is no <code>if (kind === …)</code> anywhere in the editor.</span></div>
+          <div class="rl"><span class="k">draft</span><span class="v">An edit touches the draft, never the engine. Apply writes the whole <code>source</code> once and the editor re-reads the collection — “Applied — the engine stored this config”.</span></div>
+          <div class="rl"><span class="k">address</span><span class="v">A row the catalog marks <code>address</code> carries a 9 px tag, because changing it re-opens the capture. Ten of the eighteen kinds carry one — a monitor, a window and a camera are re-picked, not re-typed.</span></div>
+          <div class="rl"><span class="k">numbers</span><span class="v">Mono, right-aligned, unit outside the box in 9 px: <code>120 fps</code>, <code>48.00 px</code>. The unit is a label, not part of the value.</span></div>
+          <div class="rl"><span class="k">footer</span><span class="v">One dirty flag for the whole source: Revert and Apply. A disabled Apply reads “No edit to apply” rather than going quiet.</span></div>
+        </div>
+
+        <div class="rcard">
+          <h3>States</h3>
+          <div class="states">
+            <div class="st"><span class="dot good"></span><span>clean</span><span class="sp"></span><span class="n">Apply off</span></div>
+            <div class="st"><span class="dot acc"></span><span>edited</span><span class="sp"></span><span class="n">Apply lit</span></div>
+            <div class="st"><span class="dot bad"></span><span>apply failed</span><span class="sp"></span><span class="n">“Apply failed: …”</span></div>
+            <div class="st"><span class="dot warn"></span><span>engine error</span><span class="sp"></span><span class="n">2 lines max</span></div>
+            <div class="st"><span class="dot warn"></span><span>device missing</span><span class="sp"></span><span class="n">config kept</span></div>
+            <div class="st"><span class="dot none"></span><span>unknown kind</span><span class="sp"></span><span class="n">raw JSON</span></div>
+            <div class="st"><span class="dot none"></span><span>engine-owned, no fields</span><span class="sp"></span><span class="n">group</span></div>
+            <div class="st"><span class="dot acc"></span><span>create mode</span><span class="sp"></span><span class="n">Cancel · Create</span></div>
+          </div>
+          <p class="rnote" style="margin-top:8px">
+            An unknown kind is shown as read-only JSON and never rewritten. A pick-first kind opens in create mode with a
+            name field; Create stays off until every <code>needs_pick</code> field is filled, and the footer says
+            “Fill in: Monitor”.
+          </p>
+        </div>
+
+        <div class="rcard">
+          <h3>New here</h3>
+          <div class="rl"><span class="k">re-pick</span><span class="v">Official today on every kind. It should follow <code>firstPickField()</code>: image, media, browser and text have none, so the button opens nothing.</span></div>
+          <div class="rl"><span class="k">row mark</span><span class="v">The engine sends one string, not a field. The mockup also marks the row that owns it — a proposal, not something <code>source_info</code> can say yet.</span></div>
+          <div class="rl"><span class="k">length</span><span class="v">The block is 68 px and two lines. A full device path is longer; the mockup keeps the elision and asks for a copy action plus the full text on hover.</span></div>
+          <div class="rl"><span class="k">keyboard</span><span class="v">The scroll area is its own Tab stop and owns Page Up/Down, Home and End. Rows never take those keys.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 OBS PROPERTY FORM ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">2</span><h2>OBS property form</h2><span class="file">ObsPropertyForm.qml · SettingsDialog.qml</span></div>
+    <p class="stag">
+      A plugin's own tree, drawn by the same rules. The node list is the plugin's; the form may not invent a row, may not
+      show a row the plugin hides, and may not keep a value the host did not answer with.
+    </p>
+
+    <div class="pair">
+      <div class="stage">
+
+        <!-- ---------- F: plugin form, running ---------- -->
+        <div class="dock sx">
+          <div class="dh">
+            <span class="nm">Stream text</span>
+            <span class="kind">OBS Plugin Source</span>
+            <span class="sp"></span>
+            <span class="hkeys">
+              <span class="hkey on" title="Visible"><svg class="i" viewBox="0 0 24 24"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/></svg></span>
+              <span class="hkey" title="Unlocked"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 014-4"/></svg></span>
+              <span class="hkey" title="Panel menu"><svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></span>
+            </span>
+          </div>
+          <div class="tabs"><span class="tab on">Source</span><span class="tab">Transform</span></div>
+          <div class="pbody">
+            <div class="trow"><span class="t12">OBS Plugin Source</span><span class="sp"></span><span class="nchip">1920 × 1080</span></div>
+            <div class="obshead">
+              <span class="k">OBS PLUGIN</span>
+              <span class="ty">text_ft2_source_v2</span>
+              <span class="pid">host 21344</span>
+              <span class="sp" style="flex:1"></span>
+              <span class="btn sm ghost">Refresh</span>
+            </div>
+
+            <div class="obrow">
+              <div class="obl"><span>text</span><span class="spr"></span><span class="mdot"></span></div>
+              <div class="obd">Text</div>
+              <div class="ctl" style="height:56px;align-items:flex-start;padding:6px 7px">
+                <span class="v" style="white-space:normal;line-height:1.45">Stream starting in 5</span>
+              </div>
+            </div>
+
+            <div class="obrow">
+              <div class="obl"><span>font</span></div>
+              <div class="obd">Font</div>
+              <div class="fontline">font: {"face":"Bahnschrift","size":48,"style":"SemiBold","flags":0}<br>· the font picker is not exposed by the ABI</div>
+            </div>
+
+            <div class="grp"><svg class="i sm" viewBox="0 0 24 24" style="color:#5d6779"><path d="M6 9l6 6 6-6"/></svg><span>rendering</span><span class="n">Rendering</span></div>
+
+            <div class="obrow">
+              <div class="obl"><span>color1</span><span class="spr"></span><span class="mdot"></span></div>
+              <div class="obd">Color</div>
+              <div class="combo" style="grid-template-columns:44px minmax(0,1fr) 62px">
+                <span class="lsw" style="width:44px;height:22px;background:#ffc04d"></span>
+                <span class="ctl mono" style="height:22px;border:0;background:transparent;padding:0"><span class="v" style="color:#6f7b90">0xFF4DC0FF</span></span>
+                <span class="mini" style="height:22px">Choose…</span>
+              </div>
+            </div>
+
+            <div class="obrow">
+              <div class="obl"><span>outline</span></div>
+              <div class="obd">Outline</div>
+              <div class="checkrow"><span class="keyb off"><svg class="i" viewBox="0 0 24 24"><path d="M5 13l5 5L20 7"/></svg></span><span style="color:var(--muted)">Off</span></div>
+            </div>
+
+            <div class="obrow dis">
+              <div class="obl"><span>outline_color</span></div>
+              <div class="obd">Outline Color</div>
+              <div class="combo" style="grid-template-columns:44px minmax(0,1fr) 62px">
+                <span class="lsw" style="width:44px;height:22px;background:#000000"></span>
+                <span class="ctl mono dim" style="height:22px;border:0;background:transparent;padding:0"><span class="v" style="color:#6f7b90">0xFF000000</span></span>
+                <span class="mini" style="height:22px">Choose…</span>
+              </div>
+            </div>
+            <p class="note" style="margin-top:-4px">the plugin disables this row while Outline is off · the ABI sends <b>enabled:false</b>, not a reason</p>
+
+            <div class="obrow">
+              <div class="obl"><span>align</span></div>
+              <div class="obd">Alignment</div>
+              <div class="ctl"><span class="v">Center</span><svg class="i sm chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></div>
+            </div>
+
+            <div class="obrow">
+              <div class="obl"><span>custom_width</span><span class="spr"></span><span class="mdot"></span></div>
+              <div class="obd">Custom Width</div>
+              <div class="checkrow"><span class="keyb on"><svg class="i" viewBox="0 0 24 24"><path d="M5 13l5 5L20 7"/></svg></span><span>On</span></div>
+            </div>
+
+            <div class="obrow revealed">
+              <div class="obl"><span>word_wrap</span><span class="spr"></span><span class="revtag">appears when custom_width is on</span></div>
+              <div class="obd">Word Wrap</div>
+              <div class="tr">
+                <div class="lr"><span class="lb" style="font-size:10px">wrap width</span><span class="val">640 px</span></div>
+                <div class="trk"><span class="rail"></span><span class="fill" style="width:32%"></span><span class="hnd" style="left:32%"></span></div>
+              </div>
+            </div>
+
+            <div class="obrow">
+              <div class="obl"><span>file</span></div>
+              <div class="obd">Text File</div>
+              <div class="combo" style="grid-template-columns:minmax(0,1fr) 62px">
+                <span class="ctl mono"><span class="v">D:\captions\now-playing.txt</span></span>
+                <span class="mini">Browse…</span>
+              </div>
+            </div>
+
+            <div class="obrow">
+              <div class="obl"><span>reload</span></div>
+              <div class="obd">Reload the file</div>
+              <span class="btn sm" style="justify-self:start">reload</span>
+            </div>
+
+            <div class="obrow">
+              <div class="obl"><span>last_error</span></div>
+              <div class="obd">Last Error</div>
+              <div class="fontline" style="color:#8b95a6">no error</div>
+            </div>
+          </div>
+          <div class="foot">
+            <div class="fhead"><span class="fcount">3 changes</span><span class="sp" style="flex:1"></span><span class="kicker">staged</span></div>
+            <div class="drow"><span class="dn">text</span><span class="dv">"Ferrous Studio" → <b>"Stream starting in 5"</b></span><span class="rv">↺</span></div>
+            <div class="drow"><span class="dn">color1</span><span class="dv">0xFFFFFFFF → <b>0xFF4DC0FF</b></span><span class="rv">↺</span></div>
+            <div class="drow"><span class="dn">custom_width</span><span class="dv">off → <b>on</b></span><span class="rv">↺</span></div>
+            <div class="frow2"><span class="btn ghost">Revert all</span><span class="btn pri">Apply 3 changes</span></div>
+            <p class="note" style="line-height:1.55">One source update carries all three keys; the host merges the patch onto the settings it holds, so keys the form does not draw keep their values.</p>
+            <p class="note" style="line-height:1.55"><span class="tag prop">proposed</span> today each row writes its own key immediately — this footer batches them, like Settings.</p>
+          </div>
+        </div>
+
+        <!-- ---------- G: plugin host down ---------- -->
+        <div class="dock sx">
+          <div class="dh">
+            <span class="nm">Alerts box</span>
+            <span class="kind">OBS Plugin Source</span>
+            <span class="sp"></span>
+            <span class="hkeys">
+              <span class="hkey on" title="Visible"><svg class="i" viewBox="0 0 24 24"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/></svg></span>
+              <span class="hkey" title="Unlocked"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 014-4"/></svg></span>
+              <span class="hkey" title="Panel menu"><svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></span>
+            </span>
+          </div>
+          <div class="tabs"><span class="tab on">Source</span><span class="tab">Transform</span></div>
+          <div class="pbody">
+            <div class="trow"><span class="t12">OBS Plugin Source</span><span class="sp"></span><span class="nchip">1920 × 1080</span></div>
+            <div class="obshead">
+              <span class="k">OBS PLUGIN</span>
+              <span class="ty">browser_source</span>
+              <span class="pid">host —</span>
+              <span class="sp" style="flex:1"></span>
+              <span class="btn sm ghost">Refresh</span>
+            </div>
+
+            <div class="err" style="padding:8px;gap:4px">
+              <span style="font-size:10px;font-weight:700;color:var(--warn)">The OBS plugin host is not running for this source.</span>
+              <span class="t">OBS plugin host restarting (attempt 4/5), next in 3.2 s</span>
+              <div class="a"><span class="btn sm pri">Retry</span><span class="btn sm ghost">Refresh</span></div>
+              <span class="why">Retry requested — the engine starts the host on its own thread.</span>
+            </div>
+
+            <div style="border:1px dashed var(--line);border-radius:8px;padding:12px 10px;text-align:center">
+              <p style="font-size:10.5px;color:#7e8899;line-height:1.55;margin:0">
+                No properties to show: the tree is the host's answer, and there is no host to ask.
+                The last picture it sent is still on screen.
+              </p>
+            </div>
+
+            <p class="note" style="line-height:1.55">Settings already stored on the source are untouched while the host is down; a retry rebuilds the host from them.</p>
+          </div>
+          <div class="foot">
+            <div class="frow2"><span class="btn off">Revert</span><span class="btn off">Apply</span></div>
+            <span class="status">No edit to apply</span>
+          </div>
+        </div>
+
+        <!-- ---------- 12 node kinds ---------- -->
+        <div class="dock" style="flex:1 1 100%">
+          <div class="dh">
+            <span class="ttl">The twelve rows the tree can produce</span>
+            <span class="chip">11 ABI kinds → 12 rows</span>
+            <span class="sp"></span>
+            <span class="kicker">none of them invented</span>
+          </div>
+          <div class="db">
+            <div class="leg">
+              <div class="lc">
+                <div class="lt"><span class="lk"><svg class="i" viewBox="0 0 24 24"><path d="M5 13l5 5L20 7"/></svg></span>bool<span class="ct">key</span></div>
+                <div class="lrow"><span class="lk" style="width:18px;height:18px;border-radius:3px"><svg class="i" viewBox="0 0 24 24" style="width:10px;height:10px"><path d="M5 13l5 5L20 7"/></svg></span><span style="font-size:11px;color:var(--text)">On</span></div>
+                <div class="ld">18 px box, accent fill; never a switch</div>
+              </div>
+              <div class="lc">
+                <div class="lt">int / float · range<span class="ct">shared row</span></div>
+                <div class="lrow"><span class="lsl"><span class="rail"></span><span class="fill" style="width:46%"></span><span class="hnd" style="left:46%"></span></span><span class="lmini">100 %</span></div>
+                <div class="ld">TransformRow: scrub chip + slider</div>
+              </div>
+              <div class="lc">
+                <div class="lt">int / float · no range<span class="ct">entry</span></div>
+                <div class="lrow"><span class="lbox">640</span></div>
+                <div class="ld">mono, right-aligned, unit outside</div>
+              </div>
+              <div class="lc">
+                <div class="lt">text<span class="ct">one line</span></div>
+                <div class="lrow"><span class="lbox">Ferrous Studio</span></div>
+                <div class="ld">password → dots, info → never an input</div>
+              </div>
+              <div class="lc">
+                <div class="lt">text · multiline</div>
+                <div class="lrow"><span class="lbox" style="height:34px;align-items:flex-start;padding-top:5px">stream title…</span></div>
+                <div class="ld">64 px area, commits on blur</div>
+              </div>
+              <div class="lc">
+                <div class="lt">text · info<span class="ct">label</span></div>
+                <div class="lrow"><span class="ld" style="font-family:var(--mono);color:#8b95a6">no error</span></div>
+                <div class="ld">the plugin's words, read-only</div>
+              </div>
+              <div class="lc">
+                <div class="lt">path<span class="ct">entry + Browse…</span></div>
+                <div class="lrow"><span class="lbox">…\now-playing.txt</span><span class="lmini">Browse…</span></div>
+                <div class="ld">filter, save and directory come from the node</div>
+              </div>
+              <div class="lc">
+                <div class="lt">list<span class="ct">combo</span></div>
+                <div class="lrow"><span class="lbox">Center<svg class="i sm chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></span></div>
+                <div class="ld">items come from the node, not us</div>
+              </div>
+              <div class="lc">
+                <div class="lt">color</div>
+                <div class="lrow"><span class="lsw" style="background:#ffc04d"></span><span class="lbox" style="flex:1">0xFF4DC0FF</span></div>
+                <div class="ld">libobs packs BGRA, the dialog ARGB</div>
+              </div>
+              <div class="lc">
+                <div class="lt">button<span class="ct">click → host</span></div>
+                <div class="lrow"><span class="lmini">reload</span></div>
+                <div class="ld">re-asks; may change nothing on screen</div>
+              </div>
+              <div class="lc">
+                <div class="lt">font / other<span class="ct">read-only</span></div>
+                <div class="lrow"><span class="ld" style="font-family:var(--mono);color:#6f7b90">font: {…} · no picker in the ABI<br>OBS type 10 · value: true</span></div>
+              </div>
+              <div class="lc">
+                <div class="lt">group<span class="ct">section</span></div>
+                <div class="lrow"><span class="lrule">rendering</span></div>
+                <div class="ld">header + rule, children indented 10 px</div>
+              </div>
+            </div>
+            <p class="note" style="line-height:1.6">
+              Twelve rows, eleven kinds: <b>text</b> splits into one line, a 64 px area and a label that is not an input,
+              and <b>font</b> and <b>other</b> are one read-only row design, because the ABI exposes no editor for either.
+              A node with <b>visible:false</b> is not a thirteenth row — it is dropped before the list is built.
+            </p>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>panels 420 + 420 · legend 1042 px</span><span class="b">|</span>
+          <span>the group is a header, not a widget</span><span class="b">|</span>
+          <span>custom_width off removes word_wrap entirely — the row is not greyed, it is absent</span><span class="b">|</span>
+          <span>the tree is a plugin's shape (text_ft2_source_v2), not a catalog kind</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">label</span><span class="v">The row prints the node's <code>name</code> as its label and its <code>description</code> underneath — the opposite of OBS, where the description is the label. Swapping them would mean a label a user can read (<code>is_looping</code> → “Loop”) and a key kept as identity.</span></div>
+          <div class="rl"><span class="k">modified</span><span class="v">An amber 5 px dot on the row, and the same row listed in the footer as old → new with its own ↺. Per row, not per form: one bad path should not cost three good edits.</span></div>
+          <div class="rl"><span class="k">conditional</span><span class="v"><code>visible:false</code> is dropped by <code>flatten()</code>, so the row is absent, never disabled. The revealed row arrives with the host's next answer — the form never guesses.</span></div>
+          <div class="rl"><span class="k">disabled</span><span class="v"><code>enabled:false</code> dims the row to 40 %. The ABI sends no reason, so the line under it says exactly that.</span></div>
+          <div class="rl"><span class="k">groups</span><span class="v">A group is a section header, a chevron and a hairline; its children are indented 10 px. It never takes a value. Today the chevron is missing and every group is always open — collapse is per form, not stored.</span></div>
+          <div class="rl"><span class="k">host</span><span class="v">Type id and host pid in mono, 9 px, beside the form's own Refresh. The pid is the only way to tell two hosts apart in a log.</span></div>
+        </div>
+
+        <div class="rcard">
+          <h3>Why a footer</h3>
+          <p class="rnote">
+            A plugin row writes one key at a time today, so a half-typed path is already at the host before the user stops
+            typing. Staging it costs nothing extra: the host already merges a patch onto the settings it holds, so
+            <b>Apply 3 changes</b> is one update carrying three keys — and hidden keys keep their values, which is the
+            property the whole form depends on.
+          </p>
+          <div class="rl" style="margin-top:6px"><span class="k">warning</span><span class="v">A write can restart the source. If it can, the footer says so, the way Settings marks a field <code>RESTARTS OUTPUT</code>.</span></div>
+        </div>
+
+        <div class="rcard">
+          <h3>Where retry lives</h3>
+          <div class="rl"><span class="k">here</span><span class="v">The form owns Retry, because it owns the only state that can be retried: <code>not_running</code> / <code>error</code> from the host, with the attempt in the engine's own status line.</span></div>
+          <div class="rl"><span class="k">there</span><span class="v">The catalog editor has no retry — it has Re-pick. That is why the two panels do not share a banner: the fix is different, so the button is.</span></div>
+          <div class="rl"><span class="k">never</span><span class="v">Do not show both. A Retry that cannot wake anything is worse than no Retry.</span></div>
+          <div class="rl"><span class="k">blank</span><span class="v">While the host is down the form draws the banner and nothing under it. The mockup adds one sentence saying why the tree is missing — an empty panel reads as a bug.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<style>
+  .erow{display:grid;grid-template-columns:340px minmax(0,1fr);gap:12px;align-items:start}
+  .etxt{font-size:10.5px;line-height:1.55;color:#7e8899}
+  .etxt b{color:#c9d3e4;font-weight:600}
+  .etxt code{font:9.5px var(--mono);color:#9fb2d8}
+</style>
+
+</body>
+</html>
+
+
