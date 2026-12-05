@@ -1,0 +1,401 @@
+diff --git a/ui-qt/Main.qml b/ui-qt/Main.qml
+index 146cf76..0ab936d 100644
+--- a/ui-qt/Main.qml
++++ b/ui-qt/Main.qml
+@@ -39,12 +39,28 @@ ApplicationWindow {
+     // laptop at 125 % only has 1092x614 logical px, which used to be smaller
+     // than the old 1100x700 minimum. Screen.* is already device independent in
+     // Qt 6, so there is no second /devicePixelRatio here.
+-    width: Math.min(1440, Math.max(800, Screen.desktopAvailableWidth - 80))
+-    height: Math.min(860, Math.max(520, Screen.desktopAvailableHeight - 80))
+-    // Preferred 1100x700, but never larger than the screen: a 1366x768 panel at
+-    // 125 % only offers 1092x614 logical px.
+-    minimumWidth: Math.max(720, Math.min(1100, Screen.desktopAvailableWidth - 32))
+-    minimumHeight: Math.max(480, Math.min(700, Screen.desktopAvailableHeight - 32))
++    // Neither the default size nor the floor may exceed the work area (docs/A11Y-GAPS.md §4):
++    // the old 520 px height floor was taller than the 911x512 area of a 1366x768 panel at 150 %,
++    // so the status bar fell off the screen. At 100 % text on every screen that fits the old
++    // sizes the numbers are unchanged (1440x860 default, 1100x700 floor); the floors grow with
++    // the Windows text size (Theme.scaled) but are always held 16 px inside the work area.
++    function windowGeometry(workW, workH, textScale) {
++        const sc = function (px) { return Math.round(px * textScale) }
++        const minW = Math.min(workW - 16, Math.max(sc(720), Math.min(1100, workW - 32)))
++        const minH = Math.min(workH - 16, Math.max(sc(480), Math.min(700, workH - 32)))
++        return {
++            width: Math.max(minW, Math.min(1440, Math.max(Math.min(800, workW - 16), workW - 80))),
++            height: Math.max(minH, Math.min(860, Math.max(Math.min(520, workH - 16), workH - 80))),
++            minWidth: minW,
++            minHeight: minH
++        }
++    }
++    readonly property var windowBox: windowGeometry(Screen.desktopAvailableWidth,
++                                                    Screen.desktopAvailableHeight, Theme.textScale)
++    width: windowBox.width
++    height: windowBox.height
++    minimumWidth: windowBox.minWidth
++    minimumHeight: windowBox.minHeight
+     visible: true
+     title: "Ferrous Studio — Qt Shell"
+     color: Theme.bg
+@@ -198,6 +214,8 @@ ApplicationWindow {
+     property int verifyWaitTicks: 0
+     // Scene-group cases (396..): ids and snapshots carried between steps.
+     property var verifyGrp: ({})
++    // Accessibility pass cases (416..): ids and snapshots carried between steps.
++    property var verifyA11y: ({})
+ 
+     // Stops the evidence run with a machine-readable line and a real exit code, so a script (or
+     // an agent) can gate on the process instead of reading the log for booleans. Cases that
+@@ -1155,10 +1173,20 @@ ApplicationWindow {
+         function onFrameSwapped() { root.framesThisSecond += 1 }
+     }
+ 
++    // The compositor-fps readout (preview HUD, toolbar) is only read while an engine is up and the
++    // window is the one in front; with no engine or in the background nothing shows it, so the
++    // 1 Hz wakeup is not paid for the whole session (docs/A11Y-GAPS.md §5). verify and bench runs
++    // always sample.
+     Timer {
+         interval: 1000
+         repeat: true
+-        running: true
++        running: verifyMode || benchMode || (engineBridge.ready && root.active)
++        onRunningChanged: {
++            if (!running) {
++                root.measuredFps = 0
++                root.framesThisSecond = 0
++            }
++        }
+         onTriggered: {
+             root.measuredFps = root.framesThisSecond;
+             root.framesThisSecond = 0;
+@@ -1765,6 +1793,7 @@ ApplicationWindow {
+         }
+ 
+         StatusBar {
++            id: statusBar
+             Layout.fillWidth: true
+             nativeFallback: root.nativeFallback
+             diagnostics: root.diagnosticsMode
+@@ -6723,12 +6752,10 @@ ApplicationWindow {
+                             "|", dockLayout.floatingBoundsReport())
+                 dockLayout.dockPanel("stats")
+                 // Restore the window for the final capture.
+-                root.minimumWidth = Math.max(720, Math.min(1100,
+-                                                          Screen.desktopAvailableWidth - 32))
+-                root.minimumHeight = Math.max(480, Math.min(700,
+-                                                           Screen.desktopAvailableHeight - 32))
+-                root.width = Math.min(1440, Math.max(800, Screen.desktopAvailableWidth - 80))
+-                root.height = Math.min(860, Math.max(520, Screen.desktopAvailableHeight - 80))
++                root.minimumWidth = root.windowBox.minWidth
++                root.minimumHeight = root.windowBox.minHeight
++                root.width = root.windowBox.width
++                root.height = root.windowBox.height
+                 break
+             case 348:
+                 dockLayout.captureRoot(verifyDir + "/347-a11y-restored.png")
+@@ -7759,7 +7786,304 @@ ApplicationWindow {
+                     dockLayout.dockPanel("sources")
+                     dockLayout.dockPanel("properties")
+                     console.log("[verify] scene groups cases done | failures:", root.verifyFailures)
+-                    // The single exit of the run (it was case 395's): a failing assert fails it.
++                }
++                break
++            case 416:
++                // ---- accessibility pass (docs/A11Y-GAPS.md): keyboard reorder -------------------
++                // Every key below travels the shipping path (window -> focus item -> handler)
++                // through a11yProbe.sendKey, not a direct call into the panel.
++                {
++                    root.requestActivate()
++                    root.verifyA11y = ({ scenesBefore: engineBridge.scenes.length })
++                    while (engineBridge.scenes.length < 3)
++                        engineBridge.addScene("A11y scene " + (engineBridge.scenes.length + 1))
++                }
++                break
++            case 417:
++                {
++                    dockLayout.activatePanel("scenes")
++                    scenesPanel.selectScene(0)
++                    scenesPanel.focusList()
++                    root.verifyA11y.names = engineBridge.scenes.map(function (s) { return String(s.name) })
++                    a11yProbe.sendKey(Qt.Key_Down, Qt.ControlModifier)
++                }
++                break
++            case 418:
++                {
++                    const before = root.verifyA11y.names
++                    const now = engineBridge.scenes.map(function (s) { return String(s.name) })
++                    root.verifyAssert("a11y: Ctrl+Down moves the selected scene down one place",
++                                      now[1] === before[0] && now[0] === before[1])
++                    root.verifyAssert("a11y: the scene selection follows the moved scene",
++                                      scenesPanel.selectedIndex === 1
++                                      && scenesPanel.selectedScene === before[0])
++                    a11yProbe.sendKey(Qt.Key_Up, Qt.ControlModifier)
++                }
++                break
++            case 419:
++                {
++                    const before = root.verifyA11y.names
++                    const now = engineBridge.scenes.map(function (s) { return String(s.name) })
++                    root.verifyAssert("a11y: Ctrl+Up puts the scene back",
++                                      now.join("|") === before.join("|") && scenesPanel.selectedIndex === 0)
++                    // Already first: nothing moves, nothing throws.
++                    a11yProbe.sendKey(Qt.Key_Up, Qt.ControlModifier)
++                }
++                break
++            case 420:
++                {
++                    const before = root.verifyA11y.names
++                    const now = engineBridge.scenes.map(function (s) { return String(s.name) })
++                    root.verifyAssert("a11y: Ctrl+Up on the first scene is a no-op",
++                                      now.join("|") === before.join("|") && scenesPanel.selectedIndex === 0)
++                    // Sources: a scene of its own with three plain items.
++                    engineBridge.addScene("A11y sources")
++                }
++                break
++            case 421:
++                {
++                    scenesPanel.selectScene(engineBridge.scenes.length - 1)
++                    engineBridge.addSource("test_pattern", "A11y A")
++                    engineBridge.addSource("test_pattern", "A11y B")
++                    engineBridge.addSource("test_pattern", "A11y C")
++                }
++                break
++            case 422:
++                {
++                    root.verifyAssert("a11y: three test sources exist", engineBridge.sources.length === 3)
++                    dockLayout.activatePanel("sources")
++                    sourcesPanel.selectIndex(0)
++                    sourcesPanel.focusList()
++                    root.verifyA11y.sourceIdA = Number(engineBridge.sources[0].id)
++                    a11yProbe.sendKey(Qt.Key_Down, Qt.ControlModifier)
++                }
++                break
++            case 423:
++                {
++                    const names = engineBridge.sources.map(function (s) { return String(s.name) })
++                    root.verifyAssert("a11y: Ctrl+Down moves the selected source down one place ("
++                                      + names.join(",") + ")",
++                                      names[0] === "A11y B" && names[1] === "A11y A")
++                    root.verifyAssert("a11y: the source selection follows the moved row",
++                                      Number(sourcesPanel.selectedSourceId) === root.verifyA11y.sourceIdA)
++                    a11yProbe.sendKey(Qt.Key_L, Qt.ControlModifier)
++                }
++                break
++            case 424:
++                {
++                    let locked = false
++                    for (let i = 0; i < engineBridge.sources.length; ++i) {
++                        if (Number(engineBridge.sources[i].id) === root.verifyA11y.sourceIdA)
++                            locked = engineBridge.sources[i].locked === true
++                    }
++                    root.verifyAssert("a11y: Ctrl+L locks the current source", locked)
++                    a11yProbe.sendKey(Qt.Key_Down, Qt.ControlModifier)
++                }
++                break
++            case 425:
++                {
++                    const names = engineBridge.sources.map(function (s) { return String(s.name) })
++                    root.verifyAssert("a11y: a locked source does not move on Ctrl+Down",
++                                      names[1] === "A11y A")
++                    root.verifyAssert("a11y: the refusal says why, inline",
++                                      sourcesPanel.actionError.indexOf("locked") >= 0)
++                    a11yProbe.sendKey(Qt.Key_L, Qt.ControlModifier)
++                }
++                break
++            case 426:
++                {
++                    let locked = true
++                    for (let i = 0; i < engineBridge.sources.length; ++i) {
++                        if (Number(engineBridge.sources[i].id) === root.verifyA11y.sourceIdA)
++                            locked = engineBridge.sources[i].locked === true
++                    }
++                    root.verifyAssert("a11y: Ctrl+L unlocks it again", !locked)
++                    sourcesPanel.selectIndex(engineBridge.sources.length - 1)
++                    sourcesPanel.focusList()
++                    a11yProbe.sendKey(Qt.Key_Down, Qt.ControlModifier)
++                }
++                break
++            case 427:
++                {
++                    const names = engineBridge.sources.map(function (s) { return String(s.name) })
++                    root.verifyAssert("a11y: Ctrl+Down on the last source is a no-op",
++                                      names[2] === "A11y C")
++                    root.verifyAssert("a11y: ...and says it is already last",
++                                      sourcesPanel.actionError.indexOf("last") >= 0)
++                    // Clean up the scenes this block made.
++                    while (engineBridge.scenes.length > root.verifyA11y.scenesBefore)
++                        engineBridge.removeScene(engineBridge.scenes.length - 1)
++                    scenesPanel.selectScene(0)
++                }
++                break
++            case 428:
++                // ---- roving focus in the pad grid ----------------------------------------------
++                {
++                    if (!soundboardDw.isOpen)
++                        soundboardDw.open()
++                    while (soundboardPanel.padCount < 4)
++                        soundboardPanel.addPad({ label: "A11y pad " + (soundboardPanel.padCount + 1),
++                                                 soundName: "a11y.wav", soundSlot: "1", hotkey: "",
++                                                 color: "", holdMode: "latch", retrigger: "restart",
++                                                 volume: 1.0 })
++                    soundboardPanel.closeEditor()
++                    dockLayout.floatPanel("soundboard", 640, 420)
++                }
++                break
++            case 429:
++                {
++                    root.requestActivate()
++                    soundboardPanel.movePadFocus(1, Qt.Key_Home)   // keyboard to the first pad
++                    root.verifyAssert("a11y: the pad grid starts on its first pad",
++                                      soundboardPanel.rovingIndex === 0)
++                    a11yProbe.sendKey(Qt.Key_Right)
++                }
++                break
++            case 430:
++                {
++                    root.verifyAssert("a11y: Right moves the keyboard to the next pad",
++                                      soundboardPanel.rovingIndex === 1)
++                    a11yProbe.sendKey(Qt.Key_End)
++                }
++                break
++            case 431:
++                {
++                    root.verifyAssert("a11y: End moves to the last pad",
++                                      soundboardPanel.rovingIndex === soundboardPanel.padCount - 1)
++                    let padStops = 0
++                    const stops = a11yProbe.focusOrder(200)
++                    for (let i = 0; i < stops.length; ++i) {
++                        if (stops[i].indexOf("SoundboardPad") >= 0)
++                            padStops += 1
++                    }
++                    console.log("[verify] a11y pad grid Tab stops:", padStops, "| expected 1")
++                    root.verifyAssert("a11y: the pad grid is one Tab stop (" + padStops + ")", padStops <= 1)
++                    dockLayout.dockPanel("soundboard")
++                }
++                break
++            case 432:
++                // ---- text size: the ramp, the window floors, and what is left on screen ---------
++                {
++                    root.verifyAssert("a11y text size: 100 % keeps the shipped ramp",
++                                      Theme.textScale === 1 && Theme.fontBody === 12
++                                      && Theme.fontMicro === 9 && Theme.controlMd === 28)
++                    Theme.textScaleOverride = 1.25
++                }
++                break
++            case 433:
++                {
++                    root.verifyAssert("a11y text size: 125 % ramp (" + Theme.fontBody + "/" + Theme.fontMeta
++                                      + "/" + Theme.fontMicro + ")",
++                                      Theme.fontBody === 15 && Theme.fontMeta === 13 && Theme.fontMicro === 11
++                                      && Theme.controlMd === 35)
++                    dockLayout.captureRoot(verifyDir + "/a11y-text-125.png")
++                    Theme.textScaleOverride = 1.5
++                }
++                break
++            case 434:
++                {
++                    root.verifyAssert("a11y text size: 150 % ramp", Theme.fontBody === 18
++                                      && Theme.fontMeta === 15 && Theme.controlMd === 42)
++                    const geo = root.windowGeometry(911, 512, Theme.textScale)
++                    root.verifyAssert("a11y text size: 150 % on 1366x768 keeps the window inside the "
++                                      + "911x512 work area (" + geo.width + "x" + geo.height + ", min "
++                                      + geo.minWidth + "x" + geo.minHeight + ")",
++                                      geo.height <= 512 - 16 && geo.width <= 911 - 16
++                                      && geo.minHeight <= geo.height && geo.minWidth <= geo.width)
++                    // The status bar is the last row of the window: it must end inside it.
++                    root.verifyAssert("a11y text size: the status bar is still inside the window",
++                                      statusBar.mapToItem(null, 0, statusBar.height).y <= root.height + 1)
++                    dockLayout.captureRoot(verifyDir + "/a11y-text-150.png")
++                    Theme.textScaleOverride = 2.0
++                }
++                break
++            case 435:
++                {
++                    root.verifyAssert("a11y text size: 200 % ramp", Theme.fontBody === 24
++                                      && Theme.controlMd === 56)
++                    const geo = root.windowGeometry(911, 512, Theme.textScale)
++                    root.verifyAssert("a11y text size: 200 % window is clamped to the work area",
++                                      geo.height <= 512 - 16 && geo.minHeight <= geo.height)
++                    dockLayout.captureRoot(verifyDir + "/a11y-text-200.png")
++                    Theme.textScaleOverride = 0
++                }
++                break
++            case 436:
++                {
++                    root.verifyAssert("a11y text size: back to 100 % restores the ramp",
++                                      Theme.fontBody === 12 && Theme.controlMd === 28)
++                    // Window geometry at the sizes the work order names, 100 % text.
++                    const small = root.windowGeometry(911, 512, 1)
++                    root.verifyAssert("a11y: 150 % display (911x512) window height " + small.height
++                                      + " is below the work area", small.height <= 512 - 16)
++                    const wide = root.windowGeometry(1920, 1040, 1)
++                    root.verifyAssert("a11y: a 1920x1080 display keeps the 1440x860 default",
++                                      wide.width === 1440 && wide.height === 860
++                                      && wide.minWidth === 1100 && wide.minHeight === 700)
++                }
++                break
++            case 437:
++                // ---- the new contrast tokens, in all three themes -------------------------------
++                {
++                    const styles = ["graphite", "glass", "broadcast"]
++                    let worst = 99
++                    let worstLabel = ""
++                    const note = function (label, ratio) {
++                        if (ratio < worst) {
++                            worst = ratio
++                            worstLabel = label
++                        }
++                    }
++                    const flat = function (c, bg) { return c.a < 1 ? Theme.composite(c, bg) : c }
++                    const white = Qt.rgba(1, 1, 1, 1)
++                    for (let s = 0; s < styles.length; ++s) {
++                        Theme.setStyleByName(styles[s])
++                        const panel = flat(Theme.panel, Theme.bg)
++                        const surface = flat(Theme.surface, panel)
++                        const tag = styles[s]
++                        // 1.4.11 boundaries
++                        root.verifyAssert("a11y contrast " + tag + ": resting field edge >= 3:1 on panel and surface",
++                                          Theme.contrastRatio(flat(Theme.fieldEdge, panel), panel) >= 3
++                                          && Theme.contrastRatio(flat(Theme.fieldEdge, surface), surface) >= 3)
++                        root.verifyAssert("a11y contrast " + tag + ": selected button edge >= 3:1 on panel and surface",
++                                          Theme.contrastRatio(flat(Theme.selectedEdge, panel), panel) >= 3
++                                          && Theme.contrastRatio(flat(Theme.selectedEdge, surface), surface) >= 3)
++                        // Pad ink: 9 swatches x 4 states, label and second line
++                        const swatches = ["", "#6aa7ff", "#a78bfa", "#c084fc", "#5eead4", "#46c97a",
++                                          "#f2c04a", "#ff8a3d", "#e5484d"]
++                        for (let k = 0; k < swatches.length; ++k) {
++                            const base = swatches[k] === "" ? Theme.surface
++                                : (function () {
++                                    const c = Qt.color(swatches[k])
++                                    return Qt.rgba(c.r * 0.55, c.g * 0.55, c.b * 0.55, 1)
++                                })()
++                            const fills = [base, Theme.lerp(base, white, 0.10), Theme.lerp(base, white, 0.14),
++                                           Theme.lerp(base, white, 0.25)]
++                            for (let f = 0; f < fills.length; ++f) {
++                                const ink = Theme.legibleInk(fills[f])
++                                note(tag + " pad " + swatches[k] + " state " + f + " label",
++                                     Theme.contrastRatio(ink, fills[f]))
++                                note(tag + " pad " + swatches[k] + " state " + f + " second line",
++                                     Theme.contrastRatio(Theme.composite(Theme.subInkOn(ink, fills[f]), fills[f]),
++                                                         fills[f]))
++                            }
++                        }
++                        // Chat text, 13 px: panel and the two row washes (TikTokChatDock.qml)
++                        const gift = Theme.composite(Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.04), panel)
++                        const err = Theme.composite(Qt.rgba(1, 1, 1, 0.03), panel)
++                        root.verifyAssert("a11y contrast " + tag + ": chat text >= 14.5:1 on panel, gift and error rows",
++                                          Theme.contrastRatio(Theme.text, panel) >= 14.5
++                                          && Theme.contrastRatio(Theme.text, gift) >= 14.5
++                                          && Theme.contrastRatio(Theme.text, err) >= 14.5)
++                        // The 9 px group count on a hovered row
++                        root.verifyAssert("a11y contrast " + tag + ": hovered group count (muted) >= 4.5:1",
++                                          Theme.contrastRatio(Theme.muted, flat(Theme.hoverSurface, panel)) >= 4.5)
++                    }
++                    root.verifyAssert("a11y contrast: every pad label and second line >= 4.5:1 (worst "
++                                      + worst.toFixed(2) + " " + worstLabel + ")", worst >= 4.5)
++                    Theme.setStyleByName("graphite")
++                    console.log("[verify] a11y round-2 cases done | failures:", root.verifyFailures)
++                    // The single exit of the run (it was case 415's).
+                     root.finishVerify("end")
+                 }
+                 break
