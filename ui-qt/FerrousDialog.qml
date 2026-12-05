@@ -59,10 +59,22 @@ Popup {
 
     onClosed: dialog.cancelled()
 
-    // Enter anywhere in the dialog accepts it. Escape is handled by closePolicy.
+    // True while the keyboard is in a multi-line editor (TextArea/TextEdit have a lineCount, a
+    // single-line TextField does not). Return there is a newline, not "accept": the dialog-wide
+    // shortcut used to take it first (docs/A11Y-GAPS.md §2, DiagnosticsDialog notes, the OBS
+    // property form's text areas). Re-evaluated when the active focus item changes.
+    readonly property bool editorHasFocus: {
+        const root = dialog.contentItem
+        const win = root ? root.Window.window : null
+        const item = win ? win.activeFocusItem : null
+        return item !== null && item !== undefined && typeof item.lineCount === "number"
+    }
+
+    // Enter anywhere in the dialog accepts it, except in a multi-line editor.
+    // Escape is handled by closePolicy.
     Shortcut {
         sequence: "Return"
-        enabled: dialog.visible
+        enabled: dialog.visible && !dialog.editorHasFocus
         onActivated: dialog.accepted()
     }
 

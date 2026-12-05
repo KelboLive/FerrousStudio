@@ -39,6 +39,45 @@ Rectangle {
     readonly property int requestedColumns: columns > 0 ? columns : 999
     readonly property real gridWidth: Math.max(1, scroll.width - 8)
     readonly property int fitColumns: Math.max(1, Math.floor((gridWidth + padGap) / (padMinWidth + padGap)))
+    // The pad that holds the grid's one Tab stop (roving focus); follows focus and the arrows.
+    property int rovingIndex: 0
+
+    // Arrow keys move the keyboard through the grid in reading order: Left/Right one pad,
+    // Up/Down one row (Down from a short last row lands on the last pad), Home/End the ends.
+    function movePadFocus(from, key) {
+        const count = padRepeater.count;
+        if (count <= 0)
+            return;
+        const columns = Math.max(1, root.effectiveColumns);
+        let to = from;
+        if (key === Qt.Key_Left)
+            to = from - 1;
+        else if (key === Qt.Key_Right)
+            to = from + 1;
+        else if (key === Qt.Key_Up)
+            to = from - columns;
+        else if (key === Qt.Key_Down)
+            to = (from + columns < count) ? from + columns
+                                          : ((Math.floor(from / columns) < Math.floor((count - 1) / columns)) ? count - 1 : from);
+        else if (key === Qt.Key_Home)
+            to = 0;
+        else if (key === Qt.Key_End)
+            to = count - 1;
+        if (to < 0 || to >= count || to === from)
+            return;
+        root.rovingIndex = to;
+        const pad = padRepeater.itemAt(to);
+        if (pad === null)
+            return;
+        pad.forceActiveFocus(Qt.TabFocusReason);
+        // Keep the focused pad on screen inside the scrolling grid.
+        const at = pad.mapToItem(scroll.contentItem, 0, 0);
+        if (at.y < scroll.contentY)
+            scroll.contentY = at.y;
+        else if (at.y + pad.height > scroll.contentY + scroll.height)
+            scroll.contentY = at.y + pad.height - scroll.height;
+    }
+
     readonly property int effectiveColumns: Math.max(1, Math.min(requestedColumns, fitColumns))
     readonly property real cellWidth: Math.max(padMinWidth, (gridWidth - padGap * (effectiveColumns - 1)) / effectiveColumns)
     readonly property real rowFitHeight: rows > 0 ? (scroll.height - padGap * (rows - 1)) / rows : 9999
@@ -509,6 +548,15 @@ Rectangle {
                         model: padModel
 
                         SoundboardPad {
+                            // One Tab stop for the whole grid; arrows move between pads.
+                            tabStop: index === Math.min(root.rovingIndex, padRepeater.count - 1)
+                            onActiveFocusChanged: {
+                                if (activeFocus)
+                                    root.rovingIndex = index;
+                            }
+                            onNavigate: function (key) {
+                                root.movePadFocus(index, key);
+                            }
                             width: root.cellWidth
                             height: root.cellHeight
                             padId: model.padId

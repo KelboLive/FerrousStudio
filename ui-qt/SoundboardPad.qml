@@ -44,6 +44,12 @@ Rectangle {
     signal released(string padId)
     signal editRequested(string padId)
     signal contextRequested(string padId, real sceneX, real sceneY)
+    // Arrow/Home/End: ask the grid to move the keyboard to the neighbouring pad (Qt.Key_*).
+    signal navigate(int key)
+
+    // Roving focus (docs/A11Y-GAPS.md §2): the grid is one Tab stop. Only the pad the grid
+    // names is reachable with Tab; the arrow keys move between the rest.
+    property bool tabStop: true
 
     // theme.rs uses linear_multiply(0.55) for a custom pad colour.
     readonly property color baseColor: hasCustomColor ? Qt.rgba(padColor.r * 0.55, padColor.g * 0.55, padColor.b * 0.55, 1) : Theme.surface
@@ -105,7 +111,7 @@ Rectangle {
     border.color: active ? Theme.ok : (selected || activeFocus ? Theme.text : Theme.hoverBorder)
     scale: (pointer.pressed || (momentary && held)) ? 0.975 : 1.0
     opacity: enabled ? 1.0 : 0.45
-    activeFocusOnTab: true
+    activeFocusOnTab: root.tabStop
 
     Behavior on color {
         ColorAnimation {
@@ -292,6 +298,11 @@ Rectangle {
     Keys.onPressed: function (event) {
         if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
             root.beginPress();
+            event.accepted = true;
+        } else if (event.key === Qt.Key_Left || event.key === Qt.Key_Right
+                   || event.key === Qt.Key_Up || event.key === Qt.Key_Down
+                   || event.key === Qt.Key_Home || event.key === Qt.Key_End) {
+            root.navigate(event.key);
             event.accepted = true;
         }
     }
