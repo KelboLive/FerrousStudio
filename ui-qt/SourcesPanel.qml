@@ -477,6 +477,7 @@ Rectangle {
                         root.selectIndex(index)
                         root.beginRenameSelected()
                     }
+                    onLockToggled: engineBridge.setSourceLocked(Number(modelData.id), !(modelData.locked === true))
                     onVisibilityToggled: engineBridge.setSourceVisible(Number(modelData.id),
                                                                       !modelData.visible)
                     onCollapseToggled: engineBridge.setSourceCollapsed(Number(modelData.id),

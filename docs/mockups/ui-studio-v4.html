@@ -77,6 +77,8 @@
   .row.child{padding-left:21px}
   .row.dim > *{opacity:.45}
   .row .eye{color:var(--accent2);width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:1.8}
+  .row .lock{width:11px;height:11px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;color:#5d6779}
+  .row .lock.on{color:#9db4ff}
 
   .prevwrap{padding:9px;display:grid;gap:8px}
   .duo{display:grid;grid-template-columns:minmax(0,1fr) 72px;gap:8px;align-items:end}
@@ -191,9 +193,9 @@
         <div class="rows">
           <div class="row on"><svg class="ic" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg><span>Gameplay</span><span class="meta">group</span><svg class="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></div>
           <div class="row child"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></svg><span>Display 1</span><span class="meta">1080p</span><svg class="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></div>
-          <div class="row child"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg><span>Cam A</span><span class="meta">720p</span><svg class="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></div>
+          <div class="row child"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg><span>Cam A</span><span class="meta">720p</span><svg class="lock on" viewBox="0 0 24 24"><path d="M8.5 10.5V7.8a3.5 3.5 0 017 0v2.7"/><rect x="6" y="10.5" width="12" height="8.5" rx="2"/></svg><svg class="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></div>
           <div class="row child"><svg class="ic" viewBox="0 0 24 24"><path d="M8 10a4 4 0 018 0c0 4 1.5 5 1.5 5h-11S8 14 8 10z"/><path d="M10.5 18.5a1.8 1.8 0 003 0"/></svg><span>Overlays</span><span class="meta">3</span><svg class="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></div>
-          <div class="row child dim"><svg class="ic" viewBox="0 0 24 24"><path d="M4 5.5h16v10H9l-5 4z"/></svg><span>Chat</span><span class="meta">hidden</span><svg class="eye" viewBox="0 0 24 24" style="color:#3f4859"><path d="M3 3l18 18"/></svg></div>
+          <div class="row child dim"><svg class="ic" viewBox="0 0 24 24"><path d="M4 5.5h16v10H9l-5 4z"/></svg><span>Chat</span><span class="meta">hidden</span><svg class="lock" viewBox="0 0 24 24"><path d="M8.5 10.5V7.8a3.5 3.5 0 017 0v2.7"/><rect x="6" y="10.5" width="12" height="8.5" rx="2"/></svg><svg class="eye" viewBox="0 0 24 24" style="color:#3f4859"><path d="M3 3l18 18"/></svg></div>
           <div class="row"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg><span>Microphone</span><span class="meta">−12.4</span><svg class="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></div>
         </div>
         <div class="dockh" style="border-top:1px solid var(--line)"><span class="kicker">Filters — Cam A</span><span class="grow"></span><span class="kicker">+</span></div>

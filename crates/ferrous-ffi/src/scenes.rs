@@ -982,6 +982,36 @@ pub unsafe extern "C" fn ferrous_source_set_visible(
     })
 }
 
+/// Locks or unlocks a source. A locked source cannot be moved or resized in the editor; the
+/// renderer ignores the flag, so it never changes the picture.
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_source_set_locked(
+    handle: *mut FerrousEngine,
+    id: u64,
+    locked: u8,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let locked = locked != 0;
+        match handle.inner.mutate_collection(|collection| {
+            let (scene, item) = locate(collection, id)
+                .ok_or_else(|| remember_invalid(handle, format!("source id {id} was not found")))?;
+            collection.scenes[scene].items[item].locked = locked;
+            Ok(())
+        }) {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
+    })
+}
 /// Moves a source into a group, or out of one.
 ///
 /// `parent_id` is the id of a `{"kind":"group"}` item **in the same scene**, or `0` for top level.

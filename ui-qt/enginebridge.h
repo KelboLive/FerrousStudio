@@ -227,6 +227,9 @@ public:
     Q_INVOKABLE bool renameSource(qulonglong id, const QString &name);
     Q_INVOKABLE bool moveSource(qulonglong id, int index);
     Q_INVOKABLE bool setSourceVisible(qulonglong id, bool visible);
+    // Locks a source against moving/resizing in the editor (OBS parity). The model has carried
+    // `locked` since OBS import; this is the first way to set it.
+    Q_INVOKABLE bool setSourceLocked(qulonglong id, bool locked);
     // Scene groups. `setSourceParent` is ferrous_source_set_parent: `parentId` 0 = top level,
     // `keepVisual` rewrites the placement so the picture does not move (what a drag wants). A
     // refusal (cycle, depth, not a group, other scene) returns false with the engine's text in
@@ -556,6 +559,7 @@ private:
     using SourceRemoveFn = qint32 (*)(FerrousEngine *, quint64);
     using SourceMoveFn = qint32 (*)(FerrousEngine *, quint64, quint32, quint32);
     using SourceSetVisibleFn = qint32 (*)(FerrousEngine *, quint64, quint8);
+    using SourceSetLockedFn = qint32 (*)(FerrousEngine *, quint64, quint8);
     using SourceSetParentFn = qint32 (*)(FerrousEngine *, quint64, quint64, quint8);
     using SourceInfoFn = qint32 (*)(FerrousEngine *, quint64, quint32 *, quint32 *, char **);
     using PreviewSharedSupportedFn = qint32 (*)(FerrousEngine *);
@@ -691,6 +695,7 @@ private:
     SourceRemoveFn m_sourceRemove = nullptr;
     SourceMoveFn m_sourceMove = nullptr;
     SourceSetVisibleFn m_sourceSetVisible = nullptr;
+    SourceSetLockedFn m_sourceSetLocked = nullptr;
     SourceSetParentFn m_sourceSetParent = nullptr;
     SourceInfoFn m_sourceInfoFn = nullptr;
     SourceKindsJsonFn m_sourceKindsFn = nullptr;

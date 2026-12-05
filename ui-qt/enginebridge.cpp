@@ -558,6 +558,7 @@ void EngineBridge::reset()
     m_sourceRemove = nullptr;
     m_sourceMove = nullptr;
     m_sourceSetVisible = nullptr;
+    m_sourceSetLocked = nullptr;
     m_sourceSetParent = nullptr;
     m_sourceInfoFn = nullptr;
     m_sourceKindsFn = nullptr;
@@ -851,6 +852,8 @@ void EngineBridge::probe()
     m_sourceMove = reinterpret_cast<SourceMoveFn>(m_library->resolve("ferrous_source_move"));
     m_sourceSetVisible = reinterpret_cast<SourceSetVisibleFn>(
         m_library->resolve("ferrous_source_set_visible"));
+    m_sourceSetLocked = reinterpret_cast<SourceSetLockedFn>(
+        m_library->resolve("ferrous_source_set_locked"));
     // Optional: a library built before scene groups does not export it, and the group actions
     // then report FERROUS_E_UNSUPPORTED instead of crashing.
     m_sourceSetParent = reinterpret_cast<SourceSetParentFn>(
@@ -986,6 +989,7 @@ void EngineBridge::probe()
         {"ferrous_source_remove", m_sourceRemove != nullptr, false},
         {"ferrous_source_move", m_sourceMove != nullptr, false},
         {"ferrous_source_set_visible", m_sourceSetVisible != nullptr, false},
+        {"ferrous_source_set_locked", m_sourceSetLocked != nullptr, false},
         {"ferrous_source_set_parent", m_sourceSetParent != nullptr, false},
         {"ferrous_source_info", m_sourceInfoFn != nullptr, false},
         {"ferrous_source_kinds_json", m_sourceKindsFn != nullptr, false},
@@ -4099,6 +4103,19 @@ bool EngineBridge::moveSource(qulonglong id, int index)
                            [this, id, index, scene]() {
                                return m_sourceMove(m_engine, quint64(id), scene,
                                                    quint32(index));
+                           });
+}
+
+bool EngineBridge::setSourceLocked(qulonglong id, bool locked)
+{
+    if (m_sourceSetLocked == nullptr) {
+        recordMutationError(QStringLiteral("lock source"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    return enqueueMutation(QStringLiteral("set source %1 locked=%2").arg(id).arg(locked),
+                           [this, id, locked]() {
+                               return m_sourceSetLocked(m_engine, quint64(id),
+                                                        quint8(locked ? 1 : 0));
                            });
 }
 

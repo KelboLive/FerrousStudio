@@ -1544,6 +1544,14 @@ FerrousCode ferrous_source_move(struct FerrousEngine *handle, uint64_t id, uint3
  * `handle` must be live.
  */
 FerrousCode ferrous_source_set_visible(struct FerrousEngine *handle, uint64_t id, uint8_t visible);
+/**
+ * Locks or unlocks a source. A locked source cannot be moved or resized in the editor; the
+ * renderer ignores the flag, so the picture never changes.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_source_set_locked(struct FerrousEngine *handle, uint64_t id, uint8_t locked);
 
 /**
  * Moves a source into a group, or out of one.

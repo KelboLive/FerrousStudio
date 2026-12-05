@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Shapes
 
 // One row in the Sources list: visibility toggle, kind badge, name, lock and a
 // drag grip. The eye calls ferrous_source_set_visible; the grip reorders with
@@ -70,6 +71,7 @@ Item {
     signal clicked()
     signal doubleClicked()
     signal visibilityToggled()
+    signal lockToggled()
     signal dragCommitted(int from, int to)
     // The row under the dragged one changed (to === from: nothing to drop on).
     signal dragPreview(int from, int to)
@@ -147,6 +149,37 @@ Item {
             }
         }
 
+        // Lock key: the redesigned glyph, not an MDL2 character. Muted when the source is free,
+        // accent when locked. 14 px with a 1.4 stroke is the kit's 24 px / 1.7 scaled down.
+        Item {
+            id: lockKey
+            Layout.preferredWidth: Theme.iconMd
+            Layout.fillHeight: true
+
+            Shape {
+                anchors.centerIn: parent
+                width: 14
+                height: 14
+                ShapePath {
+                    fillColor: "transparent"
+                    strokeColor: row.locked ? Theme.accent : (lockHover.hovered ? Theme.muted : Theme.faint)
+                    strokeWidth: 1.4
+                    capStyle: ShapePath.RoundCap
+                    joinStyle: ShapePath.RoundJoin
+                    PathSvg { path: "M4.2 6.4V4.8a2.8 2.8 0 015.6 0v1.6 M2.6 6.4h8.8v6.2H2.6z" }
+                }
+            }
+
+            HoverHandler { id: lockHover }
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                Accessible.name: row.locked ? qsTr("Unlock %1").arg(row.label)
+                                            : qsTr("Lock %1").arg(row.label)
+                onClicked: row.lockToggled()
+            }
+        }
         // Eye / visibility toggle, in its own click target.
         Item {
             Layout.preferredWidth: Theme.iconMd
@@ -175,7 +208,7 @@ Item {
             id: grip
             Layout.preferredWidth: Theme.iconSm
             Layout.fillHeight: true
-            opacity: hover.hovered || row.selected ? 1 : 0.4
+            opacity: row.locked ? 0.25 : (hover.hovered || row.selected ? 1 : 0.4)
 
             Column {
                 anchors.centerIn: parent
@@ -192,6 +225,9 @@ Item {
 
             DragHandler {
                 id: drag
+                // A locked source does not reorder. The row stays selectable so it can be
+                // unlocked, and so its filters and Properties still open.
+                enabled: !row.locked
                 xAxis.enabled: false
                 yAxis.enabled: true
                 onTranslationChanged: {
