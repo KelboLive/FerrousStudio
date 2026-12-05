@@ -120,6 +120,48 @@ ApplicationWindow {
     // an agent) can gate on the process instead of reading the log for booleans. Cases that
     // predate this call `Qt.quit()` directly, which is why the full run still exits 0: only smoke
     // lanes have a verdict, and the full suite's evidence is the log plus the screenshots.
+    // Layout evidence helpers, called by the dock-migration cases. The layout merge (8dfdb20)
+    // kept the call sites and dropped these three definitions, so every call was a TypeError and
+    // those cases could never assert. Restored verbatim from 2f38449.
+    function dockSignature() {
+        const report = JSON.parse(dockLayout.panelReport())
+        var panels = []
+        for (var i = 0; i < report.panels.length; ++i) {
+            const p = report.panels[i]
+            var rect = ""
+            if (p.floatingRect !== undefined && p.floatingRect !== null)
+                rect = [Math.round(p.floatingRect.x / 32),
+                        Math.round(p.floatingRect.y / 32),
+                        Math.round(p.floatingRect.width / 32),
+                        Math.round(p.floatingRect.height / 32)].join(",")
+            panels.push(p.name + ":" + p.open + ":" + p.floating + ":" + rect)
+        }
+        var groups = []
+        for (var g = 0; g < report.groups.length; ++g) {
+            if (report.groups[g].docks.length > 0)
+                groups.push(report.groups[g].docks.slice().sort().join(","))
+        }
+        groups.sort()
+        return panels.join("|") + "||" + groups.join("|")
+    }
+
+    function dockGroupOf(name) {
+        const report = JSON.parse(dockLayout.panelReport())
+        for (var i = 0; i < report.panels.length; ++i) {
+            if (report.panels[i].name === name)
+                return report.panels[i].tabGroup.slice().sort().join(",")
+        }
+        return ""
+    }
+
+    function dockPanelState(name) {
+        const report = JSON.parse(dockLayout.panelReport())
+        for (var i = 0; i < report.panels.length; ++i) {
+            if (report.panels[i].name === name)
+                return report.panels[i]
+        }
+        return null
+    }
     function finishVerify(kind) {
         const seconds = root.verifyStartedAt > 0
                 ? (Date.now() - root.verifyStartedAt) / 1000 : 0
@@ -7624,7 +7666,7 @@ ApplicationWindow {
                 dockLayout.captureRoot(verifyDir + "/mig-04-preview-broadcast.png")
                 Theme.setStyleByName("graphite")
                 {
-                    if (root.verifyMig.pvCombo !== null)
+                    if (root.verifyMig.pvCombo)
                         root.verifyMig.pvCombo.currentIndex = root.verifyMig.pvBefore
                 }
                 break
@@ -7780,7 +7822,7 @@ ApplicationWindow {
                 dockLayout.captureFloating(verifyDir + "/mig-08-filters-broadcast.png")
                 Theme.setStyleByName("graphite")
                 {
-                    if (root.verifyMig.fpName !== null)
+                    if (root.verifyMig.fpName)
                         root.verifyMig.fpName.text = ""
                     dockLayout.dockPanel("filters")
                 }

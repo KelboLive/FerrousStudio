@@ -12,6 +12,51 @@ Rectangle {
     id: root
 
     property real selectedSourceId: -1
+
+    // The selected source's filter chain, listed under the list the way OBS does it. Parsed from
+    // the source's own config, so this is what the engine will actually run - not a copy that can
+    // drift. `video_filters`/`audio_filters` are arrays of { enabled, kind, ... }.
+    property var filterRows: []
+
+    readonly property string selectedLabel:
+        root.selectedIndex >= 0 && root.selectedIndex < root.rows.length
+        ? String(root.rows[root.selectedIndex].name !== undefined ? root.rows[root.selectedIndex].name : "")
+        : ""
+
+    onSelectedSourceIdChanged: root.refreshFilters()
+    onVisibleChanged: if (visible) root.refreshFilters()
+
+    function filterName(kind) {
+        const text = String(kind).replace(/_/g, " ")
+        return text.replace(/\b[a-z]/g, function (c) { return c.toUpperCase() })
+    }
+
+    function refreshFilters() {
+        if (root.selectedSourceId < 0) {
+            root.filterRows = []
+            return
+        }
+        var rows = []
+        try {
+            const doc = JSON.parse(engineBridge.sourceConfig(Number(root.selectedSourceId)))
+            const lists = [doc.video_filters, doc.audio_filters]
+            for (var l = 0; l < lists.length; ++l) {
+                const list = lists[l]
+                if (list === undefined || list === null)
+                    continue
+                for (var i = 0; i < list.length; ++i) {
+                    const entry = list[i]
+                    rows.push({
+                        name: root.filterName(entry.kind !== undefined ? entry.kind : "filter"),
+                        on: entry.enabled === true
+                    })
+                }
+            }
+        } catch (e) {
+            rows = []
+        }
+        root.filterRows = rows
+    }
     // Index into `rows` (the visible tree), not into the engine's flat list.
     property int selectedIndex: -1
     // The visible tree rows; the single place the panel reads them from.
@@ -499,6 +544,52 @@ Rectangle {
                 }
             }
 
+            // Filters for the selected source: the chain, not a button to another dock.
+            Column {
+                Layout.fillWidth: true
+                visible: root.filterRows.length > 0
+                spacing: 0
+
+                Rectangle { width: parent.width; height: 1; color: Theme.lineSoft }
+
+                Item {
+                    width: parent.width
+                    height: 26
+                    Text {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("Filters — %1").arg(root.selectedLabel)
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        font.letterSpacing: 0.8
+                    }
+                }
+
+                Repeater {
+                    model: root.filterRows
+                    delegate: Item {
+                        width: parent.width
+                        height: 24
+                        Text {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: modelData.name
+                            color: modelData.on ? Theme.text : Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontTable
+                        }
+                        Text {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: modelData.on ? qsTr("on") : qsTr("off")
+                            color: modelData.on ? Theme.muted : Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                        }
+                    }
+                }
+            }
             // Empty / engine-off state (C07).
             FerrousEmptyState {
                 Layout.fillWidth: true

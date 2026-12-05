@@ -48,6 +48,10 @@ Rectangle {
     Connections {
         target: verticalBridge
         function onCanvasChanged() { root.syncModeBox() }
+        // The combo is the bridge's view of `mode`, so it has to follow a mode change too. It only
+        // listened for canvas changes, which is why a mode written by the bridge (or by the verify
+        // case) left the combo showing the previous value until the canvas was switched.
+        function onModeChanged() { root.syncModeBox() }
     }
 
     // A floating KDDW window has no shared glass backdrop, so Studio Glass uses
