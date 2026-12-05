@@ -43,8 +43,34 @@ Rectangle {
         root.selectScene(scenes.currentIndex)
     }
 
+    // Keyboard reorder (docs/A11Y-GAPS.md, the drag-only blocker): Ctrl+Up/Down
+    // moves the selected scene one place, exactly what a one-row drag commits
+    // (moveScene), and says where it landed. A scene is always the active one
+    // while selected, so the engine's active index follows the move.
+    function moveSelectedBy(delta) {
+        const from = root.selectedIndex
+        const to = from + delta
+        if (from < 0 || to < 0 || to >= engineBridge.scenes.length)
+            return false
+        if (!engineBridge.moveScene(from, to))
+            return false
+        root.selectedIndex = engineBridge.activeScene
+        root.selectedScene = engineBridge.activeSceneName
+        scenes.currentIndex = root.selectedIndex
+        Accessible.announce(qsTr("%1 moved to position %2 of %3")
+                                .arg(root.selectedScene).arg(root.selectedIndex + 1)
+                                .arg(engineBridge.scenes.length),
+                            Accessible.Polite)
+        return true
+    }
+
     function handleListKey(event) {
-        if (event.key === Qt.Key_Down) {
+        const reorder = (event.modifiers & Qt.ControlModifier) !== 0
+                && (event.modifiers & (Qt.AltModifier | Qt.ShiftModifier)) === 0
+        if (reorder && (event.key === Qt.Key_Down || event.key === Qt.Key_Up)) {
+            root.moveSelectedBy(event.key === Qt.Key_Down ? 1 : -1)
+            event.accepted = true
+        } else if (event.key === Qt.Key_Down) {
             root.moveSelection(1)
             event.accepted = true
         } else if (event.key === Qt.Key_Up) {
@@ -320,6 +346,24 @@ Rectangle {
             text: qsTr("Scene transition…")
             enabled: root.contextIndex >= 0
             onTriggered: root.openSceneTransition(root.contextIndex)
+        }
+
+        MenuItem {
+            text: qsTr("Move up")
+            enabled: root.contextIndex > 0
+            onTriggered: {
+                root.selectScene(root.contextIndex)
+                root.moveSelectedBy(-1)
+            }
+        }
+
+        MenuItem {
+            text: qsTr("Move down")
+            enabled: root.contextIndex >= 0 && root.contextIndex < engineBridge.scenes.length - 1
+            onTriggered: {
+                root.selectScene(root.contextIndex)
+                root.moveSelectedBy(1)
+            }
         }
 
         MenuSeparator { }
