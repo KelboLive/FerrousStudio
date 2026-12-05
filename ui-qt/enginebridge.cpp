@@ -4588,6 +4588,14 @@ void EngineBridge::handleEvent(const FerrousEvent &event, const QString &payload
         updateStatus();
         emit statusChanged();
         break;
+    case FERROUS_EV_SOURCE_ERROR:
+        // A source failed to open or lost its device. Its row state (and the engine's own error
+        // text) is cached in the bridge, so refresh it here rather than waiting for the Sources
+        // dock's 1 s poll: with the dock hidden that poll does not run, and the row kept saying
+        // nothing about a source that was never opening. One info call per source, on an event
+        // that only fires when a source actually breaks.
+        refreshSourceStates();
+        break;
     default:
         break;
     }

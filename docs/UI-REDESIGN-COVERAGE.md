@@ -34,7 +34,7 @@ all 17.
 | Ferrous Link | `LinkPanel.qml` 495 | **PASS** | sender and receiver tables, per-mille loss, health rule printed in the footer, zero-sample row says “no data” |
 | Browser | `BrowserPanel.qml` 173 | **OUT (chrome)** | WebView2 is a native child; only the frame is ours |
 | Soundboard | `SoundboardPanel.qml` 636, `SoundboardPad.qml` 278 | **PASS** | 8 pads × 3 states, trim + retrigger editor, its own mixer strip, blended meter scale |
-| TikTok LIVE | `TikTokDock.qml` 509 | **NONE** | connection state, stream settings |
+| TikTok LIVE | `TikTokDock.qml` 509 | **PASS** | three states mocked: signed out, ready, on air; six metrics replace a generic viewer count |
 | TikTok chat | `TikTokChatDock.qml` 326 | **PASS** | event stream by kind, gem pills, 13 px text at 14.5:1, moderation on the row |
 | VST3 | `Vst3Panel.qml` 464 | **OUT (editor)** | plugin editor is third-party; frame + parameter list are ours |
 | Filters | `FiltersPanel.qml` 622, `FilterParamRow.qml` 380 | **PASS** | ordered chain with enable keys (no switches), one expanded block, A/B preview, picker, frame-cost line |
@@ -60,6 +60,23 @@ the *content* language inside them.
 | Source picker | `SourcePicker.qml` 401 | **PASS** | list, sections, filter; needs empty/loading |
 | Pad editor | `PadEditor.qml` 447 | **NONE** | colour, slot, retrigger |
 | OBS properties | `ObsPropertyForm.qml` 651 | **NONE** | generated form, 12 node kinds |
+
+## 3b · Files and surfaces the tables above never named
+
+Found by diffing this map against the 61 QML files. Each is a real surface with no row, so nothing has been designed for
+it and nobody owns it.
+
+| Surface | File | Status | Notes |
+|---|---|---|---|
+| Source editor | `SourceEditor.qml` 632, `SourceField.qml` 570 | **NONE** | the per-kind form behind Properties: Source/Transform tabs, the engine-error panel, 12 source kinds. "Properties PASS" covers the dock, not this |
+| Soundboard preview | `SoundboardPreview.qml` 532 | **NONE** | what the board shows while a pad plays |
+| Dialog frame | `FerrousDialog.qml` 217 | **NONE** | the 52 px header/footer every dialog inherits; never drawn |
+| Glass backdrop | `GlassBackdrop.qml` 71 | **NONE** | Studio Glass is a blur, i.e. a GPU pass. Needs a measured decision, not only a look |
+| Command palette | — | **NONE** | the app bar has a command *field*; there is no overlay (grouped results, recents, keyboard model) |
+| Icon set | — | **NONE** | icons are drawn ad hoc per mockup; there is no sheet, size rule or vocabulary to implement from |
+| About / update / crash | — | **NONE** | no surface in QML and none in the mockups |
+| Uninstaller page | `installer/FerrousQt.iss` | **NONE** | the owner asked for "remove old profiles/settings/temp, keep recordings"; that page is undrawn |
+| Projector window | native child | **OUT (chrome)** | the dock is designed; the window is a native child (airspace) |
 
 ## 4 · Chrome
 

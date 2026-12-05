@@ -99,6 +99,15 @@ ApplicationWindow {
     property int verifyStep: verifySmoke ? 0 : verifyFrom
     property bool verifyJumped: false
     property int verifyFailures: 0
+    // Per-case scratch for the component-migration evidence (case 350 onward): a case stashes a
+    // control reference and the next case asserts on it. The migration merge dropped this line
+    // along with the VerifyAudit instance, which turned every audit case into a TypeError and the
+    // run into a watchdog abort.
+    property var verifyMig: ({})
+    // Layout-restore evidence. Both were assigned without being declared, so the comparisons were
+    // undefined === undefined and could never fail.
+    property string verifyDockSignatureBefore: ""
+    property int verifySceneCountBeforeMigrationRerun: 0
     // Ticks the timer actually spent in a case body (a wait loop re-enters its own case).
     property int verifyTicks: 0
     property double verifyStartedAt: 0
@@ -5769,8 +5778,10 @@ ApplicationWindow {
                             && config.indexOf('9223372036854775807') >= 0
                     console.log("[verify] display pick:", ok, "| id:", root.verifyFixtureSourceId,
                                 "|", config)
-                    if (!ok)
-                        console.warn("[verify] display pick FAILED")
+                    // A jump that lands after case 286 has no fixture source JSON, so the add fails
+                    // and case 299 would spend 40 ticks retrying an id of 0. Fail here, once, with
+                    // the reason instead.
+                    root.verifyAssert("missing-device fixture source added (display pick)", ok)
                 }
                 break
             case 291:
@@ -5882,7 +5893,7 @@ ApplicationWindow {
                         if (Number(states[i].id) === Number(root.verifyFixtureSourceId))
                             error = String(states[i].error)
                     }
-                    if (error === "" && root.verifyMissingTicks < 40) {
+                    if (error === "" && root.verifyMissingTicks < 40 && root.verifyFixtureSourceId > 0) {
                         root.verifyMissingTicks += 1
                         root.verifyStep = 295 // re-enter 296
                         break
@@ -7476,7 +7487,14 @@ ApplicationWindow {
                 break
             case 353:
                 // Component migration 2/8: Multiview. Open it; the next tick has the controls laid out.
+                // Seed one tile and one projector first: 355 asserts on a tile's fit combo and on a
+                // projector's editable scene combo, and those delegates only exist when the grid has
+                // a row. A block that is safe to jump into must open what it captions.
                 dockLayout.floatPanel("multiview", 560, 820)
+                if (multiviewBridge.tileCount === 0)
+                    multiviewBridge.setTileCount(1)
+                if (multiviewBridge.projectorCount === 0)
+                    multiviewBridge.addProjector()
                 break
             case 354:
                 {
@@ -7816,6 +7834,15 @@ ApplicationWindow {
                 root.finishVerify("watchdog")
             }
         }
+    }
+
+    // --verify only: counts the shared controls under an item and lists any stock Qt control
+    // left. "stock == 0" is the finish line of the component migration; every panel evidence
+    // case calls verifyAudit.report/find, so this instance is what makes those cases able to
+    // run at all. It was dropped when the component-migration merge resolved Main.qml, which
+    // left eight cases throwing ReferenceError and the run wedging on the first of them.
+    VerifyAudit {
+        id: verifyAudit
     }
 
     // --verify only: the same picker the editor opens, driven directly so the evidence run can
