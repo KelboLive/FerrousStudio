@@ -2,11 +2,11 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Ferrous Studio — UI kit</title>
+<title>Ferrous Studio — UI kit, polished</title>
 <style>
   :root{
     --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
-    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d; --raise2:#151a26;
     --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
     --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.15);
     --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
@@ -14,341 +14,458 @@
   *{box-sizing:border-box}
   html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
   ::selection{background:rgba(95,139,255,.32);color:#fff}
-  .wrap{max-width:1440px;margin:0 auto;padding:26px 18px 70px}
-  h1{font-size:19px;font-weight:600;margin:0 0 6px}
-  .lede{color:#7c8698;font-size:12.5px;line-height:1.65;max-width:900px;margin:0 0 20px}
-  .kicker{font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
-  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
-  .cell{border:1px solid var(--line);border-radius:10px;background:var(--panel);overflow:hidden;display:grid;grid-template-rows:auto 1fr}
+  .wrap{max-width:1440px;margin:0 auto;padding:26px 18px 72px}
+  h1{font-size:19px;font-weight:600;margin:0 0 6px;letter-spacing:-.01em}
+  .lede{color:#7c8698;font-size:12.5px;line-height:1.65;max-width:900px;margin:0 0 22px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}
+  .cell{border:1px solid var(--line);border-radius:12px;background:var(--panel);overflow:hidden;
+        display:grid;grid-template-rows:auto 1fr;box-shadow:0 18px 40px -32px #000}
   .cell .h{display:flex;align-items:baseline;gap:8px;padding:9px 11px;border-bottom:1px solid var(--line-soft);background:var(--shell)}
-  .cell .h .n{font-size:11.5px;font-weight:600}
-  .cell .h .spec{font:9px var(--mono);color:var(--faint);letter-spacing:.04em;margin-left:auto}
-  .cell .b{padding:14px;display:grid;gap:10px;align-content:start;background:
-      radial-gradient(120% 90% at 30% 0%,rgba(95,139,255,.05),transparent 60%)}
+  .cell .h .n{font-size:11.5px;font-weight:650}
+  .cell .h .spec{font:9px var(--mono);color:var(--faint);letter-spacing:.03em;margin-left:auto;text-align:right}
+  .cell .b{padding:13px;display:grid;gap:11px;align-content:start;
+           background:radial-gradient(130% 90% at 25% 0%,rgba(95,139,255,.055),transparent 62%)}
+  .lbl{font:9px var(--mono);letter-spacing:.09em;text-transform:uppercase;color:#59637a}
 
   .chip{font:600 10px var(--mono);letter-spacing:.05em;padding:3px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
-  .chip.live{color:#fff;background:var(--live);border-color:transparent}
+  .chip.live{color:#fff;background:var(--live);border-color:transparent;box-shadow:0 0 14px -3px rgba(255,77,109,.85)}
   .chip.good{color:var(--good);border-color:rgba(55,224,160,.45);background:rgba(55,224,160,.1)}
   .chip.warn{color:var(--warn);border-color:rgba(255,192,77,.45);background:rgba(255,192,77,.08)}
   .chip.info{color:var(--accent2);border-color:rgba(34,211,238,.45);background:rgba(34,211,238,.1)}
-  .btn{height:26px;padding:0 10px;border-radius:6px;display:inline-flex;align-items:center;gap:6px;font-size:11.5px;
-       background:var(--raise);border:1px solid var(--line);color:var(--text)}
+  .chip.count{padding:2px 7px;border-color:transparent;background:var(--raise2);color:var(--muted)}
+  .btn{height:26px;padding:0 10px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;gap:6px;
+       font-size:11.5px;background:var(--raise);border:1px solid var(--line);color:var(--text)}
   .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650}
   .btn.ghost{background:transparent}
   .i{width:13px;height:13px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .rowline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
-  /* 1 scrollbar */
-  .scrollbox{height:78px;overflow-y:scroll;scrollbar-gutter:stable;border:1px solid var(--line);border-radius:6px;background:#05070d;padding:6px 10px;font-size:11px;color:var(--muted);line-height:1.9}
+  /* scrollbar */
+  .scrollbox{height:84px;overflow-y:scroll;scrollbar-gutter:stable;border:1px solid var(--line);border-radius:8px;
+             background:#05070d;padding:7px 10px;font-size:11px;color:var(--muted);line-height:1.95}
   .scrollbox::-webkit-scrollbar{width:10px}
-  .scrollbox::-webkit-scrollbar-track{background:#05070d}
-  .scrollbox::-webkit-scrollbar-thumb{background:#232b3d;border-radius:5px;border:2px solid #05070d}
+  .scrollbox::-webkit-scrollbar-track{background:transparent}
+  .scrollbox::-webkit-scrollbar-thumb{background:#222a3c;border-radius:6px;border:3px solid #05070d}
   .scrollbox::-webkit-scrollbar-thumb:hover{background:#33405a}
+  .hscroll{height:10px;border-radius:6px;background:#05070d;border:1px solid var(--line);position:relative}
+  .hscroll i{position:absolute;left:12%;width:44%;top:2px;bottom:2px;border-radius:4px;background:#222a3c}
 
-  /* 2 tooltip */
-  .tip{position:relative;display:inline-block;padding:4px 8px;border:1px solid var(--line);border-radius:5px;font-size:11.5px;color:var(--muted)}
-  .tip::after{content:"Saves the last 120 s without stopping the recording";position:absolute;left:0;top:calc(100% + 8px);
-    width:236px;padding:6px 8px;border-radius:6px;background:#12151f;border:1px solid var(--line);color:#dbe2ee;
-    font-size:11px;line-height:1.4;box-shadow:0 10px 24px -12px #000;z-index:2}
+  /* tooltip */
+  .tipwrap{position:relative;display:inline-block}
+  .tip{position:relative;display:inline-flex;align-items:center;gap:7px;padding:5px 9px;border:1px solid var(--line);border-radius:6px;
+       font-size:11.5px;color:var(--muted);background:var(--raise)}
+  .tip .bub{position:absolute;left:6px;top:calc(100% + 9px);width:238px;padding:7px 9px;border-radius:7px;
+            background:#12151f;border:1px solid var(--line);color:#dbe2ee;font-size:11px;line-height:1.45;
+            box-shadow:0 16px 34px -18px #000;z-index:3}
+  .tip .bub::before{content:"";position:absolute;top:-5px;left:14px;width:8px;height:8px;background:#12151f;
+                    border-left:1px solid var(--line);border-top:1px solid var(--line);transform:rotate(45deg)}
 
-  /* 3 menu */
-  .menu{width:216px;border:1px solid var(--line);border-radius:8px;background:#0c0f18;padding:4px;box-shadow:0 18px 40px -20px #000}
-  .menu .it{display:grid;grid-template-columns:16px 1fr auto;align-items:center;gap:8px;height:30px;padding:0 8px;border-radius:5px;font-size:11.5px;color:var(--text)}
+  /* menu */
+  .menu{width:100%;border:1px solid var(--line);border-radius:8px;background:#0c0f18;padding:4px;box-shadow:0 16px 34px -22px #000}
+  .menu .it{display:grid;grid-template-columns:16px 1fr auto;align-items:center;gap:8px;height:30px;padding:0 8px;
+            border-radius:6px;font-size:11.5px;color:var(--text)}
   .menu .it .k{font:9.5px var(--mono);color:var(--faint)}
   .menu .it:hover{background:var(--accent-soft)}
+  .menu .it.on .i{color:var(--accent)}
+  .menu .it.off{color:#4d5568}
+  .menu .it.off .k{color:#3d4453}
   .menu .it.danger{color:#ff9dac}
+  .menu .it.danger:hover{background:rgba(255,77,109,.12)}
   .menu .sep{height:1px;background:var(--line);margin:5px 4px}
 
-  /* 5 tabs */
-  .tabs{display:flex;gap:2px;background:#0b0e18;border:1px solid var(--line);border-radius:7px;padding:3px}
-  .tabs span{padding:4px 10px;border-radius:5px;font-size:11px;color:var(--muted)}
-  .tabs span.on{background:var(--panel);color:var(--text);box-shadow:0 0 0 1px var(--line)}
+  /* tabs */
+  .tabs{display:flex;align-items:center;gap:2px;background:#0b0e18;border:1px solid var(--line);border-radius:7px;padding:3px}
+  .tabs .t{display:flex;align-items:center;gap:6px;padding:4px 10px;border-radius:6px;font-size:11px;color:var(--muted)}
+  .tabs .t.on{background:var(--panel);color:var(--text);box-shadow:0 0 0 1px var(--line)}
+  .tabs .t .x{font:9px var(--mono);color:#5b6478}
+  .tabs .more{margin-left:auto;padding:0 8px;color:var(--faint);font-size:12px}
 
-  /* 6 splitter */
-  .split{display:grid;grid-template-columns:1fr 8px 1fr;height:56px;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+  /* splitter */
+  .split{display:grid;grid-template-columns:1fr 9px 1fr;height:52px;border:1px solid var(--line);border-radius:7px;overflow:hidden}
   .split .p{background:#0b0e18}
-  .split .h{background:#05070d;position:relative;cursor:col-resize}
-  .split .h::after{content:"";position:absolute;left:3px;top:8px;bottom:8px;width:2px;border-radius:1px;background:var(--accent)}
+  .split .g{background:#05070d;position:relative}
+  .split .g::after{content:"";position:absolute;left:4px;top:9px;bottom:9px;width:1px;background:#2a3448}
+  .split.hot .g::after{background:var(--accent);width:2px;box-shadow:0 0 10px rgba(95,139,255,.8)}
 
-  /* 7 focus */
-  .focusable{display:flex;gap:10px;align-items:center}
+  /* focus */
+  .fldemo{display:grid;gap:9px}
   .ring{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+  .inp{height:28px;border-radius:6px;border:1px solid var(--line);background:#05070d;display:flex;align-items:center;padding:0 9px;font-size:11.5px;color:var(--muted)}
 
-  /* 8 drag */
-  .dragrow{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;background:var(--raise);
-           border:1px solid var(--line);opacity:.9;box-shadow:0 12px 24px -14px #000;font-size:11.5px}
-  .dropzone{border-radius:6px;overflow:hidden;border:1px solid var(--line)}
-  .dropzone .r{padding:6px 9px;font-size:11.5px;color:var(--muted);background:#0b0e18}
-  .dropzone .line{height:2px;background:var(--accent);box-shadow:0 0 10px rgba(95,139,255,.9)}
-  .dropring{padding:6px 9px;font-size:11.5px;border:1px solid var(--accent);border-radius:6px;background:var(--accent-soft);color:#dce6ff}
+  /* drag */
+  .ghost{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:6px;background:var(--raise2);
+         border:1px solid #2a3448;box-shadow:0 14px 28px -16px #000;font-size:11.5px;transform:rotate(.4deg)}
+  .zone{border-radius:6px;border:1px solid var(--line);overflow:hidden;background:#0b0e18}
+  .zone .r{padding:6px 9px;font-size:11.5px;color:var(--muted)}
+  .zone .ins{height:2px;background:var(--accent);box-shadow:0 0 12px rgba(95,139,255,.95);position:relative}
+  .zone .ins::before,.zone .ins::after{content:"";position:absolute;top:-2px;width:6px;height:6px;border-radius:999px;background:var(--accent)}
+  .zone .ins::before{left:-3px}.zone .ins::after{right:-3px}
+  .into{padding:7px 9px;font-size:11.5px;border:1px solid var(--accent);border-radius:6px;background:var(--accent-soft);color:#dce6ff;display:flex;gap:7px;align-items:center}
+  .bad{padding:7px 9px;font-size:11.5px;border:1px dashed rgba(255,77,109,.6);border-radius:6px;color:#ff9dac;display:flex;gap:7px;align-items:center}
 
-  /* 9 toast */
+  /* toast */
   .toast{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:8px;background:#12161f;
-         border:1px solid var(--line);box-shadow:0 18px 40px -20px #000;font-size:11.5px}
-  .toast .undo{margin-left:auto;font:600 10px var(--mono);color:var(--accent)}
+         border:1px solid var(--line);box-shadow:0 18px 40px -22px #000;font-size:11.5px}
+  .toast .act{margin-left:auto;font:600 10px var(--mono);color:var(--accent);white-space:nowrap}
+  .toast .act.muted{color:var(--faint)}
 
-  /* 10 status bar */
-  .statbar{display:flex;align-items:center;gap:10px;height:26px;padding:0 9px;white-space:nowrap;overflow:hidden;border:1px solid var(--line);border-radius:6px;background:var(--shell);
-           font:10.5px var(--mono);color:var(--faint)}
-  .statbar .dot{width:5px;height:5px;border-radius:999px;background:var(--good);box-shadow:0 0 7px var(--good)}
+  /* status */
+  .statbar{display:flex;align-items:center;gap:10px;height:26px;padding:0 9px;border:1px solid var(--line);border-radius:6px;
+           background:var(--shell);font:10.5px var(--mono);color:var(--faint);white-space:nowrap;overflow:hidden}
+  .statbar .dot{width:5px;height:5px;border-radius:999px;background:var(--good);box-shadow:0 0 7px var(--good);flex:none}
   .statbar b{color:var(--muted);font-weight:400}
+  .statbar .warnchip{margin-left:auto;display:flex;align-items:center;gap:5px;color:var(--warn)}
+  .statbar .warnchip .dot{background:var(--warn);box-shadow:0 0 7px var(--warn)}
 
-  /* 11 skeleton */
-  .skel{display:grid;gap:7px}
-  .skel i{display:block;height:10px;border-radius:4px;background:linear-gradient(90deg,#0e1320,#161d2e,#0e1320);
-          background-size:200% 100%;animation:none}
-  .skel i.w1{width:62%}.skel i.w2{width:80%}.skel i.w3{width:44%}
+  /* skeleton */
+  .sk{display:grid;gap:8px}
+  .skrow{display:grid;grid-template-columns:16px 1fr;gap:8px;align-items:center}
+  .skrow .av{width:16px;height:16px;border-radius:4px;background:#131a29}
+  .sk i{display:block;height:9px;border-radius:4px;background:#131a29}
+  .spin{width:14px;height:14px;border-radius:999px;border:2px solid #223049;border-top-color:var(--accent)}
 
-  /* 12 empty */
-  .empty{display:grid;justify-items:center;gap:6px;padding:14px;border:1px dashed var(--line);border-radius:8px;text-align:center}
-  .empty .t{font-size:12.5px;font-weight:600}
-  .empty .d{font-size:11px;color:var(--faint);max-width:220px;line-height:1.5}
+  /* empty */
+  .empty{display:grid;justify-items:center;gap:7px;padding:15px;border:1px dashed var(--line);border-radius:8px;text-align:center}
+  .empty .t{font-size:12.5px;font-weight:650}
+  .empty .d{font-size:11px;color:var(--faint);max-width:230px;line-height:1.5}
+  .empty .acts{display:flex;gap:7px;margin-top:3px}
 
-  /* 13 banner */
-  .banner{display:flex;gap:8px;align-items:flex-start;padding:8px 9px;border-radius:7px;font-size:11px;line-height:1.45;
-          background:rgba(255,77,109,.1);border:1px solid rgba(255,77,109,.4);color:#ffc9d2}
-  .banner .i{color:var(--live);margin-top:1px}
-  .banner .act{margin-left:auto;font:600 10px var(--mono);color:#ffd0d8;white-space:nowrap}
+  /* banner */
+  .banner{display:flex;gap:8px;align-items:flex-start;padding:8px 9px;border-radius:7px;font-size:11px;line-height:1.45}
+  .banner .i{margin-top:1px}
+  .banner .act{margin-left:auto;font:600 10px var(--mono);white-space:nowrap}
+  .banner.err{background:rgba(255,77,109,.1);border:1px solid rgba(255,77,109,.4);color:#ffc9d2}
+  .banner.err .i,.banner.err .act{color:#ff9dac}
+  .banner.warn{background:rgba(255,192,77,.08);border:1px solid rgba(255,192,77,.38);color:#ffe3b0}
+  .banner.warn .i,.banner.warn .act{color:var(--warn)}
+  .banner.info{background:rgba(95,139,255,.09);border:1px solid rgba(95,139,255,.35);color:#cfdcff}
+  .banner.info .i,.banner.info .act{color:#9db4ff}
 
-  /* 14 table */
+  /* table */
   .tbl{width:100%;border-collapse:collapse;font-size:11px}
-  .tbl th{font:9px var(--mono);letter-spacing:.1em;color:var(--faint);text-align:left;padding:5px 7px;border-bottom:1px solid var(--line)}
-  .tbl th.r,.tbl td.r{text-align:right}
+  .tbl th{font:9px var(--mono);letter-spacing:.1em;color:var(--faint);text-align:left;padding:5px 7px;
+          border-bottom:1px solid var(--line);white-space:nowrap}
+  .tbl th.r{text-align:right}
+  .tbl th .s{color:var(--accent);margin-left:3px}
   .tbl td{padding:5px 7px;color:var(--muted);border-bottom:1px solid var(--line-soft);font-variant-numeric:tabular-nums}
   .tbl td.n{font-family:var(--mono);color:var(--text)}
   .tbl tr:hover td{background:var(--raise)}
+  .tbl tr.sel td{background:var(--accent-soft);color:var(--text)}
 
-  /* 16 number field */
-  .num{display:flex;align-items:center;height:28px;border:1px solid var(--line);border-radius:6px;background:#05070d;padding:0 8px;font:11.5px var(--mono)}
-  .num .u{margin-left:auto;font:9.5px var(--mono);color:var(--faint)}
-  .num .step{display:flex;flex-direction:column;margin-left:6px;color:var(--faint);font-size:8px;line-height:1}
+  /* number */
+  .num{display:flex;align-items:center;height:28px;border:1px solid var(--line);border-radius:6px;background:#05070d;padding:0 8px;
+       font:11.5px var(--mono);color:var(--text)}
+  .num .u{margin-left:auto;font:9.5px var(--mono);color:var(--faint);padding-left:8px}
+  .num .st{display:grid;margin-left:6px;color:#4d5568;font-size:7px;line-height:1.1}
+  .num:focus,.num.foc{border-color:var(--accent);box-shadow:0 0 0 2px rgba(95,139,255,.25);outline:none}
+  .num.inv{border-color:rgba(255,77,109,.7);box-shadow:0 0 0 2px rgba(255,77,109,.18)}
+  .num.dis{opacity:.4}
+  .msg{font-size:10px;color:#ff9dac;margin-top:-4px;display:flex;gap:5px;align-items:center}
 
-  /* 17 colour */
-  .colorrow{display:flex;align-items:center;gap:8px;font:11px var(--mono);color:var(--muted)}
-  .sw{width:22px;height:22px;border-radius:5px;border:1px solid var(--line)}
-  .sw.a{background:linear-gradient(45deg,#2b3240 25%,#1a1f2b 25% 50%,#2b3240 50% 75%,#1a1f2b 75%);position:relative;overflow:hidden}
-  .sw.a::after{content:"";position:absolute;inset:0;background:rgba(95,139,255,.55)}
+  /* colour */
+  .colorrow{display:flex;align-items:center;gap:8px}
+  .sw{width:24px;height:24px;border-radius:6px;border:1px solid rgba(255,255,255,.12);flex:none}
+  .sw.a{background:linear-gradient(45deg,#242a36 25%,#161a24 25% 50%,#242a36 50% 75%,#161a24 75%);position:relative;overflow:hidden}
+  .sw.a::after{content:"";position:absolute;inset:0;background:rgba(95,139,255,.6)}
+  .hexin{font:11.5px var(--mono);color:var(--text);background:#05070d;border:1px solid var(--line);border-radius:6px;height:26px;
+         display:flex;align-items:center;padding:0 9px;flex:1}
+  .alpha{height:6px;border-radius:3px;background:linear-gradient(90deg,rgba(95,139,255,.05),rgba(95,139,255,.9));
+         border:1px solid var(--line);position:relative}
+  .alpha i{position:absolute;top:-3px;width:2px;height:12px;background:#eaf1ff;border-radius:1px}
+  .recents{display:flex;gap:5px}
+  .recents .sw{width:16px;height:16px;border-radius:4px}
 
-  /* 18 file */
-  .file{display:flex;align-items:center;gap:8px;height:28px;border:1px solid var(--line);border-radius:6px;background:#05070d;padding:0 8px;font-size:11px;color:var(--muted)}
+  /* file */
+  .file{display:flex;align-items:center;gap:8px;height:28px;border:1px solid var(--line);border-radius:6px;background:#05070d;
+        padding:0 8px;font-size:11px;color:var(--muted)}
   .file .p{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left}
+  .file.empty{border-style:dashed;color:var(--faint)}
+  .file.over{border-color:var(--accent);background:rgba(95,139,255,.1);color:#dce6ff}
 
-  /* 19 progress */
-  .prog{height:4px;border-radius:2px;background:#05070d;overflow:hidden}
+  /* progress */
+  .prog{height:5px;border-radius:3px;background:#05070d;overflow:hidden;border:1px solid #10141f}
   .prog i{display:block;height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2))}
-  .prog.ind i{width:32%}
+  .prog.ind i{width:30%}
+  .seg3{display:grid;grid-template-columns:repeat(3,1fr);gap:3px}
+  .seg3 i{height:5px;border-radius:2px;background:#141a28}
+  .seg3 i.done{background:var(--good)}
+  .seg3 i.doing{background:var(--accent)}
 
-  /* 21 tally key */
+  /* kbd */
+  kbd{font:10px var(--mono);border:1px solid var(--line);border-radius:4px;padding:2px 5px;color:var(--muted);background:#05070d}
+
+  /* tally */
   .tally{width:34px;height:30px;border-radius:8px;display:grid;place-items:center;position:relative;
          background:linear-gradient(180deg,#141a27,#0d111b);border:1px solid #232b3d;color:#6f7a90;
          box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
   .tally::after{content:"";position:absolute;left:6px;right:6px;bottom:4px;height:2px;border-radius:1px;background:#1b2231}
+  .tally.sm{width:26px;height:24px;border-radius:6px}
+  .tally.sm::after{left:5px;right:5px}
   .tally.on{color:#fff;border-color:transparent}
+  .tally.on::after{background:rgba(0,0,0,.3)}
   .tally.rec.on{background:linear-gradient(180deg,#ff6b81,#e0344f);box-shadow:0 0 16px -3px rgba(255,77,109,.9),inset 0 1px 0 rgba(255,255,255,.35)}
   .tally.buf.on{background:linear-gradient(180deg,#7aa2ff,#4f7cff);box-shadow:0 0 16px -3px rgba(95,139,255,.9),inset 0 1px 0 rgba(255,255,255,.35)}
   .tally.cam.on{background:linear-gradient(180deg,#5ee7f5,#1fb8cc);box-shadow:0 0 16px -3px rgba(34,211,238,.9),inset 0 1px 0 rgba(255,255,255,.35)}
-  /* 20 kbd */
-  kbd{font:10px var(--mono);border:1px solid var(--line);border-radius:4px;padding:2px 5px;color:var(--muted);background:#05070d}
+  .tally.na{opacity:.35}
+  .tally.na::before{content:"—";position:absolute;inset:0;display:grid;place-items:center;font:700 12px var(--mono);color:#5b6478}
+
+  /* diff */
+  .diff{display:flex;gap:8px;align-items:flex-start;font-size:11px;padding:7px 9px;border-radius:6px;background:var(--raise);border:1px solid var(--line)}
+  .diff .k{color:var(--faint);font-size:10px;display:block;margin-top:2px;font-family:var(--mono)}
+  .diff .x{margin-left:auto;font:9px var(--mono);color:var(--faint)}
+  .diff .pip{width:5px;height:5px;border-radius:999px;margin-top:5px;flex:none}
+  .diff.chg .pip{background:var(--warn)}
+  .diff.add{border-color:rgba(55,224,160,.35)}
+  .diff.add .pip{background:var(--good)}
+  .diff.del .pip{background:var(--live)}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>UI kit — the nooks</h1>
+  <h1>UI kit — polished</h1>
   <p class="lede">
-    Twenty parts that appear everywhere and belong to no single surface. Every one of them is a decision made once,
-    in one file, so a lane never has to invent a tooltip or a scrollbar again.
+    Every part, with the states it actually has: idle, hover, focus, invalid, disabled, loading, empty, error. One decision
+    each, so no lane ever invents a tooltip or a scrollbar again.
   </p>
 
   <div class="grid">
 
     <div class="cell">
-      <div class="h"><span class="n">Scrollbar</span><span class="spec">10 track · 6 thumb · hover +1</span></div>
+      <div class="h"><span class="n">Scrollbar</span><span class="spec">10 / 6 thumb · inset · hover</span></div>
       <div class="b">
-        <div class="scrollbox">Sources<br>Display 1<br>Cam A<br>Overlays<br>Chat<br>Microphone<br>Game audio<br>Alerts<br>Music<br>Browser<br>Soundboard</div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">hidden entirely when the content fits</span>
+        <div class="scrollbox">Sources<br>Display 1<br>Cam A<br>Overlays<br>Chat<br>Microphone<br>Game audio<br>Alerts<br>Music<br>Browser</div>
+        <div><span class="lbl">horizontal</span><div class="hscroll" style="margin-top:5px"><i></i></div></div>
+        <span class="spec" style="font:9px var(--mono);color:var(--faint)">absent when the content fits; never an overlay that hides content</span>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Tooltip</span><span class="spec">28 px · 11 px · 400 ms</span></div>
-      <div class="b" style="padding-bottom:78px">
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">never over the pointer · wraps at 236 px</span>
-        <span class="tip">Replay save</span>
+      <div class="h"><span class="n">Tooltip</span><span class="spec">400 ms · 11 px · notch</span></div>
+      <div class="b" style="padding-bottom:86px">
+        <span class="lbl">hover 400 ms</span>
+        <div class="tipwrap"><span class="tip"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/></svg>Replay save
+          <span class="bub">Saves the last 120 s without stopping the recording.&nbsp;Shortcut <b>Ctrl+Alt+S</b></span></span></div>
+        <span class="spec" style="font:9px var(--mono);color:var(--faint)">never covers the pointer; escapes the dock</span>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Context menu</span><span class="spec">30 px rows · shortcut right</span></div>
+      <div class="h"><span class="n">Context menu</span><span class="spec">30 px · check · disabled · danger</span></div>
       <div class="b">
         <div class="menu">
-          <div class="it"><svg class="i" viewBox="0 0 24 24"><rect x="3.5" y="4" width="7" height="7" rx="1.5"/><rect x="13.5" y="4" width="7" height="7" rx="1.5"/><rect x="3.5" y="13" width="7" height="7" rx="1.5"/><rect x="13.5" y="13" width="7" height="7" rx="1.5"/></svg><span>Group selected</span><span class="k">Ctrl+G</span></div>
-          <div class="it"><svg class="i" viewBox="0 0 24 24"><path d="M4 12h16"/></svg><span>Ungroup</span><span class="k">Ctrl+Shift+G</span></div>
+          <div class="it on"><svg class="i" viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg><span>Visible</span><span class="k"></span></div>
+          <div class="it"><svg class="i" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg><span>Locked</span><span class="k">L</span></div>
           <div class="sep"></div>
           <div class="it"><svg class="i" viewBox="0 0 24 24"><path d="M12 3l8 4.5-8 4.5-8-4.5z"/></svg><span>Scene transition…</span><span class="k"></span></div>
+          <div class="it off"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg><span>Virtual camera</span><span class="k">unavailable</span></div>
           <div class="it danger"><svg class="i" viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3M6 7l1 13h10l1-13"/></svg><span>Remove</span><span class="k">Del</span></div>
         </div>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Tabs</span><span class="spec">active = panel + hairline</span></div>
+      <div class="h"><span class="n">Tabs</span><span class="spec">26 px · active · close · overflow</span></div>
       <div class="b">
-        <div class="tabs"><span class="on">Output</span><span>Stream</span><span>Recording</span><span>Replay</span></div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">26 px · no animated indicator</span>
+        <div class="tabs">
+          <span class="t on">Output <span class="x">✕</span></span><span class="t">Stream</span><span class="t">Recording</span>
+          <span class="more">›</span>
+        </div>
+        <div class="tabs"><span class="t">Replay</span><span class="t">Link</span><span class="t on">Advanced <span class="x">✕</span></span></div>
+        <span class="spec" style="font:9px var(--mono);color:var(--faint)">close appears on the active tab only; no sliding indicator</span>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Splitter</span><span class="spec">1 px line · 8 px hit</span></div>
+      <div class="h"><span class="n">Splitter</span><span class="spec">1 px · 9 px hit · accent on drag</span></div>
       <div class="b">
-        <div class="split"><div class="p"></div><div class="h"></div><div class="p"></div></div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">accent only while dragging</span>
+        <span class="lbl">idle</span>
+        <div class="split"><div class="p"></div><div class="g"></div><div class="p"></div></div>
+        <span class="lbl">dragging</span>
+        <div class="split hot"><div class="p"></div><div class="g"></div><div class="p"></div></div>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Focus ring</span><span class="spec">2 px · offset 2</span></div>
+      <div class="h"><span class="n">Focus</span><span class="spec">2 px · offset 2 · keyboard only</span></div>
       <div class="b">
-        <div class="focusable"><span class="btn ring">Focused</span><span class="btn">Default</span><span class="btn" style="opacity:.4">Disabled</span></div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">never clipped by the parent; keyboard only</span>
+        <div class="fldemo">
+          <div class="rowline"><span class="btn ring">Tab focused</span><span class="btn">Default</span><span class="btn" style="opacity:.4">Disabled</span></div>
+          <div class="inp foc" style="border-color:var(--accent);box-shadow:0 0 0 2px rgba(95,139,255,.25)">Field focused</div>
+          <span class="spec" style="font:9px var(--mono);color:var(--faint)">mouse clicks do not draw a ring; Tab always does</span>
+        </div>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Drag and drop</span><span class="spec">ghost 90 % · line 2 px</span></div>
+      <div class="h"><span class="n">Drag and drop</span><span class="spec">ghost · insertion · into · refused</span></div>
       <div class="b">
-        <div class="dragrow"><svg class="i" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0"/></svg>Cam A</div>
-        <div class="dropzone"><div class="r">Display 1</div><div class="line"></div><div class="r">Overlays</div></div>
-        <div class="dropring">Drop into · Gameplay</div>
+        <div class="ghost"><svg class="i" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0"/></svg>Cam A <span style="margin-left:auto;color:var(--faint)">dragging</span></div>
+        <div class="zone"><div class="r">Display 1</div><div class="ins"></div><div class="r">Overlays</div></div>
+        <div class="into"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Into · Gameplay</div>
+        <div class="bad"><svg class="i" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg>A group cannot go inside itself</div>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Toast</span><span class="spec">28 px · 4 s · max 3</span></div>
+      <div class="h"><span class="n">Toast</span><span class="spec">28 px · 4 s · action · dismiss</span></div>
       <div class="b">
-        <div class="toast"><svg class="i" viewBox="0 0 24 24" style="color:var(--good)"><path d="M5 13l4 4L19 7"/></svg><span>Clip saved · 00:38</span><span class="undo">UNDO</span></div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">bottom centre, above the mixer</span>
+        <div class="toast"><svg class="i" viewBox="0 0 24 24" style="color:var(--good)"><path d="M5 13l4 4L19 7"/></svg><span>Clip saved · 00:38</span><span class="act">UNDO</span><span class="act muted">✕</span></div>
+        <div class="toast"><svg class="i" viewBox="0 0 24 24" style="color:var(--warn)"><path d="M12 4l9 16H3z"/><path d="M12 10v4"/></svg><span>Replay buffer restarted</span><span class="act muted">✕</span></div>
+        <span class="spec" style="font:9px var(--mono);color:var(--faint)">bottom centre, above the mixer · max 3 · errors never toast</span>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Status bar</span><span class="spec">26 px · mono 10.5</span></div>
+      <div class="h"><span class="n">Status bar</span><span class="spec">26 px · mono 10.5 · warning wins</span></div>
       <div class="b">
         <div class="statbar"><span class="dot"></span><b>NVENC HEVC</b><span>6.02 Mb/s</span><span>60.0 fps</span><span>0 dropped</span></div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">warnings replace the leftmost chip</span>
+        <div class="statbar"><span class="dot"></span><b>NVENC HEVC</b><span>6.02 Mb/s</span><span>58.4 fps</span>
+          <span class="warnchip"><span class="dot"></span>2 warnings</span></div>
+        <span class="spec" style="font:9px var(--mono);color:var(--faint)">clicking a warning opens the dock that owns it</span>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Loading</span><span class="spec">skeleton, same layout</span></div>
+      <div class="h"><span class="n">Loading</span><span class="spec">skeleton rows · inline spinner</span></div>
       <div class="b">
-        <div class="skel"><i class="w2"></i><i class="w1"></i><i class="w3"></i><i class="w2"></i></div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">no spinner in a dock; rows keep their height</span>
+        <span class="lbl">list loading</span>
+        <div class="sk">
+          <div class="skrow"><span class="av"></span><i style="width:64%"></i></div>
+          <div class="skrow"><span class="av"></span><i style="width:82%"></i></div>
+          <div class="skrow"><span class="av"></span><i style="width:48%"></i></div>
+        </div>
+        <div class="rowline"><span class="spin"></span><span style="font-size:11px;color:var(--muted)">Scanning plugins…</span></div>
+        <span class="spec" style="font:9px var(--mono);color:var(--faint)">no skeleton for < 150 ms; no spinner in a dock body otherwise</span>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Empty state</span><span class="spec">icon · title · action</span></div>
+      <div class="h"><span class="n">Empty state</span><span class="spec">no data · no connection</span></div>
       <div class="b">
         <div class="empty">
           <svg class="i" viewBox="0 0 24 24" style="width:20px;height:20px;color:var(--faint)"><path d="M12 3l8 4.5-8 4.5-8-4.5z"/><path d="M4 12l8 4.5 8-4.5"/></svg>
-          <span class="t">No filters</span>
-          <span class="d">Filters change this source's picture. Nothing is applied yet.</span>
-          <span class="btn" style="margin-top:4px">Add filter</span>
+          <span class="t">No filters</span><span class="d">Filters change this source's picture. Nothing is applied yet.</span>
+          <span class="acts"><span class="btn pri">Add filter</span><span class="btn ghost">Presets</span></span>
+        </div>
+        <div class="empty" style="border-style:solid">
+          <svg class="i" viewBox="0 0 24 24" style="width:20px;height:20px;color:var(--warn)"><path d="M5 20a10 10 0 0114 0"/><path d="M3 3l18 18"/></svg>
+          <span class="t">Not connected</span><span class="d">Ferrous Link needs a sender on this network.</span>
+          <span class="acts"><span class="btn">Retry</span></span>
         </div>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Error banner</span><span class="spec">inline, never a dialog</span></div>
+      <div class="h"><span class="n">Banner</span><span class="spec">error · warning · info</span></div>
       <div class="b">
-        <div class="banner"><svg class="i" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4"/><circle cx="12" cy="17" r=".6"/></svg>
-          <div>Display 1: device not found.<br><span style="color:#ff9dac">Re-pick the monitor to resume.</span></div>
-          <span class="act">RE-PICK</span>
-        </div>
+        <div class="banner err"><svg class="i" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4"/></svg>
+          <div>Display 1: device not found.<br>Re-pick the monitor to resume.</div><span class="act">RE-PICK</span></div>
+        <div class="banner warn"><svg class="i" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/></svg>
+          <div>Recording is splitting every 30 min.</div><span class="act">SETTINGS</span></div>
+        <div class="banner info"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v.5M12 11v5"/></svg>
+          <div>NVENC fell back to software for 2 s.</div></div>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Chips and badges</span><span class="spec">10 px mono · semantic</span></div>
-      <div class="b" style="display:flex;flex-wrap:wrap;gap:6px">
-        <span class="chip live">● LIVE</span><span class="chip good">ready</span><span class="chip warn">RESTARTS</span>
-        <span class="chip info">H/W</span><span class="chip">60 FPS</span><span class="chip">−14.0 LUFS</span>
+      <div class="h"><span class="n">Chips</span><span class="spec">semantic only · count</span></div>
+      <div class="b">
+        <div class="rowline"><span class="chip live">● LIVE</span><span class="chip good">ready</span><span class="chip warn">RESTARTS</span><span class="chip info">H/W</span><span class="chip">60 FPS</span></div>
+        <div class="rowline"><span class="chip">Sources <span class="chip count">17</span></span><span class="chip">−14.0 LUFS</span><span class="chip">2 clip</span></div>
+        <span class="spec" style="font:9px var(--mono);color:var(--faint)">red = on air · amber = needs a decision · cyan = reporting state</span>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Table</span><span class="spec">22 px rows · numbers right</span></div>
+      <div class="h"><span class="n">Table</span><span class="spec">sortable · selected · mono numbers</span></div>
       <div class="b">
         <table class="tbl">
-          <tr><th>Stage</th><th class="r">mean</th><th class="r">p95</th></tr>
-          <tr><td>Compose</td><td class="r n">2.31</td><td class="r n">3.02</td></tr>
+          <tr><th>Stage</th><th class="r">mean <span class="s">▲</span></th><th class="r">p95</th></tr>
+          <tr class="sel"><td>Compose</td><td class="r n">2.31</td><td class="r n">3.02</td></tr>
           <tr><td>Encode</td><td class="r n">0.84</td><td class="r n">1.19</td></tr>
           <tr><td>Capture</td><td class="r n">0.42</td><td class="r n">0.88</td></tr>
         </table>
+        <span class="spec" style="font:9px var(--mono);color:var(--faint)">no zebra · hover row · selected keeps the accent wash</span>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Number field</span><span class="spec">unit suffix · range in tooltip</span></div>
-      <div class="b" style="display:grid;gap:8px">
-        <div class="num">450<span class="u">ms</span><span class="step">▲▼</span></div>
-        <div class="num">CQ 20<span class="u">0–51</span><span class="step">▲▼</span></div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">drag the label to scrub, arrows to step</span>
+      <div class="h"><span class="n">Number field</span><span class="spec">focus · invalid · disabled</span></div>
+      <div class="b" style="gap:9px">
+        <div class="num">450<span class="u">ms</span><span class="st">▲<br>▼</span></div>
+        <div class="num foc">CQ 20<span class="u">0–51</span><span class="st">▲<br>▼</span></div>
+        <div class="num inv">7<span class="u">ms</span><span class="st">▲<br>▼</span></div>
+        <div class="msg"><svg class="i" viewBox="0 0 24 24" style="width:10px;height:10px"><circle cx="12" cy="12" r="8"/><path d="M12 8v.5M12 11v5"/></svg>Minimum is 100 ms.</div>
+        <div class="num dis">0<span class="u">off</span></div>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Colour field</span><span class="spec">swatch · hex · alpha</span></div>
+      <div class="h"><span class="n">Colour field</span><span class="spec">hex · alpha · recents</span></div>
       <div class="b">
-        <div class="colorrow"><span class="sw" style="background:#3ecf8e"></span><span class="sw a"></span><span>#3ECF8E · 55 %</span></div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">checkerboard only behind transparency</span>
+        <div class="colorrow"><span class="sw" style="background:#3ecf8e"></span><span class="hexin">#3ECF8E</span><span class="sw a"></span><span class="sw" style="background:#0a0c15"></span></div>
+        <div class="alpha"><i style="left:55%"></i></div>
+        <div class="recents"><span class="sw" style="background:#5f8bff"></span><span class="sw" style="background:#ff4d6d"></span><span class="sw" style="background:#ffc04d"></span><span class="sw" style="background:#22d3ee"></span><span class="sw" style="background:#a78bfa"></span></div>
+        <span class="spec" style="font:9px var(--mono);color:var(--faint)">checkerboard only behind transparency; hex is editable</span>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">File field</span><span class="spec">elided from the left</span></div>
+      <div class="h"><span class="n">File field</span><span class="spec">empty · filled · drag over</span></div>
       <div class="b">
+        <div class="file empty"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span class="p">Choose a file…</span></div>
         <div class="file"><svg class="i" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 012-2h3l1.8 2h7.2a2 2 0 012 2v7a2 2 0 01-2 2H5.5a2 2 0 01-2-2z"/></svg><span class="p">…\Captures\2026-12-04 20-41-07.mkv</span><span class="btn ghost" style="height:22px">Browse</span></div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">the filename matters, the drive does not</span>
+        <div class="file over"><svg class="i" viewBox="0 0 24 24"><path d="M12 4v10M8 11l4 4 4-4"/></svg><span class="p">Drop to replace</span></div>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Progress</span><span class="spec">4 px · determinate first</span></div>
-      <div class="b" style="display:grid;gap:12px">
-        <div class="prog"><i style="width:62%"></i></div>
-        <div class="prog ind"><i></i></div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">never a percentage we do not have</span>
-      </div>
-    </div>
-
-    <div class="cell">
-      <div class="h"><span class="n">Keyboard hints</span><span class="spec">10 px mono · 1 px border</span></div>
-      <div class="b" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-        <kbd>Ctrl+K</kbd><kbd>Ctrl+Alt+R</kbd><kbd>F2</kbd><kbd>Del</kbd>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">always next to the command, never in a legend</span>
-      </div>
-    </div>
-
-    <div class="cell">
-      <div class="h"><span class="n">Staged diff</span><span class="spec">old → new · one commit</span></div>
+      <div class="h"><span class="n">Progress</span><span class="spec">determinate · staged · indeterminate</span></div>
       <div class="b">
-        <div style="display:flex;gap:8px;font-size:11px;padding:7px 9px;border-radius:6px;background:var(--raise);border:1px solid var(--line)">
-          <i style="width:5px;height:5px;border-radius:999px;background:var(--warn);margin-top:5px;flex:none"></i>
-          <div><b>Quality level</b><span style="color:var(--faint);font-size:10px;display:block;margin-top:2px">CQ 18 → CQ 20</span></div>
-        </div>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">reusable for filters, transitions and OBS properties</span>
+        <div class="rowline"><span class="lbl" style="flex:1">Benchmark</span><span style="font:10px var(--mono);color:var(--muted)">62 %</span></div>
+        <div class="prog"><i style="width:62%"></i></div>
+        <div class="seg3"><i class="done"></i><i class="doing"></i><i></i></div>
+        <div class="prog ind"><i></i></div>
+        <span class="spec" style="font:9px var(--mono);color:var(--faint)">staged = capture · encode · verify; never a percentage we do not have</span>
       </div>
     </div>
 
     <div class="cell">
-      <div class="h"><span class="n">Tally key</span><span class="spec">output armed, not a switch</span></div>
-      <div class="b" style="display:flex;gap:10px;align-items:center">
-        <span class="tally rec"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></span>
-        <span class="tally rec on"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></span>
-        <span class="tally buf on"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/><path d="M12 8v4l3 2"/></svg></span>
-        <span class="tally cam"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg></span>
-        <span class="spec" style="font:9px var(--mono);color:var(--faint)">idle · record · replay · camera</span>
+      <div class="h"><span class="n">Keyboard hints</span><span class="spec">inline · chord · list</span></div>
+      <div class="b">
+        <div class="rowline"><span style="font-size:11.5px">Start recording</span><span style="flex:1"></span><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>R</kbd></div>
+        <div class="rowline"><span style="font-size:11.5px">Replay save</span><span style="flex:1"></span><kbd>Ctrl+Alt+S</kbd></div>
+        <div class="rowline"><kbd>F2</kbd><span style="font-size:11px;color:var(--faint)">rename</span><kbd>Del</kbd><span style="font-size:11px;color:var(--faint)">remove</span><kbd>Ctrl+K</kbd><span style="font-size:11px;color:var(--faint)">commands</span></div>
+      </div>
+    </div>
+
+    <div class="cell">
+      <div class="h"><span class="n">Staged diff</span><span class="spec">changed · added · removed</span></div>
+      <div class="b">
+        <div class="diff chg"><span class="pip"></span><div><b>Quality level</b><span class="k">CQ 18 → CQ 20</span></div><span class="x">✕</span></div>
+        <div class="diff add"><span class="pip"></span><div><b>Replay buffer</b><span class="k">off → on · 120 s</span></div><span class="x">✕</span></div>
+        <div class="diff del"><span class="pip"></span><div><b>Keyframe interval</b><span class="k">1 s → default</span></div><span class="x">✕</span></div>
+        <span class="spec" style="font:9px var(--mono);color:var(--faint)">per-row revert · footer applies all · reused for filters, transitions, OBS properties</span>
+      </div>
+    </div>
+
+    <div class="cell">
+      <div class="h"><span class="n">Tally key</span><span class="spec">34 / 26 · armed · unavailable</span></div>
+      <div class="b">
+        <div class="rowline">
+          <span class="tally"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></span>
+          <span class="tally rec on"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></span>
+          <span class="tally buf on"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/><path d="M12 8v4l3 2"/></svg></span>
+          <span class="tally cam on"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg></span>
+          <span class="tally na"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/></svg></span>
+        </div>
+        <div class="rowline">
+          <span class="tally sm"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></span>
+          <span class="tally sm rec on"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></span>
+          <span class="tally sm buf on"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/></svg></span>
+          <span class="tally sm cam on"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/></svg></span>
+          <span class="spec" style="font:9px var(--mono);color:var(--faint)">compact for the mixer</span>
+        </div>
       </div>
     </div>
 

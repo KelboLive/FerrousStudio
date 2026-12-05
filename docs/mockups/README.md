@@ -1,0 +1,59 @@
+# UI mockups — index and rules
+
+**Status:** design reference, not code. These pages exist so a lane can implement a surface without inventing layout,
+colour or state. They are built from the real tokens in `ui-qt/Theme.qml` (palette, type scale, row heights), so
+anything shown is paintable by the shell today.
+
+## Canonical files
+
+| File | Covers |
+|---|---|
+| `ui-studio-v4.html` | The whole window at 1440 × 725: app bar, scenes, sources, program/preview, stats, mixer band |
+| `ui-controls-settings.html` | Controls dock (idle + live) and the Settings window with staged diff |
+| `ui-tiktok.html` | TikTok LIVE in three states, and the chat dock as an event stream |
+| `ui-kit.html` | The 21 nooks: scrollbar, tooltip, menu, tabs, splitter, focus, drag, toast, status bar, loading, empty, banner, chips, table, number, colour, file, progress, keys, staged diff, tally key |
+| `ui-mixer-obs.html` | Mixer as rows in a bottom dock — the approved form |
+| `ui-mixer-vertical.html` | Mixer as channel strips, for a rack or a wide bottom dock |
+| `ui-switches.html` | The decision record for arming an output (tally key over switch) |
+
+`archive/` holds the earlier explorations (overhaul, modern, obs-modern v1/v2, v3-dark, mixer v1/v2). They are kept for
+the reasoning, **not** as a reference: two of them still have hard gradient stops and one still has iOS switches.
+
+## Rules these pages encode
+
+**Colour.** One palette: base `#04050a`, panel `#0a0c15`, raise `#10131d`, line `#1b2133`, text `#f4f7ff`,
+muted `#9aa6bd`, faint `#6b7691`. Accent `#5f8bff` = action, cyan `#22d3ee` = reporting state, red `#ff4d6d` = on air
+and nothing else, amber `#ffc04d` = needs a decision, green `#37e0a0` = healthy.
+
+**Type.** Display 22 / heading 16 / title 13 / body 12–13 / table 11 / meta 10 / micro 9 tracked. Nothing below 9 px
+carries a value; anything a user reads at speed is 12 px or larger. Integer `font.pixelSize` only — the build lints it.
+
+**Space.** 4 · 8 · 12 · 16 · 24 · 32. One height per context: table row 22–24, dock header 30, form row 36, control 28.
+
+**Radius.** 3 chips · 6 controls and menu rows · 8 inner blocks · 12 docks and cards · 14 window and frame · 999 pills.
+
+**State.** Every interactive part has hover (+4.5 % white), press (translate 1 px, −8 % brightness), focus (2 px accent
+ring, 2 px offset, keyboard only), disabled (40 % opacity, no hover). A muted meter freezes at the floor; a soloed strip
+rings the whole strip.
+
+**Meaning.** An output is *armed* with a tally key (34 × 30, or 26 × 24 compact) that fills with its own colour. A switch
+is only allowed for an immediate preference. Selection is a 2 px accent bar plus a 10–15 % wash; text selection is a
+32 % accent wash that never changes the foreground colour.
+
+**Meters.** The scale is painted once on the track — faded zones in the unlit well, full saturation in the lit part,
+revealed by `clip-path`, never a gradient compressed into the fill. Zones blend across 8 % of the scale. Thresholds:
+−18 dB and −6 dB, marked by hairlines.
+
+**Ballistics.** Attack 0 ms, release 24 dB/s, peak hold 1.5 s, fader ramp 20 ms, mute fade 250 ms.
+
+**Motion.** Event-driven only. Hover 90 ms, press 60 ms, dialog/dock open 140 ms. No ambient or looping animation: the
+engine forbids idle work.
+
+**Honesty.** A disabled control says why. An error is inline with the engine's own text and a Retry where retrying is
+meaningful. A number is never invented — `samples == 0` is "no data", not "0 % loss".
+
+## What has no mockup yet
+
+`docs/UI-REDESIGN-COVERAGE.md` is the checklist. Still **NONE**: Performance, Ferrous Link, Filters, Multiview, Vertical,
+Soundboard, OBS property form, transitions, pad editor, and the First run / Setup / Pre-flight / Diagnostics / OBS import
+dialogs. They inherit everything above; they do not need a new language, only a layout decision each.
