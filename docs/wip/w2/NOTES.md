@@ -61,11 +61,13 @@ outside this file referenced either: `grep layoutButton ui-qt` → `Toolbar.qml:
 | LIVE key | 34 × 30 | `LIVE`; red when streaming |
 | ⋯ overflow | 24 × 24 | one `Menu`: Settings / Setup / Pre-flight / OBS import · diagnostics · Docks ▸ · Layout ▸ · dock close/float |
 
-Width policy (no clipping at the tested sizes): the fps and dropped chips appear at `width >= 1220`; the Glass
-S/L/F switch at `>= 1240` (as before). The scene/engine chips and the two keys never hide — the --verify focus cases
-and the operator's on-air state both need them at every width. Estimated row at 1440: ≈ 1250 px used; at 1100 with
-the two chips hidden: ≈ 930 px. **These are computed from the token widths, not measured** — the merge should confirm
-against the 1440/1100 captures.
+Width policy (no clipping at the tested sizes): the wordmark hides below 1020 px, the fps and dropped chips at
+`width >= 1220`, the Glass S/L/F switch at `>= 1240` (as before). The scene/engine chips and the two keys never hide —
+the --verify focus cases and the operator's on-air state both need them at every width. Estimates from the token
+widths: ≈ 1075 px used at 1440 (everything showing, not recording), ≈ 1230 px in Studio Glass at 1240 with the
+recording clock up, ≈ 930 px at 1100 with the two chips hidden, ≈ 850 px at the 911 px 150 % capture (wordmark
+hidden). **These are computed, not measured on screen** — the merge should confirm against the 1440/1100/911
+captures.
 
 ## 1.3 Bindings kept (same source, same expression)
 
@@ -111,6 +113,8 @@ No binding to `engineBridge` or the scene collection was dropped. The old `Statu
 - **New command field.** A field-shaped `Button` (not a `TextField`: the --verify audit counts a stock
   `QQuickTextField`, and the query belongs to the palette overlay, not to the bar). 2 px `Theme.accent` border on
   `visualFocus` only — clicking it does not draw the ring. `Ctrl+K` is shown in a 9 px mono cap.
+- **The bar announces itself.** `Accessible.role: Accessible.ToolBar`, name "App bar" — one landmark before the
+  chips, matching the rail's role.
 - **Hover/press everywhere**: chips have tooltip-on-hover only (they are readouts); the field, the keys and the
   overflow button follow `FerrousButton`'s state model (+8 % hover, pressed fill, 40 % disabled).
 
@@ -131,6 +135,9 @@ No binding to `engineBridge` or the scene collection was dropped. The old `Statu
 - **No `Shortcut { sequence: "Ctrl+K" }` in this file.** Main owns the shortcut table (`Main.qml:1003-1026`) and a
   second Ctrl+K would be an ambiguous activation once the palette registers its own.
 - **No palette overlay.** Own component (wave 2); this file only draws the entry point.
+- **The chip, kbd, tally-key and menu-frame parts are file-local inline components** (`Chip`, `ContextChip`, `Kbd`,
+  `TallyKey`, `MenuFrame`). Wave 1's kit will ship equivalents as `Ferrous*` components; swapping one in is a rename
+  per call site, not a redesign, and the local names cannot shadow a `Ferrous*` file type.
 - **The menu frame is paint on the item-based popup path only.** If the Windows style serves `Menu` as
   `Popup.Native`, Qt draws it and ignores `background`/`x`/`y`. That was already true of the old `viewMenu` (it
   carried the same `background` override), so it is not a regression — but on that path the two new submenus are
@@ -235,10 +242,11 @@ Nothing in `ui-qt/` names `toolbar.` except the lines above (grep `toolbar\.` �
    current query). Until then the field is clickable and does nothing — see §6.
 5. Update `docs/UI-REFRESH.md` §5 and §6.1/§6.2 (row 11) for the 40 px app bar, and `UI-REDESIGN-COVERAGE.md`'s
    Toolbar row when the surface actually lands.
-6. `--verify` expectations: cases 54/55 (airspace), 217/221/225 (theme focus), 333-335 (rings) and 346/347
-   (minimum-width layout) should be unchanged in *result*; cases 332 (tab walk order) and 256-259 (product chrome
-   captures) will differ in *content* because the bar's item order and height changed. The focused-control count in
-   the tab walk is unchanged (three theme segments, one field, two keys, one ⋯).
+6. `--verify` expectations: cases 54/55 (airspace), 217/221/225 (theme focus), 333-335 (rings) and 347 (the 911×512
+   150 % capture) should be unchanged in *result*; cases 332 (tab walk order) and 256-259 (product chrome captures)
+   will differ in *content* because the bar's item order and height changed. The focused-control count in the tab
+   walk is unchanged (three theme segments, one field, two keys, one ⋯), and the theme segments stay visible at every
+   width so the focus cases cannot land on a hidden control.
 
 ---
 

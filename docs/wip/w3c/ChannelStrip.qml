@@ -140,6 +140,15 @@ Item {
         return Math.max(0, Math.min(1, (db + 60) / 60))
     }
 
+    // -70..0 LUFS -> 0..1. Retained unchanged: the row has no room for the
+    // strip's loudness bar (the value lives in the tooltip and the accessible
+    // description), but the function is part of the published surface.
+    function loudnessFraction(lufs, valid) {
+        if (!valid)
+            return 0.04
+        return Math.max(0.04, Math.min(1, (lufs + 70) / 70))
+    }
+
     function dbFraction(db) {
         return Math.max(0, Math.min(1, (db + 60) / 60))
     }
@@ -289,16 +298,17 @@ Item {
 
     // Keyboard: the row itself is a Tab stop so the tracks/delay menu has a
     // keyboard path (Shift+F10 / the menu key). Master has no channel menu.
+    // Menu.popup(QPointF) is relative to the popup's parent, which is `root`.
     activeFocusOnTab: !root.master
     Keys.onMenuPressed: {
         if (!root.master)
-            channelMenu.popup(Theme.space2, root.height)
+            channelMenu.popup(Qt.point(root.width / 2, root.height))
     }
     Keys.onPressed: function (event) {
         if (root.master)
             return
         if (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier)) {
-            channelMenu.popup(Theme.space2, root.height)
+            channelMenu.popup(Qt.point(root.width / 2, root.height))
             event.accepted = true
         }
     }
@@ -317,7 +327,9 @@ Item {
         Behavior on color { ColorAnimation { duration: Theme.animMs } }
     }
 
-    // 2 px keyboard ring, inset so it cannot move the layout.
+    // 2 px keyboard ring, inset so it cannot move the layout. A plain Item has
+    // no `visualFocus` (that is a Control property), so the ring follows
+    // activeFocus — which a mouse click on a non-focusable Item never takes.
     Rectangle {
         anchors.fill: parent
         anchors.margins: Theme.dividerWidth
@@ -325,7 +337,7 @@ Item {
         color: "transparent"
         border.width: Theme.focusWidth
         border.color: Theme.text
-        visible: root.visualFocus
+        visible: root.activeFocus
     }
 
     TapHandler {
@@ -471,6 +483,7 @@ Item {
                             + "\npeak " + root.levelText(root.peak)
                             + " · rms " + root.levelText(root.rms)
                             + " · hold " + root.levelText(root.held)
+                            + "\nI " + root.integratedText
             ToolTip.delay: 400
         }
 

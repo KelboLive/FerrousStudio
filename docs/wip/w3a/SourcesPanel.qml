@@ -342,7 +342,8 @@ Rectangle {
         addMenu.open()
     }
 
-    // The per-row state chip: the engine's own error text wins, then the size.
+    // The per-row state fact: the engine's own error text wins, then the size. The row paints it
+    // in its 46 px meta column.
     function stateFor(id) {
         const states = engineBridge.sourceStates
         for (let i = 0; i < states.length; ++i) {
@@ -562,9 +563,6 @@ Rectangle {
                 Layout.fillWidth: true
                 visible: root.filterRows.length > 0
                 spacing: 0
-                Accessible.role: Accessible.List
-                Accessible.name: qsTr("Filters for %1, %2").arg(root.selectedLabel)
-                                                                 .arg(root.filterRows.length)
 
                 Rectangle {
                     width: parent.width
@@ -575,6 +573,13 @@ Rectangle {
                 Item {
                     width: parent.width
                     height: 26
+
+                    // The chain belongs to the selected source; the header names it on hover
+                    // rather than spending a line on it, and the count is the right-hand fact.
+                    ToolTip.visible: filtersHover.hovered && root.selectedLabel !== ""
+                    ToolTip.delay: 400
+                    ToolTip.text: qsTr("Filters on %1").arg(root.selectedLabel)
+                    HoverHandler { id: filtersHover }
 
                     Text {
                         anchors.left: parent.left

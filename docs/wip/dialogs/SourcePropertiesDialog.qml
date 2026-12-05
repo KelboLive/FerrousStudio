@@ -12,9 +12,11 @@ import QtQuick.Layouts
 // is the caller's editor (today `SourceEditor`), and the footer drives it
 // through the small staging protocol documented in NOTES.md:
 //
-//   editor.apply()        optional — commit the draft (OK)
+//   editor.apply()        optional — commit the draft (OK, when canApply())
+//   editor.create()       optional — commit a new source (OK, when canCreate())
 //   editor.reload()       optional — re-read the engine and drop the draft (Cancel)
-//   editor.canApply()     optional — gate the OK button
+//   editor.canApply()     optional — is there a staged change to write?
+//   editor.canCreate()    optional — is a staged new source ready?
 //   editor.dirty          optional — fallback gate when there is no canApply()
 //
 // Without the optional members the dialog still works: it only emits
@@ -91,21 +93,10 @@ Popup {
         return bodyHost.children.length > 0 ? bodyHost.children[0] : null
     }
 
-    function stageDirty() {
-        const stage = stageItem()
-        if (stage === null)
-            return false
-        if (typeof stage.dirty === "boolean")
-            return stage.dirty
-        if (typeof stage.canApply === "function")
-            return stage.canApply()
-        return false
-    }
-
     function canApply() {
         const stage = stageItem()
         if (stage === null)
-            return true
+            return false
         if (typeof stage.canApply === "function")
             return stage.canApply()
         if (typeof stage.dirty === "boolean")
@@ -113,15 +104,32 @@ Popup {
         return true
     }
 
-    // OK. Applies only here: nothing before this point writes the engine.
-    function accept() {
-        if (!canApply())
-            return
+    // Create mode (SourceEditor's pick-first flow): the same footer can add a
+    // source instead of patching one.
+    function canCreate() {
         const stage = stageItem()
-        if (stage !== null && typeof stage.apply === "function")
+        return stage !== null && typeof stage.canCreate === "function" && stage.canCreate()
+    }
+
+    // OK. Applies only here: nothing before this point writes the engine.
+    // With nothing staged it is a plain close (no write, no applyRequested),
+    // so OK never traps the user the way a disabled primary would.
+    function accept() {
+        const stage = stageItem()
+        if (dialog.canCreate() && stage !== null && typeof stage.create === "function") {
+            stage.create()
+            dialog.committed = true
+            dialog.applyRequested()
+            if (dialog.closeOnApply)
+                dialog.close()
+            return
+        }
+        const staged = dialog.canApply()
+        if (staged && stage !== null && typeof stage.apply === "function")
             stage.apply()
         dialog.committed = true
-        dialog.applyRequested()
+        if (staged)
+            dialog.applyRequested()
         if (dialog.closeOnApply)
             dialog.close()
     }
@@ -130,6 +138,7 @@ Popup {
     // re-reads what the engine stored.
     function discard() {
         if (dialog.committed) {
+            dialog.committed = false
             dialog.close()
             return
         }
@@ -382,12 +391,12 @@ Popup {
                         text: qsTr("OK")
                         compact: true
                         accent: true
-                        enabled: dialog.canApply()
                         onClicked: dialog.accept()
 
                         ToolTip.visible: hovered
-                        ToolTip.text: dialog.canApply() ? qsTr("Write the staged changes · Return")
-                                                        : qsTr("Nothing staged to apply")
+                        ToolTip.text: dialog.canCreate() ? qsTr("Create the source · Return")
+                                      : dialog.canApply() ? qsTr("Write the staged changes · Return")
+                                                          : qsTr("Nothing staged — OK closes without writing")
                     }
                 }
             }

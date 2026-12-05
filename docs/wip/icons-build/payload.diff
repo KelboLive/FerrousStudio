@@ -1,0 +1,34 @@
+# payload.diff -- intentionally contains no hunks.
+#
+# The icons do NOT need a payload entry. They ship as Qt resources compiled into
+# ferrous_qt.exe, so installer/payload.manifest.json, installer/payload.files.iss,
+# tools/package-qt.ps1 and tools/check-payload.ps1 are unchanged.
+#
+# Why resources (two lines, as asked):
+#   Icon.qml resolves its files relatively (Qt.resolvedUrl), and RESOURCES on
+#   qt_add_qml_module lands them at exactly :/qt/qml/FerrousShell/icons/** with the
+#   same relative layout, so component and assets stay one unit inside the exe.
+#   Loose payload files would need a manifest entry, a post-build stage, a
+#   payload.files.iss regeneration and a licence/guard row for 520 small assets.
+#
+# Size: the 40 base svgs are 12,586 bytes of XML (measured); the 480 variants are
+# the same size class, so ~150 KB of XML before rcc compresses it into the exe.
+#
+# Why NOT a filesystem payload:
+#   - package-qt.ps1 stages exactly the manifest entries that have a source
+#     resolver. Adding `icons/...` entries without a resolver makes
+#     tools/check-payload.ps1 fail with "missing icons/... (data; manifest lists
+#     it)", and tools/update-payload-files.ps1 would emit Source: lines for files
+#     that never exist in the staging folder.
+#   - tools/check-payload-parity.ps1 only cross-checks the
+#     $<TARGET_FILE_DIR:ferrous_qt>/ferrous*_ffi.dll copy destinations in
+#     ui-qt/CMakeLists.txt against the manifest (line 141-152). This change adds no
+#     such destination, so parity keeps passing.
+#   - a loose icons/ tree would also be a second, unversioned copy of build output
+#     that must be regenerated at package time instead of at configure time.
+#
+# If a future lane ever needs the svgs on disk (for example a user-extensible icon
+# set), the correct shape is a new payload kind + a package-qt resolver that runs
+# generate-tinted.ps1 into the staging folder -- not a copy of ui-qt/icons/variants.
+
+# (no diff hunks follow on purpose)

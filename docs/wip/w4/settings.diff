@@ -1,0 +1,613 @@
+--- a/ui-qt/SettingsDialog.qml
++++ b/ui-qt/SettingsDialog.qml
+@@ -13,6 +13,14 @@
+ //
+ // Type sizes are integers on purpose: Qt 6.8.3 qml.exe rejects fractional
+ // font.pixelSize at load time.
++//
++// Look: the label rail plus card-grouped field rows of
++// docs/mockups/ui-controls-settings.html. The mockup's right-hand
++// "Staged changes" rail is not drawn: ConfigBridge exposes `dirty` and an
++// all-or-nothing revert(), not the baseline document or a per-path revert, so
++// old -> new rows and a per-row revert cannot be shown without inventing state.
++// The footer states the stage instead (errors, unsaved, applied) and the error
++// chips keep the per-row action that does exist: jump to the field.
+ FerrousDialog {
+     id: settingsDialog
+ 
+@@ -63,8 +71,10 @@
+     }
+ 
+     // The shared modal surface (C13) owns the scrim, shadow, header and footer.
+-    implicitWidth: 760
+-    implicitHeight: 620
++    // 820 x 640 leaves the 168 px rail, a 590 px card pane and a 56 px footer
++    // without shrinking the field rows below their 42 px floor.
++    implicitWidth: 820
++    implicitHeight: 640
+     title: qsTr("Settings")
+     subtitle: configBridge.documentLive ? qsTr("Changes apply live.")
+                                         : qsTr("Showing schema defaults — the engine is not running.")
+@@ -358,13 +368,18 @@
+         }
+     ]
+ 
+-    // Footer: the error summary stays clickable (it jumps to the field), then the
+-    // three document actions; Apply is the only accent fill.
++    // Footer — the staged-diff line. It carries only what the bridge knows: the
++    // validation errors (still clickable, they jump to the offending row) and
++    // whether the document holds edits. It never prints a change count or an
++    // old value: ConfigBridge exposes `dirty` and a whole-document revert, not
++    // the baseline document, so "CQ 18 -> CQ 20" would have to be invented.
+     footerLead: [
+         Text {
+-            visible: configBridge.errorCount > 0
+-            text: configBridge.errorCount + " error"
+-                  + (configBridge.errorCount === 1 ? "" : "s")
++            visible: configBridge.errorCount > 0 || configBridge.dirty
++            text: configBridge.errorCount > 0
++                  ? "●  " + configBridge.errorCount + " error"
++                    + (configBridge.errorCount === 1 ? "" : "s")
++                  : "●  " + qsTr("Unsaved changes")
+             color: Theme.warn
+             font.family: Theme.uiFont
+             font.pixelSize: Theme.fontMeta
+@@ -386,11 +401,16 @@
+                     color: Theme.warn
+                     font.family: Theme.monoFont
+                     font.pixelSize: Theme.fontMeta
++                    // The row is a key, not a label: hovering underlines it and
++                    // the pointer says it navigates.
++                    font.underline: errorPathArea.containsMouse
+                     elide: Text.ElideRight
+                     width: Math.min(implicitWidth, 150)
+ 
+                     MouseArea {
++                        id: errorPathArea
+                         anchors.fill: parent
++                        hoverEnabled: true
+                         cursorShape: Qt.PointingHandCursor
+                         onClicked: settingsDialog.jumpToPath(errorPath.modelData.path)
+                     }
+@@ -442,20 +462,29 @@
+                       : ""
+     footerTextWarn: configBridge.applyState === "failed"
+                     || configBridge.applyState === "refused"
++                    // An encoder restart is a decision, so the line is amber.
++                    || configBridge.restartNotice !== ""
+ 
+     ColumnLayout {
+         anchors.fill: parent
+         spacing: 0
+ 
+         // ------------------------------------------------------------ search
++        // The search band sits on the chrome fill and its own rule, so the
++        // field reads as the window's tool strip and not as the first form row.
+         Item {
+             Layout.fillWidth: true
+-            Layout.preferredHeight: 44
++            Layout.preferredHeight: 48
++
++            Rectangle {
++                anchors.fill: parent
++                color: Theme.chrome
++            }
+ 
+             RowLayout {
+                 anchors.fill: parent
+                 anchors.leftMargin: Theme.space6
+-                anchors.rightMargin: Theme.space6
++                anchors.rightMargin: Theme.space4
+                 spacing: Theme.space3
+ 
+                 FerrousField {
+@@ -514,10 +543,10 @@
+             enabled: !configBridge.busy
+ 
+             // Tab rail: rows are tabs, not bordered buttons (C11). Selection is
+-            // an 8 % accent fill plus a 2 px left bar; keyboard focus is a 2 px
+-            // text ring inside the row, so both stay visible at once.
++            // the raise fill plus a 2 px accent bar (mockup .cat.on); keyboard
++            // focus is a 2 px accent ring, so both stay visible at once.
+             Rectangle {
+-                Layout.preferredWidth: 148
++                Layout.preferredWidth: 168
+                 Layout.fillHeight: true
+                 color: Theme.chrome
+ 
+@@ -526,7 +555,7 @@
+                     anchors.right: parent.right
+                     anchors.top: parent.top
+                     anchors.topMargin: Theme.space3
+-                    spacing: 0
++                    spacing: Theme.space1
+ 
+                     Repeater {
+                         id: railRepeater
+@@ -535,8 +564,12 @@
+                         FerrousButton {
+                             required property var modelData
+ 
+-                            width: parent.width
+-                            height: 36
++                            // Inset rows on a 30 px rhythm: the rail's padding
++                            // is around the row, so the raise fill never touches
++                            // the rail edges.
++                            x: Theme.space2
++                            width: parent.width - Theme.space4
++                            height: 30
+                             text: modelData.label
+                             compact: true
+                             selected: settingsDialog.activeTabId === modelData.id
+@@ -561,13 +594,12 @@
+                             }
+ 
+                             background: Rectangle {
+-                                radius: Theme.radiusXs
+-                                color: parent.selected
+-                                       ? Qt.rgba(Theme.accent.r, Theme.accent.g,
+-                                                 Theme.accent.b, 0.08)
+-                                       : parent.hovered ? Theme.hover : "transparent"
++                                radius: Theme.radiusMd
++                                color: parent.selected ? Theme.surface
++                                                       : parent.hovered ? Theme.hover
++                                                                        : "transparent"
+                                 border.width: parent.visualFocus ? Theme.focusWidth : 0
+-                                border.color: Theme.text
++                                border.color: Theme.accent
+ 
+                                 Rectangle {
+                                     width: Theme.focusWidth
+@@ -587,8 +619,9 @@
+                     // SettingsField renderer cannot express.
+                     FerrousButton {
+                         id: remoteRailButton
+-                        width: parent.width
+-                        height: 36
++                        x: Theme.space2
++                        width: parent.width - Theme.space4
++                        height: 30
+                         text: qsTr("Remote control")
+                         compact: true
+                         selected: settingsDialog.remoteTab
+@@ -611,13 +644,12 @@
+                         }
+ 
+                         background: Rectangle {
+-                            radius: Theme.radiusXs
+-                            color: parent.selected
+-                                   ? Qt.rgba(Theme.accent.r, Theme.accent.g,
+-                                             Theme.accent.b, 0.08)
+-                                   : parent.hovered ? Theme.hover : "transparent"
++                            radius: Theme.radiusMd
++                            color: parent.selected ? Theme.surface
++                                                   : parent.hovered ? Theme.hover
++                                                                    : "transparent"
+                             border.width: parent.visualFocus ? Theme.focusWidth : 0
+-                            border.color: Theme.text
++                            border.color: Theme.accent
+ 
+                             Rectangle {
+                                 width: Theme.focusWidth
+@@ -632,19 +664,56 @@
+                     }
+                 }
+ 
+-                Text {
++                // Rail footer: where the document came from, stated once. The
++                // dot and the rule carry the same rule as the footer (green
++                // live, amber defaults), and the second line says what that
++                // means for an edit.
++                Rectangle {
+                     anchors.left: parent.left
+                     anchors.right: parent.right
+                     anchors.bottom: parent.bottom
+-                    anchors.leftMargin: Theme.space4
+-                    anchors.rightMargin: Theme.space3
+-                    anchors.bottomMargin: Theme.space3
+-                    text: configBridge.documentLive ? qsTr("Live engine document")
+-                                                    : qsTr("Schema defaults — engine not running")
+-                    color: configBridge.documentLive ? Theme.faint : Theme.warn
+-                    font.family: Theme.uiFont
+-                    font.pixelSize: Theme.fontMeta
+-                    wrapMode: Text.WordWrap
++                    anchors.leftMargin: Theme.space2
++                    anchors.rightMargin: Theme.space2
++                    anchors.bottomMargin: Theme.space2
++                    height: railDocumentColumn.implicitHeight + Theme.space3 * 2
++                    radius: Theme.radiusMd
++                    color: Theme.panel
++                    border.width: Theme.borderWidth
++                    border.color: configBridge.documentLive ? Theme.line : Theme.warn
++
++                    Column {
++                        id: railDocumentColumn
++                        anchors.left: parent.left
++                        anchors.right: parent.right
++                        anchors.verticalCenter: parent.verticalCenter
++                        anchors.leftMargin: Theme.space3
++                        anchors.rightMargin: Theme.space3
++                        spacing: Theme.space1
++
++                        Text {
++                            width: parent.width
++                            text: "●  " + (configBridge.documentLive ? qsTr("Live document")
++                                                                     : qsTr("Schema defaults"))
++                            color: configBridge.documentLive ? Theme.good : Theme.warn
++                            font.family: Theme.uiFont
++                            font.pixelSize: Theme.fontMicro
++                            font.weight: Font.DemiBold
++                            elide: Text.ElideRight
++                        }
++
++                        Text {
++                            width: parent.width
++                            text: configBridge.documentLive
++                                  ? qsTr("Apply sends the whole document.")
++                                  : qsTr("Engine not running; values are defaults.")
++                            color: Theme.faint
++                            font.family: Theme.uiFont
++                            font.pixelSize: Theme.fontMicro
++                            lineHeight: 12
++                            lineHeightMode: Text.FixedHeight
++                            wrapMode: Text.WordWrap
++                        }
++                    }
+                 }
+             }
+ 
+@@ -709,11 +778,22 @@
+                                     required property var modelData
+                                     required property int index
+ 
+-                                    width: contentColumn.width
+-                                    height: 44
+-                                    color: resultHover.hovered ? Theme.hoverSurface
+-                                                               : index % 2 === 0 ? "transparent"
+-                                                                                 : Theme.chrome
++                                    // No zebra (kit: rows are separated by a
++                                    // hairline, not a fill); the hover wash is the
++                                    // only fill a result row gets. Inset to the same
++                                    // 12 px gutter as the group cards.
++                                    x: Theme.space4
++                                    width: contentColumn.width - Theme.space4 * 2
++                                    height: 40
++                                    color: resultHover.hovered ? Theme.hover : "transparent"
++
++                                    Rectangle {
++                                        anchors.left: parent.left
++                                        anchors.right: parent.right
++                                        anchors.bottom: parent.bottom
++                                        height: Theme.dividerWidth
++                                        color: Theme.lineSoft
++                                    }
+ 
+                                     HoverHandler { id: resultHover }
+                                     TapHandler {
+@@ -723,8 +803,8 @@
+                                     Column {
+                                         anchors.left: parent.left
+                                         anchors.right: parent.right
+-                                        anchors.leftMargin: 14
+-                                        anchors.rightMargin: 14
++                                        anchors.leftMargin: Theme.space4
++                                        anchors.rightMargin: Theme.space4
+                                         anchors.verticalCenter: parent.verticalCenter
+                                         spacing: Theme.space1
+ 
+@@ -744,7 +824,7 @@
+                                             text: resultRow.modelData.label
+                                             color: Theme.text
+                                             font.family: Theme.uiFont
+-                                            font.pixelSize: Theme.fontTable
++                                            font.pixelSize: Theme.fontBody
+                                             elide: Text.ElideRight
+                                         }
+                                     }
+@@ -831,20 +911,19 @@
+ 
+                                 Item {
+                                     width: parent.width
+-                                    height: 32
++                                    height: 30
+ 
+                                     Text {
+                                         anchors.left: parent.left
+-                                        anchors.leftMargin: Theme.space4
++                                        anchors.leftMargin: Theme.space6
+                                         anchors.verticalCenter: parent.verticalCenter
+                                         text: Theme.uppercaseHeaders
+                                               ? qsTr("SCENE TRANSITIONS")
+                                               : qsTr("Scene transitions")
+-                                        color: Theme.text
+-                                        font.family: Theme.uiFont
+-                                        font.pixelSize: Theme.fontBody
+-                                        font.weight: Font.DemiBold
+-                                        font.letterSpacing: Theme.uppercaseHeaders ? 1.2 : 0
++                                        color: Theme.faint
++                                        font.family: Theme.monoFont
++                                        font.pixelSize: Theme.fontMeta
++                                        font.letterSpacing: 0.5
+                                     }
+ 
+                                     Rectangle {
+@@ -1297,65 +1376,100 @@
+                                 }
+                             }
+ 
++                            // One card per schema group: a 30 px eyebrow header
++                            // on the card's top edge, field rows inside the
++                            // frame, and no trailing rule after the last row
++                            // (the card's own border closes it).
+                             Repeater {
+                                 model: settingsDialog.activeTab !== null
+                                        ? settingsDialog.activeTab.groups : []
+ 
+-                                Column {
++                                Item {
+                                     id: groupSection
+                                     required property var modelData
+ 
+                                     width: contentColumn.width
+-                                    spacing: Theme.space1
++                                    height: groupCard.height + Theme.space3
+                                     visible: settingsDialog.visibleFieldsForGroup(groupSection.modelData).length > 0
+ 
+-                                    Item {
+-                                        width: parent.width
+-                                        height: 32
+-
+-                                        Text {
+-                                            anchors.left: parent.left
+-                                            anchors.leftMargin: Theme.space4
+-                                            anchors.bottom: parent.bottom
+-                                            anchors.bottomMargin: Theme.space1
+-                                            text: Theme.uppercaseHeaders
+-                                                  ? groupSection.modelData.label.toUpperCase()
+-                                                  : groupSection.modelData.label
+-                                            color: Theme.text
+-                                            font.family: Theme.uiFont
+-                                            font.pixelSize: Theme.fontBody
+-                                            font.weight: Font.DemiBold
+-                                            font.letterSpacing: Theme.uppercaseHeaders ? 1.2 : 0
+-                                        }
+-
+-                                        Rectangle {
+-                                            anchors.left: parent.left
+-                                            anchors.right: parent.right
+-                                            anchors.bottom: parent.bottom
+-                                            height: 1
+-                                            color: Theme.lineSoft
+-                                        }
+-                                    }
+-
+-                                    Item { width: 1; height: Theme.space2 }
+-
+-                                    Repeater {
+-                                        model: settingsDialog.visibleFieldsForGroup(groupSection.modelData)
+-
+-                                        SettingsField {
+-                                            required property var modelData
+-
+-                                            width: contentColumn.width
+-                                            field: modelData
+-                                            path: modelData.path
+-                                            highlighted: settingsDialog.highlightPath === modelData.path
+-                                                         || (settingsDialog.highlightPath !== ""
+-                                                             && modelData.path.indexOf(
+-                                                                 settingsDialog.highlightPath + ".") === 0)
+-                                        }
+-                                    }
+-
+-                                    Item { width: 1; height: 6 }
++                                    Rectangle {
++                                        id: groupCard
++                                        x: Theme.space4
++                                        width: parent.width - Theme.space4 * 2
++                                        height: groupCardColumn.implicitHeight
++                                        radius: Theme.radiusMd
++                                        color: Theme.panel
++                                        border.width: Theme.borderWidth
++                                        border.color: configBridge.busy ? Theme.lineSoft
++                                                                       : Theme.line
++
++                                        Column {
++                                            id: groupCardColumn
++                                            width: parent.width
++                                            spacing: 0
++
++                                            Item {
++                                                width: parent.width
++                                                height: 30
++
++                                                Text {
++                                                    width: parent.width - Theme.space4 * 2
++                                                    anchors.left: parent.left
++                                                    anchors.leftMargin: Theme.space4
++                                                    anchors.verticalCenter: parent.verticalCenter
++                                                    text: Theme.uppercaseHeaders
++                                                          ? groupSection.modelData.label.toUpperCase()
++                                                          : groupSection.modelData.label
++                                                    color: Theme.faint
++                                                    // The group is not editable while
++                                                    // an apply is in flight; the
++                                                    // header says so before the rows
++                                                    // dim themselves.
++                                                    opacity: configBridge.busy
++                                                             ? Theme.disabledOpacity : 1
++                                                    font.family: Theme.monoFont
++                                                    font.pixelSize: Theme.fontMeta
++                                                    font.letterSpacing: 0.5
++                                                    elide: Text.ElideRight
++                                                }
++
++                                                Rectangle {
++                                                    anchors.left: parent.left
++                                                    anchors.right: parent.right
++                                                    anchors.bottom: parent.bottom
++                                                    height: Theme.dividerWidth
++                                                    color: Theme.lineSoft
++                                                }
++                                            }
++
++                                            Repeater {
++                                                model: settingsDialog.visibleFieldsForGroup(groupSection.modelData)
++
++                                                SettingsField {
++                                                    required property var modelData
++                                                    required property int index
++
++                                                    // 12 px inset: the label never
++                                                    // touches the frame, and the
++                                                    // row's own rule is inset with
++                                                    // it.
++                                                    x: Theme.space4
++                                                    width: groupCardColumn.width - Theme.space4 * 2
++                                                    field: modelData
++                                                    path: modelData.path
++                                                    // The card's border is the last
++                                                    // row's bottom rule.
++                                                    showDivider: index
++                                                                 < settingsDialog.visibleFieldsForGroup(
++                                                                       groupSection.modelData).length - 1
++                                                    highlighted: settingsDialog.highlightPath === modelData.path
++                                                                 || (settingsDialog.highlightPath !== ""
++                                                                     && modelData.path.indexOf(
++                                                                         settingsDialog.highlightPath + ".") === 0)
++                                                }
++                                            }
++                                        }
++                                    }
+                                 }
+                             }
+ 
+@@ -1369,17 +1483,17 @@
+ 
+                                 Item {
+                                     width: parent.width
+-                                    height: 32
++                                    height: 30
+ 
+                                     Text {
+                                         anchors.left: parent.left
+-                                        anchors.leftMargin: Theme.space4
++                                        anchors.leftMargin: Theme.space6
+                                         anchors.verticalCenter: parent.verticalCenter
+                                         text: qsTr("Classic app")
+-                                        color: Theme.text
+-                                        font.family: Theme.uiFont
+-                                        font.pixelSize: Theme.fontBody
+-                                        font.weight: Font.DemiBold
++                                        color: Theme.faint
++                                        font.family: Theme.monoFont
++                                        font.pixelSize: Theme.fontMeta
++                                        font.letterSpacing: 0.5
+                                     }
+ 
+                                     Rectangle {
+@@ -1421,17 +1535,17 @@
+ 
+                                 Item {
+                                     width: parent.width
+-                                    height: 32
++                                    height: 30
+ 
+                                     Text {
+                                         anchors.left: parent.left
+-                                        anchors.leftMargin: Theme.space4
++                                        anchors.leftMargin: Theme.space6
+                                         anchors.verticalCenter: parent.verticalCenter
+                                         text: qsTr("Presets")
+-                                        color: Theme.text
+-                                        font.family: Theme.uiFont
+-                                        font.pixelSize: Theme.fontBody
+-                                        font.weight: Font.DemiBold
++                                        color: Theme.faint
++                                        font.family: Theme.monoFont
++                                        font.pixelSize: Theme.fontMeta
++                                        font.letterSpacing: 0.5
+                                     }
+ 
+                                     Rectangle {
+@@ -1658,7 +1772,15 @@
+ 
+                                     width: contentColumn.width
+                                     height: 52
+-                                    color: index % 2 === 0 ? "transparent" : Theme.chrome
++                                    color: "transparent"
++
++                                    Rectangle {
++                                        anchors.left: parent.left
++                                        anchors.right: parent.right
++                                        anchors.bottom: parent.bottom
++                                        height: Theme.dividerWidth
++                                        color: Theme.lineSoft
++                                    }
+ 
+                                     Column {
+                                         anchors.left: parent.left
+--- a/ui-qt/SettingsField.qml
++++ b/ui-qt/SettingsField.qml
+@@ -20,6 +20,9 @@
+     property string path: ""
+     property int depth: 0
+     property bool highlighted: false
++    // The owning card draws the closing rule; the last row in a group passes
++    // false so the card border is the only bottom edge.
++    property bool showDivider: true
+     readonly property bool isSettingsField: true
+ 
+     // Suppresses the control's own change signals while a value is loaded.
+@@ -338,7 +341,7 @@
+                 visible: !root.wideKind
+                 Layout.alignment: Qt.AlignVCenter
+                 text: root.field.label !== undefined ? root.field.label : root.field.path
+-                color: Theme.muted
++                color: Theme.text
+                 font.family: Theme.uiFont
+                 font.pixelSize: Theme.fontBody
+                 wrapMode: Text.WordWrap
+@@ -351,14 +354,16 @@
+                 Layout.preferredWidth: 54
+                 Layout.preferredHeight: 18
+                 radius: Theme.radiusBadge
+-                color: Theme.accentSoft
++                // Amber = a decision, not a report: applying this row restarts
++                // the encoder. The kit's chip tint at 12 %.
++                color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.12)
+ 
+                 Text {
+                     anchors.centerIn: parent
+                     text: qsTr("RESTART")
+-                    // Accent on accentSoft is 4.95 (Glass panel) / 4.17
+-                    // (Broadcast); text is 11.3+. The fill still marks it.
+-                    color: Theme.text
++                    // The kit's warn chip: an amber label on the 12 % amber
++                    // tint the fill above computes.
++                    color: Theme.warn
+                     font.family: Theme.monoFont
+                     font.pixelSize: Theme.fontMicro
+                     font.letterSpacing: 0.5
+@@ -611,12 +616,12 @@
+                     Layout.preferredWidth: 54
+                     Layout.preferredHeight: 18
+                     radius: Theme.radiusBadge
+-                    color: Theme.accentSoft
++                    color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.12)
+ 
+                     Text {
+                         anchors.centerIn: parent
+                         text: "RESTART"
+-                        color: Theme.text
++                        color: Theme.warn
+                         font.family: Theme.monoFont
+                         font.pixelSize: Theme.fontMicro
+                         font.letterSpacing: 0.5
+@@ -741,6 +746,7 @@
+             width: parent.width
+             height: Theme.dividerWidth
+             color: Theme.lineSoft
++            visible: root.showDivider
+         }
+     }
+ 

@@ -118,7 +118,9 @@ Popup {
     anchors.centerIn: parent
     implicitWidth: 560
     implicitHeight: 520
-    width: Math.max(360, Math.min(implicitWidth, (parent ? parent.width : implicitWidth) - 48))
+    // 460 minimum: below that the 214 px chain and a usable param column stop
+    // fitting side by side.
+    width: Math.max(460, Math.min(implicitWidth, (parent ? parent.width : implicitWidth) - 48))
     height: Math.max(280, Math.min(implicitHeight, (parent ? parent.height : implicitHeight) - 48))
     modal: true
     dim: false
@@ -235,7 +237,13 @@ Popup {
         onActivated: dialog.apply()
     }
 
-    onOpened: Qt.callLater(dialog.focusFirstField)
+    onOpened: {
+        // Nothing selected (or a stale index from another source): start on the
+        // first filter, so the first field is a real parameter, not the list.
+        if (dialog.selectedIndex < 0 || dialog.selectedIndex >= dialog.rows.length)
+            dialog.selectedIndex = dialog.rows.length > 0 ? 0 : -1
+        Qt.callLater(dialog.focusFirstField)
+    }
 
     function firstTextInput(item) {
         if (item === null || item === undefined)
@@ -898,18 +906,31 @@ Popup {
                             }
 
                             // ---- parameters, generated from the schema
+                            // The wrapper exists because the delegate needs an
+                            // explicit model carrier (pragma ComponentBehavior:
+                            // Bound): FilterParamRow takes `param`, not modelData.
                             Repeater {
                                 model: dialog.selectedRow !== null ? dialog.selectedRow.params : []
 
-                                FilterParamRow {
+                                Item {
+                                    id: paramHost
+
+                                    required property var modelData
+
                                     Layout.fillWidth: true
-                                    filterIndex: dialog.selectedIndex
-                                    param: modelData
-                                    visible: modelData.advanced !== true
+                                    Layout.preferredHeight: visible ? paramRow.implicitHeight : 0
+                                    visible: paramHost.modelData.advanced !== true
                                              || (dialog.selectedRow !== null
                                                  && dialog.selectedRow.advancedOpen === true)
-                                    onEdited: function (paramId, value) {
-                                        dialog.paramEdited(dialog.selectedIndex, paramId, value)
+
+                                    FilterParamRow {
+                                        id: paramRow
+                                        width: parent.width
+                                        filterIndex: dialog.selectedIndex
+                                        param: paramHost.modelData
+                                        onEdited: function (paramId, value) {
+                                            dialog.paramEdited(dialog.selectedIndex, paramId, value)
+                                        }
                                     }
                                 }
                             }

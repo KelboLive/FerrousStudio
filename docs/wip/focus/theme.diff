@@ -1,0 +1,32 @@
+--- a/ui-qt/Theme.qml
++++ b/ui-qt/Theme.qml
+@@ -88,6 +88,10 @@
+     readonly property int borderWidth: 1
+     readonly property int dividerWidth: 1
+     readonly property int focusWidth: 2
++    // Clearance between the ring and the shape it marks (docs/wip/focus/
++    // Decision.md): the kit's "2 px offset", named so no component invents its
++    // own geometry.
++    readonly property int focusOffset: 2
+     readonly property real disabledOpacity: 0.4
+ 
+     // Pill radius for status chips / LIVE badges: h / 2.
+@@ -373,6 +377,18 @@
+     readonly property color scrim: Qt.rgba(0, 0, 0, active.glass ? 0.45 : 0.55)
+     readonly property color disabledText: faint
+ 
++    // Keyboard focus ring (docs/UI-REFRESH.md §3.6, revised by
++    // docs/wip/focus/Decision.md). The kit's rule is a 2 px accent ring with a
++    // 2 px offset, and accent is safe in Graphite and Studio Glass. Broadcast
++    // cannot use it: there accent *is* the tally (#ff3b30 against live #e5484d,
++    // ΔE76 23.2) and docs/mockups/README.md gives red exactly one meaning, "on
++    // air". A red ring on a focused checkbox would read as live, so Broadcast
++    // keeps text (ΔE76 82.7 from the tally, 16.61:1 on its surface) — the
++    // colour every shipped component draws today. High contrast takes text for
++    // the same reason (a 2 px ring is an aid, not a hue).
++    readonly property color focusRing: (style === Theme.Style.Broadcast || highContrast)
++                                       ? text : accent
++
+     // Semantic status colours are fixed across shells (theme.rs:354-365).
+     readonly property color live: "#e5484d"
+     readonly property color rec: "#e5484d"

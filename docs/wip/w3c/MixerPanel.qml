@@ -16,11 +16,11 @@ import QtQuick.Layouts
 // master_volume and selected_devices. Nothing in this file calls the FFI and
 // nothing polls: every number below is already in the model.
 //
-// Row count vs width: the list is a GridView so six channels use the dock's
-// width instead of its height — two columns when a column can be at least
-// `minRowWidth` wide, one otherwise (a narrow floating mixer). The rows are
-// 34 px whatever happens; see ChannelStrip.qml for the row itself and for the
-// meter/ballistics notes.
+// Row count vs width: the rows wrap into the column count this width can hold
+// (two columns when a column can still be `minRowWidth` wide, one otherwise — a
+// narrow floating mixer), so six channels use the dock's width instead of its
+// height. The rows are 34 px whatever happens; see ChannelStrip.qml for the row
+// itself and for the meter/ballistics notes.
 //
 // Hidden dock: `live` is false, so every ChannelStrip disables its Behaviors
 // and lands on the current sample. The bridge keeps its snapshot timer (that
@@ -42,6 +42,9 @@ Rectangle {
     radius: Theme.radius
     border.width: Theme.borderWidth
     border.color: Theme.lineSoft
+    // A dock dragged very small must not spill its rows over the frame; the
+    // rows scroll (Flickable) and the master block clips.
+    clip: true
 
     Accessible.role: Accessible.Grouping
     Accessible.name: qsTr("Audio mixer")
@@ -54,8 +57,8 @@ Rectangle {
     // 48 px of meter, a 64 px fader, the gain and the M/S/MON keys.
     readonly property int minRowWidth: 360
     // Two columns only when the second one is still a full row.
-    readonly property int meterColumns: listArea.width >= root.minRowWidth * 2
-                                        + Theme.space1 ? 2 : 1
+    readonly property int meterColumns: (listArea.width >= root.minRowWidth * 2
+                                         + Theme.space1) ? 2 : 1
 
     // A short dock drops the loudness readout lines rather than clipping them:
     // 150 % on a 1366x768 panel leaves the mixer ~170 px, which is a rail, the
@@ -68,9 +71,9 @@ Rectangle {
     readonly property bool live: visible
 
     // ------------------------------------------------------------------ clips
-    // Latches live here, not in the row delegate: a GridView destroys and
-    // rebuilds delegates (a column-count or dock-size change), and a clip that
-    // cleared itself on recycle would be a lie. Only a click clears one.
+    // Latches live here, not in the row delegate: a row is created and destroyed
+    // with the channel list (a column-count or dock-size change), and a clip
+    // that cleared itself on recycle would be a lie. Only a click clears one.
     property var clipIds: []
     readonly property int clipCount: root.clipIds.length
 
@@ -317,72 +320,91 @@ Rectangle {
             spacing: Theme.space3
 
             // ------------------------------------------------------------ rows
+            // A Flickable + Flow rather than a ListView: the approved form is
+            // rows in a band, and the band is wide, so the rows wrap into the
+            // number of columns this width can hold. Every channel keeps a
+            // delegate alive (a meter must exist even off-screen), which a
+            // GridView would not promise.
             Item {
                 id: listArea
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.minimumWidth: 160
 
-                GridView {
-                    id: channelGrid
+                Flickable {
+                    id: channelFlick
                     anchors.fill: parent
                     visible: mixerBridge.channelCount > 0
-                    model: mixerBridge
-                    flow: GridView.FlowLeftToRight
-                    layoutDirection: Qt.LeftToRight
-                    cellWidth: Math.max(1, Math.floor((width - (root.meterColumns - 1)
-                                                       * Theme.space1) / root.meterColumns))
-                    cellHeight: root.rowHeight
-                    spacing: Theme.space1
+                    contentWidth: width
+                    contentHeight: rowFlow.height
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                    delegate: ChannelStrip {
-                        channelId: model.channelId
-                        // Engine casing, single line, elided; the full name is
-                        // in the tooltip. Uppercasing at 10 px with tracking is
-                        // what produced "DESKTOP AUD…" (C09).
-                        label: model.name !== "" ? model.name : model.channelId
-                        kindLabel: model.kindLabel
-                        volumeDb: model.volumeDb
-                        muted: model.muted
-                        solo: model.solo
-                        silencedBySolo: model.silencedBySolo
-                        active: model.active
-                        monitor: model.monitor
-                        monitorLabel: model.monitorLabel
-                        tracks: model.tracks
-                        tracksLabel: model.tracksLabel
-                        delayMs: model.delayMs
-                        bufferedMs: model.bufferedMs
-                        peak: model.peak
-                        rms: model.rms
-                        held: model.held
-                        integrated: model.integrated
-                        integratedValid: model.integratedValid
-                        integratedText: model.integratedText
+                    Flow {
+                        id: rowFlow
+                        width: channelFlick.width
+                        spacing: Theme.space1
+                        height: childrenRect.height
 
-                        clipped: root.isClipped(model.channelId)
-                        live: root.live
+                        Repeater {
+                            model: mixerBridge
 
-                        onVolumeEdited: function (db) {
-                            mixerBridge.setVolumeDb(channelId, db)
+                            delegate: ChannelStrip {
+                                width: Math.max(1, Math.floor((rowFlow.width
+                                                              - (root.meterColumns - 1)
+                                                                * Theme.space1)
+                                                             / root.meterColumns))
+                                height: root.rowHeight
+
+                                channelId: model.channelId
+                                // Engine casing, single line, elided; the full
+                                // name is in the tooltip. Uppercasing at 10 px
+                                // with tracking is what produced
+                                // "DESKTOP AUD…" (C09).
+                                label: model.name !== "" ? model.name : model.channelId
+                                kindLabel: model.kindLabel
+                                volumeDb: model.volumeDb
+                                muted: model.muted
+                                solo: model.solo
+                                silencedBySolo: model.silencedBySolo
+                                active: model.active
+                                monitor: model.monitor
+                                monitorLabel: model.monitorLabel
+                                tracks: model.tracks
+                                tracksLabel: model.tracksLabel
+                                delayMs: model.delayMs
+                                bufferedMs: model.bufferedMs
+                                peak: model.peak
+                                rms: model.rms
+                                held: model.held
+                                integrated: model.integrated
+                                integratedValid: model.integratedValid
+                                integratedText: model.integratedText
+
+                                clipped: root.isClipped(model.channelId)
+                                live: root.live
+
+                                onVolumeEdited: function (db) {
+                                    mixerBridge.setVolumeDb(channelId, db)
+                                }
+                                onVolumeCommitted: mixerBridge.commitVolume(channelId)
+                                onMuteToggled: mixerBridge.setMuted(channelId, !muted)
+                                onSoloToggled: function (value) {
+                                    mixerBridge.setSolo(channelId, value)
+                                }
+                                onMonitorCycled: mixerBridge.setMonitor(channelId,
+                                                                        (monitor + 1) % 3)
+                                onTrackMaskEdited: function (mask) {
+                                    mixerBridge.setTracks(channelId, mask)
+                                }
+                                onDelayChanged: function (ms) {
+                                    mixerBridge.setDelayMs(channelId, ms)
+                                }
+                                onClipLatched: root.latchClip(channelId)
+                                onClipCleared: root.clearClip(channelId)
+                            }
                         }
-                        onVolumeCommitted: mixerBridge.commitVolume(channelId)
-                        onMuteToggled: mixerBridge.setMuted(channelId, !muted)
-                        onSoloToggled: function (value) {
-                            mixerBridge.setSolo(channelId, value)
-                        }
-                        onMonitorCycled: mixerBridge.setMonitor(channelId, (monitor + 1) % 3)
-                        onTrackMaskEdited: function (mask) {
-                            mixerBridge.setTracks(channelId, mask)
-                        }
-                        onDelayChanged: function (ms) {
-                            mixerBridge.setDelayMs(channelId, ms)
-                        }
-                        onClipLatched: root.latchClip(channelId)
-                        onClipCleared: root.clearClip(channelId)
                     }
                 }
 
@@ -404,7 +426,7 @@ Rectangle {
 
             Rectangle {
                 Layout.fillHeight: true
-                width: Theme.dividerWidth
+                Layout.preferredWidth: Theme.dividerWidth
                 color: Theme.lineSoft
             }
 
@@ -417,7 +439,7 @@ Rectangle {
                 id: masterColumn
                 Layout.fillHeight: true
                 Layout.preferredWidth: 288
-                Layout.minimumWidth: 228
+                Layout.minimumWidth: 272
                 Layout.maximumWidth: 300
                 spacing: Theme.space2
 
@@ -482,6 +504,7 @@ Rectangle {
 
                     Text {
                         Layout.alignment: Qt.AlignBottom
+                        Layout.maximumWidth: 132
                         text: "RMS " + mixerBridge.masterRmsText
                         Accessible.role: Accessible.StaticText
                         Accessible.name: qsTr("Master RMS %1").arg(mixerBridge.masterRmsText)
@@ -502,9 +525,9 @@ Rectangle {
                           + "  ·  LRA " + mixerBridge.masterLraText
                     Accessible.role: Accessible.StaticText
                     Accessible.name: qsTr("Master integrated %1, true peak %2, loudness range %3")
-                                     .arg(mixerBridge.masterIntegratedText,
-                                          mixerBridge.masterTruePeakText,
-                                          mixerBridge.masterLraText)
+                                     .arg(mixerBridge.masterIntegratedText)
+                                     .arg(mixerBridge.masterTruePeakText)
+                                     .arg(mixerBridge.masterLraText)
                     color: (mixerBridge.masterIntegratedValid
                             || mixerBridge.masterTruePeakValid)
                            && !mixerBridge.loudnessStale ? Theme.muted : Theme.faint
@@ -524,7 +547,6 @@ Rectangle {
 
                 Text {
                     Layout.fillWidth: true
-                    visible: !root.shortPanel
                     text: mixerBridge.selectedDevicesText
                     color: Theme.muted
                     elide: Text.ElideRight
@@ -609,7 +631,7 @@ Rectangle {
             // Switching can take seconds (the driver may block up to 5 s).
             Rectangle {
                 Layout.fillWidth: true
-                height: 20
+                Layout.preferredHeight: 20
                 visible: mixerBridge.devicePending
                 radius: Theme.radiusSm
                 color: Theme.accentSoft
@@ -687,7 +709,7 @@ Rectangle {
                     width: ListView.view.width
                     height: Theme.rowTable
                     radius: Theme.radiusXs
-                    color: tap.hovered ? Theme.hover : "transparent"
+                    color: tapOut.hovered ? Theme.hover : "transparent"
                     border.width: ListView.isCurrentItem && outputDeviceList.activeFocus
                                   ? Theme.focusWidth : 0
                     border.color: Theme.text
@@ -705,7 +727,7 @@ Rectangle {
                         font.pixelSize: Theme.fontMeta
                     }
 
-                    HoverHandler { id: tap }
+                    HoverHandler { id: tapOut }
 
                     TapHandler {
                         enabled: mixerBridge.deviceFfiAvailable && !mixerBridge.devicePending
@@ -762,7 +784,7 @@ Rectangle {
                     width: ListView.view.width
                     height: Theme.rowTable
                     radius: Theme.radiusXs
-                    color: tap.hovered ? Theme.hover : "transparent"
+                    color: tapIn.hovered ? Theme.hover : "transparent"
                     border.width: ListView.isCurrentItem && inputDeviceList.activeFocus
                                   ? Theme.focusWidth : 0
                     border.color: Theme.text
@@ -780,7 +802,7 @@ Rectangle {
                         font.pixelSize: Theme.fontMeta
                     }
 
-                    HoverHandler { id: tap }
+                    HoverHandler { id: tapIn }
 
                     TapHandler {
                         enabled: mixerBridge.deviceFfiAvailable && !mixerBridge.devicePending

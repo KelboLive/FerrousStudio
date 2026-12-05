@@ -1,0 +1,343 @@
+--- a/ui-qt/ScenesPanel.qml
++++ b/ui-qt/ScenesPanel.qml
+@@ -4,8 +4,10 @@
+ 
+ // Engine-backed Scenes dock. The list is EngineBridge.scenes, parsed from
+ // ferrous_engine_collection_json(); selection makes the scene live through
+-// ferrous_scene_set_current. Add/remove/rename/drag-reorder call the matching
+-// ferrous_scene_* entry points. Scene indices are the engine's list positions.
++// ferrous_scene_set_current. Add/remove/rename/reorder call the matching
++// ferrous_scene_* entry points. Reordering is the grip drag or Ctrl+Up/Down
++// (Ctrl+Home/End to the ends); both end in commitSceneMove(). Scene indices are
++// the engine's list positions.
+ Rectangle {
+     id: root
+ 
+@@ -43,8 +45,62 @@
+         root.selectScene(scenes.currentIndex)
+     }
+ 
++    // Reorder. The grip drag and the keyboard path share commitSceneMove(), so a drop of the
++    // same two rows and Ctrl+Up/Down make the identical engine call and leave the selection the
++    // same way: on the scene that is live, which the engine keeps current when it is moved.
++    // Nothing here selects first: a move must never switch the live scene.
++    function commitSceneMove(from, to) {
++        if (from < 0 || to < 0 || from === to
++                || from >= engineBridge.scenes.length || to >= engineBridge.scenes.length)
++            return false
++        engineBridge.moveScene(from, to)
++        root.selectedIndex = engineBridge.activeScene
++        root.selectedScene = engineBridge.activeSceneName
++        return true
++    }
++
++    // One position up (-1) or down (+1). At the first/last row the target is out of range and
++    // commitSceneMove returns before touching the bridge, so the move is a no-op.
++    function moveSceneBy(delta) {
++        if (root.selectedIndex < 0 || engineBridge.scenes.length === 0)
++            return false
++        const ok = root.commitSceneMove(root.selectedIndex, root.selectedIndex + delta)
++        if (ok)
++            scenes.positionViewAtIndex(root.selectedIndex, ListView.Contain)
++        return ok
++    }
++
++    // Ctrl+Home / Ctrl+End: first/last position. Plain Home/End stay navigation on this
++    // list (handleListKey below), so the move-to-ends form is the modified key.
++    function moveSceneToEdge(last) {
++        if (root.selectedIndex < 0 || engineBridge.scenes.length === 0)
++            return false
++        const ok = root.commitSceneMove(root.selectedIndex,
++                                        last ? engineBridge.scenes.length - 1 : 0)
++        // Keep the moved row on screen: Ctrl+End from the top would otherwise move a
++        // scene the user can no longer see.
++        if (ok)
++            scenes.positionViewAtIndex(root.selectedIndex, ListView.Contain)
++        return ok
++    }
++
+     function handleListKey(event) {
+-        if (event.key === Qt.Key_Down) {
++        // Ctrl+Up/Down reorder the current scene, Ctrl+Home/End send it to the ends. These
++        // are checked before the plain arrows/Home/End so the selection step below cannot
++        // eat them; the plain keys keep their navigation meaning.
++        if (event.key === Qt.Key_Up && (event.modifiers & Qt.ControlModifier)) {
++            root.moveSceneBy(-1)
++            event.accepted = true
++        } else if (event.key === Qt.Key_Down && (event.modifiers & Qt.ControlModifier)) {
++            root.moveSceneBy(1)
++            event.accepted = true
++        } else if (event.key === Qt.Key_Home && (event.modifiers & Qt.ControlModifier)) {
++            root.moveSceneToEdge(false)
++            event.accepted = true
++        } else if (event.key === Qt.Key_End && (event.modifiers & Qt.ControlModifier)) {
++            root.moveSceneToEdge(true)
++            event.accepted = true
++        } else if (event.key === Qt.Key_Down) {
+             root.moveSelection(1)
+             event.accepted = true
+         } else if (event.key === Qt.Key_Up) {
+@@ -267,9 +323,7 @@
+                         sceneMenu.open()
+                     }
+                     onDragCommitted: function (from, to) {
+-                        engineBridge.moveScene(from, to)
+-                        root.selectedIndex = engineBridge.activeScene
+-                        root.selectedScene = engineBridge.activeSceneName
++                        root.commitSceneMove(from, to)
+                     }
+                 }
+             }
+@@ -298,7 +352,7 @@
+         }
+     }
+ 
+-    // Scene context menu: rename, the per-scene transition override, remove.
++    // Scene context menu: reorder, rename, the per-scene transition override, remove.
+     Menu {
+         id: sceneMenu
+         width: 220
+@@ -309,6 +363,24 @@
+             border.width: Theme.borderWidth
+             border.color: Theme.border
+         }
++
++        // Reorder, discoverable and on the same commit the keys use. They act on the row the
++        // menu was opened on, not on the live scene, so the menu does not select (selecting
++        // would switch the program) - the drag path resyncs to the live scene the same way.
++        MenuItem {
++            text: qsTr("Move up (Ctrl+Up)")
++            enabled: root.contextIndex > 0
++            onTriggered: root.commitSceneMove(root.contextIndex, root.contextIndex - 1)
++        }
++
++        MenuItem {
++            text: qsTr("Move down (Ctrl+Down)")
++            enabled: root.contextIndex >= 0
++                     && root.contextIndex + 1 < engineBridge.scenes.length
++            onTriggered: root.commitSceneMove(root.contextIndex, root.contextIndex + 1)
++        }
++
++        MenuSeparator { }
+ 
+         MenuItem {
+             text: qsTr("Rename scene")
+--- a/ui-qt/SceneRow.qml
++++ b/ui-qt/SceneRow.qml
+@@ -4,7 +4,8 @@
+ // One row in the Scenes list. The left grip is a real DragHandler: releasing
+ // it at another row emits dragCommitted(from, to), and the panel forwards that
+ // to ferrous_scene_move. Clicking the row selects it (and makes it live); double
+-// click opens the rename dialog.
++// click opens the rename dialog. Reorder is also on Ctrl+Up/Down in the panel
++// (commitSceneMove); the row advertises the keys in its accessible description.
+ //
+ // Selection is a fill plus the 2 px left accent bar (docs/UI-REFRESH.md §3.6);
+ // the four-sided 1 px box the audit flagged is gone. Keyboard focus adds a 2 px
+@@ -30,7 +31,10 @@
+     Accessible.role: Accessible.ListItem
+     Accessible.name: row.label + (row.meta !== "" ? ", " + row.meta : "")
+     Accessible.selected: row.selected
+-    Accessible.description: row.live ? qsTr("live scene") : ""
++    // The reorder keys are part of the description: Qt has no live-region announcement for the
++    // move itself, so a screen-reader user hears what the row can do while on the row.
++    Accessible.description: (row.live ? qsTr("live scene. ") : "")
++                            + qsTr("Ctrl+Up and Ctrl+Down move this scene; Ctrl+Home and Ctrl+End move it to the top or bottom.")
+ 
+     signal clicked()
+     signal doubleClicked()
+--- a/ui-qt/SourcesPanel.qml
++++ b/ui-qt/SourcesPanel.qml
+@@ -7,7 +7,8 @@
+ // group already removed by the bridge, so selection and keyboard navigation can only land on a row
+ // that is on screen. Each row still carries its engine list position as `index` (what moveSource
+ // takes). Every interaction maps to a source FFI call: addSourceJson, rename/update, set_visible,
+-// move, remove and set_parent (drop on a group).
++// move, remove and set_parent (drop on a group). Reorder is the grip drag or Ctrl+Up/Down
++// (Ctrl+Home/End to the ends of a group); both end in commitDrop().
+ Rectangle {
+     id: root
+ 
+@@ -129,8 +130,86 @@
+                ? root.rows[root.selectedIndex] : null
+     }
+ 
++    // ---- Keyboard reorder -----------------------------------------------------------------
++    // Ctrl+Up/Down move the current row one position among its siblings; Ctrl+Home/End send it
++    // to the first/last sibling. "Sibling" means "same parent": the tree can only express a
++    // move between rows that share a parent, so a keyboard move never re-parents (a drop onto
++    // a group row still does). The commit is commitDrop(), the drag path's own commit, with
++    // only the drop-onto-a-group branch switched off.
++    function siblingIndex(direction) {
++        const row = root.selectedRow()
++        if (row === null)
++            return -1
++        const parent = Number(row.parent)
++        for (let at = root.selectedIndex + direction; at >= 0 && at < root.rows.length;
++                at += direction) {
++            if (Number(root.rows[at].parent) === parent)
++                return at
++        }
++        return -1
++    }
++
++    function siblingEdge(last) {
++        const row = root.selectedRow()
++        if (row === null)
++            return -1
++        const parent = Number(row.parent)
++        if (last) {
++            for (let at = root.rows.length - 1; at >= 0; --at) {
++                if (Number(root.rows[at].parent) === parent)
++                    return at
++            }
++        } else {
++            for (let at = 0; at < root.rows.length; ++at) {
++                if (Number(root.rows[at].parent) === parent)
++                    return at
++            }
++        }
++        return -1
++    }
++
++    function moveSelectedTo(target) {
++        const row = root.selectedRow()
++        // A locked row does not reorder, exactly like its grip (SourceRow.qml:230) and the
++        // engine's own lock rule; it stays selectable so it can be unlocked.
++        if (row === null || row.locked === true)
++            return false
++        if (target < 0 || target >= root.rows.length || target === root.selectedIndex)
++            return false
++        if (Number(root.rows[target].parent) !== Number(row.parent))
++            return false
++        const ok = root.commitDrop(root.selectedIndex, target, false)
++        // Ctrl+End from the top of a long list must not move a row out of sight.
++        if (ok)
++            sources.positionViewAtIndex(root.selectedIndex, ListView.Contain)
++        return ok
++    }
++
++    function moveSelected(direction) {
++        return root.moveSelectedTo(root.siblingIndex(direction))
++    }
++
++    function moveSelectedToEdge(last) {
++        return root.moveSelectedTo(root.siblingEdge(last))
++    }
++
+     function handleListKey(event) {
+-        if (event.key === Qt.Key_Down) {
++        // Ctrl+Up/Down reorder the current source, Ctrl+Home/End send it to the ends of its
++        // group. Checked before the plain arrows/Home/End so the selection step below cannot
++        // eat them; the plain keys keep their navigation meaning.
++        if (event.key === Qt.Key_Up && (event.modifiers & Qt.ControlModifier)) {
++            root.moveSelected(-1)
++            event.accepted = true
++        } else if (event.key === Qt.Key_Down && (event.modifiers & Qt.ControlModifier)) {
++            root.moveSelected(1)
++            event.accepted = true
++        } else if (event.key === Qt.Key_Home && (event.modifiers & Qt.ControlModifier)) {
++            root.moveSelectedToEdge(false)
++            event.accepted = true
++        } else if (event.key === Qt.Key_End && (event.modifiers & Qt.ControlModifier)) {
++            root.moveSelectedToEdge(true)
++            event.accepted = true
++        } else if (event.key === Qt.Key_Down) {
+             root.moveSelection(1)
+             event.accepted = true
+         } else if (event.key === Qt.Key_Up) {
+@@ -272,6 +351,9 @@
+     //   - onto a group row: move into that group, placement kept on screen;
+     //   - onto any other row: take that row's parent (top level when it is top level) and its
+     //     place in the list, i.e. the existing reorder.
++    // `intoGroups` is false for the keyboard reorder (Ctrl+Up/Down): a key press moves the row
++    // past a group instead of into it, so a keyboard move can never re-parent. The drag path
++    // omits the argument and keeps the drop-onto-a-group behaviour.
+     // Returns {kind: "into"|"above"|"below"|"none"} so the rows can show it while dragging.
+     function dropKind(from, to) {
+         if (from < 0 || to < 0 || from === to || from >= root.rows.length || to >= root.rows.length)
+@@ -282,13 +364,13 @@
+         return to < from ? "above" : "below"
+     }
+ 
+-    function commitDrop(from, to) {
++    function commitDrop(from, to, intoGroups) {
+         const source = root.rows[from]
+         const target = root.rows[to]
+         const id = Number(source.id)
+         root.actionError = ""
+         let ok = true
+-        if (target.isGroup === true) {
++        if (target.isGroup === true && intoGroups !== false) {
+             // Dropping a member onto its own group is a no-op; anything else re-parents.
+             if (Number(source.parent) !== Number(target.id))
+                 ok = engineBridge.setSourceParent(id, Number(target.id), true)
+@@ -639,8 +721,9 @@
+         }
+     }
+ 
+-    // Row context menu: Group / Ungroup / New empty group / Collapse. Built from the shared button,
+-    // no stock menu control; it opens at the pointer and closes on any pick or outside click.
++    // Row context menu: Move up/down, Group / Ungroup / New empty group / Collapse. Built from
++    // the shared button, no stock menu control; it opens at the pointer and closes on any pick
++    // or outside click. Move runs the same functions the Ctrl+Up/Down keys call.
+     Popup {
+         id: rowMenu
+         padding: Theme.space2
+@@ -670,6 +753,31 @@
+ 
+         contentItem: ColumnLayout {
+             spacing: Theme.space1
++
++            // Reorder, discoverable and on the same commit as the keys. The menu opened on a
++            // selected row (onContextRequested selects it), so `current` is the row that moves.
++            FerrousButton {
++                Layout.fillWidth: true
++                text: qsTr("Move up (Ctrl+Up)")
++                compact: true
++                enabled: rowMenu.current !== null && rowMenu.current.locked !== true
++                         && root.siblingIndex(-1) >= 0
++                onClicked: {
++                    rowMenu.close()
++                    root.moveSelected(-1)
++                }
++            }
++            FerrousButton {
++                Layout.fillWidth: true
++                text: qsTr("Move down (Ctrl+Down)")
++                compact: true
++                enabled: rowMenu.current !== null && rowMenu.current.locked !== true
++                         && root.siblingIndex(1) >= 0
++                onClicked: {
++                    rowMenu.close()
++                    root.moveSelected(1)
++                }
++            }
+ 
+             FerrousButton {
+                 Layout.fillWidth: true
+--- a/ui-qt/SourceRow.qml
++++ b/ui-qt/SourceRow.qml
+@@ -6,6 +6,8 @@
+ // One row in the Sources list: visibility toggle, kind badge, name, lock and a
+ // drag grip. The eye calls ferrous_source_set_visible; the grip reorders with
+ // ferrous_source_move. Clicking selects the source for the Properties panel.
++// Ctrl+Up/Down in the panel reorder the same row through the same commit; the
++// row advertises the keys in its accessible description.
+ //
+ // Scene groups: the row indents by `depth` (one space5 step per level) and a group draws a
+ // chevron that collapses it; a member that is only invisible because an ancestor is hidden is
+@@ -66,6 +68,13 @@
+                                  + qsTr(", %n item(s)", "", row.childCount)
+                                : "")
+                             + (row.depth > 0 ? qsTr(", level %1").arg(row.depth + 1) : "")
++                            // Reorder keys. Qt has no live-region announcement for the move, so
++                            // the row states what it can do; a locked row is honest that it is
++                            // not movable (its grip is disabled too, SourceRow.qml:230).
++                            + (row.locked
++                               ? qsTr(". Ctrl+Up and Ctrl+Down cannot move a locked source.")
++                               : qsTr(". Ctrl+Up and Ctrl+Down move this source one position; ")
++                                 + qsTr("Ctrl+Home and Ctrl+End move it to the first or last position."))
+     Accessible.selected: row.selected
+ 
+     signal clicked()

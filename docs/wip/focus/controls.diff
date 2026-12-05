@@ -1,0 +1,362 @@
+--- a/ui-qt/FerrousButton.qml
++++ b/ui-qt/FerrousButton.qml
+@@ -6,8 +6,9 @@
+ //   rest      surface fill, 1 px border, muted label
+ //   hover     hoverSurface + hoverBorder, text label
+ //   pressed   pressedSurface, text label (no motion)
+-//   focus     2 px text ring (accentInk on an accent/danger fill); the ring lives
+-//             on the anchored background, so it never changes the layout
++//   focus     2 px Theme.focusRing, Theme.focusOffset clear of the fill, drawn
++//             outside the control so the border keeps its state colour and the
++//             ring never sits on an accent/danger fill. Keyboard only.
+ //   selected  accentSoft fill + accentDim border, full-contrast label
+ //   disabled  fill and border at 40 %, faint label, hover ignored
+ //
+@@ -26,6 +27,13 @@
+     property string glyph: ""
+     // Corner radius of the fill. Segmented controls pass 0 for inner segments.
+     property real radius: Theme.radiusSm
++    // Draw the ring inside the fill instead of outside it. Only joined controls
++    // (FerrousSegmented: 0 px seams) set this; everywhere else the ring is
++    // outboard, so it can never land on the control’s own fill.
++    property bool focusRingInside: false
++    // What the --verify a11y cases measure: the ring is an overlay now, not the
++    // background’s border, so `background.border.width` no longer answers.
++    readonly property int focusRingWidth: control.visualFocus ? Theme.focusWidth : 0
+ 
+     hoverEnabled: true
+     implicitHeight: iconOnly ? Theme.controlSm : (compact ? Theme.controlSm : 30)
+@@ -101,14 +109,12 @@
+                 return Theme.hover;
+             return Theme.surface;
+         }
+-        // 2 px keyboard ring. The background is anchored to the control, so the
+-        // width change cannot move the layout (no padding change).
+-        border.width: control.visualFocus ? Theme.focusWidth : Theme.borderWidth
++        // Keyboard focus is the ring below, so the border keeps its 1 px state
++        // colour while focused: selection and focus stay visible at once.
++        border.width: Theme.borderWidth
+         border.color: {
+             if (!control.enabled)
+                 return Qt.rgba(Theme.border.r, Theme.border.g, Theme.border.b, 0.40);
+-            if (control.visualFocus)
+-                return (control.accent || control.danger) ? Theme.accentInk : Theme.text;
+             if (control.accent || control.danger)
+                 return "transparent";
+             if (control.selected || control.checked)
+@@ -120,4 +126,24 @@
+         Behavior on color { ColorAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic } }
+         Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
+     }
++
++    // Keyboard focus ring: 2 px Theme.focusRing, Theme.focusOffset clear of the
++    // fill, drawn outside the control (outboard) unless a joined control asks
++    // for the inboard form. It is a child of the control rather than of
++    // `background`, so a call site that overrides the background still gets it.
++    // `visualFocus`, never hover or a mouse click (docs/UI-REFRESH.md §3.6).
++    Rectangle {
++        anchors.fill: parent
++        anchors.margins: control.focusRingInside
++                        ? Theme.focusOffset
++                        : -(Theme.focusOffset + Theme.focusWidth)
++        radius: Math.max(0, control.radius
++                             + (control.focusRingInside
++                                ? -Theme.focusOffset
++                                : Theme.focusOffset + Theme.focusWidth))
++        color: "transparent"
++        border.width: Theme.focusWidth
++        border.color: Theme.focusRing
++        visible: control.visualFocus
++    }
+ }
+--- a/ui-qt/FerrousField.qml
++++ b/ui-qt/FerrousField.qml
+@@ -2,14 +2,15 @@
+ import QtQuick.Controls
+ 
+ // One Ferrous text field (docs/UI-REFRESH.md §4 C02/C11): 28 px high, surface
+-// fill, radiusControl, 1 px border and a 2 px accent ring on keyboard focus.
+-// The ring is drawn on the anchored background, so it never changes layout.
++// fill, radiusControl, 1 px border, and a 2 px Theme.focusRing ring with a 2 px
++// clearance on keyboard focus (docs/wip/focus/Decision.md). The ring is drawn
++// outside the control, so it never changes layout.
+ //
+ // Combos use FerrousCombo for the same surface recipe; this is the single-line
+ // text/path/number field so Settings rows and dialogs stop inventing one.
+ //
+ // States (docs/UI-REFRESH.md §3.6): rest / hover (hoverBorder) / focus (2 px
+-// accent ring) / invalid (2 px warn ring, so error never relies on colour
++// focusRing ring) / invalid (2 px warn border, so error never relies on colour
+ // alone) / disabled (disabledOpacity). A text field has no pressed state.
+ TextField {
+     id: control
+@@ -45,12 +46,26 @@
+         visible: !control.bare
+         color: control.fill
+         radius: Theme.radiusControl
+-        border.width: (control.activeFocus || control.invalid) ? Theme.focusWidth
+-                                                               : Theme.borderWidth
++        // Error keeps the 2 px warn border; focus is the ring below, so the two
++        // states never fight over one border.
++        border.width: control.invalid ? Theme.focusWidth : Theme.borderWidth
+         border.color: control.invalid ? Theme.warn
+-                                       : control.activeFocus ? Theme.accent
+-                                                             : hover.hovered ? Theme.hoverBorder
+-                                                                             : Theme.border
++                                       : hover.hovered ? Theme.hoverBorder
++                                                       : Theme.border
+         Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
+     }
++
++    // Keyboard focus ring: 2 px Theme.focusRing, Theme.focusOffset clear of the
++    // field and outside the fill, so it never covers the text. `visualFocus`,
++    // not `activeFocus`: clicking into a field must not draw it. A bare field
++    // belongs to a cell that draws its own ring, so it draws none here.
++    Rectangle {
++        anchors.fill: parent
++        anchors.margins: -(Theme.focusOffset + Theme.focusWidth)
++        radius: Theme.radiusControl + Theme.focusOffset + Theme.focusWidth
++        color: "transparent"
++        border.width: Theme.focusWidth
++        border.color: Theme.focusRing
++        visible: !control.bare && control.visualFocus
++    }
+ }
+--- a/ui-qt/FerrousCombo.qml
++++ b/ui-qt/FerrousCombo.qml
+@@ -7,8 +7,9 @@
+ // transition picker and every panel so a dropdown is no longer a stock control.
+ //
+ // States (docs/UI-REFRESH.md §3.6): rest / hover (hoverBorder) / pressed while
+-// the popup is open (pressed fill) / focus (2 px accent ring) / invalid (2 px
+-// warn ring) / disabled (disabledOpacity).
++// the popup is open (pressed fill) / focus (2 px Theme.focusRing ring with a
++// 2 px clearance, docs/wip/focus/Decision.md) / invalid (2 px warn border) /
++// disabled (disabledOpacity).
+ //
+ // `editable: true` keeps the stock contract (editText, accepted(), activated()):
+ // the content item is always a TextField, exactly as the Basic style does it,
+@@ -67,15 +68,26 @@
+     background: Rectangle {
+         color: control.down ? Theme.pressed : control.fill
+         radius: Theme.radiusControl
+-        border.width: (control.activeFocus || control.invalid) ? Theme.focusWidth
+-                                                               : Theme.borderWidth
++        border.width: control.invalid ? Theme.focusWidth : Theme.borderWidth
+         border.color: control.invalid ? Theme.warn
+-                                       : control.activeFocus ? Theme.accent
+-                                                             : hover.hovered ? Theme.hoverBorder
+-                                                                             : Theme.border
++                                       : hover.hovered ? Theme.hoverBorder
++                                                       : Theme.border
+         Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
+     }
+ 
++    // Keyboard focus ring: 2 px Theme.focusRing, Theme.focusOffset clear of the
++    // closed control and outside the fill. The popup is a separate layer with
++    // its own border; this ring marks the control that opened it.
++    Rectangle {
++        anchors.fill: parent
++        anchors.margins: -(Theme.focusOffset + Theme.focusWidth)
++        radius: Theme.radiusControl + Theme.focusOffset + Theme.focusWidth
++        color: "transparent"
++        border.width: Theme.focusWidth
++        border.color: Theme.focusRing
++        visible: control.visualFocus
++    }
++
+     popup: Popup {
+         y: control.height + Theme.space1
+         width: control.width
+--- a/ui-qt/FerrousCheck.qml
++++ b/ui-qt/FerrousCheck.qml
+@@ -3,10 +3,11 @@
+ 
+ // One Ferrous checkbox (docs/UI-REFRESH.md §4 C11): an 18 px rounded box with
+ // an accent fill + accentInk check when on, a 12 px label to the right, and a
+-// 2 px text ring on keyboard focus. The stock square box is gone.
++// 2 px Theme.focusRing ring with a 2 px clearance on keyboard focus. The stock
++// square box is gone.
+ //
+ // States (docs/UI-REFRESH.md §3.6): rest / hover (hover fill + hoverBorder) /
+-// pressed (pressed fill) / focus (2 px text ring) / invalid (warn border) /
++// pressed (pressed fill) / focus (2 px focusRing ring) / invalid (warn border) /
+ // disabled (disabledOpacity).
+ CheckBox {
+     id: control
+@@ -31,10 +32,11 @@
+                                : control.down ? Theme.pressed
+                                               : control.hovered ? Theme.hover : "transparent"
+         border.width: control.checked ? 0 : Theme.borderWidth
++        // Focus is the ring below; the 1 px border keeps its state colour, so a
++        // focused, checked box still reads as checked.
+         border.color: control.invalid ? Theme.warn
+-                                      : control.visualFocus ? Theme.text
+-                                                            : control.hovered ? Theme.hoverBorder
+-                                                                              : Theme.border
++                                      : control.hovered ? Theme.hoverBorder
++                                                        : Theme.border
+         Behavior on color { ColorAnimation { duration: Theme.animMs } }
+ 
+         Text {
+@@ -46,14 +48,18 @@
+             font.pixelSize: Theme.iconSm
+         }
+ 
+-        // The 2 px keyboard ring: inside the 18 px box so nothing moves.
++        // Keyboard focus ring: 2 px Theme.focusRing, Theme.focusOffset clear of
++        // the box and outside it — the box is accent-filled when checked, where
++        // no accent ring would contrast. 18 + 2 * (2 + 2) = 26 px inside a 24 px
++        // control, so the ring overhangs 1 px vertically; rows pad by 8-12 px,
++        // so nothing clips it and nothing moves.
+         Rectangle {
+             anchors.fill: parent
+-            anchors.margins: -Theme.focusWidth
+-            radius: parent.radius + Theme.focusWidth
++            anchors.margins: -(Theme.focusOffset + Theme.focusWidth)
++            radius: parent.radius + Theme.focusOffset + Theme.focusWidth
+             color: "transparent"
+             border.width: Theme.focusWidth
+-            border.color: Theme.text
++            border.color: Theme.focusRing
+             visible: control.visualFocus
+         }
+     }
+--- a/ui-qt/FerrousSlider.qml
++++ b/ui-qt/FerrousSlider.qml
+@@ -6,8 +6,9 @@
+ // Vertical is the mixer fader: 6 px track and a 20x10 key.
+ //
+ // States: rest / hover (handle lightens, border accent) / pressed (accent) /
+-// focus (2 px text ring around the handle, so the ring never moves the layout) /
+-// disabled (disabledOpacity). `dimmed` greys the fill for a muted channel.
++// focus (2 px Theme.focusRing, Theme.focusOffset clear of the handle, so the
++// ring never moves the layout) / disabled (disabledOpacity). `dimmed` greys the
++// fill for a muted channel.
+ //
+ // Geometry uses visualPosition, which for a vertical slider is 0 at the top
+ // (the maximum) — the fill therefore grows from the bottom edge up to the key.
+@@ -62,14 +63,17 @@
+         Behavior on color { ColorAnimation { duration: Theme.animMs } }
+         Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
+ 
+-        // 2 px keyboard ring outside the key; the key itself does not move.
++        // Keyboard focus ring: 2 px Theme.focusRing, Theme.focusOffset clear of
++        // the key; the key itself does not move. Horizontal: 12 + 2 * (2 + 2) =
++        // 20 px inside a 20 px control. Vertical: 20 + 8 = 28 px inside a 26 px
++        // control, so it overhangs 1 px per side into the strip’s padding.
+         Rectangle {
+             anchors.fill: parent
+-            anchors.margins: -Theme.focusWidth
+-            radius: parent.radius + Theme.focusWidth
++            anchors.margins: -(Theme.focusOffset + Theme.focusWidth)
++            radius: parent.radius + Theme.focusOffset + Theme.focusWidth
+             color: "transparent"
+             border.width: Theme.focusWidth
+-            border.color: Theme.text
++            border.color: Theme.focusRing
+             visible: control.visualFocus
+         }
+     }
+--- a/ui-qt/FerrousSegmented.qml
++++ b/ui-qt/FerrousSegmented.qml
+@@ -5,6 +5,10 @@
+ // 1 px outer border, no inner gaps, no per-segment border, selected segment gets
+ // the accentSoft fill. Used by the toolbar theme switch and the Glass level
+ // switch, which both used to read as a row of separate boxes.
++//
++// Focus (docs/wip/focus/Decision.md): the inherited FerrousButton ring, drawn
++// inside the segment (focusRingInside) because the seams are 0 px — an outboard
++// ring would paint 2 px across the neighbouring segment.
+ Rectangle {
+     id: root
+ 
+@@ -42,11 +46,17 @@
+             model: root.model
+ 
+             FerrousButton {
++                id: segment
++
+                 required property int index
+                 required property var modelData
+ 
+                 text: modelData.label !== undefined ? modelData.label : ""
+                 compact: true
++                // Joined segments (0 px seams, one 1 px container outline): the
++                // ring is drawn inside the segment so it never paints over the
++                // neighbouring one (docs/wip/focus/Decision.md).
++                focusRingInside: true
+                 implicitHeight: root.segmentHeight
+                 implicitWidth: modelData.width !== undefined
+                               ? modelData.width
+@@ -65,18 +75,20 @@
+                 onClicked: root.activated(index)
+ 
+                 background: Rectangle {
+-                    radius: parent.radius
++                    radius: segment.radius
+                     color: {
+-                        if (parent.selected)
++                        if (segment.selected)
+                             return Theme.accentSoft
+-                        if (parent.down)
++                        if (segment.down)
+                             return Theme.pressed
+-                        if (parent.hovered)
++                        if (segment.hovered)
+                             return Theme.hover
+                         return "transparent"
+                     }
+-                    border.width: parent.visualFocus ? Theme.focusWidth : 0
+-                    border.color: Theme.text
++                    // No ring here: the inherited FerrousButton ring draws it,
++                    // inside the segment (focusRingInside above).
++                    border.width: 0
++                    border.color: "transparent"
+                     Behavior on color { ColorAnimation { duration: Theme.animMs } }
+                 }
+             }
+--- a/ui-qt/FerrousArea.qml
++++ b/ui-qt/FerrousArea.qml
+@@ -3,9 +3,9 @@
+ 
+ // One Ferrous multi-line text area: the FerrousField surface recipe for a
+ // TextArea (notes, JSON, read-only evidence). Same states as FerrousField:
+-// hover border, 2 px accent ring on focus, 2 px warn ring when invalid,
+-// disabledOpacity when disabled. A read-only area still takes the ring so a
+-// keyboard user can see where the selection lives.
++// hover border, 2 px Theme.focusRing ring with a 2 px clearance on focus, 2 px
++// warn border when invalid, disabledOpacity when disabled. A read-only area
++// still takes the ring so a keyboard user can see where the selection lives.
+ TextArea {
+     id: control
+ 
+@@ -34,12 +34,23 @@
+         visible: !control.bare
+         color: control.fill
+         radius: Theme.radiusControl
+-        border.width: (control.activeFocus || control.invalid) ? Theme.focusWidth
+-                                                               : Theme.borderWidth
++        border.width: control.invalid ? Theme.focusWidth : Theme.borderWidth
+         border.color: control.invalid ? Theme.warn
+-                                       : control.activeFocus ? Theme.accent
+-                                                             : hover.hovered ? Theme.hoverBorder
+-                                                                             : Theme.border
++                                       : hover.hovered ? Theme.hoverBorder
++                                                       : Theme.border
+         Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
+     }
++
++    // Keyboard focus ring: 2 px Theme.focusRing, Theme.focusOffset clear of the
++    // area and outside the fill. A bare area belongs to a card that draws its
++    // own ring, so it draws none here.
++    Rectangle {
++        anchors.fill: parent
++        anchors.margins: -(Theme.focusOffset + Theme.focusWidth)
++        radius: Theme.radiusControl + Theme.focusOffset + Theme.focusWidth
++        color: "transparent"
++        border.width: Theme.focusWidth
++        border.color: Theme.focusRing
++        visible: !control.bare && control.visualFocus
++    }
+ }

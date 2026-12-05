@@ -13,11 +13,17 @@ padding, radius 6, `.ctl` 28 px), and the tokens in `ui-qt/Theme.qml`.
 harness that loads the three files against a copy of the current `ui-qt/Theme.qml`, instantiates every call-site
 property combination found in the tree (including a `FerrousSegmented`-style `background` override, a
 `SettingsDialog`-style `contentItem` override, `iconOnly`+`glyph`, `checkable`/`checked`, `enabled: false`, `bare`,
-`echoMode: Password`, editable/placeholder combos and an open popup), forces focus with each `Qt.*FocusReason` and
-grabs the result at 2–4×. No QML warnings, no binding loops, no `undefined` colour assignments. Measured: focused plain
+`echoMode: Password`, editable/placeholder combos and an open popup), forces focus with `Qt.TabFocusReason`,
+`Qt.MouseFocusReason` and `Qt.OtherFocusReason` and grabs the result at 2–4×. No QML warnings, no binding loops, no
+`undefined` colour assignments. Measured: focused plain
 button draws the 2 px accent ring 2 px outside the plate; focused field/combo border width 2; invalid field border red;
 disabled button at 40 %; `selected` fill `#336aa7ff` (accent at 0.20); `lift(surface, 0.045)` = `#232830`;
 `shade(surface, 0.92)` = `#171c23`; field ring on Tab / dialog focus, none on `Qt.MouseFocusReason`.
+
+Re-run it after the merge with `QT_QUICK_CONTROLS_STYLE=Basic` (the harness otherwise picks the Windows native style,
+which refuses `background`/`contentItem` overrides): `D:\Qt\6.8.3\msvc2022_64\bin\qml.exe -platform offscreen
+C:\Users\Administrator\AppData\Local\Temp\opencode\w1a-harness\main.qml` (and `states.qml`, `reasons.qml`). The harness
+directory holds `Ferrous*.qml` + a *patched copy* of `Theme.qml` (see item 1 below) and is disposable.
 
 ---
 

@@ -42,7 +42,8 @@ Item {
     property int rowCount: 0
     property real dragOffset: 0
     property int rowHeight: Theme.rowDock
-    // Row state chip: "" (nothing), "TEST" for a synthetic kind, "opening", or the engine error.
+    // Row state fact: "" (nothing), "TEST" for a synthetic kind, "opening", or the engine error.
+    // The row paints it in the 46 px meta column (see metaText/metaColor).
     property string stateText: ""
     property string stateTone: ""
     property string stateDetail: ""
@@ -207,6 +208,8 @@ Item {
         Item {
             id: glyphSlot
             Layout.preferredWidth: Theme.iconSm
+            Layout.minimumWidth: Theme.iconSm
+            Layout.maximumWidth: Theme.iconSm
             Layout.fillHeight: true
 
             Text {
@@ -280,6 +283,8 @@ Item {
         Item {
             id: lockKey
             Layout.preferredWidth: Theme.iconSm
+            Layout.minimumWidth: Theme.iconSm
+            Layout.maximumWidth: Theme.iconSm
             Layout.fillHeight: true
 
             Shape {
@@ -309,6 +314,7 @@ Item {
             HoverHandler { id: lockHover }
 
             ToolTip.visible: lockHover.hovered
+            ToolTip.delay: 400
             ToolTip.text: row.locked ? qsTr("Unlock %1").arg(row.label)
                                      : qsTr("Lock %1").arg(row.label)
 
@@ -326,6 +332,8 @@ Item {
         Item {
             id: eyeSlot
             Layout.preferredWidth: Theme.iconSm
+            Layout.minimumWidth: Theme.iconSm
+            Layout.maximumWidth: Theme.iconSm
             Layout.fillHeight: true
 
             Text {

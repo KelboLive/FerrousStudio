@@ -115,7 +115,8 @@ Rectangle {
     }
 
     // "record_start: The FFmpeg path in Settings (…) does not exist…" becomes
-    // one honest sentence. The full bridge line stays in the tooltip.
+    // one honest sentence. The raw bridge line stays in lastError (status bar
+    // and diagnostics log) rather than being printed in the dock.
     function startProblemText() {
         const line = controlsBridge.lastError
         if (line === "")
@@ -130,7 +131,8 @@ Rectangle {
 
     // What "To" points at. The session key is never part of this; a running
     // stream reports the real ingest target from the engine.
-    function destinationText() {        if (!controlsBridge.available)
+    function destinationText() {
+        if (!controlsBridge.available)
             return qsTr("no outputs available")
         const target = controlsBridge.stream.target
         if (target !== "")
@@ -259,9 +261,9 @@ Rectangle {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                anchors.leftMargin: 6
-                anchors.rightMargin: 6
-                anchors.bottomMargin: 4
+                anchors.leftMargin: Theme.space2 + Theme.space1
+                anchors.rightMargin: Theme.space2 + Theme.space1
+                anchors.bottomMargin: Theme.space2
                 height: 2
                 radius: height / 2
                 color: key.armed ? Qt.rgba(0, 0, 0, 0.35) : Theme.lineSoft
@@ -386,7 +388,8 @@ Rectangle {
                     font.family: Theme.monoFont
                     font.pixelSize: Theme.fontMeta
                     elide: Text.ElideRight
-                    ToolTip.visible: detailHover.hovered && row.warningLine
+                    ToolTip.visible: detailHover.hovered
+                                     && (row.warningLine || detail.truncated)
                     ToolTip.text: text
                     ToolTip.delay: 400
 

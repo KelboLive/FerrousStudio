@@ -25,9 +25,10 @@ import QtQuick.Layouts
 // the integer type ramp (wordmark Theme.fontTitle = 13, chips Theme.fontMeta =
 // 10) because Qt 6.8.3 drops a fractional font.pixelSize silently.
 //
-// The chip breakpoints are measured, not decorative: at 1100 px the fps and
-// dropped chips would push the keys under the overflow button, so they hide
-// below 1220 px (docs/UI-REFRESH.md §6.1: nothing clips at 1440 or 1100).
+// The chip breakpoints are measured, not decorative: the wordmark hides below
+// 1020 px (the 150 % capture is 911 px wide), and the fps and dropped chips
+// below 1220 px, because otherwise the keys would slide under the overflow
+// button (docs/UI-REFRESH.md §6.1: nothing clips at 1440 or 1100).
 Rectangle {
     id: root
 
@@ -121,7 +122,10 @@ Rectangle {
     function themeButtonRingWidth(index) {
         const buttons = themeButtons()
         const button = buttons[Math.max(0, Math.min(buttons.length - 1, index))]
-        return button.background.border.width
+        // The focus ring moved off the background border onto its own overlay (focus lane), so read the
+        // control's ring width rather than a border that is now 0. Verify cases 340-342 depend on this.
+        return button.focusRingWidth !== undefined ? button.focusRingWidth
+                                                   : button.background.border.width
     }
 
     // ------------------------------------------------------------ components
@@ -364,6 +368,11 @@ Rectangle {
     implicitHeight: appBarHeight
     color: Theme.chrome
 
+    // The bar is one landmark: a screen reader entering it hears where it is
+    // before it hears the first chip. The children keep their own names.
+    Accessible.role: Accessible.ToolBar
+    Accessible.name: qsTr("App bar")
+
     Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
@@ -380,8 +389,12 @@ Rectangle {
 
         // ---- wordmark -----------------------------------------------------
         // 12.5 px on the mockup, Theme.fontTitle (13) here: integer only, and
-        // that token is documented as "toolbar product name".
+        // that token is documented as "toolbar product name". Hidden below
+        // 1020 px (the 150 % capture is 911 px wide): the brand is the first
+        // thing to give, the two context chips and the keys are not.
         Text {
+            id: wordmark
+            visible: root.width >= 1020
             text: qsTr("FERROUS")
             color: Theme.muted
             font.family: Theme.displayFont

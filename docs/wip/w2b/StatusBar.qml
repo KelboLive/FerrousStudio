@@ -47,26 +47,24 @@ Rectangle {
     readonly property int maxWarningChips: 2
 
     // ------------------------------------------------------- live readings
-    // The output that is actually producing frames, most specific first. A
-    // stopped output has no sample, so there is nothing to print.
-    readonly property var outputSource: controlsBridge.record.active
-                                        ? controlsBridge.record
-                                        : controlsBridge.stream.active
-                                          ? controlsBridge.stream
-                                          : controlsBridge.replay.active
-                                            ? controlsBridge.replay
-                                            : null
+    // Which outputs are actually producing frames. Each reading below reads the
+    // bridge directly (not through a `var` holder) so QML tracks every notify
+    // signal itself. A stopped output has no sample, so there is nothing to
+    // print and the bar says so with an em dash.
+    readonly property bool recording: controlsBridge.record.active
+    readonly property bool streaming: controlsBridge.stream.active
+    readonly property bool replaying: controlsBridge.replay.active
+    readonly property bool hasOutput: root.recording || root.streaming || root.replaying
 
     readonly property bool hasFrameRate: sharedPreview.active && sharedPreview.fps > 0.5
-    readonly property bool hasOutput: root.outputSource !== null
 
     // Saved settings, not the running session: the encoder id the next (or
     // current) session uses. `revision`/`documentLoaded` are read so the
     // binding re-evaluates when the settings document changes; value() itself
     // is not reactive.
     readonly property string encoderId: {
-        const revision = configBridge.revision
-        const loaded = configBridge.documentLoaded
+        const settingsRevision = configBridge.revision
+        const settingsLoaded = configBridge.documentLoaded
         const streamId = String(configBridge.value("stream.encoder.encoder") || "")
         const recordId = configBridge.value("record.same_as_stream") === true
                          ? streamId
@@ -78,17 +76,35 @@ Rectangle {
 
     readonly property string encoderLabel: root.friendlyEncoder(root.encoderId)
 
-    readonly property string bitrateText: root.outputSource !== null
-                                          && root.outputSource.bitrateKbps > 0
-                                          ? (root.outputSource.bitrateKbps / 1000).toFixed(2) + " Mb/s"
+    readonly property real bitrateKbps: {
+        if (root.recording)
+            return controlsBridge.record.bitrateKbps
+        if (root.streaming)
+            return controlsBridge.stream.bitrateKbps
+        if (root.replaying)
+            return controlsBridge.replay.bitrateKbps
+        return 0
+    }
+
+    readonly property string bitrateText: root.bitrateKbps > 0
+                                          ? (root.bitrateKbps / 1000).toFixed(2) + " Mb/s"
                                           : qsTr("— Mb/s")
 
-    readonly property string droppedText: root.outputSource !== null
-                                          ? root.outputSource.framesSkipped + " dropped"
+    readonly property real droppedFrames: {
+        if (root.recording)
+            return controlsBridge.record.framesSkipped
+        if (root.streaming)
+            return controlsBridge.stream.framesSkipped
+        if (root.replaying)
+            return controlsBridge.replay.framesSkipped
+        return -1
+    }
+
+    readonly property string droppedText: root.droppedFrames >= 0
+                                          ? root.droppedFrames + " dropped"
                                           : qsTr("dropped —")
 
-    readonly property bool droppedWarning: root.outputSource !== null
-                                           && root.outputSource.framesSkipped > 0
+    readonly property bool droppedWarning: root.droppedFrames > 0
 
     // Warning wins over healthy (ui-kit): one amber dot is enough to say the
     // bar is not clean, even when the engine itself is ready.
@@ -108,19 +124,19 @@ Rectangle {
         // The engine's own last error. Kept clickable through the existing
         // signal (Main.qml's toggleDiagnostics), exactly as before.
         if (engineBridge.lastError !== "")
-            list.push({ text: engineBridge.lastError, dock: "",
+            list.push({ text: root.oneLine(engineBridge.lastError), dock: "",
                         dockLabel: qsTr("Diagnostics") })
 
         // Device loss / CPU compositor fallback, folded from the engine stats.
-        // Performance is the dock that reports the adapter and the frame budget.
+        // Stats is the dock that reports the compositor and the GPU rows.
         if (sharedPreview.gpuBannerVisible && sharedPreview.gpuBannerText !== "")
-            list.push({ text: sharedPreview.gpuBannerText, dock: "performance",
-                        dockLabel: qsTr("Performance") })
+            list.push({ text: root.oneLine(sharedPreview.gpuBannerText), dock: "stats",
+                        dockLabel: qsTr("Stats") })
 
         // The FFmpeg / encoder gate: Start is refused in Controls, so Controls
         // is where the fix lives (its banner carries the same text).
         if (controlsBridge.mediaBannerVisible && controlsBridge.mediaProblem !== "")
-            list.push({ text: controlsBridge.mediaProblem, dock: "controls",
+            list.push({ text: root.oneLine(controlsBridge.mediaProblem), dock: "controls",
                         dockLabel: qsTr("Controls") })
 
         // A preset (or a chain) can point at a file that is not on this PC.
@@ -141,11 +157,18 @@ Rectangle {
         return list
     }
 
+    // The bar is 26 px and every segment is one line: an engine string with
+    // newlines in it would render as lines the bar clips. The full text stays
+    // in the chip's tooltip.
+    function oneLine(text) {
+        return String(text).replace(/\s*\n+\s*/g, " ").replace(/\s+/g, " ").trim()
+    }
+
     function firstWarning(warnings) {
         if (!warnings || warnings.length === 0)
             return ""
         const first = warnings[0]
-        const message = first && first.message ? String(first.message) : ""
+        const message = first && first.message ? root.oneLine(first.message) : ""
         if (message !== "")
             return message
         return qsTr("%1 warnings").arg(warnings.length)
@@ -186,24 +209,27 @@ Rectangle {
     }
 
     function noteAction(text) {
-        if (text === "")
+        const line = root.oneLine(text)
+        if (line === "")
             return
         actionFade.stop()
-        root.lastActionText = text
+        root.lastActionText = line
         root.lastActionStamp = Qt.formatTime(new Date(), "HH:mm")
         root.lastActionOpacity = 1
         actionDwell.restart()
     }
 
-    // The engine's event stream is the app's action stream. Errors are not
-    // receipts: they are already in the warning slot above, so they do not
+    // The engine's event stream is the app's action stream. `eventLogged` is
+    // the per-event signal Main.qml already uses for its receipt; `fail()`
+    // also pokes eventsChanged, so that is not the one to listen to. Errors are
+    // not receipts: they are already in the warning slot above, so they do not
     // overwrite the last thing that worked.
     Connections {
         target: engineBridge
-        function onEventsChanged() {
-            if (engineBridge.lastEventError || engineBridge.lastEvent === "")
+        function onEventLogged(kind, message, error) {
+            if (error || message === "")
                 return
-            root.noteAction(engineBridge.lastEvent)
+            root.noteAction(message)
         }
     }
 
@@ -350,9 +376,9 @@ Rectangle {
         Text {
             text: root.bitrateText
             Accessible.role: Accessible.StaticText
-            Accessible.name: root.outputSource !== null && root.outputSource.bitrateKbps > 0
+            Accessible.name: root.bitrateKbps > 0
                              ? qsTr("Output bitrate %1 megabits per second")
-                               .arg((root.outputSource.bitrateKbps / 1000).toFixed(2))
+                               .arg((root.bitrateKbps / 1000).toFixed(2))
                              : qsTr("Output bitrate: no data")
             color: root.hasOutput ? Theme.muted : Theme.faint
             font.family: Theme.monoFont
@@ -365,8 +391,8 @@ Rectangle {
         Text {
             text: root.droppedText
             Accessible.role: Accessible.StaticText
-            Accessible.name: root.outputSource !== null
-                             ? qsTr("%1 frames dropped").arg(root.outputSource.framesSkipped)
+            Accessible.name: root.droppedFrames >= 0
+                             ? qsTr("%1 frames dropped").arg(root.droppedFrames)
                              : qsTr("Dropped frames: no data")
             color: root.droppedWarning ? Theme.warn : Theme.faint
             font.family: Theme.monoFont

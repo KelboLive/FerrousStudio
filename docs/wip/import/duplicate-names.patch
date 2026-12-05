@@ -19,7 +19,7 @@
 +/// name (a hand-edited or merged file). A `HashMap<String, &Value>` kept only the last of them:
 +/// every scene item resolved to it and the other sources were dropped without a report line.
 +/// Keeping them all and taking the next free one imports each referenced source; a name with one
-+/// definition always resolves to it, and extra uses reuse the last, as OBS's own lookup does.
++/// definition always resolves to it, and extra uses reuse the last, so a lookup never comes up empty.
 +///
 +/// Public so `ferrous-obsimport-ffi`'s report can pair its rows with the same definition the
 +/// importer used.
@@ -218,13 +218,13 @@
 +            ["Display", "Display (2)"]
 +        );
 +        assert!(matches!(
-+            items[0].source,
++            &items[0].source,
 +            SourceConfig::DisplayCapture {
 +                monitor_index: 0,
 +                ..
 +            }
 +        ));
-+        assert!(matches!(items[1].source, SourceConfig::Color { .. }));
++        assert!(matches!(&items[1].source, SourceConfig::Color { .. }));
 +        assert_ne!(items[0].id, items[1].id);
 +        assert!(
 +            r.skipped
@@ -344,7 +344,7 @@
              .and_then(|r| r.split_once('`'))
 --- a/crates/ferrous-obsimport-ffi/tests/abi.rs
 +++ b/crates/ferrous-obsimport-ffi/tests/abi.rs
-@@ -319,6 +319,39 @@
+@@ -319,6 +319,43 @@
          .unwrap()
          .iter()
          .any(|s| s["kind"] == "audio_device" && s["item"] == "DesktopAudioDevice1"));
@@ -365,7 +365,11 @@
 +    // Both OBS items are listed with the source they actually resolved to, not one row twice.
 +    assert_eq!(rows[0]["obs_kind"], "monitor_capture");
 +    assert_eq!(rows[1]["obs_kind"], "color_source_v3");
-+    assert!(rows[0]["item_id"].as_u64() != rows[1]["item_id"].as_u64());
++    let ids: Vec<u64> = rows
++        .iter()
++        .map(|r| r["item_id"].as_u64().expect("mapped row id"))
++        .collect();
++    assert_ne!(ids[0], ids[1]);
 +    // The second was imported under a unique name; the report says so in a `rename` entry.
 +    let renamed = v["report"]["skipped"]
 +        .as_array()

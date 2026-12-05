@@ -16,7 +16,6 @@
 # Generated output is not committed: .gitignore gains /ui-qt/icons/variants/.
 
 diff --git a/.gitignore b/.gitignore
-index 1111111..2222222 100644
 --- a/.gitignore
 +++ b/.gitignore
 @@ -12,3 +12,6 @@
@@ -26,11 +25,10 @@ index 1111111..2222222 100644
 +
 +# Written by CMake from ui-qt/icons/generate-tinted.ps1. Build output, never committed.
 +/ui-qt/icons/variants/
-
 diff --git a/ui-qt/CMakeLists.txt b/ui-qt/CMakeLists.txt
 --- a/ui-qt/CMakeLists.txt
 +++ b/ui-qt/CMakeLists.txt
-@@ -187,6 +187,73 @@ set(FERROUS_QML_FILES
+@@ -187,6 +187,86 @@ set(FERROUS_QML_FILES
      DockRail.qml
      TabBtn.qml
      ParamRow.qml
@@ -42,8 +40,7 @@ diff --git a/ui-qt/CMakeLists.txt b/ui-qt/CMakeLists.txt
 +# colour context for it and docs/GPU-BUDGET.md rejects a per-icon shader pass. The
 +# shell therefore loads only the per-colour files generate-tinted.ps1 writes, and
 +# those must exist before qt_add_qml_module() collects RESOURCES -- rcc embeds a
-+# file list fixed at configure time, so this is a configure step, not a POST_BUILD
-+# one (that runs after rcc and fails on a clean tree).
++# file list fixed at configure time, so this is a configure step, not POST_BUILD.
 +set(FERROUS_ICON_COLORS
 +    e9edf4 8f99ab 6aa7ff 46c97a f2c04a e5484d   # graphite: text muted accent good warn live
 +    f1ecff b4a7d1 c084fc                        # studioGlass: text muted accent
@@ -54,17 +51,16 @@ diff --git a/ui-qt/CMakeLists.txt b/ui-qt/CMakeLists.txt
 +    message(FATAL_ERROR "icons: FERROUS_ICON_COLORS is empty; every Icon would load a black svg")
 +endif()
 +
-+# The palette, the manifest and the generator are inputs to the generated tree, so
-+# a palette edit, a new icon entry or a script fix has to re-run this block.
++# Inputs to the generated tree: a palette edit, a new icon entry or a script fix
++# has to re-run this block.
 +set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 +    "${CMAKE_CURRENT_SOURCE_DIR}/Theme.qml"
 +    "${CMAKE_CURRENT_SOURCE_DIR}/icons/manifest.json"
 +    "${CMAKE_CURRENT_SOURCE_DIR}/icons/generate-tinted.ps1")
 +
 +# manifest.json is the list of record (ui-qt/icons/README.md §3): base svgs and
-+# variants are both derived from it, so adding an icon needs no edit here. The
-+# resource paths stay identical to the source tree (icons/*.svg,
-+# icons/variants/<rrggbb>/*.svg) because Icon.qml resolves them relatively.
++# variants are both derived from it. Paths stay identical to the source tree
++# because Icon.qml resolves its files relatively.
 +file(READ "${CMAKE_CURRENT_SOURCE_DIR}/icons/manifest.json" ferrous_icon_manifest)
 +string(JSON ferrous_icon_count LENGTH "${ferrous_icon_manifest}" icons)
 +math(EXPR ferrous_icon_last "${ferrous_icon_count} - 1")
@@ -79,7 +75,7 @@ diff --git a/ui-qt/CMakeLists.txt b/ui-qt/CMakeLists.txt
 +endforeach()
 +
 +# Fail loudly rather than ship untinted glyphs: no PowerShell, a failed lint, or a
-+# colour that produced no file is a configure error here, not a warning.
++# colour that produced no file is a configure error, never a warning.
 +find_program(FERROUS_POWERSHELL NAMES pwsh powershell)
 +if(NOT FERROUS_POWERSHELL)
 +    message(FATAL_ERROR
@@ -109,8 +105,7 @@ diff --git a/ui-qt/CMakeLists.txt b/ui-qt/CMakeLists.txt
 +        "so the build would ship black icons.\n${ferrous_icon_out}${ferrous_icon_err}")
 +endif()
 +
-+# The script exits 0 even for a colour it skipped, so prove every file it was
-+# supposed to write is there before rcc is given the list.
++# Prove every file was written: the script can exit 0 having skipped a colour.
 +foreach(ferrous_icon_file IN LISTS FERROUS_ICON_FILES)
 +    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${ferrous_icon_file}")
 +        message(FATAL_ERROR
@@ -120,13 +115,13 @@ diff --git a/ui-qt/CMakeLists.txt b/ui-qt/CMakeLists.txt
 +endforeach()
 +
  qt_add_qml_module(ferrous_qt
-@@ -199,3 +266,5 @@ qt_add_qml_module(ferrous_qt
+@@ -199,3 +279,5 @@ qt_add_qml_module(ferrous_qt
      QML_FILES
          ${FERROUS_QML_FILES}
 +    RESOURCES
 +        ${FERROUS_ICON_FILES}
  )
-@@ -209,11 +278,15 @@ if(MSVC)
+@@ -210,7 +292,12 @@ if(MSVC)
      foreach(_qml_file IN LISTS FERROUS_QML_FILES)
 -        get_filename_component(_qml_stem "${_qml_file}" NAME_WE)
 +        # qmlcachegen names its output after the file's path relative to this

@@ -57,7 +57,6 @@ TextArea {
         // than losing the ring for keyboard users.
         readonly property bool keyRing: control.activeFocus
                                         && control.focusReason !== Qt.MouseFocusReason
-                                        && control.focusReason !== Qt.WheelFocusReason
                                         && control.focusReason !== Qt.PopupFocusReason
 
         visible: !control.bare
