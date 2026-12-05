@@ -36,7 +36,20 @@ Item {
     // would leave too little room for a record card.
     readonly property bool wideKind: field.kind === "list" || field.kind === "object"
     readonly property string unit: field.unit !== undefined ? field.unit : ""
-    readonly property var options: field.options !== undefined ? field.options : []
+    readonly property var declaredOptions: field.options !== undefined ? field.options : []
+    // A schema field can name a live list instead of a static one (`options_source`). The Settings
+    // window knows the pre-flight bridge, so the encoder field is the real list this FFmpeg build
+    // exposes; when pre-flight has not run, it stays a text field rather than an empty combo.
+    readonly property var options: {
+        if (declaredOptions !== undefined && declaredOptions.length > 0)
+            return declaredOptions
+        const source = field && field.options_source !== undefined
+                       ? String(field.options_source) : ""
+        if (source === "probe.encoders" && typeof preflightBridge !== "undefined"
+                && preflightBridge.encoderChoices !== undefined)
+            return preflightBridge.encoderChoices
+        return []
+    }
     readonly property bool hasOptions: options !== undefined && options.length > 0
     readonly property bool isEmpty: field === undefined || Object.keys(field).length === 0
     // The visible label is a sibling Text, and Qt Quick has no labelFor, so the

@@ -74,6 +74,9 @@ class PreflightBridge final : public QObject
     Q_PROPERTY(QString mediaDetail READ mediaDetail NOTIFY mediaChanged)
     Q_PROPERTY(QString mediaFfmpegPath READ mediaFfmpegPath NOTIFY mediaChanged)
     Q_PROPERTY(QString mediaResolvedPath READ mediaResolvedPath NOTIFY mediaChanged)
+    // The video encoders this FFmpeg build actually exposes, as {value, name}, for the Settings
+    // picker. Empty until the media gate has run (the field then stays a text field).
+    Q_PROPERTY(QVariantList encoderChoices READ encoderChoices NOTIFY mediaChanged)
     Q_PROPERTY(int mediaCheckId READ mediaCheckId NOTIFY mediaChanged)
     Q_PROPERTY(int mediaRuns READ mediaRuns NOTIFY mediaChanged)
 
@@ -107,6 +110,7 @@ public:
     QString mediaDetail() const { return m_mediaDetail; }
     QString mediaFfmpegPath() const { return m_mediaFfmpegPath; }
     QString mediaResolvedPath() const { return m_mediaResolvedPath; }
+    QVariantList encoderChoices() const { return m_encoderChoices; }
     int mediaCheckId() const { return m_mediaCheckId; }
     int mediaRuns() const { return m_mediaRuns; }
     // The `ffmpeg_path` the next media check would use (live settings first,
@@ -233,6 +237,7 @@ private:
     QString m_mediaError;
     QString m_mediaFfmpegPath;
     QString m_mediaResolvedPath;
+    QVariantList m_encoderChoices;
     int m_mediaCheckId = 0;
     int m_mediaRuns = 0;
 };

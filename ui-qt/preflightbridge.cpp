@@ -533,6 +533,36 @@ void PreflightBridge::evaluateMedia(const QJsonObject &root, const QString &conf
         } else if (id == QLatin1String("encoders")) {
             encoderStatus = check.value(QStringLiteral("status")).toString();
             encoderDetail = check.value(QStringLiteral("detail")).toString();
+            // The check carries which encoders this FFmpeg build has; the Settings picker uses it
+            // instead of asking the user to type an encoder name. Preference order matches the
+            // engine's own default choice.
+            const QJsonObject support = check.value(QStringLiteral("data"))
+                                            .toObject()
+                                            .value(QStringLiteral("encoders"))
+                                            .toObject();
+            struct Choice {
+                const char *value;
+                const char *name;
+            };
+            static const Choice choices[] = {
+                {"h264_nvenc", "NVENC - H.264"},
+                {"hevc_nvenc", "NVENC - HEVC"},
+                {"av1_nvenc", "NVENC - AV1"},
+                {"libx264", "CPU - H.264 (libx264)"},
+            };
+            QVariantList list;
+            for (const Choice &choice : choices) {
+                if (support.value(QLatin1String(choice.value)).toBool()) {
+                    list.append(QVariantMap{
+                        {QStringLiteral("value"), QString::fromLatin1(choice.value)},
+                        {QStringLiteral("name"), QString::fromUtf8(choice.name)}});
+                }
+            }
+            m_encoderChoices = list;
+            qInfo().noquote() << "[preflight] encoder choices:" << list.size()
+                              << (list.isEmpty()
+                                      ? QStringLiteral("none; the encoder field stays text")
+                                      : QStringLiteral("available for the Settings picker"));
         }
     }
 
