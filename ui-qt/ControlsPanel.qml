@@ -248,7 +248,7 @@ Rectangle {
         background: Rectangle {
             radius: Theme.radiusSm
             color: key.armed ? key.tone
-                 : key.invalid && !key.armed ? Qt.rgba(Theme.warn, 0.14)
+                 : key.invalid && !key.armed ? Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.14)
                  : key.down ? Theme.pressed
                  : key.hovered && key.enabled ? Theme.hover
                  : Theme.surface

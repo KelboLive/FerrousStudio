@@ -37,6 +37,33 @@ Item {
     readonly property bool wideKind: field.kind === "list" || field.kind === "object"
     readonly property string unit: field.unit !== undefined ? field.unit : ""
     readonly property var declaredOptions: field.options !== undefined ? field.options : []
+    // The preset list depends on the encoder chosen in the same section (the schema names it
+    // `probe.encoder_presets`); the encoder path is this field's path with `.preset` -> `.encoder`.
+    readonly property string encoderPathForPreset: {
+        if (!field || field.options_source === undefined
+                || String(field.options_source) !== "probe.encoder_presets")
+            return ""
+        const p = String(path)
+        return p.endsWith(".preset") ? p.slice(0, -7) + ".encoder" : ""
+    }
+    function presetOptions(encoderName) {
+        const enc = String(encoderName || "").toLowerCase()
+        const out = []
+        if (enc.indexOf("nvenc") >= 0) {
+            for (let i = 1; i <= 7; ++i) {
+                out.push({ value: "p" + i,
+                           name: "p" + i + (i === 1 ? " (fastest)" : (i === 7 ? " (best)" : "")) })
+            }
+            return out
+        }
+        if (enc.indexOf("x264") >= 0 || enc.indexOf("x265") >= 0) {
+            const names = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium",
+                           "slow", "slower", "veryslow"]
+            for (let i = 0; i < names.length; ++i)
+                out.push({ value: names[i], name: names[i] })
+        }
+        return out
+    }
     // A schema field can name a live list instead of a static one (`options_source`). The Settings
     // window knows the pre-flight bridge, so the encoder field is the real list this FFmpeg build
     // exposes; when pre-flight has not run, it stays a text field rather than an empty combo.
@@ -48,6 +75,14 @@ Item {
         if (source === "probe.encoders" && typeof preflightBridge !== "undefined"
                 && preflightBridge.encoderChoices !== undefined)
             return preflightBridge.encoderChoices
+        if (source === "probe.encoder_presets") {
+            const revision = tick // re-evaluate when the settings document changes
+            if (revision < 0)
+                return []
+            const encoderName = encoderPathForPreset !== ""
+                                ? String(configBridge.value(encoderPathForPreset)) : ""
+            return presetOptions(encoderName)
+        }
         return []
     }
     readonly property bool hasOptions: options !== undefined && options.length > 0

@@ -394,6 +394,16 @@ int main(int argc, char *argv[])
     const int showPanelIndex = arguments.indexOf(QStringLiteral("--show-panel"));
     if (showPanelIndex >= 0 && showPanelIndex + 1 < arguments.size())
         showPanelName = arguments.at(showPanelIndex + 1);
+    // Evidence flag: capture the real window (the operator's profile/layout, not the verify
+    // fixtures) once the layout settles. `--screenshot-after <ms>` changes the delay.
+    QString screenshotPath;
+    const int screenshotIndex = arguments.indexOf(QStringLiteral("--screenshot"));
+    if (screenshotIndex >= 0 && screenshotIndex + 1 < arguments.size())
+        screenshotPath = arguments.at(screenshotIndex + 1);
+    int screenshotDelayMs = 4000;
+    const int screenshotAfterIndex = arguments.indexOf(QStringLiteral("--screenshot-after"));
+    if (screenshotAfterIndex >= 0 && screenshotAfterIndex + 1 < arguments.size())
+        screenshotDelayMs = arguments.at(screenshotAfterIndex + 1).toInt();
 
     // Evidence/test override for the TikTok settings document. Given, the
     // bridge also uses an in-memory token store, so a packaged smoke test never
@@ -781,6 +791,8 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("hidePanelName"), hidePanelName);
     qml.rootContext()->setContextProperty(QStringLiteral("hidePanelDelayMs"), hidePanelDelayMs);
     qml.rootContext()->setContextProperty(QStringLiteral("showPanelName"), showPanelName);
+    qml.rootContext()->setContextProperty(QStringLiteral("screenshotPath"), screenshotPath);
+    qml.rootContext()->setContextProperty(QStringLiteral("screenshotDelayMs"), screenshotDelayMs);
     // Accessibility pass: Windows' animation switch, read once and consumed by
     // Theme.reduceMotion (a 0 ms transition still applies its final value).
     const bool animationsEnabled = osAnimationsEnabled();

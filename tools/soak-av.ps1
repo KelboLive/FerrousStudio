@@ -1811,7 +1811,8 @@ try {
         # The Qt profile store is a fresh temp store (below), so an encoder chosen here arrives as a
         # settings seed. The shell merges it over the live document and applies it through the same
         # call the Settings dialog uses.
-        $encCommon = @{ encoder = $Encoder; preset = $Preset; quality = $Quality }
+        $encCommon = @{ encoder = $Encoder; preset = $Preset; quality = $Quality
+            effort = $(if ($Encoder -like '*nvenc*') { 'balanced' } else { 'auto' }) }
         if ($BFrames -ge 0) { $encCommon.b_frames = $BFrames }
         $seed = @{
             stream = @{ encoder = $encCommon }

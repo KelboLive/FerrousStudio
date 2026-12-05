@@ -3,6 +3,7 @@
 #include <QAccessible>
 #include <QAccessibleInterface>
 #include <QCoreApplication>
+#include <QEventLoop>
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QQmlProperty>
@@ -197,7 +198,13 @@ bool A11yProbe::sendKeyToItem(QObject *itemObject, int key, int modifiers)
     auto *item = qobject_cast<QQuickItem *>(itemObject);
     if (!item || !item->window())
         return false;
-    return sendKeyTo(item->window(), key, modifiers);
+    QQuickWindow *window = item->window();
+    // A floated dock's window may not be the active one after hundreds of run cases; activate it
+    // and let the platform deliver the activation before the key, otherwise the key goes to the
+    // root window's focus item and the panel never sees it.
+    window->requestActivate();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    return sendKeyTo(window, key, modifiers);
 }
 
 bool A11yProbe::sendTab(bool backwards)

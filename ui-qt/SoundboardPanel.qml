@@ -713,6 +713,15 @@ Rectangle {
             return;
         if (root.editorOpen && editor.hasFocus)
             return;
+        // The grid is one Tab stop: arrows work from the panel too, not only from the focused pad
+        // (a floated dock can hold focus on the panel while a pad is the roving target).
+        if (event.key === Qt.Key_Left || event.key === Qt.Key_Right
+                || event.key === Qt.Key_Up || event.key === Qt.Key_Down
+                || event.key === Qt.Key_Home || event.key === Qt.Key_End) {
+            root.movePadFocus(root.rovingIndex, event.key)
+            event.accepted = true
+            return
+        }
         if (event.key === Qt.Key_Escape && root.editorOpen) {
             root.closeEditor();
             event.accepted = true;

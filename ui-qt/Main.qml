@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
+import Qt.labs.settings
 import com.kdab.dockwidgets 2.0 as KDDW
 
 // Ferrous Studio Qt shell — connected vertical slice with KDDockWidgets.
@@ -62,8 +63,34 @@ ApplicationWindow {
     minimumWidth: windowBox.minWidth
     minimumHeight: windowBox.minHeight
     visible: true
-    title: "Ferrous Studio — Qt Shell"
+    title: "Ferrous Studio - Qt Shell"
     color: Theme.bg
+
+    // Appearance is a shell preference, not engine state: the three themes and the glass level
+    // survive a restart in the shell's own QSettings store. Verify/bench runs set themes for
+    // screenshots, so they must not write the operator's preference (and do not read it either,
+    // which keeps those runs deterministic).
+    readonly property bool persistAppearance: !verifyMode && !benchMode
+    Settings {
+        id: appearance
+        category: "appearance"
+        property int themeStyle: Theme.Style.Graphite
+        property int glassLevel: 2
+    }
+    QtObject {
+        Component.onCompleted: {
+            if (root.persistAppearance) {
+                Theme.style = appearance.themeStyle
+                Theme.glassLevel = appearance.glassLevel
+            }
+        }
+    }
+    Connections {
+        target: Theme
+        enabled: root.persistAppearance
+        function onStyleChanged() { appearance.themeStyle = Theme.style }
+        function onGlassLevelChanged() { appearance.glassLevel = Theme.glassLevel }
+    }
 
     // KDDW's stock QtQuick title bars/tabs are palette-driven. Keep the dock
     // chrome in the active Ferrous palette without replacing KDDW's components.
@@ -1903,6 +1930,15 @@ ApplicationWindow {
     }
 
     // Evidence only: close the panel after it has been live for a while, so the state a user reaches
+    Timer {
+        id: screenshotTimer
+        interval: typeof screenshotDelayMs !== "undefined" ? screenshotDelayMs : 4000
+        repeat: false
+        onTriggered: {
+            if (typeof screenshotPath !== "undefined" && screenshotPath !== "")
+                dockLayout.captureRoot(screenshotPath)
+        }
+    }
     // by closing the preview mid-stream (a lease in flight) can be measured.
     Timer {
         id: hidePanelTimer
@@ -1930,6 +1966,8 @@ ApplicationWindow {
                     dockLayout.resetToDefault()
             }
             root.layoutReady = true
+            if (typeof screenshotPath !== "undefined" && screenshotPath !== "")
+                screenshotTimer.start()
             if (showPanelName !== "") {
                 for (let i = 0; i < root.dockWidgets.length; ++i) {
                     const dw = root.dockWidgets[i]
