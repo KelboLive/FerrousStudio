@@ -39,12 +39,19 @@ the ~6 pp rather than halving it.
 
 ## 4. NVENC's native D3D12 input (weeks; the actual answer)
 
-Since Video Codec SDK 12.x the NVENC programming guide documents D3D12 input buffers: create the
-input as a `D3D12_HEAP_TYPE_DEFAULT` NV12 texture, register it with `NvEncRegisterResource` +
-`NV_ENC_REGISTER_RESOURCE_PARAMS_D3D12` and explicit `pInputFencePoint`/`pOutputFencePoint`, then
-encode. This removes the D3D11 device, the shared BGRA slot and the video processor in one move, keeps
-the full NVENC feature set (look-ahead, B-frames, CQ) and needs **no CUDA** and no second encoder
-stack. The repo's bindings already carry those D3D12 register structs (unused today).
+Since Video Codec SDK 12.x the NVENC guide documents D3D12 input: a `D3D12_HEAP_TYPE_DEFAULT` NV12
+texture, registered with `NvEncRegisterResource` (set `NV_ENC_REGISTER_RESOURCE::pInputFencePoint` and
+`version = struct_ver(5)`), with `NV_ENC_INITIALIZE_PARAMS::bufferFormat` set for the DX12 session and
+the **output** fence supplied per frame via `NV_ENC_OUTPUT_RESOURCE_D3D12::outputFencePoint`
+(`docs/wip/nvenc-d3d12/SPEC.md`; there is no `NV_ENC_REGISTER_RESOURCE_PARAMS_D3D12` in our bindings).
+This removes the D3D11 device, the shared BGRA slot and the VP, keeps look-ahead/B-frames/CQ and
+needs no CUDA.
+
+**It does not remove `nvEncEncodePicture` or the per-frame `MapInputResource`/`Unmap`** (we already
+map/unmap each frame, `encoder.rs:1087`/`:1159`). If the measured 4-5 pp is that submission path, a
+D3D12 input will read the same. The spike must therefore be judged by the 3D number, not by
+compiling: if it stays ~10 %, NVENC's submit is the floor and the only removing option is encoding on
+another engine.
 
 Spike first: register one D3D12 NV12 texture and encode one frame on this driver (13.1). Then replace
 the `fabric.rs` BGRA-slot + VP path with an NV12 ring on the compositor's device. Watch the session
