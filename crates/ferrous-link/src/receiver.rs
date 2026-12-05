@@ -384,6 +384,15 @@ impl Timeline {
     /// The newest frame whose time has come. `nv12_only` matches
     /// [`LinkReceiver::latest_nv12_frame`]: a picture the caller cannot take is not counted as
     /// displayed (it stays available for a later `latest_frame` call).
+    /// Drops the queue and the picture that is showing. Called when the connection ends: the last
+    /// frame must not outlive the link, or the receiving side keeps compositing (and streaming) a
+    /// stale picture while the UI reports the old quality as healthy.
+    pub(crate) fn clear(&mut self) {
+        self.queue.clear();
+        self.current = None;
+        self.handed_seq = None;
+    }
+
     fn take_due(&mut self, nv12_only: bool) -> Option<VideoFrame> {
         let now = self.now_us();
         let mut fresh = 0u32;
@@ -1287,7 +1296,7 @@ fn session(
         let _ = d.join();
     }
     let _ = presenter.join();
-    timeline.lock().queue.clear();
+    timeline.lock().clear();
     result
 }
 
@@ -1319,6 +1328,27 @@ mod receive_timing_tests {
         VideoFrame::new(2, 2, vec![17u8; 2 * 2 * 4])
     }
 
+    #[test]
+    fn a_disconnected_link_does_not_keep_the_last_picture() {
+        let mut timeline = Timeline::new();
+        let stamp = FrameStamp {
+            received_us: 0,
+            decoded_us: 0,
+            due_us: 0,
+            late: false,
+            seq: 0,
+        };
+        timeline.push(0, Some(frame()), stamp);
+        assert!(
+            timeline.take_due(false).is_some(),
+            "a due picture is handed out"
+        );
+        timeline.clear();
+        assert!(
+            timeline.take_due(false).is_none(),
+            "the last picture must not outlive the connection"
+        );
+    }
     #[test]
     fn decode_and_display_samples_aggregate_without_allocating_per_frame() {
         let stats = ReceiverStats::default();
