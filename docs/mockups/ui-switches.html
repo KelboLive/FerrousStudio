@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — switch alternatives</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.15);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  .wrap{max-width:1440px;margin:0 auto;padding:26px 18px 70px}
+  h1{font-size:19px;font-weight:600;margin:0 0 6px}
+  .lede{color:#7c8698;font-size:12.5px;line-height:1.65;max-width:900px;margin:0 0 20px}
+  h2.sec{font-size:13px;font-weight:600;margin:26px 0 3px}
+  .sectag{font-size:11.5px;color:#69737f;margin:0 0 10px}
+  .kicker{font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .notes{margin-top:10px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:18px;font-size:11.5px;line-height:1.6;color:#8b95a4}
+  .notes b{display:block;color:#dbe2ee;font-weight:600;margin-bottom:2px}
+  .row{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap}
+  .dock{width:330px;background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:0 24px 50px -34px #000}
+  .dh{display:flex;align-items:center;gap:7px;height:30px;padding:0 10px;border-bottom:1px solid var(--line)}
+  .dh .kicker{flex:1}
+  .db{padding:10px;display:grid;gap:9px}
+  .chip{font:600 10px var(--mono);letter-spacing:.05em;padding:3px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+  .i{width:14px;height:14px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .btn{height:28px;padding:0 11px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;gap:7px;
+       font-size:11.5px;background:var(--raise);border:1px solid var(--line);color:var(--text)}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650}
+  .gobtn{height:36px;border-radius:8px;display:flex;align-items:center;justify-content:center;gap:8px;font-size:12.5px;font-weight:650;
+         color:#04060d;background:linear-gradient(180deg,#7aa2ff,#4f7cff);box-shadow:0 10px 24px -12px rgba(95,139,255,.95)}
+  .dest{display:flex;align-items:center;gap:7px;height:28px;padding:0 9px;border-radius:6px;background:#05070d;border:1px solid var(--line);font-size:11.5px;color:var(--muted)}
+  .dest b{color:var(--text)}
+  .orow{display:grid;grid-template-columns:1fr auto;align-items:center;gap:10px;padding:7px 8px;border-radius:8px;background:var(--raise);border:1px solid var(--line)}
+  .orow .l{display:flex;align-items:center;gap:8px;min-width:0}
+  .orow .nm{font-size:11.5px}
+  .orow .sub{font:9.5px var(--mono);color:var(--faint);letter-spacing:.03em;margin-top:1px}
+  .enc{display:flex;align-items:center;gap:7px;padding:6px 8px;border-radius:8px;background:#0b0e18;border:1px solid var(--line);font:10.5px var(--mono);color:var(--muted)}
+  .dot{width:6px;height:6px;border-radius:999px;background:var(--good);box-shadow:0 0 8px var(--good);flex:none}
+
+  /* ---------- A · tally key (arming button) ---------- */
+  .tally{width:34px;height:30px;border-radius:8px;display:grid;place-items:center;flex:none;
+         background:linear-gradient(180deg,#141a27,#0d111b);border:1px solid #232b3d;color:#6f7a90;
+         box-shadow:inset 0 1px 0 rgba(255,255,255,.06);position:relative}
+  .tally::after{content:"";position:absolute;left:6px;right:6px;bottom:4px;height:2px;border-radius:1px;background:#1b2231}
+  .tally.on{color:#fff;border-color:transparent;text-shadow:0 1px 1px rgba(0,0,0,.35)}
+  .tally.on::after{background:rgba(0,0,0,.35)}
+  .tally.rec.on{background:linear-gradient(180deg,#ff6b81,#e0344f);box-shadow:0 0 16px -3px rgba(255,77,109,.9), inset 0 1px 0 rgba(255,255,255,.35)}
+  .tally.buf.on{background:linear-gradient(180deg,#7aa2ff,#4f7cff);box-shadow:0 0 16px -3px rgba(95,139,255,.9), inset 0 1px 0 rgba(255,255,255,.35)}
+  .tally.cam.on{background:linear-gradient(180deg,#5ee7f5,#1fb8cc);box-shadow:0 0 16px -3px rgba(34,211,238,.9), inset 0 1px 0 rgba(255,255,255,.35)}
+  .tally .i{width:15px;height:15px}
+
+  /* ---------- B · state chip ---------- */
+  .statechip{display:flex;align-items:center;gap:7px;height:26px;padding:0 10px;border-radius:999px;flex:none;
+             background:#0b0e18;border:1px solid var(--line);font:600 10px var(--mono);letter-spacing:.08em;color:var(--faint)}
+  .statechip i{width:6px;height:6px;border-radius:999px;background:#39414f;flex:none}
+  .statechip.on{color:var(--text);border-color:rgba(95,139,255,.55);background:rgba(95,139,255,.12)}
+  .statechip.on i{background:var(--accent);box-shadow:0 0 8px var(--accent)}
+  .statechip.rec.on{color:#ffd7de;border-color:rgba(255,77,109,.6);background:rgba(255,77,109,.14)}
+  .statechip.rec.on i{background:var(--live);box-shadow:0 0 8px var(--live)}
+  .statechip.cam.on{color:#d8fbff;border-color:rgba(34,211,238,.6);background:rgba(34,211,238,.12)}
+  .statechip.cam.on i{background:var(--accent2);box-shadow:0 0 8px var(--accent2)}
+
+  /* ---------- C · squared switch ---------- */
+  .sw{width:44px;height:22px;border-radius:4px;background:#05070d;border:1px solid #232b3d;position:relative;flex:none;
+      box-shadow:inset 0 1px 3px rgba(0,0,0,.8)}
+  .sw::before{content:"I";position:absolute;left:6px;top:3px;font:700 7px var(--mono);color:#39414f}
+  .sw::after{content:"O";position:absolute;right:6px;top:3px;font:700 7px var(--mono);color:#39414f}
+  .sw .knob{position:absolute;top:2px;left:2px;width:17px;height:16px;border-radius:3px;
+            background:linear-gradient(180deg,#4c5566,#252c39);border:1px solid #39425a;
+            box-shadow:0 1px 3px rgba(0,0,0,.8),inset 0 1px 0 rgba(255,255,255,.25);transition:none}
+  .sw .knob::after{content:"";position:absolute;left:3px;right:3px;top:6px;height:1px;background:rgba(255,255,255,.3)}
+  .sw.on{background:rgba(255,77,109,.16);border-color:rgba(255,77,109,.5)}
+  .sw.on .knob{left:23px;background:linear-gradient(180deg,#ff6b81,#d92f49);border-color:#ff8fa3}
+  .sw.buf.on{background:rgba(95,139,255,.16);border-color:rgba(95,139,255,.5)}
+  .sw.buf.on .knob{background:linear-gradient(180deg,#7aa2ff,#4f7cff);border-color:#9db4ff}
+  .sw.cam.on{background:rgba(34,211,238,.14);border-color:rgba(34,211,238,.5)}
+  .sw.cam.on .knob{background:linear-gradient(180deg,#5ee7f5,#1fb8cc);border-color:#8ff0fa}
+  .sw.on::before,.sw.on::after{color:#8b95a8}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Switches — three replacements</h1>
+  <p class="lede">
+    The current ones are iOS pills: white round knob, saturated track. On a broadcast panel a row is not "on/off",
+    it is an <b>output that is armed</b>. Three ways to say that, same three rows.
+  </p>
+
+  <div class="row">
+    <!-- A -->
+    <div>
+      <h2 class="sec">A · Tally key</h2>
+      <p class="sectag">A 34 × 30 button per output — armed lights the key</p>
+      <div class="dock">
+        <div class="dh"><span class="kicker">Controls</span><span class="chip">ready</span><span style="flex:1"></span><span class="kicker">⋯</span></div>
+        <div class="db">
+          <div class="dest"><svg class="i" viewBox="0 0 24 24"><path d="M5 20a10 10 0 0114 0"/><circle cx="12" cy="10" r="2"/></svg>To <b>Twitch · main</b><span style="flex:1"></span>▾</div>
+          <div class="gobtn"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="10" r="2"/><path d="M5 20a10 10 0 0114 0"/></svg>Go live</div>
+          <div class="orow"><div class="l"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg>
+            <div><div class="nm">Record</div><div class="sub">D:\Captures · MKV</div></div></div>
+            <span class="tally rec on"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></span></div>
+          <div class="orow"><div class="l"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/><path d="M12 8v4l3 2"/></svg>
+            <div><div class="nm">Replay buffer</div><div class="sub">120 s · ≈ 1.1 GB RAM</div></div></div>
+            <span class="tally buf on"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/><path d="M12 8v4l3 2"/></svg></span></div>
+          <div class="orow"><div class="l"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg>
+            <div><div class="nm">Virtual camera</div><div class="sub">registered · 0 consumers</div></div></div>
+            <span class="tally cam"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg></span></div>
+          <div class="enc"><span class="dot"></span>NVENC · HEVC · 6.0 Mbps · same LUID</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- B -->
+    <div>
+      <h2 class="sec">B · State chip</h2>
+      <p class="sectag">Reads as status, and the dot carries the colour</p>
+      <div class="dock">
+        <div class="dh"><span class="kicker">Controls</span><span class="chip">ready</span><span style="flex:1"></span><span class="kicker">⋯</span></div>
+        <div class="db">
+          <div class="dest"><svg class="i" viewBox="0 0 24 24"><path d="M5 20a10 10 0 0114 0"/><circle cx="12" cy="10" r="2"/></svg>To <b>Twitch · main</b><span style="flex:1"></span>▾</div>
+          <div class="gobtn"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="10" r="2"/><path d="M5 20a10 10 0 0114 0"/></svg>Go live</div>
+          <div class="orow"><div class="l"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg>
+            <div><div class="nm">Record</div><div class="sub">00:41:07 · 1.9 GB</div></div></div>
+            <span class="statechip rec on"><i></i>RECORDING</span></div>
+          <div class="orow"><div class="l"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/><path d="M12 8v4l3 2"/></svg>
+            <div><div class="nm">Replay buffer</div><div class="sub">120 s ready</div></div></div>
+            <span class="statechip on"><i></i>ARMED</span></div>
+          <div class="orow"><div class="l"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg>
+            <div><div class="nm">Virtual camera</div><div class="sub">registered · 0 consumers</div></div></div>
+            <span class="statechip cam"><i></i>OFF</span></div>
+          <div class="enc"><span class="dot"></span>NVENC · HEVC · 6.0 Mbps · same LUID</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- C -->
+    <div>
+      <h2 class="sec">C · Squared switch</h2>
+      <p class="sectag">Keeps the switch metaphor, drops the iOS look</p>
+      <div class="dock">
+        <div class="dh"><span class="kicker">Controls</span><span class="chip">ready</span><span style="flex:1"></span><span class="kicker">⋯</span></div>
+        <div class="db">
+          <div class="dest"><svg class="i" viewBox="0 0 24 24"><path d="M5 20a10 10 0 0114 0"/><circle cx="12" cy="10" r="2"/></svg>To <b>Twitch · main</b><span style="flex:1"></span>▾</div>
+          <div class="gobtn"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="10" r="2"/><path d="M5 20a10 10 0 0114 0"/></svg>Go live</div>
+          <div class="orow"><div class="l"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg>
+            <div><div class="nm">Record</div><div class="sub">D:\Captures · MKV</div></div></div>
+            <span class="sw on"><span class="knob"></span></span></div>
+          <div class="orow"><div class="l"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/><path d="M12 8v4l3 2"/></svg>
+            <div><div class="nm">Replay buffer</div><div class="sub">120 s · ≈ 1.1 GB RAM</div></div></div>
+            <span class="sw buf on"><span class="knob"></span></span></div>
+          <div class="orow"><div class="l"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg>
+            <div><div class="nm">Virtual camera</div><div class="sub">registered · 0 consumers</div></div></div>
+            <span class="sw cam"><span class="knob"></span></span></div>
+          <div class="enc"><span class="dot"></span>NVENC · HEVC · 6.0 Mbps · same LUID</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="notes">
+    <div><b>Why A wins here</b>Record, replay and vcam are outputs, not preferences. A key that lights when armed reads as state at a glance, carries the output's own colour (red, accent, cyan), and leaves the row label free for what it writes and how much memory it costs.</div>
+    <div><b>Where B belongs</b>Inside Settings, where a value is being changed and a two-state word is clearer than a graphic — and where the dot can carry "on but idle" vs "on and working".</div>
+    <div><b>Where C belongs</b>Only if you want to keep a switch: squared track, 17 × 16 knob with a grip line, I/O marks, and the track tinted by the output colour. No white pill, no full-radius.</div>
+  </div>
+</div>
+</body>
+</html>

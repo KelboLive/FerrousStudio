@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — mixer, vertical</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d;
+    --line:#1b2133; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.15);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1180px;margin:0 auto;padding:26px 20px 70px}
+  h1{font-size:19px;font-weight:600;margin:0 0 6px}
+  .lede{color:#7c8698;font-size:12.5px;line-height:1.65;max-width:900px;margin:0 0 22px}
+  h2.sec{font-size:13px;font-weight:600;margin:28px 0 3px}
+  .sectag{font-size:11.5px;color:#69737f;margin:0 0 10px}
+  .kicker{font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .notes{margin-top:9px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:18px;font-size:11.5px;line-height:1.6;color:#8b95a4}
+  .notes b{display:block;color:#dbe2ee;font-weight:600;margin-bottom:2px}
+  .frame{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--bg);box-shadow:0 30px 60px -40px #000}
+  .chip{font:600 10px var(--mono);padding:3px 7px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+  .chip.acc{color:var(--accent);border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .chip.warn{color:var(--warn);border-color:rgba(255,192,77,.45)}
+  .dockhead{display:flex;align-items:center;gap:8px;height:30px;padding:0 10px;background:var(--shell);border-bottom:1px solid var(--line)}
+
+  /* ---------- A · vertical strips ---------- */
+  .rack{display:grid;grid-template-columns:repeat(6,104px) 124px;gap:1px;background:var(--line)}
+  .strip{background:var(--panel);padding:10px 8px;display:grid;grid-template-rows:20px 120px 16px 13px 22px 13px;gap:6px}
+  .strip.master{background:#0d1019;box-shadow:inset 1px 0 0 var(--line)}
+  .sname{display:flex;align-items:center;gap:5px;min-width:0}
+  .sname .ic{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:1.8;color:var(--muted);flex:none}
+  .sname .t{font-size:11px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+  .prow{display:grid;grid-template-columns:14px 6px 6px;gap:5px;justify-content:center;height:120px}
+  .ftrack{position:relative;height:100%;width:11px;border-radius:3px;background:#05070d;box-shadow:inset 0 1px 4px #000;justify-self:center}
+  .ftrack .fill{position:absolute;left:2px;right:2px;bottom:2px;border-radius:2px;background:linear-gradient(0deg,rgba(95,139,255,.4),rgba(95,139,255,.1))}
+  .cap{position:absolute;left:-5px;width:22px;height:11px;border-radius:3px;border:1px solid #2c3444;
+       background:linear-gradient(180deg,#4a5464,#232a37);box-shadow:0 2px 5px rgba(0,0,0,.85),inset 0 1px 0 rgba(255,255,255,.3)}
+  .cap::after{content:"";position:absolute;left:3px;right:3px;top:4px;height:1px;background:rgba(255,255,255,.45)}
+  .cap::before{content:"";position:absolute;left:calc(50% - 1px);top:2px;bottom:2px;width:2px;border-radius:1px;background:rgba(0,0,0,.35)}
+  .mtr{position:relative;border-radius:2px;overflow:hidden;box-shadow:inset 0 0 0 1px #141c2e,inset 0 1px 3px rgba(0,0,0,.8);
+    background:linear-gradient(0deg,rgba(55,224,160,.22) 0 66%,rgba(255,192,77,.22) 74% 86%,rgba(255,77,109,.26) 94% 100%)}
+  .mtr .scale{position:absolute;inset:0;
+    background:linear-gradient(0deg,var(--good) 0 66%,var(--warn) 74% 86%,var(--live) 94% 100%)}
+  
+  .mtr .hold{position:absolute;left:-1px;right:-1px;height:2px;background:#eaf1ff;z-index:2;box-shadow:0 0 6px rgba(234,241,255,.8)}
+  .mtr .tick{position:absolute;left:-2px;right:-2px;height:1px;background:rgba(255,255,255,.28);z-index:3}
+  .mtr .lamp{position:absolute;left:-1px;right:-1px;top:-1px;height:3px;border-radius:2px 2px 0 0;background:#241016;z-index:3}
+  .mtr.clipped .lamp{background:var(--live);box-shadow:0 0 9px rgba(255,77,109,.9)}
+
+  .db{display:flex;align-items:baseline;justify-content:center;gap:2px;font:650 11.5px var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+  .db.hot{color:var(--warn)}
+  .db i{font:8px var(--mono);color:var(--faint);font-style:normal;letter-spacing:0}
+  .pk{display:flex;justify-content:center;gap:4px;font:8px var(--mono);color:#54607a}
+  .tracks{display:flex;gap:2px;justify-content:center}
+  .tr{font:700 7.5px var(--mono);width:12px;height:12px;display:grid;place-items:center;border-radius:2px;
+      background:#0b0e18;border:1px solid #1b2133;color:#3f4859}
+  .tr.on{background:rgba(95,139,255,.22);border-color:rgba(95,139,255,.6);color:#cfe0ff}
+  .keys{display:grid;grid-template-columns:repeat(2,1fr);gap:4px}
+  .k{height:22px;border-radius:4px;display:grid;place-items:center;font:700 9px var(--mono);
+     background:linear-gradient(180deg,#151a26,#0f131d);border:1px solid var(--line);color:var(--muted);
+     box-shadow:inset 0 1px 0 rgba(255,255,255,.05)}
+  .k.m.on{background:rgba(255,192,77,.18);border-color:rgba(255,192,77,.75);color:#ffe6b0;box-shadow:0 0 10px -3px rgba(255,192,77,.8)}
+  .k.mon.on{background:rgba(34,211,238,.16);border-color:rgba(34,211,238,.7);color:#d8fbff;box-shadow:0 0 10px -3px rgba(34,211,238,.8)}
+  .legend2{display:flex;gap:16px;padding:9px 11px;font:9.5px var(--mono);color:var(--faint);border-top:1px solid var(--line)}
+
+  /* ---------- B · rows in a tall rail ---------- */
+  .rail{width:330px;background:var(--panel);border-right:1px solid var(--line)}
+  .vrow{display:grid;grid-template-columns:1fr auto;gap:4px 8px;padding:7px 9px;border-bottom:1px solid var(--line);border-left:2px solid transparent}
+  .vrow:hover{background:var(--raise)}
+  .vrow.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .vrow.mute .nm,.vrow.mute .vdb{color:var(--faint)}
+  .vtop{display:flex;align-items:center;gap:6px;min-width:0}
+  .vtop .ic{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:1.8;color:var(--muted);flex:none}
+  .vtop .nm{font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .vtop .trs{display:flex;gap:2px;margin-left:2px}
+  .vspread{grid-column:1 / -1;display:grid;grid-template-columns:1fr 84px 40px;gap:8px;align-items:center}
+  .hmeter{position:relative;height:7px;border-radius:3px;overflow:hidden;box-shadow:inset 0 0 0 1px #141c2e;
+    background:linear-gradient(90deg,rgba(55,224,160,.22) 0 58%,rgba(255,192,77,.22) 66% 82%,rgba(255,77,109,.26) 90% 100%)}
+  .hmeter .scale{position:absolute;inset:0;background:linear-gradient(90deg,var(--good) 0 58%,var(--warn) 66% 82%,var(--live) 90% 100%)}
+  
+  .hmeter .hold{position:absolute;top:-1px;bottom:-1px;width:2px;background:#eaf1ff;box-shadow:0 0 6px rgba(234,241,255,.8)}
+  .hmeter .clip{position:absolute;right:0;top:0;bottom:0;width:3px;background:#241016}
+  .hmeter.clipped .clip{background:var(--live);box-shadow:0 0 9px rgba(255,77,109,.9)}
+  .vol{position:relative;height:12px;display:grid;align-items:center}
+  .vol .rail2{height:3px;border-radius:2px;background:#05070d;position:relative;box-shadow:inset 0 1px 2px #000}
+  .vol .done{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:rgba(95,139,255,.55)}
+  .vol .knob{position:absolute;top:-4px;width:8px;height:10px;border-radius:3px;background:linear-gradient(180deg,#5a6577,#2b3240);border:1px solid #39425a}
+  .vdb{font:600 10.5px var(--mono);text-align:right;font-variant-numeric:tabular-nums}
+  .vkeys{display:flex;gap:3px;grid-column:2;justify-content:flex-end}
+  .vkeys .k{width:20px;height:20px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Mixer — vertical</h1>
+  <p class="lede">
+    Same six channels, same ballistics, same clip latch. <b>A</b> is channel strips for a bottom dock; <b>B</b> is the
+    approved row reflowed for a tall right-hand rail, where width runs out before height does.
+  </p>
+
+  <h2 class="sec">A · Vertical strips</h2>
+  <p class="sectag">92 px per channel · 221 px tall · fader and stereo meters side by side</p>
+  <div class="frame" style="width:fit-content">
+    <div class="dockhead">
+      <span class="kicker">Audio</span><span class="chip acc">−14.0 LUFS</span>
+      <span style="flex:1"></span><span class="chip" style="color:#ff9dac;border-color:rgba(255,77,109,.5);background:rgba(255,77,109,.12)">1 clip latched</span><span class="chip">Reset</span>
+    </div>
+    <div class="rack">
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></svg><span class="t">Desktop</span></div>
+        <div class="prow">
+          <div class="ftrack"><div class="fill" style="height:52%"></div><div class="cap" style="top:calc(48% - 5px)"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(44% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="hold" style="top:21%"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(47% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="hold" style="top:24%"></div></div>
+        </div>
+        <div class="db">−8.2</div>
+        <div class="pk"><span>L −8.4</span><span>R −8.0</span></div>
+        <div class="keys"><span class="k m">M</span><span class="k mon">◉</span></div>
+        <div class="tracks"><span class="tr on">1</span><span class="tr on">2</span><span class="tr">3</span></div>
+      </div>
+
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg><span class="t">Mic</span></div>
+        <div class="prow">
+          <div class="ftrack"><div class="fill" style="height:58%"></div><div class="cap" style="top:calc(42% - 5px)"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(66% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="hold" style="top:58%"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(68% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="hold" style="top:60%"></div></div>
+        </div>
+        <div class="db">−12.4</div>
+        <div class="pk"><span>L −12.6</span><span>R −12.2</span></div>
+        <div class="keys"><span class="k m">M</span><span class="k mon on">◉</span></div>
+        <div class="tracks"><span class="tr on">1</span><span class="tr">2</span><span class="tr">3</span></div>
+      </div>
+
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 012-2h3l1.8 2h7.2a2 2 0 012 2v7a2 2 0 01-2 2H5.5a2 2 0 01-2-2z"/></svg><span class="t">Game</span></div>
+        <div class="prow">
+          <div class="ftrack"><div class="fill" style="height:70%"></div><div class="cap" style="top:calc(30% - 5px)"></div></div>
+          <div class="mtr clipped"><div class="scale" style="clip-path:inset(26% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="lamp"></div><div class="hold" style="top:6%"></div></div>
+          <div class="mtr clipped"><div class="scale" style="clip-path:inset(28% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="lamp"></div><div class="hold" style="top:7%"></div></div>
+        </div>
+        <div class="db hot">−6.0</div>
+        <div class="pk"><span>L −5.8</span><span>R −5.4</span></div>
+        <div class="keys"><span class="k m on">M</span><span class="k mon">◉</span></div>
+        <div class="tracks"><span class="tr on">1</span><span class="tr on">2</span><span class="tr on">3</span></div>
+      </div>
+
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><path d="M4 5.5h16v10H9l-5 4z"/></svg><span class="t">Chat</span></div>
+        <div class="prow">
+          <div class="ftrack"><div class="fill" style="height:30%"></div><div class="cap" style="top:calc(70% - 5px)"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(100% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(100% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div></div>
+        </div>
+        <div class="db">−18.6</div>
+        <div class="pk"><span>muted</span></div>
+        <div class="keys"><span class="k m on">M</span><span class="k mon">◉</span></div>
+        <div class="tracks"><span class="tr">1</span><span class="tr on">2</span><span class="tr">3</span></div>
+      </div>
+
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><path d="M8 10a4 4 0 018 0c0 4 1.5 5 1.5 5h-11S8 14 8 10z"/><path d="M10.5 18.5a1.8 1.8 0 003 0"/></svg><span class="t">Alerts</span></div>
+        <div class="prow">
+          <div class="ftrack"><div class="fill" style="height:48%"></div><div class="cap" style="top:calc(52% - 5px)"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(54% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="hold" style="top:46%"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(56% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="hold" style="top:48%"></div></div>
+        </div>
+        <div class="db">−11.0</div>
+        <div class="pk"><span>L −11.2</span><span>R −11.4</span></div>
+        <div class="keys"><span class="k m">M</span><span class="k mon">◉</span></div>
+        <div class="tracks"><span class="tr on">1</span><span class="tr on">2</span><span class="tr">3</span></div>
+      </div>
+
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg><span class="t">Music</span></div>
+        <div class="prow">
+          <div class="ftrack"><div class="fill" style="height:40%"></div><div class="cap" style="top:calc(60% - 5px)"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(72% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="hold" style="top:68%"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(74% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="hold" style="top:69%"></div></div>
+        </div>
+        <div class="db">−21.0</div>
+        <div class="pk"><span>L −22.4</span><span>R −22.0</span></div>
+        <div class="keys"><span class="k m">M</span><span class="k mon">◉</span></div>
+        <div class="tracks"><span class="tr">1</span><span class="tr">2</span><span class="tr on">3</span></div>
+      </div>
+
+      <div class="strip master">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><path d="M4 19V9M9.5 19V5M15 19v-7M20.5 19v-4"/></svg><span class="t">Master</span></div>
+        <div class="prow">
+          <div class="ftrack"><div class="fill" style="height:63%"></div><div class="cap" style="top:calc(37% - 5px)"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(36% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="hold" style="top:14%"></div></div>
+          <div class="mtr"><div class="scale" style="clip-path:inset(38% 0 0 0)"></div><div class="tick" style="top:30%"></div><div class="tick" style="top:10%"></div><div class="hold" style="top:16%"></div></div>
+        </div>
+        <div class="db">−3.0</div>
+        <div class="pk"><span>INT −14.0</span><span>TP −1.2</span></div>
+        <div class="keys"><span class="k m">M</span><span class="k mon on">◉</span></div>
+        <div class="tracks"><span class="tr on" style="width:22px">ALL</span></div>
+      </div>
+    </div>
+    <div class="legend2">
+      <span>tick = −18 dB</span><span>tick = −6 dB</span><span>white line = peak hold</span><span>lamp = clip latch</span>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>No shared axis here</b>A vertical strip is too narrow for an axis column, so each meter carries two hairlines at −18 and −6. They sit at the same height on every strip, so comparing still works.</div>
+    <div><b>221 px tall, 92 px wide</b>Fader and meters side by side. Six channels plus master take 668 px — under two thirds of the preview width.</div>
+    <div><b>Muted strip</b>Both meters roll to the floor and the peak line says <i>muted</i> instead of numbers, so "silent because muted" is distinguishable from "silent because nothing is playing".</div>
+  </div>
+
+  <h2 class="sec">B · Rows in a tall rail</h2>
+  <p class="sectag">330 px wide · the approved row, reflowed: name on top, meter and volume underneath</p>
+  <div class="frame" style="display:flex">
+    <div class="rail">
+      <div class="dockhead"><span class="kicker">Audio</span><span class="chip acc">−14.0 LUFS</span></div>
+      <div class="vrow on">
+        <div class="vtop"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></svg><span class="nm">Desktop Audio</span><span class="trs"><span class="tr on">1</span><span class="tr on">2</span><span class="tr">3</span></span></div>
+        <div class="vkeys"><span class="k m">M</span></div>
+        <div class="vspread">
+          <div class="hmeter"><div class="scale" style="clip-path:inset(0 44% 0 0)"></div><div class="hold" style="left:66%"></div><div class="clip"></div></div>
+          <div class="vol"><div class="rail2"><div class="done" style="width:44%"></div><div class="knob" style="left:calc(44% - 4px)"></div></div></div>
+          <div class="vdb">−8.2</div>
+        </div>
+      </div>
+      <div class="vrow">
+        <div class="vtop"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg><span class="nm">Microphone</span><span class="trs"><span class="tr on">1</span><span class="tr">2</span><span class="tr">3</span></span></div>
+        <div class="vkeys"><span class="k mon on">◉</span></div>
+        <div class="vspread">
+          <div class="hmeter"><div class="scale" style="clip-path:inset(0 66% 0 0)"></div><div class="hold" style="left:74%"></div><div class="clip"></div></div>
+          <div class="vol"><div class="rail2"><div class="done" style="width:66%"></div><div class="knob" style="left:calc(66% - 4px)"></div></div></div>
+          <div class="vdb">−12.4</div>
+        </div>
+      </div>
+      <div class="vrow">
+        <div class="vtop"><svg class="ic" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 012-2h3l1.8 2h7.2a2 2 0 012 2v7a2 2 0 01-2 2H5.5a2 2 0 01-2-2z"/></svg><span class="nm">Game capture</span><span class="trs"><span class="tr on">1</span><span class="tr on">2</span><span class="tr on">3</span></span></div>
+        <div class="vkeys"><span class="k m on">M</span></div>
+        <div class="vspread">
+          <div class="hmeter clipped"><div class="scale" style="clip-path:inset(0 26% 0 0)"></div><div class="hold" style="left:8%"></div><div class="clip"></div></div>
+          <div class="vol"><div class="rail2"><div class="done" style="width:26%"></div><div class="knob" style="left:calc(26% - 4px)"></div></div></div>
+          <div class="vdb" style="color:var(--warn)">−6.0</div>
+        </div>
+      </div>
+      <div class="vrow mute">
+        <div class="vtop"><svg class="ic" viewBox="0 0 24 24"><path d="M4 5.5h16v10H9l-5 4z"/></svg><span class="nm">Chat</span><span class="trs"><span class="tr">1</span><span class="tr on">2</span><span class="tr">3</span></span></div>
+        <div class="vkeys"><span class="k m on">M</span></div>
+        <div class="vspread">
+          <div class="hmeter"><div class="scale" style="clip-path:inset(0 100% 0 0)"></div><div class="clip"></div></div>
+          <div class="vol"><div class="rail2"><div class="done" style="width:78%"></div><div class="knob" style="left:calc(78% - 4px)"></div></div></div>
+          <div class="vdb">−18.6</div>
+        </div>
+      </div>
+      <div class="vrow">
+        <div class="vtop"><svg class="ic" viewBox="0 0 24 24"><path d="M8 10a4 4 0 018 0c0 4 1.5 5 1.5 5h-11S8 14 8 10z"/><path d="M10.5 18.5a1.8 1.8 0 003 0"/></svg><span class="nm">Alerts</span><span class="trs"><span class="tr on">1</span><span class="tr on">2</span><span class="tr">3</span></span></div>
+        <div class="vkeys"><span class="k">S</span></div>
+        <div class="vspread">
+          <div class="hmeter"><div class="scale" style="clip-path:inset(0 52% 0 0)"></div><div class="hold" style="left:61%"></div><div class="clip"></div></div>
+          <div class="vol"><div class="rail2"><div class="done" style="width:52%"></div><div class="knob" style="left:calc(52% - 4px)"></div></div></div>
+          <div class="vdb">−11.0</div>
+        </div>
+      </div>
+      <div class="vrow">
+        <div class="vtop"><svg class="ic" viewBox="0 0 24 24"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg><span class="nm">Music</span><span class="trs"><span class="tr">1</span><span class="tr">2</span><span class="tr on">3</span></span></div>
+        <div class="vkeys"><span class="k m">M</span></div>
+        <div class="vspread">
+          <div class="hmeter"><div class="scale" style="clip-path:inset(0 72% 0 0)"></div><div class="hold" style="left:79%"></div><div class="clip"></div></div>
+          <div class="vol"><div class="rail2"><div class="done" style="width:72%"></div><div class="knob" style="left:calc(72% - 4px)"></div></div></div>
+          <div class="vdb">−21.0</div>
+        </div>
+      </div>
+    </div>
+    <div style="flex:1;padding:18px;display:grid;place-items:center">
+      <div style="text-align:center;color:#5f6a7a;font-size:11.5px;line-height:1.6;max-width:250px">
+        A tall rail buys width, not height.<br>Rows grow to two lines and keep the meter full length —
+        the same component with a <code>stacked</code> flag.
+      </div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>When to use A</b>Bottom dock under a wide preview, or a dedicated mixer window. Strips win when you compare six channels at a glance while mixing with both hands.</div>
+    <div><b>When to use B</b>A right-hand rail, where 330 px is all you get. Two-line rows keep a long meter, which beats a squeezed strip.</div>
+    <div><b>Shared</b>Both run the same ballistics: instant attack, 24 dB/s release, 1.5 s hold, 20 ms volume ramp, 250 ms mute fade.</div>
+  </div>
+</div>
+</body>
+</html>

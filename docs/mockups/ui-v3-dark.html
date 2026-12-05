@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — v3</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    /* darker, less grey: near-black with a blue cast, not slate */
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d; --raise2:#161a26;
+    --line:#1b2133; --line-soft:#141926;
+    --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.15);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+    --r-sm:6px; --r:9px; --r-lg:14px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1180px;margin:0 auto;padding:26px 20px 70px}
+  h1{font-size:19px;font-weight:600;margin:0 0 6px;letter-spacing:-.01em}
+  .lede{color:#7c8698;font-size:12.5px;line-height:1.65;max-width:920px;margin:0 0 22px}
+  h2.sec{font-size:13px;font-weight:600;margin:30px 0 3px}
+  .sectag{font-size:11.5px;color:#69737f;margin:0 0 10px}
+  .kicker{font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .notes{margin-top:9px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:18px;font-size:11.5px;line-height:1.6;color:#8b95a4}
+  .notes b{display:block;color:#dbe2ee;font-weight:600;margin-bottom:2px}
+  .frame{border:1px solid var(--line);border-radius:var(--r-lg);overflow:hidden;background:var(--bg);
+         box-shadow:0 30px 60px -40px #000}
+  .grow{flex:1}
+  .chip{font:600 10px var(--mono);letter-spacing:.06em;padding:4px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+  .chip.live{color:#fff;background:var(--live);border-color:transparent;box-shadow:0 0 16px -2px rgba(255,77,109,.7)}
+  .chip.soft{background:var(--raise);border-color:transparent}
+  .chip.acc{color:var(--accent);border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .btn{height:28px;padding:0 11px;border-radius:var(--r-sm);font-size:12px;display:inline-flex;align-items:center;gap:7px;
+       background:var(--raise);border:1px solid var(--line);color:var(--text)}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650;
+           box-shadow:0 6px 18px -8px rgba(95,139,255,.9)}
+  .btn.ghost{background:transparent}
+  .btn.ico{width:28px;padding:0;justify-content:center;color:var(--muted)}
+  .btn:hover{border-color:#2a3450;color:#fff}
+
+  /* ---------- icon system ---------- */
+  .i{width:14px;height:14px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;
+     stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px}
+  .i.lg{width:18px;height:18px}
+  .i.acc{color:var(--accent)}
+  .i.on{color:var(--accent2);filter:drop-shadow(0 0 5px rgba(34,211,238,.5))}
+
+  /* ---------- app bar ---------- */
+  .appbar{display:flex;align-items:center;gap:8px;height:44px;padding:0 12px;background:var(--shell);
+          border-bottom:1px solid var(--line)}
+  .wordmark{font-weight:700;letter-spacing:.2em;font-size:10px;color:var(--muted)}
+  .ctx{display:flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;background:var(--raise);
+       border:1px solid var(--line);font-size:11.5px;color:var(--muted)}
+  .ctx b{color:var(--text);font-weight:600}
+  .cmdk{display:flex;align-items:center;gap:8px;width:258px;height:29px;padding:0 9px;border-radius:var(--r-sm);
+        background:#05070d;border:1px solid var(--line);color:var(--faint);font-size:11.5px;white-space:nowrap;overflow:hidden}
+  .cmdk kbd{margin-left:auto;font:10px var(--mono);border:1px solid var(--line);border-radius:4px;padding:2px 5px}
+
+  /* ---------- studio ---------- */
+  .studio{display:grid;grid-template-columns:196px 250px minmax(0,1fr) 206px;grid-template-rows:auto auto;gap:1px;background:var(--line);min-width:0}
+  .dock{background:var(--panel);min-width:0;overflow:hidden}
+  .dockh{display:flex;align-items:center;gap:7px;height:30px;padding:0 10px;border-bottom:1px solid var(--line)}
+  .dockh .kicker{flex:1}
+  .tiles{padding:8px;display:grid;grid-template-columns:1fr 1fr;gap:7px}
+  .tile{border-radius:var(--r);border:1px solid var(--line);background:var(--raise);overflow:hidden;position:relative}
+  .tile .thumb{height:42px;background:
+      radial-gradient(70% 90% at 30% 20%,rgba(95,139,255,.20),transparent 60%),
+      linear-gradient(135deg,#101728,#16203a 60%,#0b0f18)}
+  .tile .nm{font-size:11px;padding:5px 7px}
+  .tile.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 10px 24px -16px rgba(95,139,255,.9)}
+  .tile .dot{position:absolute;right:5px;top:5px;width:6px;height:6px;border-radius:999px;background:var(--live);
+             box-shadow:0 0 8px var(--live)}
+  .tile.add{display:grid;place-items:center;min-height:62px;color:var(--faint)}
+  .trans{margin:0 8px 8px;padding:8px;border-radius:var(--r);background:var(--raise);border:1px solid var(--line)}
+  .trans .l{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted)}
+  .trans .l + .l{margin-top:6px}
+  .rows{padding:4px}
+  .row{display:grid;grid-template-columns:16px 1fr auto auto;align-items:center;gap:7px;height:26px;padding:0 7px;
+       border-radius:var(--r-sm);font-size:12px;border-left:2px solid transparent}
+  .row:hover{background:var(--raise)}
+  .row.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .row .meta{font:10.5px var(--mono);color:var(--faint)}
+  .row.child{padding-left:22px}
+  .row.dim > *{opacity:.45}
+
+  .prevwrap{padding:9px;display:grid;gap:8px}
+  .duo{display:grid;grid-template-columns:1fr 84px;gap:8px;align-items:start}
+  .scr{aspect-ratio:16/9;border-radius:var(--r);position:relative;overflow:hidden;
+       background:radial-gradient(90% 70% at 30% 20%,#152036 0%,transparent 60%),linear-gradient(160deg,#0a1120,#05070e);
+       box-shadow:inset 0 0 0 1px #000;display:grid;place-items:center}
+  .scr .nm{font-size:19px;font-weight:650;letter-spacing:-.02em;color:#eaf1ff}
+  .scr .tag{position:absolute;left:8px;top:6px;font:9px var(--mono);letter-spacing:.1em;color:#5f6a7a}
+  .scr.pvw{border:1px solid rgba(255,192,77,.55)}
+  .scr.pvw .tag{color:var(--warn)}
+  .wedge{display:grid;gap:6px;align-content:start}
+  .prevbar{display:flex;align-items:center;gap:6px}
+  .seg{display:flex;background:var(--raise);border:1px solid var(--line);border-radius:var(--r-sm);padding:2px}
+  .seg span{font-size:10.5px;padding:3px 9px;border-radius:4px;color:var(--muted)}
+  .seg span.on{background:var(--panel);color:var(--text)}
+
+  .st{padding:8px 9px;display:grid;gap:6px}
+  .stline{display:flex;justify-content:space-between;font-size:10.5px}
+  .stline span:first-child{font:9px var(--mono);letter-spacing:.1em;color:var(--faint)}
+  .stline span:last-child{font:10.5px var(--mono);color:var(--text);font-variant-numeric:tabular-nums}
+  .bar{height:4px;border-radius:2px;background:#05070d;overflow:hidden}
+  .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2))}
+  .spark{display:flex;align-items:flex-end;gap:2px;height:20px}
+  .spark i{flex:1;background:linear-gradient(180deg,var(--accent2),rgba(34,211,238,.25));border-radius:1px}
+
+  /* ---------- mixer: fixed dB scale, uniform thresholds ---------- */
+  .mix{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:1px;background:var(--line);min-width:0}
+  .chan{background:var(--panel);padding:8px;display:grid;gap:6px;min-width:0;overflow:hidden}
+  .chan .nm{font:9px var(--mono);letter-spacing:.09em;color:var(--faint);text-transform:uppercase}
+  .chan .faderrow{display:grid;grid-template-columns:8px 1fr;gap:8px;align-items:stretch;height:56px}
+  .chan .track{width:5px;height:100%;border-radius:2px;background:#05070d;position:relative;box-shadow:inset 0 1px 3px #000}
+  .chan .cap{position:absolute;left:-4px;width:13px;height:8px;border-radius:2px;
+             background:linear-gradient(180deg,#39414f,#1c2230);box-shadow:0 1px 3px #000,inset 0 1px 0 rgba(255,255,255,.22)}
+  /* the meter is two layers: a fixed scale, and a cover that hides the unlit part.
+     Thresholds therefore sit at the same pixels on every channel. */
+  .meter{position:relative;height:100%;width:7px;border-radius:2px;overflow:hidden;background:#05070d}
+  .meter .scale{position:absolute;inset:0;
+      background:linear-gradient(0deg,var(--good) 0 62%,var(--warn) 62% 86%,var(--live) 86% 100%)}
+  .meter .cover{position:absolute;left:0;right:0;top:0;background:#0a0c15}
+  .chan .foot{display:flex;align-items:center;gap:4px}
+  .chan .k{font:600 9px var(--mono);width:17px;height:17px;display:grid;place-items:center;border-radius:3px;
+           background:var(--raise);border:1px solid var(--line);color:var(--muted)}
+  .chan .k.on{background:rgba(34,211,238,.16);border-color:var(--accent2);color:#eafcff}
+  .chan .db{margin-left:auto;font:10px var(--mono);font-variant-numeric:tabular-nums}
+  .chan.master{background:#0d1019}
+  .dbscale{display:none}
+  .meter .tick{position:absolute;left:-3px;right:-3px;height:1px;background:rgba(255,255,255,.22)}
+
+  /* ---------- vertical ---------- */
+  .vstudio{display:grid;grid-template-columns:176px 1fr 280px;gap:1px;background:var(--line)}
+  .vtiles{padding:8px;display:grid;gap:7px}
+  .vtile{border-radius:var(--r);border:1px solid var(--line);background:var(--raise);overflow:hidden}
+  .vtile .thumb{height:74px;background:
+      radial-gradient(70% 90% at 40% 20%,rgba(95,139,255,.22),transparent 60%),
+      linear-gradient(160deg,#101728,#16203a 60%,#0b0f18)}
+  .vtile .nm{font-size:11px;padding:5px 7px}
+  .vtile.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 12px 26px -18px rgba(95,139,255,.9)}
+  .vprev{padding:12px;display:grid;gap:10px;justify-items:center;background:radial-gradient(70% 50% at 50% 0%,#0d1322 0%,transparent 60%)}
+  .vscr{width:236px;aspect-ratio:9/16;border-radius:12px;position:relative;overflow:hidden;
+        background:radial-gradient(80% 60% at 40% 25%,#16223a 0%,transparent 60%),linear-gradient(170deg,#0a1020,#04060c);
+        box-shadow:0 24px 50px -30px #000,inset 0 0 0 1px #1b2133;display:grid;place-items:center}
+  .vscr .tag{position:absolute;left:10px;top:9px;font:9px var(--mono);letter-spacing:.1em;color:#5f6a7a}
+  .vscr .safe{position:absolute;left:8%;right:8%;top:6%;height:7%;border-bottom:1px dashed rgba(255,255,255,.16)}
+  .vscr .nm{font-size:15px;font-weight:650;color:#eaf1ff}
+  .vbar{display:flex;gap:6px;align-items:center}
+  .inspector{padding:10px;display:grid;gap:9px;align-content:start}
+  .field{display:grid;gap:4px}
+  .field .l{font-size:10.5px;color:var(--faint)}
+  .field .f{height:28px;border-radius:var(--r-sm);background:#05070d;border:1px solid var(--line);
+            display:flex;align-items:center;padding:0 9px;font-size:11.5px}
+  .field .f.m{font-family:var(--mono);font-variant-numeric:tabular-nums}
+  .field .f.sel{background:rgba(95,139,255,.14);border-color:rgba(95,139,255,.4)}
+  .field .f.sel span{background:rgba(95,139,255,.36);color:#fff;border-radius:2px;padding:0 1px}
+
+  /* ---------- settings ---------- */
+  .winwrap{padding:20px;background:linear-gradient(180deg,#070912,#04050a)}
+  .window{border-radius:var(--r-lg);overflow:hidden;border:1px solid var(--line);background:var(--panel);
+          box-shadow:0 40px 80px -40px #000,inset 0 1px 0 rgba(255,255,255,.04)}
+  .whead{display:flex;align-items:center;gap:10px;height:54px;padding:0 14px;border-bottom:1px solid var(--line);background:var(--shell)}
+  .whead .t{font-size:13.5px;font-weight:600}
+  .search{margin-left:auto;display:flex;align-items:center;gap:8px;width:240px;height:28px;padding:0 9px;
+          border-radius:var(--r-sm);background:#05070d;border:1px solid var(--line);color:var(--faint);font-size:11.5px}
+  .wbody{display:grid;grid-template-columns:206px 1fr 236px;min-height:430px}
+  .rail{border-right:1px solid var(--line);padding:9px 7px;background:#080a12}
+  .rail .grp{padding:10px 9px 4px;font:9px var(--mono);letter-spacing:.14em;color:#4d5568}
+  .rail .cat{display:flex;align-items:center;gap:8px;height:30px;padding:0 9px;border-radius:var(--r-sm);
+             font-size:12px;color:var(--muted);border-left:2px solid transparent}
+  .rail .cat.on{color:var(--text);background:var(--raise);border-left-color:var(--accent)}
+  .rail .cat .n{margin-left:auto;font:9.5px var(--mono);color:var(--faint)}
+  .pane{padding:14px;display:grid;gap:10px;align-content:start}
+  .card{border:1px solid var(--line);border-radius:var(--r);background:#0c0f18;overflow:hidden}
+  .card > .ch{padding:8px 12px;border-bottom:1px solid var(--line-soft);font:9.5px var(--mono);letter-spacing:.13em;
+              text-transform:uppercase;color:var(--faint);display:flex;gap:7px;align-items:center}
+  .srow{display:grid;grid-template-columns:1fr 260px;gap:14px;align-items:center;padding:9px 12px;
+        border-bottom:1px solid var(--line-soft);min-height:42px}
+  .srow:last-child{border-bottom:0}
+  .srow .lab{font-size:12px}
+  .srow .desc{font-size:10.5px;color:var(--faint);margin-top:2px;line-height:1.45}
+  .ctl{height:28px;border-radius:var(--r-sm);background:#05070d;border:1px solid var(--line);display:flex;
+       align-items:center;padding:0 8px;font-size:11.5px}
+  .ctl.m{font-family:var(--mono);font-variant-numeric:tabular-nums}
+  .ctl .u{margin-left:auto;font:9.5px var(--mono);color:var(--faint)}
+  .toggle{width:34px;height:20px;border-radius:999px;background:#232a3a;position:relative}
+  .toggle.on{background:var(--accent);box-shadow:0 0 12px -2px rgba(95,139,255,.8)}
+  .toggle i{position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:999px;background:#fff}
+  .toggle.on i{left:17px}
+  .seg2{display:flex;background:#05070d;border:1px solid var(--line);border-radius:var(--r-sm);padding:2px}
+  .seg2 span{flex:1;text-align:center;font-size:11px;padding:4px 6px;border-radius:4px;color:var(--muted)}
+  .seg2 span.on{background:var(--raise);color:var(--text)}
+  .rail-sum{background:#080a12;border-left:1px solid var(--line);padding:12px;display:grid;gap:10px;align-content:start}
+  .diffrow{display:flex;gap:8px;font-size:11px;padding:7px 9px;border-radius:var(--r-sm);background:var(--raise);border:1px solid var(--line)}
+  .diffrow i{width:5px;height:5px;border-radius:999px;background:var(--warn);margin-top:5px;flex:none}
+  .diffrow .k{color:var(--faint);font-size:10px;display:block;margin-top:2px}
+  .wfoot{height:54px;display:flex;align-items:center;gap:9px;padding:0 14px;border-top:1px solid var(--line);background:var(--shell)}
+
+  /* ---------- palette: one type scale, aligned columns ---------- */
+  .palette{position:relative;padding:26px;background:rgba(3,4,7,.65)}
+  .pal{width:560px;margin:0 auto;border-radius:12px;overflow:hidden;border:1px solid var(--line);
+       background:#0a0c15;box-shadow:0 40px 80px -30px #000,0 0 0 1px rgba(95,139,255,.08)}
+  .pal .inp{display:flex;align-items:center;gap:10px;height:46px;padding:0 14px;border-bottom:1px solid var(--line);background:#05070d}
+  .pal .inp span{font-size:13.5px;color:var(--text)}
+  .pal .inp .caret{width:1px;height:16px;background:var(--accent);animation:none}
+  .pal .list{padding:6px}
+  .pal .r{display:grid;grid-template-columns:18px 1fr 74px 56px;align-items:center;gap:10px;
+          height:34px;padding:0 10px;border-radius:var(--r-sm);font-size:12.5px;color:var(--text);
+          border-left:2px solid transparent}
+  .pal .r .cat{font:9.5px var(--mono);letter-spacing:.1em;color:var(--faint);text-align:right}
+  .pal .r kbd{font:10px var(--mono);border:1px solid var(--line);border-radius:4px;padding:2px 5px;
+              color:var(--muted);text-align:center}
+  .pal .r kbd:empty{border:0;padding:0}
+  .pal .r.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .pal .r.on .cat{color:var(--accent)}
+  .pal .hint{display:flex;gap:14px;padding:9px 14px;border-top:1px solid var(--line);background:#080a12;
+             font:10.5px var(--mono);color:var(--faint)}
+  .pal .hint b{color:var(--muted);font-weight:400}
+
+  /* ---------- system sheet ---------- */
+  .sheet{display:grid;grid-template-columns:1.1fr 1fr;gap:16px;padding:16px}
+  .panel{border:1px solid var(--line);border-radius:var(--r);background:#0a0c15;overflow:hidden}
+  .panel .ph{padding:8px 12px;border-bottom:1px solid var(--line-soft);font:9.5px var(--mono);letter-spacing:.13em;
+             text-transform:uppercase;color:var(--faint)}
+  .panel .pb{padding:12px;display:grid;gap:10px}
+  .iconrow{display:grid;grid-template-columns:repeat(9,1fr);gap:10px;justify-items:center}
+  .iconcell{display:grid;gap:4px;justify-items:center;font:8.5px var(--mono);color:#5a6478}
+  .iconcell .i{width:20px;height:20px;color:#cfd9ee}
+  .swatchrow{display:flex;gap:6px}
+  .sw2{flex:1;height:34px;border-radius:6px;border:1px solid var(--line);display:grid;place-items:end center;
+       font:8.5px var(--mono);color:#8b95a8;padding-bottom:3px}
+</style>
+</head>
+<body>
+
+<!-- icon sprite -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-rec" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></symbol>
+  <symbol id="i-stream" viewBox="0 0 24 24"><path d="M5 20a10 10 0 0114 0"/><path d="M8.5 16a6 6 0 017 0"/><circle cx="12" cy="10" r="2"/></symbol>
+  <symbol id="i-scenes" viewBox="0 0 24 24"><path d="M12 3l8 4.5-8 4.5-8-4.5z"/><path d="M4 12l8 4.5 8-4.5"/><path d="M4 16.5L12 21l8-4.5"/></symbol>
+  <symbol id="i-sources" viewBox="0 0 24 24"><rect x="3.5" y="4" width="7" height="7" rx="1.5"/><rect x="13.5" y="4" width="7" height="7" rx="1.5"/><rect x="3.5" y="13" width="7" height="7" rx="1.5"/><rect x="13.5" y="13" width="7" height="7" rx="1.5"/></symbol>
+  <symbol id="i-mixer" viewBox="0 0 24 24"><path d="M6 3v6M6 15v6M12 3v10M12 19v2M18 3v3M18 12v9"/><circle cx="6" cy="12" r="2.2"/><circle cx="12" cy="16" r="2.2"/><circle cx="18" cy="9" r="2.2"/></symbol>
+  <symbol id="i-stats" viewBox="0 0 24 24"><path d="M4 19V9M9.5 19V5M15 19v-7M20.5 19v-4"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.4M12 18.6V21M3 12h2.4M18.6 12H21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-chev-d" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-chev-r" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10 6.2A9.8 9.8 0 0112 6c6 0 9.5 6 9.5 6a17 17 0 01-3.1 3.6"/><path d="M6.2 8.4A17 17 0 002.5 12S6 18 12 18a9.6 9.6 0 003.6-.7"/></symbol>
+  <symbol id="i-group" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 012-2h3l1.8 2h7.2a2 2 0 012 2v7a2 2 0 01-2 2H5.5a2 2 0 01-2-2z"/></symbol>
+  <symbol id="i-transition" viewBox="0 0 24 24"><path d="M3.5 8h13M13 4.5L16.5 8 13 11.5"/><path d="M20.5 16h-13M11 12.5L7.5 16l3.5 3.5"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></symbol>
+  <symbol id="i-display" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5.5h16v10H9l-5 4z"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M8 10a4 4 0 018 0c0 4 1.5 5 1.5 5h-11S8 14 8 10z"/><path d="M10.5 18.5a1.8 1.8 0 003 0"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 005.7 0l2.6-2.6a4 4 0 10-5.7-5.7L11 7.4"/><path d="M14 10a4 4 0 00-5.7 0L5.7 12.6a4 4 0 105.7 5.7L13 16.6"/></symbol>
+</defs></svg>
+
+<div class="wrap">
+  <h1>v3 — darker, with life</h1>
+  <p class="lede">
+    Same layout as the second pass. Six concrete fixes: a darker base with an electric secondary, a real icon set
+    instead of placeholder squares, a defined text-selection colour, meters whose thresholds sit at the same
+    pixels on every channel, a palette on one type scale, and accent light reserved for the things that are live.
+  </p>
+
+  <!-- ============ 1 · STUDIO ============ -->
+  <h2 class="sec">1 · Studio</h2>
+  <p class="sectag">Dark base · icon set · dual preview · fixed-scale meters</p>
+  <div class="frame">
+    <div class="appbar">
+      <span class="wordmark">FERROUS</span>
+      <span class="ctx">Collection <b>Streaming</b></span>
+      <span class="ctx">Profile <b>1080p60</b></span>
+      <span class="grow"></span>
+      <div class="cmdk"><svg class="i"><use href="#i-search"/></svg> Commands, scenes, sources<kbd>Ctrl+K</kbd></div>
+      <span class="chip">60.0 fps</span>
+      <span class="chip soft">0 dropped</span>
+      <span class="chip live">● REC 00:14:22</span>
+      <span class="btn ico"><svg class="i"><use href="#i-gear"/></svg></span>
+    </div>
+
+    <div class="studio">
+      <div class="dock">
+        <div class="dockh"><span class="kicker">Scenes</span><span class="btn ico"><svg class="i"><use href="#i-plus"/></svg></span><span class="btn ico"><svg class="i"><use href="#i-search"/></svg></span></div>
+        <div class="tiles">
+          <div class="tile on"><span class="dot"></span><div class="thumb"></div><div class="nm">Gameplay</div></div>
+          <div class="tile"><div class="thumb" style="background:radial-gradient(70% 90% at 30% 20%,rgba(34,211,238,.18),transparent 60%),linear-gradient(135deg,#0d1520,#13202c 60%,#080c12)"></div><div class="nm">Talking head</div></div>
+          <div class="tile"><div class="thumb" style="background:radial-gradient(70% 90% at 30% 20%,rgba(255,192,77,.14),transparent 60%),linear-gradient(135deg,#12141a,#1a1d24 60%,#0a0c10)"></div><div class="nm">Break</div></div>
+          <div class="tile add"><svg class="i lg"><use href="#i-plus"/></svg></div>
+        </div>
+        <div class="trans">
+          <div class="l"><span class="kicker">Transition</span><span>Fade · 450 ms</span></div>
+          <div class="l">
+            <span class="btn ghost" style="height:24px"><svg class="i"><use href="#i-gear"/></svg>Configure</span>
+            <span class="btn pri" style="height:24px"><svg class="i"><use href="#i-transition"/></svg>Transition</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="dock">
+        <div class="dockh"><span class="kicker">Sources</span><span class="btn ico"><svg class="i"><use href="#i-plus"/></svg></span><span class="btn ico"><svg class="i"><use href="#i-sources"/></svg></span><span class="btn ico"><svg class="i"><use href="#i-gear"/></svg></span></div>
+        <div class="rows">
+          <div class="row on"><svg class="i"><use href="#i-chev-d"/></svg><span>Gameplay</span><span class="meta">group</span><svg class="i on"><use href="#i-eye"/></svg></div>
+          <div class="row child"><svg class="i"><use href="#i-display"/></svg><span>Display 1</span><span class="meta">1920×1080</span><svg class="i on"><use href="#i-eye"/></svg></div>
+          <div class="row child"><svg class="i"><use href="#i-mic"/></svg><span>Cam A</span><span class="meta">1280×720</span><svg class="i on"><use href="#i-eye"/></svg></div>
+          <div class="row child"><svg class="i"><use href="#i-bell"/></svg><span>Overlays</span><span class="meta">3</span><svg class="i on"><use href="#i-eye"/></svg></div>
+          <div class="row child dim"><svg class="i"><use href="#i-chat"/></svg><span>Chat</span><span class="meta">hidden</span><svg class="i"><use href="#i-eye-off"/></svg></div>
+          <div class="row"><svg class="i"><use href="#i-mic"/></svg><span>Microphone</span><span class="meta">−12.4 dB</span><svg class="i on"><use href="#i-eye"/></svg></div>
+          <div class="row"><svg class="i"><use href="#i-mixer"/></svg><span>Game audio</span><span class="meta">−6.0 dB</span><svg class="i on"><use href="#i-eye"/></svg></div>
+        </div>
+        <div class="dockh" style="border-top:1px solid var(--line)"><span class="kicker">Filters — Cam A</span><span class="btn ico"><svg class="i"><use href="#i-plus"/></svg></span></div>
+        <div class="rows">
+          <div class="row"><svg class="i"><use href="#i-chev-r"/></svg><span>Color Correction</span><span class="meta">on</span></div>
+          <div class="row dim"><svg class="i"><use href="#i-chev-r"/></svg><span>Chroma Key</span><span class="meta">off</span></div>
+        </div>
+      </div>
+
+      <div class="dock">
+        <div class="dockh"><span class="kicker">Preview</span>
+          <div class="seg" style="margin-left:6px"><span class="on">Studio</span><span>Program</span><span>Vertical</span></div>
+          <span class="grow"></span><span class="chip soft">1080p</span>
+        </div>
+        <div class="prevwrap">
+          <div class="duo">
+            <div class="scr"><span class="tag">PGM</span><span class="nm">Gameplay</span></div>
+            <div class="wedge">
+              <div class="scr pvw" style="aspect-ratio:9/16"><span class="tag">PVW</span></div>
+              <span class="btn pri" style="justify-content:center;font-size:11px"><svg class="i"><use href="#i-transition"/></svg>Fade</span>
+            </div>
+          </div>
+          <div class="prevbar">
+            <span class="chip soft">Safe area</span><span class="chip soft">Grid</span><span class="chip soft">Snapshot</span>
+            <span class="grow"></span><span class="chip">60.0 fps · 14.2 Mbps</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="dock">
+        <div class="dockh"><span class="kicker">Stats</span><span class="btn ico"><svg class="i"><use href="#i-stats"/></svg></span></div>
+        <div class="st">
+          <div class="spark"><i style="height:40%"></i><i style="height:62%"></i><i style="height:55%"></i><i style="height:74%"></i><i style="height:48%"></i><i style="height:66%"></i><i style="height:59%"></i><i style="height:71%"></i><i style="height:52%"></i><i style="height:68%"></i></div>
+          <div class="stline"><span>ENCODE</span><span>0.8 ms</span></div>
+          <div class="stline"><span>COMPOSE</span><span>2.3 ms</span></div>
+          <div class="stline"><span>DROPPED</span><span>0</span></div>
+          <div class="stline"><span>VRAM</span><span>1.4 GB</span></div>
+          <div class="bar"><i style="width:34%"></i></div>
+          <div class="stline"><span>GPU</span><span>34 %</span></div>
+          <div class="bar"><i style="width:12%"></i></div>
+          <div class="stline"><span>CPU</span><span>12 %</span></div>
+          <div class="stline"><span>LUFS</span><span>−14.0</span></div>
+        </div>
+      </div>
+
+      <div class="dock" style="grid-column:1 / span 4">
+        
+        <div class="mix">
+          <div class="chan"><div class="nm">Desktop</div>
+            <div class="faderrow">
+              <div class="track"><div class="cap" style="top:calc(42% - 4px)"></div></div>
+              <div class="meter"><div class="scale"></div><div class="tick" style="bottom:38%"></div><div class="tick" style="bottom:62%"></div><div class="cover" style="height:42%"></div></div>
+            </div>
+            <div class="foot"><span class="k">M</span><span class="k">S</span><span class="db">−8.2</span></div></div>
+          <div class="chan"><div class="nm">Mic</div>
+            <div class="faderrow">
+              <div class="track"><div class="cap" style="top:calc(66% - 4px)"></div></div>
+              <div class="meter"><div class="scale"></div><div class="tick" style="bottom:38%"></div><div class="tick" style="bottom:62%"></div><div class="cover" style="height:66%"></div></div>
+            </div>
+            <div class="foot"><span class="k">M</span><span class="k">S</span><span class="db">−12.4</span></div></div>
+          <div class="chan"><div class="nm">Game</div>
+            <div class="faderrow">
+              <div class="track"><div class="cap" style="top:calc(29% - 4px)"></div></div>
+              <div class="meter"><div class="scale"></div><div class="tick" style="bottom:38%"></div><div class="tick" style="bottom:62%"></div><div class="cover" style="height:29%"></div></div>
+            </div>
+            <div class="foot"><span class="k on">M</span><span class="k">S</span><span class="db">−6.0</span></div></div>
+          <div class="chan"><div class="nm">Chat</div>
+            <div class="faderrow">
+              <div class="track"><div class="cap" style="top:calc(78% - 4px)"></div></div>
+              <div class="meter"><div class="scale"></div><div class="tick" style="bottom:38%"></div><div class="tick" style="bottom:62%"></div><div class="cover" style="height:78%"></div></div>
+            </div>
+            <div class="foot"><span class="k">M</span><span class="k">S</span><span class="db">−18.6</span></div></div>
+          <div class="chan"><div class="nm">Alerts</div>
+            <div class="faderrow">
+              <div class="track"><div class="cap" style="top:calc(56% - 4px)"></div></div>
+              <div class="meter"><div class="scale"></div><div class="tick" style="bottom:38%"></div><div class="tick" style="bottom:62%"></div><div class="cover" style="height:56%"></div></div>
+            </div>
+            <div class="foot"><span class="k">M</span><span class="k">S</span><span class="db">−11.0</span></div></div>
+          <div class="chan master"><div class="nm">Master</div>
+            <div class="faderrow">
+              <div class="track"><div class="cap" style="top:calc(37% - 4px)"></div></div>
+              <div class="meter"><div class="scale"></div><div class="tick" style="bottom:38%"></div><div class="tick" style="bottom:62%"></div><div class="cover" style="height:37%"></div></div>
+            </div>
+            <div class="foot"><span class="chip soft" style="padding:1px 5px">−14 LUFS</span><span class="db">−3.0</span></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="notes" style="margin-top:10px">
+    <div><b>Meter fixed</b>The old version put the green→yellow→red gradient on the <i>fill</i>, so the thresholds scaled with the level and no two channels lined up. Now the scale is painted on the track once and a cover hides the unlit part: −18 dB and −6 dB sit at the same pixel on every channel, with a dB ruler above.</div>
+    <div><b>Darker, with light</b>Base is #04050a with a blue cast rather than slate grey, and the secondary accent is cyan. Accent light is reserved for what is live: the tally, the selected scene, the armed monitor button — everything else is neutral.</div>
+    <div><b>Icons</b>A 1.8 px stroke set at 14/18 px, drawn on a 24 px grid, inheriting colour. Filled glyphs only where meaning needs weight (record, live).</div>
+  </div>
+
+  <!-- ============ 2 · SYSTEM SHEET ============ -->
+  <h2 class="sec">2 · The pieces that were wrong or missing</h2>
+  <p class="sectag">Icon set · selection · colour roles</p>
+  <div class="frame sheet">
+    <div class="panel">
+      <div class="ph">Icon set — 20 glyphs, 24 px grid, 1.8 px stroke</div>
+      <div class="pb">
+        <div class="iconrow">
+          <div class="iconcell"><svg class="i"><use href="#i-rec"/></svg>rec</div>
+          <div class="iconcell"><svg class="i"><use href="#i-stream"/></svg>stream</div>
+          <div class="iconcell"><svg class="i"><use href="#i-scenes"/></svg>scenes</div>
+          <div class="iconcell"><svg class="i"><use href="#i-sources"/></svg>sources</div>
+          <div class="iconcell"><svg class="i"><use href="#i-mixer"/></svg>mixer</div>
+          <div class="iconcell"><svg class="i"><use href="#i-stats"/></svg>stats</div>
+          <div class="iconcell"><svg class="i"><use href="#i-gear"/></svg>setup</div>
+          <div class="iconcell"><svg class="i"><use href="#i-search"/></svg>search</div>
+          <div class="iconcell"><svg class="i"><use href="#i-plus"/></svg>add</div>
+        </div>
+        <div class="iconrow">
+          <div class="iconcell"><svg class="i"><use href="#i-eye"/></svg>visible</div>
+          <div class="iconcell"><svg class="i"><use href="#i-eye-off"/></svg>hidden</div>
+          <div class="iconcell"><svg class="i"><use href="#i-group"/></svg>group</div>
+          <div class="iconcell"><svg class="i"><use href="#i-transition"/></svg>trans</div>
+          <div class="iconcell"><svg class="i"><use href="#i-mic"/></svg>mic</div>
+          <div class="iconcell"><svg class="i"><use href="#i-display"/></svg>display</div>
+          <div class="iconcell"><svg class="i"><use href="#i-chat"/></svg>chat</div>
+          <div class="iconcell"><svg class="i"><use href="#i-bell"/></svg>alert</div>
+          <div class="iconcell"><svg class="i"><use href="#i-link"/></svg>link</div>
+        </div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="ph">Colour roles — one meaning each</div>
+      <div class="pb">
+        <div class="swatchrow">
+          <div class="sw2" style="background:#04050a">bg</div>
+          <div class="sw2" style="background:#0a0c15">panel</div>
+          <div class="sw2" style="background:#10131d">raise</div>
+          <div class="sw2" style="background:#1b2133">line</div>
+        </div>
+        <div class="swatchrow">
+          <div class="sw2" style="background:#5f8bff;color:#04060d">accent · action</div>
+          <div class="sw2" style="background:#22d3ee;color:#02161a">cyan · information</div>
+          <div class="sw2" style="background:#ff4d6d;color:#1a0006">live · on air</div>
+        </div>
+        <div style="font-size:11px;line-height:1.6;color:#8b95a4">
+          Selection = accent bar + 15 % wash. Text selection = 32 % accent wash with white text, so the two never
+          look alike. Cyan means “reports state”, never “click me”.
+        </div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="ph">Text selection — field, row, and long text</div>
+      <div class="pb">
+        <div class="field"><span class="l">Scene name</span>
+          <div class="f sel"><span>Gameplay — main</span></div></div>
+        <div style="font-size:11.5px;line-height:1.7;color:#c3cde0">
+          Renaming rewrites every <span style="background:rgba(95,139,255,.32);color:#fff;border-radius:2px">nested-scene
+          reference</span> that points at this scene, including inside groups.
+        </div>
+        <div style="font-size:11px;color:#6b7691">Rules: selected text keeps the foreground colour and never changes weight;
+          the wash is one accent at 32 % so it reads on every panel; rows use the bar+wash pair instead, so a selected
+          row is never confused with selected text.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 3 · PALETTE ============ -->
+  <h2 class="sec">3 · Command palette</h2>
+  <p class="sectag">One type scale, four aligned columns, a real footer</p>
+  <div class="frame palette">
+    <div class="pal">
+      <div class="inp">
+        <svg class="i lg"><use href="#i-search"/></svg>
+        <span>mic</span><span class="caret"></span>
+      </div>
+      <div class="list">
+        <div class="r on"><svg class="i acc"><use href="#i-sources"/></svg><span>Go to <b>Microphone</b></span><span class="cat">SOURCE</span><kbd></kbd></div>
+        <div class="r"><svg class="i"><use href="#i-sources"/></svg><span>Filters for <b>Microphone</b></span><span class="cat">SOURCE</span><kbd></kbd></div>
+        <div class="r"><svg class="i"><use href="#i-mixer"/></svg><span>Toggle mute — <b>Microphone</b></span><span class="cat">COMMAND</span><kbd>Ctrl+Alt+M</kbd></div>
+        <div class="r"><svg class="i"><use href="#i-gear"/></svg><span>Settings → <b>Audio</b></span><span class="cat">SETTINGS</span><kbd></kbd></div>
+        <div class="r"><svg class="i"><use href="#i-stream"/></svg><span>Restart audio engine</span><span class="cat">COMMAND</span><kbd></kbd></div>
+      </div>
+      <div class="hint">
+        <span><b>↑ ↓</b> move</span><span><b>Enter</b> run</span><span><b>Esc</b> close</span>
+        <span style="margin-left:auto"><b>4</b> results</span>
+      </div>
+    </div>
+  </div>
+  <div class="notes" style="margin-top:10px">
+    <div><b>Scaling fixed</b>Input 13.5, rows 12.5, category 9.5 mono tracked, shortcut 10 mono — one scale, and four fixed columns (icon 18, label 1fr, category 74, key 56) so nothing jitters between rows.</div>
+    <div><b>Why it looked wrong</b>The previous rows sized themselves to content, so the category and shortcut columns drifted row to row and the footer read as fine print. Fixed columns and a 34 px row height fix both.</div>
+    <div><b>Colour carries meaning</b>Only the matched match is accent; the rest is neutral. Category labels are faint until the row is selected.</div>
+  </div>
+</div>
+</body>
+</html>

@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — OBS-informed, second pass</title>
+<style>
+  :root {
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#0b0c0e; --shell:#0e1013; --panel:#14161a; --raise:#191c21; --raise2:#1e2229;
+    --line:#23262c; --line-soft:#1b1e23; --text:#eef1f5; --muted:#98a1ad; --faint:#6f7885;
+    --accent:#6c8cff; --accent-soft:rgba(108,140,255,.14);
+    --live:#ff4d5e; --good:#43d17a; --warn:#f0b429;
+    --r-sm:6px; --r:9px; --r-lg:14px;
+  }
+  * { box-sizing:border-box }
+  html,body { margin:0; background:#060708; color:var(--text); font-family:var(--font) }
+  .wrap { max-width:1180px; margin:0 auto; padding:26px 20px 70px }
+  h1 { font-size:19px; font-weight:600; margin:0 0 6px; letter-spacing:-.01em }
+  .lede { color:#7c8695; font-size:12.5px; line-height:1.65; max-width:920px; margin:0 0 22px }
+  h2.sec { font-size:13px; font-weight:600; margin:30px 0 3px }
+  .sectag { font-size:11.5px; color:#69737f; margin:0 0 10px }
+  .kicker { font-size:9.5px; letter-spacing:.13em; text-transform:uppercase; color:var(--faint) }
+  .notes { margin-top:9px; display:grid; grid-template-columns:1fr 1fr 1fr; gap:18px; font-size:11.5px; line-height:1.6; color:#8b95a4 }
+  .notes b { display:block; color:#dbe2ee; font-weight:600; margin-bottom:2px }
+  .frame { border:1px solid rgba(255,255,255,.07); border-radius:var(--r-lg); overflow:hidden; background:var(--bg);
+           box-shadow:0 30px 60px -40px #000 }
+  .grow { flex:1 }
+  .chip { font:600 10px var(--mono); letter-spacing:.06em; padding:4px 8px; border-radius:999px; border:1px solid var(--line); color:var(--muted) }
+  .chip.live { color:#fff; background:var(--live); border-color:transparent }
+  .chip.soft { background:var(--raise); border-color:transparent }
+  .chip.acc { color:var(--accent); border-color:rgba(108,140,255,.45); background:var(--accent-soft) }
+  .btn { height:28px; padding:0 11px; border-radius:var(--r-sm); font-size:12px; display:inline-flex; align-items:center; gap:6px;
+         background:var(--raise); border:1px solid var(--line); color:var(--text) }
+  .btn.pri { background:var(--accent); border-color:transparent; color:#08101f; font-weight:650 }
+  .btn.ghost { background:transparent }
+  .btn.ico { width:28px; padding:0; justify-content:center; color:var(--muted) }
+  .btn:disabled, .dis { opacity:.4 }
+  .dock { background:var(--panel) }
+  .dockh { display:flex; align-items:center; gap:7px; height:30px; padding:0 10px; border-bottom:1px solid var(--line) }
+  .dockh .kicker { flex:1 }
+  .rows { padding:4px }
+  .row { display:grid; grid-template-columns:14px 1fr auto; align-items:center; gap:7px; height:26px; padding:0 7px;
+         border-radius:var(--r-sm); font-size:12px; border-left:2px solid transparent }
+  .row:hover { background:var(--raise) }
+  .row.on { background:var(--accent-soft); border-left-color:var(--accent) }
+  .row .eye { color:var(--faint); font-size:11px }
+  .row .meta { font:10.5px var(--mono); color:var(--faint) }
+  .row.child { padding-left:22px }
+  .row.dim > * { opacity:.45 }
+  .row .grp { color:var(--faint); font-size:10px }
+
+  /* ============ app bar (replaces the menu bar) ============ */
+  .appbar { display:flex; align-items:center; gap:8px; height:44px; padding:0 12px; background:var(--shell);
+            border-bottom:1px solid var(--line) }
+  .wordmark { font-weight:700; letter-spacing:.2em; font-size:10px; color:var(--muted) }
+  .ctx { display:flex; align-items:center; gap:6px; padding:4px 9px; border-radius:999px; background:var(--raise);
+         border:1px solid var(--line); font-size:11.5px; color:var(--muted) }
+  .ctx b { color:var(--text); font-weight:600 }
+  .cmdk { display:flex; align-items:center; gap:8px; width:210px; height:28px; padding:0 9px; border-radius:var(--r-sm);
+          background:#0c0e11; border:1px solid var(--line); color:var(--faint); font-size:11.5px }
+  .cmdk kbd { margin-left:auto; font:9.5px var(--mono); border:1px solid var(--line); border-radius:3px; padding:1px 4px }
+
+  /* ============ studio ============ */
+  .studio { display:grid; grid-template-columns:200px 256px 1fr 216px; grid-template-rows:auto auto; gap:1px; background:var(--line) }
+  .tiles { padding:8px; display:grid; grid-template-columns:1fr 1fr; gap:7px }
+  .tile { border-radius:var(--r); border:1px solid var(--line); background:var(--raise); overflow:hidden; position:relative }
+  .tile .thumb { height:42px; background:linear-gradient(135deg,#1b2431,#27313f 60%,#161b22) }
+  .tile .nm { font-size:11px; padding:5px 7px }
+  .tile.on { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent) }
+  .tile .dot { position:absolute; right:5px; top:5px; width:6px; height:6px; border-radius:999px; background:var(--live); box-shadow:0 0 8px var(--live) }
+  .tile.add { display:grid; place-items:center; min-height:62px; color:var(--faint); font-size:15px }
+  .trans { margin:0 8px 8px; padding:8px; border-radius:var(--r); background:var(--raise); border:1px solid var(--line) }
+  .trans .l { display:flex; justify-content:space-between; align-items:center; font-size:11.5px; color:var(--muted) }
+  .trans .l + .l { margin-top:6px }
+
+  /* dual preview */
+  .prevwrap { padding:9px; display:grid; gap:8px }
+  .duo { display:grid; grid-template-columns:1fr 84px; gap:8px; align-items:start }
+  .scr { aspect-ratio:16/9; border-radius:var(--r); position:relative; overflow:hidden;
+         background:radial-gradient(90% 70% at 30% 20%,#1d2735 0%,transparent 60%),linear-gradient(160deg,#121821,#0b0f15);
+         box-shadow:inset 0 0 0 1px #000; display:grid; place-items:center }
+  .scr .nm { font-size:19px; font-weight:650; letter-spacing:-.02em; color:#e9eef6 }
+  .scr .tag { position:absolute; left:8px; top:6px; font:9px var(--mono); letter-spacing:.1em; color:#5f6a7a }
+  .scr.pvw { border:1px solid var(--warn) }
+  .scr.pvw .nm { font-size:11px; color:#c9b98f }
+  .scr.pvw .tag { color:var(--warn) }
+  .wedge { display:grid; gap:6px; align-content:start }
+  .prevbar { display:flex; align-items:center; gap:6px }
+  .seg { display:flex; background:var(--raise); border:1px solid var(--line); border-radius:var(--r-sm); padding:2px }
+  .seg span { font-size:10.5px; padding:3px 9px; border-radius:4px; color:var(--muted) }
+  .seg span.on { background:var(--panel); color:var(--text) }
+
+  /* stats */
+  .st { padding:8px 9px; display:grid; gap:6px }
+  .stline { display:flex; justify-content:space-between; font-size:10.5px }
+  .stline span:first-child { font:9px var(--mono); letter-spacing:.1em; color:var(--faint) }
+  .stline span:last-child { font:10.5px var(--mono); color:var(--text); font-variant-numeric:tabular-nums }
+  .bar { height:4px; border-radius:2px; background:#0a0c0f; overflow:hidden }
+  .bar i { display:block; height:100%; background:linear-gradient(90deg,var(--accent),#9db4ff) }
+  .spark { display:flex; align-items:flex-end; gap:2px; height:20px }
+  .spark i { flex:1; background:var(--accent); opacity:.7; border-radius:1px }
+
+  /* mixer with faders */
+  .mix { display:grid; grid-template-columns:repeat(6,1fr); gap:1px; background:var(--line) }
+  .chan { background:var(--panel); padding:8px; display:grid; gap:6px; justify-items:stretch }
+  .chan .nm { font:9px var(--mono); letter-spacing:.09em; color:var(--faint); text-transform:uppercase }
+  .chan .faderrow { display:grid; grid-template-columns:8px 1fr; gap:7px; align-items:center }
+  .chan .track { width:5px; height:44px; border-radius:2px; background:#0a0c0f; position:relative; box-shadow:inset 0 1px 3px #000 }
+  .chan .cap { position:absolute; left:-4px; width:13px; height:8px; border-radius:2px;
+               background:linear-gradient(180deg,#3b4149,#23272d); box-shadow:0 1px 3px #000, inset 0 1px 0 rgba(255,255,255,.2) }
+  .chan .meter { height:40px; width:6px; border-radius:2px; background:#0a0c0f; overflow:hidden; display:flex; align-items:flex-end }
+  .chan .meter i { width:100%; background:linear-gradient(0deg,var(--good) 0 60%,var(--warn) 60% 85%,var(--live) 85%) }
+  .chan .foot { display:flex; align-items:center; gap:4px }
+  .chan .k { font:600 9px var(--mono); width:17px; height:17px; display:grid; place-items:center; border-radius:3px;
+             background:var(--raise); border:1px solid var(--line); color:var(--muted) }
+  .chan .k.on { background:var(--accent-soft); border-color:var(--accent); color:var(--text) }
+  .chan .db { margin-left:auto; font:10px var(--mono); font-variant-numeric:tabular-nums }
+  .chan.master { background:#111418 }
+
+  /* ============ vertical workspace ============ */
+  .vstudio { display:grid; grid-template-columns:176px 1fr 280px; gap:1px; background:var(--line) }
+  .vtiles { padding:8px; display:grid; gap:7px }
+  .vtile { border-radius:var(--r); border:1px solid var(--line); background:var(--raise); overflow:hidden }
+  .vtile .thumb { height:74px; background:linear-gradient(160deg,#1b2431,#27313f 60%,#161b22) }
+  .vtile .nm { font-size:11px; padding:5px 7px }
+  .vtile.on { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent) }
+  .vprev { padding:12px; display:grid; gap:10px; justify-items:center; background:
+           radial-gradient(70% 50% at 50% 0%,#151a22 0%,transparent 60%) }
+  .vscr { width:236px; aspect-ratio:9/16; border-radius:12px; position:relative; overflow:hidden;
+          background:radial-gradient(80% 60% at 40% 25%,#212c3a 0%,transparent 60%),linear-gradient(170deg,#111721,#090c10);
+          box-shadow:0 24px 50px -30px #000, inset 0 0 0 1px #23272c; display:grid; place-items:center }
+  .vscr .tag { position:absolute; left:10px; top:9px; font:9px var(--mono); letter-spacing:.1em; color:#5f6a7a }
+  .vscr .safe { position:absolute; left:8%; right:8%; top:6%; height:7%; border-bottom:1px dashed rgba(255,255,255,.14) }
+  .vscr .nm { font-size:15px; font-weight:650; color:#e9eef6 }
+  .vbar { display:flex; gap:6px; align-items:center }
+  .inspector { padding:10px; display:grid; gap:9px; align-content:start }
+  .field { display:grid; gap:4px }
+  .field .l { font-size:10.5px; color:var(--faint) }
+  .field .f { height:28px; border-radius:var(--r-sm); background:#0d0f12; border:1px solid var(--line);
+              display:flex; align-items:center; padding:0 9px; font-size:11.5px }
+  .field .f.m { font-family:var(--mono); font-variant-numeric:tabular-nums }
+
+  /* ============ settings v2 ============ */
+  .winwrap { padding:20px; background:linear-gradient(180deg,#0a0b0e,#07080a) }
+  .window { border-radius:var(--r-lg); overflow:hidden; border:1px solid var(--line); background:var(--panel);
+            box-shadow:0 40px 80px -40px #000, inset 0 1px 0 rgba(255,255,255,.05) }
+  .whead { display:flex; align-items:center; gap:10px; height:54px; padding:0 14px; border-bottom:1px solid var(--line);
+           background:linear-gradient(180deg,#171a1f,#14161a) }
+  .whead .t { font-size:13.5px; font-weight:600 }
+  .search { margin-left:auto; display:flex; align-items:center; gap:8px; width:240px; height:28px; padding:0 9px;
+            border-radius:var(--r-sm); background:#0d0f12; border:1px solid var(--line); color:var(--faint); font-size:11.5px }
+  .wbody { display:grid; grid-template-columns:206px 1fr 232px; min-height:430px }
+  .rail { border-right:1px solid var(--line); padding:9px 7px; background:#111317 }
+  .rail .grp { padding:10px 9px 4px; font:9px var(--mono); letter-spacing:.14em; color:#4d5560 }
+  .rail .cat { display:flex; align-items:center; gap:8px; height:30px; padding:0 9px; border-radius:var(--r-sm);
+               font-size:12px; color:var(--muted); border-left:2px solid transparent }
+  .rail .cat.on { color:var(--text); background:var(--raise); border-left-color:var(--accent) }
+  .rail .cat .n { margin-left:auto; font:9.5px var(--mono); color:var(--faint) }
+  .pane { padding:14px; display:grid; gap:10px; align-content:start }
+  .card { border:1px solid var(--line); border-radius:var(--r); background:#15181d; overflow:hidden }
+  .card > .ch { padding:8px 12px; border-bottom:1px solid var(--line-soft); font:9.5px var(--mono); letter-spacing:.13em;
+                text-transform:uppercase; color:var(--faint); display:flex; gap:7px; align-items:center }
+  .srow { display:grid; grid-template-columns:1fr 260px; gap:14px; align-items:center; padding:9px 12px;
+          border-bottom:1px solid var(--line-soft); min-height:42px }
+  .srow:last-child { border-bottom:0 }
+  .srow .lab { font-size:12px }
+  .srow .desc { font-size:10.5px; color:var(--faint); margin-top:2px; line-height:1.45 }
+  .ctl { height:28px; border-radius:var(--r-sm); background:#0d0f12; border:1px solid var(--line); display:flex;
+         align-items:center; padding:0 8px; font-size:11.5px }
+  .ctl.m { font-family:var(--mono); font-variant-numeric:tabular-nums }
+  .ctl .u { margin-left:auto; font:9.5px var(--mono); color:var(--faint) }
+  .toggle { width:34px; height:20px; border-radius:999px; background:#2a2f37; position:relative }
+  .toggle.on { background:var(--accent) }
+  .toggle i { position:absolute; top:3px; left:3px; width:14px; height:14px; border-radius:999px; background:#fff }
+  .toggle.on i { left:17px }
+  .seg2 { display:flex; background:#0d0f12; border:1px solid var(--line); border-radius:var(--r-sm); padding:2px }
+  .seg2 span { flex:1; text-align:center; font-size:11px; padding:4px 6px; border-radius:4px; color:var(--muted) }
+  .seg2 span.on { background:var(--raise); color:var(--text) }
+  .rail-sum { background:#111317; border-left:1px solid var(--line); padding:12px; display:grid; gap:10px; align-content:start }
+  .diffrow { display:flex; gap:8px; font-size:11px; padding:7px 9px; border-radius:var(--r-sm); background:var(--raise);
+             border:1px solid var(--line) }
+  .diffrow i { width:5px; height:5px; border-radius:999px; background:var(--warn); margin-top:5px; flex:none }
+  .diffrow .k { color:var(--faint); font-size:10px; display:block; margin-top:2px }
+  .wfoot { height:54px; display:flex; align-items:center; gap:9px; padding:0 14px; border-top:1px solid var(--line); background:#12141a }
+
+  /* palette */
+  .palette { position:relative; padding:26px; background:rgba(5,6,8,.6) }
+  .pal { width:520px; margin:0 auto; border-radius:12px; overflow:hidden; border:1px solid var(--line);
+         background:#12141a; box-shadow:0 40px 80px -30px #000 }
+  .pal input { width:100%; height:44px; background:#0d0f12; border:0; border-bottom:1px solid var(--line);
+               color:var(--text); font-size:13px; padding:0 14px; outline:none }
+  .pal .r { display:flex; align-items:center; gap:9px; padding:9px 14px; font-size:12px; border-left:2px solid transparent }
+  .pal .r.on { background:var(--accent-soft); border-left-color:var(--accent) }
+  .pal .r .cat { font:9px var(--mono); letter-spacing:.1em; color:var(--faint); margin-left:auto }
+  .pal .r kbd { font:9.5px var(--mono); border:1px solid var(--line); border-radius:3px; padding:1px 4px; color:var(--faint) }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>OBS-informed · second pass</h1>
+  <p class="lede">
+    Same information architecture, three things fixed: the menu bar becomes an app bar plus a command palette,
+    the preview becomes a real program/preview pair with the transition between them, and settings shows what it
+    is about to change. Plus the vertical workspace as a first-class layout.
+  </p>
+
+  <!-- ============ 1 · STUDIO ============ -->
+  <h2 class="sec">1 · Studio</h2>
+  <p class="sectag">App bar · scenes · sources · program/preview · stats · mixer</p>
+  <div class="frame">
+    <div class="appbar">
+      <span class="wordmark">FERROUS</span>
+      <span class="ctx">Collection <b>Streaming</b></span>
+      <span class="ctx">Profile <b>1080p60</b></span>
+      <span class="grow"></span>
+      <div class="cmdk">⌕ Commands, scenes, sources<kbd>Ctrl+K</kbd></div>
+      <span class="chip">60.0 fps</span>
+      <span class="chip soft">0 dropped</span>
+      <span class="chip live">● REC 00:14:22</span>
+      <span class="btn ico">⋯</span>
+    </div>
+
+    <div class="studio">
+      <div class="dock">
+        <div class="dockh"><span class="kicker">Scenes</span><span class="btn ico">+</span><span class="btn ico">⌕</span></div>
+        <div class="tiles">
+          <div class="tile on"><span class="dot"></span><div class="thumb"></div><div class="nm">Gameplay</div></div>
+          <div class="tile"><div class="thumb" style="background:linear-gradient(135deg,#1e1b2b,#2b2338)"></div><div class="nm">Talking head</div></div>
+          <div class="tile"><div class="thumb" style="background:linear-gradient(135deg,#141a1f,#1c2429)"></div><div class="nm">Break</div></div>
+          <div class="tile add">+</div>
+        </div>
+        <div class="trans">
+          <div class="l"><span class="kicker">Transition</span><span>Fade · 450 ms</span></div>
+          <div class="l"><span class="btn ghost" style="height:24px">Configure</span><span class="btn pri" style="height:24px">Transition</span></div>
+        </div>
+      </div>
+
+      <div class="dock">
+        <div class="dockh"><span class="kicker">Sources</span><span class="btn ico">+</span><span class="btn ico">▤</span><span class="btn ico">⋯</span></div>
+        <div class="rows">
+          <div class="row on"><span class="grp">▾</span><span>Gameplay</span><span class="meta">group</span></div>
+          <div class="row child"><span class="eye">◉</span><span>Display 1</span><span class="meta">1920×1080</span></div>
+          <div class="row child"><span class="eye">◉</span><span>Cam A</span><span class="meta">1280×720</span></div>
+          <div class="row child"><span class="eye">◉</span><span>Overlays</span><span class="meta">3</span></div>
+          <div class="row child dim"><span class="eye">◌</span><span>Chat</span><span class="meta">hidden</span></div>
+          <div class="row"><span class="eye">◉</span><span>Microphone</span><span class="meta">−12.4 dB</span></div>
+          <div class="row"><span class="eye">◉</span><span>Game audio</span><span class="meta">−6.0 dB</span></div>
+        </div>
+        <div class="dockh" style="border-top:1px solid var(--line)"><span class="kicker">Filters — Cam A</span><span class="btn ico">+</span></div>
+        <div class="rows">
+          <div class="row"><span class="grp">▸</span><span>Color Correction</span><span class="meta">on</span></div>
+          <div class="row dim"><span class="grp">▸</span><span>Chroma Key</span><span class="meta">off</span></div>
+        </div>
+      </div>
+
+      <div class="dock">
+        <div class="dockh"><span class="kicker">Preview</span>
+          <div class="seg" style="margin-left:6px"><span class="on">Studio</span><span>Program</span><span>Vertical</span></div>
+          <span class="grow"></span><span class="chip soft">1080p</span>
+        </div>
+        <div class="prevwrap">
+          <div class="duo">
+            <div class="scr"><span class="tag">PGM</span><span class="nm">Gameplay</span></div>
+            <div class="wedge">
+              <div class="scr pvw" style="aspect-ratio:9/16"><span class="tag">PVW</span></div>
+              <span class="btn pri" style="justify-content:center;font-size:11px">Fade →</span>
+            </div>
+          </div>
+          <div class="prevbar">
+            <span class="chip soft">Safe area</span><span class="chip soft">Grid</span><span class="chip soft">Snapshot</span>
+            <span class="grow"></span><span class="chip">60.0 fps · 14.2 Mbps</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="dock">
+        <div class="dockh"><span class="kicker">Stats</span><span class="btn ico">⋯</span></div>
+        <div class="st">
+          <div class="spark"><i style="height:40%"></i><i style="height:62%"></i><i style="height:55%"></i><i style="height:74%"></i><i style="height:48%"></i><i style="height:66%"></i><i style="height:59%"></i><i style="height:71%"></i><i style="height:52%"></i><i style="height:68%"></i></div>
+          <div class="stline"><span>ENCODE</span><span>0.8 ms</span></div>
+          <div class="stline"><span>COMPOSE</span><span>2.3 ms</span></div>
+          <div class="stline"><span>DROPPED</span><span>0</span></div>
+          <div class="stline"><span>VRAM</span><span>1.4 GB</span></div>
+          <div class="bar"><i style="width:34%"></i></div>
+          <div class="stline"><span>GPU</span><span>34 %</span></div>
+          <div class="bar"><i style="width:12%"></i></div>
+          <div class="stline"><span>CPU</span><span>12 %</span></div>
+          <div class="stline"><span>LUFS</span><span>−14.0</span></div>
+        </div>
+      </div>
+
+      <div class="dock" style="grid-column:1 / span 4">
+        <div class="mix">
+          <div class="chan"><div class="nm">Desktop</div>
+            <div class="faderrow"><div class="track"><div class="cap" style="top:12px"></div></div><div class="meter"><i style="height:58%"></i></div></div>
+            <div class="foot"><span class="k">M</span><span class="k">S</span><span class="db">−8.2</span></div></div>
+          <div class="chan"><div class="nm">Mic</div>
+            <div class="faderrow"><div class="track"><div class="cap" style="top:22px"></div></div><div class="meter"><i style="height:34%"></i></div></div>
+            <div class="foot"><span class="k">M</span><span class="k">S</span><span class="db">−12.4</span></div></div>
+          <div class="chan"><div class="nm">Game</div>
+            <div class="faderrow"><div class="track"><div class="cap" style="top:8px"></div></div><div class="meter"><i style="height:71%"></i></div></div>
+            <div class="foot"><span class="k on">M</span><span class="k">S</span><span class="db">−6.0</span></div></div>
+          <div class="chan"><div class="nm">Chat</div>
+            <div class="faderrow"><div class="track"><div class="cap" style="top:30px"></div></div><div class="meter"><i style="height:22%"></i></div></div>
+            <div class="foot"><span class="k">M</span><span class="k">S</span><span class="db">−18.6</span></div></div>
+          <div class="chan"><div class="nm">Alerts</div>
+            <div class="faderrow"><div class="track"><div class="cap" style="top:18px"></div></div><div class="meter"><i style="height:44%"></i></div></div>
+            <div class="foot"><span class="k">M</span><span class="k">S</span><span class="db">−11.0</span></div></div>
+          <div class="chan master"><div class="nm">Master</div>
+            <div class="faderrow"><div class="track"><div class="cap" style="top:10px"></div></div><div class="meter"><i style="height:63%"></i></div></div>
+            <div class="foot"><span class="chip soft" style="padding:1px 5px">−14 LUFS</span><span class="db">−3.0</span></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>Menus become commands</b>File/Edit/View/Docks/Tools are gone as a bar. Everything they did is a command with its old shortcut, reachable from <b>Ctrl+K</b> and from the <b>⋯</b> at the right. Scene collection, profile and recording state are visible instead of hidden in a menu.</div>
+    <div><b>Program and preview together</b>Studio mode shows PGM with a 9:16 PVW beside it and the transition between them — the control you press most is where your eyes already are, instead of in a toolbar.</div>
+    <div><b>Faders, not just meters</b>OBS gives you meters and makes you open the mixer window to ride a level. A 44 px fader per channel fits in the same row, so a correction is one drag.</div>
+  </div>
+
+  <!-- ============ 2 · VERTICAL ============ -->
+  <h2 class="sec">2 · Vertical workspace</h2>
+  <p class="sectag">A layout preset, not a different app — portrait tiles, 9:16 program, the same inspector</p>
+  <div class="frame">
+    <div class="appbar">
+      <span class="wordmark">FERROUS</span>
+      <span class="ctx">Layout <b>Vertical · TikTok</b></span>
+      <span class="grow"></span>
+      <span class="chip">1080×1920</span>
+      <span class="chip">60.0 fps</span>
+      <span class="chip live">● LIVE 00:41:07</span>
+      <span class="btn ico">⋯</span>
+    </div>
+    <div class="vstudio">
+      <div class="dock">
+        <div class="dockh"><span class="kicker">Scenes</span><span class="btn ico">+</span></div>
+        <div class="vtiles">
+          <div class="vtile on"><div class="thumb"></div><div class="nm">Vertical gameplay</div></div>
+          <div class="vtile"><div class="thumb" style="background:linear-gradient(160deg,#1e1b2b,#2b2338)"></div><div class="nm">Talking head</div></div>
+          <div class="vtile"><div class="thumb" style="background:linear-gradient(160deg,#141a1f,#1c2429)"></div><div class="nm">BRB</div></div>
+        </div>
+      </div>
+      <div class="dock">
+        <div class="dockh"><span class="kicker">Vertical program</span>
+          <div class="seg" style="margin-left:6px"><span class="on">9:16</span><span>4:5</span><span>1:1</span></div>
+          <span class="grow"></span>
+          <span class="chip soft">Safe areas</span><span class="chip soft">Chat top</span>
+        </div>
+        <div class="vprev">
+          <div class="vscr">
+            <span class="tag">PGM · 1080×1920</span>
+            <span class="safe"></span>
+            <span class="nm">Vertical gameplay</span>
+          </div>
+          <div class="vbar">
+            <span class="btn pri">● Go live</span><span class="btn">Record</span><span class="btn">Replay</span>
+            <span class="grow"></span><span class="chip">00:41:07</span>
+          </div>
+        </div>
+      </div>
+      <div class="dock">
+        <div class="dockh"><span class="kicker">Inspector</span><span class="btn ico">⋯</span></div>
+        <div class="inspector">
+          <div class="field"><span class="l">Canvas</span><div class="f">1080 × 1920 · 9:16</div></div>
+          <div class="field"><span class="l">Platform safe area</span><div class="f m">top 220 · bottom 420</div></div>
+          <div class="field"><span class="l">Layout</span><div class="f">Fill · centre</div></div>
+          <div class="field"><span class="l">Chat overlay</span><div class="f">Right column · 34 %</div></div>
+          <div class="field"><span class="l">Horizontal preview</span><div class="f" style="color:var(--warn)">hidden in this layout</div></div>
+          <div class="field"><span class="l">Encoder</span><div class="f">NVENC · H.265 · 9 Mb/s</div></div>
+          <div class="field"><span class="l">Audio</span><div class="f m">−14.0 LUFS</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>Same shell, different preset</b>Vertical is a saved dock arrangement plus a 9:16 preview target — the horizontal preview is simply closed here, which is what you asked for. Docks stay draggable; you can bring the horizontal preview back in one click.</div>
+    <div><b>Portrait scene tiles</b>The scene strip changes aspect to match the canvas, so a thumbnail actually looks like the thing you will stream.</div>
+    <div><b>Honest about the gap</b>The inspector says the horizontal preview is hidden in this layout instead of leaving you wondering where it went. Safe areas are editable because every platform trims a different amount.</div>
+  </div>
+
+  <!-- ============ 3 · SETTINGS ============ -->
+  <h2 class="sec">3 · Settings</h2>
+  <p class="sectag">OBS categories, plus search, a staged-change list and scope chips</p>
+  <div class="frame winwrap">
+    <div class="window">
+      <div class="whead">
+        <span class="t">Settings</span>
+        <span class="chip soft">Profile · 1080p60</span>
+        <div class="search">⌕ Search settings<kbd style="margin-left:auto;font:9.5px var(--mono);border:1px solid var(--line);border-radius:3px;padding:1px 4px">Ctrl+K</kbd></div>
+      </div>
+      <div class="wbody">
+        <div class="rail">
+          <div class="grp">SETUP</div>
+          <div class="cat">General</div>
+          <div class="cat">Video</div>
+          <div class="cat">Audio</div>
+          <div class="cat">Profiles &amp; presets</div>
+          <div class="grp">OUTPUT</div>
+          <div class="cat on">Output<span class="n">3</span></div>
+          <div class="cat">Stream</div>
+          <div class="cat">Recording</div>
+          <div class="cat">Replay &amp; Link</div>
+          <div class="grp">SYSTEM</div>
+          <div class="cat">Hotkeys</div>
+          <div class="cat">Plugins</div>
+          <div class="cat">Advanced</div>
+        </div>
+        <div class="pane">
+          <div class="card">
+            <div class="ch">Output mode <span class="chip acc">SHARED</span></div>
+            <div class="srow"><div><div class="lab">Mode</div><div class="desc">Simple chooses encoder settings; Advanced exposes every control per output.</div></div>
+              <div class="seg2"><span class="on">Simple</span><span>Advanced</span></div></div>
+          </div>
+          <div class="card">
+            <div class="ch">Encoder <span class="chip acc">REC</span><span class="chip acc">STREAM</span><span class="chip acc">REPLAY</span></div>
+            <div class="srow"><div><div class="lab">Video encoder</div><div class="desc">Same-LUID hardware when available; software is automatic on failure.</div></div>
+              <div class="ctl">NVENC · HEVC (H.265)<span class="u">H/W</span></div></div>
+            <div class="srow"><div><div class="lab">Rate control</div><div class="desc">CQP holds quality, CBR holds a bitrate for a fixed upload budget.</div></div>
+              <div class="seg2"><span class="on">CQP</span><span>CBR</span><span>VBR</span></div></div>
+            <div class="srow"><div><div class="lab">Quality level</div><div class="desc">18–22 is the useful range at 1080p60.</div></div>
+              <div class="ctl m">CQ 20<span class="u">of 51</span></div></div>
+            <div class="srow"><div><div class="lab">Keyframe interval</div><div class="desc">Shorter recovers faster after loss, at a small bandwidth cost.</div></div>
+              <div class="ctl m">2 s<span class="u">seconds</span></div></div>
+          </div>
+          <div class="card">
+            <div class="ch">Recording <span class="chip" style="color:var(--warn);border-color:rgba(240,180,41,.45)">RESTARTS OUTPUT</span></div>
+            <div class="srow"><div><div class="lab">File format</div><div class="desc">MKV survives a crash; MP4 is remuxed when the session ends cleanly.</div></div>
+              <div class="ctl">Matroska (.mkv)<span class="u">remux on stop</span></div></div>
+            <div class="srow"><div><div class="lab">Split every</div><div class="desc">Segments are joined into one file when the session ends. 0 disables splitting.</div></div>
+              <div class="ctl m">30 min<span class="u">0 = off</span></div></div>
+            <div class="srow"><div><div class="lab">Replay buffer</div><div class="desc">Keeps the last N seconds in memory so a clip can be saved after the fact.</div></div>
+              <div class="toggle on"><i></i></div></div>
+            <div class="srow"><div><div class="lab">Buffer length</div><div class="desc">120 s at 1080p60 is about 1.1 GB of RAM.</div></div>
+              <div class="ctl m">120 s<span class="u">≈ 1.1 GB</span></div></div>
+          </div>
+        </div>
+        <div class="rail-sum">
+          <span class="kicker">Staged changes</span>
+          <div class="diffrow"><i></i><div><b>Quality level</b><span class="k">CQ 18 → CQ 20</span></div></div>
+          <div class="diffrow"><i></i><div><b>Keyframe interval</b><span class="k">1 s → 2 s</span></div></div>
+          <div class="diffrow"><i></i><div><b>Replay buffer</b><span class="k">off → on</span></div></div>
+          <div style="font-size:10.5px;color:var(--faint);line-height:1.5">Applying stops and restarts the encoder. Nothing is written until you press Apply.</div>
+          <div class="btn ghost" style="justify-content:center">Revert all</div>
+        </div>
+      </div>
+      <div class="wfoot">
+        <span class="chip soft">3 changes</span>
+        <span style="font-size:10.5px;color:var(--faint)">Toggles elsewhere apply immediately</span>
+        <span class="grow"></span>
+        <div class="btn">Cancel</div><div class="btn pri">Apply</div>
+      </div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>A diff, not a count</b>The right column lists every staged change with its old and new value, so Apply is never a leap of faith. OBS only tells you that you have pending changes.</div>
+    <div><b>Two kinds of setting</b>Immediate toggles (safe at any time) and staged ones (needs Apply). The footer says so, so Cancel cannot silently lose a change you expected to stick.</div>
+    <div><b>One home per control</b>Scope chips replace OBS's Recording/Streaming/Replay tabs, where the same bitrate field appears three times and drifts.</div>
+  </div>
+
+  <!-- ============ 4 · COMMAND PALETTE ============ -->
+  <h2 class="sec">4 · Command palette</h2>
+  <p class="sectag">What the menu bar became — Ctrl+K from anywhere</p>
+  <div class="frame palette">
+    <div class="pal">
+      <input value="mic" readonly>
+      <div class="r on"><span style="color:var(--muted)">▸</span><span>Go to <b>Microphone</b></span><span class="cat">SOURCE</span></div>
+      <div class="r"><span style="color:var(--muted)">▸</span><span>Filters for <b>Microphone</b></span><span class="cat">SOURCE</span></div>
+      <div class="r"><span style="color:var(--muted)">▸</span><span>Toggle mute — <b>Microphone</b></span><span class="cat">COMMAND</span><kbd>Ctrl+Alt+M</kbd></div>
+      <div class="r"><span style="color:var(--muted)">▸</span><span>Settings → <b>Audio</b></span><span class="cat">SETTINGS</span></div>
+      <div class="r"><span style="color:var(--muted)">▸</span><span>Restart audio engine</span><span class="cat">COMMAND</span></div>
+      <div class="r" style="color:var(--faint);border-top:1px solid var(--line)"><span class="cat">↑↓ to move · Enter to run · Esc to close</span></div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>Why it replaces menus</b>OBS has ~90 menu items across six menus. Typing "mic" reaches a source, its filters, a hotkey and a settings page in one keystroke path, and the shortcut is printed next to the command so the old muscle memory is learned rather than lost.</div>
+    <div><b>One search, three kinds</b>Scenes, sources, commands and settings pages are all addressable, which also removes the need for the six menu titles to agree with the panels.</div>
+    <div><b>Nothing removed</b>Every menu item survives as a command with its shortcut; a list of them is in <b>⋯</b> for discoverability, which is what the menu bar was really for.</div>
+  </div>
+</div>
+</body>
+</html>

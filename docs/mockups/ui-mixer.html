@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — mixer</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d; --raise2:#161a26;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.15);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1180px;margin:0 auto;padding:26px 20px 70px}
+  h1{font-size:19px;font-weight:600;margin:0 0 6px;letter-spacing:-.01em}
+  .lede{color:#7c8698;font-size:12.5px;line-height:1.65;max-width:900px;margin:0 0 22px}
+  h2.sec{font-size:13px;font-weight:600;margin:30px 0 3px}
+  .sectag{font-size:11.5px;color:#69737f;margin:0 0 10px}
+  .kicker{font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .notes{margin-top:9px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:18px;font-size:11.5px;line-height:1.6;color:#8b95a4}
+  .notes b{display:block;color:#dbe2ee;font-weight:600;margin-bottom:2px}
+  .frame{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--bg);box-shadow:0 30px 60px -40px #000}
+  .chip{font:600 10px var(--mono);letter-spacing:.05em;padding:3px 7px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+  .chip.acc{color:var(--accent);border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .chip.warn{color:var(--warn);border-color:rgba(255,192,77,.45)}
+  .chip.live{color:#fff;background:var(--live);border-color:transparent}
+  .grow{flex:1}
+
+  /* ---------------- rack ---------------- */
+  .rackhead{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;background:var(--shell);border-bottom:1px solid var(--line)}
+  .rack{display:grid;grid-template-columns:36px repeat(6,90px) minmax(0,1fr);gap:1px;background:var(--line)}
+
+  /* shared dB axis — one column, so every meter lines up by construction */
+  .axis{background:var(--panel);padding:9px 0 8px}.axis .band{position:relative;height:120px;margin-top:26px}
+  .axis span{position:absolute;right:6px;font:8.5px var(--mono);color:#57617a;transform:translateY(-50%)}
+  .axis .tick{position:absolute;left:6px;right:4px;height:1px;background:rgba(255,255,255,.05)}
+  .axis .tick.major{background:rgba(255,255,255,.12)}
+
+  .strip{background:var(--panel);padding:9px 8px 8px;display:grid;gap:6px;justify-items:stretch;align-content:start}
+  .strip.master{background:#0d1019}
+
+  .sname{display:flex;align-items:center;gap:5px;min-width:0}
+  .sname .ic{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:1.8;color:var(--muted);flex:none}
+  .sname .t{font-size:10.5px;font-weight:600;letter-spacing:.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .sname .lock{margin-left:auto;color:var(--warn);font-size:9px}
+
+  .meters{display:grid;grid-template-columns:7px 7px;gap:5px;justify-content:center;height:120px}
+  .mtr{position:relative;background:#05070d;border-radius:2px;overflow:hidden;box-shadow:inset 0 0 0 1px #141c2e}
+  .mtr .scale{position:absolute;inset:0;z-index:0;
+    background:linear-gradient(0deg,var(--good) 0 70%,var(--warn) 70% 90%,var(--live) 90% 100%);
+    box-shadow:0 0 10px -2px rgba(55,224,160,.55)}
+  .mtr .cover{position:absolute;inset:0 0 auto 0;z-index:1;background:repeating-linear-gradient(0deg,#0c1018 0 3px,#0a0d14 3px 6px)}
+  .mtr .hold{position:absolute;left:-1px;right:-1px;height:2px;background:#eaf1ff;opacity:.95;z-index:2;box-shadow:0 0 6px rgba(234,241,255,.7)}
+  .mtr .rms{position:absolute;left:0;right:0;bottom:0;background:rgba(255,255,255,.12);z-index:1}
+  .lbl{display:grid;grid-template-columns:7px 7px;gap:5px;justify-content:center;font:7px var(--mono);color:#4a5468;letter-spacing:0}
+
+  .clip{height:12px;display:grid;place-items:center;border-radius:3px;background:#0b0e18;border:1px solid var(--line);
+        font:700 8px var(--mono);letter-spacing:.1em;color:#3b4152}
+  .clip.on{background:var(--live);border-color:transparent;color:#fff;box-shadow:0 0 12px -1px rgba(255,77,109,.8)}
+
+  /* fader ladder */
+  .faderbox{display:grid;grid-template-columns:14px 1fr;gap:6px;align-items:center}
+  .ladder{position:relative;height:100px;font:7.5px var(--mono);color:#4a5468}
+  .ladder span{position:absolute;right:0;transform:translateY(-50%)}
+  .ladder .unity{position:absolute;left:-2px;right:0;height:1px;background:rgba(95,139,255,.5)}
+  .ftrack{position:relative;height:100px;border-radius:3px;background:#05070d;box-shadow:inset 0 1px 4px #000;width:14px;margin:0 auto}
+  .ftrack .fill{position:absolute;left:3px;right:3px;bottom:3px;background:linear-gradient(0deg,rgba(95,139,255,.35),rgba(95,139,255,.12));border-radius:2px}
+  .cap{position:absolute;left:-5px;width:24px;height:12px;border-radius:3px;
+       background:linear-gradient(180deg,#46505f,#232a37);box-shadow:0 2px 5px rgba(0,0,0,.8),inset 0 1px 0 rgba(255,255,255,.25);
+       border:1px solid #2c3444}
+  .cap::after{content:"";position:absolute;left:3px;right:3px;top:5px;height:1px;background:rgba(255,255,255,.35)}
+
+  .db{display:flex;justify-content:center;align-items:baseline;gap:3px;font:600 11px var(--mono);font-variant-numeric:tabular-nums}
+  .db i{font:8.5px var(--mono);color:var(--faint);font-style:normal}
+  .db.hot{color:var(--warn)}
+
+  .pan{display:grid;grid-template-columns:14px 1fr 14px;align-items:center;gap:3px;font:8px var(--mono);color:#4f5a70}
+  .pan .bar{height:4px;border-radius:2px;background:#05070d;position:relative}
+  .pan .dot{position:absolute;top:-2px;width:8px;height:8px;border-radius:999px;background:#5a6579;border:1px solid #78849c}
+
+  .keys{display:grid;grid-template-columns:repeat(3,1fr);gap:4px}
+  .k{height:20px;border-radius:3px;display:grid;place-items:center;font:700 9px var(--mono);letter-spacing:.06em;
+     background:var(--raise);border:1px solid var(--line);color:var(--muted)}
+  .k.m.on{background:rgba(255,192,77,.18);border-color:var(--warn);color:#ffe6b0}
+  .k.s.on{background:rgba(95,139,255,.2);border-color:var(--accent);color:#dce6ff}
+  .k.mon.on{background:rgba(34,211,238,.18);border-color:var(--accent2);color:#d8fbff}
+  .k:hover{border-color:#2c364d;color:#fff}
+
+  .tracks{display:flex;gap:3px;justify-content:center}
+  .tr{font:700 7.5px var(--mono);width:14px;height:13px;display:grid;place-items:center;border-radius:2px;
+      background:#0b0e18;border:1px solid #1b2133;color:#3f4859}
+  .tr.on{background:rgba(95,139,255,.2);border-color:rgba(95,139,255,.6);color:#cfe0ff}
+
+  /* master extras */
+  .lufs{display:grid;gap:3px;padding:6px;border-radius:6px;background:#0b0e18;border:1px solid var(--line)}
+  .lufs .row{display:flex;justify-content:space-between;font:9px var(--mono);color:var(--faint)}
+  .lufs .row b{font:10px var(--mono);color:var(--text)}
+  .rackfoot{display:flex;align-items:center;gap:18px;padding:7px 12px;background:var(--shell);border-top:1px solid var(--line)}
+  .rackfoot .m{display:flex;align-items:baseline;gap:6px}
+  .rackfoot .m span{font:9px var(--mono);letter-spacing:.1em;color:var(--faint)}
+  .rackfoot .m b{font:600 11.5px var(--mono);color:var(--text);font-variant-numeric:tabular-nums}
+  .rackfoot .m b.warn{color:var(--warn)}
+  .rackfoot .lim{flex:1;max-width:220px;display:grid;gap:4px}
+  .rackfoot .lim .gr{height:5px;border-radius:2px;background:#05070d;overflow:hidden}
+  .rackfoot .lim .gr i{display:block;height:100%;width:34%;background:linear-gradient(90deg,var(--warn),var(--live))}
+  .gr{height:4px;border-radius:2px;background:#05070d;overflow:hidden}
+  .gr i{display:block;height:100%;width:38%;background:linear-gradient(90deg,var(--warn),var(--live))}
+
+  /* ---------------- compact ---------------- */
+  .compact{display:grid;grid-template-columns:repeat(6,minmax(0,1fr)) minmax(0,1.3fr);gap:1px;background:var(--line)}
+  .cstrip{background:var(--panel);padding:7px 8px;display:grid;gap:6px;min-width:0}
+  .cstrip .top{display:flex;align-items:center;gap:5px}
+  .cstrip .nm{font:9px var(--mono);letter-spacing:.08em;color:var(--muted);text-transform:uppercase;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cmeters{display:flex;gap:2px;height:8px;border-radius:2px;overflow:hidden;background:#05070d}
+  .cmeters .m{flex:1;position:relative;background:#05070d}
+  .cmeters .m i{position:absolute;left:0;bottom:0;top:0;background:var(--good)}
+  .cmeters .m i.hot{background:linear-gradient(0deg,var(--good) 0 55%,var(--warn) 55% 80%,var(--live) 80%)}
+  .cstrip .foot{display:flex;align-items:center;gap:4px}
+  .cstrip .k{width:16px;height:16px;font-size:8px}
+  .cstrip .v{margin-left:auto;font:10px var(--mono);font-variant-numeric:tabular-nums}
+  .peaknum{font:9px var(--mono);color:var(--faint);text-align:right}
+
+  /* ---------------- inspector ---------------- */
+  .pop{width:330px;border:1px solid var(--line);border-radius:12px;background:var(--panel);
+       box-shadow:0 40px 70px -30px #000;overflow:hidden}
+  .pop .ph{display:flex;align-items:center;gap:7px;padding:10px 12px;border-bottom:1px solid var(--line);background:var(--shell)}
+  .pop .ph .t{font-size:12.5px;font-weight:600}
+  .pop .pb{padding:12px;display:grid;gap:10px}
+  .frow{display:grid;grid-template-columns:96px 1fr;align-items:center;gap:10px;min-height:28px}
+  .frow .l{font-size:11px;color:var(--muted)}
+  .frow .f{height:26px;border-radius:6px;background:#05070d;border:1px solid var(--line);display:flex;align-items:center;padding:0 8px;font-size:11px}
+  .frow .f.m{font-family:var(--mono);font-variant-numeric:tabular-nums}
+  .frow .f .u{margin-left:auto;font:9px var(--mono);color:var(--faint)}
+  .pop .foot{display:flex;gap:7px;padding:10px 12px;border-top:1px solid var(--line);background:var(--shell)}
+  .btn{height:26px;padding:0 10px;border-radius:6px;display:inline-flex;align-items:center;gap:6px;font-size:11.5px;
+       background:var(--raise);border:1px solid var(--line);color:var(--text)}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650}
+
+  /* ---------------- anatomy ---------------- */
+  .sheet{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:16px}
+  .panel{border:1px solid var(--line);border-radius:10px;background:#0a0c15;overflow:hidden}
+  .panel .hd{padding:8px 12px;border-bottom:1px solid var(--line-soft);font:9.5px var(--mono);letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .panel .bd{padding:14px;display:grid;gap:12px}
+  .zoom{display:grid;grid-template-columns:auto auto 1fr;gap:16px;align-items:start}
+  .big{display:grid;grid-template-columns:26px 26px;gap:4px;height:190px}
+  .big .mtr{border-radius:3px}
+  .callout{display:grid;gap:9px;font-size:11px;line-height:1.45;color:#9aa6bd}
+  .callout b{color:#dbe2ee}
+  .callout div{display:flex;gap:8px}
+  .callout i{width:7px;height:7px;border-radius:2px;margin-top:4px;flex:none}
+  .states{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+  .st1{display:grid;gap:6px;justify-items:center;padding:10px 6px;border:1px solid var(--line);border-radius:8px;background:#0c0f18}
+  .st1 .nm{font:8.5px var(--mono);color:var(--faint);letter-spacing:.08em}
+  .mini{display:grid;grid-template-columns:8px 8px;gap:2px;height:56px}
+  .mini .mtr{border-radius:2px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>The audio mixer</h1>
+  <p class="lede">
+    The engine already hands over <b>peak L/R per tick</b>, a non-destructive <b>peak-hold</b>, the track bitmask,
+    monitor state and sync offset. The mixer should show all of it: stereo meters on one shared dB axis, peak hold
+    and a clip latch, a fader with a readable ladder, and routing you can see without opening a dialog.
+  </p>
+
+  <!-- ================= 1 · FULL RACK ================= -->
+  <h2 class="sec">1 · Full rack</h2>
+  <p class="sectag">Shared dB axis · stereo meters · peak hold · clip latch · tracks · pan · sync</p>
+  <div class="frame">
+    <div class="rackhead">
+      <span class="kicker">Mixer</span>
+      <span class="chip acc">−14.0 LUFS</span>
+      <span class="chip">48 kHz · 24-bit</span>
+      <span class="grow"></span>
+      <span class="chip warn">2 clip latched</span>
+      <span class="chip">Reset latches</span>
+    </div>
+    <div class="rack">
+      <!-- shared axis -->
+      <div class="axis">
+        <div class="band">
+          <span style="top:0%">0</span><span style="top:10%">−6</span><span style="top:20%">−12</span>
+          <span style="top:30%">−18</span><span style="top:40%">−24</span><span style="top:60%">−36</span>
+          <span style="top:80%">−48</span><span style="top:100%">−60</span>
+          <div class="tick major" style="top:0%"></div><div class="tick" style="top:10%"></div>
+          <div class="tick" style="top:20%"></div><div class="tick major" style="top:30%"></div>
+          <div class="tick" style="top:40%"></div><div class="tick" style="top:60%"></div>
+          <div class="tick" style="top:80%"></div>
+        </div>
+      </div>
+
+      <!-- Desktop -->
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></svg><span class="t">Desktop</span></div>
+        <div class="meters">
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:52%"></div><div class="hold" style="top:21%"></div><div class="cover" style="height:44%"></div></div>
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:49%"></div><div class="hold" style="top:24%"></div><div class="cover" style="height:47%"></div></div>
+        </div>
+        <div class="lbl"><span>−8.4</span><span>−8.0</span></div>
+        <div class="clip">CLIP</div>
+        <div class="faderbox">
+          <div class="ladder"><span style="top:0%">+6</span><span style="top:22%">0</span><span style="top:46%">−12</span><span style="top:70%">−30</span><span style="top:100%">−∞</span><div class="unity" style="top:22%"></div></div>
+          <div class="ftrack"><div class="fill" style="height:52%"></div><div class="cap" style="top:calc(48% - 6px)"></div></div>
+        </div>
+        <div class="db">−8.2 <i>dB</i></div>
+        <div class="pan"><span>L</span><div class="bar"><div class="dot" style="left:calc(50% - 4px)"></div></div><span>R</span></div>
+        <div class="keys"><span class="k m">M</span><span class="k s">S</span><span class="k mon">MON</span></div>
+        <div class="tracks"><span class="tr on">1</span><span class="tr on">2</span><span class="tr">3</span><span class="tr">4</span><span class="tr">5</span><span class="tr">6</span></div>
+      </div>
+
+      <!-- Mic -->
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg><span class="t">Mic</span></div>
+        <div class="meters">
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:28%"></div><div class="hold" style="top:58%"></div><div class="cover" style="height:66%"></div></div>
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:27%"></div><div class="hold" style="top:60%"></div><div class="cover" style="height:68%"></div></div>
+        </div>
+        <div class="lbl"><span>−12.6</span><span>−12.2</span></div>
+        <div class="clip">CLIP</div>
+        <div class="faderbox">
+          <div class="ladder"><span style="top:0%">+6</span><span style="top:22%">0</span><span style="top:46%">−12</span><span style="top:70%">−30</span><span style="top:100%">−∞</span><div class="unity" style="top:22%"></div></div>
+          <div class="ftrack"><div class="fill" style="height:58%"></div><div class="cap" style="top:calc(42% - 6px)"></div></div>
+        </div>
+        <div class="db">−12.4 <i>dB</i></div>
+        <div class="pan"><span>L</span><div class="bar"><div class="dot" style="left:calc(50% - 4px)"></div></div><span>R</span></div>
+        <div class="keys"><span class="k m">M</span><span class="k s">S</span><span class="k mon on">MON</span></div>
+        <div class="tracks"><span class="tr on">1</span><span class="tr">2</span><span class="tr">3</span><span class="tr">4</span><span class="tr">5</span><span class="tr">6</span></div>
+      </div>
+
+      <!-- Game -->
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 012-2h3l1.8 2h7.2a2 2 0 012 2v7a2 2 0 01-2 2H5.5a2 2 0 01-2-2z"/></svg><span class="t">Game</span></div>
+        <div class="meters">
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:62%"></div><div class="hold" style="top:6%"></div><div class="cover" style="height:26%"></div></div>
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:60%"></div><div class="hold" style="top:7%"></div><div class="cover" style="height:28%"></div></div>
+        </div>
+        <div class="lbl"><span>−5.8</span><span>−5.4</span></div>
+        <div class="clip on">CLIP</div>
+        <div class="faderbox">
+          <div class="ladder"><span style="top:0%">+6</span><span style="top:22%">0</span><span style="top:46%">−12</span><span style="top:70%">−30</span><span style="top:100%">−∞</span><div class="unity" style="top:22%"></div></div>
+          <div class="ftrack"><div class="fill" style="height:70%"></div><div class="cap" style="top:calc(30% - 6px)"></div></div>
+        </div>
+        <div class="db hot">−6.0 <i>dB</i></div>
+        <div class="pan"><span>L</span><div class="bar"><div class="dot" style="left:calc(58% - 4px)"></div></div><span>R</span></div>
+        <div class="keys"><span class="k m on">M</span><span class="k s">S</span><span class="k mon">MON</span></div>
+        <div class="tracks"><span class="tr on">1</span><span class="tr on">2</span><span class="tr on">3</span><span class="tr">4</span><span class="tr">5</span><span class="tr">6</span></div>
+      </div>
+
+      <!-- Chat -->
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><path d="M4 5.5h16v10H9l-5 4z"/></svg><span class="t">Chat</span></div>
+        <div class="meters">
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:16%"></div><div class="hold" style="top:76%"></div><div class="cover" style="height:78%"></div></div>
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:15%"></div><div class="hold" style="top:77%"></div><div class="cover" style="height:80%"></div></div>
+        </div>
+        <div class="lbl"><span>−18.8</span><span>−19.2</span></div>
+        <div class="clip">CLIP</div>
+        <div class="faderbox">
+          <div class="ladder"><span style="top:0%">+6</span><span style="top:22%">0</span><span style="top:46%">−12</span><span style="top:70%">−30</span><span style="top:100%">−∞</span><div class="unity" style="top:22%"></div></div>
+          <div class="ftrack"><div class="fill" style="height:30%"></div><div class="cap" style="top:calc(70% - 6px)"></div></div>
+        </div>
+        <div class="db">−18.6 <i>dB</i></div>
+        <div class="pan"><span>L</span><div class="bar"><div class="dot" style="left:calc(50% - 4px)"></div></div><span>R</span></div>
+        <div class="keys"><span class="k m">M</span><span class="k s">S</span><span class="k mon">MON</span></div>
+        <div class="tracks"><span class="tr">1</span><span class="tr on">2</span><span class="tr">3</span><span class="tr">4</span><span class="tr">5</span><span class="tr">6</span></div>
+      </div>
+
+      <!-- Alerts -->
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><path d="M8 10a4 4 0 018 0c0 4 1.5 5 1.5 5h-11S8 14 8 10z"/><path d="M10.5 18.5a1.8 1.8 0 003 0"/></svg><span class="t">Alerts</span><span class="lock">SYNC</span></div>
+        <div class="meters">
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:40%"></div><div class="hold" style="top:46%"></div><div class="cover" style="height:52%"></div></div>
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:38%"></div><div class="hold" style="top:48%"></div><div class="cover" style="height:54%"></div></div>
+        </div>
+        <div class="lbl"><span>−11.2</span><span>−11.4</span></div>
+        <div class="clip">CLIP</div>
+        <div class="faderbox">
+          <div class="ladder"><span style="top:0%">+6</span><span style="top:22%">0</span><span style="top:46%">−12</span><span style="top:70%">−30</span><span style="top:100%">−∞</span><div class="unity" style="top:22%"></div></div>
+          <div class="ftrack"><div class="fill" style="height:48%"></div><div class="cap" style="top:calc(52% - 6px)"></div></div>
+        </div>
+        <div class="db">−11.0 <i>dB</i></div>
+        <div class="pan"><span>L</span><div class="bar"><div class="dot" style="left:calc(50% - 4px)"></div></div><span>R</span></div>
+        <div class="keys"><span class="k m">M</span><span class="k s">S</span><span class="k mon">MON</span></div>
+        <div class="tracks"><span class="tr">1</span><span class="tr on">2</span><span class="tr">3</span><span class="tr">4</span><span class="tr">5</span><span class="tr">6</span></div>
+      </div>
+
+      <!-- Music -->
+      <div class="strip">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg><span class="t">Music</span></div>
+        <div class="meters">
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:22%"></div><div class="hold" style="top:68%"></div><div class="cover" style="height:72%"></div></div>
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:21%"></div><div class="hold" style="top:69%"></div><div class="cover" style="height:74%"></div></div>
+        </div>
+        <div class="lbl"><span>−22.4</span><span>−22.0</span></div>
+        <div class="clip">CLIP</div>
+        <div class="faderbox">
+          <div class="ladder"><span style="top:0%">+6</span><span style="top:22%">0</span><span style="top:46%">−12</span><span style="top:70%">−30</span><span style="top:100%">−∞</span><div class="unity" style="top:22%"></div></div>
+          <div class="ftrack"><div class="fill" style="height:40%"></div><div class="cap" style="top:calc(60% - 6px)"></div></div>
+        </div>
+        <div class="db">−21.0 <i>dB</i></div>
+        <div class="pan"><span>L</span><div class="bar"><div class="dot" style="left:calc(44% - 4px)"></div></div><span>R</span></div>
+        <div class="keys"><span class="k m">M</span><span class="k s">S</span><span class="k mon">MON</span></div>
+        <div class="tracks"><span class="tr">1</span><span class="tr">2</span><span class="tr">3</span><span class="tr">4</span><span class="tr on">5</span><span class="tr">6</span></div>
+      </div>
+
+      <!-- Master -->
+      <div class="strip master">
+        <div class="sname"><svg class="ic" viewBox="0 0 24 24"><path d="M4 19V9M9.5 19V5M15 19v-7M20.5 19v-4"/></svg><span class="t">Master</span></div>
+        <div class="meters">
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:55%"></div><div class="hold" style="top:14%"></div><div class="cover" style="height:36%"></div></div>
+          <div class="mtr"><div class="scale"></div><div class="rms" style="height:53%"></div><div class="hold" style="top:16%"></div><div class="cover" style="height:38%"></div></div>
+        </div>
+        <div class="lbl"><span>−3.4</span><span>−3.1</span></div>
+        <div class="clip">CLIP</div>
+        <div class="faderbox">
+          <div class="ladder"><span style="top:0%">+6</span><span style="top:22%">0</span><span style="top:46%">−12</span><span style="top:70%">−30</span><span style="top:100%">−∞</span><div class="unity" style="top:22%"></div></div>
+          <div class="ftrack"><div class="fill" style="height:63%"></div><div class="cap" style="top:calc(37% - 6px)"></div></div>
+        </div>
+        <div class="db">−3.0 <i>dB</i></div>
+
+        <div class="keys"><span class="k m">M</span><span class="k mon on">MON</span><span class="k">⚙</span></div>
+    </div>
+    <div class="rackfoot">
+      <div class="m"><span>INT</span><b>−14.0</b><span>LUFS</span></div>
+      <div class="m"><span>TP</span><b>−1.2</b><span>dBTP</span></div>
+      <div class="m"><span>LRA</span><b>6.2</b><span>LU</span></div>
+      <div class="lim"><div class="gr"><i></i></div></div>
+      <div class="m"><span>LIM</span><b class="warn">−0.8 dB</b></div>
+      <span class="grow"></span>
+      <div class="m"><span>48 kHz</span><span>·</span><span>stereo</span></div>
+    </div>
+  </div>  <div class="notes">
+    <div><b>Why one axis</b>The old meters each drew their own gradient, so the thresholds moved with the level and no two channels agreed. One shared axis, and every meter is the same 150 px tall, so −18 dB is the same y on all seven strips.</div>
+    <div><b>Peak hold and clip latch</b>The white line is the non-destructive peak-hold the engine already reports, decaying ~20 dB/s. The latch under the name stays red until you reset it — a clipped VOD is not something to discover afterwards.</div>
+    <div><b>What the strip answers</b>Is it live (RMS fill), how hot (hold), did it clip (latch), where is it routed (track chips), is it offset (SYNC badge on Alerts), and is it in my ears (MON lit on Mic). All without a dialog.</div>
+  </div>
+
+  <!-- ================= 2 · COMPACT ================= -->
+  <h2 class="sec">2 · Compact — the bottom dock</h2>
+  <p class="sectag">Same channels at 64 px, for a dock that shares height with the preview</p>
+  <div class="frame">
+    <div class="rackhead"><span class="kicker">Mixer</span><span class="chip">compact</span><span class="grow"></span><span class="chip acc">−14.0 LUFS</span></div>
+    <div class="compact">
+      <div class="cstrip"><div class="top"><span class="nm">Desktop</span></div>
+        <div class="cmeters"><div class="m"><i style="right:44%"></i></div><div class="m"><i style="right:47%"></i></div></div>
+        <div class="peaknum">−8.4 / −8.0</div>
+        <div class="foot"><span class="k">M</span><span class="k">S</span><span class="v">−8.2</span></div></div>
+      <div class="cstrip"><div class="top"><span class="nm">Mic</span></div>
+        <div class="cmeters"><div class="m"><i style="right:66%"></i></div><div class="m"><i style="right:68%"></i></div></div>
+        <div class="peaknum">−12.6 / −12.2</div>
+        <div class="foot"><span class="k">M</span><span class="k">S</span><span class="v">−12.4</span></div></div>
+      <div class="cstrip"><div class="top"><span class="nm">Game</span></div>
+        <div class="cmeters"><div class="m"><i class="hot" style="right:26%"></i></div><div class="m"><i class="hot" style="right:28%"></i></div></div>
+        <div class="peaknum" style="color:var(--warn)">−5.8 / −5.4</div>
+        <div class="foot"><span class="k">M</span><span class="k">S</span><span class="v" style="color:var(--warn)">−6.0</span></div></div>
+      <div class="cstrip"><div class="top"><span class="nm">Chat</span></div>
+        <div class="cmeters"><div class="m"><i style="right:78%"></i></div><div class="m"><i style="right:80%"></i></div></div>
+        <div class="peaknum">−18.8 / −19.2</div>
+        <div class="foot"><span class="k">M</span><span class="k">S</span><span class="v">−18.6</span></div></div>
+      <div class="cstrip"><div class="top"><span class="nm">Alerts</span></div>
+        <div class="cmeters"><div class="m"><i style="right:52%"></i></div><div class="m"><i style="right:54%"></i></div></div>
+        <div class="peaknum">−11.2 / −11.4</div>
+        <div class="foot"><span class="k">M</span><span class="k">S</span><span class="v">−11.0</span></div></div>
+      <div class="cstrip"><div class="top"><span class="nm">Music</span></div>
+        <div class="cmeters"><div class="m"><i style="right:72%"></i></div><div class="m"><i style="right:74%"></i></div></div>
+        <div class="peaknum">−22.4 / −22.0</div>
+        <div class="foot"><span class="k">M</span><span class="k">S</span><span class="v">−21.0</span></div></div>
+      <div class="cstrip" style="background:#0d1019"><div class="top"><span class="nm">Master</span><span class="chip acc" style="padding:1px 5px;font-size:8px">−14 LUFS</span></div>
+        <div class="cmeters"><div class="m"><i style="right:36%"></i></div><div class="m"><i style="right:38%"></i></div></div>
+        <div class="peaknum">−3.4 / −3.1</div>
+        <div class="foot"><span class="k">M</span><span class="k">MON</span><span class="v">−3.0</span></div></div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>Same data, less chrome</b>Compact keeps stereo meters, the peak number and the fader value; it drops the ladder, the pan bar and the track chips. Nothing is lost from the reading, only from the editing.</div>
+    <div><b>The hot state is visible</b>Game is near clipping: the number turns amber in both the compact strip and the full rack, so the small version still warns you.</div>
+    <div><b>One component, two sizes</b>Same ChannelStrip.qml with a <code>compact</code> flag — the pattern the settings fields already use.</div>
+  </div>
+
+  <!-- ================= 3 · INSPECTOR ================= -->
+  <h2 class="sec">3 · Channel detail</h2>
+  <p class="sectag">Right-click a strip — everything the engine exposes for one channel</p>
+  <div class="frame" style="padding:24px;display:flex;justify-content:center">
+    <div class="pop">
+      <div class="ph"><svg class="ic" viewBox="0 0 24 24" style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:1.8;color:var(--muted)"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg><span class="t">Mic</span><span class="chip" style="margin-left:auto">wasapi</span></div>
+      <div class="pb">
+        <div class="frow"><span class="l">Fader</span><div class="f m">−12.4 dB<span class="u">linear 0.24</span></div></div>
+        <div class="frow"><span class="l">Balance</span><div class="f"><div class="bar" style="flex:1;height:4px;background:#0a0c15;border-radius:2px;position:relative"><div style="position:absolute;left:calc(50% - 4px);top:-2px;width:8px;height:8px;border-radius:999px;background:#5a6579;border:1px solid #78849c"></div></div><span class="u">centre</span></div></div>
+        <div class="frow"><span class="l">Tracks</span><div class="f" style="gap:4px"><span class="tr on">1</span><span class="tr on">2</span><span class="tr">3</span><span class="tr">4</span><span class="tr">5</span><span class="tr">6</span></div></div>
+        <div class="frow"><span class="l">Monitor</span><div class="f"><span class="k mon on" style="width:auto;padding:0 8px">MON</span><span class="u">off / monitor / monitor+mute</span></div></div>
+        <div class="frow"><span class="l">Sync offset</span><div class="f m">0 ms<span class="u">−5000…5000</span></div></div>
+        <div class="frow"><span class="l">Filters</span><div class="f">2 active<span class="u">open</span></div></div>
+        <div class="frow"><span class="l">State</span><div class="f"><span class="chip acc">live</span><span class="u">48 kHz · stereo</span></div></div>
+      </div>
+      <div class="foot"><span class="btn">Reset</span><span class="btn">Solo safe</span><span class="grow"></span><span class="btn pri">Done</span></div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>Nothing hidden</b>Fader, balance, tracks, monitor mode, sync offset and filters are all in the channel struct the ABI already returns — the dialog just surfaces them with units and ranges.</div>
+    <div><b>Solo safe</b>A new control worth having: keeps a channel audible when something else is soloed, which is how you keep a mic or alerts in your ears while you check a game mix.</div>
+    <div><b>Units always</b>dB for the fader, the linear value the engine stores next to it, milliseconds for sync, and a track mask as chips instead of a number.</div>
+  </div>
+
+  <!-- ================= 4 · ANATOMY ================= -->
+  <h2 class="sec">4 · Meter and fader anatomy</h2>
+  <p class="sectag">What each part means, and the states that must not be ambiguous</p>
+  <div class="frame sheet">
+    <div class="panel">
+      <div class="hd">Meter — four things at once</div>
+      <div class="bd">
+        <div class="zoom">
+          <div class="big">
+            <div class="mtr"><div class="scale"></div><div class="rms" style="height:48%"></div><div class="hold" style="top:18%"></div><div class="cover" style="height:38%"></div></div>
+            <div class="mtr"><div class="scale"></div><div class="rms" style="height:45%"></div><div class="hold" style="top:22%"></div><div class="cover" style="height:41%"></div></div>
+          </div>
+          <div class="callout">
+            <div><i style="background:var(--good)"></i><span><b>RMS fill</b> — average level, the body of the bar.</span></div>
+            <div><i style="background:#eaf1ff"></i><span><b>Peak hold</b> — a 2 px line from the engine's non-destructive hold, decaying 20 dB/s.</span></div>
+            <div><i style="background:var(--warn)"></i><span><b>Warning zone</b> — −18 to −6 dB, where a mix starts to sound crowded.</span></div>
+            <div><i style="background:var(--live)"></i><span><b>Clip zone</b> — above −6 dB; the latch below the name is sticky until reset.</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="hd">Strip states</div>
+      <div class="bd">
+        <div class="states">
+          <div class="st1"><div class="mini"><div class="mtr"><div class="scale"></div><div class="rms" style="height:50%"></div><div class="cover" style="height:40%"></div></div><div class="mtr"><div class="scale"></div><div class="rms" style="height:48%"></div><div class="cover" style="height:42%"></div></div></div><span class="nm">live</span></div>
+          <div class="st1"><div class="mini"><div class="mtr"><div class="rms" style="height:0"></div></div><div class="mtr"><div class="rms" style="height:0"></div></div></div><span class="nm">muted</span></div>
+          <div class="st1" style="border-color:rgba(95,139,255,.6)"><div class="mini"><div class="mtr"><div class="scale"></div><div class="rms" style="height:70%"></div><div class="cover" style="height:20%"></div></div><div class="mtr"><div class="scale"></div><div class="rms" style="height:68%"></div><div class="cover" style="height:22%"></div></div></div><span class="nm">soloed</span></div>
+          <div class="st1"><div class="mini"><div class="mtr"></div><div class="mtr"></div></div><span class="nm">no signal</span></div>
+        </div>
+        <div class="callout">
+          <div><i style="background:var(--accent)"></i><span><b>Muted</b> freezes the meter at the floor instead of hiding it — you can still see a channel is being fed while it is silenced.</span></div>
+          <div><i style="background:var(--accent2)"></i><span><b>Soloed</b> gets a ring on the strip, not just a lit button, so a solo somewhere is obvious on a crowded rack.</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>Hold lives in the engine</b><code>FerrousAudioChannel.peak</code> is the non-destructive hold; <code>ferrous_audio_levels_take</code> returns L/R peak and RMS destructively and must be read once per tick from one place, per the ABI contract.</div>
+    <div><b>Fader mapping</b>The engine stores linear 0…2 (1.0 = 0 dB). The ladder is a cubic map so unity sits at 78 % of travel, which is where a hand expects it; the readout shows real dB, not the position.</div>
+    <div><b>Clip latch is per channel</b>and never clears itself. One button resets every latch in the rack; the header shows how many are lit.</div>
+  </div>
+</div>
+</body>
+</html>

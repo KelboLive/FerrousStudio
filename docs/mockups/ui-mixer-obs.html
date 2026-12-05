@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — OBS-style mixer</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.15);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1180px;margin:0 auto;padding:26px 20px 70px}
+  h1{font-size:19px;font-weight:600;margin:0 0 6px}
+  .lede{color:#7c8698;font-size:12.5px;line-height:1.65;max-width:900px;margin:0 0 22px}
+  h2.sec{font-size:13px;font-weight:600;margin:30px 0 3px}
+  .sectag{font-size:11.5px;color:#69737f;margin:0 0 10px}
+  .kicker{font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .notes{margin-top:9px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:18px;font-size:11.5px;line-height:1.6;color:#8b95a4}
+  .notes b{display:block;color:#dbe2ee;font-weight:600;margin-bottom:2px}
+  .frame{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--bg);box-shadow:0 30px 60px -40px #000}
+  .chip{font:600 10px var(--mono);letter-spacing:.05em;padding:3px 7px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+  .chip.acc{color:var(--accent);border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .grow{flex:1}
+
+  /* ---------- dock ---------- */
+  .dockhead{display:flex;align-items:center;gap:8px;height:30px;padding:0 10px;background:var(--shell);border-bottom:1px solid var(--line)}
+  .dockhead .kicker{flex:1}
+  .mix{padding:4px 6px 6px;background:var(--panel)}
+
+  /* one row = one channel: name · meter · volume · buttons */
+  .row{display:grid;grid-template-columns:178px 1fr 176px 26px;align-items:center;gap:10px;
+       height:34px;padding:0 6px;border-radius:6px;border-left:2px solid transparent}
+  .row:hover{background:var(--raise)}
+  .row.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .row.mute .nm,.row.mute .db{color:var(--faint)}
+
+  .who{display:flex;align-items:center;gap:6px;min-width:0}
+  .who .ic{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:1.8;color:var(--muted);flex:none}
+  .who .nm{font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .who .tr{display:flex;gap:2px;margin-left:2px}
+  .tr i{font:700 7px var(--mono);font-style:normal;width:10px;height:11px;display:grid;place-items:center;
+        border-radius:2px;background:#0b0e18;border:1px solid #1b2133;color:#3f4859}
+  .tr i.on{background:rgba(95,139,255,.22);border-color:rgba(95,139,255,.6);color:#cfe0ff}
+  .who .badge{margin-left:auto;font:7.5px var(--mono);letter-spacing:.08em;color:var(--warn);flex:none}
+
+  /* horizontal meter: fixed scale on the track, fill clipped, hold tick, clip lamp */
+  .meter{position:relative;height:8px;border-radius:3px;overflow:hidden;box-shadow:inset 0 0 0 1px #141c2e;
+    background:linear-gradient(90deg,rgba(55,224,160,.22) 0 58%,rgba(255,192,77,.22) 66% 82%,rgba(255,77,109,.26) 90% 100%)}
+  .meter .scale{position:absolute;inset:0;
+    background:linear-gradient(90deg,var(--good) 0 58%,var(--warn) 66% 82%,var(--live) 90% 100%);opacity:.9}
+  .meter .cover{position:absolute;inset:0 0 0 auto;background:#05070d;box-shadow:inset 1px 0 0 rgba(255,255,255,.05)}
+  .meter .hold{position:absolute;top:-1px;bottom:-1px;width:2px;background:#eaf1ff;box-shadow:0 0 6px rgba(234,241,255,.8)}
+  .meter .tail{position:absolute;inset:0 0 0 auto;width:22px;
+    background:linear-gradient(90deg,transparent,rgba(10,13,20,.9))} /* the fading edge */
+  .meter .clip{position:absolute;right:0;top:0;bottom:0;width:3px;border-radius:0 3px 3px 0;background:#241016}
+  .meter.clipped .clip{background:var(--live);box-shadow:0 0 10px rgba(255,77,109,.9)}
+  .dbcol{display:flex;align-items:center;gap:10px;justify-content:flex-end}
+  .db{font:600 11px var(--mono);font-variant-numeric:tabular-nums;min-width:46px;text-align:right}
+  .db.hot{color:var(--warn)}
+  .db i{font:8px var(--mono);color:var(--faint);font-style:normal}
+
+  /* volume slider: 1 px track, 10 px handle, unity tick */
+  .vol{position:relative;height:14px;display:grid;align-items:center}
+  .vol .rail{height:3px;border-radius:2px;background:#05070d;box-shadow:inset 0 1px 2px #000;position:relative}
+  .vol .done{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:rgba(95,139,255,.55)}
+  .vol .unity{position:absolute;top:-3px;bottom:-3px;width:1px;background:rgba(255,255,255,.22)}
+  .vol .knob{position:absolute;top:-4px;width:9px;height:11px;border-radius:3px;background:linear-gradient(180deg,#5a6577,#2b3240);
+             border:1px solid #39425a;box-shadow:0 1px 3px rgba(0,0,0,.8)}
+
+  .keys{display:flex;gap:3px}
+  .k{width:22px;height:22px;border-radius:4px;display:grid;place-items:center;font:700 9px var(--mono);
+     background:var(--raise);border:1px solid var(--line);color:var(--muted)}
+  .k.m.on{background:rgba(255,192,77,.2);border-color:var(--warn);color:#ffe6b0}
+  .k.s.on{background:rgba(95,139,255,.22);border-color:var(--accent);color:#dce6ff}
+  .k.mon.on{background:rgba(34,211,238,.2);border-color:var(--accent2);color:#d8fbff}
+
+  /* ---------- anatomy ---------- */
+  .sheet{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:16px}
+  .panel{border:1px solid var(--line);border-radius:10px;background:#0a0c15;overflow:hidden}
+  .panel .hd{padding:8px 12px;border-bottom:1px solid var(--line-soft);font:9.5px var(--mono);letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .panel .bd{padding:14px;display:grid;gap:12px}
+  .callout{display:grid;gap:8px;font-size:11px;line-height:1.45;color:#9aa6bd}
+  .callout b{color:#dbe2ee}
+  .callout div{display:flex;gap:8px}
+  .callout i{width:7px;height:7px;border-radius:2px;margin-top:4px;flex:none}
+
+  /* ballistics drawing */
+  .graph{position:relative;height:96px;border-radius:6px;background:#05070d;border:1px solid var(--line);overflow:hidden}
+  .graph .grid{position:absolute;inset:0;background:repeating-linear-gradient(90deg,transparent 0 33px,#10141f 33px 34px),
+               repeating-linear-gradient(0deg,transparent 0 23px,#10141f 23px 24px)}
+  .graph svg{position:absolute;inset:0;width:100%;height:100%}
+  .legend{display:flex;gap:14px;font:9.5px var(--mono);color:var(--faint)}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .legend i{width:12px;height:2px;border-radius:1px}
+
+  .states{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+  .st{border:1px solid var(--line);border-radius:6px;background:#0c0f18;padding:8px;display:grid;gap:5px}
+  .st .n{font:8.5px var(--mono);letter-spacing:.08em;color:var(--faint);text-transform:uppercase}
+  .st .meter{height:7px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Mixer, the OBS way</h1>
+  <p class="lede">
+    One row per source, horizontal bar, volume slider, dB. No rack, no vertical strips — it lives in a 240 px dock
+    under the preview and reads top to bottom. The work is in the ballistics: attack is instant, release is slow,
+    hold sits above the body, and mute <i>fades</i> instead of cutting.
+  </p>
+
+  <h2 class="sec">1 · The dock</h2>
+  <p class="sectag">240 px tall, six rows, meters you can read at a glance</p>
+  <div class="frame">
+    <div class="dockhead">
+      <span class="kicker">Audio</span>
+      <span class="chip acc">−14.0 LUFS</span>
+      <span class="chip">48 kHz</span>
+      <span class="grow"></span>
+      <span class="chip">1 clip</span>
+      <span class="kicker">Reset</span>
+    </div>
+    <div class="mix">
+      <div class="row on">
+        <div class="who"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></svg><span class="nm">Desktop Audio</span>
+          <span class="tr"><i class="on">1</i><i class="on">2</i><i>3</i></span></div>
+        <div class="meter"><div class="scale" style="clip-path:inset(0 44% 0 0)"></div><div class="hold" style="left:66%"></div><div class="clip"></div></div>
+        <div class="dbcol"><div class="vol"><div class="rail"><div class="done" style="width:44%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(44% - 4px)"></div></div></div><div class="db">−8.2</div></div>
+        <div class="keys"><span class="k m">M</span></div>
+      </div>
+
+      <div class="row">
+        <div class="who"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg><span class="nm">Microphone</span>
+          <span class="tr"><i class="on">1</i><i>2</i><i>3</i></span></div>
+        <div class="meter"><div class="scale" style="clip-path:inset(0 66% 0 0)"></div><div class="hold" style="left:74%"></div><div class="clip"></div></div>
+        <div class="dbcol"><div class="vol"><div class="rail"><div class="done" style="width:66%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(66% - 4px)"></div></div></div><div class="db">−12.4</div></div>
+        <div class="keys"><span class="k mon on">◉</span></div>
+      </div>
+
+      <div class="row">
+        <div class="who"><svg class="ic" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 012-2h3l1.8 2h7.2a2 2 0 012 2v7a2 2 0 01-2 2H5.5a2 2 0 01-2-2z"/></svg><span class="nm">Game capture</span>
+          <span class="tr"><i class="on">1</i><i class="on">2</i><i class="on">3</i></span></div>
+        <div class="meter clipped"><div class="scale" style="clip-path:inset(0 26% 0 0)"></div><div class="hold" style="left:8%"></div><div class="clip"></div></div>
+        <div class="dbcol"><div class="vol"><div class="rail"><div class="done" style="width:26%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(26% - 4px)"></div></div></div><div class="db hot">−6.0</div></div>
+        <div class="keys"><span class="k m on">M</span></div>
+      </div>
+
+      <div class="row mute">
+        <div class="who"><svg class="ic" viewBox="0 0 24 24"><path d="M4 5.5h16v10H9l-5 4z"/></svg><span class="nm">Chat</span>
+          <span class="tr"><i>1</i><i class="on">2</i><i>3</i></span></div>
+        <div class="meter"><div class="scale" style="clip-path:inset(0 100% 0 0)"></div><div class="tail" style="left:0;width:60%"></div><div class="clip"></div></div>
+        <div class="dbcol"><div class="vol"><div class="rail"><div class="done" style="width:78%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(78% - 4px)"></div></div></div><div class="db">−18.6</div></div>
+        <div class="keys"><span class="k m on">M</span></div>
+      </div>
+
+      <div class="row">
+        <div class="who"><svg class="ic" viewBox="0 0 24 24"><path d="M8 10a4 4 0 018 0c0 4 1.5 5 1.5 5h-11S8 14 8 10z"/><path d="M10.5 18.5a1.8 1.8 0 003 0"/></svg><span class="nm">Alerts</span><span class="badge">SYNC 80</span>
+          <span class="tr"><i class="on">1</i><i class="on">2</i><i>3</i></span></div>
+        <div class="meter"><div class="scale" style="clip-path:inset(0 52% 0 0)"></div><div class="hold" style="left:61%"></div><div class="clip"></div></div>
+        <div class="dbcol"><div class="vol"><div class="rail"><div class="done" style="width:52%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(52% - 4px)"></div></div></div><div class="db">−11.0</div></div>
+        <div class="keys"><span class="k s">S</span></div>
+      </div>
+
+      <div class="row">
+        <div class="who"><svg class="ic" viewBox="0 0 24 24"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg><span class="nm">Music</span>
+          <span class="tr"><i>1</i><i>2</i><i class="on">3</i></span></div>
+        <div class="meter"><div class="scale" style="clip-path:inset(0 72% 0 0)"></div><div class="hold" style="left:79%"></div><div class="clip"></div></div>
+        <div class="dbcol"><div class="vol"><div class="rail"><div class="done" style="width:72%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(72% - 4px)"></div></div></div><div class="db">−21.0</div></div>
+        <div class="keys"><span class="k m">M</span></div>
+      </div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>Why rows beat strips</b>A 34 px row holds the name, the meter, the volume and a button. Six sources fit in 240 px — the height of the dock — instead of a 400 px rack nobody asked for.</div>
+    <div><b>Meter reads left to right</b>Same fixed scale as before (green to −18, amber to −6, red above), so the thresholds sit at the same x on every row. The white tick is peak-hold; the 4 px cap at the end is the clip latch.</div>
+    <div><b>Mute fades</b>The muted row keeps a ghost of its last level and fades to the floor over 250 ms, so you hear and see the fade rather than a cut.</div>
+  </div>
+
+  <h2 class="sec">2 · Ballistics — the part that makes it feel smooth</h2>
+  <p class="sectag">Instant attack, slow release, hold above the body, and a ramp on every volume change</p>
+  <div class="frame sheet">
+    <div class="panel">
+      <div class="hd">Meter envelope</div>
+      <div class="bd">
+        <div class="graph">
+          <div class="grid"></div>
+          <svg viewBox="0 0 600 96" preserveAspectRatio="none">
+            <polyline points="0,88 40,20 44,20 48,26 52,34 60,44 72,52 88,58 120,64 160,68 220,71 290,73 380,75 470,76 600,77"
+                      fill="none" stroke="#37e0a0" stroke-width="2"/>
+            <polyline points="0,20 44,20 120,20 150,24 190,34 240,46 300,58 380,66 470,70 600,72"
+                      fill="none" stroke="#eaf1ff" stroke-width="1.6" stroke-dasharray="4 4"/>
+            <line x1="0" y1="0" x2="600" y2="0" stroke="#ff4d6d" stroke-width="1" stroke-dasharray="3 5" opacity=".7"/>
+          </svg>
+        </div>
+        <div class="legend">
+          <span><i style="background:#37e0a0"></i>body — instant attack, 24 dB/s release</span>
+          <span><i style="background:#eaf1ff"></i>peak hold — 1.5 s then falls with it</span>
+          <span><i style="background:#ff4d6d"></i>0 dBFS</span>
+        </div>
+        <div class="callout">
+          <div><i style="background:var(--good)"></i><span><b>Attack 0 ms.</b> A transient has to appear the frame it happens, or a clipped word looks like a clean one.</span></div>
+          <div><i style="background:#eaf1ff"></i><span><b>Release 24 dB/s</b> (about 1.5 s across the useful range) so the bar moves like a meter, not a strobe — and a 120 ms tail keeps the last chunk visible.</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="hd">States</div>
+      <div class="bd">
+        <div class="states">
+          <div class="st"><span class="n">live</span>
+            <div class="meter"><div class="scale" style="clip-path:inset(0 44% 0 0)"></div><div class="hold" style="left:60%"></div><div class="clip"></div></div></div>
+          <div class="st"><span class="n">near clip</span>
+            <div class="meter"><div class="scale" style="clip-path:inset(0 18% 0 0)"></div><div class="hold" style="left:6%"></div><div class="clip"></div></div></div>
+          <div class="st"><span class="n">clipped — latched</span>
+            <div class="meter clipped"><div class="scale" style="clip-path:inset(0 12% 0 0)"></div><div class="hold" style="left:2%"></div><div class="clip"></div></div></div>
+          <div class="st"><span class="n">muted — fading</span>
+            <div class="meter"><div class="scale" style="clip-path:inset(0 86% 0 0)"></div><div class="tail" style="left:30%;width:56%"></div><div class="clip"></div></div></div>
+          <div class="st"><span class="n">no signal</span>
+            <div class="meter"><div class="clip"></div></div></div>
+          <div class="st"><span class="n">soloed</span>
+            <div class="meter"><div class="scale" style="clip-path:inset(0 14% 0 0)"></div><div class="hold" style="left:4%"></div><div class="clip"></div></div></div>
+        </div>
+        <div class="callout">
+          <div><i style="background:var(--accent)"></i><span><b>Volume ramps,</b> not jumps: a fader or mute change is applied over 20 ms (mute 250 ms) so there is no zipper noise and no click on a live stream.</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>Where the numbers come from</b>The ABI hands over <code>peak_l</code>/<code>peak_r</code> and RMS per tick (destructive, read once), plus a non-destructive hold. Attack/release are UI-side, so they cost nothing in the engine.</div>
+    <div><b>Release is the whole trick</b>A raw per-tick value flickers. 24 dB/s release with a 1.5 s hold is what makes OBS's meters feel alive instead of noisy — same data, different smoothing.</div>
+    <div><b>Fade, don't cut</b>Muting ramps over 250 ms; dragging the fader ramps 20 ms. Both are one <code>NumberAnimation</code> on the value, and the engine's own volume is written once the ramp lands.</div>
+  </div>
+</div>
+</body>
+</html>

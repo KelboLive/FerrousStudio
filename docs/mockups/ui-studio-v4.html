@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — all together</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.15);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+    --zone:linear-gradient(90deg,rgba(55,224,160,.22) 0 58%,rgba(255,192,77,.22) 66% 82%,rgba(255,77,109,.26) 90% 100%);
+    --zonelit:linear-gradient(90deg,var(--good) 0 58%,var(--warn) 66% 82%,var(--live) 90% 100%);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:100%;margin:0 auto;padding:26px 18px 60px}
+  h1{font-size:19px;font-weight:600;margin:0 0 6px}
+  .lede{color:#7c8698;font-size:12.5px;line-height:1.65;max-width:940px;margin:0 0 20px}
+  .kicker{font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .notes{margin-top:10px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:18px;font-size:11.5px;line-height:1.6;color:#8b95a4}
+  .notes b{display:block;color:#dbe2ee;font-weight:600;margin-bottom:2px}
+  .frame{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--bg);box-shadow:0 30px 60px -40px #000;max-width:1440px;margin:0 auto}
+  .chip{font:600 10px var(--mono);letter-spacing:.05em;padding:3px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+  .chip.acc{color:var(--accent);border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .chip.live{color:#fff;background:var(--live);border-color:transparent;box-shadow:0 0 16px -2px rgba(255,77,109,.7)}
+  .chip.clip{color:#ff9dac;border-color:rgba(255,77,109,.5);background:rgba(255,77,109,.12)}
+  .grow{flex:1}
+  .btn{height:26px;padding:0 10px;border-radius:6px;display:inline-flex;align-items:center;gap:6px;font-size:11.5px;
+       background:var(--raise);border:1px solid var(--line);color:var(--text)}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650}
+  .btn.ghost{background:transparent}
+  .dock{background:var(--panel);min-width:0}
+  .dockh{display:flex;align-items:center;gap:7px;height:30px;padding:0 10px;border-bottom:1px solid var(--line)}
+  .dockh .kicker{flex:1}
+
+  /* ---------------- app bar ---------------- */
+  .appbar{display:flex;align-items:center;gap:8px;height:44px;padding:0 12px;background:var(--shell);border-bottom:1px solid var(--line)}
+  .wordmark{font-weight:700;letter-spacing:.2em;font-size:10px;color:var(--muted)}
+  .ctx{display:flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;background:var(--raise);
+       border:1px solid var(--line);font-size:11.5px;color:var(--muted)}
+  .ctx b{color:var(--text);font-weight:600}
+  .cmdk{display:flex;align-items:center;gap:8px;width:250px;height:29px;padding:0 9px;border-radius:6px;
+        background:#05070d;border:1px solid var(--line);color:var(--faint);font-size:11.5px;white-space:nowrap;overflow:hidden}
+  .cmdk kbd{margin-left:auto;font:10px var(--mono);border:1px solid var(--line);border-radius:4px;padding:2px 5px}
+
+  /* ---------------- studio grid ---------------- */
+  .studio{display:grid;grid-template-columns:176px 226px minmax(0,1fr) 186px;gap:1px;background:var(--line);min-width:0}
+  .scenes{grid-column:1;grid-row:1}
+  .sources{grid-column:2;grid-row:1}
+  .prev{grid-column:3;grid-row:1}
+  .stats{grid-column:4;grid-row:1}
+  .mixerdock{grid-column:1 / span 4;grid-row:2}
+
+  .tiles{padding:8px;display:grid;grid-template-columns:1fr 1fr;gap:7px}
+  .tile{border-radius:8px;border:1px solid var(--line);background:var(--raise);overflow:hidden;position:relative}
+  .tile .thumb{height:40px;background:
+      radial-gradient(70% 90% at 30% 20%,rgba(95,139,255,.22),transparent 60%),
+      linear-gradient(135deg,#101728,#16203a 60%,#0b0f18)}
+  .tile .nm{font-size:10.5px;padding:5px 6px}
+  .tile.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 10px 22px -16px rgba(95,139,255,.9)}
+  .tile .dot{position:absolute;right:4px;top:4px;width:5px;height:5px;border-radius:999px;background:var(--live);box-shadow:0 0 7px var(--live)}
+  .tile.add{display:grid;place-items:center;min-height:60px;color:var(--faint);font-size:14px}
+  .trans{margin:0 8px 8px;padding:8px;border-radius:8px;background:var(--raise);border:1px solid var(--line)}
+  .trans .l{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--muted)}
+  .trans .l + .l{margin-top:6px}
+
+  .rows{padding:4px}
+  .row{display:grid;grid-template-columns:15px 1fr auto auto;align-items:center;gap:6px;height:26px;padding:0 6px;
+       border-radius:5px;font-size:11.5px;border-left:2px solid transparent}
+  .row:hover{background:var(--raise)}
+  .row.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .row .ic{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:1.8;color:var(--muted)}
+  .row .meta{font:10px var(--mono);color:var(--faint)}
+  .row.child{padding-left:21px}
+  .row.dim > *{opacity:.45}
+  .row .eye{color:var(--accent2);width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:1.8}
+
+  .prevwrap{padding:9px;display:grid;gap:8px}
+  .duo{display:grid;grid-template-columns:minmax(0,1fr) 72px;gap:8px;align-items:end}
+  .scr{aspect-ratio:16/9;border-radius:8px;position:relative;overflow:hidden;
+       background:radial-gradient(90% 70% at 30% 20%,#152036 0%,transparent 60%),linear-gradient(160deg,#0a1120,#05070e);
+       box-shadow:inset 0 0 0 1px #000;display:grid;place-items:center}
+  .scr .nm{font-size:18px;font-weight:650;letter-spacing:-.02em;color:#eaf1ff}
+  .scr .tag{position:absolute;left:8px;top:6px;font:9px var(--mono);letter-spacing:.1em;color:#5f6a7a}
+  .scr.pvw{border:1px solid rgba(255,192,77,.55)}
+  .scr.pvw .tag{color:var(--warn)}
+  .wedge{display:grid;gap:6px;align-content:start}
+  .seg{display:flex;background:var(--raise);border:1px solid var(--line);border-radius:6px;padding:2px}
+  .seg span{font-size:10.5px;padding:3px 8px;border-radius:4px;color:var(--muted)}
+  .seg span.on{background:var(--panel);color:var(--text)}
+  .prevbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+
+  .st{padding:8px 9px;display:grid;gap:6px}
+  .stline{display:flex;justify-content:space-between;font-size:10.5px}
+  .stline span:first-child{font:9px var(--mono);letter-spacing:.1em;color:var(--faint)}
+  .stline span:last-child{font:10.5px var(--mono);color:var(--text);font-variant-numeric:tabular-nums}
+  .bar{height:4px;border-radius:2px;background:#05070d;overflow:hidden}
+  .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2))}
+  .spark{display:flex;align-items:flex-end;gap:2px;height:18px}
+  .spark i{flex:1;background:linear-gradient(180deg,var(--accent2),rgba(34,211,238,.22));border-radius:1px}
+
+  /* ---------------- mixer band ---------------- */
+  .mixband{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,248px);gap:1px;background:var(--line)}
+  .mcol{background:var(--panel);padding:4px 6px}
+  .mrow{display:grid;grid-template-columns:minmax(78px,142px) minmax(0,1fr) minmax(70px,104px) 22px;align-items:center;gap:7px;
+        height:34px;padding:0 5px;border-radius:5px;border-left:2px solid transparent}
+  .mrow:hover{background:var(--raise)}
+  .mrow.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .mrow.mute .nm,.mrow.mute .db{color:var(--faint)}
+  .who{display:flex;align-items:center;gap:5px;min-width:0}
+  .who .ic{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:1.8;color:var(--muted);flex:none}
+  .who .nm{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .who .trs{display:flex;gap:2px;margin-left:1px}
+  .tr{font:700 7px var(--mono);width:11px;height:11px;display:grid;place-items:center;border-radius:2px;
+      background:#0b0e18;border:1px solid #1b2133;color:#3f4859}
+  .tr.on{background:rgba(95,139,255,.22);border-color:rgba(95,139,255,.6);color:#cfe0ff}
+  .hmeter{position:relative;height:7px;border-radius:3px;overflow:hidden;background:var(--zone);
+          box-shadow:inset 0 0 0 1px #141c2e}
+  .hmeter .lit{position:absolute;inset:0;background:var(--zonelit)}
+  .hmeter .hold{position:absolute;top:-1px;bottom:-1px;width:2px;background:#eaf1ff;box-shadow:0 0 6px rgba(234,241,255,.85)}
+  .hmeter .clip{position:absolute;right:0;top:0;bottom:0;width:3px;background:#241016;border-radius:0 3px 3px 0}
+  .hmeter.clipped .clip{background:var(--live);box-shadow:0 0 9px rgba(255,77,109,.9)}
+  .volcol{display:flex;align-items:center;gap:8px}
+  .vol{position:relative;height:12px;flex:1;display:grid;align-items:center}
+  .vol .rail{height:3px;border-radius:2px;background:#05070d;position:relative;box-shadow:inset 0 1px 2px #000}
+  .vol .done{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:rgba(95,139,255,.6)}
+  .vol .unity{position:absolute;top:-3px;bottom:-3px;width:1px;background:rgba(255,255,255,.25)}
+  .vol .knob{position:absolute;top:-4px;width:8px;height:10px;border-radius:3px;
+             background:linear-gradient(180deg,#5a6577,#2b3240);border:1px solid #39425a;box-shadow:0 1px 3px rgba(0,0,0,.8)}
+  .db{font:600 10.5px var(--mono);font-variant-numeric:tabular-nums;min-width:40px;text-align:right}
+  .db.hot{color:var(--warn)}
+  .k{width:22px;height:22px;border-radius:4px;display:grid;place-items:center;font:700 9px var(--mono);
+     background:linear-gradient(180deg,#151a26,#0f131d);border:1px solid var(--line);color:var(--muted);
+     box-shadow:inset 0 1px 0 rgba(255,255,255,.05)}
+  .k.m.on{background:rgba(255,192,77,.18);border-color:rgba(255,192,77,.75);color:#ffe6b0}
+  .k.mon.on{background:rgba(34,211,238,.16);border-color:rgba(34,211,238,.7);color:#d8fbff}
+
+  .master{background:#0d1019;padding:8px 10px;display:grid;gap:7px;align-content:start}
+  .master .mrow{grid-template-columns:1fr;height:auto;gap:5px;padding:0}
+  .master .top{display:flex;align-items:center;gap:6px}
+  .master .lufs{display:flex;gap:5px;min-width:0}
+  .master .lufs .m{flex:1;min-width:0;border:1px solid var(--line);border-radius:6px;background:#0b0e18;padding:4px 5px;display:grid;gap:1px}
+  .master .lufs .k2{font:8px var(--mono);letter-spacing:.1em;color:var(--faint)}
+  .master .lufs .v2{font:600 11.5px var(--mono);font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>All together</h1>
+  <p class="lede">
+    The OBS-informed layout with the new mixer: app bar and command palette instead of menus, scenes as tiles,
+    program and preview side by side, and six audio channels in a 182 px band — two columns of rows plus a master
+    block, meters carrying the blended scale.
+  </p>
+
+  <div class="frame">
+    <div class="appbar">
+      <span class="wordmark">FERROUS</span>
+      <span class="ctx">Collection <b>Streaming</b></span>
+      <span class="ctx">Profile <b>1080p60</b></span>
+      <span class="grow"></span>
+      <div class="cmdk">⌕ Commands, scenes, sources<kbd>Ctrl+K</kbd></div>
+      <span class="chip">60.0 fps</span>
+      <span class="chip">0 dropped</span>
+      <span class="chip live">● REC 00:14:22</span>
+      <span class="btn ghost" style="width:26px;justify-content:center">⋯</span>
+    </div>
+
+    <div class="studio">
+      <!-- scenes -->
+      <div class="dock scenes">
+        <div class="dockh"><span class="kicker">Scenes</span><span class="grow"></span><span class="kicker">+</span><span class="kicker">⌕</span></div>
+        <div class="tiles">
+          <div class="tile on"><span class="dot"></span><div class="thumb"></div><div class="nm">Gameplay</div></div>
+          <div class="tile"><div class="thumb" style="background:radial-gradient(70% 90% at 30% 20%,rgba(34,211,238,.18),transparent 60%),linear-gradient(135deg,#0d1520,#13202c 60%,#080c12)"></div><div class="nm">Talking head</div></div>
+          <div class="tile"><div class="thumb" style="background:radial-gradient(70% 90% at 30% 20%,rgba(255,192,77,.14),transparent 60%),linear-gradient(135deg,#12141a,#1a1d24 60%,#0a0c10)"></div><div class="nm">Break</div></div>
+          <div class="tile add">+</div>
+        </div>
+        <div class="trans">
+          <div class="l"><span class="kicker">Transition</span><span>Fade · 450 ms</span></div>
+          <div class="l"><span class="btn ghost" style="height:22px">Configure</span><span class="btn pri" style="height:22px">Transition</span></div>
+        </div>
+      </div>
+
+      <!-- sources -->
+      <div class="dock sources">
+        <div class="dockh"><span class="kicker">Sources</span><span class="grow"></span><span class="kicker">+</span><span class="kicker">▤</span><span class="kicker">⋯</span></div>
+        <div class="rows">
+          <div class="row on"><svg class="ic" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg><span>Gameplay</span><span class="meta">group</span><svg class="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></div>
+          <div class="row child"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></svg><span>Display 1</span><span class="meta">1080p</span><svg class="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></div>
+          <div class="row child"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg><span>Cam A</span><span class="meta">720p</span><svg class="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></div>
+          <div class="row child"><svg class="ic" viewBox="0 0 24 24"><path d="M8 10a4 4 0 018 0c0 4 1.5 5 1.5 5h-11S8 14 8 10z"/><path d="M10.5 18.5a1.8 1.8 0 003 0"/></svg><span>Overlays</span><span class="meta">3</span><svg class="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></div>
+          <div class="row child dim"><svg class="ic" viewBox="0 0 24 24"><path d="M4 5.5h16v10H9l-5 4z"/></svg><span>Chat</span><span class="meta">hidden</span><svg class="eye" viewBox="0 0 24 24" style="color:#3f4859"><path d="M3 3l18 18"/></svg></div>
+          <div class="row"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg><span>Microphone</span><span class="meta">−12.4</span><svg class="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></div>
+        </div>
+        <div class="dockh" style="border-top:1px solid var(--line)"><span class="kicker">Filters — Cam A</span><span class="grow"></span><span class="kicker">+</span></div>
+        <div class="rows">
+          <div class="row"><svg class="ic" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span>Color Correction</span><span class="meta">on</span></div>
+          <div class="row dim"><svg class="ic" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span>Chroma Key</span><span class="meta">off</span></div>
+        </div>
+      </div>
+
+      <!-- preview -->
+      <div class="dock prev">
+        <div class="dockh"><span class="kicker">Preview</span>
+          <div class="seg" style="margin-left:4px"><span class="on">Studio</span><span>Program</span><span>Vertical</span></div>
+          <span class="grow"></span><span class="chip">1080p</span>
+        </div>
+        <div class="prevwrap">
+          <div class="duo">
+            <div class="scr"><span class="tag">PGM</span><span class="nm">Gameplay</span></div>
+            <div class="wedge">
+              <div class="scr pvw" style="aspect-ratio:9/16"><span class="tag">PVW</span></div>
+              <span class="btn pri" style="justify-content:center;font-size:10.5px;height:24px">Fade →</span>
+            </div>
+          </div>
+          <div class="prevbar">
+            <span class="chip">Safe area</span><span class="chip">Grid</span><span class="chip">Snapshot</span>
+            <span class="grow"></span><span class="chip">60.0 fps · 14.2 Mbps</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- stats -->
+      <div class="dock stats">
+        <div class="dockh"><span class="kicker">Stats</span><span class="grow"></span><span class="kicker">⋯</span></div>
+        <div class="st">
+          <div class="spark"><i style="height:40%"></i><i style="height:62%"></i><i style="height:55%"></i><i style="height:74%"></i><i style="height:48%"></i><i style="height:66%"></i><i style="height:59%"></i><i style="height:71%"></i></div>
+          <div class="stline"><span>ENCODE</span><span>0.8 ms</span></div>
+          <div class="stline"><span>COMPOSE</span><span>2.3 ms</span></div>
+          <div class="stline"><span>DROPPED</span><span>0</span></div>
+          <div class="stline"><span>VRAM</span><span>1.4 GB</span></div>
+          <div class="bar"><i style="width:34%"></i></div>
+          <div class="stline"><span>GPU</span><span>34 %</span></div>
+          <div class="bar"><i style="width:12%"></i></div>
+          <div class="stline"><span>CPU</span><span>12 %</span></div>
+        </div>
+      </div>
+
+      <!-- mixer band -->
+      <div class="dock mixerdock">
+        <div class="dockh">
+          <span class="kicker">Audio</span>
+          <span class="chip acc">−14.0 LUFS</span>
+          <span class="chip">48 kHz</span>
+          <span class="grow"></span>
+          <span class="chip clip">1 clip latched</span>
+          <span class="chip">Reset</span>
+        </div>
+        <div class="mixband">
+          <div class="mcol">
+            <div class="mrow on">
+              <div class="who"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></svg><span class="nm">Desktop</span><span class="trs"><span class="tr on">1</span><span class="tr on">2</span><span class="tr">3</span></span></div>
+              <div class="hmeter"><div class="lit" style="clip-path:inset(0 44% 0 0)"></div><div class="hold" style="left:66%"></div><div class="clip"></div></div>
+              <div class="volcol"><div class="vol"><div class="rail"><div class="done" style="width:44%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(44% - 4px)"></div></div></div><div class="db">−8.2</div></div>
+              <span class="k m">M</span>
+            </div>
+            <div class="mrow">
+              <div class="who"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M6 11a6 6 0 0012 0M12 17v4"/></svg><span class="nm">Microphone</span><span class="trs"><span class="tr on">1</span><span class="tr">2</span><span class="tr">3</span></span></div>
+              <div class="hmeter"><div class="lit" style="clip-path:inset(0 66% 0 0)"></div><div class="hold" style="left:74%"></div><div class="clip"></div></div>
+              <div class="volcol"><div class="vol"><div class="rail"><div class="done" style="width:66%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(66% - 4px)"></div></div></div><div class="db">−12.4</div></div>
+              <span class="k mon on">◉</span>
+            </div>
+            <div class="mrow">
+              <div class="who"><svg class="ic" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 012-2h3l1.8 2h7.2a2 2 0 012 2v7a2 2 0 01-2 2H5.5a2 2 0 01-2-2z"/></svg><span class="nm">Game capture</span><span class="trs"><span class="tr on">1</span><span class="tr on">2</span><span class="tr on">3</span></span></div>
+              <div class="hmeter clipped"><div class="lit" style="clip-path:inset(0 26% 0 0)"></div><div class="hold" style="left:8%"></div><div class="clip"></div></div>
+              <div class="volcol"><div class="vol"><div class="rail"><div class="done" style="width:26%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(26% - 4px)"></div></div></div><div class="db hot">−6.0</div></div>
+              <span class="k m on">M</span>
+            </div>
+          </div>
+
+          <div class="mcol">
+            <div class="mrow mute">
+              <div class="who"><svg class="ic" viewBox="0 0 24 24"><path d="M4 5.5h16v10H9l-5 4z"/></svg><span class="nm">Chat</span><span class="trs"><span class="tr">1</span><span class="tr on">2</span><span class="tr">3</span></span></div>
+              <div class="hmeter"><div class="lit" style="clip-path:inset(0 100% 0 0)"></div><div class="clip"></div></div>
+              <div class="volcol"><div class="vol"><div class="rail"><div class="done" style="width:78%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(78% - 4px)"></div></div></div><div class="db">−18.6</div></div>
+              <span class="k m on">M</span>
+            </div>
+            <div class="mrow">
+              <div class="who"><svg class="ic" viewBox="0 0 24 24"><path d="M8 10a4 4 0 018 0c0 4 1.5 5 1.5 5h-11S8 14 8 10z"/><path d="M10.5 18.5a1.8 1.8 0 003 0"/></svg><span class="nm">Alerts</span><span class="trs"><span class="tr on">1</span><span class="tr on">2</span><span class="tr">3</span></span></div>
+              <div class="hmeter"><div class="lit" style="clip-path:inset(0 52% 0 0)"></div><div class="hold" style="left:61%"></div><div class="clip"></div></div>
+              <div class="volcol"><div class="vol"><div class="rail"><div class="done" style="width:52%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(52% - 4px)"></div></div></div><div class="db">−11.0</div></div>
+              <span class="k">S</span>
+            </div>
+            <div class="mrow">
+              <div class="who"><svg class="ic" viewBox="0 0 24 24"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg><span class="nm">Music</span><span class="trs"><span class="tr">1</span><span class="tr">2</span><span class="tr on">3</span></span></div>
+              <div class="hmeter"><div class="lit" style="clip-path:inset(0 72% 0 0)"></div><div class="hold" style="left:79%"></div><div class="clip"></div></div>
+              <div class="volcol"><div class="vol"><div class="rail"><div class="done" style="width:72%"></div><div class="unity" style="left:78%"></div><div class="knob" style="left:calc(72% - 4px)"></div></div></div><div class="db">−21.0</div></div>
+              <span class="k m">M</span>
+            </div>
+          </div>
+
+          <div class="master">
+            <div class="top"><span class="kicker">Master</span><span class="grow"></span><span class="chip">−3.0 dB</span></div>
+            <div class="hmeter" style="height:9px"><div class="lit" style="clip-path:inset(0 36% 0 0)"></div><div class="hold" style="left:14%"></div><div class="clip"></div></div>
+            <div class="lufs">
+              <div class="m"><span class="k2">INT</span><span class="v2">−14.0</span></div>
+              <div class="m"><span class="k2">TP</span><span class="v2">−1.2</span></div>
+              <div class="m"><span class="k2">LRA</span><span class="v2">6.2</span></div>
+            </div>
+            <div class="stline"><span>LIMITER</span><span>−0.8 dB</span></div>
+            <div class="bar" style="height:5px"><i style="width:34%;background:linear-gradient(90deg,var(--warn),var(--live))"></i></div>
+            <div style="display:flex;gap:5px"><span class="k m">M</span><span class="k mon on">◉</span><span class="grow"></span><span class="chip">−14.0 LUFS</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="notes">
+    <div><b>Six channels in 182 px</b>Two columns of three rows plus a master block. A single column of six 34 px rows would be 234 px and push the preview down; this keeps the mixer visible without stealing the canvas.</div>
+    <div><b>The mixer belongs to the same system</b>Same 34 px row, same blended zone scale, same peak hold and clip latch as the standalone design — the dock is just where it lives.</div>
+    <div><b>What is deliberately absent</b>No vertical rack, no faders under meters, no second mixer window. A streamer checks levels; a mixing engineer rides faders.</div>
+  </div>
+</div>
+</body>
+</html>

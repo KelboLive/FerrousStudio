@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — controls and settings</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.15);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1440px;margin:0 auto;padding:26px 18px 70px}
+  h1{font-size:19px;font-weight:600;margin:0 0 6px}
+  .lede{color:#7c8698;font-size:12.5px;line-height:1.65;max-width:940px;margin:0 0 22px}
+  h2.sec{font-size:13px;font-weight:600;margin:30px 0 3px}
+  .sectag{font-size:11.5px;color:#69737f;margin:0 0 10px}
+  .kicker{font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .notes{margin-top:10px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:18px;font-size:11.5px;line-height:1.6;color:#8b95a4}
+  .notes b{display:block;color:#dbe2ee;font-weight:600;margin-bottom:2px}
+  .frame{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--bg);box-shadow:0 30px 60px -40px #000}
+  .chip{font:600 10px var(--mono);letter-spacing:.05em;padding:3px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+  .chip.acc{color:var(--accent);border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .chip.live{color:#fff;background:var(--live);border-color:transparent}
+  .chip.good{color:var(--good);border-color:rgba(55,224,160,.45);background:rgba(55,224,160,.1)}
+  .chip.warn{color:var(--warn);border-color:rgba(255,192,77,.45);background:rgba(255,192,77,.08)}
+  .grow{flex:1}
+  .i{width:13px;height:13px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .btn{height:28px;padding:0 11px;border-radius:6px;display:inline-flex;align-items:center;gap:7px;font-size:11.5px;
+       background:var(--raise);border:1px solid var(--line);color:var(--text)}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650;
+           box-shadow:0 6px 18px -8px rgba(95,139,255,.9)}
+  .btn.danger{color:#ff9dac;border-color:rgba(255,77,109,.5);background:rgba(255,77,109,.1)}
+  .btn.ghost{background:transparent}
+  .btn.sm{height:24px;padding:0 9px;font-size:11px}
+  .dock{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+
+  /* ---------------- controls dock ---------------- */
+  .ctop{display:flex;align-items:center;gap:7px;height:30px;padding:0 10px;border-bottom:1px solid var(--line)}
+  .ctop .kicker{flex:1}
+  .cbody{padding:10px;display:grid;gap:9px}
+
+  .golive{display:grid;gap:7px}
+  .golive .row1{display:flex;align-items:center;gap:7px}
+  .dest{flex:1;display:flex;align-items:center;gap:7px;height:28px;padding:0 9px;border-radius:6px;
+        background:#05070d;border:1px solid var(--line);font-size:11.5px;color:var(--muted)}
+  .dest b{color:var(--text);font-weight:600}
+  .gobtn{height:38px;border-radius:8px;display:flex;align-items:center;justify-content:center;gap:8px;
+         font-size:13px;font-weight:650;color:#04060d;
+         background:linear-gradient(180deg,#7aa2ff,#4f7cff);box-shadow:0 10px 24px -12px rgba(95,139,255,.95)}
+  .gobtn.live{background:linear-gradient(180deg,#ff6b81,#e0344f);color:#fff}
+  .gobtn .t{font:600 12px var(--mono);letter-spacing:.02em}
+
+  .orow{display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px;padding:7px 8px;border-radius:8px;
+        background:var(--raise);border:1px solid var(--line)}
+  .orow .l{display:flex;align-items:center;gap:7px;min-width:0}
+  .orow .nm{font-size:11.5px}
+  .orow .sub{font:9.5px var(--mono);color:var(--faint);letter-spacing:.03em}
+  .sw{width:34px;height:20px;border-radius:999px;background:#232a3a;position:relative;flex:none}
+  .sw.on{background:var(--accent);box-shadow:0 0 12px -2px rgba(95,139,255,.8)}
+  .sw.red.on{background:var(--live);box-shadow:0 0 12px -2px rgba(255,77,109,.8)}
+  .sw i{position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:999px;background:#fff}
+  .sw.on i{left:17px}
+
+  /* tally key: an output that is armed, not a preference that is on */
+  .tally{width:34px;height:30px;border-radius:8px;display:grid;place-items:center;flex:none;position:relative;
+         background:linear-gradient(180deg,#141a27,#0d111b);border:1px solid #232b3d;color:#6f7a90;
+         box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+  .tally::after{content:"";position:absolute;left:6px;right:6px;bottom:4px;height:2px;border-radius:1px;background:#1b2231}
+  .tally.on{color:#fff;border-color:transparent;text-shadow:0 1px 1px rgba(0,0,0,.35)}
+  .tally.on::after{background:rgba(0,0,0,.35)}
+  .tally.rec.on{background:linear-gradient(180deg,#ff6b81,#e0344f);box-shadow:0 0 16px -3px rgba(255,77,109,.9),inset 0 1px 0 rgba(255,255,255,.35)}
+  .tally.buf.on{background:linear-gradient(180deg,#7aa2ff,#4f7cff);box-shadow:0 0 16px -3px rgba(95,139,255,.9),inset 0 1px 0 rgba(255,255,255,.35)}
+  .tally.cam.on{background:linear-gradient(180deg,#5ee7f5,#1fb8cc);box-shadow:0 0 16px -3px rgba(34,211,238,.9),inset 0 1px 0 rgba(255,255,255,.35)}
+
+  .session{border:1px solid rgba(255,77,109,.35);border-radius:8px;background:rgba(255,77,109,.06);padding:8px;display:grid;gap:7px}
+  .session .top{display:flex;align-items:center;gap:7px}
+  .session .timer{font:650 18px var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+  .spark{display:flex;align-items:flex-end;gap:2px;height:22px}
+  .spark i{flex:1;background:linear-gradient(180deg,var(--accent2),rgba(34,211,238,.2));border-radius:1px}
+  .statrow{display:flex;justify-content:space-between;font:10px var(--mono);color:var(--muted)}
+  .statrow b{color:var(--text);font-variant-numeric:tabular-nums}
+
+  .err{display:flex;align-items:flex-start;gap:7px;padding:7px 8px;border-radius:8px;
+       background:rgba(255,77,109,.1);border:1px solid rgba(255,77,109,.4);font-size:11px;line-height:1.4;color:#ffc9d2}
+  .err .i{color:var(--live);margin-top:1px}
+
+  .enc{display:flex;align-items:center;gap:7px;padding:6px 8px;border-radius:8px;background:#0b0e18;border:1px solid var(--line)}
+  .dot{width:6px;height:6px;border-radius:999px;flex:none}
+  .dot.good{background:var(--good);box-shadow:0 0 8px var(--good)}
+  .dot.warn{background:var(--warn);box-shadow:0 0 8px var(--warn)}
+  .dot.bad{background:var(--live);box-shadow:0 0 8px var(--live)}
+
+  /* ---------------- settings ---------------- */
+  .win{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--panel);
+       box-shadow:0 40px 80px -40px #000;max-width:1180px;margin:0 auto}
+  .whead{display:flex;align-items:center;gap:9px;height:54px;padding:0 14px;border-bottom:1px solid var(--line);background:var(--shell)}
+  .whead .t{font-size:13.5px;font-weight:600}
+  .search{margin-left:auto;display:flex;align-items:center;gap:8px;width:250px;height:29px;padding:0 9px;
+          border-radius:6px;background:#05070d;border:1px solid var(--line);color:var(--faint);font-size:11.5px}
+  .search kbd{margin-left:auto;font:10px var(--mono);border:1px solid var(--line);border-radius:4px;padding:2px 5px}
+  .wbody{display:grid;grid-template-columns:210px minmax(0,1fr) 250px;min-height:430px}
+  .rail{border-right:1px solid var(--line);padding:9px 7px;background:#080a12}
+  .rail .grp{padding:10px 9px 4px;font:9px var(--mono);letter-spacing:.14em;color:#4d5568}
+  .rail .cat{display:flex;align-items:center;gap:8px;height:30px;padding:0 9px;border-radius:6px;
+             font-size:12px;color:var(--muted);border-left:2px solid transparent}
+  .rail .cat .i{color:var(--faint)}
+  .rail .cat.on{color:var(--text);background:var(--raise);border-left-color:var(--accent)}
+  .rail .cat.on .i{color:var(--accent)}
+  .rail .cat .n{margin-left:auto;font:9.5px var(--mono);color:var(--faint)}
+  .pane{padding:14px;display:grid;gap:10px;align-content:start}
+  .card{border:1px solid var(--line);border-radius:8px;background:#0c0f18;overflow:hidden}
+  .card .ch{padding:8px 12px;border-bottom:1px solid var(--line-soft);font:9.5px var(--mono);letter-spacing:.13em;
+            text-transform:uppercase;color:var(--faint);display:flex;gap:7px;align-items:center}
+  .srow{display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:14px;align-items:center;padding:9px 12px;
+        border-bottom:1px solid var(--line-soft);min-height:42px}
+  .srow:last-child{border-bottom:0}
+  .srow .lab{font-size:12px}
+  .srow .desc{font-size:10.5px;color:var(--faint);margin-top:2px;line-height:1.45}
+  .ctl{height:28px;border-radius:6px;background:#05070d;border:1px solid var(--line);display:flex;
+       align-items:center;padding:0 8px;font-size:11.5px}
+  .ctl.m{font-family:var(--mono);font-variant-numeric:tabular-nums}
+  .ctl .u{margin-left:auto;font:9.5px var(--mono);color:var(--faint)}
+  .seg2{display:flex;background:#05070d;border:1px solid var(--line);border-radius:6px;padding:2px}
+  .seg2 span{flex:1;text-align:center;font-size:11px;padding:4px 6px;border-radius:4px;color:var(--muted)}
+  .seg2 span.on{background:var(--raise);color:var(--text)}
+  .side{background:#080a12;border-left:1px solid var(--line);padding:12px;display:grid;gap:10px;align-content:start}
+  .diff{display:flex;gap:8px;font-size:11px;padding:7px 9px;border-radius:6px;background:var(--raise);border:1px solid var(--line)}
+  .diff i{width:5px;height:5px;border-radius:999px;background:var(--warn);margin-top:5px;flex:none}
+  .diff .k{color:var(--faint);font-size:10px;display:block;margin-top:2px}
+  .wfoot{height:54px;display:flex;align-items:center;gap:9px;padding:0 14px;border-top:1px solid var(--line);background:var(--shell)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Controls and Settings</h1>
+  <p class="lede">
+    The two surfaces that were still undesigned. <b>Controls</b> is the dock you touch before every session — go live,
+    record, replay buffer, virtual camera — shown idle and live. <b>Settings</b> gets the same palette, icons and staged
+    changes as the rest, instead of the old tabbed form.
+  </p>
+
+  <h2 class="sec">1 · Controls — idle</h2>
+  <p class="sectag">One primary action, three outputs, one encoder line</p>
+  <div style="display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap">
+    <div class="dock" style="width:330px">
+      <div class="ctop"><span class="kicker">Controls</span><span class="chip">ready</span><span class="grow"></span><span class="kicker">⋯</span></div>
+      <div class="cbody">
+        <div class="golive">
+          <div class="row1">
+            <div class="dest"><svg class="i" viewBox="0 0 24 24"><path d="M5 20a10 10 0 0114 0"/><path d="M8.5 16a6 6 0 017 0"/><circle cx="12" cy="10" r="2"/></svg><span>To</span><b>Twitch · main</b><span class="grow"></span><span style="color:var(--faint)">▾</span></div>
+            <span class="btn ghost" style="width:28px;justify-content:center">⋯</span>
+          </div>
+          <div class="gobtn"><svg class="i" viewBox="0 0 24 24"><path d="M5 20a10 10 0 0114 0"/><circle cx="12" cy="10" r="2"/></svg>Go live</div>
+        </div>
+
+        <div class="orow">
+          <div class="l"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg>
+            <div><div class="nm">Record</div><div class="sub">D:\Captures · MKV</div></div></div>
+          <span class="tally rec"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></span>
+        </div>
+        <div class="orow">
+          <div class="l"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/><path d="M12 8v4l3 2"/></svg>
+            <div><div class="nm">Replay buffer</div><div class="sub">120 s · ≈ 1.1 GB RAM</div></div></div>
+          <span class="tally buf on"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/><path d="M12 8v4l3 2"/></svg></span>
+        </div>
+        <div class="orow">
+          <div class="l"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg>
+            <div><div class="nm">Virtual camera</div><div class="sub">registered · 0 consumers</div></div></div>
+          <span class="tally cam"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg></span>
+        </div>
+
+        <div class="enc"><span class="dot good"></span><span style="font:10.5px var(--mono);color:var(--muted)">NVENC · HEVC · 6.0 Mbps · same LUID</span></div>
+      </div>
+    </div>
+
+    <!-- live state -->
+    <div class="dock" style="width:330px">
+      <div class="ctop"><span class="kicker">Controls</span><span class="chip live">● LIVE</span><span class="grow"></span><span class="kicker">⋯</span></div>
+      <div class="cbody">
+        <div class="session">
+          <div class="top"><span class="dot bad"></span><span class="timer">00:41:07</span><span class="grow"></span><span class="chip" style="color:#ffc9d2;border-color:rgba(255,77,109,.4)">Twitch · main</span></div>
+          <div class="spark"><i style="height:52%"></i><i style="height:61%"></i><i style="height:58%"></i><i style="height:66%"></i><i style="height:49%"></i><i style="height:63%"></i><i style="height:57%"></i><i style="height:70%"></i><i style="height:55%"></i><i style="height:64%"></i><i style="height:59%"></i><i style="height:67%"></i></div>
+          <div class="statrow"><span>BITRATE</span><b>6.02 Mb/s</b></div>
+          <div class="statrow"><span>DROPPED</span><b>0</b></div>
+          <div class="statrow"><span>NETWORK</span><b>18 ms</b></div>
+        </div>
+        <div class="gobtn live"><svg class="i" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>End stream</div>
+
+        <div class="orow">
+          <div class="l"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg>
+            <div><div class="nm">Record</div><div class="sub">00:41:07 · 1.9 GB</div></div></div>
+          <span class="tally rec on"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg></span>
+        </div>
+        <div class="orow">
+          <div class="l"><svg class="i" viewBox="0 0 24 24"><path d="M12 4v10"/><path d="M8 11l4 4 4-4"/><path d="M5 19h14"/></svg>
+            <div><div class="nm">Replay buffer</div><div class="sub">120 s ready · last saved 00:38</div></div></div>
+          <span class="btn sm">Save</span>
+        </div>
+        <div class="err"><svg class="i" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4"/><circle cx="12" cy="17" r=".6"/></svg>
+          <div>Chat overlay lost its browser host. The picture is unaffected; <b>Retry</b> restarts it.</div></div>
+      </div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>One primary action</b>Go live is the only saturated button in the dock; it becomes End stream (red) when live. Everything else is a toggle with a state you can read from the switch position.</div>
+    <div><b>Outputs state what they need</b>Record shows where it writes and in what container; replay shows its buffer cost in RAM; vcam shows registration and consumer count, because "on" without a consumer is a silent failure.</div>
+    <div><b>Errors are inline</b>The failed chat overlay sits in the dock with Retry, not in a toast that disappears. The picture being unaffected is stated, so a red row does not read as "stream is broken".</div>
+  </div>
+
+  <h2 class="sec">2 · Settings</h2>
+  <p class="sectag">Same palette, icon rail, staged diff — plus scope chips instead of OBS's three tabs</p>
+  <div class="win">
+    <div class="whead">
+      <span class="t">Settings</span><span class="chip">Profile · 1080p60</span>
+      <div class="search"><svg class="i" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></svg>Search settings<kbd>Ctrl+K</kbd></div>
+    </div>
+    <div class="wbody">
+      <div class="rail">
+        <div class="grp">SETUP</div>
+        <div class="cat"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.4M12 18.6V21M3 12h2.4M18.6 12H21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7"/></svg>General</div>
+        <div class="cat"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6"/></svg>Video</div>
+        <div class="cat"><svg class="i" viewBox="0 0 24 24"><path d="M4 19V9M9.5 19V5M15 19v-7M20.5 19v-4"/></svg>Audio</div>
+        <div class="cat"><svg class="i" viewBox="0 0 24 24"><path d="M12 3l8 4.5-8 4.5-8-4.5z"/><path d="M4 12l8 4.5 8-4.5"/></svg>Profiles &amp; presets</div>
+        <div class="grp">OUTPUT</div>
+        <div class="cat on"><svg class="i" viewBox="0 0 24 24"><path d="M5 20a10 10 0 0114 0"/><circle cx="12" cy="10" r="2"/></svg>Output<span class="n">3</span></div>
+        <div class="cat"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0"/><circle cx="12" cy="12" r="2"/></svg>Stream</div>
+        <div class="cat"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg>Recording</div>
+        <div class="cat"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/><path d="M12 8v4l3 2"/></svg>Replay &amp; Link</div>
+        <div class="grp">SYSTEM</div>
+        <div class="cat"><svg class="i" viewBox="0 0 24 24"><rect x="2.5" y="6.5" width="19" height="11" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/></svg>Hotkeys</div>
+        <div class="cat"><svg class="i" viewBox="0 0 24 24"><rect x="3.5" y="4" width="7" height="7" rx="1.5"/><rect x="13.5" y="4" width="7" height="7" rx="1.5"/><rect x="3.5" y="13" width="7" height="7" rx="1.5"/><rect x="13.5" y="13" width="7" height="7" rx="1.5"/></svg>Plugins</div>
+        <div class="cat"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg>Advanced</div>
+      </div>
+
+      <div class="pane">
+        <div class="card">
+          <div class="ch">Output mode <span class="chip acc">SHARED</span></div>
+          <div class="srow"><div><div class="lab">Mode</div><div class="desc">Simple chooses encoder settings; Advanced exposes every control per output.</div></div>
+            <div class="seg2"><span class="on">Simple</span><span>Advanced</span></div></div>
+        </div>
+        <div class="card">
+          <div class="ch">Encoder <span class="chip acc">REC</span><span class="chip acc">STREAM</span><span class="chip acc">REPLAY</span></div>
+          <div class="srow"><div><div class="lab">Video encoder</div><div class="desc">Same-LUID hardware when available; software is automatic on failure.</div></div>
+            <div class="ctl">NVENC · HEVC (H.265)<span class="u">H/W</span></div></div>
+          <div class="srow"><div><div class="lab">Rate control</div><div class="desc">CQP holds quality, CBR holds a bitrate for a fixed upload budget.</div></div>
+            <div class="seg2"><span class="on">CQP</span><span>CBR</span><span>VBR</span></div></div>
+          <div class="srow"><div><div class="lab">Quality level</div><div class="desc">18–22 is the useful range at 1080p60.</div></div>
+            <div class="ctl m">CQ 20<span class="u">of 51</span></div></div>
+          <div class="srow"><div><div class="lab">Keyframe interval</div><div class="desc">Shorter recovers faster after loss, at a small bandwidth cost.</div></div>
+            <div class="ctl m">2 s<span class="u">seconds</span></div></div>
+        </div>
+        <div class="card">
+          <div class="ch">Recording <span class="chip warn">RESTARTS OUTPUT</span></div>
+          <div class="srow"><div><div class="lab">File format</div><div class="desc">MKV survives a crash; MP4 is remuxed when the session ends cleanly.</div></div>
+            <div class="ctl">Matroska (.mkv)<span class="u">remux on stop</span></div></div>
+          <div class="srow"><div><div class="lab">Split every</div><div class="desc">Segments are joined into one file when the session ends. 0 disables splitting.</div></div>
+            <div class="ctl m">30 min<span class="u">0 = off</span></div></div>
+          <div class="srow"><div><div class="lab">Replay buffer</div><div class="desc">Keeps the last N seconds in memory so a clip can be saved after the fact.</div></div>
+            <span class="tally buf on"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1116 0 8 8 0 01-16 0z"/><path d="M12 8v4l3 2"/></svg></span></div>
+        </div>
+      </div>
+
+      <div class="side">
+        <span class="kicker">Staged changes</span>
+        <div class="diff"><i></i><div><b>Quality level</b><span class="k">CQ 18 → CQ 20</span></div></div>
+        <div class="diff"><i></i><div><b>Keyframe interval</b><span class="k">1 s → 2 s</span></div></div>
+        <div class="diff"><i></i><div><b>Replay buffer</b><span class="k">off → on</span></div></div>
+        <div style="font-size:10.5px;color:var(--faint);line-height:1.5">Applying stops and restarts the encoder. Nothing is written until you press Apply.</div>
+        <div class="btn ghost" style="justify-content:center">Revert all</div>
+      </div>
+    </div>
+    <div class="wfoot">
+      <span class="chip">3 changes</span>
+      <span style="font-size:10.5px;color:var(--faint)">Toggles elsewhere apply immediately</span>
+      <span class="grow"></span>
+      <div class="btn">Cancel</div><div class="btn pri">Apply</div>
+    </div>
+  </div>
+  <div class="notes">
+    <div><b>Icon rail</b>Twelve categories grouped as Setup / Output / System, each with a 24 px glyph from the same set as the docks. The active one gets the accent bar and accent icon, not a filled block.</div>
+    <div><b>Scope chips replace tabs</b>One encoder card says which outputs a setting affects, instead of OBS's Recording/Streaming/Replay tabs where the same field appears three times and drifts.</div>
+    <div><b>The diff is the point</b>Every staged change shows old → new, and the footer says which changes restart the encoder. Apply is never a leap of faith.</div>
+  </div>
+</div>
+</body>
+</html>
