@@ -38,7 +38,7 @@ carries a value; anything a user reads at speed is 12 px or larger. Integer `fon
 
 **Space.** 4 · 8 · 12 · 16 · 24 · 32. One height per context: table row 22–24, dock header 30, form row 36, control 28.
 
-**Radius.** 2 bars and handles · 3 chips, swatches and tiles · 6 controls and menu rows · 8 inner blocks · 12 docks and cards · 14 window and frame · 999 pills.
+**Radius.** 2 bars and handles · 3 chips, swatches and tiles · 6 controls and menu rows · 8 inner blocks · 12 docks and cards · 14 window and frame · 999 pills. A joined control group may put 0 on the joint side (a segmented control is the only case).
 
 **State.** Every interactive part has hover (+4.5 % white), press (translate 1 px, −8 % brightness), focus (2 px accent
 ring, 2 px offset, keyboard only), disabled (40 % opacity, no hover). A muted meter freezes at the floor; a soloed strip
@@ -59,6 +59,13 @@ engine forbids idle work.
 
 **Honesty.** A disabled control says why. An error is inline with the engine's own text and a Retry where retrying is
 meaningful. A number is never invented — `samples == 0` is "no data", not "0 % loss".
+
+## Consistency check
+
+Every page in this folder is measured, not eyeballed. The check is: no text below 9 px (computed, including `font:` shorthand),
+every computed radius inside the scale above (compound group edges excepted), no horizontal overflow down to a 1000 px
+viewport, and no clipped container. Run it before calling a page done - it is how the 8 px labels, the 4/5/7/10 px radii and
+the one overflowing stage were found.
 
 ## What has no mockup yet
 

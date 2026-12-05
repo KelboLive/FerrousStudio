@@ -42,7 +42,7 @@
   .cap{position:absolute;left:-5px;width:22px;height:11px;border-radius:3px;border:1px solid #2c3444;
        background:linear-gradient(180deg,#4a5464,#232a37);box-shadow:0 2px 5px rgba(0,0,0,.85),inset 0 1px 0 rgba(255,255,255,.3)}
   .cap::after{content:"";position:absolute;left:3px;right:3px;top:4px;height:1px;background:rgba(255,255,255,.45)}
-  .cap::before{content:"";position:absolute;left:calc(50% - 1px);top:2px;bottom:2px;width:2px;border-radius:1px;background:rgba(0,0,0,.35)}
+  .cap::before{content:"";position:absolute;left:calc(50% - 1px);top:2px;bottom:2px;width:2px;border-radius:2px;background:rgba(0,0,0,.35)}
   .mtr{position:relative;border-radius:2px;overflow:hidden;box-shadow:inset 0 0 0 1px #141c2e,inset 0 1px 3px rgba(0,0,0,.8);
     background:linear-gradient(0deg,rgba(55,224,160,.22) 0 66%,rgba(255,192,77,.22) 74% 86%,rgba(255,77,109,.26) 94% 100%)}
   .mtr .scale{position:absolute;inset:0;
@@ -55,14 +55,14 @@
 
   .db{display:flex;align-items:baseline;justify-content:center;gap:2px;font:650 11.5px var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
   .db.hot{color:var(--warn)}
-  .db i{font:8px var(--mono);color:var(--faint);font-style:normal;letter-spacing:0}
-  .pk{display:flex;justify-content:center;gap:4px;font:8px var(--mono);color:#54607a}
+  .db i{font:9px var(--mono);color:var(--faint);font-style:normal;letter-spacing:0}
+  .pk{display:flex;justify-content:center;gap:4px;font:9px var(--mono);color:#54607a}
   .tracks{display:flex;gap:2px;justify-content:center}
-  .tr{font:700 7.5px var(--mono);width:12px;height:12px;display:grid;place-items:center;border-radius:2px;
+  .tr{font:700 9px var(--mono);width:12px;height:12px;display:grid;place-items:center;border-radius:2px;
       background:#0b0e18;border:1px solid #1b2133;color:#3f4859}
   .tr.on{background:rgba(95,139,255,.22);border-color:rgba(95,139,255,.6);color:#cfe0ff}
   .keys{display:grid;grid-template-columns:repeat(2,1fr);gap:4px}
-  .k{height:22px;border-radius:4px;display:grid;place-items:center;font:700 9px var(--mono);
+  .k{height:22px;border-radius:3px;display:grid;place-items:center;font:700 9px var(--mono);
      background:linear-gradient(180deg,#151a26,#0f131d);border:1px solid var(--line);color:var(--muted);
      box-shadow:inset 0 1px 0 rgba(255,255,255,.05)}
   .k.m.on{background:rgba(255,192,77,.18);border-color:rgba(255,192,77,.75);color:#ffe6b0;box-shadow:0 0 10px -3px rgba(255,192,77,.8)}

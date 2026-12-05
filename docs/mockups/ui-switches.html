@@ -47,7 +47,7 @@
   .tally{width:34px;height:30px;border-radius:8px;display:grid;place-items:center;flex:none;
          background:linear-gradient(180deg,#141a27,#0d111b);border:1px solid #232b3d;color:#6f7a90;
          box-shadow:inset 0 1px 0 rgba(255,255,255,.06);position:relative}
-  .tally::after{content:"";position:absolute;left:6px;right:6px;bottom:4px;height:2px;border-radius:1px;background:#1b2231}
+  .tally::after{content:"";position:absolute;left:6px;right:6px;bottom:4px;height:2px;border-radius:2px;background:#1b2231}
   .tally.on{color:#fff;border-color:transparent;text-shadow:0 1px 1px rgba(0,0,0,.35)}
   .tally.on::after{background:rgba(0,0,0,.35)}
   .tally.rec.on{background:linear-gradient(180deg,#ff6b81,#e0344f);box-shadow:0 0 16px -3px rgba(255,77,109,.9), inset 0 1px 0 rgba(255,255,255,.35)}
@@ -67,10 +67,10 @@
   .statechip.cam.on i{background:var(--accent2);box-shadow:0 0 8px var(--accent2)}
 
   /* ---------- C · squared switch ---------- */
-  .sw{width:44px;height:22px;border-radius:4px;background:#05070d;border:1px solid #232b3d;position:relative;flex:none;
+  .sw{width:44px;height:22px;border-radius:3px;background:#05070d;border:1px solid #232b3d;position:relative;flex:none;
       box-shadow:inset 0 1px 3px rgba(0,0,0,.8)}
-  .sw::before{content:"I";position:absolute;left:6px;top:3px;font:700 7px var(--mono);color:#39414f}
-  .sw::after{content:"O";position:absolute;right:6px;top:3px;font:700 7px var(--mono);color:#39414f}
+  .sw::before{content:"I";position:absolute;left:6px;top:3px;font:700 9px var(--mono);color:#39414f}
+  .sw::after{content:"O";position:absolute;right:6px;top:3px;font:700 9px var(--mono);color:#39414f}
   .sw .knob{position:absolute;top:2px;left:2px;width:17px;height:16px;border-radius:3px;
             background:linear-gradient(180deg,#4c5566,#252c39);border:1px solid #39425a;
             box-shadow:0 1px 3px rgba(0,0,0,.8),inset 0 1px 0 rgba(255,255,255,.25);transition:none}

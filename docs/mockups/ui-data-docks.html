@@ -35,7 +35,7 @@
   .pair{display:grid;grid-template-columns:minmax(0,1fr) 318px;gap:16px;align-items:start}
   .stage{background:#05060c;border:1px solid #12172a;border-radius:14px;padding:13px;
          background-image:radial-gradient(120% 80% at 20% 0%,rgba(95,139,255,.045),transparent 60%);
-         display:grid;grid-template-columns:auto auto;gap:13px;justify-content:start;align-items:start}
+         display:flex;flex-wrap:wrap;gap:13px;justify-content:flex-start;align-items:flex-start}
   .stage.solo{grid-template-columns:1fr}
   .stagecap{grid-column:1/-1;display:flex;gap:6px;align-items:center;font:9px var(--mono);color:#556079;letter-spacing:.05em}
 
@@ -376,13 +376,13 @@
             </div>
 
             <div>
-              <div class="lbl" style="margin-bottom:1px">Receiving</div>
+              <div class="lbl" style="margin-bottom:9px">Receiving</div>
               <table class="lt">
                 <tr>
                   <th class="l"></th>
-                  <th class="grp" colspan="3" style="border-bottom:1px solid var(--line-soft)">latency ms</th>
-                  <th class="grp" colspan="3" style="border-bottom:1px solid var(--line-soft)">loss ‰</th>
-                  <th class="grp" colspan="2" style="border-bottom:1px solid var(--line-soft)">window</th>
+                  <th class="grp" colspan="3" style="border-bottom:9px solid var(--line-soft)">latency ms</th>
+                  <th class="grp" colspan="3" style="border-bottom:9px solid var(--line-soft)">loss ‰</th>
+                  <th class="grp" colspan="2" style="border-bottom:9px solid var(--line-soft)">window</th>
                   <th></th>
                 </tr>
                 <tr>

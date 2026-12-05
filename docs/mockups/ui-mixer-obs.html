@@ -43,10 +43,10 @@
   .who .ic{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:1.8;color:var(--muted);flex:none}
   .who .nm{font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .who .tr{display:flex;gap:2px;margin-left:2px}
-  .tr i{font:700 7px var(--mono);font-style:normal;width:10px;height:11px;display:grid;place-items:center;
+  .tr i{font:700 9px var(--mono);font-style:normal;width:10px;height:11px;display:grid;place-items:center;
         border-radius:2px;background:#0b0e18;border:1px solid #1b2133;color:#3f4859}
   .tr i.on{background:rgba(95,139,255,.22);border-color:rgba(95,139,255,.6);color:#cfe0ff}
-  .who .badge{margin-left:auto;font:7.5px var(--mono);letter-spacing:.08em;color:var(--warn);flex:none}
+  .who .badge{margin-left:auto;font:9px var(--mono);letter-spacing:.08em;color:var(--warn);flex:none}
 
   /* horizontal meter: fixed scale on the track, fill clipped, hold tick, clip lamp */
   .meter{position:relative;height:8px;border-radius:3px;overflow:hidden;box-shadow:inset 0 0 0 1px #141c2e;
@@ -62,7 +62,7 @@
   .dbcol{display:flex;align-items:center;gap:10px;justify-content:flex-end}
   .db{font:600 11px var(--mono);font-variant-numeric:tabular-nums;min-width:46px;text-align:right}
   .db.hot{color:var(--warn)}
-  .db i{font:8px var(--mono);color:var(--faint);font-style:normal}
+  .db i{font:9px var(--mono);color:var(--faint);font-style:normal}
 
   /* volume slider: 1 px track, 10 px handle, unity tick */
   .vol{position:relative;height:14px;display:grid;align-items:center}
@@ -73,7 +73,7 @@
              border:1px solid #39425a;box-shadow:0 1px 3px rgba(0,0,0,.8)}
 
   .keys{display:flex;gap:3px}
-  .k{width:22px;height:22px;border-radius:4px;display:grid;place-items:center;font:700 9px var(--mono);
+  .k{width:22px;height:22px;border-radius:3px;display:grid;place-items:center;font:700 9px var(--mono);
      background:var(--raise);border:1px solid var(--line);color:var(--muted)}
   .k.m.on{background:rgba(255,192,77,.2);border-color:var(--warn);color:#ffe6b0}
   .k.s.on{background:rgba(95,139,255,.22);border-color:var(--accent);color:#dce6ff}
@@ -81,7 +81,7 @@
 
   /* ---------- anatomy ---------- */
   .sheet{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:16px}
-  .panel{border:1px solid var(--line);border-radius:10px;background:#0a0c15;overflow:hidden}
+  .panel{border:1px solid var(--line);border-radius:12px;background:#0a0c15;overflow:hidden}
   .panel .hd{padding:8px 12px;border-bottom:1px solid var(--line-soft);font:9.5px var(--mono);letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
   .panel .bd{padding:14px;display:grid;gap:12px}
   .callout{display:grid;gap:8px;font-size:11px;line-height:1.45;color:#9aa6bd}
@@ -96,11 +96,11 @@
   .graph svg{position:absolute;inset:0;width:100%;height:100%}
   .legend{display:flex;gap:14px;font:9.5px var(--mono);color:var(--faint)}
   .legend span{display:flex;align-items:center;gap:5px}
-  .legend i{width:12px;height:2px;border-radius:1px}
+  .legend i{width:12px;height:2px;border-radius:2px}
 
   .states{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
   .st{border:1px solid var(--line);border-radius:6px;background:#0c0f18;padding:8px;display:grid;gap:5px}
-  .st .n{font:8.5px var(--mono);letter-spacing:.08em;color:var(--faint);text-transform:uppercase}
+  .st .n{font:9px var(--mono);letter-spacing:.08em;color:var(--faint);text-transform:uppercase}
   .st .meter{height:7px}
 </style>
 </head>
