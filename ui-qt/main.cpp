@@ -318,11 +318,23 @@ int main(int argc, char *argv[])
     } else if (restoreMode || benchMode) {
         layoutFile = QDir(verifyDir).filePath(QStringLiteral("ferrous-dock-layout.json"));
     } else {
-        const QString dataDir =
-            QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        // A run with its own config dir (the soak, a packaged smoke, any isolated test) must not share
+        // the user's layout: a run that ends with the docks closed would otherwise persist an empty
+        // workspace and the next launch would open with nothing in it.
+        const QByteArray configDir = qgetenv("FERROUS_CONFIG_DIR");
+        const QString dataDir = configDir.isEmpty()
+                ? QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+                : QString::fromLocal8Bit(configDir);
         layoutFile = QDir(dataDir).filePath(QStringLiteral("dock-layout.json"));
     }
     QDir().mkpath(QFileInfo(layoutFile).absolutePath());
+
+    // Evidence flag: close one panel after the startup layout is applied. Used to measure the engine
+    // with a preview that is not on screen (GPU budget: an unshown preview must not compose).
+    QString hidePanelName;
+    const int hidePanelIndex = arguments.indexOf(QStringLiteral("--hide-panel"));
+    if (hidePanelIndex >= 0 && hidePanelIndex + 1 < arguments.size())
+        hidePanelName = arguments.at(hidePanelIndex + 1);
 
     // Evidence/test override for the TikTok settings document. Given, the
     // bridge also uses an in-memory token store, so a packaged smoke test never
@@ -675,6 +687,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("verifyBadMode"), verifyBadMode);
     qml.rootContext()->setContextProperty(QStringLiteral("benchMode"), benchMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyDir"), verifyDir);
+    qml.rootContext()->setContextProperty(QStringLiteral("hidePanelName"), hidePanelName);
     // Accessibility pass: Windows' animation switch, read once and consumed by
     // Theme.reduceMotion (a 0 ms transition still applies its final value).
     const bool animationsEnabled = osAnimationsEnabled();

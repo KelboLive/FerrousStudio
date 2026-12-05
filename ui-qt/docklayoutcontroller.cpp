@@ -1003,6 +1003,19 @@ bool DockLayoutController::saveTo(const QString &path)
     ++m_layoutVersion;
 
     const QJsonObject envelope = buildEnvelope();
+    {
+        // An empty workspace is never a user choice worth keeping: it means every dock was closed when
+        // the app shut down (a test run, a crash mid-teardown). Overwriting the last good layout with it
+        // is how a launch ends up with no docks at all.
+        const QJsonObject workspace = envelope.value(QStringLiteral("workspace")).toObject();
+        if (workspace.value(QStringLiteral("openCount")).toInt(0) == 0
+                && workspace.value(QStringLiteral("floatingCount")).toInt(0) == 0) {
+            setStatus(QStringLiteral("save skipped"),
+                      QStringLiteral("no open panels; keeping the previous layout"));
+            qWarning().noquote() << "[layout] save skipped: no open panels (file left as it was)";
+            return false;
+        }
+    }
     const QByteArray bytes = QJsonDocument(envelope).toJson(QJsonDocument::Indented);
 
     QSaveFile file(path);
@@ -1043,6 +1056,16 @@ bool DockLayoutController::restore()
 
 bool DockLayoutController::restoreOnStartup()
 {
+    // Restoring before captureDefault() would latch m_restoreAttempted with an empty m_defaultLayout,
+    // leaving applyDefault() with nothing to fall back to while a non-transactional LayoutSaver pass
+    // may already have closed every dock.
+    if (m_defaultLayout.isEmpty()) {
+        setStatus(QStringLiteral("restore deferred"),
+                  QStringLiteral("default layout was not captured yet"));
+        qWarning().noquote()
+            << "[layout] restoreOnStartup() before captureDefault(); live layout kept";
+        return false;
+    }
     if (m_restoreAttempted)
         return true;
     m_restoreAttempted = true;
@@ -1079,6 +1102,17 @@ bool DockLayoutController::restoreFrom(const QString &path)
         qWarning().noquote() << "[layout] refused" << QDir::toNativeSeparators(path) << "-"
                              << error;
         return false;
+    }
+
+    {
+        const QJsonObject ws = envelope.value(QStringLiteral("workspace")).toObject();
+        if (ws.value(QStringLiteral("openCount")).toInt(0) == 0
+                && ws.value(QStringLiteral("floatingCount")).toInt(0) == 0) {
+            setStatus(QStringLiteral("restore refused"),
+                      QStringLiteral("saved layout has no open panels; using the default"));
+            qWarning().noquote() << "[layout] refused: saved layout has no open panels";
+            return false;
+        }
     }
 
     QByteArray recovery;
@@ -1563,6 +1597,19 @@ bool DockLayoutController::dockPanel(const QString &name)
     return !dock->isFloating();
 }
 
+bool DockLayoutController::closePanel(const QString &name)
+{
+    auto *dock = KDDockWidgets::DockRegistry::self()->dockByName(name);
+    if (!dock) {
+        setStatus(QStringLiteral("close failed"),
+                  QStringLiteral("unknown panel '%1'").arg(name));
+        return false;
+    }
+    if (dock->isOpen())
+        dock->close();
+    qInfo().noquote() << "[layout] closed panel" << name << "| open:" << dock->isOpen();
+    return !dock->isOpen();
+}
 bool DockLayoutController::activatePanel(const QString &name)
 {
     auto *dock = KDDockWidgets::DockRegistry::self()->dockByName(name);

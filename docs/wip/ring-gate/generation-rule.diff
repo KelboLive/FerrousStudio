@@ -1,0 +1,86 @@
+--- a/crates/ferrous-engine/src/lib.rs
++++ b/crates/ferrous-engine/src/lib.rs
+@@ -268,1 +268,1 @@
+-    "program ring request (held)",
++    "program ring (held)",
+@@ -279,12 +278,0 @@
+-/// How many frames a requested program ring may go unheld before it stops counting as a consumer.
+-/// The shell leases the ring per Qt frame (acquire in `updatePaintNode`, release in `afterFrameEnd`),
+-/// so "held right now" flickers even while a preview is on screen; a full second unheld is a preview
+-/// nobody is showing.
+-const RING_UNHELD_GRACE_FRAMES: u64 = 60;
+-
+-/// A requested ring is not a consumer by itself: a target nobody displays must not compose. Kept as
+-/// a function so the rule is testable without a GPU.
+-fn ring_request_counts_as_consumer(requested: bool, unheld_frames: u64) -> bool {
+-    requested && unheld_frames <= RING_UNHELD_GRACE_FRAMES
+-}
+-
+@@ -3805,3 +3793,11 @@
+ fn preview_target_due(ring_ready: bool, held: bool, published: bool, due: bool) -> bool {
+-    ring_ready && due && (held || !published)
++    ring_ready && due && target_ring_due(held, published)
+ }
++
++/// A target composes while a window holds it, plus the first frame of a generation that has not
++/// published anything yet: no consumer can acquire a ring it has never been handed. This is the
++/// whole rule, and it carries no memory from frame to frame, so one unheld sample can never outlive
++/// the leak it was covering.
++fn target_ring_due(held: bool, published: bool) -> bool {
++    held || !published
++}
+@@ -3962,2 +3958,0 @@
+-    // Frames since a window last held the program ring (see `ring_request_counts_as_consumer`).
+-    let mut program_unheld_frames = 0u64;
+@@ -4412,11 +4406,10 @@
+         // A requested ring is not a consumer: a target nobody displays must not compose (see
+-        // `Renderer::shared_target_held`). The Preview/studio target already refuses to compose while
+-        // unheld; the program target did not, which is how an empty layout kept composing a full
+-        // canvas at the video clock for nobody.
+-        if compositor.shared_target_held(CanvasTarget::Program) {
+-            program_unheld_frames = 0;
+-        } else {
+-            program_unheld_frames = program_unheld_frames.saturating_add(1);
+-        }
+-        let program_ring_wanted =
+-            ring_request_counts_as_consumer(shared_wanted, program_unheld_frames);
++        // `Renderer::shared_target_held`). Same rule as the Preview target: compose while a window
++        // holds the ring, plus the first frame of a generation that has not published yet so a
++        // consumer can acquire it. No hysteresis: `held` is sampled per tick, and a sticky counter
++        // latches (an enable past the grace can never publish the frame that makes `held` true).
++        let program_ring_wanted = shared_wanted
++            && target_ring_due(
++                compositor.shared_target_held(CanvasTarget::Program),
++                compositor.shared_target(CanvasTarget::Program).is_some(),
++            );
+@@ -7549,22 +7542,17 @@
+ #[cfg(test)]
+ mod program_ring_gate_tests {
+-    use super::{RING_UNHELD_GRACE_FRAMES, ring_request_counts_as_consumer};
++    use super::target_ring_due;
+ 
+     #[test]
+-    fn an_unheld_program_ring_stops_counting_after_the_grace_window() {
+-        // A visible preview leases per Qt frame, so the first frames must keep the ring alive...
+-        assert!(ring_request_counts_as_consumer(true, 0));
+-        assert!(ring_request_counts_as_consumer(true, RING_UNHELD_GRACE_FRAMES));
+-        // ...but a preview nobody shows must not keep the program canvas composing for a second.
+-        assert!(!ring_request_counts_as_consumer(
+-            true,
+-            RING_UNHELD_GRACE_FRAMES + 1
+-        ));
++    fn an_unpublished_program_generation_publishes_one_frame() {
++        // The one frame a consumer needs to be able to hold the ring at all: without it, an enable
++        // after the counter had moved would land with nothing to acquire, forever.
++        assert!(target_ring_due(false, false));
+     }
+ 
+     #[test]
+-    fn a_withdrawn_program_ring_never_counts_as_a_consumer() {
+-        assert!(!ring_request_counts_as_consumer(false, 0));
+-        assert!(!ring_request_counts_as_consumer(false, 7));
++    fn a_published_program_generation_composes_only_while_held() {
++        assert!(!target_ring_due(false, true));
++        assert!(target_ring_due(true, true));
+     }
+ }

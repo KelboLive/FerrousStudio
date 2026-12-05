@@ -261,8 +261,9 @@ const GPU_PASSES: [&str; 4] = [
 ];
 
 /// What can keep the main (horizontal) canvas rendering when its preview is hidden.
-const MAIN_REASONS: [&str; 9] = [
-    "main preview or projector window",
+const MAIN_REASONS: [&str; 10] = [
+    "preview readback",
+    "program ring request",
     "stream or recording",
     "replay buffer",
     "virtual camera",
@@ -4392,10 +4393,17 @@ fn render_loop(
         // and no output, active Program Link, virtual camera, studio mode or transition): don't
         // composite it.
         let studio_on = shared.studio_scene.lock().is_some();
+        // The program ring's demand is the request itself: the shell withdraws it when the pane is not
+        // on screen (`SharedPreviewController::setPaneVisible`), which is the only place that knows.
+        // Gating on `shared_target_held` here cannot work: the shell leases per Qt frame, so a tick
+        // between leases would stop publishing, and a consumer can only re-hold by acquiring a new
+        // frame — the preview would latch off. The Preview/studio target keeps its own guard because
+        // its consumer protocol publishes a first frame per generation.
         let main_reasons = {
             let o = shared.outputs.lock();
             [
-                main_due || shared_wanted,
+                main_due,
+                shared_wanted,
                 o.record.is_some() || o.stream.is_some(),
                 o.replay.is_some(),
                 o.vcam.is_some(),

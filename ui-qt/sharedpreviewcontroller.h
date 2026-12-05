@@ -26,6 +26,10 @@ class SharedPreviewController : public QObject
     Q_OBJECT
 
     Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY enabledChanged)
+    // Whether a window currently shows the Preview pane. The engine's ring is a *request*, and a
+    // requested ring keeps the program canvas composing; it may only be open while something draws
+    // it, or an empty layout burns the GPU on a preview nobody sees (docs/GPU-BUDGET.md).
+    Q_PROPERTY(bool paneVisible READ paneVisible WRITE setPaneVisible NOTIFY paneVisibleChanged)
     Q_PROPERTY(bool active READ active NOTIFY statsChanged)
     Q_PROPERTY(bool enginePath READ enginePath NOTIFY statsChanged)
     Q_PROPERTY(double fps READ fps NOTIFY statsChanged)
@@ -63,6 +67,7 @@ public:
                                      QObject *parent = nullptr);
 
     bool enabled() const { return m_enabled; }
+    bool paneVisible() const { return m_paneVisible; }
     bool active() const { return m_active; }
     bool enginePath() const { return m_enginePath; }
     double fps() const { return m_fps; }
@@ -109,6 +114,7 @@ public:
     EnginePreviewSource *engineSource() const { return m_engine; }
 
     void setEnabled(bool enabled);
+    void setPaneVisible(bool visible);
 
     // Diagnostic: switch the local producer format without restarting the
     // shell. Accepted: "bgra8" (default), "rgba16f", "rgba8". The engine path
@@ -117,6 +123,7 @@ public:
 
 signals:
     void enabledChanged();
+    void paneVisibleChanged();
     void statsChanged();
     void producerChanged();
     // The GPU epoch/recovery state or the banner text moved.
@@ -145,6 +152,9 @@ private:
     QElapsedTimer m_started;
 
     bool m_enabled = true;
+    // Default true so behaviour matches a shell that never sets it; Main.qml binds it to the Preview
+    // dock's effective visibility and pushes false as soon as the pane is closed.
+    bool m_paneVisible = true;
     bool m_active = false;
     bool m_enginePath = false;
     bool m_nativeRequested = false;

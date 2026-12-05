@@ -488,6 +488,23 @@ ApplicationWindow {
                || firstRunDialog.visible
     }
 
+    // GPU budget: the engine composes and publishes a preview only while a window shows it. KDDW
+    // reports a closed dock and a non-current tab as `visible: false`, which is exactly "not on
+    // screen". This withdraws the shared ring instead of leaving it requested forever.
+    Binding {
+        target: sharedPreview
+        property: "paneVisible"
+        // KDDW reports a dock as not-visible while it is being re-parented into the dock area, so
+        // without `when:` this pushes false and back during construction, before the engine has a
+        // ring. Only trust it once the startup sequence has settled on a layout.
+        when: root.layoutReady
+        // The panel item, not the dock: KDDW keeps a closed dock's item `visible` until the window is
+        // hidden, while the guest panel inside it reports false for both a closed dock and a
+        // non-current tab (the same signal Stats/Mixer sample on). Binding the dock is why the ring
+        // stayed requested with the pane closed and the GPU sat at ~80 %.
+        value: previewPanel.visible && root.visible && root.visibility !== Window.Minimized
+    }
+
     onNativeFallbackChanged: {
         sharedPreview.enabled = !nativeFallback
         previewBridge.enabled = nativeFallback
@@ -1734,6 +1751,62 @@ ApplicationWindow {
         }
     }
 
+    // Persist the workspace while it is still alive. Neither onClosing nor aboutToQuit works: KDDW has
+    // closed every dock by then, so both see zero open panels (that is how the blank-window envelope was
+    // written). This saves only when the report actually changes, so an idle app writes nothing, and it
+    // does not start until the startup sequence has settled on a layout.
+    property string layoutSignature: ""
+    property bool layoutReady: false
+
+    // A signature of the *layout*, not of the report: tab selection and focus move the report's
+    // tabIndex/currentIndex on their own, which made the autosave write every couple of seconds for
+    // no reason. Only open/floating/tabbed membership, group composition and floating geometry count.
+    function layoutStructureKey() {
+        var key = ""
+        try {
+            const report = JSON.parse(dockLayout.panelReport())
+            const groups = []
+            for (var g = 0; g < report.groups.length; ++g) {
+                const docks = report.groups[g].docks.slice()
+                docks.sort()
+                groups.push(docks.join("+"))
+            }
+            groups.sort()
+            key = "w" + report.floatingWindows + "|g" + groups.join(";")
+            for (var i = 0; i < report.panels.length; ++i) {
+                const panel = report.panels[i]
+                key += "|" + panel.name
+                        + (panel.open ? "o" : "-")
+                        + (panel.floating ? "f" : "-")
+                        + (panel.tabbed ? "t" : "-")
+                if (panel.floatingRect) {
+                    key += Math.round(panel.floatingRect.x) + ","
+                            + Math.round(panel.floatingRect.y) + ","
+                            + Math.round(panel.floatingRect.width) + "x"
+                            + Math.round(panel.floatingRect.height)
+                }
+            }
+        } catch (e) {
+            return ""
+        }
+        return key
+    }
+
+    Timer {
+        id: layoutAutosave
+        interval: 3000
+        repeat: true
+        running: root.layoutReady && root.visible && !verifyMode && !verifyRestoreMode
+                 && !verifyBadMode && !benchMode
+        onTriggered: {
+            const key = root.layoutStructureKey()
+            if (key === "" || key === root.layoutSignature)
+                return
+            root.layoutSignature = key
+            dockLayout.save()
+        }
+    }
+
     Component.onCompleted: {
         buildDefaultLayout()
 
@@ -1765,16 +1838,14 @@ ApplicationWindow {
         // become visible on the first layout pass; visibleChanged covers later).
         root.updateStatsVisibility()
 
-        // First-run migration: only when the run is allowed to prompt (never
-        // --verify/--bench). The offer lands a moment later, after discovery.
-        migrateBridge.startAutoPrompt()
-
         startupLayoutTimer.start()
     }
 
-    // First layout pass: fix the nested-split column widths, capture the
-    // canonical default, then (for normal and restore runs) load the saved
-    // envelope. --verify deliberately keeps the default layout.
+    // First layout pass: fix the nested-split column widths, capture the canonical default, then load the
+    // saved envelope when there is one. `buildDefaultLayout()` above is a registry operation: it leaves
+    // the docks reported open but nothing is materialised in the dock area until a layout pass applies
+    // one. On a first run (no saved envelope) nothing applied the captured default, so the window showed
+    // an empty dock area while every panel read `open: true`.
     Timer {
         id: startupLayoutTimer
         interval: 60
@@ -1782,8 +1853,19 @@ ApplicationWindow {
         onTriggered: {
             root.fitDefaultColumns()
             dockLayout.captureDefault()
-            if (!verifyMode && !benchMode)
-                dockLayout.restoreOnStartup()
+            // --verify and --bench keep the registry-only default: their dock cases materialise panels
+            // themselves, and applying a saved/applied layout first wedges the first tabPanel(). Only a
+            // normal launch needs the default materialised, or the window opens with an empty dock area.
+            if (!verifyMode && !benchMode && !verifyBadMode) {
+                if (!dockLayout.restoreOnStartup())
+                    dockLayout.resetToDefault()
+            }
+            root.layoutReady = true
+            if (hidePanelName !== "")
+                dockLayout.closePanel(hidePanelName)
+            // Migration may rewrite the whole layout (it force-closes every dock first), so it must
+            // not start against a half-built or half-restored workspace.
+            migrateBridge.startAutoPrompt()
         }
     }
 

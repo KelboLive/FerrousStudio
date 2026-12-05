@@ -110,10 +110,10 @@ void SharedPreviewController::setEnabled(bool enabled)
     if (m_engine)
         m_engine->setEnabled(enabled);
 
-    // With the pane off nothing consumes the ring, so restore the engine's
-    // default CPU preview rather than leaving a silently disabled one behind.
-    if (!enabled)
-        applyCpuPreview(true, true);
+    // The engine's CPU preview is work, not a safety net. Only a pane that is on screen may ask for
+    // it, and only when the shared ring is not the source; a disabled feature means the native
+    // child-HWND fallback draws, and that path does read CPU frames.
+    applyCpuPreview(m_paneVisible && !ringIsSource(), true);
 
     if (!m_local) {
         emit enabledChanged();
@@ -144,6 +144,50 @@ void SharedPreviewController::setEnabled(bool enabled)
     emit statsChanged();
 }
 
+void SharedPreviewController::setPaneVisible(bool visible)
+{
+    if (m_paneVisible == visible)
+        return;
+    m_paneVisible = visible;
+
+    // The ring is a request, not a subscription: withdraw it while nothing draws it, or the engine
+    // keeps composing the program canvas for a preview that is not on screen.
+    if (m_engine)
+        m_engine->setEnabled(m_enabled && visible);
+
+    // The local gradient is a 60 Hz D3D11 producer; it must not run for a hidden pane either.
+    if (m_local) {
+        if (m_enabled && visible) {
+            if (!m_local->isRunning()) {
+                const int w = m_local->width() > 0 ? m_local->width() : 960;
+                const int h = m_local->height() > 0 ? m_local->height() : 540;
+                m_local->start(w, h, m_local->format());
+            } else {
+                m_local->setPaused(false);
+            }
+        } else {
+            m_local->setPaused(true);
+        }
+    }
+
+    applyCpuPreview(m_paneVisible && !ringIsSource(), true);
+
+    if (visible) {
+        m_statusText = QStringLiteral("shared texture starting");
+    } else {
+        m_active = false;
+        m_enginePath = false;
+        m_statusText = QStringLiteral("shared texture paused");
+    }
+
+    qInfo().noquote() << "[shared-preview] pane" << (visible ? "shown" : "hidden")
+                      << "| ring"
+                      << ((m_engine && m_engine->enabled()) ? "requested" : "withdrawn");
+    emit paneVisibleChanged();
+    emit producerChanged();
+    emit statsChanged();
+}
+
 bool SharedPreviewController::ringIsSource() const
 {
     if (!m_enabled || !m_engine || m_nativeRequested)
@@ -158,6 +202,10 @@ bool SharedPreviewController::ringIsSource() const
 void SharedPreviewController::applyCpuPreview(bool wanted, bool force)
 {
     if (!m_bridge || m_cpuPreview == -2)
+        return;
+    // A starting handle has no preview config to apply; every call returns E_AGAIN until it is ready.
+    // The 250 ms tick retries, so nothing is lost by waiting.
+    if (!m_bridge->ready())
         return;
     const int target = wanted ? 1 : 0;
     if (!force && m_cpuPreview == target)
@@ -423,7 +471,9 @@ void SharedPreviewController::onStatsTick()
     // Only the shared ring avoids the CPU preview. Everything else (local
     // gradient, native child fallback, disabled pane, unsupported/LUID-mismatch
     // ring) may need the engine's CPU frames, so they are on before use.
-    applyCpuPreview(!ringIsSource());
+    // Only the shared ring avoids the CPU preview, and only while the pane is on screen: a hidden
+    // pane wants neither path.
+    applyCpuPreview(m_paneVisible && !ringIsSource());
 
     qInfo().noquote()
         << QStringLiteral("[shared-preview-stats] path=%1 fps=%2 frames=%3 size=%4x%5 "

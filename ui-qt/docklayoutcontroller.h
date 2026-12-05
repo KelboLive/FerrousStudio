@@ -93,6 +93,9 @@ public:
     Q_INVOKABLE bool tabPanel(const QString &dock, const QString &into);
     Q_INVOKABLE bool floatPanel(const QString &name, int width = 440, int height = 300);
     Q_INVOKABLE bool dockPanel(const QString &name);
+    // Evidence only (--hide-panel <name>): close one panel once the startup layout is applied, so a
+    // run can measure the engine with a preview the user genuinely cannot see.
+    Q_INVOKABLE bool closePanel(const QString &name);
     // Makes `name` the current tab of its KDDW group (open first if closed).
     Q_INVOKABLE bool activatePanel(const QString &name);
     // Resizes the native KDDW floating window that currently holds `name`.

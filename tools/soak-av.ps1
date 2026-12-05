@@ -35,7 +35,10 @@
 # -Shell auto (default) picks qt when the -Exe is/contains ferrous_qt, otherwise
 # egui. The live profile is never modified: -ConfigDir is only a source that is
 # copied to %TEMP%. The app is always stopped before the script exits, even on
-# failure. Only the pid this script started is ever killed.
+# failure. The pid this script started is killed, and so are the encoder children it spawned: an
+# interrupted run used to leave ffmpeg.exe behind, holding the file and the port (18 were found on
+# 2026-12-05). Stale soak encoders from an earlier interrupted run are swept at start; the sweep only
+# matches the soak's own output names, never 'any ffmpeg'.
 #
 # Usage:
 #   pwsh -File tools/soak-av.ps1
@@ -106,6 +109,8 @@ param(
 
     # Keep the isolated temp config and logs after a successful run. The app is
     # still stopped; -Keep never leaves Ferrous running.
+    # Evidence: close this panel after the layout applies (e.g. "preview").
+    [string]$HidePanel = "",
     [switch]$Keep,
 
     # Overwrite an existing -Output file.
@@ -869,12 +874,60 @@ function Find-WindowByProcess([int]$ProcessId) {
         Select-Object -First 1
 }
 
+# Kill encoder processes this run started that outlived the app. The FFmpeg-process output path
+# spawns ffmpeg.exe; if the app is interrupted (crash, killed from outside, hotkey handler stuck) that
+# child keeps running and holds the recording file. Only processes that did not exist before this run
+# launched and that are either the app's own child or name our output are touched.
+function Stop-OrphanEncoders {
+    if (-not $script:AppPid) { return 0 }
+    $stem = if ($script:Output) { [System.IO.Path]::GetFileNameWithoutExtension($script:Output) } else { "" }
+    $killed = 0
+    foreach ($process in @(Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" -ErrorAction SilentlyContinue)) {
+        if ($script:FfmpegBefore -contains $process.ProcessId) { continue }
+        $isOurs = ([int]$process.ParentProcessId -eq [int]$script:AppPid)
+        if (-not $isOurs -and $stem -and $process.CommandLine) {
+            $isOurs = $process.CommandLine.IndexOf($stem, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+        }
+        if (-not $isOurs) { continue }
+        try {
+            Stop-Process -Id $process.ProcessId -Force -ErrorAction Stop
+            $killed++
+        } catch { }
+    }
+    if ($killed -gt 0) {
+        Write-Warning ("stopped {0} encoder process(es) this run left behind" -f $killed)
+    }
+    return $killed
+}
+
+# Encoders from an earlier soak whose parent is gone: nothing will ever stop them, and they keep the
+# file and port open for the next run. Matched only by the soak's own output names.
+function Clear-StaleSoakEncoders {
+    $stale = 0
+    foreach ($process in @(Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" -ErrorAction SilentlyContinue)) {
+        $commandLine = [string]$process.CommandLine
+        if (-not $commandLine) { continue }
+        if ($commandLine.IndexOf("ferrous-ffi-record-", [System.StringComparison]::OrdinalIgnoreCase) -lt 0 -and
+            $commandLine.IndexOf("ferrous-soak-", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        if (Get-Process -Id $process.ParentProcessId -ErrorAction SilentlyContinue) { continue }
+        try {
+            Stop-Process -Id $process.ProcessId -Force -ErrorAction Stop
+            $stale++
+        } catch { }
+    }
+    if ($stale -gt 0) {
+        Write-Step ("swept {0} stale soak encoder(s) from an interrupted run" -f $stale)
+    }
+    return $stale
+}
+
 function Stop-OwnApp {
     if (-not $script:AppProcess) { return }
     try {
         $script:AppProcess.Refresh()
         if ($script:AppProcess.HasExited) {
             if ($null -eq $script:AppExitCode) { $script:AppExitCode = $script:AppProcess.ExitCode }
+            [void](Stop-OrphanEncoders)
             return
         }
         Write-Step "closing Ferrous (pid $($script:AppPid))"
@@ -905,6 +958,7 @@ function Stop-OwnApp {
             $script:AppExitCode = $script:AppProcess.ExitCode
         }
     } catch { }
+    [void](Stop-OrphanEncoders)
 }
 
 function Test-RecordingName([string]$Name, [string]$Stem, [string]$Extension) {
@@ -1731,6 +1785,7 @@ $logPath = Join-Path $WorkDir "ferrous-studio.log"
 $launchTime = Get-Date
 
 try {
+    [void](Clear-StaleSoakEncoders)
     $appEnv = @{
         FERROUS_CONFIG_DIR    = $WorkDir
         FERROUS_PERF_LOG      = "1"
@@ -1754,6 +1809,10 @@ try {
         $seedPath = Join-Path $WorkDir "soak-settings.json"
         [System.IO.File]::WriteAllText($seedPath, $seed)
         $startParams.ArgumentList = @("--settings", $seedPath)
+    if ($HidePanel) {
+        $startParams.ArgumentList += @("--hide-panel", $HidePanel)
+        Write-Step ("hidden panel: {0} (evidence: an unshown preview must not compose)" -f $HidePanel)
+    }
         Write-Step ("settings seed: {0} preset {1} quality {2} -> {3}" -f $Encoder, $Preset, $Quality, $seedPath)
     }
     if ($script:DeviceLossActive) {
@@ -1781,10 +1840,10 @@ try {
         $startParams.RedirectStandardOutput = $script:QtStdOut
         $logPath = Join-Path $script:QtLogDir "ferrous-studio.log"
     }
+    # Snapshot before launch in every mode, so only ffmpeg.exe processes started
+    # by this run are considered ours (the machine may already have unrelated ones).
+    $script:FfmpegBefore = @(Get-FfmpegPids)
     if ($script:DeviceLossActive) {
-        # Snapshot before launch so only ffmpeg.exe processes started by this run
-        # are considered orphans (the machine may already have unrelated ones).
-        $script:FfmpegBefore = @(Get-FfmpegPids)
         Write-Step ("device-loss mode: FERROUS_FORCE_DEVICE_LOSS={0}{1}" -f
             $DeviceLossSpec.Text,
             $(if ($appEnv.ContainsKey("FERROUS_REBUILD_STORM")) { " (FERROUS_REBUILD_STORM=$($appEnv.FERROUS_REBUILD_STORM))" } else { "" }))

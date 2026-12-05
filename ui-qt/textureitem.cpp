@@ -716,8 +716,18 @@ void TextureItem::setEngineProducer(QObject *engineProducer)
     if (m_engineSource) {
         connect(m_engineSource, &EnginePreviewSource::statsChanged, this,
                 &TextureItem::updateMappingText, Qt::QueuedConnection);
-        m_tick.start();
-        update();
+        // Do not schedule a scene-graph sync from inside QML construction: KDDW re-parents this dock
+        // in the same event-loop turn, and updatePaintNode racing that invalidation is where the
+        // first-run access violation (0xC0000005 at instruction pointer 0) lived. One turn later the
+        // window is settled; the preview is one frame later at worst.
+        EnginePreviewSource *armed = m_engineSource;
+        QMetaObject::invokeMethod(this, [this, armed]() {
+            if (m_engineSource != armed)
+                return;
+            qInfo().noquote() << "[texture] engine producer armed after construction";
+            m_tick.start();
+            update();
+        }, Qt::QueuedConnection);
     }
     qInfo().noquote() << "[texture] engine producer ->"
                       << (m_engineSource ? QStringLiteral("shared D3D12 ring")
