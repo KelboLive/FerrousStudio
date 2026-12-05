@@ -38,7 +38,7 @@ defaults), `null`, or an object:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `supported_kinds` | `null` | Array of source kind tags (`"display_capture"`, `"scene"`, ...). Only when given, a source whose kind is not in it is a finding. `[]` means nothing is supported. |
+| `supported_kinds` | `null` | Array of source kind tags (`"display_capture"`, `"scene"`, `"group"`, ...). Only when given, a source whose kind is not in it is a finding. `[]` means nothing is supported. Include `"group"`: a group is an item like any other, so leaving it out reports every group as unsupported. |
 | `check_paths` | `false` | Stat the image, media-file and LUT paths. See the caveat below. |
 
 Any other key is `E_INVALID`: a misspelt option that is silently ignored would switch a check off
@@ -78,6 +78,7 @@ Result:
 | `source_kind_unsupported` | warn | `scenes[i].items[j]` (only with `supported_kinds`) | none |
 | `nested_scene_missing` | error | `scenes[i].items[j]` | `remove_item` (destructive) |
 | `scene_cycle` | error | `scenes[i].items[j]`, every nesting on the loop | none |
+| `group_invalid` | error | `scenes` (the message names the scene, item and field) | none: the model refuses the edit that would create it |
 | `transform_non_finite` | error | `...transform.<field>` | `reset_transform_value` |
 | `transform_scale_zero` | error | `...transform.scale_x` or `scale_y` | `reset_transform_value` |
 | `crop_exceeds_source` | warn | `...transform.crop` | none |

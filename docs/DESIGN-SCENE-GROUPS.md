@@ -681,3 +681,39 @@ package 4 before package 3's tests are green: the QML tree is useless without a 
   scene does), which follows from OBS's own source types (`group`, `scene`).
 - `PARITY-MATRIX.md` is being written by another agent; I read it for consistency and did not edit
   it. If its rows change, §1.5 and §6 still hold against the tree at `cb91799`.
+
+---
+
+## 9. Status log
+
+**2026-12-04, `feat/scene-groups`, based on `4003ade`** (the studio-render target set and the OBS
+properties merge). The model, the engine composition and the FFI are implemented; the Qt tree is
+planned only (see the patch's plan document). What does not match this note:
+
+- **§3.2 says a group may set `rotation` and `opacity`. The code refuses both.** The composition
+  rule in §3.2 is arithmetically right, but it needs the member's **centre** (`centre = A_parent ·
+  child.centre`), and `Transform` carries no size — a layer's `x/y` is the top-left of its
+  unrotated box and rotation happens about the centre the source reports at compose time. A group
+  therefore has no pivot until its members' sizes are known, so a rotated group map cannot be
+  expressed through `SceneItem.transform` alone. Refusing is this note's own rule ("do not fake it
+  by dropping the parent rotation"); implementing it is v2 and needs either a stored group box or a
+  pivot computed in the compose path. Opacity is refused for a different reason: multiplying it
+  into each member is exactly representable and is what this note's formula asks for, but it is
+  **not** what OBS does (OBS fades the composited group, so two overlapping members fade as one
+  image). We refused it rather than ship a group fade that differs from OBS where members overlap.
+- **§5 AC-5 cannot pass as written** (it sets a 30° rotation and 0.8 opacity on a group and expects
+  a composed frame). It becomes: the same two children baked to absolute transforms under a group
+  with `x/y` and a uniform scale compare byte-for-byte (implemented as
+  `crates/ferrous-render/tests/groups.rs`), and the rotation/opacity fields are refused with a
+  path-named error (implemented in `validate_groups`).
+- **§5 AC-8 is not measured.** No `render_bench` row or group-heavy collection has been run on this
+  patch. The no-new-pass claim is structural (`walk()` expands members into the same layer list;
+  a group row adds no layer, asserted in the render test) and still needs the counters.
+- **§3.3's `.json.bak`** is written by the Qt profile store, not by `SceneCollection`; the
+  downgrade path in the module note names it, and it is the Qt store that keeps it.
+- **OBS import is unchanged on purpose** (§1.4): OBS groups stay nested scenes, because an imported
+  OBS group can carry rotation, non-uniform scale, crop, bounds and filters, every one of which a
+  v1 group refuses, and its member alignment resolves against source sizes the importer does not
+  have. Mapping them to real groups would change the picture silently.
+- **Depth:** groups use `MAX_GROUP_DEPTH = 16`, not the nested-scene `MAX_NESTING = 4` (§8.4's
+  recommendation). A deeper chain is a validation error, not silent truncation.

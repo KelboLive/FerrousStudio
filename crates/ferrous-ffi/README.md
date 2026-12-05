@@ -144,6 +144,7 @@ inside the engine.
 | `ferrous_source_remove(handle, id)` | Remove a source and its vertical placement. A clone of it keeps the id and draws nothing. |
 | `ferrous_source_move(handle, id, scene, index)` | Move/reorder by stable id. |
 | `ferrous_source_set_visible(handle, id, visible)` | Show or hide a source. |
+| `ferrous_source_set_parent(handle, id, parent_id, keep_visual)` | Move a source into the group `parent_id`, or to the top level with `0`. `keep_visual=1` rewrites its placement so it stays where it appears on screen. |
 | `ferrous_source_info(handle, id, &w, &h, &error)` | Read native size and last source error. |
 | `ferrous_source_retry(handle, id)` | Ask a failed plugin host to restart; `FERROUS_OK` for any known id (a healthy source ignores it). |
 
@@ -153,6 +154,22 @@ allocates a fresh id, and rename/config/visibility/transform/move/remove-by-id n
 Indices and ids are validated before any mutation. Out-of-range indices, unknown ids, malformed
 JSON, a missing `source` object, an invalid opacity (outside `0.0..=1.0`) or a non-finite
 transform number return `FERROUS_E_INVALID` with a precise message, and change nothing.
+
+**Groups.** A group is an ordinary item whose `source` is `{"kind":"group"}`; membership is the
+member's `parent` field (the id of a group in the same scene, absent or `null` at the top level),
+and the item list order is the draw order inside the group. `ferrous_source_add_json` accepts
+`"parent"` and `"collapsed"`; `ferrous_source_update_json` accepts them as a patch (the parent
+through the same rules as `ferrous_source_set_parent`, without re-basing the placement). Every
+edit is validated centrally after it is applied and rolled back on failure, so a rejected tree is
+never published: a `parent` that is not a group of the same scene, a group inside itself or one of
+its own members, a chain deeper than 16, a clone of a group, and the v1 group restrictions (a
+group is position plus **uniform** scale only — no crop, rotation, opacity, blend, filters, or
+audio beyond `audio_volume`/`audio_muted`) all return `FERROUS_E_INVALID` with a path-named message
+through `ferrous_engine_last_error`. Group visibility, fader and mute multiply down to the members.
+Removing a group removes its members and their vertical placements. `schema_version` is `2` while
+any scene has a group and is written only then, so a document without groups is byte-identical to
+a v1 save; a document whose `schema_version` is newer than `2` is refused by name instead of being
+part-loaded, and a v1 build fails the whole collection on `"kind":"group"` (no partial load).
 
 **`item_json`.** `ferrous_source_add_json` requires `source`; `name`, `visible`, `locked`,
 `keep_running`, `video_filters`, `audio_filters` and `transform` are optional (name defaults to the

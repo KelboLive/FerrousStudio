@@ -870,7 +870,14 @@ source_catalog! {
                  help: "Show another source's picture without capturing it again." },
         "composed by the engine; shows another item's picture without capturing it again"
     ),
-    Plugin { plugin: String::new(), settings: String::from("{}") } => (
+    Group { } => (
+        vec![],
+        true, true,
+        KindUi { group: "scene", group_label: "Scene elements", synthetic: false,
+                 creatable: "immediate", needs_pick: &[],
+                 help: "A container for other sources. Position and uniform scale only." },
+        "a container; its members have this item as their parent. Position and uniform scale only, and its volume and mute apply to its members"
+    ),    Plugin { plugin: String::new(), settings: String::from("{}") } => (
         vec![
             choice("plugin", "Plugin", "plugins", json!("")).address(),
             json_object("settings", "Settings"),
@@ -1030,11 +1037,17 @@ mod tests {
                 kind.default_config["kind"],
                 Value::String(kind.kind.clone())
             );
-            assert!(
-                !kind.fields.is_empty(),
-                "{} has no editable fields",
-                kind.kind
-            );
+            // A kind either has editable fields, or it is composed by the engine and says why it
+            // has none. `group` is the second case: its transform is the transform section and its
+            // members are the Sources tree, so an empty form is correct rather than a missing one.
+            if kind.fields.is_empty() {
+                assert!(kind.engine_owned, "{} has no editable fields", kind.kind);
+                assert!(
+                    kind.note.is_some(),
+                    "{} has no fields and no explanation",
+                    kind.kind
+                );
+            }
         }
     }
 
@@ -1099,7 +1112,7 @@ mod tests {
             .filter(|k| k.engine_owned)
             .map(|k| k.kind.as_str())
             .collect();
-        assert_eq!(engine_owned, ["scene", "clone"]);
+        assert_eq!(engine_owned, ["scene", "clone", "group"]);
     }
 
     #[test]

@@ -1289,3 +1289,53 @@ fn check_options_must_match_between_check_and_fix() {
         "this finding has no automatic repair"
     );
 }
+
+#[test]
+fn a_group_tree_is_valid_and_a_broken_one_is_a_single_error() {
+    // A group with two members (one of them a nested scene) is a legal collection.
+    let mut c = valid();
+    let group = item(10, "Grp", json!({ "kind": "group" }));
+    c["scenes"][0]["items"].as_array_mut().unwrap().push(group);
+    for id in [1, 2] {
+        let items = c["scenes"][0]["items"].as_array_mut().unwrap();
+        let it = items
+            .iter_mut()
+            .find(|i| i["id"] == json!(id))
+            .expect("fixture item");
+        it["parent"] = json!(10);
+    }
+    // The real model agrees the fixture is a group collection.
+    let typed: SceneCollection = serde_json::from_value(c.clone()).expect("a real collection");
+    assert!(typed.scenes[0].has_groups());
+    assert!(
+        typed.validate_groups().is_ok(),
+        "{:?}",
+        typed.validate_groups()
+    );
+
+    let r = check(&c);
+    assert_eq!(r["ok"], true);
+    assert_eq!(findings(&r).len(), 0, "{r}");
+
+    // A group may only scale uniformly: one error, path `scenes`, field named in the message.
+    c["scenes"][0]["items"][2]["transform"]["scale_x"] = json!(3.0);
+    c["scenes"][0]["items"][2]["transform"]["scale_y"] = json!(2.0);
+    let r = check(&c);
+    assert_eq!(r["ok"], false);
+    let f = one(&r, "group_invalid");
+    assert_eq!(f["severity"], "error");
+    assert_eq!(f["path"], "scenes");
+    let message = f["message"].as_str().unwrap();
+    assert!(message.contains("scale_x/scale_y"), "{message}");
+    assert!(message.contains("Grp"), "the item is named: {message}");
+    assert!(
+        f["fix"].is_null(),
+        "there is no automatic repair: the model refuses the edit instead"
+    );
+
+    // One finding per collection, not per item: a second violation does not add a second error.
+    // The Box item lives in the other scene, so its parent names an item that is not in its scene.
+    c["scenes"][1]["items"][0]["parent"] = json!(10);
+    let r = check(&c);
+    assert_eq!(find(&r, "group_invalid").len(), 1, "{r}");
+}

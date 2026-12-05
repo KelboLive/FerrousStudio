@@ -3737,3 +3737,242 @@ fn transition_set_json_replaces_the_collection_transition_and_refuses_the_rest()
         assert_eq!(collection_value(handle)["transition"]["duration_ms"], 900);
     }
 }
+
+#[test]
+fn groups_set_parent_refusals_schema_and_the_v1_restrictions() {
+    let _serial = engine_lock();
+    // SAFETY: plain ABI calls with valid pointers; the guard destroys the handle on drop.
+    unsafe {
+        let engine = EngineHandle::create();
+        let handle = engine.ptr();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        // A v1 document has no schema_version at all (it is only written when it is above 1).
+        let v1 = collection_value(handle);
+        assert!(
+            v1.get("schema_version").is_none(),
+            "a document without groups stays v1: {v1}"
+        );
+
+        // Two plain items at a known placement.
+        let mut ids = Vec::new();
+        for (name, x, y) in [("A", 100.0, 50.0), ("B", -20.0, 8.0)] {
+            let json = CString::new(format!(
+                r#"{{"name":"{name}","source":{{"kind":"color","bgra":[0,0,255,255],"width":8,"height":8}},
+                    "transform":{{"x":{x},"y":{y}}}}}"#
+            ))
+            .unwrap();
+            let mut id = 0u64;
+            assert_eq!(
+                ferrous_source_add_json(handle, 0, json.as_ptr(), &mut id),
+                FERROUS_OK
+            );
+            ids.push(id);
+        }
+        let (a, b) = (ids[0], ids[1]);
+
+        // A group at (40, 24) scaled 2x, created through the same add call every other kind uses.
+        let group_json = CString::new(
+            r#"{"name":"G","source":{"kind":"group"},"transform":{"x":40.0,"y":24.0,"scale_x":2.0,"scale_y":2.0}}"#,
+        )
+        .unwrap();
+        let mut group = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, group_json.as_ptr(), &mut group),
+            FERROUS_OK
+        );
+        assert_ne!(group, 0, "a group is creatable through add_json");
+
+        // A group makes the document v2, and the item is a group.
+        let with_group = collection_value(handle);
+        assert_eq!(with_group["schema_version"], 2);
+        let item = find_item(&with_group, group).expect("the group");
+        assert_eq!(item["source"]["kind"], "group");
+        assert!(item["parent"].is_null(), "a group is top level by default");
+
+        // Moving A in with keep_visual=1 keeps it where it appears: (100, 50) at scale 1 becomes
+        // (30, 13) at scale 0.5 inside the (40, 24) 2x group, which draws back to (100, 50) at 1x.
+        assert_eq!(ferrous_source_set_parent(handle, a, group, 1), FERROUS_OK);
+        let nested = collection_value(handle);
+        let member = find_item(&nested, a).expect("the member");
+        assert_eq!(member["parent"], group);
+        assert_eq!(member["transform"]["x"], 30.0);
+        assert_eq!(member["transform"]["y"], 13.0);
+        assert_eq!(member["transform"]["scale_x"], 0.5);
+        assert_eq!(member["transform"]["scale_y"], 0.5);
+
+        // keep_visual=0 leaves the placement as written: B is now 2x further out, at the group's
+        // own scale, from the group's corner.
+        assert_eq!(ferrous_source_set_parent(handle, b, group, 0), FERROUS_OK);
+        let nested = collection_value(handle);
+        let member = find_item(&nested, b).expect("the second member");
+        assert_eq!(member["parent"], group);
+        assert_eq!(member["transform"]["x"], -20.0);
+        assert_eq!(member["transform"]["scale_x"], 1.0);
+
+        // Refusals keep the collection untouched and name the reason.
+        assert_eq!(
+            ferrous_source_set_parent(ptr::null_mut(), a, group, 1),
+            FERROUS_E_INVALID
+        );
+        assert_eq!(
+            ferrous_source_set_parent(handle, a + 10_000, group, 1),
+            FERROUS_E_INVALID
+        );
+        assert!(
+            handle_error(handle).contains(&format!("{}", a + 10_000)),
+            "an unknown id is named: {}",
+            handle_error(handle)
+        );
+        // A non-group parent (A is inside G, so its own id is a member id).
+        assert_eq!(
+            ferrous_source_set_parent(handle, b, a, 1),
+            FERROUS_E_INVALID
+        );
+        assert!(
+            handle_error(handle).contains("is not a group"),
+            "a non-group parent says so: {}",
+            handle_error(handle)
+        );
+        // A group inside its own member: a nested group inside G, then G into it.
+        let inner_json = CString::new(r#"{"name":"Inner","source":{"kind":"group"}}"#).unwrap();
+        let mut inner = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, inner_json.as_ptr(), &mut inner),
+            FERROUS_OK
+        );
+        assert_eq!(
+            ferrous_source_set_parent(handle, inner, group, 1),
+            FERROUS_OK
+        );
+        assert_eq!(
+            ferrous_source_set_parent(handle, group, inner, 1),
+            FERROUS_E_INVALID
+        );
+        assert!(
+            handle_error(handle).contains("inside itself"),
+            "a cycle is refused by name: {}",
+            handle_error(handle)
+        );
+        // Itself.
+        assert_eq!(
+            ferrous_source_set_parent(handle, group, group, 1),
+            FERROUS_E_INVALID
+        );
+        let after_refusals = collection_value(handle);
+        assert_eq!(
+            find_item(&after_refusals, group).expect("group")["parent"],
+            serde_json::Value::Null,
+            "a refused move changes nothing"
+        );
+
+        // The v1 restrictions are enforced by the same central validation, so a refused edit to a
+        // group is a no-op with the offending field named.
+        for (patch, field) in [
+            (
+                r#"{"transform":{"scale_x":3.0,"scale_y":2.0}}"#,
+                "scale_x/scale_y",
+            ),
+            (r#"{"transform":{"rotation":10.0}}"#, "rotation"),
+            (r#"{"transform":{"opacity":0.5}}"#, "opacity"),
+            (r#"{"transform":{"crop":[1,2,3,4]}}"#, "crop"),
+            (r#"{"transform":{"blend":"multiply"}}"#, "blend"),
+            (
+                r#"{"video_filters":[{"kind":"color_correction","enabled":true,"gamma":1.0,"contrast":1.0,"brightness":0.1,"saturation":1.0,"hue_shift":0.0,"opacity":1.0}]}"#,
+                "video_filters",
+            ),
+            (r#"{"audio_tracks":2}"#, "audio_tracks"),
+            (r#"{"audio_balance":0.5}"#, "audio_balance"),
+        ] {
+            let bad = CString::new(patch).unwrap();
+            assert_eq!(
+                ferrous_source_update_json(handle, group, bad.as_ptr()),
+                FERROUS_E_INVALID,
+                "{patch} must be refused on a group"
+            );
+            let message = handle_error(handle);
+            assert!(
+                message.contains(field),
+                "{patch} must name {field}: {message}"
+            );
+            let unchanged = collection_value(handle);
+            let item = find_item(&unchanged, group).expect("the group");
+            assert_eq!(
+                item["transform"]["scale_x"], 2.0,
+                "{patch} changed the item"
+            );
+            // `rotation` is omitted when it is zero, so absence is the unchanged value.
+            let rotation = item["transform"].get("rotation");
+            assert!(
+                rotation.is_none() || rotation == Some(&serde_json::json!(0.0)),
+                "{patch} changed the rotation: {rotation:?}"
+            );
+            assert_eq!(item["audio_tracks"], 1);
+        }
+
+        // A clone cannot show a group (a group has no picture of its own).
+        let clone = CString::new(format!(
+            r#"{{"name":"Clone","source":{{"kind":"clone","source":{group}}}}}"#
+        ))
+        .unwrap();
+        let mut clone_id = 0u64;
+        assert_eq!(
+            ferrous_source_add_json(handle, 0, clone.as_ptr(), &mut clone_id),
+            FERROUS_E_INVALID
+        );
+        assert!(
+            handle_error(handle).contains("clone"),
+            "a clone of a group says so: {}",
+            handle_error(handle)
+        );
+
+        // A document from a newer build is refused by name rather than half-loaded.
+        let mut future = collection_value(handle);
+        future["schema_version"] = serde_json::json!(3);
+        let text = CString::new(future.to_string()).unwrap();
+        assert_eq!(
+            ferrous_engine_set_collection(handle, text.as_ptr()),
+            FERROUS_E_INVALID
+        );
+        let message = handle_error(handle);
+        assert!(
+            message.contains("schema version 3") && message.contains("version 2"),
+            "a newer document names both versions: {message}"
+        );
+        let survived = collection_value(handle);
+        assert_eq!(
+            find_item(&survived, a).expect("member").get("parent"),
+            Some(&serde_json::json!(group)),
+            "a refused load leaves the live collection alone"
+        );
+
+        // Round trip: the tree and its parent links survive a full save/load.
+        let saved = collection_value(handle);
+        let text = CString::new(saved.to_string()).unwrap();
+        assert_eq!(
+            ferrous_engine_set_collection(handle, text.as_ptr()),
+            FERROUS_OK
+        );
+        let reloaded = collection_value(handle);
+        assert_eq!(reloaded["schema_version"], 2);
+        assert_eq!(find_item(&reloaded, a).expect("member")["parent"], group);
+        assert_eq!(find_item(&reloaded, b).expect("member")["parent"], group);
+        assert_eq!(
+            find_item(&reloaded, a).expect("member")["transform"]["x"],
+            30.0,
+            "keep_visual is stored, not re-applied"
+        );
+
+        // Removing the group takes its members with it (as OBS does), and the document is v1
+        // again once the last group is gone.
+        assert_eq!(ferrous_source_remove(handle, group), FERROUS_OK);
+        let emptied = collection_value(handle);
+        assert!(find_item(&emptied, group).is_none(), "the group is gone");
+        assert!(find_item(&emptied, a).is_none(), "member A went with it");
+        assert!(find_item(&emptied, b).is_none(), "member B went with it");
+        assert!(
+            emptied.get("schema_version").is_none(),
+            "no groups left: the document is v1 again: {emptied}"
+        );
+    }
+}

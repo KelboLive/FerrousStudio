@@ -122,6 +122,11 @@ pub enum SourceConfig {
     /// clone has its own placement, crop and filters; `source` is the
     /// original item's id.
     Clone { source: u64 },
+    /// A flat container of items: the items whose `SceneItem::parent` is this item's id. It draws
+    /// nothing itself; its position and **uniform** scale move its members as a block, its
+    /// `visible` flag hides them (each keeps its own flag), and its `audio_volume`/`audio_muted`
+    /// multiply into theirs. Written only by schema version 2 (see [`crate::groups`]).
+    Group,
     /// A web page (overlays, alerts, chat widgets) rendered by Chromium/Edge.
     Browser {
         url: String,
@@ -186,6 +191,7 @@ impl SourceConfig {
             SourceConfig::Text { .. } => "Text",
             SourceConfig::Scene { .. } => "Scene",
             SourceConfig::Clone { .. } => "Source Clone",
+            SourceConfig::Group => "Group",
             SourceConfig::Browser { .. } => "Browser",
             SourceConfig::Plugin { .. } => "Plugin Source",
             SourceConfig::ObsPlugin { .. } => "OBS Plugin Source",
@@ -650,6 +656,14 @@ pub struct SceneItem {
     pub show_transition: Option<ItemTransition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_transition: Option<ItemTransition>,
+    /// The group this item is a member of: the id of a [`SourceConfig::Group`] item in the **same
+    /// scene**, or `None` for a top-level item. Membership is this field only; `Scene::items` stays
+    /// the flat draw list (see [`crate::groups`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    /// Sources-panel collapse state of a group row. Not used for drawing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
 }
 
 /// How a source appears or disappears when its visibility is switched.
@@ -837,6 +851,20 @@ pub struct VerticalPlacement {
     pub transform: Transform,
 }
 
+/// A main-canvas placement fitted to the vertical canvas width and centred: what an item without
+/// its own vertical placement gets.
+pub(crate) fn auto_vertical(t: &Transform, canvas: (u32, u32), main: (u32, u32)) -> Transform {
+    let s = canvas.0 as f32 / main.0.max(1) as f32;
+    let dy = (canvas.1 as f32 - main.1 as f32 * s) / 2.0;
+    Transform {
+        x: t.x * s,
+        y: t.y * s + dy,
+        scale_x: t.scale_x * s,
+        scale_y: t.scale_y * s,
+        ..*t
+    }
+}
+
 impl Scene {
     /// Vertical-canvas transform and visibility for an item. Items without
     /// their own placement keep the main layout, scaled to the vertical
@@ -849,21 +877,7 @@ impl Scene {
     ) -> (Transform, bool) {
         match self.vertical.iter().find(|p| p.item_id == item.id) {
             Some(p) => (p.transform, p.visible),
-            None => {
-                let s = canvas.0 as f32 / main.0.max(1) as f32;
-                let dy = (canvas.1 as f32 - main.1 as f32 * s) / 2.0;
-                let t = item.transform;
-                (
-                    Transform {
-                        x: t.x * s,
-                        y: t.y * s + dy,
-                        scale_x: t.scale_x * s,
-                        scale_y: t.scale_y * s,
-                        ..t
-                    },
-                    item.visible,
-                )
-            }
+            None => (auto_vertical(&item.transform, canvas, main), item.visible),
         }
     }
 
@@ -1046,6 +1060,13 @@ pub struct SceneCollection {
     /// Used whenever the program scene changes.
     #[serde(default)]
     pub transition: Transition,
+    /// Document schema: 1 until a [`SourceConfig::Group`] exists, 2 after. Absent in a version 1
+    /// file. Kept in step by [`SceneCollection::sync_schema_version`]; see [`crate::groups`].
+    #[serde(
+        default = "crate::groups::schema_v1",
+        skip_serializing_if = "crate::groups::is_v1"
+    )]
+    pub schema_version: u32,
 }
 
 impl Default for SceneCollection {
@@ -1055,6 +1076,7 @@ impl Default for SceneCollection {
             current: 0,
             next_id: 1,
             transition: Transition::default(),
+            schema_version: 1,
         };
         let id = c.alloc_id();
         c.scenes[0].items.push(SceneItem {
@@ -1082,6 +1104,8 @@ impl Default for SceneCollection {
             color: None,
             show_transition: None,
             hide_transition: None,
+            parent: None,
+            collapsed: false,
         });
         c
     }
@@ -1224,7 +1248,7 @@ impl SceneCollection {
     }
 
     /// Where `id` lives: (scene index, item index).
-    fn locate(&self, id: u64) -> Option<(usize, usize)> {
+    pub(crate) fn locate(&self, id: u64) -> Option<(usize, usize)> {
         self.scenes
             .iter()
             .enumerate()
@@ -1247,6 +1271,14 @@ impl SceneCollection {
     pub fn duplicate_item(&mut self, scene: usize, id: u64) -> Option<u64> {
         let target = self.clone_target(id)?;
         let scene = scene.min(self.scenes.len() - 1);
+        // A clone of a group would show nothing (a group has no picture); duplicating a group is
+        // not part of v1.
+        if self
+            .locate(id)
+            .is_some_and(|(si, ii)| matches!(self.scenes[si].items[ii].source, SourceConfig::Group))
+        {
+            return None;
+        }
         let at = self.scenes[scene].items.iter().position(|i| i.id == id)?;
         let new_id = self.alloc_id();
         let src = &self.scenes[scene].items[at];
@@ -1281,6 +1313,8 @@ impl SceneCollection {
         let mut item = copied.clone();
         item.id = new_id;
         item.pending_layout = None;
+        // The group it was in belongs to the scene it was copied from.
+        item.parent = None;
         if reference {
             let target = self.clone_target(copied.id).unwrap_or(copied.id);
             if !matches!(copied.source, SourceConfig::Scene { .. }) {
@@ -1331,6 +1365,12 @@ impl SceneCollection {
             if let Some((_, new)) = remap.iter().find(|(o, _)| *o == p.item_id) {
                 p.item_id = *new;
             }
+        }
+        // A member's `parent` is an item id of this scene: follow the new ids.
+        for item in &mut copy.items {
+            item.parent = item
+                .parent
+                .and_then(|old| remap.iter().find(|(o, _)| *o == old).map(|(_, new)| *new));
         }
         let at = index + 1;
         self.scenes.insert(at, copy);
@@ -1389,13 +1429,26 @@ impl SceneCollection {
             color: None,
             show_transition: None,
             hide_transition: None,
+            parent: None,
+            collapsed: false,
         });
         id
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)?;
-        let mut c: Self = serde_json::from_str(&text)?;
+        Self::from_json_str(&text)
+    }
+
+    /// Parses a collection document, with the checks and repairs `load` applies.
+    ///
+    /// A document whose `schema_version` is newer than this build understands is refused
+    /// **before** it is parsed, with an error naming both versions: the alternative is serde
+    /// failing on whatever new tag it meets first, which names the wrong problem. Group links that
+    /// cannot be honoured are repaired (see [`SceneCollection::repair_groups`]); a group that
+    /// breaks a v1 restriction is a path-named error, never a silently different picture.
+    pub fn from_json_str(text: &str) -> anyhow::Result<Self> {
+        let mut c = Self::parse_checked(text)?;
         if c.scenes.is_empty() {
             c.scenes.push(Scene::new("Scene"));
         }
@@ -1413,10 +1466,37 @@ impl SceneCollection {
         Ok(c)
     }
 
+    /// Parses a collection document and applies only the schema and group checks: a newer
+    /// `schema_version` is refused by name, bad group links are repaired, a group that breaks a v1
+    /// restriction is a path-named error, and `schema_version` is brought in step with the content.
+    /// Nothing else is repaired (the FFI validates ids and clamps `current` itself).
+    pub fn parse_checked(text: &str) -> anyhow::Result<Self> {
+        crate::groups::check_schema_version(text)?;
+        let mut c: Self = serde_json::from_str(text)?;
+        for note in c.repair_groups() {
+            log::warn!("scene groups: {note}");
+        }
+        c.validate_groups().map_err(anyhow::Error::msg)?;
+        c.sync_schema_version();
+        Ok(c)
+    }
+
+    /// The document as pretty JSON, with `schema_version` set to what its content needs (2 only
+    /// while a group exists), so a collection without groups is written exactly as before.
+    pub fn to_json_pretty(&self) -> anyhow::Result<String> {
+        let required = self.required_schema_version();
+        if self.schema_version == required {
+            return Ok(serde_json::to_string_pretty(self)?);
+        }
+        let mut fixed = self.clone();
+        fixed.schema_version = required;
+        Ok(serde_json::to_string_pretty(&fixed)?)
+    }
+
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         // Keep the version that was on disk as `.json.bak`: a bad save (or a load that fell back to
         // defaults) must not be the only copy of someone's scenes.
-        crate::paths::write_atomic(path, serde_json::to_string_pretty(self)?, Some("json.bak"))?;
+        crate::paths::write_atomic(path, self.to_json_pretty()?, Some("json.bak"))?;
         Ok(())
     }
 }

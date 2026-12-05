@@ -187,6 +187,14 @@ impl EngineInner {
         let mut authoritative = self.collection.lock();
         let mut candidate = authoritative.clone();
         let result = change(&mut candidate)?;
+        // The one place every edit passes: group links and the v1 group restrictions are checked
+        // here, so no entry point can store a tree the engine would draw differently from what the
+        // document says. A rejected edit is a no-op like any other.
+        if let Err(message) = candidate.validate_groups() {
+            self.remember_error(message);
+            return Err(FERROUS_E_INVALID);
+        }
+        candidate.sync_schema_version();
         self.publish_collection(&candidate)?;
         *authoritative = candidate;
         Ok(result)
@@ -652,7 +660,7 @@ pub unsafe extern "C" fn ferrous_engine_set_collection(
             Ok(text) => text,
             Err(code) => return code,
         };
-        let mut collection: SceneCollection = match serde_json::from_str(text) {
+        let mut collection: SceneCollection = match SceneCollection::parse_checked(text) {
             Ok(collection) => collection,
             Err(err) => {
                 remember_error(handle, format!("invalid collection JSON: {err}"));
