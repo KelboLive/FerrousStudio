@@ -83,6 +83,7 @@ These either remove GPU work or touch only CPU/disk/lifetime:
 | B5 filter fusion | Fewer passes and intermediates. |
 | B10 plugin isolation | CPU/process only. |
 | B11 latency budget | Instrumentation/queue policy; no new pass. |
+| Encoder effort / first-run NVENC | Turns look-ahead, multipass and B-frames off for NVENC (or the user's explicit choice); measured 12.2 → 10.0 % 3D for a 1080p60 record at the same bitrate. Applied only on a fresh profile when Pre-flight proves NVENC, and never over a saved or seeded choice. |
 
 ### Needs proof — allowed only if every engine and VRAM stay flat or fall
 

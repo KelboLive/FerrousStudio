@@ -707,6 +707,7 @@ impl LinkSender {
                     keyframe_interval_secs: 1,
                     b_frames: 0,
                     custom_args: String::new(),
+                    effort: ferrous_core::EncoderEffort::Auto,
                 };
                 // Ferrous Studio converts (and scales) to NV12 on all cores, so the pipe
                 // carries 1.5 bytes per pixel instead of 4 and FFmpeg's

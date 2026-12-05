@@ -601,6 +601,25 @@ int main(int argc, char *argv[])
     // the Pre-flight library. Attaching requests the one startup check (after
     // the engine is ready, on the library's worker) and every later re-check.
     controls.setPreflight(&preflight);
+    // First-run default: adopt NVENC once both the engine and the encoder probe are ready. The
+    // engine method is idempotent and refuses a saved/migrated profile or a non-stock encoder.
+    // Evidence runs keep their own encoder: a --settings seed or a verify/bench profile is a
+    // deliberate choice, not a stock default.
+    const bool autoEncoderRun = !verifyMode && !benchMode && !verifyRestoreMode
+                                && arguments.indexOf(QStringLiteral("--settings")) < 0;
+    const auto maybeAutoEncoder = [&bridge, &preflight]() {
+        if (!preflight.mediaChecked() || preflight.encoderChoices().isEmpty())
+            return;
+        QStringList names;
+        const QVariantList choices = preflight.encoderChoices();
+        for (const QVariant &choice : choices)
+            names.append(choice.toMap().value(QStringLiteral("value")).toString());
+        bridge.autoSelectEncoderForFreshProfile(names);
+    };
+    if (autoEncoderRun) {
+        QObject::connect(&preflight, &PreflightBridge::mediaChanged, &bridge, maybeAutoEncoder);
+        QObject::connect(&bridge, &EngineBridge::statusChanged, &bridge, maybeAutoEncoder);
+    }
     qInfo().noquote() << "media gate: attached |" << controls.mediaReport();
 
     DiagnosticsBridge diagnostics(&bridge, &config);

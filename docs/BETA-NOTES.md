@@ -29,7 +29,9 @@ a Settings preset if one matters.
 
 ## 3. What works
 
-- **Sources:** Color, Test Pattern, Display Capture (monitor 1, cursor), Application Audio.
+- **Sources:** the engine's catalog (18 kinds on Windows): display (WGC/DXGI), window, game, camera,
+  application audio, image, media, text, color, test pattern, nested scene, clone, group, native and
+  OBS plugins, browser and Ferrous Link receiver, with the matching pickers.
 - **Scenes:** add, remove, rename, reorder, switch live; nested scenes and clones from an import keep
   working.
 - **Filters:** the implemented video and audio filters; planned ones are hidden.
@@ -37,6 +39,9 @@ a Settings preset if one matters.
 - **Mixer:** channels, faders, mute, solo, master, loudness, live devices, per-source audio.
 - **Outputs:** record, stream, replay (start/stop, Save), virtual camera, with real completion; a
   failed recording recovers into a new file.
+- **Encoders:** a fresh NVIDIA profile picks NVENC (`p3`, no B-frames, Balanced effort: 12.2 → 10.0 %
+  3D at 1080p60); the encoder is a picker from the pre-flight probe and **Encoding effort** is
+  Auto/Quality/Balanced. A saved or seeded choice is never overridden.
 - **TikTok LIVE:** sign in, create the room, hand its key to the stream; chat appears in its dock.
 - **OBS import:** one collection per pass; unsupported items are kept as OBS plugin sources.
 - **Layout:** 16 docks, save/restore/reset, three themes.

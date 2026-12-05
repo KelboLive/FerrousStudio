@@ -1625,7 +1625,26 @@ fn zero_copy_config(
     // get different settings (and therefore different sessions on one shared NV12 ring), while two
     // outputs of the same target and settings get the same hash and share one session.
     let (profile, segment_secs) = target_profile(&cfg.target);
-    Some((config.with_profile(profile, segment_secs), format))
+    let mut config = config.with_profile(profile, segment_secs);
+    // `effort` is the user's override of the profile's latency knobs. `Auto` keeps them; the two
+    // explicit values are the measured low-GPU profile and its opposite.
+    match e.effort {
+        ferrous_core::EncoderEffort::Auto => {}
+        ferrous_core::EncoderEffort::Quality => {
+            config.lookahead = true;
+            config.multipass = true;
+            config.b_ref = true;
+        }
+        ferrous_core::EncoderEffort::Balanced => {
+            config.lookahead = false;
+            config.multipass = false;
+            config.b_ref = false;
+            // The measured low-GPU profile has no B-frames at all; forcing the count here makes
+            // the setting mean what its help says even if the caller configured some.
+            config.bframes = 0;
+        }
+    }
+    Some((config, format))
 }
 
 /// Starts an output, encoding on the GPU inside Ferrous when it can (see [`zero_copy_config`]) and
@@ -9157,6 +9176,7 @@ mod zero_copy_tests {
                 keyframe_interval_secs: 2,
                 b_frames: 3,
                 custom_args: String::new(),
+                effort: ferrous_core::EncoderEffort::Auto,
             },
             audio_codec: ferrous_core::AudioCodec::Aac,
             audio_bitrate_kbps: 128,
@@ -9260,6 +9280,43 @@ mod zero_copy_tests {
             ConfigHash::of(&f),
             "different target profiles must not share a session (D5)"
         );
+    }
+
+    /// The effort setting is the user's override of the target profile's latency knobs: `Auto`
+    /// keeps the profile, `Quality` forces look-ahead/multipass/B-frame references on, and
+    /// `Balanced` forces the measured low-GPU profile on. The difference also separates the
+    /// session hashes, so a quality and a balanced output never share one encoder session.
+    #[test]
+    fn encoder_effort_overrides_the_target_profile_knobs() {
+        use ferrous_render::ferrous_nvenc::share::ConfigHash;
+
+        let mut file = tiktok(1920, 1080);
+        file.target = Target::File {
+            path: PathBuf::from("effort.mkv"),
+            format: ferrous_core::RecordingFormat::Mkv,
+        };
+        file.encoder.effort = ferrous_core::EncoderEffort::Auto;
+        let (auto, _) = zero_copy_config(&file).expect("the recording takes the GPU path");
+        assert!(
+            auto.lookahead && auto.multipass && auto.b_ref,
+            "auto on a recording keeps the quality-first profile"
+        );
+
+        let mut balanced = file.clone();
+        balanced.encoder.effort = ferrous_core::EncoderEffort::Balanced;
+        let (low, _) = zero_copy_config(&balanced).expect("the recording takes the GPU path");
+        assert!(!low.lookahead && !low.multipass && !low.b_ref);
+        assert_eq!(low.bframes, 0, "balanced also removes B-frames");
+        assert_ne!(
+            ConfigHash::of(&auto),
+            ConfigHash::of(&low),
+            "a different effort must not share a session"
+        );
+
+        let mut stream = tiktok(1920, 1080);
+        stream.encoder.effort = ferrous_core::EncoderEffort::Quality;
+        let (quality, _) = zero_copy_config(&stream).expect("the stream takes the GPU path");
+        assert!(quality.lookahead && quality.multipass && quality.b_ref);
     }
 
     /// The target profile is applied at the one place the encoder config is constructed (P2-1):

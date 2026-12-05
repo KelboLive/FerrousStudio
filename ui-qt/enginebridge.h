@@ -209,6 +209,10 @@ public:
     // Current engine settings document (for diagnostics and the generation
     // change verify step). Empty on error.
     Q_INVOKABLE QString settingsJson();
+    // First-run default: when the shell has a fresh profile, the engine is still on the stock
+    // libx264 encoder, and pre-flight proved NVENC, switch to h264_nvenc with the measured low-GPU
+    // profile (p3, no B-frames, balanced effort) once. Never overwrites a saved or chosen encoder.
+    Q_INVOKABLE void autoSelectEncoderForFreshProfile(const QStringList &available);
 
     // Scene CRUD (indices are positions in the current collection).
     Q_INVOKABLE bool addScene(const QString &name = QString());
@@ -790,6 +794,8 @@ private:
 
     // Declared before the engine handle: the store flushes before probe() can
     // destroy the engine that produced the pending documents.
+    // One-shot first-run encoder choice (see autoSelectEncoderForFreshProfile).
+    bool m_autoEncoderDone = false;
     ProfileStore *m_profileStore = nullptr;
 
     FerrousEngine *m_engine = nullptr;

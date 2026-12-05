@@ -26,6 +26,40 @@ impl RateControl {
     }
 }
 
+/// How much NVENC effort goes into quality at the same bitrate.
+///
+/// `Auto` keeps the target profile's choices (record: look-ahead, multipass and B-frame references
+/// on; live/replay: off). `Balanced` turns all three off: a 1080p60 record measured about two
+/// points less 3D with it at the same bitrate. `Quality` forces them on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderEffort {
+    #[default]
+    Auto,
+    Quality,
+    Balanced,
+}
+
+impl EncoderEffort {
+    pub const ALL: [EncoderEffort; 3] = [Self::Auto, Self::Quality, Self::Balanced];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Quality => "quality",
+            Self::Balanced => "balanced",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (follows the target)",
+            Self::Quality => "Quality",
+            Self::Balanced => "Balanced (less GPU)",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EncoderSettings {
@@ -42,6 +76,10 @@ pub struct EncoderSettings {
     /// Extra raw FFmpeg arguments appended after the generated ones.
     #[serde(default)]
     pub custom_args: String,
+    /// NVENC effort; `auto` (the default) follows the output's target profile. Ignored by
+    /// encoders other than NVENC and by the FFmpeg path.
+    #[serde(default)]
+    pub effort: EncoderEffort,
 }
 
 impl Default for EncoderSettings {
@@ -61,6 +99,7 @@ impl EncoderSettings {
             keyframe_interval_secs: 2,
             b_frames: 2,
             custom_args: String::new(),
+            effort: EncoderEffort::Auto,
         }
     }
 

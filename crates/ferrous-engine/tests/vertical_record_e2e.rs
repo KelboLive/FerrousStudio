@@ -244,13 +244,19 @@ fn vertical_failure_does_not_stop_the_main_recording() {
     });
     // The main recording is untouched: still active, still the same file, no retry state of its
     // own was disturbed.
-    assert!(engine.is_recording(), "the main recording must still be running");
-    assert!(engine.status().recording.active);
-    assert_eq!(engine.status().recording_path.as_deref(), Some(main.as_path()));
-
-    let warned = events.iter().any(
-        |e| matches!(e, EngineEvent::Error(m) if m.contains("Vertical recording stopped")),
+    assert!(
+        engine.is_recording(),
+        "the main recording must still be running"
     );
+    assert!(engine.status().recording.active);
+    assert_eq!(
+        engine.status().recording_path.as_deref(),
+        Some(main.as_path())
+    );
+
+    let warned = events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Error(m) if m.contains("Vertical recording stopped")));
     assert!(
         warned,
         "expected a 'Vertical recording stopped' event; got: {events:#?}"
@@ -258,7 +264,10 @@ fn vertical_failure_does_not_stop_the_main_recording() {
 
     // The main file keeps recording for a bit longer and stops cleanly.
     std::thread::sleep(Duration::from_millis(1500));
-    assert!(engine.status().recording.active, "still recording after the vertical failure");
+    assert!(
+        engine.status().recording.active,
+        "still recording after the vertical failure"
+    );
     engine.stop_recording();
     wait_for("the main recording to be saved", || {
         engine

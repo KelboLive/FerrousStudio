@@ -1491,7 +1491,14 @@ mod tests {
             assert!(value.get(key).is_some(), "missing {key}");
         }
         // No OutputSlot/subject of its own: these never appear on this entry.
-        for key in ["target", "reconnecting", "connected", "error", "bitrate_kbps", "speed"] {
+        for key in [
+            "target",
+            "reconnecting",
+            "connected",
+            "error",
+            "bitrate_kbps",
+            "speed",
+        ] {
             assert!(value.get(key).is_none(), "unexpected {key}");
         }
         assert_eq!(value["state"], "running");

@@ -4533,6 +4533,70 @@ QString EngineBridge::settingsJson()
     return json;
 }
 
+void EngineBridge::autoSelectEncoderForFreshProfile(const QStringList &available)
+{
+    if (m_autoEncoderDone || m_profileStore == nullptr || !m_ready)
+        return;
+    // A fresh store can hold an in-memory "{}" document, so `hasSettingsDocument()` is not a
+    // reliable "the user has a profile" test; the file is.
+    if (QFileInfo::exists(m_profileStore->settingsPath())
+        || m_profileStore->origin() != QStringLiteral("fresh")) {
+        return; // a migrated or saved profile is the user's choice, not a default
+    }
+    if (!available.contains(QStringLiteral("h264_nvenc")))
+        return;
+    if (m_settingsPending) {
+        // Re-check after the startup apply settles; never race it.
+        QTimer::singleShot(500, this,
+                           [this, available] { autoSelectEncoderForFreshProfile(available); });
+        return;
+    }
+    QJsonParseError parseError{};
+    const QJsonDocument parsed = QJsonDocument::fromJson(settingsJson().toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !parsed.isObject())
+        return;
+    QJsonObject settings = parsed.object();
+    const QJsonObject stream = settings.value(QStringLiteral("stream")).toObject();
+    const QJsonObject record = settings.value(QStringLiteral("record")).toObject();
+    const bool sameAsStream = record.value(QStringLiteral("same_as_stream")).toBool();
+    const QString streamEncoder = stream.value(QStringLiteral("encoder"))
+                                      .toObject()
+                                      .value(QStringLiteral("encoder"))
+                                      .toString();
+    const QString recordEncoder = record.value(QStringLiteral("encoder"))
+                                      .toObject()
+                                      .value(QStringLiteral("encoder"))
+                                      .toString();
+    // Only replace the stock CPU default. Any other value is a deliberate choice.
+    if ((!streamEncoder.isEmpty() && streamEncoder != QStringLiteral("libx264"))
+        || (!sameAsStream && !recordEncoder.isEmpty()
+            && recordEncoder != QStringLiteral("libx264"))) {
+        return;
+    }
+    const auto tuned = [](QJsonObject encoder) {
+        // The measured low-GPU profile: p3, no B-frames, look-ahead/multipass off. Same bitrate.
+        encoder.insert(QStringLiteral("encoder"), QStringLiteral("h264_nvenc"));
+        encoder.insert(QStringLiteral("preset"), QStringLiteral("p3"));
+        encoder.insert(QStringLiteral("b_frames"), 0);
+        encoder.insert(QStringLiteral("effort"), QStringLiteral("balanced"));
+        return encoder;
+    };
+    QJsonObject nextStream = stream;
+    nextStream.insert(QStringLiteral("encoder"),
+                      tuned(stream.value(QStringLiteral("encoder")).toObject()));
+    settings.insert(QStringLiteral("stream"), nextStream);
+    if (!sameAsStream) {
+        QJsonObject nextRecord = record;
+        nextRecord.insert(QStringLiteral("encoder"),
+                          tuned(record.value(QStringLiteral("encoder")).toObject()));
+        settings.insert(QStringLiteral("record"), nextRecord);
+    }
+    m_autoEncoderDone = true;
+    qInfo().noquote()
+        << "[encoder] NVENC available on a fresh profile; using h264_nvenc p3, balanced effort";
+    applySettingsAsync(QString::fromUtf8(QJsonDocument(settings).toJson(QJsonDocument::Compact)));
+}
+
 bool EngineBridge::saveCollectionTo(const QString &path)
 {
     if (m_engine == nullptr) {

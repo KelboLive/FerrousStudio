@@ -146,7 +146,8 @@ dumped to `%TEMP%`; recordings go to your Videos folder by default. Scenes exist
 | File name | `%Y-%m-%d %H-%M-%S` | A `strftime` pattern. `%Y-%m-%d %H-%M-%S` gives `2026-12-03 19-07-05`. Characters Windows forbids become `-`. |
 | Format | Matroska (`.mkv`), crash-safe | Also MPEG-4 (`.mp4`), Fragmented MP4 (`.mp4`, crash-safe), QuickTime (`.mov`), MPEG-TS (`.ts`), FLV (`.flv`). |
 | Use the streaming encoder settings | off | On makes recording reuse the stream encoder. |
-| Encoder | `libx264` (software) | This is a text field, not a picker, because the config service cannot enumerate encoders yet. Type the FFmpeg encoder name, e.g. `h264_nvenc`, `hevc_nvenc`, `libx264`. |
+| Encoder | `h264_nvenc` on a fresh NVIDIA profile, otherwise `libx264` | A picker filled from the Pre-flight probe (NVENC H.264/HEVC/AV1 and libx264); choose the CPU entry to force software. Type a name only for an encoder the probe does not list. |
+| Encoding effort | Balanced on a fresh NVIDIA profile | **Auto** follows the target (quality-first for a file, latency-first for a live stream), **Quality** forces look-ahead, multipass and B-frame references on, **Balanced** turns them off and removes B-frames: about two points less 3D at 1080p60 for the same bitrate. NVENC only. |
 | Rate control | Constant quality (CRF/CQ) | `CBR`, `VBR`, `Constant quality (CRF/CQ)` or `CQP`. Bitrate shows for CBR/VBR; Quality shows for the constant-quality and CQP modes. |
 | Quality | 20 | Lower is better and bigger. 18–23 is typical for H.264. |
 | Audio codec / bitrate / tracks | AAC / 192 kbps / track 1 | Tracks you enable here are the tracks the file can contain (up to 6). |
@@ -217,9 +218,10 @@ deliberately stores no secrets, so after a restart you type the key again.
 
 ### Start the stream
 
-1. `Settings → Stream → Streaming encoder`: **Encoder** (text field; `h264_nvenc` for GPU),
-   **Rate control**, **Bitrate**, **Quality**, and under the advanced toggle the preset, keyframe
-   interval, B-frames and **Custom FFmpeg options**. The default is `libx264` CBR 6000 kbps.
+1. `Settings → Stream → Streaming encoder`: **Encoder** (picker; on a fresh NVIDIA profile it is
+   already `h264_nvenc` with the Balanced effort), **Rate control**, **Bitrate**, **Quality**, and
+   under the advanced toggle the preset, the **Encoding effort**, keyframe interval, B-frames and
+   **Custom FFmpeg options**. Without NVENC the default is `libx264` CBR 6000 kbps.
 2. In **Controls**, press **Session** to open the session editor. It has two choices:
    - **Saved stream settings** — sends no credentials; the engine uses the Settings document.
    - **Custom server + key** — a server field and a masked key field. The key is passed straight to

@@ -98,6 +98,7 @@ pub fn encoder_settings(e: &EncoderInfo, level: Level) -> EncoderSettings {
         keyframe_interval_secs: 2,
         b_frames,
         custom_args: String::new(),
+        effort: ferrous_core::EncoderEffort::Auto,
     }
 }
 

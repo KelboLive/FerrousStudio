@@ -322,6 +322,16 @@ fn encoder_fields(prefix: &str, affects: Affects, hide_when_same: bool) -> Vec<F
             .help("Encoder-specific speed/quality preset. Empty uses the encoder's default.")
             .source("probe.encoder_presets")
             .adv(),
+        Field::new(p("effort"), "Encoding effort", Kind::Enum)
+            .options(
+                ferrous_core::EncoderEffort::ALL
+                    .iter()
+                    .map(|e| opt(e.label(), e))
+                    .collect(),
+            )
+            .help("NVENC only. Balanced turns off look-ahead, multipass and B-frames: about two points less 3D at 1080p60, same bitrate.")
+            .adv()
+            .kw("nvenc lookahead multipass b-frames gpu"),
         Field::new(p("keyframe_interval_secs"), "Keyframe interval", Kind::Int)
             .range(1, 10)
             .unit("s")
