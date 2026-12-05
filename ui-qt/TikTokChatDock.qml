@@ -245,12 +245,28 @@ Rectangle {
                     width: feed.width
                     height: rowLayout.implicitHeight + 8
 
+                    // Row washes are kept faint on purpose: the message text is 13 px and must
+                    // stay >= 14.5:1 on them (docs/A11Y-GAPS.md; Theme.text on the gift wash
+                    // was 11.25:1 at the old 20 % accent). 4 % accent / 3 % white measure
+                    // 15.04 / 14.84 (Graphite), 14.99 / 14.78 (Glass), 17.84 / 17.19 (Broadcast).
+                    // A gift also keeps a 2 px leading bar, so the wash is not the only cue.
                     Rectangle {
                         anchors.fill: parent
-                        color: kind === "gift" ? Theme.accentSoft
-                               : kind === "error" ? Qt.rgba(1, 1, 1, 0.04)
+                        color: kind === "gift" ? Qt.rgba(Theme.accent.r, Theme.accent.g,
+                                                         Theme.accent.b, 0.04)
+                               : kind === "error" ? Qt.rgba(1, 1, 1, 0.03)
                                : "transparent"
                         radius: 4
+
+                        Rectangle {
+                            visible: kind === "gift"
+                            anchors.left: parent.left
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            width: Theme.focusWidth
+                            radius: 1
+                            color: Theme.accent2
+                        }
                     }
 
                     RowLayout {
@@ -274,10 +290,15 @@ Rectangle {
                             Layout.fillWidth: true
                             text: summary
                             textFormat: Text.PlainText
-                            color: kind === "system" ? Theme.faint
-                                   : kind === "error" ? Theme.warn : Theme.text
+                            // Message text is always full-contrast ink at 13 px (>= 14.5:1 on the
+                            // panel in all three themes). The kind lives in the glyph, its tint and
+                            // the row wash, never in dimmed text: system lines are italic instead of
+                            // faint (5.1:1), errors keep their amber "!" glyph instead of amber
+                            // text (9.8-10.1:1).
+                            color: Theme.text
                             font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontTable
+                            font.pixelSize: Theme.fontTitle
+                            font.italic: kind === "system"
                             wrapMode: Text.WordWrap
                         }
 

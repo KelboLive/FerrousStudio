@@ -274,7 +274,7 @@ Item {
             elide: Text.ElideRight
             color: (row.sourceVisible && !row.dimmed)
                    ? ((row.selected || hover.hovered) ? Theme.text : Theme.muted)
-                   : Theme.faint
+                   : ((row.selected || hover.hovered) ? Theme.muted : Theme.faint)
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontBody
             font.weight: row.selected ? Font.DemiBold : Font.Normal
@@ -334,7 +334,8 @@ Item {
         Text {
             visible: row.isGroup
             text: row.childCount
-            color: Theme.faint
+            // faint on the hover/selected fill is 3.64:1 (9 px text); muted is 4.62:1.
+            color: (row.selected || hover.hovered) ? Theme.muted : Theme.faint
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMicro
             horizontalAlignment: Text.AlignRight

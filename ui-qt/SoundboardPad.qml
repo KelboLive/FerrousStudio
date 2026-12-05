@@ -56,8 +56,16 @@ Rectangle {
             return Theme.lerp(baseColor, Qt.rgba(1, 1, 1, 1), 0.10);
         return baseColor;
     }
-    readonly property color ink: Theme.inkOn(fillColor)
-    readonly property color subInk: Qt.rgba(ink.r, ink.g, ink.b, 0.64)
+    // Ink is measured against the fill it is drawn on rather than decided from
+    // a luma threshold alone (docs/A11Y-GAPS.md §3): the 25 % active lightening
+    // kept white ink at 2.97 teal / 3.15 amber / 3.59 green, where black
+    // measures 7.07 / 6.66 / 5.86, so the active pad swaps ink. Fills that
+    // already passed keep the palette's choice. The fill ladder (rest, hover,
+    // pressed, active) is unchanged. The second line keeps its 64 % hierarchy
+    // wherever that still clears AA and goes to full ink where it does not
+    // (9 px at 64 % measured 2.88-4.81).
+    readonly property color ink: Theme.legibleInk(fillColor)
+    readonly property color subInk: Theme.subInkOn(ink, fillColor)
 
     property bool pressedFlash: false
 
