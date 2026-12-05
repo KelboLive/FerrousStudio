@@ -218,9 +218,12 @@ private:
 };
 
 // One Ferrous Link receiver card: the `role:"receiver"` entries in the same
-// outputs snapshot. All numbers are the link crate's `LinkQuality`; formatted
-// strings keep the per-mille units honest (‰) and say "no data" when
+// outputs snapshot. The quality numbers are the link crate's `LinkQuality`;
+// formatted strings keep the per-mille units honest (‰) and say "no data" when
 // `samples == 0` or `decodes == 0` instead of printing a perfect-zero row.
+// `state`/`stateText`/`errorText`/`rateText` are the live session state
+// (`connected`, the receiver's error, fps/kbps/RTT/latency); the quality window
+// survives a disconnect, so the card must show both.
 class LinkReceiverModel final : public QAbstractListModel
 {
     Q_OBJECT
@@ -249,6 +252,11 @@ public:
         RatesTextRole,
         DecodeTextRole,
         WindowTextRole,
+        // Live session state (from `ReceiverStats`), not part of the quality window.
+        StateRole,
+        StateTextRole,
+        ErrorTextRole,
+        RateTextRole,
     };
     Q_ENUM(Roles)
 
@@ -275,6 +283,12 @@ public:
         QString ratesText;
         QString decodeText;
         QString windowText;
+        // `live` (connected), `error` (the receiver has a session error) or `offline`
+        // (no session: connecting or retrying). The quality window above may be stale.
+        QString state;
+        QString stateText;
+        QString errorText;
+        QString rateText;
     };
 
     explicit LinkReceiverModel(QObject *parent = nullptr);

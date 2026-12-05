@@ -1,17 +1,18 @@
 //! Receiving side: connects (by discovered name or address), decodes, and
 //! reconnects automatically.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ferrous_core::VideoFrame;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::codec::{self, LosslessDecoder};
 use crate::discovery;
@@ -326,6 +327,10 @@ pub(crate) struct Timeline {
     stats: Option<Arc<ReceiverStats>>,
     next_seq: u64,
     handed_seq: Option<u64>,
+    /// Bumped by [`Timeline::clear`]. A `PlayOut` remembers the session it first showed a picture
+    /// in and drops pictures once it belongs to an older one: a decoder thread that outlives its
+    /// session (see `StreamSink`) must not repaint the next session's timeline with stale frames.
+    session: u64,
 }
 
 /// More waiting than this means nobody is taking frames (the source isn't
@@ -349,6 +354,7 @@ impl Timeline {
             stats,
             next_seq: 0,
             handed_seq: None,
+            session: 0,
         }
     }
 
@@ -391,6 +397,8 @@ impl Timeline {
         self.queue.clear();
         self.current = None;
         self.handed_seq = None;
+        // Ends the session for any decoder that still holds a `PlayOut` (see the field comment).
+        self.session = self.session.wrapping_add(1);
     }
 
     fn take_due(&mut self, nv12_only: bool) -> Option<VideoFrame> {
@@ -472,6 +480,131 @@ fn explain(addr: &str, e: &anyhow::Error) -> String {
              on the sending PC."
         ),
         _ => e.to_string(),
+    }
+}
+
+/// Per-source-address handshake rate limit: at most [`HANDSHAKE_LIMIT`] handshakes per address per
+/// [`HANDSHAKE_WINDOW`], tracking at most [`HANDSHAKE_MAX_IPS`] addresses.
+///
+/// This is the mechanism `docs/LINK_THREAT_MODEL.md` (L-6) and `docs/LINK_PROTOCOL_V4.md` already
+/// promise ("12 attempts per 10 s per IP, on top of the 8 concurrent handshake cap") and that the
+/// code did not have: without it any peer could retry a PIN guess as fast as it could
+/// connect/disconnect, eight at a time.
+///
+/// The accept loop that must consult it lives in `sender.rs` (owned by another lane), so the
+/// limiter is implemented and tested here and wired in with one call before a handshake starts:
+///
+/// ```ignore
+/// static HANDSHAKES: OnceLock<HandshakeLimiter> = OnceLock::new();
+/// if let Err(refused) = HANDSHAKES.get_or_init(HandshakeLimiter::new).check(peer.ip()) {
+///     log::warn!("Ferrous Link: {}", refused.message(peer.ip()));
+///     let _ = sock.shutdown(Shutdown::Both);
+///     continue;
+/// }
+/// ```
+///
+/// A legitimate user who retries too fast gets [`HandshakeRefusal::message`] (check the PIN, wait
+/// the stated seconds) instead of the old behaviour: a silently dropped socket that surfaced as
+/// "failed to fill whole buffer". A wrong PIN now costs at most [`HANDSHAKE_LIMIT`] attempts per
+/// window. The map is capped: past [`HANDSHAKE_MAX_IPS`] the longest-idle address is evicted, so a
+/// flood from many addresses cannot make it grow (an evicted address may get one extra window,
+/// which is the price of the bound).
+pub struct HandshakeLimiter {
+    inner: Mutex<HashMap<IpAddr, Attempts>>,
+}
+
+#[derive(Clone, Copy)]
+struct Attempts {
+    window_start: Instant,
+    count: u32,
+    last: Instant,
+}
+
+/// Handshakes allowed per address per [`HANDSHAKE_WINDOW`].
+pub const HANDSHAKE_LIMIT: u32 = 12;
+/// The window the limit is measured over.
+pub const HANDSHAKE_WINDOW: Duration = Duration::from_secs(10);
+/// Addresses tracked at once.
+pub const HANDSHAKE_MAX_IPS: usize = 64;
+
+/// Why a handshake was refused, and how long the peer should wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandshakeRefusal {
+    pub retry_after: Duration,
+}
+
+impl HandshakeRefusal {
+    /// Log line (and, where the transport allows one, the message for the peer): it must tell a
+    /// legitimate user what to do rather than look like a crash.
+    pub fn message(&self, ip: IpAddr) -> String {
+        format!(
+            "too many pairing attempts from {ip} (limit {HANDSHAKE_LIMIT} per {} s). Check the PIN \
+             matches on both PCs, then try again in {} s.",
+            HANDSHAKE_WINDOW.as_secs(),
+            self.retry_after.as_secs().max(1),
+        )
+    }
+}
+
+impl std::fmt::Display for HandshakeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "too many pairing attempts; wait {} s and check the PIN",
+            self.retry_after.as_secs().max(1)
+        )
+    }
+}
+
+impl Default for HandshakeLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HandshakeLimiter {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Counts one handshake attempt from `ip`; `Err` while that address is over the limit.
+    pub fn check(&self, ip: IpAddr) -> Result<(), HandshakeRefusal> {
+        self.check_at(ip, Instant::now())
+    }
+
+    /// `check` with an explicit clock, so the window can be tested without sleeping.
+    fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), HandshakeRefusal> {
+        let mut map = self.inner.lock();
+        if !map.contains_key(&ip) && map.len() >= HANDSHAKE_MAX_IPS {
+            if let Some(oldest) = map.iter().min_by_key(|(_, a)| a.last).map(|(k, _)| *k) {
+                map.remove(&oldest);
+            }
+        }
+        let entry = map.entry(ip).or_insert(Attempts {
+            window_start: now,
+            count: 0,
+            last: now,
+        });
+        if now.saturating_duration_since(entry.window_start) >= HANDSHAKE_WINDOW {
+            entry.window_start = now;
+            entry.count = 0;
+        }
+        entry.last = now;
+        if entry.count >= HANDSHAKE_LIMIT {
+            let elapsed = now.saturating_duration_since(entry.window_start);
+            return Err(HandshakeRefusal {
+                retry_after: HANDSHAKE_WINDOW.saturating_sub(elapsed),
+            });
+        }
+        entry.count += 1;
+        Ok(())
+    }
+
+    /// Addresses currently tracked (never above [`HANDSHAKE_MAX_IPS`]).
+    pub fn tracked(&self) -> usize {
+        self.inner.lock().len()
     }
 }
 
@@ -603,6 +736,241 @@ fn audio_pcm(p: &[u8]) -> &[u8] {
     p.get(8..).unwrap_or(&[])
 }
 
+/// The sender-clock → local-clock mapping the video pacer is currently using, published so the audio
+/// delay line can put audio on the same clock.
+///
+/// Video is due at `sender_ts + base + delay` on the receiver's monotonic clock (see [`Pacer`]).
+/// Audio messages carry a sender wall-clock stamp in the same domain, so the identical formula
+/// places a chunk against the picture instead of playing it the moment it arrives
+/// (link-protocol audit #4: audio ran 1–9 frames ahead of video by exactly this delay).
+struct PaceClock {
+    /// The pacer's sliding-minimum transit (sender wall clock → local monotonic, µs).
+    /// [`PACE_UNKNOWN`] until the pacer has seen a frame in this session.
+    base_us: AtomicI64,
+    /// The pacer's current jitter delay (µs).
+    delay_us: AtomicI64,
+}
+
+/// No video frame has reached the pacer yet in this session.
+const PACE_UNKNOWN: i64 = i64::MIN;
+
+impl Default for PaceClock {
+    fn default() -> Self {
+        Self {
+            base_us: AtomicI64::new(PACE_UNKNOWN),
+            delay_us: AtomicI64::new(0),
+        }
+    }
+}
+
+/// A chunk of decoded PCM waiting for its slot in the audio clock.
+struct AudioChunk {
+    due_us: u64,
+    samples: Vec<f32>,
+}
+
+struct AudioQueue {
+    chunks: VecDeque<AudioChunk>,
+    samples: usize,
+}
+
+/// Buffered audio must never cost more than this much wall time: the video pacer's delay tops out
+/// at 150 ms, so 400 ms leaves room for it plus one network burst while still bounding the latency a
+/// late-starting link can accumulate.
+const AUDIO_QUEUE_MAX_SPAN_US: u64 = 400_000;
+/// Absolute cap: 64 000 interleaved samples = 32 000 stereo frames ≈ 0.67 s at 48 kHz. Catches the
+/// case where every chunk was clamped to "play now" (a stall) and so contributes no span.
+const AUDIO_QUEUE_MAX_SAMPLES: usize = 64_000;
+/// How long the release thread sleeps when the queue is empty or the head is far away. Sets the
+/// worst case for stopping the thread (one tick).
+const AUDIO_TICK: Duration = Duration::from_millis(20);
+
+/// Audio held until its due time, then handed to the mixer from its own thread.
+///
+/// The due time is computed from the same `PaceClock` the presenter uses for video, so a chunk is
+/// released one pacer-delay behind the picture rather than on arrival.
+///
+/// Bounds: [`AUDIO_QUEUE_MAX_SPAN_US`] of queued wall time and [`AUDIO_QUEUE_MAX_SAMPLES`] total
+/// samples. **Overflow** (a link that started late, a sink that stopped draining) drops the oldest
+/// whole chunks, so audio jumps forward and latency stays bounded instead of growing without limit.
+/// A chunk whose timestamp maps further than [`AUDIO_QUEUE_MAX_SPAN_US`] into the future is dropped
+/// outright (it is corrupt, or a clock step not yet re-anchored). **Underflow** (nothing due) just
+/// leaves the queue empty and the mixer plays its own silence: the audio stutters, it does not
+/// shift permanently. Drops are logged once at session end.
+struct AudioDelay {
+    line: Arc<AudioLine>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct AudioLine {
+    queue: Mutex<AudioQueue>,
+    ready: Condvar,
+    sink: AudioSink,
+    clock: Clock,
+    pace: Arc<PaceClock>,
+    /// One frame: the hold used before the pacer has published a mapping (the hardware stream's
+    /// pacer never runs) and for a chunk that arrived without a timestamp.
+    period_us: u64,
+    dropped: AtomicU64,
+}
+
+impl AudioDelay {
+    fn start(
+        sink: AudioSink,
+        clock: Clock,
+        fps: u32,
+        pace: Arc<PaceClock>,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
+        let line = Arc::new(AudioLine {
+            queue: Mutex::new(AudioQueue {
+                chunks: VecDeque::new(),
+                samples: 0,
+            }),
+            ready: Condvar::new(),
+            sink,
+            clock,
+            pace,
+            period_us: 1_000_000 / u64::from(fps.max(1)),
+            dropped: AtomicU64::new(0),
+        });
+        let (line2, stop2) = (line.clone(), stop.clone());
+        let thread = match thread::Builder::new()
+            .name("link-audio".into())
+            .spawn(move || run_audio(line2, stop2))
+        {
+            Ok(t) => Some(t),
+            Err(e) => {
+                // No delay thread: fall back to playing on arrival rather than silently losing audio.
+                log::warn!("Ferrous Link: can't start the audio delay thread ({e}); audio plays on arrival");
+                None
+            }
+        };
+        Self { line, stop, thread }
+    }
+
+    /// Queues one `AUDIO` message (8-byte sender timestamp + interleaved i16 LE PCM).
+    fn push(&self, p: &[u8], arrived_us: u64) {
+        let samples: Vec<f32> = audio_pcm(p)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+            .collect();
+        if samples.is_empty() {
+            return;
+        }
+        if self.thread.is_none() {
+            (self.line.sink)(&samples);
+            return;
+        }
+        let now = self.line.clock.now_us();
+        let ts = p
+            .get(..8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_be_bytes)
+            .filter(|t| *t != 0);
+        let due_us = match ts {
+            Some(ts) => {
+                let base = self.line.pace.base_us.load(Ordering::Relaxed);
+                if base == PACE_UNKNOWN {
+                    // No video frame has reached the pacer yet (the first burst of a session) or the
+                    // hardware stream owns the picture clock: keep one frame of hold, which is the
+                    // video side's minimum, instead of playing ahead of it.
+                    arrived_us.saturating_add(self.line.period_us)
+                } else {
+                    let delay = self.line.pace.delay_us.load(Ordering::Relaxed);
+                    // Already late (a stall, or audio arriving after its picture): play now.
+                    (ts as i64)
+                        .saturating_add(base)
+                        .saturating_add(delay)
+                        .max(now as i64) as u64
+                }
+            }
+            None => arrived_us.saturating_add(self.line.period_us),
+        };
+        // The published base is the *minimum* transit, so a legitimate due is never more than the
+        // pacer's 150 ms delay after `now`. Anything this far out is a corrupt timestamp or a clock
+        // step the pacer has not re-anchored yet: drop it rather than park the queue behind it (and
+        // rather than play it at an unrelated moment).
+        if due_us > now.saturating_add(AUDIO_QUEUE_MAX_SPAN_US) {
+            self.line.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut q = self.line.queue.lock();
+        q.samples += samples.len();
+        q.chunks.push_back(AudioChunk { due_us, samples });
+        while q.chunks.len() > 1 {
+            let oldest = q.chunks.front().expect("len > 1");
+            let newest = q.chunks.back().expect("len > 1");
+            if q.samples <= AUDIO_QUEUE_MAX_SAMPLES
+                && newest.due_us.saturating_sub(oldest.due_us) <= AUDIO_QUEUE_MAX_SPAN_US
+            {
+                break;
+            }
+            let old = q.chunks.pop_front().expect("len > 1");
+            q.samples -= old.samples.len();
+            self.line.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(q);
+        self.line.ready.notify_one();
+    }
+}
+
+impl Drop for AudioDelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.line.ready.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let dropped = self.line.dropped.load(Ordering::Relaxed);
+        if dropped > 0 {
+            log::debug!(
+                "Ferrous Link: dropped {dropped} audio chunks to keep A/V latency bounded ({} ms of queue)",
+                AUDIO_QUEUE_MAX_SPAN_US / 1000
+            );
+        }
+    }
+}
+
+/// The audio release loop: pop everything that is due, play it in one sink call, otherwise wait for
+/// the head's due time (or one tick, so `stop` is seen promptly).
+fn run_audio(line: Arc<AudioLine>, stop: Arc<AtomicBool>) {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = line.clock.now_us();
+        let mut q = line.queue.lock();
+        match q.chunks.front().map(|c| c.due_us) {
+            None => {
+                line.ready.wait_for(&mut q, AUDIO_TICK);
+            }
+            Some(due) if due <= now => {
+                let mut out: Vec<f32> = Vec::new();
+                while let Some(c) = q.chunks.front() {
+                    if c.due_us > now {
+                        break;
+                    }
+                    let c = q.chunks.pop_front().expect("front exists");
+                    q.samples -= c.samples.len();
+                    out.extend_from_slice(&c.samples);
+                }
+                drop(q);
+                if !out.is_empty() {
+                    (line.sink)(&out);
+                }
+            }
+            Some(due) => {
+                let wait = Duration::from_micros(due - now).min(AUDIO_TICK);
+                line.ready.wait_for(&mut q, wait);
+            }
+        }
+    }
+}
+
 /// Stops the pinger thread however `session` is left, including early `?` returns.
 struct StopOnDrop(Arc<AtomicBool>);
 impl Drop for StopOnDrop {
@@ -617,6 +985,12 @@ impl Drop for StopOnDrop {
 pub(crate) struct PlayOut {
     period: u64,
     last_due: Option<u64>,
+    /// The `Timeline` session this player belongs to, captured on its first picture. A decoder
+    /// thread that outlives its session keeps its old value and stops contributing pictures
+    /// (`Timeline::clear` bumps the session) instead of injecting stale frames into the next one.
+    /// A player that never showed a picture before its session ended captures the new session on
+    /// its first push: at most one picture, and only after a decoder was wedged across a reconnect.
+    session: Option<u64>,
 }
 
 impl PlayOut {
@@ -624,6 +998,7 @@ impl PlayOut {
         Self {
             period: 1_000_000 / u64::from(fps.max(1)),
             last_due: None,
+            session: None,
         }
     }
 
@@ -635,6 +1010,11 @@ impl PlayOut {
         received_us: u64,
     ) {
         let mut t = timeline.lock();
+        match self.session {
+            Some(s) if s != t.session => return,
+            None => self.session = Some(t.session),
+            _ => {}
+        }
         let ready = t.now_us();
         let period = self.period;
         let due = match self.last_due {
@@ -669,7 +1049,9 @@ impl PlayOut {
 /// decodes on the GPU where it can and hands back NV12 (1.5 bytes per pixel
 /// through the pipe instead of 4), which stays NV12 until something needs pixels (the GPU compositor converts it).
 struct StreamDecoder {
-    child: Child,
+    /// Shared so `StreamSink` can kill the child on teardown even while the writer thread is parked
+    /// inside a pipe write (`stdin.write_all` is the one call that cannot be timed out).
+    child: Arc<Mutex<Child>>,
     stdin: ChildStdin,
     /// The newest transport chunk's local receive time. FFmpeg's raw-video pipe gives no way to
     /// attribute an output picture to the chunk that produced it, so this is the closest local
@@ -707,6 +1089,7 @@ impl StreamDecoder {
             .map_err(|e| anyhow::anyhow!("couldn't start FFmpeg ({}) to decode the hardware stream: {e}. Set the FFmpeg path in Settings, or keep the ffmpeg folder next to Ferrous.exe.", ffmpeg.display()))?;
         let stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
+        let child = Arc::new(Mutex::new(child));
         let arrived = Arc::new(AtomicU64::new(0));
         let dec_arrived = arrived.clone();
         thread::Builder::new()
@@ -743,24 +1126,180 @@ impl StreamDecoder {
         })
     }
 
-    /// Feeds a transport chunk and remembers when it reached the socket thread.
+    /// Feeds a transport chunk and remembers when it reached the socket thread. Runs on the
+    /// `link-stream-write` thread (see [`StreamSink`]), never on the session thread.
     fn write(&mut self, bytes: &[u8], arrived_us: u64) -> bool {
         self.arrived.store(arrived_us, Ordering::Relaxed);
         self.stdin.write_all(bytes).is_ok()
+    }
+
+    /// The child process handle, for a teardown that must unblock a parked `write_all`.
+    fn child(&self) -> Arc<Mutex<Child>> {
+        self.child.clone()
     }
 }
 
 impl Drop for StreamDecoder {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut child = self.child.lock();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
-/// Whichever decoder is turning the hardware stream into pictures.
-enum StreamDec {
-    Native(native::NativeDecoder),
-    Ffmpeg(StreamDecoder),
+/// How many transport chunks the decoder thread may run ahead of the writer. Each chunk is a
+/// handful of MPEG-TS packets (tens of KB at most), so 16 is well under a frame of link data and
+/// absorbs a burst from the network without becoming a second unbounded queue.
+const STREAM_QUEUE: usize = 16;
+/// The session thread's longest single wait when handing a chunk to the decoder thread.
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long the session will keep retrying one chunk while a decoder refuses to consume it before
+/// it gives up and reconnects. Matches the existing "no picture for 5 s" watchdog: a wedged
+/// decoder must not park the session (and with it `LinkReceiver::drop`) forever.
+const STREAM_WRITE_GIVE_UP: Duration = Duration::from_secs(5);
+
+/// Owns a hardware-stream decoder on its own thread.
+///
+/// `NativeDecoder::write_at` blocks in a bounded-channel `send` and `StreamDecoder::write` blocks in
+/// `stdin.write_all`; both used to run on the session thread, and neither `shutdown()` nor a join
+/// can unblock them, so a driver or FFmpeg stall could park `LinkReceiver::drop` forever
+/// (link-reliability audit §3.3). Here the decoder lives on a `link-stream-write` thread and the
+/// session only offers chunks through a small bounded queue with a timeout, checking `stop` between
+/// attempts:
+///
+/// * worst case for one offer: [`STREAM_WRITE_TIMEOUT`] (100 ms);
+/// * worst case before the session calls the decoder stalled and reconnects: [`STREAM_WRITE_GIVE_UP`]
+///   (5 s), after which `session()` returns and `Timeline::clear()` runs;
+/// * the decoder thread is **not joined** on teardown. It owns only the decoder (and, for FFmpeg,
+///   the child, which `Drop` kills to unblock a parked pipe write), never the socket, the timeline
+///   handle needed by the next session, or anything the caller waits on. A decoder wedged inside
+///   one OS call therefore delays nothing; the thread ends when the call returns.
+struct StreamSink {
+    tx: crossbeam_channel::Sender<(Vec<u8>, u64)>,
+    stop: Arc<AtomicBool>,
+    /// A native decoder that gave up (for the FFmpeg handover), and why.
+    failed: Arc<AtomicBool>,
+    why: Arc<Mutex<String>>,
+    /// The FFmpeg child, shared so teardown can kill it even if the writer thread is parked.
+    child: Option<Arc<Mutex<Child>>>,
+    native: bool,
+}
+
+impl StreamSink {
+    fn native(
+        w: u32,
+        h: u32,
+        fps: u32,
+        timeline: Arc<Mutex<Timeline>>,
+        stats: Arc<ReceiverStats>,
+    ) -> anyhow::Result<Self> {
+        let decoder = native::NativeDecoder::start(w, h, fps, timeline, stats)?;
+        let (failed, why) = (decoder.failed.clone(), decoder.why.clone());
+        let (tx, rx) = crossbeam_channel::bounded::<(Vec<u8>, u64)>(STREAM_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        thread::Builder::new()
+            .name("link-stream-write".into())
+            .spawn(move || {
+                for (bytes, arrived) in rx {
+                    // Checked between writes: a normal teardown never waits for a decoder that is
+                    // merely slow. A decoder wedged *inside* one write is the case the session's
+                    // bounded offers and the detach in `Drop` cover.
+                    if stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !decoder.write_at(&bytes, arrived) {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx,
+            stop,
+            failed,
+            why,
+            child: None,
+            native: true,
+        })
+    }
+
+    fn ffmpeg(
+        ffmpeg: &std::path::Path,
+        w: u32,
+        h: u32,
+        fps: u32,
+        timeline: Arc<Mutex<Timeline>>,
+        stats: Arc<ReceiverStats>,
+    ) -> anyhow::Result<Self> {
+        let decoder = StreamDecoder::start(ffmpeg, w, h, fps, timeline, stats)?;
+        let child = decoder.child();
+        let (tx, rx) = crossbeam_channel::bounded::<(Vec<u8>, u64)>(STREAM_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        thread::Builder::new()
+            .name("link-stream-write".into())
+            .spawn(move || {
+                let mut decoder = decoder;
+                for (bytes, arrived) in rx {
+                    if stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !decoder.write(&bytes, arrived) {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx,
+            stop,
+            failed: Arc::new(AtomicBool::new(false)),
+            why: Arc::new(Mutex::new(String::new())),
+            child: Some(child),
+            native: false,
+        })
+    }
+
+    /// Offers one transport chunk to the decoder thread. `false` means the session should end (stop
+    /// requested, decoder gone, or it has refused to consume for [`STREAM_WRITE_GIVE_UP`]).
+    fn write(&self, bytes: &[u8], arrived_us: u64, stop: &AtomicBool) -> bool {
+        let mut chunk = (bytes.to_vec(), arrived_us);
+        let mut waited = Duration::ZERO;
+        loop {
+            if stop.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            match self.tx.send_timeout(chunk, STREAM_WRITE_TIMEOUT) {
+                Ok(()) => return true,
+                Err(crossbeam_channel::SendTimeoutError::Timeout(c)) => {
+                    chunk = c;
+                    waited += STREAM_WRITE_TIMEOUT;
+                    if waited >= STREAM_WRITE_GIVE_UP {
+                        log::warn!(
+                            "Ferrous Link: the hardware decoder stopped consuming for {} s; reconnecting",
+                            waited.as_secs()
+                        );
+                        return false;
+                    }
+                }
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+            }
+        }
+    }
+}
+
+impl Drop for StreamSink {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // A `write_all` parked on a stalled FFmpeg pipe is released by killing the child: the read
+        // end closes and the write fails. This is the one decoder I/O the session cannot interrupt,
+        // so it happens here rather than in a join.
+        if let Some(child) = &self.child {
+            let mut c = child.lock();
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        // The writer thread is deliberately detached; see the type's comment.
+    }
 }
 
 /// A frame (or repeat) on its way from the network to the timeline.
@@ -791,12 +1330,22 @@ struct Pacer {
     frames: u32,
     clean_secs: u32,
     eval: Instant,
+    /// The previous frame's sender timestamp, for the wall-clock step guard.
+    last_ts: Option<u64>,
+    /// Published after every frame so the audio delay line uses the same sender→local mapping.
+    pace: Arc<PaceClock>,
 }
 
 const MAX_DELAY_US: i64 = 150_000;
 
+/// Two consecutive frames whose sender timestamps differ by more than this are a wall-clock step
+/// (NTP or a manual change, on either PC), not jitter or loss. One frame is 16.7 ms at 60 fps and
+/// the pacer absorbs at most 150 ms of jitter, so 500 ms is unambiguous; smaller jumps are treated
+/// as the jitter they look like.
+const CLOCK_STEP_US: u64 = 500_000;
+
 impl Pacer {
-    fn new(fps: u32) -> Self {
+    fn new(fps: u32, pace: Arc<PaceClock>) -> Self {
         let period_us = 1_000_000 / i64::from(fps.max(1));
         Self {
             period_us,
@@ -808,13 +1357,37 @@ impl Pacer {
             frames: 0,
             clean_secs: 0,
             eval: Instant::now(),
+            last_ts: None,
+            pace,
         }
     }
 
     /// Local due time for a frame sent at `ts` that arrived at `arrived`
     /// and is ready (decoded) at `ready`; the flag is true when it was already late.
     fn due(&mut self, ts: u64, arrived: u64, ready: u64) -> (u64, bool) {
+        if ts == 0 {
+            // A message without a sender timestamp (a short/hostile REPEAT) has no slot in the
+            // cadence: show it as soon as it is ready and leave the mapping (and the audio that
+            // reads it) untouched. Without this, a zero would look like a -50-year clock step and
+            // re-anchor the base on it.
+            return (ready, false);
+        }
         let transit = arrived as i64 - ts as i64;
+        // A wall-clock step moves `transit` by the whole step, and the sliding minimum would keep
+        // the poisoned value for the whole 2–4 s window: a forward step then holds every picture
+        // until it rolls (the picture jumps ahead of real time), a backward step makes each frame
+        // look late and shows it immediately. Re-anchor the mapping on this frame instead; the
+        // quality window does the same for its own numbers (see `quality_clock_step`).
+        // Bound: `CLOCK_STEP_US` (500 ms) in either direction.
+        if self
+            .last_ts
+            .is_some_and(|prev| ts.abs_diff(prev) > CLOCK_STEP_US)
+        {
+            self.min_now = transit;
+            self.min_prev = i64::MAX;
+            self.window = Instant::now();
+        }
+        self.last_ts = Some(ts);
         self.min_now = self.min_now.min(transit);
         if self.window.elapsed() >= Duration::from_secs(2) {
             // Sliding minimum over 2–4 s, so clock drift is followed.
@@ -823,7 +1396,12 @@ impl Pacer {
             self.window = Instant::now();
         }
         let base = self.min_now.min(self.min_prev);
-        let due = ts as i64 + base + self.delay_us;
+        let delay = self.delay_us;
+        let due = ts as i64 + base + delay;
+        // Publish exactly the mapping this due time was built from: the audio delay line turns a
+        // sender timestamp into the same local time, so audio and video shift together.
+        self.pace.base_us.store(base, Ordering::Relaxed);
+        self.pace.delay_us.store(delay, Ordering::Relaxed);
         self.frames += 1;
         let late = (ready as i64) > due;
         if late {
@@ -847,6 +1425,20 @@ impl Pacer {
     }
 }
 
+/// Detects a *backward* sender clock step between consecutive frames: only a backward jump cannot
+/// be a sender pause, so it is the one the quality window would otherwise count as a burst of
+/// reorders (`quality.rs`). A forward jump above one second is already a new segment there. Bound:
+/// `CLOCK_STEP_US` (500 ms); a smaller backward wobble is still reported as a reorder, by design.
+/// A frame without a timestamp (zero) never updates the reference.
+fn quality_clock_step(last: &mut Option<u64>, ts: u64) -> bool {
+    if ts == 0 {
+        return false;
+    }
+    let stepped = last.is_some_and(|prev| prev > ts && prev - ts > CLOCK_STEP_US);
+    *last = Some(ts);
+    stepped
+}
+
 fn validate_encryption(hello: &Hello, pin: &str) -> anyhow::Result<()> {
     match (hello.encrypted, pin.is_empty()) {
         (true, true) => anyhow::bail!("\"{}\" needs a PIN", hello.name),
@@ -856,6 +1448,20 @@ fn validate_encryption(hello: &Hello, pin: &str) -> anyhow::Result<()> {
         ),
         _ => Ok(()),
     }
+}
+
+/// A PAKE failure at pairing time. It means the two sides derived different keys — almost always a
+/// PIN typed differently on the two PCs, occasionally a `Hello` altered in flight (its bytes are the
+/// PAKE associated data) — and the fix is the same either way, so the message gives that action and
+/// keeps the crate's detail in brackets. This replaces the old `"wrong PIN for …"` branch in the
+/// message loop, which was unreachable: an encrypted link fails here, before any record is opened,
+/// and an open link's `Cipher::open` never fails. Users therefore saw only
+/// `pairing confirmation failed: …`, with no word about the PIN they had just mistyped.
+fn pair_failed(name: &str, e: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "\"{name}\" and this PC could not pair: the PIN does not match on both PCs (or the link was \
+         changed in transit). Type the same PIN on both, in Settings → Ferrous Link. [{e}]"
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -908,13 +1514,17 @@ fn session(
         protocol::write_raw(&mut stream, &sealed)?;
         (rx, tx)
     } else {
-        // SPAKE2: the receiver is party B. The Hello bytes are the associated data.
+        // SPAKE2: the receiver is party B. The Hello bytes are the associated data. Both failures
+        // below are a pairing-code mismatch (see `pair_failed`), so they are reported in the user's
+        // terms rather than as SPAKE2 detail.
         let pa = protocol::read_raw_limited(&mut reader, protocol::MAX_HANDSHAKE)?;
         let (pb, state) = crate::pake::start_receiver(pin, &hello_bytes)?;
         protocol::write_raw(&mut stream, &pb)?;
-        let out = crate::pake::finish_receiver(state, &pa)?;
+        let out =
+            crate::pake::finish_receiver(state, &pa).map_err(|e| pair_failed(&hello.name, e))?;
         let peer = protocol::read_raw_limited(&mut reader, protocol::MAX_HANDSHAKE)?;
-        out.verify_peer(&peer)?;
+        out.verify_peer(&peer)
+            .map_err(|e| pair_failed(&hello.name, e))?;
         protocol::write_raw(&mut stream, &out.confirmation)?;
         let (k_s2r, k_r2s) = protocol::record_keys(&out.session_key);
         (
@@ -932,6 +1542,9 @@ fn session(
     *stats.error.lock() = None;
     // A (re)connect is a new stream: the quality window's timestamps and gaps do not carry over.
     stats.begin_quality(hello.fps);
+    // The sender→local clock mapping the presenter fills in every frame; the audio delay line reads
+    // it so a chunk is played against the picture, not on arrival (A/V sync).
+    let pace = Arc::new(PaceClock::default());
 
     // Pinger: one round trip per second for RTT and clock offset (µs).
     let offset = Arc::new(Mutex::new(0i64));
@@ -971,6 +1584,18 @@ fn session(
     let (done_tx, done_rx) = crossbeam_channel::unbounded::<Decoded>();
     // All receive-path stamps use the timeline's monotonic clock (never the sender's wall clock).
     let clock = timeline.lock().clock;
+    // Audio runs on the same clock as the picture: PCM chunks wait here until the pacer's due time
+    // for the timestamp they carry. `None` when this receiver was started without an audio sink.
+    // Dropped with the session, so queued audio from a dead link never plays into the next.
+    let audio_delay = audio.as_ref().map(|sink| {
+        AudioDelay::start(
+            sink.clone(),
+            clock,
+            hello.fps,
+            pace.clone(),
+            Arc::new(AtomicBool::new(false)),
+        )
+    });
     let mut decoders = Vec::new();
     if hello.codec != CodecKind::Stream {
         for i in 0..workers {
@@ -1022,12 +1647,17 @@ fn session(
     }
     drop((job_rx, done_tx.clone()));
     let presenter = {
-        let (timeline, stats, offset, fps) =
-            (timeline.clone(), stats.clone(), offset.clone(), hello.fps);
+        let (timeline, stats, offset, fps, pace) = (
+            timeline.clone(),
+            stats.clone(),
+            offset.clone(),
+            hello.fps,
+            pace.clone(),
+        );
         thread::Builder::new()
             .name("link-present".into())
             .spawn(move || {
-                let mut pacer = Pacer::new(fps);
+                let mut pacer = Pacer::new(fps, pace);
                 let mut pending = std::collections::BTreeMap::new();
                 let mut next = 0u64;
                 for d in done_rx {
@@ -1070,7 +1700,7 @@ fn session(
             })?
     };
     let mut seq = 0u64;
-    let mut stream_dec: Option<StreamDec> = None;
+    let mut stream_sink: Option<StreamSink> = None;
     // In-process decoding is tried first; FERROUS_LINK_FFMPEG=1 (or any failure) keeps FFmpeg doing it.
     let mut native_ok = std::env::var_os("FERROUS_LINK_FFMPEG").is_none();
     let mut bytes_window = (Instant::now(), 0u64, stats.frames.load(Ordering::Relaxed));
@@ -1081,6 +1711,8 @@ fn session(
     // picture is static, so three missed seconds means it is gone.
     let mut last_rx = Instant::now();
     let mut first = true;
+    // Last sender frame timestamp seen, for the wall-clock step guard (`quality_clock_step`).
+    let mut last_video_ts: Option<u64> = None;
     // Hardware stream: bytes arriving but no picture coming out means the
     // decoder never found the stream's parameters; reconnecting joins afresh.
     let mut stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
@@ -1107,15 +1739,14 @@ fn session(
         // Whole message read off the socket: the per-frame receive stamp.
         let arrived = clock.now_us();
         bytes_window.1 += raw.len() as u64 + 4;
+        // A failure here is a corrupted record, not a PIN problem: a wrong PIN (or a rewritten
+        // Hello) fails in the PAKE above, before the record layer, and an open link's cipher never
+        // fails. This used to claim `wrong PIN` on the first message, which was unreachable.
         let body = match rx.open(raw) {
             Ok(b) => b,
-            Err(e) => {
-                break Err(if first {
-                    anyhow::anyhow!("wrong PIN for \"{}\"", hello.name)
-                } else {
-                    e
-                })
-            }
+            // Break (not `?`) so the teardown below still clears the timeline: the last picture
+            // must not outlive the connection.
+            Err(e) => break Err(e),
         };
         if first {
             first = false;
@@ -1131,6 +1762,14 @@ fn session(
                 // The payload starts with the sender's dispatch stamp: that is the frame's slot in
                 // the sender's cadence, used for jitter/loss/reorder (see quality.rs).
                 if let Some((ts, _, _, _)) = codec::parse_header(p) {
+                    if quality_clock_step(&mut last_video_ts, ts) {
+                        // A clock step backwards is a new sender→local mapping, not a burst of
+                        // reordered frames: restart the quality window instead of counting it.
+                        log::info!(
+                            "Ferrous Link: the sender's clock stepped back; restarting the quality window"
+                        );
+                        stats.reset_quality();
+                    }
                     stats.record_arrival(ts, arrived);
                 }
                 let job = (seq, arrived, p.to_vec());
@@ -1156,6 +1795,12 @@ fn session(
             kind::REPEAT if p.len() >= 8 => {
                 // Same picture as before, at this frame's time. It still occupies a frame slot.
                 let ts = u64::from_be_bytes(p[0..8].try_into().unwrap());
+                if quality_clock_step(&mut last_video_ts, ts) {
+                    log::info!(
+                        "Ferrous Link: the sender's clock stepped back; restarting the quality window"
+                    );
+                    stats.reset_quality();
+                }
                 stats.record_arrival(ts, arrived);
                 if done_tx
                     .send(Decoded {
@@ -1176,53 +1821,60 @@ fn session(
                 if p.len() <= 8 {
                     continue;
                 }
-                if stream_dec.is_none() {
-                    stream_dec = Some(if native_ok {
-                        match native::NativeDecoder::start(
+                if stream_sink.is_none() {
+                    stream_sink = if native_ok {
+                        match StreamSink::native(
                             hello.width,
                             hello.height,
                             hello.fps,
                             timeline.clone(),
                             stats.clone(),
                         ) {
-                            Ok(n) => {
+                            Ok(sink) => {
                                 log::info!(
                                     "Ferrous Link: decoding the hardware stream inside Ferrous"
                                 );
                                 stream_watch =
                                     (Instant::now(), stats.frames.load(Ordering::Relaxed));
-                                StreamDec::Native(n)
+                                Some(sink)
                             }
                             Err(e) => {
                                 log::info!("Ferrous Link: in-process decoding unavailable ({e:#}); using FFmpeg");
                                 native_ok = false;
-                                StreamDec::Ffmpeg(StreamDecoder::start(
+                                match StreamSink::ffmpeg(
                                     ffmpeg,
                                     hello.width,
                                     hello.height,
                                     hello.fps,
                                     timeline.clone(),
                                     stats.clone(),
-                                )?)
+                                ) {
+                                    Ok(sink) => Some(sink),
+                                    // Break so the teardown still clears the timeline.
+                                    Err(e) => break Err(e),
+                                }
                             }
                         }
                     } else {
-                        StreamDec::Ffmpeg(StreamDecoder::start(
+                        match StreamSink::ffmpeg(
                             ffmpeg,
                             hello.width,
                             hello.height,
                             hello.fps,
                             timeline.clone(),
                             stats.clone(),
-                        )?)
-                    });
+                        ) {
+                            Ok(sink) => Some(sink),
+                            Err(e) => break Err(e),
+                        }
+                    };
                 }
                 // The in-process decoder gave up, or showed nothing for a few seconds: hand over to FFmpeg
                 // (which starts showing at the next keyframe, at most a second away).
-                let give_up = match &stream_dec {
-                    Some(StreamDec::Native(n)) => {
-                        if n.failed.load(Ordering::Relaxed) {
-                            log::warn!("Ferrous Link: in-process decoder stopped ({}); switching to FFmpeg", n.why.lock());
+                let give_up = match &stream_sink {
+                    Some(sink) if sink.native => {
+                        if sink.failed.load(Ordering::Relaxed) {
+                            log::warn!("Ferrous Link: in-process decoder stopped ({}); switching to FFmpeg", sink.why.lock());
                             true
                         } else if stats.frames.load(Ordering::Relaxed) == stream_watch.1
                             && stream_watch.0.elapsed() > Duration::from_secs(3)
@@ -1237,21 +1889,24 @@ fn session(
                 };
                 if give_up {
                     native_ok = false;
-                    stream_dec = Some(StreamDec::Ffmpeg(StreamDecoder::start(
+                    match StreamSink::ffmpeg(
                         ffmpeg,
                         hello.width,
                         hello.height,
                         hello.fps,
                         timeline.clone(),
                         stats.clone(),
-                    )?));
+                    ) {
+                        Ok(sink) => stream_sink = Some(sink),
+                        Err(e) => break Err(e),
+                    }
                     stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
                 }
-                let wrote = match &mut stream_dec {
-                    Some(StreamDec::Native(n)) => n.write_at(&p[8..], arrived),
-                    Some(StreamDec::Ffmpeg(d)) => d.write(&p[8..], arrived),
-                    None => true,
-                };
+                // Bounded offer: the session thread never waits on a decoder channel or pipe for
+                // longer than `STREAM_WRITE_TIMEOUT` at a time, so `stop` is always seen (audit #4).
+                let wrote = stream_sink
+                    .as_ref()
+                    .is_some_and(|sink| sink.write(&p[8..], arrived, stop));
                 if !wrote {
                     break Err(anyhow::anyhow!("decoder stopped"));
                 }
@@ -1265,14 +1920,10 @@ fn session(
                 }
             }
             kind::AUDIO => {
-                if let Some(sink) = &audio {
-                    let samples: Vec<f32> = audio_pcm(p)
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
-                        .collect();
-                    sink(&samples);
+                // Held until its due time on the pacer's clock, so it lines up with the picture
+                // instead of playing `delay_us` (1–9 frames) ahead of it.
+                if let Some(delay) = &audio_delay {
+                    delay.push(p, arrived);
                 }
             }
             kind::PONG if p.len() >= 16 => {
@@ -1314,6 +1965,9 @@ fn session(
         let _ = d.join();
     }
     let _ = presenter.join();
+    // Stop the audio clock with the session: queued audio from a dead link must not play into the
+    // next one. Worst case is one `AUDIO_TICK` (20 ms) plus the sink call.
+    drop(audio_delay);
     timeline.lock().clear();
     result
 }
@@ -1534,12 +2188,243 @@ mod receive_timing_tests {
 
     #[test]
     fn pacer_reports_late_frames() {
-        let mut pacer = Pacer::new(60);
+        let mut pacer = Pacer::new(60, Arc::new(PaceClock::default()));
         // Ready well after the sender timestamp + jitter delay: the due time is clamped to
         // "now" and the frame is flagged late for the counter.
         let (due, late) = pacer.due(1_000_000, 1_000_000, 5_000_000);
         assert!(late);
         assert_eq!(due, 5_000_000);
+    }
+
+    #[test]
+    fn a_wall_clock_step_reanchors_the_pacer_instead_of_late_frames() {
+        let mut pacer = Pacer::new(60, Arc::new(PaceClock::default()));
+        let mut ts = 3_000_000u64;
+        let arrived = 5_000_000u64;
+        for i in 0..10u64 {
+            let (due, late) =
+                pacer.due(ts + i * 16_666, arrived + i * 16_666, arrived + i * 16_666);
+            assert!(!late, "healthy frame {i} reported late");
+            assert!(due >= arrived + i * 16_666, "frame {i} due {due}");
+        }
+        // The sender's wall clock steps 2 s backwards. Without the re-anchor the transit estimate
+        // grows by 2 s and the mapping stays wrong for the 2–4 s window.
+        ts -= 2_000_000;
+        let after = arrived + 200_000;
+        let (due, late) = pacer.due(ts + 10 * 16_666, after, after + 2_000);
+        assert!(
+            !late,
+            "the first frame after a step must not be reported late"
+        );
+        assert!(
+            (due as i64 - after as i64).abs() <= 20_000,
+            "due {due} should be about one frame after arrival {after}"
+        );
+        // The published mapping follows the re-anchor, so audio lines up with the new clock too.
+        let pace = pacer.pace.clone();
+        assert_eq!(
+            pace.base_us.load(Ordering::Relaxed),
+            (after as i64) - (ts as i64 + 10 * 16_666)
+        );
+    }
+
+    #[test]
+    fn a_frame_without_a_timestamp_does_not_move_the_mapping() {
+        let pace = Arc::new(PaceClock::default());
+        let mut pacer = Pacer::new(60, pace.clone());
+        pacer.due(1_000_000, 5_000_000, 5_000_000);
+        let base = pace.base_us.load(Ordering::Relaxed);
+        let (due, late) = pacer.due(0, 6_000_000, 6_000_000);
+        assert!(!late, "an untimed frame is not late");
+        assert_eq!(due, 6_000_000, "an untimed frame is shown when it is ready");
+        assert_eq!(
+            pace.base_us.load(Ordering::Relaxed),
+            base,
+            "an untimed frame must not re-anchor the mapping"
+        );
+    }
+
+    #[test]
+    fn a_backward_clock_step_restarts_quality_instead_of_counting_reorders() {
+        let mut last = None;
+        assert!(!quality_clock_step(&mut last, 1_000_000));
+        assert!(!quality_clock_step(&mut last, 1_016_666));
+        // 516 ms back: a step, not a reorder.
+        assert!(quality_clock_step(&mut last, 500_000));
+        // A small backward wobble is still a reorder, by design (the bound is 500 ms).
+        assert!(!quality_clock_step(&mut last, 495_000));
+        // A forward jump is a pause/loss, which quality.rs already handles as a new segment.
+        assert!(!quality_clock_step(&mut last, 2_000_000));
+        // A message without a timestamp never moves the reference.
+        assert!(!quality_clock_step(&mut last, 0));
+        assert_eq!(last, Some(2_000_000));
+    }
+
+    #[test]
+    fn a_decoder_from_a_finished_session_cannot_repaint_the_timeline() {
+        let timeline = Arc::new(Mutex::new(Timeline::new()));
+        let stats = ReceiverStats::default();
+        let mut play = PlayOut::new(60);
+        play.push(&timeline, &stats, frame(), 0);
+        // A player schedules one period ahead, so the picture is not due yet; what the push proves is
+        // that it was accepted (PlayOut only counts a picture after the session check).
+        assert_eq!(
+            stats.frames.load(Ordering::Relaxed),
+            1,
+            "the first push belongs to the session and is accepted"
+        );
+        // The session ends (what `session()` does); a decoder thread that outlived it pushes again.
+        timeline.lock().clear();
+        play.push(&timeline, &stats, frame(), 0);
+        assert_eq!(
+            stats.frames.load(Ordering::Relaxed),
+            1,
+            "a picture from a finished session must not repaint the timeline"
+        );
+        assert!(timeline.lock().take_due(false).is_none());
+    }
+}
+
+#[cfg(test)]
+mod audio_delay_tests {
+    use super::*;
+
+    fn audio_payload(ts: u64, samples: usize, value: f32) -> Vec<u8> {
+        let mut v = ts.to_be_bytes().to_vec();
+        let q = (value * 32767.0) as i16;
+        for _ in 0..samples {
+            v.extend_from_slice(&q.to_le_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn audio_waits_for_the_picture_then_plays() {
+        let heard: Arc<Mutex<Vec<f32>>> = Arc::default();
+        let h = heard.clone();
+        let sink: AudioSink = Arc::new(move |s: &[f32]| h.lock().extend_from_slice(s));
+        let clock = Clock::new();
+        let pace = Arc::new(PaceClock::default());
+        // The mapping the presenter publishes in the no-transit case: sender ts + 300 ms (inside
+        // the 400 ms bound, so the chunk is schedulable).
+        pace.base_us.store(0, Ordering::Relaxed);
+        pace.delay_us.store(300_000, Ordering::Relaxed);
+        let delay = AudioDelay::start(sink, clock, 60, pace, Arc::new(AtomicBool::new(false)));
+        let now = clock.now_us();
+        delay.push(&audio_payload(now, 960, 0.5), now);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            heard.lock().is_empty(),
+            "audio played before the picture's due time"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        let a = heard.lock();
+        assert_eq!(a.len(), 960, "the whole chunk is played once, not dropped");
+        assert!((a[0] - 0.5).abs() < 0.001, "samples are unchanged");
+    }
+
+    #[test]
+    fn the_audio_queue_drops_the_oldest_chunks_when_the_sink_stalls() {
+        let open = Arc::new(AtomicBool::new(false));
+        let sink_open = open.clone();
+        let sink: AudioSink = Arc::new(move |_: &[f32]| {
+            // A stalled mixer: hold the release thread here while the test fills the queue.
+            while !sink_open.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let clock = Clock::new();
+        let pace = Arc::new(PaceClock::default());
+        pace.base_us.store(0, Ordering::Relaxed);
+        pace.delay_us.store(0, Ordering::Relaxed);
+        let delay = AudioDelay::start(sink, clock, 60, pace, Arc::new(AtomicBool::new(false)));
+        let now = clock.now_us();
+        // Let the release thread take, and park on, the first chunk.
+        delay.push(&audio_payload(now, 960, 0.25), now);
+        std::thread::sleep(Duration::from_millis(60));
+        // More audio than the cap holds, with nothing draining.
+        for _ in 0..(AUDIO_QUEUE_MAX_SAMPLES / 960 + 40) {
+            delay.push(&audio_payload(now, 960, 0.25), now);
+        }
+        let queued = delay.line.queue.lock();
+        assert!(
+            queued.samples <= AUDIO_QUEUE_MAX_SAMPLES,
+            "queued {} samples",
+            queued.samples
+        );
+        drop(queued);
+        assert!(
+            delay.line.dropped.load(Ordering::Relaxed) > 0,
+            "the cap must drop the oldest whole chunks"
+        );
+        // Let the release thread finish, so dropping the delay joins promptly.
+        open.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn an_unschedulable_audio_timestamp_is_dropped_not_queued() {
+        let heard: Arc<Mutex<Vec<f32>>> = Arc::default();
+        let h = heard.clone();
+        let sink: AudioSink = Arc::new(move |s: &[f32]| h.lock().extend_from_slice(s));
+        let clock = Clock::new();
+        let pace = Arc::new(PaceClock::default());
+        pace.base_us.store(0, Ordering::Relaxed);
+        pace.delay_us.store(0, Ordering::Relaxed);
+        let delay = AudioDelay::start(sink, clock, 60, pace, Arc::new(AtomicBool::new(false)));
+        let now = clock.now_us();
+        // A minute in the future cannot be played inside the latency bound: drop, do not park the
+        // queue behind it (a corrupt timestamp must not silence the link for the session).
+        delay.push(&audio_payload(now + 60_000_000, 960, 0.5), now);
+        assert_eq!(delay.line.dropped.load(Ordering::Relaxed), 1);
+        assert!(delay.line.queue.lock().chunks.is_empty());
+        assert!(heard.lock().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod handshake_limit_tests {
+    use super::*;
+
+    fn ip(last: u32) -> IpAddr {
+        IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0001 | last << 8))
+    }
+
+    #[test]
+    fn twelve_handshakes_per_window_then_a_refusal_with_advice() {
+        let limiter = HandshakeLimiter::new();
+        let peer = ip(0);
+        let now = Instant::now();
+        for _ in 0..HANDSHAKE_LIMIT {
+            assert!(limiter.check_at(peer, now).is_ok());
+        }
+        let refused = limiter
+            .check_at(peer, now)
+            .expect_err("13th must be refused");
+        assert!(refused.retry_after <= HANDSHAKE_WINDOW);
+        let msg = refused.message(peer);
+        let peer_text = peer.to_string();
+        assert!(msg.contains("PIN"), "{msg}");
+        assert!(msg.contains(&peer_text), "{msg}");
+        // Another address is unaffected.
+        assert!(limiter.check_at(ip(1), now).is_ok());
+        // The next window starts fresh.
+        assert!(limiter.check_at(peer, now + HANDSHAKE_WINDOW).is_ok());
+    }
+
+    #[test]
+    fn tracked_addresses_are_capped() {
+        let limiter = HandshakeLimiter::new();
+        let now = Instant::now();
+        for i in 0..(HANDSHAKE_MAX_IPS as u32 + 20) {
+            assert!(limiter
+                .check_at(ip(i), now + Duration::from_millis(u64::from(i)))
+                .is_ok());
+        }
+        assert!(
+            limiter.tracked() <= HANDSHAKE_MAX_IPS,
+            "tracked {} addresses",
+            limiter.tracked()
+        );
     }
 }
 

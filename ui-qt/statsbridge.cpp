@@ -550,6 +550,10 @@ QVariant LinkReceiverModel::data(const QModelIndex &index, int role) const
     case RatesTextRole: return row.ratesText;
     case DecodeTextRole: return row.decodeText;
     case WindowTextRole: return row.windowText;
+    case StateRole: return row.state;
+    case StateTextRole: return row.stateText;
+    case ErrorTextRole: return row.errorText;
+    case RateTextRole: return row.rateText;
     default: return {};
     }
 }
@@ -579,6 +583,10 @@ QHash<int, QByteArray> LinkReceiverModel::roleNames() const
         {RatesTextRole, "ratesText"},
         {DecodeTextRole, "decodeText"},
         {WindowTextRole, "windowText"},
+        {StateRole, "receiverState"},
+        {StateTextRole, "stateText"},
+        {ErrorTextRole, "errorText"},
+        {RateTextRole, "rateText"},
     };
 }
 
@@ -613,7 +621,9 @@ void LinkReceiverModel::setRows(const QVector<Row> &rows)
             || current.displayed != next.displayed || current.decodes != next.decodes
             || current.hasData != next.hasData || current.health != next.health
             || current.jitterText != next.jitterText || current.ratesText != next.ratesText
-            || current.decodeText != next.decodeText || current.windowText != next.windowText;
+            || current.decodeText != next.decodeText || current.windowText != next.windowText
+            || current.state != next.state || current.stateText != next.stateText
+            || current.errorText != next.errorText || current.rateText != next.rateText;
         if (!changed)
             continue;
         current = next;
@@ -642,8 +652,18 @@ void LinkReceiverModel::clearWindows(const QString &idOrName)
         row.displayed = 0;
         row.decodes = 0;
         row.hasData = false;
-        row.health = QStringLiteral("nodata");
-        row.healthText = QStringLiteral("No data");
+        // The window is gone; the connection is not. A live link goes back to "no data",
+        // a dead one keeps saying so.
+        if (row.state == QLatin1String("error")) {
+            row.health = QStringLiteral("error");
+            row.healthText = QStringLiteral("Error");
+        } else if (row.state == QLatin1String("offline")) {
+            row.health = QStringLiteral("offline");
+            row.healthText = QStringLiteral("Disconnected");
+        } else {
+            row.health = QStringLiteral("nodata");
+            row.healthText = QStringLiteral("No data");
+        }
         row.jitterText = QStringLiteral("—");
         row.ratesText = QStringLiteral("—");
         row.decodeText = QStringLiteral("—");
@@ -1015,18 +1035,29 @@ QString StatsBridge::linkSummaryText() const
     if (senders > 0)
         parts << (senders == 1 ? QStringLiteral("1 sender")
                                : QStringLiteral("%1 senders").arg(senders));
-    if (receivers > 0)
-        parts << (receivers == 1 ? QStringLiteral("1 receiver")
-                                 : QStringLiteral("%1 receivers").arg(receivers));
+    if (receivers > 0) {
+        QString text = receivers == 1 ? QStringLiteral("1 receiver")
+                                      : QStringLiteral("%1 receivers").arg(receivers);
+        // The rail is the at-a-glance line; a dropped receiver must not read as up.
+        int live = 0;
+        for (const LinkReceiverModel::Row &row : m_linkReceivers->rows()) {
+            if (row.state == QLatin1String("live"))
+                ++live;
+        }
+        if (live < receivers)
+            text += QStringLiteral(" (%1 down)").arg(receivers - live);
+        parts << text;
+    }
     return parts.join(QStringLiteral(" · "));
 }
 
 QString StatsBridge::linkHealthThresholdsText() const
 {
-    return QStringLiteral("Health uses loss, late and decode p95 only: good ≤ %1‰ loss, "
+    return QStringLiteral("Health uses loss, late and decode p95: good ≤ %1‰ loss, "
                           "≤ %2‰ late and decode p95 ≤ %3 ms; warn up to %4‰ / %5‰ / "
                           "%6 ms; poor beyond that. A window with no samples is no data, "
-                          "not a perfect link.")
+                          "not a perfect link. An errored receiver is Error and one with no "
+                          "session is Disconnected, whatever its last window says.")
         .arg(kLinkGoodLossPermille)
         .arg(kLinkGoodLatePermille)
         .arg(kLinkGoodDecodeP95Ms, 0, 'f', 0)
@@ -1197,11 +1228,16 @@ QString StatsBridge::linkReport()
     const QVector<LinkReceiverModel::Row> &receivers = m_linkReceivers->rows();
     for (int i = 0; i < receivers.size(); ++i) {
         const LinkReceiverModel::Row &row = receivers.at(i);
-        parts << QStringLiteral("receiver[%1]=%2 name=%3 sender=%4 samples=%5 loss=%6 "
-                                "late=%7 p95=%8 decodes=%9 health=%10 window=%11ms "
-                                "reordered=%12")
+        // Whether the receiver is up right now is the first thing a diagnostics bundle must
+        // answer: the quality numbers below are the last window and survive a disconnect.
+        parts << QStringLiteral("receiver[%1]=%2 name=%3 sender=%4 state=%5 error=%6 rates=%7 "
+                                "samples=%8 loss=%9 late=%10 p95=%11 decodes=%12 health=%13 "
+                                "window=%14ms reordered=%15")
                      .arg(i)
                      .arg(row.id, row.name, row.sender)
+                     .arg(row.state)
+                     .arg(row.errorText.isEmpty() ? QStringLiteral("none") : row.errorText)
+                     .arg(row.rateText)
                      .arg(row.samples)
                      .arg(row.lossPermille)
                      .arg(row.latePermille)
@@ -1756,6 +1792,50 @@ void StatsBridge::parseLinkEntries(const QJsonArray &array)
             row.id = jsonScalarText(object.value(QStringLiteral("source_id")));
             row.name = object.value(QStringLiteral("name")).toString();
             row.sender = object.value(QStringLiteral("sender")).toString();
+            // Live session state. An engine older than these keys (and a --verify
+            // fixture written before them) has no `connected`: assume connected, so an
+            // old producer's entry is never reported as a dead link.
+            const QJsonValue connectedValue = object.value(QStringLiteral("connected"));
+            const bool connected =
+                connectedValue.isBool() ? connectedValue.toBool() : true;
+            const QJsonValue errorValue = object.value(QStringLiteral("error"));
+            row.errorText = errorValue.isString() ? errorValue.toString() : QString();
+            const double fps = object.value(QStringLiteral("fps")).toDouble();
+            const double kbps = object.value(QStringLiteral("kbps")).toDouble();
+            const int rttMs = object.value(QStringLiteral("rtt_ms")).toInt();
+            const int latencyMs = object.value(QStringLiteral("latency_ms")).toInt();
+            const quint64 dropped = u64Or(object, "frames_dropped");
+            const quint64 late = u64Or(object, "frames_late");
+            const quint64 decodeErrors = u64Or(object, "decode_errors");
+            if (connected) {
+                row.state = QStringLiteral("live");
+                row.stateText = QStringLiteral("Connected");
+            } else if (!row.errorText.isEmpty()) {
+                // A session error: amber, never red (red is on-air/destructive).
+                row.state = QStringLiteral("error");
+                row.stateText = QStringLiteral("Error");
+            } else {
+                // No session and no error (first connect, or the 2 s retry loop).
+                row.state = QStringLiteral("offline");
+                row.stateText = QStringLiteral("Disconnected");
+            }
+            QStringList rates;
+            if (fps > 0.0)
+                rates << QStringLiteral("%1 fps").arg(fps, 0, 'f', 0);
+            if (kbps > 0.0)
+                rates << formatKbps(kbps);
+            if (rttMs > 0)
+                rates << QStringLiteral("RTT %1 ms").arg(rttMs);
+            if (latencyMs > 0)
+                rates << QStringLiteral("%1 ms latency").arg(latencyMs);
+            if (dropped > 0)
+                rates << QStringLiteral("%1 dropped").arg(dropped);
+            if (late > 0)
+                rates << QStringLiteral("%1 late").arg(late);
+            if (decodeErrors > 0)
+                rates << QStringLiteral("%1 decode errors").arg(decodeErrors);
+            row.rateText = rates.isEmpty() ? QStringLiteral("—")
+                                           : rates.join(QStringLiteral(" · "));
             row.jitterP95 = quality.value(QStringLiteral("jitter_ms_p95")).toDouble();
             row.jitterStd = quality.value(QStringLiteral("jitter_ms_std")).toDouble();
             row.lossPermille = quality.value(QStringLiteral("loss_permille")).toInt();
@@ -1905,6 +1985,12 @@ void StatsBridge::updateLinkRows()
 
 QString StatsBridge::linkHealth(const LinkReceiverModel::Row &row)
 {
+    // The live state decides first: a dead or errored link is never "Good", however good
+    // its last window looked. The window keeps the last 300 frames through a drop.
+    if (row.state == QLatin1String("error"))
+        return QStringLiteral("error");
+    if (row.state == QLatin1String("offline"))
+        return QStringLiteral("offline");
     if (!row.hasData)
         return QStringLiteral("nodata");
     // Only measures that exist can make a link bad: a hardware stream may have
@@ -1929,6 +2015,10 @@ QString StatsBridge::linkHealthText(const QString &health)
         return QStringLiteral("Warn");
     if (health == QLatin1String("bad"))
         return QStringLiteral("Poor");
+    if (health == QLatin1String("error"))
+        return QStringLiteral("Error");
+    if (health == QLatin1String("offline"))
+        return QStringLiteral("Disconnected");
     return QStringLiteral("No data");
 }
 

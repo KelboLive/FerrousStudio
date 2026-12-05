@@ -45,6 +45,11 @@ pub struct SourcePerf {
 /// `quality` is the link crate's [`ferrous_link::LinkQuality`]: jitter (p95 and standard deviation),
 /// missing frame slots, reordered frames, late pictures and decode p50/p95/p99 over the receiver's
 /// last 300 frames. All of it is measured at the receiver; nothing crosses the wire.
+///
+/// `state` is the receiver's *live* session state and lifetime counters, read from
+/// [`ferrous_link::ReceiverStats`] at the same moment as the quality window. The window alone cannot
+/// answer "is this link up right now": a receiver that dropped ten minutes ago still has 300
+/// samples. Consumers must gate the quality numbers on [`LinkReceiverState::connected`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkReceiverQuality {
     /// Scene item id (unique within the collection).
@@ -53,8 +58,37 @@ pub struct LinkReceiverQuality {
     pub name: String,
     /// The configured sender target (a discovered name, `host` or `host:port`).
     pub sender: String,
-    /// The last 300 frames of connection quality.
+    /// Whether the receiver currently has a live session, and its live numbers.
+    pub state: LinkReceiverState,
+    /// The last 300 frames of connection quality (the last window, live or not).
     pub quality: LinkQuality,
+}
+
+/// A receiver's live session state and counters at one instant.
+///
+/// Every field comes from the link crate's public [`ferrous_link::ReceiverStats`]; nothing new is
+/// measured here. The link crate exposes no queue-depth figure on the receiving side (its bounded
+/// queues are internal), so the buffer side is told by `frames_dropped`/`frames_late` instead.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LinkReceiverState {
+    /// The receiver has a session right now. False while connecting/retrying, and after a drop.
+    pub connected: bool,
+    /// The receiver's last session error (`ReceiverStats::error`), cleared when it reconnects.
+    pub error: Option<String>,
+    /// Video frame rate the receiver measures, frames per second (0 until it has measured).
+    pub fps: f64,
+    /// Round-trip time from the receiver's PING/PONG, ms (0 when not measured).
+    pub rtt_ms: u32,
+    /// One-way sender-capture → display estimate, ms (0 when not measured).
+    pub latency_ms: u32,
+    /// The link's measured bitrate at the receiver, kbit/s.
+    pub kbps: u32,
+    /// Pictures discarded before display (decode failure, decoder backlog, superseded).
+    pub frames_dropped: u64,
+    /// Pictures that missed their due time in the pacer.
+    pub frames_late: u64,
+    /// Decode attempts that failed.
+    pub decode_errors: u64,
 }
 
 /// Why a Link receiver's quality could not be read.
@@ -89,16 +123,34 @@ impl std::fmt::Display for LinkQualityError {
 
 impl std::error::Error for LinkQualityError {}
 
-/// What the engine needs from a live Link receiver: its quality window. Implemented by the link
-/// crate's [`ferrous_link::ReceiverStats`]; a test can substitute a fixed snapshot.
+/// What the engine needs from a live Link receiver: its quality window and its live session state.
+/// Implemented by the link crate's [`ferrous_link::ReceiverStats`]; a test can substitute a fixed
+/// snapshot.
 pub(crate) trait LinkQualitySource: Send + Sync {
     fn quality(&self) -> LinkQuality;
+    /// The live session state and counters. Read with [`Self::quality`] so the UI never combines a
+    /// fresh `connected` with an older window (or the reverse).
+    fn state(&self) -> LinkReceiverState;
     fn reset_quality(&self);
 }
 
 impl LinkQualitySource for ferrous_link::ReceiverStats {
     fn quality(&self) -> LinkQuality {
         self.quality_snapshot()
+    }
+
+    fn state(&self) -> LinkReceiverState {
+        LinkReceiverState {
+            connected: self.connected.load(Ordering::Relaxed),
+            error: self.error.lock().clone(),
+            fps: f64::from(self.fps.load(Ordering::Relaxed)),
+            rtt_ms: self.rtt_ms.load(Ordering::Relaxed),
+            latency_ms: self.latency_ms.load(Ordering::Relaxed),
+            kbps: self.kbps.load(Ordering::Relaxed),
+            frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
+            frames_late: self.frames_late.load(Ordering::Relaxed),
+            decode_errors: self.decode_errors.load(Ordering::Relaxed),
+        }
     }
 
     fn reset_quality(&self) {
@@ -2350,10 +2402,13 @@ impl Engine {
             .collect()
     }
 
-    /// One running Ferrous Link receiver's connection-quality window, by scene item id or name.
+    /// One running Ferrous Link receiver's live state and connection-quality window, by scene item
+    /// id or name.
     ///
     /// `source` is a scene item id (`"7"`) or an item name (`"Gaming PC"`, case-insensitive). The
-    /// quality is measured by the receiver; this only reads the window the render thread published.
+    /// state (`connected`, error, fps/RTT/latency, dropped counters) and the quality window are
+    /// measured by the receiver; this only reads what the render thread published. The window
+    /// survives a disconnect, so read `state.connected` before trusting it.
     /// Returns [`LinkQualityError::UnknownSource`] when no item matches,
     /// [`LinkQualityError::NotALinkReceiver`] when the item is not a link receiver, and
     /// [`LinkQualityError::NotRunning`] when it is one but its source isn't running.
@@ -6460,7 +6515,8 @@ fn resolve_link_receiver<'a>(
     Ok((item, stats))
 }
 
-/// One Link receiver's snapshot for the UI: the item identity plus the quality window right now.
+/// One Link receiver's snapshot for the UI: the item identity plus the live state and the quality
+/// window right now.
 fn link_receiver_quality_of(
     item: &ferrous_core::SceneItem,
     stats: &dyn LinkQualitySource,
@@ -6472,6 +6528,7 @@ fn link_receiver_quality_of(
             SourceConfig::LinkReceiver { sender, .. } => sender.clone(),
             _ => String::new(),
         },
+        state: stats.state(),
         quality: stats.quality(),
     }
 }
@@ -8409,11 +8466,27 @@ mod idle_tests {
     }
 
     /// A fixed snapshot, so the engine path can be tested without a real receiver.
-    struct FixedQuality(LinkQuality);
+    struct FixedQuality {
+        quality: LinkQuality,
+        state: LinkReceiverState,
+    }
+
+    impl FixedQuality {
+        fn new(quality: LinkQuality) -> Self {
+            Self {
+                quality,
+                state: LinkReceiverState::default(),
+            }
+        }
+    }
 
     impl LinkQualitySource for FixedQuality {
         fn quality(&self) -> LinkQuality {
-            self.0
+            self.quality
+        }
+
+        fn state(&self) -> LinkReceiverState {
+            self.state.clone()
         }
 
         fn reset_quality(&self) {}
@@ -8425,6 +8498,10 @@ mod idle_tests {
     impl LinkQualitySource for ResettableQuality {
         fn quality(&self) -> LinkQuality {
             *self.0.lock()
+        }
+
+        fn state(&self) -> LinkReceiverState {
+            LinkReceiverState::default()
         }
 
         fn reset_quality(&self) {
@@ -8464,8 +8541,25 @@ mod idle_tests {
     #[test]
     fn receiver_quality_resolves_by_id_and_name_with_the_live_window() {
         let (c, id, _) = link_collection();
+        let state = LinkReceiverState {
+            connected: true,
+            error: None,
+            fps: 60.0,
+            rtt_ms: 4,
+            latency_ms: 31,
+            kbps: 14_200,
+            frames_dropped: 2,
+            frames_late: 1,
+            decode_errors: 0,
+        };
         let mut receivers: LinkReceivers = HashMap::new();
-        receivers.insert(id, Arc::new(FixedQuality(synthetic_quality())));
+        receivers.insert(
+            id,
+            Arc::new(FixedQuality {
+                quality: synthetic_quality(),
+                state: state.clone(),
+            }) as Arc<dyn LinkQualitySource>,
+        );
 
         for query in [id.to_string(), "Gaming PC".into(), "gaming pc".into()] {
             let (item, stats) =
@@ -8474,8 +8568,41 @@ mod idle_tests {
             assert_eq!(info.id, id);
             assert_eq!(info.name, "Gaming PC");
             assert_eq!(info.sender, "10.0.0.2:47778");
+            assert_eq!(info.state, state, "query {query:?}");
             assert_eq!(info.quality, synthetic_quality(), "query {query:?}");
         }
+    }
+
+    /// The engine reads the receiver's live state from the real `ReceiverStats`, so "connected",
+    /// the error text and the live rates are the link crate's own numbers, not a second estimate.
+    #[test]
+    fn a_receiver_stats_snapshot_carries_its_live_state() {
+        let stats = ferrous_link::ReceiverStats::default();
+        stats.connected.store(true, Ordering::Relaxed);
+        *stats.error.lock() = Some("pairing confirmation failed".to_string());
+        stats.fps.store(59, Ordering::Relaxed);
+        stats.kbps.store(8_000, Ordering::Relaxed);
+        stats.rtt_ms.store(7, Ordering::Relaxed);
+        stats.latency_ms.store(42, Ordering::Relaxed);
+        stats.frames_dropped.store(5, Ordering::Relaxed);
+        stats.frames_late.store(3, Ordering::Relaxed);
+        stats.decode_errors.store(1, Ordering::Relaxed);
+
+        let source: &dyn LinkQualitySource = &stats;
+        let state = source.state();
+        assert!(state.connected);
+        assert_eq!(
+            state.error.as_deref(),
+            Some("pairing confirmation failed"),
+            "the receiver's own error string is passed through unchanged"
+        );
+        assert_eq!(state.fps, 59.0);
+        assert_eq!(state.kbps, 8_000);
+        assert_eq!(state.rtt_ms, 7);
+        assert_eq!(state.latency_ms, 42);
+        assert_eq!(state.frames_dropped, 5);
+        assert_eq!(state.frames_late, 3);
+        assert_eq!(state.decode_errors, 1);
     }
 
     #[test]
@@ -8511,7 +8638,7 @@ mod idle_tests {
             .find(|i| i.name == "Gaming PC")
             .unwrap()
             .id;
-        receivers.insert(id, Arc::new(FixedQuality(LinkQuality::default())));
+        receivers.insert(id, Arc::new(FixedQuality::new(LinkQuality::default())));
         assert!(resolve_link_receiver(&c, &receivers, "Gaming PC").is_ok());
     }
 

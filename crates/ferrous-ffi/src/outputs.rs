@@ -806,7 +806,8 @@ fn link_json(engine: &Engine) -> Vec<serde_json::Value> {
         .map(|(name, port, stats)| sender_link_json(name, port, &stats))
         .collect();
     // Receiving sources share the array: a sender entry never has `role`, so a consumer that only
-    // knows the old fields is unaffected. A receiver entry carries the serialized `LinkQuality`.
+    // knows the old fields is unaffected. A receiver entry carries its live state (`connected`,
+    // `error`, fps/RTT/latency, dropped counters) and the serialized `LinkQuality`.
     entries.extend(engine.link_receivers().iter().map(receiver_link_json));
     entries
 }
@@ -833,15 +834,34 @@ fn sender_link_json(
 
 /// One running Link receiver as a `link` array entry (additive: senders keep their keys).
 ///
+/// `connected`, `error`, `fps`, `kbps`, `rtt_ms`, `latency_ms`, `frames_dropped`, `frames_late`
+/// and `decode_errors` are the receiver's *live* session state (from `ReceiverStats`). They were
+/// added after the first receiver entries; a consumer that does not know them keeps working.
+///
 /// `receiver_quality` is the link crate's `LinkQuality`: `jitter_ms_p95`, `jitter_ms_std`,
 /// `loss_permille`, `late_permille`, `decode_p50_ms`, `decode_p95_ms`, `decode_p99_ms`,
 /// `reordered`, `window_ms`, `samples`, `displayed`, `decodes`.
+///
+/// A window alone cannot say whether the link is up: `samples` keeps counting nothing while the
+/// receiver is disconnected, so gate the window on `connected`. `error` is `null` when the
+/// receiver has no session error (and it is not the same as `connected == false`: a first
+/// connection attempt has no error yet).
 fn receiver_link_json(info: &ferrous_engine::LinkReceiverQuality) -> serde_json::Value {
+    let state = &info.state;
     serde_json::json!({
         "role": "receiver",
         "name": info.name,
         "source_id": info.id,
         "sender": info.sender,
+        "connected": state.connected,
+        "error": state.error,
+        "fps": state.fps,
+        "kbps": state.kbps,
+        "rtt_ms": state.rtt_ms,
+        "latency_ms": state.latency_ms,
+        "frames_dropped": state.frames_dropped,
+        "frames_late": state.frames_late,
+        "decode_errors": state.decode_errors,
         "receiver_quality": info.quality,
     })
 }
@@ -1522,7 +1542,8 @@ mod tests {
         assert!(value.get("receiver_quality").is_none());
     }
 
-    /// A receiver entry is additive: it carries the serialized `LinkQuality` unchanged, key by key.
+    /// A receiver entry is additive: it carries the serialized `LinkQuality` unchanged, key by key,
+    /// next to the live state keys.
     #[test]
     fn a_receiver_link_entry_carries_the_serialized_quality_window() {
         let quality = ferrous_engine::LinkQuality {
@@ -1539,10 +1560,22 @@ mod tests {
             displayed: 297,
             decodes: 296,
         };
+        let state = ferrous_engine::LinkReceiverState {
+            connected: true,
+            error: None,
+            fps: 59.0,
+            rtt_ms: 4,
+            latency_ms: 31,
+            kbps: 14_200,
+            frames_dropped: 2,
+            frames_late: 1,
+            decode_errors: 0,
+        };
         let info = ferrous_engine::LinkReceiverQuality {
             id: 12,
             name: "Gaming PC".to_string(),
             sender: "10.0.0.2:47778".to_string(),
+            state,
             quality,
         };
         let value = receiver_link_json(&info);
@@ -1550,6 +1583,15 @@ mod tests {
         assert_eq!(value["name"], "Gaming PC");
         assert_eq!(value["source_id"], 12);
         assert_eq!(value["sender"], "10.0.0.2:47778");
+        assert_eq!(value["connected"], serde_json::json!(true));
+        assert_eq!(value["error"], serde_json::Value::Null);
+        assert_eq!(value["fps"], serde_json::json!(59.0));
+        assert_eq!(value["kbps"], 14_200);
+        assert_eq!(value["rtt_ms"], 4);
+        assert_eq!(value["latency_ms"], 31);
+        assert_eq!(value["frames_dropped"], 2);
+        assert_eq!(value["frames_late"], 1);
+        assert_eq!(value["decode_errors"], 0);
 
         let serialized = serde_json::to_value(quality).unwrap();
         assert_eq!(value["receiver_quality"], serialized);
@@ -1572,6 +1614,39 @@ mod tests {
                 "receiver_quality is missing {key}"
             );
         }
+    }
+
+    /// A dead link is distinguishable from a healthy one in the JSON: `connected` is false and
+    /// `error` carries the receiver's own message, next to the (still present) last quality window.
+    /// This is the shape the Qt card's "reconnecting / error" state reads.
+    #[test]
+    fn a_disconnected_receiver_reports_its_error_next_to_the_last_window() {
+        let info = ferrous_engine::LinkReceiverQuality {
+            id: 7,
+            name: "Laptop".to_string(),
+            sender: "192.168.1.51:47778".to_string(),
+            state: ferrous_engine::LinkReceiverState {
+                connected: false,
+                error: Some("connection refused".to_string()),
+                ..Default::default()
+            },
+            quality: ferrous_engine::LinkQuality {
+                samples: 300,
+                ..Default::default()
+            },
+        };
+        let value = receiver_link_json(&info);
+        assert_eq!(value["connected"], serde_json::json!(false));
+        assert!(
+            value["error"].as_str().unwrap().contains("refused"),
+            "{}",
+            value["error"]
+        );
+        // The stale window is still there; the consumer must gate it on `connected`.
+        assert_eq!(value["receiver_quality"]["samples"], 300);
+        // No measurement yet: zero, not a fabricated number.
+        assert_eq!(value["fps"], serde_json::json!(0.0));
+        assert_eq!(value["rtt_ms"], 0);
     }
 
     /// A bad id/name is an invalid argument; a link receiver that isn't running is an engine-state

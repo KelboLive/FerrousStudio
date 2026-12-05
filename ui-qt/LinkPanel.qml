@@ -15,8 +15,16 @@ import QtQuick.Layouts
 //   * samples == 0 means NO DATA ("waiting for frames"), not a perfect link;
 //   * window_ms is the real span the 300-frame window covers, and decode times
 //     are "no data" when `decodes == 0`.
-// Health is good/warn/poor from loss, late and decode p95 only; the bands are
-// printed at the bottom and documented in ui-qt/README.md.
+// Health is good/warn/poor from loss, late and decode p95, and the live state
+// overrides it: an errored receiver is "Error" (amber) and one with no session
+// is "Disconnected", whatever its last window scored. The bands are printed at
+// the bottom and documented in ui-qt/README.md.
+//
+// The window above survives a disconnect, so it cannot answer "is this link up":
+// each receiver entry also carries the live state (`connected`, `error`, `fps`,
+// `kbps`, `rtt_ms`, `latency_ms`, dropped counters). The card says
+// "Connected" / "Disconnected" / "Error" first and dims the window when the
+// link is down. An error is amber (warn); red stays on-air/destructive.
 Rectangle {
     id: root
 
@@ -40,6 +48,8 @@ Rectangle {
         if (health === "ok")
             return Theme.ok
         if (health === "warn")
+            return Theme.warn
+        if (health === "error")
             return Theme.warn
         if (health === "bad")
             return Theme.live
@@ -281,6 +291,10 @@ Rectangle {
                         required property string ratesText
                         required property string decodeText
                         required property string windowText
+                        required property string receiverState
+                        required property string stateText
+                        required property string errorText
+                        required property string rateText
 
                         Layout.fillWidth: true
                         implicitHeight: receiverBody.implicitHeight + Theme.space3 * 2
@@ -288,6 +302,7 @@ Rectangle {
                         radius: Theme.radiusControl
                         border.width: Theme.borderWidth
                         border.color: receiverCard.hasData
+                                      || receiverCard.receiverState !== "live"
                                       ? root.healthColor(receiverCard.health)
                                       : Theme.lineSoft
 
@@ -368,10 +383,54 @@ Rectangle {
                                 elide: Text.ElideRight
                             }
 
+                            // Live state first, rates next: the quality rows below can
+                            // be the last window of a link that dropped ten minutes ago.
+                            Text {
+                                Layout.fillWidth: true
+                                text: receiverCard.receiverState === "live"
+                                      && receiverCard.rateText !== "—"
+                                      ? receiverCard.stateText + " · " + receiverCard.rateText
+                                      : receiverCard.stateText
+                                color: receiverCard.receiverState === "live"
+                                       ? Theme.ok
+                                       : receiverCard.receiverState === "error"
+                                         ? Theme.warn
+                                         : Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontBody
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                            }
+
+                            // The receiver's own error text, amber (never red: red is
+                            // on-air/destructive).
+                            Text {
+                                Layout.fillWidth: true
+                                visible: receiverCard.receiverState === "error"
+                                         && receiverCard.errorText !== ""
+                                text: receiverCard.errorText
+                                color: Theme.warn
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontTable
+                                wrapMode: Text.WordWrap
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                visible: receiverCard.receiverState === "offline"
+                                text: qsTr("No connection to the sender. The receiver retries "
+                                           + "every 2 s; the numbers below are its last window.")
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontTable
+                                wrapMode: Text.WordWrap
+                            }
+
                             // No samples is a state, not a zero row.
                             Text {
                                 Layout.fillWidth: true
                                 visible: !receiverCard.hasData
+                                         && receiverCard.receiverState === "live"
                                 text: qsTr("No data — waiting for frames (0 samples in "
                                            + "the measurement window).")
                                 color: Theme.muted
@@ -383,6 +442,9 @@ Rectangle {
                             GridLayout {
                                 Layout.fillWidth: true
                                 visible: receiverCard.hasData
+                                // Stale numbers must look stale: a dead link keeps its
+                                // last window until it reconnects.
+                                opacity: receiverCard.receiverState === "live" ? 1 : 0.55
                                 columns: 2
                                 columnSpacing: Theme.space4
                                 rowSpacing: Theme.space1
@@ -463,9 +525,9 @@ Rectangle {
                     Layout.fillWidth: true
                     visible: statsBridge.linkReceiverCount === 0
                              && statsBridge.linkSenderCount > 0
-                    text: qsTr("No running receivers. A receiver row appears only while "
-                               + "its Link source is connected; hiding or stopping the "
-                               + "source removes it.")
+                    text: qsTr("No running receivers. A receiver row appears while its "
+                               + "Link source is running; a disconnected receiver stays "
+                               + "listed and says so.")
                     color: Theme.faint
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.fontMeta
@@ -536,6 +598,18 @@ Rectangle {
                         font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
                     }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: qsTr("A receiver's live state (connected, error, fps, kbps, "
+                                   + "RTT, latency) comes from the running receiver. Its last "
+                                   + "quality window survives a disconnect, so the card dims "
+                                   + "those numbers while the link is down.")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMeta
+                        wrapMode: Text.WordWrap
+                    }
                 }
 
                 Text {
@@ -543,8 +617,8 @@ Rectangle {
                     visible: statsBridge.linkSenderCount > 0
                              || statsBridge.linkReceiverCount > 0
                     text: qsTr("Sender codec and fps come from the saved Link settings; "
-                               + "the runtime snapshot carries counters and the receiving "
-                               + "quality only.")
+                               + "the runtime snapshot carries counters, the receiver's "
+                               + "live state and its quality window.")
                     color: Theme.faint
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.fontMeta

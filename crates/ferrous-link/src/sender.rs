@@ -1,7 +1,7 @@
 //! Sending side: accepts receivers, encodes frames once, fans them out.
 
 use std::io::{BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -42,6 +42,10 @@ pub struct SenderStats {
     pub frames_dropped: AtomicU64,
     /// Frames skipped because the encoder was still busy.
     pub frames_skipped: AtomicU64,
+    /// FFmpeg Hardware path: frames not fed to the encoder because the picture had not changed.
+    /// A still image used to be re-encoded at the full Link frame rate; now only the once-a-second
+    /// refresh (and real changes) reach FFmpeg, so this counts the work that no longer happens.
+    pub frames_static_skipped: AtomicU64,
     pub bytes_sent: AtomicU64,
     /// JPEG quality in use.
     pub quality: AtomicU32,
@@ -50,18 +54,40 @@ pub struct SenderStats {
     pub frames_from_gpu_yuv: AtomicU64,
 }
 
+impl SenderStats {
+    /// One line with the sender counters, matching the receiver's [`crate::ReceiverStats::stats_line`]
+    /// for the `FERROUS_PERF_LOG` timer. Formats (allocates) only when called.
+    pub fn stats_line(&self) -> String {
+        format!(
+            "clients {} | sent {} dropped {} skipped {} static {} | {} kbps | quality {}",
+            self.clients.load(Ordering::Relaxed),
+            self.frames_sent.load(Ordering::Relaxed),
+            self.frames_dropped.load(Ordering::Relaxed),
+            self.frames_skipped.load(Ordering::Relaxed),
+            self.frames_static_skipped.load(Ordering::Relaxed),
+            self.kbps.load(Ordering::Relaxed),
+            self.quality.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// One receiver's outgoing queues.
 ///
 /// Video goes through a one-frame slot: a new frame replaces one that hasn't
 /// been sent yet, so a receiver that falls behind gets the newest picture
 /// instead of a growing backlog (that backlog was what made latency climb to
 /// hundreds of milliseconds). Everything else (audio, pongs, the hardware
-/// codec's byte stream) is queued in order, bounded by bytes.
+/// codec's byte stream) is queued in order, bounded by [`queue_budget`].
 struct Client {
     tx: Sender<Arc<Vec<u8>>>,
     queued: Arc<AtomicU64>,
     video: Arc<Mutex<std::collections::VecDeque<Arc<Vec<u8>>>>>,
     wake: Sender<()>,
+    /// Set false by this client's reader/writer thread when the connection ends, so a dead
+    /// receiver stops counting toward [`MAX_CLIENTS`] even while no frame or audio is being sent
+    /// to notice its closed socket (a static Hardware link can now go a whole second without a
+    /// stream message).
+    alive: Arc<AtomicBool>,
     /// Lossless: this receiver missed a delta and needs a keyframe first.
     needs_key: bool,
     /// Hardware stream: hasn't been given a keyframe yet, so gets nothing
@@ -70,9 +96,34 @@ struct Client {
     stream: TcpStream,
 }
 
-/// Byte budget for a receiver's ordered queue (hardware stream, audio). A
-/// receiver this far behind has stalled; it is reconnected.
-const QUEUE_BUDGET: u64 = 48 * 1024 * 1024;
+/// Bytes per second of the Link's PCM audio (48 kHz stereo, 16-bit): 192,000.
+const AUDIO_BYTES_PER_SEC: u64 = 48_000 * 2 * 2;
+
+/// How much may wait in a receiver's ordered queue before it is cut: for a Hardware link **2 s of
+/// its video plus 1 s of audio**; for JPEG/Lossless only audio uses this queue, so **2 s of PCM**.
+/// Only what cannot be dropped or reordered is queued here (the Hardware codec's MPEG-TS, audio
+/// and PONGs); JPEG/Lossless video uses [`VIDEO_QUEUE`]'s drop-newest slot and never counts
+/// against this. The old 48 MB cap was ~19 s of video at 20 Mbps: a merely slow receiver kept
+/// showing 19-second-old pictures before it was disconnected. At ~2-3 s it is cut (and reconnects,
+/// waiting for a keyframe via `stream_wait`) while its picture is still nearly live. VBR averages
+/// near the configured bitrate over a window this long.
+fn queue_budget(cfg: &SenderConfig) -> u64 {
+    let audio = if cfg.audio { AUDIO_BYTES_PER_SEC } else { 0 };
+    let budget = match &cfg.codec {
+        LinkCodec::Hardware { bitrate_kbps, .. } => {
+            let kbps = *bitrate_kbps;
+            kbps.max(1) as u64 * 1000 / 8 * 2 + audio
+        }
+        // No stream shares the ordered queue: just audio (and a handful of PONGs), so 2 s of PCM.
+        _ => audio * 2,
+    };
+    budget.max(64 * 1024)
+}
+
+/// FFmpeg Hardware path: how often an unchanged picture is re-sent. One per second keeps the
+/// stream from going silent and matches the JPEG/Lossless REPEAT refresh and the in-process
+/// encoder's 1 s keyframe, so a decoder that joined at a keyframe keeps getting pictures.
+const STATIC_REFRESH: Duration = Duration::from_secs(1);
 
 /// Video frames that may wait for one receiver (about 50 ms at 60 fps).
 /// A momentary network hiccup is absorbed without losing a frame; a
@@ -97,7 +148,9 @@ type Clients = Arc<Mutex<Vec<Client>>>;
 pub struct LinkSender {
     pub port: u16,
     pub stats: Arc<SenderStats>,
-    frames: Sender<VideoFrame>,
+    /// See [`queue_budget`]: the ordered-queue cap for this codec/bitrate.
+    queue_budget: u64,
+    frames: Sender<(VideoFrame, u64)>,
     clients: Clients,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -147,14 +200,23 @@ fn codec_kind(c: &LinkCodec) -> CodecKind {
 }
 
 /// Queues `body` for every receiver, in order, without blocking. Only a
-/// receiver that has stalled completely (over [`QUEUE_BUDGET`]) is dropped.
-fn broadcast(clients: &Clients, stats: &SenderStats, body: Vec<u8>) {
+/// receiver that has stalled (over its [`queue_budget`]) is dropped.
+fn broadcast(clients: &Clients, stats: &SenderStats, budget: u64, body: Vec<u8>) {
     let body = Arc::new(body);
     let len = body.len() as u64;
     let mut cs = clients.lock();
     cs.retain(|c| {
-        if c.queued.load(Ordering::Relaxed) > QUEUE_BUDGET {
-            log::warn!("Ferrous Link: a receiver stopped reading; disconnecting it");
+        if !c.alive.load(Ordering::Relaxed) {
+            return false;
+        }
+        let behind = c.queued.load(Ordering::Relaxed);
+        if behind > budget {
+            log::warn!(
+                "Ferrous Link: a receiver stopped reading ({} KB queued, over the {} KB budget); \
+                 disconnecting it so it rejoins on a fresh keyframe",
+                behind / 1024,
+                budget / 1024
+            );
             let _ = c.stream.shutdown(Shutdown::Both);
             return false;
         }
@@ -170,13 +232,30 @@ fn broadcast(clients: &Clients, stats: &SenderStats, body: Vec<u8>) {
 
 /// Sends a chunk of the hardware stream. Receivers that have just joined get
 /// it only from a keyframe on, preceded by the stream's tables (`join`).
-fn broadcast_stream(clients: &Clients, stats: &SenderStats, all: Vec<u8>, join: Option<Vec<u8>>) {
+fn broadcast_stream(
+    clients: &Clients,
+    stats: &SenderStats,
+    budget: u64,
+    all: Vec<u8>,
+    join: Option<Vec<u8>>,
+) {
     let all = Arc::new(protocol::frame(kind::STREAM, &all));
     let join = join.map(|j| Arc::new(protocol::frame(kind::STREAM, &j)));
     let mut cs = clients.lock();
     cs.retain_mut(|c| {
-        if c.queued.load(Ordering::Relaxed) > QUEUE_BUDGET {
-            log::warn!("Ferrous Link: a receiver stopped reading; disconnecting it");
+        if !c.alive.load(Ordering::Relaxed) {
+            return false;
+        }
+        let behind = c.queued.load(Ordering::Relaxed);
+        if behind > budget {
+            // The ordered stream cannot be trimmed without breaking the decoder, so the slow
+            // client is cut instead; its reconnect waits for a keyframe (`stream_wait`).
+            log::warn!(
+                "Ferrous Link: a receiver fell behind the live stream ({} KB queued, over the {} \
+                 KB budget); disconnecting it so it rejoins on a keyframe",
+                behind / 1024,
+                budget / 1024
+            );
             let _ = c.stream.shutdown(Shutdown::Both);
             return false;
         }
@@ -208,6 +287,9 @@ fn broadcast_video(clients: &Clients, stats: &SenderStats, body: Vec<u8>, kind: 
     let mut want_key = false;
     let mut cs = clients.lock();
     cs.retain_mut(|c| {
+        if !c.alive.load(Ordering::Relaxed) {
+            return false;
+        }
         if kind == Video::Delta && c.needs_key {
             want_key = true;
             return true; // a delta is useless until it has a keyframe
@@ -296,9 +378,22 @@ impl LinkSender {
         let clients: Clients = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let force_key = Arc::new(AtomicBool::new(false));
+        // The ordered queue's cap is derived from this Link's codec/bitrate (`queue_budget`).
+        let queue_budget = queue_budget(&cfg);
+        let perf_name = cfg.name.clone();
         // The PAKE runs per connection with fresh ephemeral secrets; the record keys are derived
         // from its session key, so a reused key (and nonce sequence) cannot happen.
         let pin = cfg.pin.clone();
+        if pin.is_empty() {
+            // Say it once at start, not per connection: an open link is plaintext and accepts
+            // anyone on the network, which is easy to overlook because the Link panel only shows
+            // a client count.
+            log::warn!(
+                "Ferrous Link \"{}\": no PIN set - this link is unauthenticated and unencrypted; \
+                 any receiver on the network can connect. Set a PIN to require pairing.",
+                cfg.name
+            );
+        }
         let hello = Hello {
             proto: protocol::PROTO_VERSION,
             name: cfg.name.clone(),
@@ -323,12 +418,20 @@ impl LinkSender {
             let pending = Arc::new(AtomicUsize::new(0));
             let last_warned: Arc<Mutex<std::collections::HashMap<std::net::IpAddr, Instant>>> =
                 Arc::default();
+            // The per-IP handshake limit the docs promise (LINK_THREAT_MODEL L-6): without it a peer
+            // could retry a PIN guess as fast as it could connect, eight at a time.
+            let handshakes = Arc::new(crate::receiver::HandshakeLimiter::new());
             threads.push(thread::Builder::new().name("link-accept".into()).spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, addr)) => {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
+                            if let Err(refused) = handshakes.check(addr.ip()) {
+                                log::warn!("Ferrous Link: {}", refused.message(addr.ip()));
+                                let _ = stream.shutdown(Shutdown::Both);
+                                continue;
+                            }
                             // Handshakes run off the accept thread: a peer that connects and goes quiet holds
                             // only its own (time-limited) handshake, not everyone else's. A cap keeps a flood
                             // of such peers from piling up threads.
@@ -343,9 +446,17 @@ impl LinkSender {
                                 in_thread.fetch_sub(1, Ordering::Relaxed);
                                 match result {
                                     Ok((stream, rx_cipher, tx_cipher)) => {
-                                        log::info!("Ferrous Link: receiver {addr} connected");
-                                        add_client(&clients, stream, rx_cipher, tx_cipher, stats);
-                                        force_key.store(true, Ordering::Relaxed);
+                                        if add_client(
+                                            &clients,
+                                            stream,
+                                            rx_cipher,
+                                            tx_cipher,
+                                            stats,
+                                            addr,
+                                        ) {
+                                            log::info!("Ferrous Link: receiver {addr} connected");
+                                            force_key.store(true, Ordering::Relaxed);
+                                        }
                                     }
                                     Err(e) => {
                                         // A receiver that keeps retrying would log this every
@@ -412,8 +523,9 @@ impl LinkSender {
             );
         }
 
-        // Encoder.
-        let (frames_tx, frames_rx) = crossbeam_channel::bounded::<VideoFrame>(1);
+        // Encoder. A frame carries the time it was offered (see [`LinkSender::push_frame`]) so the
+        // receiver's latency covers the sender's queueing and encode wait too.
+        let (frames_tx, frames_rx) = crossbeam_channel::bounded::<(VideoFrame, u64)>(1);
         let mut encoder_proc = None;
         let (external, mut external_rx) =
             if cfg.external_stream && matches!(cfg.codec, LinkCodec::Hardware { .. }) {
@@ -497,8 +609,13 @@ impl LinkSender {
                     move || {
                         let q = quality;
                         let mut last: Option<Arc<Vec<u8>>> = None;
-                        for (seq, f) in frames_rx.into_iter().enumerate() {
-                            let (seq, ts) = (seq as u64, protocol::now_us());
+                        for (seq, (f, ts)) in frames_rx.into_iter().enumerate() {
+                            let seq = seq as u64;
+                            // `ts` is when the engine offered the frame (push_frame), not when it
+                            // reached this dispatcher: the receiver's `latency_ms` now includes the
+                            // one-frame queue wait here. It still cannot measure from capture - a
+                            // VideoFrame carries no capture timestamp (a `captured_us` field set by
+                            // the compositor would be needed for that).
                             // Unchanged picture (a static scene): a tiny repeat
                             // instead of a new JPEG. A receiver that just joined
                             // needs a real picture first.
@@ -536,7 +653,9 @@ impl LinkSender {
                         ferrous_core::cpu::background_thread_priority();
                         let mut enc = LosslessEncoder::default();
                         let mut last: Option<Arc<Vec<u8>>> = None;
-                        for f in frames_rx {
+                        // `ts` is the ingest stamp from push_frame (not this encode moment), so the
+                        // receiver's `latency_ms` includes the wait for this encoder.
+                        for (f, ts) in frames_rx {
                             let unchanged = last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.data));
                             if unchanged && !force_key.load(Ordering::Relaxed) {
                                 // Unchanged picture: a repeat (which never displaces a
@@ -544,10 +663,7 @@ impl LinkSender {
                                 broadcast_video(
                                     &clients,
                                     &stats,
-                                    protocol::frame(
-                                        kind::REPEAT,
-                                        &protocol::now_us().to_be_bytes(),
-                                    ),
+                                    protocol::frame(kind::REPEAT, &ts.to_be_bytes()),
                                     Video::Repeat,
                                 );
                                 stats.frames_sent.fetch_add(1, Ordering::Relaxed);
@@ -556,7 +672,7 @@ impl LinkSender {
                             last = Some(f.data.clone());
                             let f = codec::scale(&f, w, h);
                             let want = force_key.swap(false, Ordering::Relaxed);
-                            let (payload, key) = enc.encode(&f, protocol::now_us(), want);
+                            let (payload, key) = enc.encode(&f, ts, want);
                             let body = protocol::frame(kind::VIDEO, &payload);
                             if broadcast_video(
                                 &clients,
@@ -692,29 +808,73 @@ impl LinkSender {
                     threads.push(thread::Builder::new().name("link-encode".into()).spawn(
                         move || {
                             ferrous_core::cpu::background_thread_priority();
+                            // Zero-copy was not chosen for this Hardware Link. The decision is the
+                            // engine's (zero-copy encoding off, a CPU renderer, a non-Program
+                            // target, a Link fps different from the canvas, an encoder other than
+                            // NVENC H.264/HEVC, or the in-process encoder failing to start), and
+                            // every one of those looks the same from here. Say it once on the first
+                            // frame: otherwise the only visible sign was a permanently busy
+                            // encoder, and the Link panel showed nothing.
+                            let mut said_fallback = false;
                             let mut conv: Option<ferrous_output::convert::Converter> = None;
                             let mut nv12 = Vec::new();
                             let mut last: Option<Arc<Vec<u8>>> = None;
-                            for f in frames_rx {
+                            let mut last_write: Option<Instant> = None;
+                            for (f, _ts) in frames_rx {
+                                if !said_fallback {
+                                    said_fallback = true;
+                                    log::warn!(
+                                        "Ferrous Link: this Hardware link is encoded by FFmpeg, not \
+                                         by the in-process zero-copy GPU encoder (the engine chose \
+                                         the FFmpeg path; zero-copy needs NVENC H.264/HEVC on the \
+                                         Program picture at the canvas frame rate). This PC \
+                                         re-encodes the Link's pictures instead of using the \
+                                         shared GPU encoder."
+                                    );
+                                }
                                 // The GPU compositor may have converted it already.
-                                if let Some(ready) = f.nv12.as_ref().filter(|n| {
+                                let ready = f.nv12.as_ref().filter(|n| {
                                     !f.nv12_jfif
                                         && (f.width, f.height) == (w, h)
                                         && n.len() == ferrous_output::convert::frame_bytes(w, h)
-                                }) {
+                                });
+                                // A frame with only GPU-made YCbCr is identified by that buffer.
+                                let pixels = if f.data.is_empty() {
+                                    f.nv12.clone().unwrap_or_else(|| f.data.clone())
+                                } else {
+                                    f.data.clone()
+                                };
+                                // A still picture must not be re-encoded: FFmpeg runs at the rate
+                                // of the frames fed to it, so writing the same pixels 60 times a
+                                // second burned a whole hardware (or x264) encode for an image
+                                // that never changes, while the receiver only holds the last
+                                // decoded picture anyway. Feed one refresh per second - the same
+                                // cadence as the JPEG/Lossless REPEAT and the in-process encoder's
+                                // 1 s keyframe - so the stream never goes silent and a decoder that
+                                // joined at a keyframe keeps getting pictures. `nv12`/`f.nv12` must
+                                // already hold the picture; `last_write` is `None` until the first
+                                // write.
+                                let unchanged =
+                                    last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &pixels));
+                                if unchanged
+                                    && (ready.is_some() || !nv12.is_empty())
+                                    && last_write.is_some_and(|t| t.elapsed() < STATIC_REFRESH)
+                                {
+                                    stats2.frames_static_skipped.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                if let Some(ready) = ready {
                                     if stdin.write_all(ready).is_err() {
                                         break;
                                     }
-                                    last = None;
+                                    last = Some(pixels);
+                                    last_write = Some(Instant::now());
                                     nv12.clear();
                                     stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
-                                // An unchanged frame still has to be fed (the encoder
-                                // runs at a constant rate), but needn't be converted.
-                                if !last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.data))
-                                    || nv12.is_empty()
-                                {
+                                // An unchanged frame at the refresh still needn't be converted.
+                                if !unchanged || nv12.is_empty() {
                                     if conv.as_ref().is_none_or(|c| {
                                         c.output_size() != (w, h)
                                             || c.input_size() != (f.width, f.height)
@@ -726,11 +886,12 @@ impl LinkSender {
                                         ));
                                     }
                                     conv.as_ref().unwrap().convert(&f.data, &mut nv12);
-                                    last = Some(f.data.clone());
+                                    last = Some(pixels);
                                 }
                                 if stdin.write_all(&nv12).is_err() {
                                     break;
                                 }
+                                last_write = Some(Instant::now());
                                 stats2.frames_sent.fetch_add(1, Ordering::Relaxed);
                             }
                         },
@@ -738,6 +899,7 @@ impl LinkSender {
                     Box::new(stdout)
                 };
                 let (clients, stats) = (clients.clone(), stats.clone());
+                let budget = queue_budget;
                 threads.push(thread::Builder::new().name("link-stream".into()).spawn(
                     move || {
                         let mut buf = vec![0u8; 64 * 1024];
@@ -769,6 +931,11 @@ impl LinkSender {
                                         });
                                     let mut all =
                                         Vec::with_capacity(packets.len() * crate::ts::PACKET + 8);
+                                    // A chunk from FFmpeg cannot be attributed to the frame that
+                                    // produced it (the muxer splits/reorders packets), so it is
+                                    // stamped when the bytes leave the pipe. The in-process
+                                    // encoder's packets do carry a `pts`; a per-packet capture stamp
+                                    // would be needed to measure latency from capture here.
                                     all.extend_from_slice(&protocol::now_us().to_be_bytes());
                                     for p in &packets {
                                         all.extend_from_slice(&p.0);
@@ -778,7 +945,7 @@ impl LinkSender {
                                         v.append(&mut j);
                                         v
                                     });
-                                    broadcast_stream(&clients, &stats, all, join);
+                                    broadcast_stream(&clients, &stats, budget, all, join);
                                 }
                             }
                         }
@@ -791,6 +958,11 @@ impl LinkSender {
         {
             let (stats, stop) = (stats.clone(), stop.clone());
             threads.push(thread::spawn(move || {
+                // Mirrors the receiver's opt-in perf line. `frames_static_skipped` is the number
+                // that shows the FFmpeg Hardware path is now skipping a still picture.
+                let perf_log =
+                    std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
+                let mut last_line = Instant::now();
                 let mut last = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_secs(1));
@@ -799,6 +971,13 @@ impl LinkSender {
                         .kbps
                         .store(((now - last) * 8 / 1000) as u32, Ordering::Relaxed);
                     last = now;
+                    if perf_log
+                        && stats.clients.load(Ordering::Relaxed) > 0
+                        && last_line.elapsed() >= Duration::from_secs(5)
+                    {
+                        last_line = Instant::now();
+                        log::info!("perf: link sender {perf_name}: {}", stats.stats_line());
+                    }
                 }
             }));
         }
@@ -806,6 +985,7 @@ impl LinkSender {
         Ok(Self {
             port,
             stats,
+            queue_budget,
             frames: frames_tx,
             clients,
             stop,
@@ -826,6 +1006,13 @@ impl LinkSender {
     }
 
     /// Offers a frame; skipped if the encoder is still busy with the last one.
+    ///
+    /// The frame is stamped here, when the engine hands it over, so on the JPEG/Lossless paths the
+    /// receiver's `latency_ms` covers this sender's queueing and encode wait as well. It still
+    /// cannot measure from capture: [`VideoFrame`] carries no capture timestamp. A `captured_us`
+    /// field set by the compositor and carried through the frame channel would be needed for that.
+    /// (The Hardware paths stamp their compressed chunks when they leave the encoder; see the
+    /// FFmpeg stream thread.)
     pub fn push_frame(&self, frame: &VideoFrame) {
         // Fed straight from the GPU encoder instead.
         if self.external.is_some() {
@@ -837,7 +1024,9 @@ impl LinkSender {
         if self.stats.clients.load(Ordering::Relaxed) == 0 {
             return;
         }
-        if let Err(TrySendError::Full(_)) = self.frames.try_send(frame.clone()) {
+        if let Err(TrySendError::Full(_)) =
+            self.frames.try_send((frame.clone(), protocol::now_us()))
+        {
             self.stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -855,6 +1044,7 @@ impl LinkSender {
         broadcast(
             &self.clients,
             &self.stats,
+            self.queue_budget,
             protocol::frame(kind::AUDIO, &payload),
         );
     }
@@ -885,6 +1075,12 @@ impl Drop for LinkSender {
 
 /// Handshakes allowed at once; further connections are dropped until one finishes.
 const MAX_PENDING_HANDSHAKES: usize = 8;
+
+/// Most receivers one Link serves at once. Each accepted client costs two threads, a 256 KB
+/// `BufWriter`, 4 MB socket buffers and a share of the ordered-queue budget, and the encode is
+/// shared by all of them. A handful covers a second PC, a preview and a spare; anything beyond is
+/// refused (and logged) instead of letting an unattended Link accumulate threads and memory.
+const MAX_CLIENTS: usize = 4;
 
 /// Sends the Hello, runs the PAKE when a PIN is set, and verifies both confirmations. Fails after
 /// 5 s of silence.
@@ -935,20 +1131,25 @@ fn add_client(
     mut rx_cipher: Cipher,
     mut tx_cipher: Cipher,
     stats: Arc<SenderStats>,
-) {
+    addr: SocketAddr,
+) -> bool {
     protocol::tune_socket(&stream);
     let (tx, rx) = crossbeam_channel::unbounded::<Arc<Vec<u8>>>();
     let (wake, woken) = crossbeam_channel::bounded::<()>(1);
     let queued = Arc::new(AtomicU64::new(0));
     let video: Arc<Mutex<std::collections::VecDeque<Arc<Vec<u8>>>>> = Arc::default();
+    let alive = Arc::new(AtomicBool::new(true));
     let Ok(writer) = stream.try_clone() else {
-        return;
+        log::warn!("Ferrous Link: receiver {addr} dropped: its socket could not be cloned");
+        return false;
     };
     let Ok(reader) = stream.try_clone() else {
-        return;
+        log::warn!("Ferrous Link: receiver {addr} dropped: its socket could not be cloned");
+        return false;
     };
     {
-        let (queued, video, wake_self) = (queued.clone(), video.clone(), wake.clone());
+        let (queued, video, wake_self, alive) =
+            (queued.clone(), video.clone(), wake.clone(), alive.clone());
         thread::Builder::new()
             .name("link-send".into())
             .spawn(move || {
@@ -985,6 +1186,7 @@ fn add_client(
                         break;
                     }
                 }
+                alive.store(false, Ordering::Relaxed);
                 let _ = w.into_inner().shutdown(Shutdown::Both);
             })
             .ok();
@@ -997,6 +1199,8 @@ fn add_client(
     let _ = reader.set_read_timeout(Some(Duration::from_millis(200)));
     let stop = Arc::new(AtomicBool::new(false));
     let reader_stop = stop.clone();
+    let reader_alive = alive.clone();
+    let (reader_clients, reader_stats) = (clients.clone(), stats.clone());
     thread::spawn(move || {
         let mut r = BufReader::new(reader);
         let mut last_rx = Instant::now();
@@ -1023,16 +1227,47 @@ fn add_client(
                 }
             }
         }
+        reader_alive.store(false, Ordering::Relaxed);
+        // Remove this client now instead of waiting for the next frame/audio broadcast to notice
+        // the failed socket: otherwise a ghost keeps `has_clients()` true (and the engine composing
+        // for nobody) and counts against [`MAX_CLIENTS`].
+        let mut cs = reader_clients.lock();
+        cs.retain(|c| c.alive.load(Ordering::Relaxed));
+        reader_stats
+            .clients
+            .store(cs.len() as u32, Ordering::Relaxed);
     });
     let mut cs = clients.lock();
+    // Forget clients whose threads have already exited, then check the cap under the same lock:
+    // two handshakes finishing together cannot both take the last slot.
+    cs.retain(|c| c.alive.load(Ordering::Relaxed));
+    stats.clients.store(cs.len() as u32, Ordering::Relaxed);
+    if !alive.load(Ordering::Relaxed) {
+        drop(cs);
+        log::warn!("Ferrous Link: receiver {addr} dropped before it was added");
+        let _ = stream.shutdown(Shutdown::Both);
+        return false;
+    }
+    if cs.len() >= MAX_CLIENTS {
+        let n = cs.len();
+        drop(cs);
+        log::warn!(
+            "Ferrous Link: refusing receiver {addr}: {n} receivers are already connected (limit \
+             {MAX_CLIENTS}); close one to make room"
+        );
+        let _ = stream.shutdown(Shutdown::Both);
+        return false;
+    }
     cs.push(Client {
         tx,
         queued,
         video,
         wake,
+        alive,
         needs_key: false,
         stream_wait: true,
         stream,
     });
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
+    true
 }
