@@ -12,6 +12,12 @@ interaction only), `crates/ferrous-nvenc/src/encoder.rs` (`Idle`/`Repeat`), `cra
 `crates/ferrous-ffi/src/outputs.rs`, `crates/ferrous-config-ffi/src/schema.rs`,
 `ui-qt/{LinkPanel.qml,statsbridge.cpp}`, `docs/{LINK_PROTOCOL_V4,LINK_THREAT_MODEL,PERFORMANCE}.md`.
 
+**Bottom line.** The most important correctness issue is **#1**: there is no liveness check, so a
+connection that dies without a FIN/RST leaves the receiver frozen and never reconnecting. The most
+important cost issue is **#2**: an FFmpeg-backed Hardware Link re-encodes a still picture at the full
+frame rate, and the zero-copy encoder is skipped silently whenever the Link fps differs from the
+canvas fps.
+
 ---
 
 ## Ranked findings
@@ -19,7 +25,7 @@ interaction only), `crates/ferrous-nvenc/src/encoder.rs` (`Idle`/`Repeat`), `cra
 Severity: **bug** = wrong behaviour; **waste** = correct but costs more than it should;
 **risk** = can go wrong under conditions the owner will hit; **fine** = verified good, keep it.
 
-### 1. bug / high — no liveness check: a silently dead link freezes forever on both ends
+### 1. bug / high — no liveness check: a silently dead link never reconnects and can stay frozen for hours
 The receiver clears its read/write timeouts right after the handshake (`receiver.rs:916-917`) and then
 blocks in `read_raw` (`receiver.rs:1076`, `protocol.rs:162-164` → `read_exact`) with no deadline. Its
 1 Hz pinger (`receiver.rs:928-946`) `break`s on a write error but never signals the session, and the
@@ -27,9 +33,10 @@ session never checks for a missing PONG. The sender does the same (`sender.rs:91
 reader `sender.rs:994-1008`). A peer that disappears without a FIN/RST (Wi-Fi drop, VPN flap, PC
 sleep, switch reboot) therefore leaves: the receiver showing the last picture with `connected=true`
 and no error, never reconnecting (`receiver.rs:500-521` only loops after `session` *returns*); and the
-sender holding the client forever, so `has_clients()` stays true and the engine keeps composing and
-encoding for a ghost (`engine/lib.rs:4352-4358`). TCP retransmission can take minutes to hours to give
-up, and on a full-duplex idle link it may never write again.
+sender holding the client until the OS's TCP retransmission gives up (minutes to hours), so
+`has_clients()` stays true and the engine keeps composing and encoding for a ghost
+(`engine/lib.rs:4352-4358`). A failed PING write does not end the receiver's session either, so its
+blocked read can stay wedged indefinitely.
 **Fix:** a read deadline (use the existing `read_raw_interruptible` + `Instant` deadline) plus "no
 PONG for 3 s ⇒ session error", and the same heartbeat check on the sender's client reader; close the
 socket so the existing reconnect loop runs, and log the disconnect.
@@ -312,8 +319,10 @@ hardware comparison, and `tools/gpu-probe.ps1 -Launch` for the GPU split.
 - **TCP vs UDP**: the stream is TCP (`TcpListener`/`TcpStream`); discovery is UDP multicast + subnet
   broadcast + localhost, every second (`discovery.rs:124-163`). So there is no packet loss or
   reordering at the application level: loss becomes TCP retransmission (visible as arrival jitter, not
-  missing frames — `quality.rs:19-26`), and a lost *sender* frame or a receiver-side decode skip is
-  what `loss_permille` actually measures.
+  missing frames — `quality.rs:19-26`), so `loss_permille` in practice counts frames the sender never
+  sent (encoder skips). A receiver whose decode backlog is full still *received* the message, so its
+  drop lands in `frames_dropped`/`decode_errors`, not in `loss_permille` (the comment at
+  `quality.rs:19-22` says otherwise).
 - **MTU/fragmentation**: none at the application level (TCP); socket buffers are raised to 4 MB and
   `TCP_NODELAY` is set (`protocol.rs:112-119`), which is what keeps a multi-hundred-KB frame from
   stalling mid-write. The consequence is head-of-line blocking inside a single message — see finding 10.
@@ -489,7 +498,8 @@ the receive PC of a lossless link.
 6. No keyframe/IDR counters for the Hardware path, no "waiting for keyframe" flag, no GOP age.
 7. `frames_displayed` and `fps` include REPEATs, so a static link looks like 60 fps of new pictures
    (`receiver.rs:80-82, 1129-1146`); the bench's "new picture on % of ticks" is the honest metric
-   (`examples/link_bench.rs:119-134`) and is not in the UI.
+   (`examples/link_bench.rs:119-134`) and is not in the UI. Conversely, a receiver too slow to decode
+   shows up only as `decode_errors`/`frames_dropped`, not in `loss_permille` (see §2).
 8. The 1 s refresh, the static-repeat path, and any FFmpeg fallback of a Hardware link are invisible;
    the operator cannot tell a zero-copy Link from a second FFmpeg encode.
 
@@ -502,14 +512,14 @@ the receive PC of a lossless link.
    sender client; on failure close the socket, log one line, and let the receiver's existing 2 s
    reconnect run. This fixes the frozen picture after sleep/Wi-Fi/VPN, stops a ghost client from
    keeping the whole pipeline encoding, and is the prerequisite for trusting any of the other
-   statistics. (Findings 1, 3/8 support it; `read_raw_interruptible` already exists,
-   `protocol.rs:169-210`.)
+   statistics. (Finding 1; `read_raw_interruptible` already exists, `protocol.rs:169-210`.)
 
 2. **Enforce the static-picture rule on the path that actually runs.** Feed the FFmpeg Hardware path
    only changed pictures plus one per second (the identity test already exists at `sender.rs:512`),
-   and stop gating the in-process NVENC encoder on `link fps == canvas fps` — drive it with the Link
-   tick so a 30 fps Link on a 60 fps canvas still uses the zero-copy session and `Job::Idle`. Make a
-   fallback visible in the Link panel. A still 1080p scene then costs 1 encode/s on every codec
+   and stop gating the in-process NVENC encoder on `link fps == canvas fps` — let the Link's own tick
+   gate the session's submissions (the encoder already knows how to hold/repeat a picture), so a
+   30 fps Link on a 60 fps canvas still uses the zero-copy session. Make a fallback visible in the
+   Link panel. A still 1080p scene then costs 1 encode/s on every codec
    instead of 60, and the owner's most likely configuration (30 fps link, or AV1, or zero-copy off)
    stops silently burning a whole encoder for an unchanging picture.
 

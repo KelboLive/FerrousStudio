@@ -989,11 +989,29 @@ fn add_client(
             })
             .ok();
     }
-    // Reader: answers pings so the receiver can measure latency.
+    // Reader: answers pings so the receiver can measure latency, and is the client's liveness check.
+    // The receiver pings once a second; five silent seconds means the peer is gone (Wi-Fi drop, PC
+    // sleep), and without this the sender kept the client - so `has_clients()` stayed true and the
+    // engine kept composing and encoding for a ghost.
     let (pong_tx, pong_queued) = (tx.clone(), queued.clone());
+    let _ = reader.set_read_timeout(Some(Duration::from_millis(200)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = stop.clone();
     thread::spawn(move || {
         let mut r = BufReader::new(reader);
-        while let Ok(raw) = protocol::read_raw(&mut r) {
+        let mut last_rx = Instant::now();
+        loop {
+            let Ok(raw) = protocol::read_raw_interruptible(
+                &mut r,
+                protocol::MAX_MESSAGE,
+                &reader_stop,
+                Some(last_rx + Duration::from_secs(5)),
+            ) else {
+                // Shut the socket: the writer's next send fails, which prunes the client.
+                let _ = r.get_ref().shutdown(Shutdown::Both);
+                break;
+            };
+            last_rx = Instant::now();
             let Ok(body) = rx_cipher.open(raw) else { break };
             if body.first() == Some(&kind::PING) && body.len() >= 9 {
                 let mut p = body[1..9].to_vec();

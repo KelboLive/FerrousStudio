@@ -922,7 +922,10 @@ fn session(
             Arc::new(Mutex::new(Cipher::new(Some(k_r2s), 2))),
         )
     };
-    stream.set_read_timeout(None)?;
+    // Bounded reads are what make a silent peer detectable: the session read below retries short
+    // timeouts (partial framing is preserved) and gives up after SESSION_SILENCE, so a Wi-Fi drop or a
+    // sleeping PC becomes a reconnect instead of a frozen picture that still reports "connected".
+    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     stream.set_write_timeout(None)?;
     *stats.sender_name.lock() = hello.name.clone();
     *stats.codec.lock() = format!("{:?}", hello.codec);
@@ -1074,6 +1077,9 @@ fn session(
     // Same opt-in as the engine and outputs: FERROUS_PERF_LOG=1 logs the receive-path summary.
     let perf_log = std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
     let mut last_perf = Instant::now();
+    // Any message from the peer proves it is alive; the sender answers a 1 Hz PING even when the
+    // picture is static, so three missed seconds means it is gone.
+    let mut last_rx = Instant::now();
     let mut first = true;
     // Hardware stream: bytes arriving but no picture coming out means the
     // decoder never found the stream's parameters; reconnecting joins afresh.
@@ -1082,9 +1088,21 @@ fn session(
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        let raw = match protocol::read_raw(&mut reader) {
-            Ok(r) => r,
-            Err(e) => break Err(e),
+        let session_silence = Duration::from_secs(3);
+        let raw = match protocol::read_raw_interruptible(
+            &mut reader,
+            protocol::MAX_MESSAGE,
+            stop,
+            Some(last_rx + session_silence),
+        ) {
+            Ok(r) => {
+                last_rx = Instant::now();
+                r
+            }
+            Err(e) => {
+                stats.error.lock().replace(format!("link lost: {e}"));
+                break Err(e);
+            }
         };
         // Whole message read off the socket: the per-frame receive stamp.
         let arrived = clock.now_us();
