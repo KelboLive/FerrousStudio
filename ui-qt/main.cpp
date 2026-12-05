@@ -425,7 +425,11 @@ int main(int argc, char *argv[])
     tiktok.setEphemeralStore(restoreMode || benchMode || tiktokTestSettings);
     tiktok.setVerifyMode(verifyMode);
     tiktok.setSettingsPath(tiktokSettings);
-    tiktok.start();
+    // The dock is closed by default and the service builds an FFI handle + a Tokio runtime with two
+    // workers, so a normal launch starts it on first use (Main.qml calls ensureStarted() when the
+    // dock becomes visible). Evidence runs keep the old eager start so their fixtures are stable.
+    if (verifyMode || restoreMode || benchMode)
+        tiktok.start();
 
     // go_live -> take_start_result -> the engine's stream output. The bridge
     // wipes the key; EngineBridge only builds the session JSON and logs that
@@ -633,6 +637,13 @@ int main(int argc, char *argv[])
         qInfo().noquote() << "vertical detail:"
                           << vertical.detail().split(QLatin1Char('\n')).constFirst();
 
+    int exitCode = 0;
+
+    // Everything the QML engine owns - the window, its D3D11 RHI, the imported texture nodes - is
+    // destroyed at the end of this scope, *before* COM is uninitialised below. It used to be destroyed
+    // after CoUninitialize(), leaving the RHI and every QSGTexture to release against a COM apartment
+    // that no longer existed (~TextureNode has a documented "leak at process exit" branch for that).
+    {
     QQmlApplicationEngine qml;
 
     // KDDockWidgets' shared QtQuick build ships the com/kdab/dockwidgets QML
@@ -1034,7 +1045,7 @@ int main(int argc, char *argv[])
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &hotkeys,
                      [&hotkeys] { hotkeys.unregisterAll(); });
 
-    const int exitCode = app.exec();
+    exitCode = app.exec();
 
     // Stop the preflight worker before the window/QML teardown: free cancels a
     // run still in flight and bounds the wait (~3 s). The OBS import pool is
@@ -1053,6 +1064,8 @@ int main(int argc, char *argv[])
     // The service shutdown/free runs on a worker; the bridge stays alive until
     // after that so a late wake-up cannot touch a freed handle.
     tiktok.shutdown();
+    } // QML engine, RHI and texture nodes destroyed here; COM is still initialised
+
     logCommit("shutdown");
 
     if (comReady)

@@ -526,6 +526,11 @@ ApplicationWindow {
         // is minimised (panel.visible alone does not cover a minimised window).
         mixerBridge.setDockVisible(mixerPanel.visible
                                    && root.visibility !== Window.Minimized)
+        // TikTok builds an FFI handle and a Tokio runtime; start it when the dock is first shown.
+        // `layoutReady` matters: before the layout applies, KDDW reports a tab as visible, which
+        // would start the service on every launch for a dock the user never opens.
+        if (root.layoutReady && tiktokPanel.visible)
+            tiktokBridge.ensureStarted()
     }
 
     Connections {
@@ -540,6 +545,11 @@ ApplicationWindow {
 
     Connections {
         target: mixerPanel
+        function onVisibleChanged() { root.updateStatsVisibility() }
+    }
+
+    Connections {
+        target: tiktokPanel
         function onVisibleChanged() { root.updateStatsVisibility() }
     }
 

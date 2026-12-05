@@ -190,6 +190,13 @@ void TikTokBridge::loadLibrary()
     qInfo().noquote() << "[tiktok] loaded" << m_libraryPath << "| ABI" << m_abiVersionText;
 }
 
+void TikTokBridge::ensureStarted()
+{
+    if (m_started)
+        return;
+    m_started = true;
+    start();
+}
 void TikTokBridge::start()
 {
     if (m_handle != nullptr || m_library == nullptr || m_shuttingDown)

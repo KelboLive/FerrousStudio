@@ -178,6 +178,9 @@ public:
     // main() after setSettingsPath()/setEphemeralStore(), so the persisted
     // DockSettings and the session file are part of the initial config.
     void start();
+    // Starts the service once, on first need (the dock being opened). The service builds an FFI
+    // handle and a Tokio runtime, so a launch that never opens the dock should not pay for it.
+    Q_INVOKABLE void ensureStarted();
 
     // Called from main() after the event loop stops. Blocks the calling thread
     // for the bounded service shutdown, but runs shutdown+free on a worker so
@@ -247,6 +250,7 @@ private:
     QLibrary *m_library = nullptr;
     FtTikTok *m_handle = nullptr;
     bool m_shuttingDown = false;
+    bool m_started = false;
     QString m_libraryPath;
     QString m_abiVersionText;
     QString m_detail;
