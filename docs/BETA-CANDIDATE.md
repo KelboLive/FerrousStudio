@@ -39,5 +39,11 @@ state and presets do. Text scaling from Windows is ignored (a11y gap, open). The
 
 ## Soak result
 
-_(appended when the run finished)_
+**PASS** — 30 minutes at 1920×1080, 60 fps. 108,044 frames expected and 108,044 measured, **0 missing (0.000 %)**,
+0 PTS gaps > 1.5 frame, largest gap 0.000 s, A/V duration delta −0.398 s, 93.48 MiB, RESULT=PASS.
+
+Caveat, stated rather than hidden: the shell ignored `-Encoder h264_nvenc` and recorded with `libx264` because the Qt
+shell does not read the profile the flag writes; it uses the engine's compiled defaults. The 30-minute stability is
+proven on the software encoder. The NVENC path has separate evidence from the pipeline benchmarks, but not from this
+soak — a hardware-encoder soak is a follow-up, not a claim this run supports.
 
