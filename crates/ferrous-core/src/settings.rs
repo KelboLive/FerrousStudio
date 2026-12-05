@@ -278,6 +278,11 @@ pub struct RecordSettings {
     /// a ring and is never joined.
     #[serde(default = "default_true")]
     pub join_recovered_segments: bool,
+    /// Also write a second file off the vertical canvas (suffixed `-vertical`, see
+    /// `ferrous_engine`'s recording start), alongside the main recording. Mirrors
+    /// `ReplaySettings::vertical_too`; needs `video.vertical` set (`validate.rs` warns otherwise).
+    #[serde(default)]
+    pub vertical_too: bool,
 }
 
 impl Default for RecordSettings {
@@ -293,6 +298,7 @@ impl Default for RecordSettings {
             audio_tracks: 1,
             output_size: None,
             join_recovered_segments: true,
+            vertical_too: false,
         }
     }
 }
@@ -1153,6 +1159,17 @@ mod tests {
         let s: Settings =
             serde_json::from_str(r#"{"record":{"join_recovered_segments":false}}"#).unwrap();
         assert!(!s.record.join_recovered_segments);
+    }
+
+    #[test]
+    fn record_vertical_too_defaults_off_and_is_settable() {
+        // Same shape as ReplaySettings::vertical_too: absent -> false, and a saved settings file
+        // from before this field existed still loads (an old recording doesn't gain a vertical
+        // file it never asked for).
+        let s: Settings = serde_json::from_str(r#"{"record":{}}"#).unwrap();
+        assert!(!s.record.vertical_too);
+        let s: Settings = serde_json::from_str(r#"{"record":{"vertical_too":true}}"#).unwrap();
+        assert!(s.record.vertical_too);
     }
 
     #[test]

@@ -616,6 +616,11 @@ fn build_tabs() -> Vec<Tab> {
                             "After a GPU/encoder failure the recording continues in a new segment. Join them into one (joined) file when recording stops; the segments are kept.",
                         )
                         .kw("recover join concat segment"),
+                    Field::new("record.vertical_too", "Also record vertical 9:16", Kind::Bool)
+                        .help(
+                            "Writes a second file off the vertical canvas alongside the main recording. Needs the vertical canvas in Video.",
+                        )
+                        .kw("vertical tiktok shorts reels portrait second file"),
                 ],
             },
             Group {

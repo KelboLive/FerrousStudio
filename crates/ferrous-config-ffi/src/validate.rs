@@ -533,6 +533,13 @@ fn cross_field(s: &Settings, patch: &Value, ctx: Context, r: &mut Report) {
             "needs the vertical canvas in Video",
         );
     }
+    if s.record.vertical_too && v.vertical.is_none() {
+        r.warn(
+            "record.vertical_too",
+            "vertical_canvas_off",
+            "needs the vertical canvas in Video",
+        );
+    }
 
     // Audio tracks.
     let tracks = TRACK_COUNT as usize;
