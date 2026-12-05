@@ -981,6 +981,36 @@ fn slot_json(
     })
 }
 
+/// The vertical recording companion's status (`RecordSettings::vertical_too`). Simpler than
+/// [`slot_json`]'s state machine on purpose: this output has no FFI-level start/stop command or
+/// `OutputSlot` of its own — it starts and stops with the main recording (see
+/// `ferrous_engine::Outputs::record_vertical`'s doc comment) — so there is no `target`/
+/// `reconnecting`/`connected`/FFI `error` to report for it. `active`/`elapsed_secs`/`frames`/
+/// `frames_skipped` come from the engine's live [`OutputStatus`], exactly like every other output's
+/// entry; `bytes` is the file size once it has stopped (the live counter otherwise, the same rule
+/// [`slot_json`] documents for the main recording). `state` is derived (`"running"`/`"stopped"`),
+/// not a phase: there is no `starting`/`stopping`/`failed` distinct from "not active" here. A
+/// vertical-only failure is reported the same way the engine reports it to everything else —
+/// `FERROUS_EV_ERROR` on the generic event stream (`docs/wip/vertical-record/REPORT.md` explains why
+/// this JSON carries no separate error string).
+fn record_vertical_json(status: &OutputStatus, path: Option<&PathBuf>) -> serde_json::Value {
+    let bytes = if status.active {
+        status.bytes_written
+    } else {
+        path.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(status.bytes_written)
+    };
+    serde_json::json!({
+        "state": if status.active { "running" } else { "stopped" },
+        "active": status.active,
+        "path": path.map(|p| p.display().to_string()),
+        "elapsed_secs": status.elapsed.as_secs_f64(),
+        "frames": status.frames_written,
+        "frames_skipped": status.frames_skipped,
+        "bytes": bytes,
+    })
+}
+
 /// Starts recording. Returns `FERROUS_OK` when the start is queued, not when the file is open.
 ///
 /// `*out_path` is set to null: the path is chosen on the worker (the engine creates it) and is
@@ -1190,12 +1220,18 @@ pub unsafe extern "C" fn ferrous_vcam_stop(handle: *mut FerrousEngine) {
 
 /// Copies a snapshot of all outputs to `*out_json`.
 ///
-/// The object has `engine_state` plus `record`, `stream`, `replay`, `vcam` and `link` entries.
-/// Each output entry has `state` (`stopped`/`starting`/`running`/`stopping`/`failed`), `active`,
-/// `target`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes`, `bitrate_kbps`, `speed`,
-/// `reconnecting`, `connected` and `error`. `elapsed_secs`, `frames` and `bytes` come from the
-/// engine for every output while it runs (the engine's own clock and counters, not the FFI's);
-/// `bytes` is the file size on disk for a recording whose path is known. `link` is an array of
+/// The object has `engine_state` plus `record`, `record_vertical`, `stream`, `replay`, `vcam` and
+/// `link` entries. `record`/`stream`/`replay`/`vcam` each have `state`
+/// (`stopped`/`starting`/`running`/`stopping`/`failed`), `active`, `target`, `path`,
+/// `elapsed_secs`, `frames`, `frames_skipped`, `bytes`, `bitrate_kbps`, `speed`, `reconnecting`,
+/// `connected` and `error`. `elapsed_secs`, `frames` and `bytes` come from the engine for every
+/// output while it runs (the engine's own clock and counters, not the FFI's); `bytes` is the file
+/// size on disk for a recording whose path is known. `record_vertical`
+/// (`RecordSettings::vertical_too`) is additive and simpler: `state` (`running`/`stopped` only),
+/// `active`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes` — no `target`,
+/// `reconnecting`, `connected` or `error` (see `record_vertical_json`'s doc comment for why; a
+/// vertical-only failure still reaches the client as a generic `FERROUS_EV_ERROR`). `link` is an
+/// array of
 /// running Ferrous Link entries: senders keep their keys (`name`, `port`, `clients`, `frames_sent`,
 /// `frames_dropped`, `frames_skipped`, `bytes_sent`, `kbps`, `quality`), and each running receiver
 /// adds an entry with `"role": "receiver"`, `source_id`, `sender` and `receiver_quality` (the
@@ -1247,10 +1283,17 @@ pub unsafe extern "C" fn ferrous_outputs_get_json(
         let stream = slot_json(&outputs.stream, Some(&view.status.streaming), None, None);
         let replay = slot_json(&outputs.replay, Some(&view.status.replay), None, None);
         let vcam = slot_json(&outputs.vcam, Some(&view.status.vcam), view.vcam, None);
+        // Additive (req: "outputs JSON is additive"): no OutputSlot/subject_id of its own, see
+        // record_vertical_json's doc comment.
+        let record_vertical = record_vertical_json(
+            &view.status.recording_vertical,
+            view.status.recording_vertical_path.as_ref(),
+        );
 
         let json = serde_json::json!({
             "engine_state": view.state,
             "record": record,
+            "record_vertical": record_vertical,
             "stream": stream,
             "replay": replay,
             "vcam": vcam,
@@ -1423,6 +1466,49 @@ mod tests {
         assert_eq!(value["state"], "running");
         assert_eq!(value["active"], true);
         assert_eq!(value["bytes"], 1024);
+    }
+
+    #[test]
+    fn record_vertical_json_has_the_documented_keys_and_no_more() {
+        let status = OutputStatus {
+            active: true,
+            frames_written: 42,
+            bytes_written: 777,
+            elapsed: Duration::from_secs(3),
+            ..OutputStatus::default()
+        };
+        let path = PathBuf::from("C:\\recordings\\clip-vertical.mkv");
+        let value = record_vertical_json(&status, Some(&path));
+        for key in [
+            "state",
+            "active",
+            "path",
+            "elapsed_secs",
+            "frames",
+            "frames_skipped",
+            "bytes",
+        ] {
+            assert!(value.get(key).is_some(), "missing {key}");
+        }
+        // No OutputSlot/subject of its own: these never appear on this entry.
+        for key in ["target", "reconnecting", "connected", "error", "bitrate_kbps", "speed"] {
+            assert!(value.get(key).is_none(), "unexpected {key}");
+        }
+        assert_eq!(value["state"], "running");
+        assert_eq!(value["active"], true);
+        assert_eq!(value["frames"], 42);
+        // Active: the live counter, not a file-size read.
+        assert_eq!(value["bytes"], 777);
+        assert_eq!(value["path"], "C:\\recordings\\clip-vertical.mkv");
+    }
+
+    #[test]
+    fn record_vertical_json_reports_inactive_with_no_path() {
+        let value = record_vertical_json(&OutputStatus::default(), None);
+        assert_eq!(value["state"], "stopped");
+        assert_eq!(value["active"], false);
+        assert!(value["path"].is_null());
+        assert_eq!(value["bytes"], 0);
     }
 
     /// While an output runs, elapsed/frames/bytes are the engine's, not the FFI's clock or guesses:
