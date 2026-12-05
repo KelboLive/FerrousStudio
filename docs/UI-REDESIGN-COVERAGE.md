@@ -30,16 +30,16 @@ all 17.
 | Controls | `ControlsPanel.qml` 360 | **PASS** | mocked this pass: idle + live |
 | Mixer | `MixerPanel.qml` 685 | **PASS** | rows, ballistics, blended zones mocked |
 | Stats | `StatsPanel.qml` 497 | **PASS** | instrument cluster mocked |
-| Performance | `PerformancePanel.qml` 532 | **NONE** | charts need a chart language: axis, grid, bars |
-| Ferrous Link | `LinkPanel.qml` 495 | **NONE** | receivers/quality table |
+| Performance | `PerformancePanel.qml` 532 | **PASS** | frame-time bars against a 16.7 ms deadline, p95 hairline, stage split with p95 ticks, counter strip, budget-gate table with provenance |
+| Ferrous Link | `LinkPanel.qml` 495 | **PASS** | sender and receiver tables, per-mille loss, health rule printed in the footer, zero-sample row says “no data” |
 | Browser | `BrowserPanel.qml` 173 | **OUT (chrome)** | WebView2 is a native child; only the frame is ours |
-| Soundboard | `SoundboardPanel.qml` 636, `SoundboardPad.qml` 278 | **NONE** | pad grid, trigger states, hold |
+| Soundboard | `SoundboardPanel.qml` 636, `SoundboardPad.qml` 278 | **PASS** | 8 pads × 3 states, trim + retrigger editor, its own mixer strip, blended meter scale |
 | TikTok LIVE | `TikTokDock.qml` 509 | **NONE** | connection state, stream settings |
 | TikTok chat | `TikTokChatDock.qml` 326 | **PASS** | event stream by kind, gem pills, 13 px text at 14.5:1, moderation on the row |
 | VST3 | `Vst3Panel.qml` 464 | **OUT (editor)** | plugin editor is third-party; frame + parameter list are ours |
-| Filters | `FiltersPanel.qml` 622, `FilterParamRow.qml` 380 | **NONE** | chain list, preset bar, per-filter params |
-| Multiview | `MultiviewPanel.qml` 870 | **NONE** | grid geometry editor, projector list |
-| Vertical | `VerticalPanel.qml` 796 | **NONE** | 9:16 schematic, placement list, safe areas |
+| Filters | `FiltersPanel.qml` 622, `FilterParamRow.qml` 380 | **PASS** | ordered chain with enable keys (no switches), one expanded block, A/B preview, picker, frame-cost line |
+| Multiview | `MultiviewPanel.qml` 870 | **PASS** | 3×2 preview with PGM/PVW and safe areas, numbered tile list, projector card that states the renderer is absent |
+| Vertical | `VerticalPanel.qml` 796 | **PASS** | 9:16 canvas with 8 handles, named trim bands and an overlap warning, platform targets, schematic labelled twice |
 
 ## 3 · Dialogs and popups
 
@@ -138,6 +138,6 @@ engine's own text and a Retry where retrying is meaningful.
 | 2 | Chrome: app bar, dock rail, status bar, dock headers, tab strip | visible everywhere immediately |
 | 3 | The five surfaces a session touches: Scenes, Sources, Properties, Preview, Controls, Mixer | the redesign people actually feel |
 | 4 | Settings, First run, Pre-flight, Diagnostics | setup and recovery |
-| 5 | Performance, Link, Filters, Multiview, Vertical, Soundboard, TikTok, OBS form, transitions, pad editor | long tail, all inherit wave 1 |
+| 5 | OBS property form, transitions, and the First run / Setup / Pre-flight / Diagnostics / OBS import dialogs | long tail, all inherit wave 1 |
 
 Waves 1–3 are the beta-visible set. Waves 4–5 can land after a beta if the scope has to shrink.

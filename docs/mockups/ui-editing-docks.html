@@ -1,0 +1,786 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — Filters, Vertical, Soundboard (polished)</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d; --raise2:#151a26;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.14);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+    --meter:linear-gradient(90deg,var(--good) 0 58%,var(--warn) 66% 82%,var(--live) 90%);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1440px;margin:0 auto;padding:24px 18px 64px}
+
+  .phead{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:4px}
+  h1{font-size:20px;font-weight:600;margin:0;letter-spacing:-.01em}
+  .ptags{display:flex;gap:6px;margin-left:auto;align-items:center}
+  .lede{color:#7f8a9c;font-size:12.5px;line-height:1.6;max-width:840px;margin:6px 0 0}
+  .tok{font:9.5px var(--mono);color:#59637a;letter-spacing:.04em;margin-top:8px}
+
+  .sec{margin-top:30px;border-top:1px solid var(--line-soft);padding-top:18px}
+  .sh{display:flex;align-items:center;gap:9px;margin-bottom:2px}
+  .num{width:20px;height:20px;border-radius:6px;background:var(--raise);border:1px solid var(--line);
+       display:grid;place-items:center;font:600 10px var(--mono);color:var(--muted);flex:none}
+  .sh h2{font-size:14px;font-weight:600;margin:0}
+  .sh .file{font:9.5px var(--mono);color:#4d566a;margin-left:auto}
+  .stag{font-size:11.5px;color:#6d7787;margin:0 0 12px 29px}
+
+  .pair{display:grid;grid-template-columns:minmax(0,1fr) 318px;gap:16px;align-items:start}
+  .stage{background:#05060c;border:1px solid #12172a;border-radius:14px;padding:13px;
+         background-image:radial-gradient(120% 80% at 20% 0%,rgba(95,139,255,.045),transparent 60%);
+         display:flex;flex-wrap:wrap;gap:13px;align-items:flex-start}
+  .stagecap{flex:0 0 100%;display:flex;gap:6px;align-items:center;flex-wrap:wrap;
+            font:9px var(--mono);color:#556079;letter-spacing:.05em}
+  .stagecap .b{color:#2a3141}
+
+  .dock{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;
+        box-shadow:0 24px 48px -34px #000}
+  .dh{display:flex;align-items:center;gap:7px;height:30px;padding:0 9px;border-bottom:1px solid var(--line);background:var(--shell)}
+  .dh .ttl{font-size:11.5px;font-weight:650;letter-spacing:-.005em}
+  .dh .kicker{font-size:9px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .dh .sp{flex:1}
+  .db{padding:9px;display:grid;gap:9px}
+  .lbl{font:9px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:#5d6779}
+
+  .chip{font:600 9.5px var(--mono);letter-spacing:.04em;padding:3px 7px;border-radius:999px;
+        border:1px solid var(--line);color:var(--muted);white-space:nowrap;display:inline-flex;align-items:center;gap:4px}
+  .chip.good{color:var(--good);border-color:rgba(55,224,160,.42);background:rgba(55,224,160,.1)}
+  .chip.warn{color:var(--warn);border-color:rgba(255,192,77,.42);background:rgba(255,192,77,.09)}
+  .chip.info{color:var(--accent2);border-color:rgba(34,211,238,.4);background:rgba(34,211,238,.09)}
+  .chip.acc{color:#b9caff;border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .chip.ghost{background:transparent}
+  .btn{height:25px;padding:0 9px;border-radius:6px;display:inline-flex;align-items:center;gap:5px;
+       font-size:11px;background:var(--raise);border:1px solid var(--line);color:var(--text);white-space:nowrap}
+  .btn.sm{height:21px;padding:0 7px;font-size:10px}
+  .btn.ghost{background:transparent;color:var(--muted)}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650}
+  .btn.off{color:#48505f}
+  .i{width:12px;height:12px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .i.sm{width:10px;height:10px}
+  .dot{width:6px;height:6px;border-radius:999px;flex:none}
+  .dot.good{background:var(--good);box-shadow:0 0 7px rgba(55,224,160,.85)}
+  .dot.warn{background:var(--warn);box-shadow:0 0 7px rgba(255,192,77,.8)}
+  .dot.none{background:#333b4a}
+  .lnk{color:#9db4ff;border-bottom:1px solid rgba(95,139,255,.35)}
+
+  /* ---------- filters ---------- */
+  .chain{display:grid;gap:1px}
+  .frow{display:grid;grid-template-columns:12px 24px 1fr auto 10px;align-items:center;gap:7px;
+        height:27px;padding:0 5px;border-radius:6px;border-left:2px solid transparent}
+  .frow:hover{background:rgba(255,255,255,.04)}
+  .frow.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .frow .grip{font:9px var(--mono);color:#333b49;letter-spacing:-1px;cursor:grab}
+  .frow .nm{font-size:11.5px}
+  .frow.off .nm{color:#5d6779}
+  .frow .kind{font:9px var(--mono);letter-spacing:.06em;color:#7d899d}
+  .frow .chev{font:9px var(--mono);color:#5a6478;text-align:right}
+
+  .fkey{width:24px;height:20px;border-radius:6px;display:grid;place-items:center;flex:none;
+        background:#0b0e18;border:1px solid #1d2434;color:#4c5566}
+  .fkey .i{width:12px;height:12px;stroke-width:2}
+  .fkey.on{color:#cfdcff;background:rgba(95,139,255,.16);border-color:rgba(95,139,255,.5)}
+  .fkey.on .i{filter:drop-shadow(0 0 4px rgba(95,139,255,.7))}
+
+  .addrow{display:flex;align-items:center;gap:6px;height:26px;padding:0 7px;border-radius:6px;border:1px dashed #202839;
+          color:#7c8799;font-size:10.5px;margin-top:2px}
+  .addrow:hover{border-color:rgba(95,139,255,.5);color:#c9d7f5;background:rgba(95,139,255,.06)}
+
+  .params{border:1px solid var(--line);border-radius:8px;background:#0b0e18;padding:8px;display:grid;gap:8px}
+  .ph{display:flex;align-items:center;gap:6px;font-size:10px;color:#8b95a6}
+  .ph .sp{flex:1}
+  .ph .chip{padding:1px 5px;font-size:9px}
+
+  /* A/B preview: the filter's actual effect, split */
+  .ab{position:relative;border-radius:6px;overflow:hidden;border:1px solid #1a2233;aspect-ratio:16/6.4;background:#080b12}
+  .ab svg{position:absolute;inset:0;width:100%;height:100%}
+  .ab .b{position:absolute;inset:0;filter:saturate(1.35) contrast(1.12) hue-rotate(-6deg);clip-path:inset(0 0 0 48%)}
+  .ab .div{position:absolute;top:0;bottom:0;left:48%;width:1px;background:rgba(244,247,255,.75);z-index:3}
+  .ab .div::after{content:"";position:absolute;top:50%;left:-4px;width:9px;height:9px;margin-top:-4.5px;
+                  border-radius:2px;background:#eaf1ff;box-shadow:0 0 0 1px rgba(0,0,0,.5)}
+  .ab .ta,.ab .tb{position:absolute;top:3px;font:700 9px var(--mono);letter-spacing:.08em;z-index:3;
+                  padding:1px 4px;border-radius:3px;background:rgba(4,5,10,.6);color:#dbe4f4}
+  .ab .ta{left:5px}
+  .ab .tb{right:5px;color:#dfe8ff}
+
+  .param{display:grid;grid-template-columns:62px 1fr 52px;align-items:center;gap:7px}
+  .param .n{font-size:10.5px;color:#9aa6bd}
+  .param .t{position:relative;height:3px;border-radius:2px;background:#05070d}
+  .param .t i{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:linear-gradient(90deg,rgba(95,139,255,.5),#5f8bff)}
+  .param .t b{position:absolute;top:-4px;width:10px;height:10px;margin-left:-5px;border-radius:999px;
+              background:#7f8ea8;border:1px solid #a9b7cd;box-shadow:0 1px 3px rgba(0,0,0,.6)}
+  .param .t b:focus{outline:none;box-shadow:0 0 0 2px rgba(95,139,255,.5)}
+  .param .v{height:21px;border:1px solid #1d2434;border-radius:6px;background:#05070d;display:flex;
+            align-items:center;justify-content:flex-end;padding:0 5px;font:10.5px var(--mono);color:var(--text)}
+  .param .v u{text-decoration:none;color:#4c5566;font-size:9px;margin-left:2px}
+
+  .cost{display:flex;align-items:center;gap:5px;font-size:10px;color:#8b95a6;
+        border-top:1px solid var(--line-soft);padding-top:7px;margin-top:1px}
+
+  /* picker */
+  .search{height:26px;border:1px solid var(--line);border-radius:6px;background:#05070d;display:flex;
+          align-items:center;gap:6px;padding:0 7px;font-size:10.5px;color:#5d6779}
+  .pick{display:grid;gap:1px;margin-top:2px}
+  .pick .g{font:9px var(--mono);letter-spacing:.1em;color:#4e586a;text-transform:uppercase;padding:6px 6px 3px}
+  .prow2{display:grid;grid-template-columns:20px 1fr auto;align-items:center;gap:7px;height:26px;
+         padding:0 6px;border-radius:6px;font-size:10.5px}
+  .prow2:hover{background:rgba(255,255,255,.05)}
+  .prow2 .ic{width:20px;height:16px;border-radius:3px;background:#0e1420;border:1px solid #1b2333;
+             display:grid;place-items:center;color:#7f8ea8}
+  .prow2 .ic .i{width:9px;height:9px}
+  .prow2 .tag{font:9px var(--mono);color:#4e586a}
+
+  /* empty */
+  .empty{display:grid;justify-items:center;gap:6px;padding:16px 12px;border:1px dashed var(--line);
+         border-radius:8px;text-align:center}
+  .empty .t{font-size:12px;font-weight:650}
+  .empty .d{font-size:10.5px;color:#6d7787;max-width:210px;line-height:1.5}
+  .empty .acts{display:flex;gap:6px;margin-top:4px}
+
+  /* ---------- vertical canvas ---------- */
+  .vbody{display:grid;grid-template-columns:200px minmax(0,1fr);gap:12px;align-items:start}
+  .canvas{position:relative;width:200px;aspect-ratio:9/16;border-radius:8px;border:1px solid var(--line);
+          background:linear-gradient(180deg,#0a0f1a,#06080e);overflow:hidden}
+  .canvas .thirds{position:absolute;inset:0;
+    background:repeating-linear-gradient(90deg,transparent 0 calc(33.33% - .5px),rgba(255,255,255,.05) calc(33.33% - .5px) 33.33%),
+               repeating-linear-gradient(0deg,transparent 0 calc(33.33% - .5px),rgba(255,255,255,.05) calc(33.33% - .5px) 33.33%)}
+  .canvas .safe{position:absolute;left:0;right:0;z-index:5;pointer-events:none;
+                background:linear-gradient(180deg,rgba(255,192,77,.10),rgba(255,192,77,.03));
+                border-bottom:1px dashed rgba(255,192,77,.45);
+                font:9px var(--mono);color:#b99348;display:flex;align-items:flex-start;justify-content:center;padding:2px 4px 0}
+  .canvas .safe.btm{border-bottom:0;border-top:1px dashed rgba(255,192,77,.45);align-items:flex-end;padding:0 4px 2px;
+                   background:linear-gradient(0deg,rgba(255,192,77,.10),rgba(255,192,77,.03))}
+  .canvas .dim{position:absolute;left:6px;top:5px;font:9px var(--mono);color:#59637a;z-index:4}
+  .canvas .ratio{position:absolute;right:5px;top:4px;z-index:4;font:600 9px var(--mono);color:#a9b7cd;
+                 background:rgba(4,5,10,.7);border:1px solid #212a3b;border-radius:3px;padding:1px 4px}
+  .src{position:absolute;border-radius:3px;display:grid;place-items:center;text-align:center;
+       font:9px var(--mono);color:#c9d7f5;border:1px solid rgba(95,139,255,.35);background:rgba(95,139,255,.1)}
+  .src.sel{border-color:var(--accent);background:rgba(95,139,255,.18);color:#eaf0ff;
+           box-shadow:0 0 0 1px rgba(95,139,255,.25),0 6px 18px -8px rgba(95,139,255,.9)}
+  .src.quiet{border-color:rgba(154,166,189,.24);background:rgba(154,166,189,.06);color:#98a3b6}
+  .src .t{font-size:9px;line-height:1.3}
+  .src .s{font-size:9px;color:#7f8ea8}
+  .src .h{position:absolute;width:6px;height:6px;background:#eaf1ff;border-radius:2px;box-shadow:0 0 0 1px rgba(0,0,0,.55)}
+  .src .h.tl{left:-4px;top:-4px}.src .h.tr{right:-4px;top:-4px}
+  .src .h.bl{left:-4px;bottom:-4px}.src .h.br{right:-4px;bottom:-4px}
+  .src .h.tc{left:50%;top:-4px;margin-left:-3px}.src .h.bc{left:50%;bottom:-4px;margin-left:-3px}
+  .src .h.ml{left:-4px;top:50%;margin-top:-3px}.src .h.mr{right:-4px;top:50%;margin-top:-3px}
+
+  .pl{display:grid;gap:1px}
+  .prow3{display:grid;grid-template-columns:12px 1fr 44px 54px 16px;align-items:center;gap:6px;
+         height:27px;padding:0 5px;border-radius:6px;border-left:2px solid transparent;font-size:11px}
+  .prow3:hover{background:rgba(255,255,255,.04)}
+  .prow3.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .prow3 .g{font:9px var(--mono);color:#333b49;letter-spacing:-1px}
+  .prow3 .z{font:9px var(--mono);color:#6d7789;text-align:right}
+  .prow3 .f{font:9px var(--mono);color:#7f8ea8;text-align:right}
+  .lkey{width:16px;height:16px;border-radius:3px;display:grid;place-items:center;color:#4c5566;border:1px solid transparent}
+  .lkey .i{width:9px;height:9px}
+  .lkey.on{color:#9db4ff}
+
+  .vr{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+  .field{display:grid;grid-template-columns:56px minmax(0,1fr);align-items:center;gap:7px;font-size:10px;color:#9aa6bd;min-height:24px}
+  .field .f{height:24px;border-radius:6px;background:#05070d;border:1px solid var(--line);display:flex;
+            align-items:center;padding:0 7px;font:10.5px var(--mono);color:var(--text)}
+  .field .f .u{margin-left:auto;font:9px var(--mono);color:#4c5566}
+
+  /* platform presets */
+  .plat{display:grid;gap:1px}
+  .platrow{display:grid;grid-template-columns:1fr auto;align-items:center;gap:7px;padding:6px 6px;border-radius:6px;
+           border-left:2px solid transparent}
+  .platrow:hover{background:rgba(255,255,255,.04)}
+  .platrow.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .platrow .nm{font-size:11px}
+  .platrow .sub{font:9.5px var(--mono);color:#6b7691;margin-top:1px}
+
+  /* ---------- soundboard ---------- */
+  .pads{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+  .pad{aspect-ratio:1;border-radius:8px;border:1px solid #1c2434;position:relative;overflow:hidden;
+       background:linear-gradient(180deg,#121722,#0b0f17);display:grid;grid-template-rows:auto 1fr auto;
+       gap:3px;padding:6px;box-shadow:inset 0 1px 0 rgba(255,255,255,.035)}
+  .pad .top{display:flex;align-items:center;gap:4px;font:9.5px var(--mono);color:#6b7691}
+  .pad .top .d{width:5px;height:5px;border-radius:999px;background:#333b4a}
+  .pad .wave{display:flex;align-items:center;gap:1.5px;height:100%;opacity:.5;padding:2px 0}
+  .pad .wave i{flex:1;background:#4b5568;border-radius:2px;min-height:2px}
+  .pad .bot .nm{font-size:11px;font-weight:600;line-height:1.15;letter-spacing:-.005em;margin-top:1px}
+  .pad .bot .k{font:9.5px var(--mono);color:#6b7691;margin-top:1px}
+  .pad.playing{border-color:rgba(55,224,160,.75);box-shadow:0 0 20px -8px rgba(55,224,160,.9),inset 0 1px 0 rgba(255,255,255,.06)}
+  .pad.playing .top .d{background:var(--good);box-shadow:0 0 7px var(--good)}
+  .pad.playing .wave{opacity:1}
+  .pad.playing .wave i{background:linear-gradient(180deg,#5ff0bb,#2bbf87)}
+  .pad.playing .bot .k{color:#7fe3bd}
+  .pad.playing::after{content:"";position:absolute;left:0;bottom:0;height:2px;width:38%;background:var(--good)}
+  .pad.hold{border-color:rgba(255,192,77,.7)}
+  .pad.hold .top .d{background:var(--warn);box-shadow:0 0 7px var(--warn)}
+  .pad.hold .wave i{background:linear-gradient(180deg,#ffd27a,#c99a31)}
+  .pad.hold .bot .k{color:#e6c072}
+  .pad.empty{border-style:dashed;border-color:#202839;background:transparent;
+             grid-template-rows:1fr;grid-auto-flow:row;align-content:center;justify-items:center;gap:4px;
+             padding:8px;color:#3f4859}
+  .pad.empty .plus{font-size:16px;line-height:1;font-weight:300}
+  .pad.empty .hint{font:9px var(--mono);color:#333b49;margin-top:3px}
+
+  .meter{position:relative;width:92px;height:6px;border-radius:999px;background:#05070d;border:1px solid #10151f;overflow:hidden;flex:none}
+  .meter .sc{position:absolute;inset:0;background:var(--meter);opacity:.22}
+  .meter .li{position:absolute;inset:0;background:var(--meter);clip-path:inset(0 62% 0 0)}
+  .meter .mk{position:absolute;top:0;bottom:0;width:1px;background:rgba(4,5,10,.6)}
+  .sbrow{display:flex;align-items:center;gap:7px;font:9.5px var(--mono);color:#6d7789}
+  .slider{position:relative;height:3px;border-radius:2px;background:#05070d;flex:1;min-width:40px}
+  .slider i{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:#5f8bff}
+  .slider b{position:absolute;top:-3.5px;width:10px;height:10px;margin-left:-5px;border-radius:999px;background:#8d9ab0;border:1px solid #b3c0d4}
+
+  /* popover */
+  .pop{background:var(--panel);border:1px solid #202839;border-radius:12px;overflow:hidden;
+       box-shadow:0 30px 60px -34px #000}
+  .pop .ph2{display:flex;align-items:center;gap:6px;height:30px;padding:0 9px;border-bottom:1px solid var(--line);background:var(--shell)}
+  .pop .ph2 .t{font-size:11px;font-weight:650}
+  .pop .pb{padding:9px;display:grid;gap:8px}
+  .pop .foot{display:flex;align-items:center;gap:6px;padding:8px 9px;border-top:1px solid var(--line);background:var(--shell)}
+  .fld{display:grid;gap:3px}
+  .fld .l{font:9px var(--mono);letter-spacing:.08em;color:#5d6779;text-transform:uppercase}
+  .fld .f{height:24px;border-radius:6px;background:#05070d;border:1px solid var(--line);display:flex;
+          align-items:center;gap:5px;padding:0 7px;font-size:11px;color:#c9d3e4}
+  .fld .f.mono{font-family:var(--mono);font-size:10px}
+  .fld .f .u{margin-left:auto;font:9px var(--mono);color:#4c5566}
+  kbd{font:9.5px var(--mono);border:1px solid #232c3e;border-radius:3px;padding:1px 4px;color:#c2cde0;background:#0b0e18}
+  .seg{display:flex;background:#05070d;border:1px solid var(--line);border-radius:6px;padding:2px;gap:2px}
+  .seg span{flex:1;text-align:center;font-size:10px;padding:2px 4px;border-radius:3px;color:#7f8ea8}
+  .seg span.on{background:var(--raise2);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.5)}
+
+  .clip{display:grid;gap:4px}
+  .clipbox{position:relative;height:52px;border:1px solid #1a2233;border-radius:6px;background:#05070d;
+           display:flex;align-items:center;justify-content:center;gap:1.5px;overflow:hidden}
+  .clipbox .w{display:flex;align-items:center;gap:1.5px;height:30px;width:78%}
+  .clipbox .w i{flex:1;background:#3a4457;border-radius:2px}
+  .trim{position:absolute;top:0;bottom:0;width:2px;background:var(--accent);z-index:3}
+  .trim::after{content:"";position:absolute;top:50%;left:-3px;width:8px;height:14px;margin-top:-7px;
+               border-radius:2px;background:#dfe8ff;box-shadow:0 0 0 1px rgba(0,0,0,.5)}
+  .trim.l{left:9%}.trim.r{left:86%}
+  .clipbox .shade{position:absolute;top:0;bottom:0;background:rgba(4,5,10,.62);z-index:2}
+  .clipbox .shade.l{left:0;width:9%}.clipbox .shade.r{right:0;width:14%}
+  .play{position:absolute;left:50%;top:50%;width:24px;height:24px;margin:-12px 0 0 -12px;border-radius:999px;
+        background:rgba(244,247,255,.9);color:#04050a;display:grid;place-items:center;z-index:4}
+  .play .i{width:10px;height:10px;fill:#04050a;stroke:none}
+
+  .swrow{display:flex;gap:5px;align-items:center}
+  .sw2{width:18px;height:18px;border-radius:3px;border:1px solid rgba(255,255,255,.14)}
+  .sw2.on{box-shadow:0 0 0 2px #0a0c15,0 0 0 3px var(--accent)}
+
+  /* mixer strip card */
+  .strip{width:64px;border:1px solid var(--line);border-radius:8px;background:var(--raise);padding:6px;
+         display:grid;gap:5px;justify-items:center}
+  .strip .nm{font:9px var(--mono);color:#9aa6bd;letter-spacing:.02em}
+  .strip .fader{width:4px;height:70px;border-radius:2px;background:#05070d;position:relative}
+  .strip .fader i{position:absolute;left:0;right:0;bottom:0;height:62%;border-radius:2px;background:#5f8bff}
+  .strip .fader b{position:absolute;left:-4px;right:-4px;bottom:60%;height:7px;border-radius:2px;background:#8d9ab0;border:1px solid #b3c0d4}
+  .strip .vert{width:6px;height:52px;border-radius:3px;background:#05070d;overflow:hidden;position:relative;border:1px solid #10151f}
+  .strip .vert .sc{position:absolute;inset:0;opacity:.22;
+                   background:linear-gradient(0deg,var(--good) 0 58%,var(--warn) 66% 82%,var(--live) 90%)}
+  .strip .vert .li{position:absolute;inset:0;clip-path:inset(66% 0 0 0);
+                   background:linear-gradient(0deg,var(--good) 0 58%,var(--warn) 66% 82%,var(--live) 90%)}
+  .strip .keys{display:flex;gap:3px}
+  .tx{width:17px;height:15px;border-radius:3px;display:grid;place-items:center;font:700 9px var(--mono);
+      border:1px solid #232c3e;color:#6d7789;background:#0b0e18}
+  .tx.on{color:#fff;background:linear-gradient(180deg,#ff6b81,#e0344f);border-color:transparent}
+
+  /* rail */
+  .rail{display:grid;gap:10px}
+  .rcard{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:10px 11px}
+  .rcard h3{font:9px var(--mono);letter-spacing:.12em;text-transform:uppercase;margin:0 0 8px;color:#5d6779}
+  .rl{display:grid;grid-template-columns:78px 1fr;gap:8px;padding:5px 0;border-bottom:1px dashed var(--line-soft);
+      font-size:10.5px;line-height:1.45}
+  .rl:last-child{border-bottom:0}
+  .rl .k{color:#5f6a7d;font:9px var(--mono);letter-spacing:.03em;padding-top:1px}
+  .rl .v{color:#c3cde0}
+  .rl .v code{font:9.5px var(--mono);color:#9fb2d8}
+  .rnote{font-size:10.5px;line-height:1.55;color:#7e8899;margin:0}
+  .rnote b{color:#c9d3e4;font-weight:600}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="phead">
+    <h1>Filters · Vertical · Soundboard</h1>
+    <div class="ptags"><span class="chip info">polished</span><span class="chip">canonical</span></div>
+  </div>
+  <p class="lede">
+    Three docks where a user edits rather than watches: a filter chain, a vertical placement, a pad grid. Same frame and
+    rows as the rest of the app — the difference is what a row holds, and every state is visible without hovering.
+  </p>
+  <div class="tok">tokens · Theme.qml palette · radius 2 / 3 / 6 / 8 / 12 / 14 · micro type 9 px floor · no switches, keys only</div>
+
+  <!-- ============ 1 FILTERS ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">1</span><h2>Filters</h2><span class="file">FiltersDock.qml · FilterPicker.qml</span></div>
+    <p class="stag">An ordered chain, one expanded block with a before/after, and a picker that lists what the engine can actually apply.</p>
+
+    <div class="pair">
+      <div class="stage">
+        <!-- chain -->
+        <div class="dock" style="width:400px">
+          <div class="dh">
+            <span class="ttl">Filters</span><span class="kicker">Cam A</span>
+            <span class="sp"></span><span class="chip">3</span><span class="chip ghost">+</span>
+          </div>
+          <div class="db" style="gap:10px">
+            <div class="chain">
+              <div class="frow on">
+                <span class="grip">⋮⋮</span>
+                <span class="fkey on" title="enabled"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v7"/><path d="M7.5 7.5a7 7 0 1010 0"/></svg></span>
+                <span class="nm">Color Correction</span><span class="kind">COLOR</span><span class="chev">▾</span>
+              </div>
+              <div class="frow">
+                <span class="grip">⋮⋮</span>
+                <span class="fkey on"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v7"/><path d="M7.5 7.5a7 7 0 1010 0"/></svg></span>
+                <span class="nm">Chroma Key</span><span class="kind">KEY</span><span class="chev">▸</span>
+              </div>
+              <div class="frow off">
+                <span class="grip">⋮⋮</span>
+                <span class="fkey"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v7"/><path d="M7.5 7.5a7 7 0 1010 0"/></svg></span>
+                <span class="nm">Scroll</span><span class="kind">MOTION</span><span class="chev">▸</span>
+              </div>
+              <div class="addrow"><svg class="i sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Add filter</div>
+            </div>
+
+            <div class="params">
+              <div class="ph">
+                <span>Color Correction</span><span class="chip">enabled</span><span class="sp"></span>
+                <span class="lnk" style="font-size:9.5px">Reset</span>
+              </div>
+
+              <div class="ab">
+                <svg viewBox="0 0 320 128" preserveAspectRatio="none">
+                  <defs>
+                    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0" stop-color="#27405f"/><stop offset="1" stop-color="#7f6a72"/>
+                    </linearGradient>
+                    <linearGradient id="gnd" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0" stop-color="#2b3b34"/><stop offset="1" stop-color="#131a17"/>
+                    </linearGradient>
+                  </defs>
+                  <rect width="320" height="128" fill="url(#sky)"/>
+                  <circle cx="238" cy="40" r="15" fill="#e8c98a" opacity=".9"/>
+                  <path d="M0 86 L58 62 L108 84 L150 58 L210 88 L320 70 L320 128 L0 128Z" fill="#1d2b33"/>
+                  <rect y="92" width="320" height="36" fill="url(#gnd)"/>
+                  <path d="M150 128 L154 96 L172 96 L178 128Z" fill="#0e1311"/>
+                  <circle cx="163" cy="90" r="7" fill="#0e1311"/>
+                </svg>
+                <div class="b">
+                  <svg viewBox="0 0 320 128" preserveAspectRatio="none" style="width:100%;height:100%">
+                    <rect width="320" height="128" fill="url(#sky)"/>
+                    <circle cx="238" cy="40" r="15" fill="#ffd9a0"/>
+                    <path d="M0 86 L58 62 L108 84 L150 58 L210 88 L320 70 L320 128 L0 128Z" fill="#22343a"/>
+                    <rect y="92" width="320" height="36" fill="url(#gnd)"/>
+                    <path d="M150 128 L154 96 L172 96 L178 128Z" fill="#101714"/>
+                    <circle cx="163" cy="90" r="7" fill="#101714"/>
+                  </svg>
+                </div>
+                <div class="div"></div>
+                <span class="ta">A · ORIGINAL</span><span class="tb">B · FILTERED</span>
+              </div>
+
+              <div class="param"><span class="n">Gamma</span><div class="t"><i style="width:52%"></i><b style="left:52%"></b></div><span class="v">1.05</span></div>
+              <div class="param"><span class="n">Contrast</span><div class="t"><i style="width:60%"></i><b style="left:60%"></b></div><span class="v">1.12</span></div>
+              <div class="param"><span class="n">Saturation</span><div class="t"><i style="width:44%"></i><b style="left:44%"></b></div><span class="v">0.92</span></div>
+              <div class="param"><span class="n">Hue shift</span><div class="t"><i style="width:50%"></i><b style="left:50%"></b></div><span class="v">0<u>°</u></span></div>
+            </div>
+
+            <div class="cost">
+              <svg class="i sm" viewBox="0 0 24 24" style="color:var(--warn)"><path d="M12 4l9 16H3z"/></svg>
+              <span>3 filters · <b style="color:#c9d3e4;font-weight:600">+0.42 ms</b> per frame</span>
+              <span class="lnk" style="margin-left:auto">Performance</span>
+            </div>
+
+            <div style="display:flex;gap:5px;align-items:center">
+              <span class="btn sm ghost">Presets</span>
+              <span class="btn sm ghost">Reset all</span>
+              <span style="flex:1"></span>
+              <span class="btn sm ghost">Duplicate</span>
+              <span class="btn sm ghost" style="color:#ff9dac">Remove</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- picker -->
+        <div class="dock" style="width:280px">
+          <div class="dh"><span class="ttl">Add filter</span><span class="sp"></span><span class="chip ghost">Esc</span></div>
+          <div class="db" style="gap:7px">
+            <div class="search">
+              <svg class="i sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/></svg>
+              <span>Search 14 filters</span>
+            </div>
+            <div class="pick">
+              <div class="g">Picture</div>
+              <div class="prow2"><span class="ic"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/><path d="M12 6v12"/></svg></span><span>Color Correction</span><span class="tag">USED</span></div>
+              <div class="prow2"><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h16v10H4z"/><path d="M9 12h6"/></svg></span><span>Color Key</span><span class="tag">KEY</span></div>
+              <div class="prow2"><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M5 5h14v14H5z"/><path d="M9 9l6 6M15 9l-6 6"/></svg></span><span>Chroma Key</span><span class="tag">KEY</span></div>
+              <div class="prow2"><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M7 4v16M17 4v16M7 12h10"/></svg></span><span>Crop / Pad</span><span class="tag">GEOMETRY</span></div>
+              <div class="prow2" style="background:rgba(255,255,255,.05)"><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></svg></span><span>Scroll</span><span class="tag">MOTION</span></div>
+              <div class="g">Sound</div>
+              <div class="prow2"><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M4 14a8 8 0 0116 0"/><path d="M9 14v4M15 14v4"/></svg></span><span>Noise suppression</span><span class="tag">RNNOISE</span></div>
+              <div class="prow2"><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M5 12h3l2-4 3 8 2-4h4"/></svg></span><span>Compressor</span><span class="tag">DYN</span></div>
+            </div>
+            <div style="display:flex;gap:5px;align-items:center;font:9px var(--mono);color:#4c5566">
+              <kbd>↑↓</kbd><span>move</span><kbd>↵</kbd><span>add</span><span style="margin-left:auto">shown 7 of 14</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- empty -->
+        <div class="dock" style="width:290px">
+          <div class="dh"><span class="ttl">Filters</span><span class="kicker">Display 1</span><span class="sp"></span><span class="chip">0</span></div>
+          <div class="db">
+            <div class="empty">
+              <svg class="i" viewBox="0 0 24 24" style="width:19px;height:19px;color:#5d6779"><path d="M4 7h16M7 12h10M10 17h4"/></svg>
+              <span class="t">No filters</span>
+              <span class="d">Filters change this source's picture. Nothing is applied yet.</span>
+              <span class="acts"><span class="btn pri sm">Add filter</span><span class="btn ghost sm">Presets</span></span>
+            </div>
+            <div class="rl" style="border:0;padding:0"><span class="k">order</span><span class="v">Filters run top to bottom. Chroma Key after Color Correction keys the corrected picture, not the raw one.</span></div>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>docks 400 + 280 + 290 px</span><span class="b">|</span>
+          <span>enable is a key, never a switch</span><span class="b">|</span>
+          <span>the A/B split is the filter's real output, not a stock image</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">enable</span><span class="v">A 24 × 20 key with a power glyph. Lit accent = on, faint = off. No switch anywhere in the chain.</span></div>
+          <div class="rl"><span class="k">order</span><span class="v">Top to bottom is draw order; the grip is the only reorder affordance.</span></div>
+          <div class="rl"><span class="k">expand</span><span class="v">One row expands at a time, and the block sits under that row — not in a separate panel.</span></div>
+          <div class="rl"><span class="k">cost</span><span class="v">The chain states its own frame-time cost and links to Performance. Three filters are three passes.</span></div>
+          <div class="rl"><span class="k">presets</span><span class="v">A preset is a saved chain: order, values and enable states. Applying one stages a diff like Settings.</span></div>
+        </div>
+        <div class="rcard">
+          <h3>Empty, and why</h3>
+          <p class="rnote">
+            The empty state explains what a filter <b>does</b>, not that the list is empty — and it offers the two ways
+            forward. A source with no filters is not an error, so there is no warning colour and no banner.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 VERTICAL ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">2</span><h2>Vertical canvas</h2><span class="file">VerticalDock.qml</span></div>
+    <p class="stag">A 9:16 placement editor with handles and named safe areas — labelled a schematic, because it is not a preview.</p>
+
+    <div class="pair">
+      <div class="stage">
+        <div class="dock" style="width:640px">
+          <div class="dh">
+            <span class="ttl">Vertical canvas</span>
+            <span class="chip warn">schematic</span>
+            <span class="sp"></span>
+            <span class="chip">9:16 · 1080 × 1920</span>
+            <span class="chip ghost">⋯</span>
+          </div>
+          <div class="db" style="gap:10px">
+            <div class="vbody">
+              <div class="canvas">
+                <div class="thirds"></div>
+                <span class="dim">1080 × 1920</span>
+
+                <div class="safe" style="top:0;height:11.5%">220 px</div>
+                <div class="safe btm" style="bottom:0;height:21.9%">420 px</div>
+
+                <div class="src sel" style="left:6%;right:6%;top:17%;height:45%">
+                  <span class="h tl"></span><span class="h tr"></span><span class="h tc"></span>
+                  <span class="h bl"></span><span class="h br"></span><span class="h bc"></span>
+                  <span class="h ml"></span><span class="h mr"></span>
+                  <span class="t">Display 1</span><span class="s">fit · fill</span>
+                </div>
+                <div class="src quiet" style="left:6%;top:66%;width:40%;height:23%">
+                  <span class="t">Cam A</span><span class="s">40 %</span>
+                </div>
+                <div class="src quiet" style="right:6%;top:66%;width:40%;height:23%">
+                  <span class="t">Chat</span><span class="s">40 %</span>
+                </div>
+              </div>
+
+              <div style="display:grid;gap:8px">
+                <div class="pl">
+                  <div class="prow3 on"><span class="g">⋮⋮</span><span>Display 1</span><span class="z">100 %</span><span class="f">fill</span>
+                    <span class="lkey on"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg></span></div>
+                  <div class="prow3"><span class="g">⋮⋮</span><span>Cam A</span><span class="z">40 %</span><span class="f">fill</span>
+                    <span class="lkey on"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg></span></div>
+                  <div class="prow3"><span class="g">⋮⋮</span><span>Chat</span><span class="z">40 %</span><span class="f">stretch</span>
+                    <span class="lkey"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 014-4"/></svg></span></div>
+                  <div class="prow3" style="color:#5d6779"><span class="g">⋮⋮</span><span>Overlays</span><span class="z">auto</span><span class="f">contain</span>
+                    <span class="lkey on"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg></span></div>
+                </div>
+                <div class="vr">
+                  <div class="field"><span>Preset</span><div class="f">9:16<span class="u">short</span></div></div>
+                  <div class="field"><span>Mode</span><div class="f">Fill<span class="u">centre</span></div></div>
+                  <div class="field"><span>Safe top</span><div class="f">220<span class="u">px</span></div></div>
+                  <div class="field"><span>Safe bottom</span><div class="f">420<span class="u">px</span></div></div>
+                </div>
+                <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                  <span class="lbl" style="margin-right:1px">canvas</span>
+                  <span class="chip acc">portrait</span><span class="chip">landscape</span><span class="chip">square</span>
+                  <span style="margin-left:auto;display:flex;align-items:center;gap:5px;font:9px var(--mono);color:#5d6779">bg
+                    <span class="sw2" style="width:15px;height:15px;background:#05070d"></span></span>
+                </div>
+                <div class="rl" style="border:0;padding:0"><span class="k">hint</span><span class="v">Drag a handle to resize; <code>Shift</code> keeps the source's aspect. The list and the rectangle are the same data.</span></div>
+              </div>
+            </div>
+
+            <div class="cost" style="border-top:1px solid var(--line-soft)">
+              <svg class="i sm" viewBox="0 0 24 24" style="color:#5d6779"><circle cx="12" cy="12" r="8"/><path d="M12 8v.5M12 11v5"/></svg>
+              <span>Schematic: placement only. There is no live vertical preview in this build.</span>
+              <span class="chip warn" style="margin-left:auto">2 placements under bottom trim</span>
+              <span class="btn sm off">Open preview</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="dock" style="width:300px">
+          <div class="dh"><span class="ttl">Targets</span><span class="sp"></span><span class="chip ghost">+</span></div>
+          <div class="db" style="gap:2px">
+            <div class="plat">
+              <div class="platrow on">
+                <div><div class="nm">TikTok LIVE</div><div class="sub">1080 × 1920 · safe 220 / 420</div></div>
+                <span class="chip acc">in use</span>
+              </div>
+              <div class="platrow">
+                <div><div class="nm">YouTube Shorts</div><div class="sub">1080 × 1920 · safe 200 / 400</div></div>
+                <span class="btn sm ghost">Use</span>
+              </div>
+              <div class="platrow">
+                <div><div class="nm">Reels</div><div class="sub">1080 × 1920 · safe 250 / 450</div></div>
+                <span class="btn sm ghost">Use</span>
+              </div>
+              <div class="platrow">
+                <div><div class="nm">Square</div><div class="sub">1080 × 1080 · safe 80 / 220</div></div>
+                <span class="btn sm ghost">Use</span>
+              </div>
+            </div>
+            <div class="rl" style="border:0;margin-top:4px"><span class="k">why</span><span class="v">Switching a target re-flows placements and safe areas. It stages a diff first, so the previous layout is one revert away.</span></div>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>docks 640 + 300 px</span><span class="b">|</span>
+          <span>dashed amber = platform trim</span><span class="b">|</span>
+          <span>selected placement carries 8 handles</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">honesty</span><span class="v">The header chip and the footer both say <code>schematic</code>. It is KI-02 written down, not a hidden gap.</span></div>
+          <div class="rl"><span class="k">safe</span><span class="v">Trim bands are fills with a dashed edge and the pixel count printed inside — a number, not a guess at a percentage.</span></div>
+          <div class="rl"><span class="k">selection</span><span class="v">Accent border, 18 % wash, eight 6 px handles. Quiet placements keep a faint outline so the layer stack stays legible.</span></div>
+          <div class="rl"><span class="k">lock</span><span class="v">A lock key per row; locked placements cannot be dragged in the canvas.</span></div>
+          <div class="rl"><span class="k">targets</span><span class="v">Platform presets change safe areas and re-flow, never the source list.</span></div>
+        </div>
+        <div class="rcard">
+          <h3>Not this</h3>
+          <p class="rnote">
+            No live video in the canvas, no fake phone bezel, no drag-to-rotate. A vertical workspace is a layout preset of
+            the same scene — the editor shows where things land, and the renderer proves it elsewhere.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 SOUNDBOARD ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">3</span><h2>Soundboard</h2><span class="file">SoundboardDock.qml · PadEditor.qml</span></div>
+    <p class="stag">Eight pads with three legible states, and an editor that shows the sound it is about to trigger.</p>
+
+    <div class="pair">
+      <div class="stage">
+        <div class="dock" style="width:440px">
+          <div class="dh">
+            <span class="ttl">Soundboard</span>
+            <span class="chip good">3 playing</span>
+            <span class="sp"></span>
+            <div class="meter" title="-8.2 dBFS">
+              <div class="sc"></div><div class="li"></div>
+              <span class="mk" style="left:58%"></span><span class="mk" style="left:82%"></span>
+            </div>
+            <span style="font:9.5px var(--mono);color:#8b95a6">−8.2</span>
+          </div>
+          <div class="db" style="gap:8px">
+            <div class="pads" id="pads"></div>
+            <div class="sbrow">
+              <span class="btn sm ghost">Stop all</span>
+              <span style="width:1px;height:10px;background:var(--line)"></span>
+              <span>Master</span>
+              <div class="slider" style="width:64px"><i style="width:66%"></i><b style="left:66%"></b></div>
+              <span style="color:#c9d3e4">−4.0 dB</span>
+              <span style="margin-left:auto">hold <kbd>Space</kbd> to latch</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="pop" style="width:318px">
+          <div class="ph2">
+            <span class="t">Edit pad</span><span class="kicker">Applause</span><span class="sp" style="flex:1"></span>
+            <span class="chip ghost">✕</span>
+          </div>
+          <div class="pb">
+            <div class="clip">
+              <div class="clipbox">
+                <div class="shade l"></div><div class="shade r"></div>
+                <div class="w" id="clipwave"></div>
+                <span class="trim l"></span><span class="trim r"></span>
+                <span class="play"><svg class="i" viewBox="0 0 24 24"><path d="M8 5l12 7-12 7z"/></svg></span>
+              </div>
+              <div style="display:flex;justify-content:space-between;font:9px var(--mono);color:#5d6779">
+                <span>0:00.00</span><span style="color:#9aa6bd">trim 0:00.12 → 0:03.86</span><span>0:04.20</span>
+              </div>
+            </div>
+
+            <div class="fld"><span class="l">Label</span><div class="f">Applause<span class="u">shown on the pad</span></div></div>
+            <div class="fld"><span class="l">Sound</span><div class="f mono">…\sounds\applause.ogg<span class="u">Browse</span></div></div>
+
+            <div class="fld"><span class="l">Hotkey</span>
+              <div class="f"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>1</kbd><span class="u" style="color:#7f8ea8">press to change · ✕ clears</span></div>
+            </div>
+
+            <div class="fld"><span class="l">When pressed again</span>
+              <div class="seg"><span class="on">Restart</span><span>Overlay</span><span>Stop</span></div>
+            </div>
+
+            <div class="fld"><span class="l">Volume</span>
+              <div style="display:flex;align-items:center;gap:7px">
+                <div class="slider" style="flex:1"><i style="width:72%"></i><b style="left:72%"></b></div>
+                <span style="font:10px var(--mono);color:#eef2fa;min-width:44px;text-align:right">0.0 dB</span>
+                <div class="meter" style="width:44px"><div class="sc"></div><div class="li" style="clip-path:inset(0 71% 0 0)"></div></div>
+              </div>
+            </div>
+
+            <div class="fld"><span class="l">Colour</span>
+              <div class="swrow">
+                <span class="sw2 on" style="background:#37e0a0"></span>
+                <span class="sw2" style="background:#5f8bff"></span>
+                <span class="sw2" style="background:#ff4d6d"></span>
+                <span class="sw2" style="background:#ffc04d"></span>
+                <span class="sw2" style="background:#22d3ee"></span>
+                <span class="sw2" style="background:#a78bfa"></span>
+                <span style="margin-left:auto;font:9px var(--mono);color:#4c5566">ring = selected</span>
+              </div>
+            </div>
+          </div>
+          <div class="foot">
+            <span class="btn sm ghost">Test</span>
+            <span class="btn sm ghost" style="color:#ff9dac">Clear pad</span>
+            <span style="flex:1"></span>
+            <span class="btn sm ghost">Cancel</span><span class="btn sm pri">Save</span>
+          </div>
+        </div>
+
+        <div class="dock" style="width:178px">
+          <div class="dh"><span class="ttl">Mixer</span><span class="sp"></span><span class="kicker">ch 5</span></div>
+          <div class="db" style="justify-items:center;gap:7px;padding:10px 9px">
+            <div class="strip">
+              <span class="nm">SNDBRD</span>
+              <div class="keys"><span class="tx">M</span><span class="tx">S</span></div>
+              <div style="display:flex;gap:7px;align-items:flex-end">
+                <div class="fader"><i></i><b></b></div>
+                <div class="vert"><span class="sc"></span><span class="li"></span></div>
+              </div>
+              <span style="font:9px var(--mono);color:#c9d3e4">−6.0</span>
+            </div>
+            <p class="rnote" style="font-size:9.5px;text-align:center">
+              One channel, one fader. The pads mix into this strip — there is no second volume for the board.
+            </p>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>docks 452 + 330 + 186 px</span><span class="b">|</span>
+          <span>green = playing, amber = held, grey = idle</span><span class="b">|</span>
+          <span>meter paints the scale once, then clips it</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">states</span><span class="v">Green ring + green waveform + progress line = playing. Amber ring + amber waveform = held. No ring = idle. The dot repeats the colour for peripheral vision.</span></div>
+          <div class="rl"><span class="k">retrigger</span><span class="v">Three words, not icons: Restart, Overlay, Stop. It is the only question a pad raises.</span></div>
+          <div class="rl"><span class="k">hotkey</span><span class="v">A captured chord, cleared with ✕. Pads never own a bare letter — <code>Ctrl+Shift+1</code> or nothing.</span></div>
+          <div class="rl"><span class="k">editor</span><span class="v">A popover beside the grid, not a modal: Clear is separated from Save, and Test plays before committing.</span></div>
+          <div class="rl"><span class="k">mixer</span><span class="v">The board is channel 5 of the mixer, so its level is one fader and its mute is the same key as every other channel.</span></div>
+        </div>
+        <div class="rcard">
+          <h3>Meter</h3>
+          <p class="rnote">
+            The scale is painted once on the track at 22 % and the lit part is the same gradient with a
+            <code>clip-path</code> — never a gradient squeezed into the fill. Zones blend across 8 % of the scale, so there is
+            no hard green/yellow/red cut. Ballistics: instant attack, 24 dB/s release, 1.5 s peak hold.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(function(){
+  // ---- pads: seeded so the page always shows the same three states ----
+  const defs = [
+    {n:'Applause',      k:'Ctrl+Shift+1', st:'playing', t:'0:04', bars:11},
+    {n:'Airhorn',       k:'Ctrl+Shift+2', st:'idle',    t:'0:02', bars:7},
+    {n:'Sad trombone',  k:'hold',         st:'hold',    t:'0:06', bars:13},
+    {n:'Bruh',          k:'Ctrl+Shift+4', st:'idle',    t:'0:01', bars:5},
+    {n:'GG',            k:'Ctrl+Shift+5', st:'idle',    t:'0:02', bars:9},
+    {n:'Rimshot',       k:'latch',        st:'playing', t:'0:01', bars:6},
+    {n:'',              k:'',             st:'empty',   t:'',     bars:0},
+    {n:'',              k:'',             st:'empty',   t:'',     bars:0}
+  ];
+  let s = 776311;
+  const rnd = () => (s = (s * 1664525 + 1013904223) % 4294967296) / 4294967296;
+  const host = document.getElementById('pads');
+  defs.forEach(d => {
+    const el = document.createElement('div');
+    el.className = 'pad ' + d.st;
+    if (d.st === 'empty') {
+      el.innerHTML = `<span class="plus">+</span><span class="hint">drop a sound</span>`;
+      host.appendChild(el);
+      return;
+    }
+    let bars = '';
+    for (let i = 0; i < 13; i++) {
+      const h = 22 + rnd() * 52;
+      bars += `<i style="height:${h.toFixed(0)}%"></i>`;
+    }
+    el.innerHTML =
+      `<div class="top"><span class="d"></span><span>${d.t}</span><span style="margin-left:auto">${d.st === 'hold' ? 'HOLD' : ''}</span></div>` +
+      `<div class="wave">${bars}</div>` +
+      `<div class="bot"><div class="nm">${d.n}</div><div class="k">${d.k}</div></div>`;
+    host.appendChild(el);
+  });
+
+  // ---- popover waveform ----
+  const cw = document.getElementById('clipwave');
+  let t = 99117;
+  const tr = () => (t = (t * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let i = 0; i < 56; i++) {
+    const b = document.createElement('i');
+    const env = Math.sin((i / 56) * Math.PI);
+    b.style.height = (12 + env * (35 + tr() * 55)).toFixed(0) + '%';
+    cw.appendChild(b);
+  }
+})();
+</script>
+</body>
+</html>

@@ -12,6 +12,8 @@ anything shown is paintable by the shell today.
 | `ui-controls-settings.html` | Controls dock (idle + live) and the Settings window with staged diff |
 | `ui-tiktok.html` | TikTok LIVE in three states, and the chat dock as an event stream |
 | `ui-kit.html` | The 21 nooks: scrollbar, tooltip, menu, tabs, splitter, focus, drag, toast, status bar, loading, empty, banner, chips, table, number, colour, file, progress, keys, staged diff, tally key |
+| `ui-data-docks.html` | Performance (frame time against the deadline), Ferrous Link (sender + receiver health), Multiview (grid, tiles, projectors) |
+| `ui-editing-docks.html` | Filters (chain, A/B preview, picker), Vertical canvas (handles, trim bands, targets), Soundboard (pads, pad editor, mixer strip) |
 | `ui-mixer-obs.html` | Mixer as rows in a bottom dock — the approved form |
 | `ui-mixer-vertical.html` | Mixer as channel strips, for a rack or a wide bottom dock |
 | `ui-switches.html` | The decision record for arming an output (tally key over switch) |
@@ -30,7 +32,7 @@ carries a value; anything a user reads at speed is 12 px or larger. Integer `fon
 
 **Space.** 4 · 8 · 12 · 16 · 24 · 32. One height per context: table row 22–24, dock header 30, form row 36, control 28.
 
-**Radius.** 3 chips · 6 controls and menu rows · 8 inner blocks · 12 docks and cards · 14 window and frame · 999 pills.
+**Radius.** 2 bars and handles · 3 chips, swatches and tiles · 6 controls and menu rows · 8 inner blocks · 12 docks and cards · 14 window and frame · 999 pills.
 
 **State.** Every interactive part has hover (+4.5 % white), press (translate 1 px, −8 % brightness), focus (2 px accent
 ring, 2 px offset, keyboard only), disabled (40 % opacity, no hover). A muted meter freezes at the floor; a soloed strip
@@ -54,6 +56,6 @@ meaningful. A number is never invented — `samples == 0` is "no data", not "0 %
 
 ## What has no mockup yet
 
-`docs/UI-REDESIGN-COVERAGE.md` is the checklist. Still **NONE**: Performance, Ferrous Link, Filters, Multiview, Vertical,
-Soundboard, OBS property form, transitions, pad editor, and the First run / Setup / Pre-flight / Diagnostics / OBS import
-dialogs. They inherit everything above; they do not need a new language, only a layout decision each.
+`docs/UI-REDESIGN-COVERAGE.md` is the checklist. Still **NONE**: the OBS property form, transitions, and the First run /
+Setup / Pre-flight / Diagnostics / OBS import dialogs. They inherit everything above; they do not need a new language, only
+a layout decision each.

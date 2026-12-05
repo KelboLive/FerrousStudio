@@ -1,0 +1,625 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrous Studio — Performance, Link, Multiview (polished)</title>
+<style>
+  :root{
+    --font:"Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",ui-monospace,monospace;
+    --bg:#04050a; --shell:#070912; --panel:#0a0c15; --raise:#10131d; --raise2:#151a26;
+    --line:#1b2133; --line-soft:#141926; --text:#f4f7ff; --muted:#9aa6bd; --faint:#6b7691;
+    --accent:#5f8bff; --accent2:#22d3ee; --accent-soft:rgba(95,139,255,.14);
+    --live:#ff4d6d; --good:#37e0a0; --warn:#ffc04d;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#030407;color:var(--text);font-family:var(--font)}
+  ::selection{background:rgba(95,139,255,.32);color:#fff}
+  .wrap{max-width:1440px;margin:0 auto;padding:24px 18px 64px}
+
+  /* page chrome */
+  .phead{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:4px}
+  h1{font-size:20px;font-weight:600;margin:0;letter-spacing:-.01em}
+  .ptags{display:flex;gap:6px;margin-left:auto;align-items:center}
+  .lede{color:#7f8a9c;font-size:12.5px;line-height:1.6;max-width:840px;margin:6px 0 0}
+  .tok{font:9.5px var(--mono);color:#59637a;letter-spacing:.04em;margin-top:8px}
+
+  /* section frame */
+  .sec{margin-top:30px;border-top:1px solid var(--line-soft);padding-top:18px}
+  .sh{display:flex;align-items:center;gap:9px;margin-bottom:2px}
+  .num{width:20px;height:20px;border-radius:6px;background:var(--raise);border:1px solid var(--line);
+       display:grid;place-items:center;font:600 10px var(--mono);color:var(--muted);flex:none}
+  .sh h2{font-size:14px;font-weight:600;margin:0}
+  .sh .file{font:9.5px var(--mono);color:#4d566a;margin-left:auto}
+  .stag{font-size:11.5px;color:#6d7787;margin:0 0 12px 29px}
+
+  .pair{display:grid;grid-template-columns:minmax(0,1fr) 318px;gap:16px;align-items:start}
+  .stage{background:#05060c;border:1px solid #12172a;border-radius:14px;padding:13px;
+         background-image:radial-gradient(120% 80% at 20% 0%,rgba(95,139,255,.045),transparent 60%);
+         display:grid;grid-template-columns:auto auto;gap:13px;justify-content:start;align-items:start}
+  .stage.solo{grid-template-columns:1fr}
+  .stagecap{grid-column:1/-1;display:flex;gap:6px;align-items:center;font:9px var(--mono);color:#556079;letter-spacing:.05em}
+
+  /* dock chrome */
+  .dock{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;
+        box-shadow:0 24px 48px -34px #000}
+  .dh{display:flex;align-items:center;gap:7px;height:30px;padding:0 9px;border-bottom:1px solid var(--line);background:var(--shell)}
+  .dh .ttl{font-size:11.5px;font-weight:650;letter-spacing:-.005em}
+  .dh .kicker{font-size:9px;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
+  .dh .sp{flex:1}
+  .db{padding:9px;display:grid;gap:9px}
+
+  /* chips / buttons */
+  .chip{font:600 9.5px var(--mono);letter-spacing:.04em;padding:3px 7px;border-radius:999px;
+        border:1px solid var(--line);color:var(--muted);white-space:nowrap;display:inline-flex;align-items:center;gap:4px}
+  .chip.good{color:var(--good);border-color:rgba(55,224,160,.42);background:rgba(55,224,160,.1)}
+  .chip.warn{color:var(--warn);border-color:rgba(255,192,77,.42);background:rgba(255,192,77,.09)}
+  .chip.bad{color:#ff8fa0;border-color:rgba(255,77,109,.45);background:rgba(255,77,109,.1)}
+  .chip.info{color:var(--accent2);border-color:rgba(34,211,238,.4);background:rgba(34,211,238,.09)}
+  .chip.acc{color:#b9caff;border-color:rgba(95,139,255,.45);background:var(--accent-soft)}
+  .chip.ghost{background:transparent}
+  .btn{height:25px;padding:0 9px;border-radius:6px;display:inline-flex;align-items:center;gap:5px;
+       font-size:11px;background:var(--raise);border:1px solid var(--line);color:var(--text);white-space:nowrap}
+  .btn.sm{height:21px;padding:0 7px;font-size:10px}
+  .btn.ghost{background:transparent;color:var(--muted)}
+  .btn.pri{background:linear-gradient(180deg,#6d96ff,#4f7cff);border-color:transparent;color:#04060d;font-weight:650}
+  .btn.off{color:#48505f}
+  .i{width:12px;height:12px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .i.sm{width:10px;height:10px}
+  .dot{width:6px;height:6px;border-radius:999px;flex:none}
+  .dot.good{background:var(--good);box-shadow:0 0 7px rgba(55,224,160,.85)}
+  .dot.warn{background:var(--warn);box-shadow:0 0 7px rgba(255,192,77,.8)}
+  .dot.bad{background:var(--live);box-shadow:0 0 7px rgba(255,77,109,.85)}
+  .dot.none{background:#333b4a}
+  .lbl{font:9px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:#6b7691}
+
+  /* ---------- performance chart ---------- */
+  .chart{position:relative;height:152px;border:1px solid var(--line);border-radius:8px;background:#04060c;overflow:hidden}
+  .chart .grid{position:absolute;inset:6px 6px 0 28px;
+    background:repeating-linear-gradient(0deg,transparent 0 36.5px,#0e121c 36.5px 37.5px)}
+  .chart .yl{position:absolute;left:0;top:6px;bottom:0;width:28px;display:flex;flex-direction:column;
+             justify-content:space-between;align-items:flex-end;padding-right:5px;font:9px var(--mono);color:#5a6478}
+  .chart .plot{position:absolute;inset:6px 6px 0 28px}
+  .chart .cols{position:absolute;inset:0;display:flex;align-items:flex-end;gap:2px}
+  .chart .col{position:relative;flex:1;height:100%}
+  .chart .col i{position:absolute;left:0;right:0;bottom:0;border-radius:2px 2px 0 0;
+                background:linear-gradient(180deg,#7199ff,#4a70d8)}
+  .chart .col.u i{background:linear-gradient(180deg,#8fb0ff,#4a70d8)}
+  .chart .col u{position:absolute;left:0;right:0;border-radius:2px 2px 0 0;
+                background:linear-gradient(180deg,#ff7186,#d92f4b);box-shadow:0 0 10px -2px rgba(255,77,109,.8)}
+  .chart .deadline{position:absolute;left:0;right:0;border-top:1px dashed rgba(255,192,77,.6)}
+  .chart .deadline b{position:absolute;right:0;top:-14px;font:9px var(--mono);color:var(--warn);font-weight:400;
+                     background:#04060c;padding:0 3px}
+  .chart .p95{position:absolute;left:0;right:0;border-top:1px dotted rgba(154,166,189,.5)}
+  .chart .p95 b{position:absolute;right:0;top:-13px;font:9px var(--mono);color:#8d97a8;font-weight:400;
+                background:#04060c;padding:0 3px}
+  .chart .call{position:absolute;top:3px;display:flex;align-items:center;gap:4px;font:9px var(--mono);color:#ffa3b0;
+               background:rgba(255,77,109,.1);border:1px solid rgba(255,77,109,.38);border-radius:3px;padding:1px 4px;white-space:nowrap}
+  .chart .call::after{content:"";position:absolute;left:14px;top:100%;width:1px;height:13px;background:rgba(255,77,109,.45)}
+  .axis{display:flex;justify-content:space-between;font:9px var(--mono);color:#556079;margin-top:-4px;padding:0 2px}
+  .legend{display:flex;gap:10px;align-items:center;font:9.5px var(--mono);color:#6f7a8d}
+  .legend .k{display:inline-flex;align-items:center;gap:4px}
+  .legend .sw{width:7px;height:7px;border-radius:2px}
+  .legend .sw.line{width:11px;height:0;border-radius:0;background:none;border-top:1px dotted #9aa6bd}
+
+  /* stage breakdown */
+  .stages{display:grid;gap:5px}
+  .stagehead{display:grid;grid-template-columns:64px 1fr 52px 50px;gap:7px;font:9px var(--mono);
+             letter-spacing:.08em;color:#5f6a7d;text-transform:uppercase;padding:0 1px}
+  .stagerow{display:grid;grid-template-columns:64px 1fr 52px 50px;gap:7px;align-items:center;font-size:11px;min-height:17px}
+  .stagerow .n{color:var(--muted);font-size:10.5px}
+  .stagerow .t{position:relative;height:5px;border-radius:2px;background:#05070d;border:1px solid #10151f}
+  .stagerow .t i{position:absolute;left:0;top:0;bottom:0;border-radius:2px;
+                 background:linear-gradient(90deg,rgba(95,139,255,.55),#5f8bff)}
+  .stagerow .t b{position:absolute;top:-3px;bottom:-3px;width:1.5px;background:#c7d5ff;opacity:.85}
+  .stagerow .v,.stagerow .p{font:10px var(--mono);font-variant-numeric:tabular-nums;text-align:right}
+  .stagerow .v{color:var(--text)}
+  .stagerow .p{color:#5f6a7d}
+  .scaleline{display:flex;justify-content:space-between;font:9px var(--mono);color:#434c5c;
+             padding-left:71px;padding-right:116px}
+
+  /* counters */
+  .counters{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .counter{background:#090c15;padding:6px 8px;display:grid;gap:2px}
+  .counter .k{font:9px var(--mono);letter-spacing:.07em;color:#6b7691;white-space:nowrap}
+  .counter .v{font:600 13px var(--mono);font-variant-numeric:tabular-nums;display:flex;align-items:baseline;gap:4px}
+  .counter .v em{font:9px var(--mono);font-style:normal;color:#4c5566}
+
+  /* gate table */
+  .tbl{width:100%;border-collapse:collapse;font-size:11px}
+  .tbl th{font:9px var(--mono);letter-spacing:.08em;color:#5b6578;text-align:left;padding:4px 6px;
+          border-bottom:1px solid var(--line);white-space:nowrap;text-transform:uppercase}
+  .tbl th.r{text-align:right}
+  .tbl td{padding:4px 6px;border-bottom:1px solid var(--line-soft);color:var(--muted);white-space:nowrap}
+  .tbl td.n{font:10.5px var(--mono);color:var(--text);text-align:right;font-variant-numeric:tabular-nums}
+  .tbl tr:last-child td{border-bottom:0}
+  .tbl tr:hover td{background:rgba(255,255,255,.035)}
+  .dbar{display:inline-block;height:3px;border-radius:2px;background:var(--good);opacity:.75;vertical-align:middle;margin-right:4px}
+  .delta{display:flex;align-items:center;justify-content:flex-end;gap:3px;color:var(--good)}
+
+  /* link */
+  .lt{width:100%;border-collapse:collapse;font-size:11px}
+  .lt th{font:9px var(--mono);letter-spacing:.07em;color:#5b6578;text-align:right;padding:4px 6px;
+         border-bottom:1px solid var(--line);white-space:nowrap;text-transform:uppercase}
+  .lt th.grp{text-align:center;color:#59637a;border-bottom:1px solid var(--line-soft);padding-bottom:2px}
+  .lt th.l,.lt th:first-child{text-align:left}
+  .lt td{padding:6px;border-bottom:1px solid var(--line-soft);text-align:right;color:var(--muted);
+         font-variant-numeric:tabular-nums;white-space:nowrap}
+  .lt td.l{text-align:left}
+  .lt td.n{font:10.5px var(--mono);color:var(--text)}
+  .lt tr:last-child td{border-bottom:0}
+  .lt tbody tr:hover td{background:rgba(255,255,255,.035)}
+  .lt .who{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text)}
+  .lt .addr{font:9px var(--mono);color:#5a6478;padding-left:12px}
+  .lt .na{color:#59637a;font-style:italic;text-align:left}
+  .spark{display:flex;align-items:flex-end;gap:1px;height:13px;width:54px;margin-left:auto}
+  .spark i{flex:1;border-radius:2px 2px 0 0;background:rgba(34,211,238,.55)}
+  .spark.hot i{background:rgba(255,192,77,.55)}
+  .lfoot{display:flex;align-items:center;gap:10px;font:9px var(--mono);color:#515b6d;flex-wrap:wrap}
+  .lfoot .sep{width:1px;height:10px;background:var(--line)}
+
+  /* multiview */
+  .mv{position:relative;display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(2,1fr);
+      gap:8px;padding:8px;aspect-ratio:16/9;border:1px solid var(--line);border-radius:8px;background:#05070d}
+  .tile{position:relative;border-radius:3px;overflow:hidden;border:1px solid #1a2233;
+        display:grid;place-items:center;background:#0b101b}
+  .tile .art{position:absolute;inset:0}
+  .tile .nm{position:relative;font:10.5px var(--mono);color:#c2cde0;text-shadow:0 1px 3px #000;z-index:2}
+  .tile .idx{position:absolute;left:4px;bottom:3px;font:9px var(--mono);color:#8391a8;z-index:2}
+  .tile .badge{position:absolute;right:3px;top:3px;font:700 9px var(--mono);letter-spacing:.06em;
+               padding:1px 3px;border-radius:3px;z-index:3;background:rgba(4,5,10,.72)}
+  .tile.pgm{border-color:rgba(255,77,109,.85);box-shadow:inset 0 0 0 1px rgba(255,77,109,.35)}
+  .tile.pgm .badge{color:#ffd0d8;background:rgba(255,77,109,.85)}
+  .tile.pvw{border-color:rgba(255,192,77,.8)}
+  .tile.pvw .badge{color:#2a1f04;background:rgba(255,192,77,.9)}
+  .tile.safe::after{content:"";position:absolute;inset:9%;border:1px dashed rgba(255,255,255,.16);border-radius:2px;z-index:1}
+  .tile.sel{box-shadow:0 0 0 1px var(--accent),0 0 14px -4px rgba(95,139,255,.8)}
+
+  .tilerow{display:grid;grid-template-columns:16px 1fr 54px 14px;align-items:center;gap:7px;
+           padding:5px 6px;border-radius:6px;font-size:11px;border-left:2px solid transparent}
+  .tilerow:hover{background:rgba(255,255,255,.04)}
+  .tilerow.on{background:var(--accent-soft);border-left-color:var(--accent)}
+  .tilerow .ix{font:9px var(--mono);color:#5d6779;text-align:center}
+  .tilerow .fit{font:9px var(--mono);color:#7f8b9e;text-align:right}
+  .tilerow .grip{color:#333b49;font:9px var(--mono);letter-spacing:-1px}
+
+  .projcard{border:1px solid var(--line);border-radius:8px;background:var(--raise);padding:7px;display:grid;gap:6px}
+  .projcard .row{display:flex;gap:8px;align-items:center}
+  .disp{width:46px;height:28px;border-radius:3px;border:1px solid #2a3446;background:#05070d;
+        display:grid;place-items:center;font:9px var(--mono);color:#5d6779;flex:none;position:relative}
+  .disp::after{content:"";position:absolute;bottom:-4px;left:50%;width:12px;height:3px;margin-left:-6px;
+               background:#2a3446;border-radius:0 0 2px 2px}
+  .projcard .nm{font-size:11px}
+  .projcard .sub{font:9px var(--mono);color:#5d6779;margin-top:1px}
+
+  /* rail */
+  .rail{display:grid;gap:10px}
+  .rcard{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:10px 11px}
+  .rcard h3{font:9px var(--mono);letter-spacing:.12em;text-transform:uppercase;
+            margin:0 0 8px;color:#5d6779}
+  .rl{display:grid;grid-template-columns:78px 1fr;gap:8px;padding:5px 0;border-bottom:1px dashed var(--line-soft);
+      font-size:10.5px;line-height:1.45}
+  .rl:last-child{border-bottom:0}
+  .rl .k{color:#5f6a7d;font:9px var(--mono);letter-spacing:.03em;padding-top:1px}
+  .rl .v{color:#c3cde0}
+  .rl .v code{font:9.5px var(--mono);color:#9fb2d8}
+  .rnote{font-size:10.5px;line-height:1.55;color:#7e8899;margin:0}
+  .rnote b{color:#c9d3e4;font-weight:600}
+  .states{display:grid;gap:6px}
+  .st{display:flex;align-items:center;gap:6px;height:26px;padding:0 7px;border:1px solid var(--line);
+      border-radius:6px;background:#0b0e17;font-size:10px;color:#8b95a6}
+  .st .sp{flex:1}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="phead">
+    <h1>Performance · Ferrous Link · Multiview</h1>
+    <div class="ptags"><span class="chip info">polished</span><span class="chip">canonical</span></div>
+  </div>
+  <p class="lede">
+    Three docks that report. Every geometry here is derived from the engine's own numbers: the deadline is 16.7 ms, the
+    bars are frame times against it, the loss columns are per mille, and a receiver with no samples says so instead of
+    drawing zeros.
+  </p>
+  <div class="tok">tokens · Theme.qml palette · radius 2 / 3 / 6 / 8 / 12 / 14 · micro type 9 px floor · measured 2026-12-04</div>
+
+  <!-- ============ 1 PERFORMANCE ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">1</span><h2>Performance</h2><span class="file">PerformanceDock.qml</span></div>
+    <p class="stag">Frame time against one deadline, the stage split underneath, and the counters a regression moves first.</p>
+
+    <div class="pair">
+      <div class="stage">
+        <div class="dock" style="width:626px">
+          <div class="dh">
+            <span class="ttl">Performance</span>
+            <span class="chip good"><span class="dot good" style="width:5px;height:5px"></span>within budget</span>
+            <span class="sp"></span>
+            <span class="chip ghost">60 s</span>
+            <span class="chip ghost">Pause</span>
+            <span class="chip ghost">⋯</span>
+          </div>
+          <div class="db">
+            <div class="chart">
+              <div class="grid"></div>
+              <div class="yl"><span>24</span><span>18</span><span>12</span><span>6</span><span>0</span></div>
+              <div class="plot">
+                <div class="cols" id="cols"></div>
+                <div class="deadline" style="bottom:69.6%"><b>16.7 ms</b></div>
+                <div class="p95" style="bottom:53.3%"><b>p95 12.8</b></div>
+                <div class="call" id="call">21.4 ms · queued 1 frame</div>
+              </div>
+            </div>
+            <div class="axis"><span>−60 s</span><span>−45</span><span>−30</span><span>−15</span><span>now</span></div>
+
+            <div class="legend">
+              <span class="k"><span class="sw" style="background:linear-gradient(180deg,#7199ff,#4a70d8)"></span>frame</span>
+              <span class="k"><span class="sw" style="background:linear-gradient(180deg,#ff7186,#d92f4b)"></span>over deadline</span>
+              <span class="k"><span class="sw line"></span>p95</span>
+              <span style="margin-left:auto;color:#5d6779">1 frame over · 59 of 60 within budget</span>
+            </div>
+
+            <div class="stages">
+              <div class="stagehead"><span>stage</span><span></span><span style="text-align:right">mean</span><span style="text-align:right">p95</span></div>
+              <div class="stagerow"><span class="n">Capture</span><div class="t"><i style="width:10.5%"></i><b style="left:22%"></b></div><span class="v">0.42</span><span class="p">0.88</span></div>
+              <div class="stagerow"><span class="n">Compose</span><div class="t"><i style="width:57.8%"></i><b style="left:75.5%"></b></div><span class="v">2.31</span><span class="p">3.02</span></div>
+              <div class="stagerow"><span class="n">Encode</span><div class="t"><i style="width:21%"></i><b style="left:29.8%"></b></div><span class="v">0.84</span><span class="p">1.19</span></div>
+              <div class="stagerow"><span class="n">Read-back</span><div class="t"><i style="width:1.5%"></i><b style="left:2.3%"></b></div><span class="v">0.06</span><span class="p">0.09</span></div>
+              <div class="scaleline"><span>0</span><span>1</span><span>2</span><span>3</span><span>4 ms</span></div>
+            </div>
+
+            <div class="counters">
+              <div class="counter"><span class="k">PASSES / FRAME</span><span class="v">1.00<em>target 1</em></span></div>
+              <div class="counter"><span class="k">READ-BACKS</span><span class="v">0<em>target 0</em></span></div>
+              <div class="counter"><span class="k">COPIES</span><span class="v">0<em>target 0</em></span></div>
+              <div class="counter"><span class="k">DROPPED</span><span class="v">0<em>target 0</em></span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="dock" style="width:352px">
+          <div class="dh"><span class="ttl">Budget gate</span><span class="chip good">PASS</span>
+            <span class="sp"></span><span class="kicker">6 scenes</span></div>
+          <div class="db">
+            <table class="tbl">
+              <tr><th>scene</th><th class="r">mean ms</th><th class="r">Δ base</th></tr>
+              <tr><td>light</td><td class="n">2.28</td><td class="delta"><span class="dbar" style="width:9px"></span>−0.21</td></tr>
+              <tr><td>static</td><td class="n">0.79</td><td class="delta"><span class="dbar" style="width:8px"></span>−0.19</td></tr>
+              <tr><td>filters</td><td class="n">0.84</td><td class="delta"><span class="dbar" style="width:10px"></span>−0.23</td></tr>
+              <tr><td>heavy</td><td class="n">4.70</td><td class="delta"><span class="dbar" style="width:34px"></span>−0.81</td></tr>
+              <tr><td>4k</td><td class="n">6.50</td><td class="delta"><span class="dbar" style="width:43px"></span>−1.03</td></tr>
+              <tr><td>encode</td><td class="n">0.80</td><td class="delta"><span class="dbar" style="width:9px"></span>−0.22</td></tr>
+            </table>
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              <span class="chip info">RTX 4070 Ti SUPER</span>
+              <span class="chip">2026-12-04</span>
+            </div>
+            <div style="display:flex;gap:6px">
+              <span class="btn sm">Copy report</span>
+              <span class="btn sm ghost">Open log</span>
+              <span class="btn sm ghost" style="margin-left:auto">Re-run</span>
+            </div>
+            <p class="rnote" style="font-size:10px;margin:0">
+              <b>Gate:</b> every scene at or under baseline, and no counter above its target. A scene over baseline fails
+              the run even when the frame time looks fine.
+            </p>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>floating docks · 626 + 352 px</span><span style="color:#2a3141">|</span>
+          <span>bars are frame time, not stage time</span><span style="color:#2a3141">|</span>
+          <span>no animation: the chart only moves when a frame is measured</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Decisions</h3>
+          <div class="rl"><span class="k">deadline</span><span class="v">One dashed line at <code>16.7 ms</code>. Nothing else in the app is dashed amber.</span></div>
+          <div class="rl"><span class="k">p95</span><span class="v">A dotted hairline, labelled, at the measured 95th percentile — not a second bar.</span></div>
+          <div class="rl"><span class="k">red</span><span class="v">Only the part of a bar above the deadline. A slow frame is red from the line up, never the whole bar.</span></div>
+          <div class="rl"><span class="k">stage scale</span><span class="v">Fixed <code>0–4 ms</code> (the largest stage), so a 0.06 ms read-back looks like 0.06 ms.</span></div>
+          <div class="rl"><span class="k">counters</span><span class="v">The four numbers a regression moves first, each with its target printed beside it.</span></div>
+        </div>
+
+        <div class="rcard">
+          <h3>States</h3>
+          <div class="states">
+            <div class="st"><span class="dot good"></span><span>within budget</span><span class="sp"></span><span style="font:9px var(--mono);color:#5d6779">59 / 60</span></div>
+            <div class="st"><span class="dot warn"></span><span>paused</span><span class="sp"></span><span class="chip ghost" style="padding:1px 5px">Resume</span></div>
+            <div class="st"><span class="dot none"></span><span style="color:#5d6779">no data yet</span><span class="sp"></span><span style="font:9px var(--mono);color:#4b5465">0 samples</span></div>
+          </div>
+          <p class="rnote" style="margin-top:8px">
+            Fewer than 10 measured frames draws the empty state, not a flat line at zero. Pausing freezes the window; it
+            does not clear it.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2 FERROUS LINK ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">2</span><h2>Ferrous Link</h2><span class="file">LinkDock.qml</span></div>
+    <p class="stag">Senders above, receivers below, health as a printed rule rather than a colour someone chose.</p>
+
+    <div class="pair">
+      <div class="stage solo">
+        <div class="dock" style="width:100%">
+          <div class="dh">
+            <span class="ttl">Ferrous Link</span>
+            <span class="chip good"><span class="dot good" style="width:5px;height:5px"></span>1 healthy</span>
+            <span class="chip warn">1 degraded</span>
+            <span class="chip bad">1 failing</span>
+            <span class="sp"></span>
+            <span class="chip ghost">Copy state</span>
+            <span class="chip ghost">Reset all</span>
+          </div>
+          <div class="db" style="gap:11px">
+            <div>
+              <div class="lbl" style="margin-bottom:3px">Sending</div>
+              <table class="lt">
+                <tr>
+                  <th class="l">sender</th><th class="l">target</th><th class="l">codec</th>
+                  <th>bitrate</th><th>clients</th><th>dropped</th><th style="width:60px">last 60 s</th>
+                </tr>
+                <tr>
+                  <td class="l"><div class="who"><span class="dot good"></span>Studio PC</div></td>
+                  <td class="l" style="color:#c9d3e4">Program</td>
+                  <td class="l" style="font:10px var(--mono)">HEVC · CQ 92</td>
+                  <td class="n">14.2 Mb/s</td><td class="n">3</td><td class="n">12</td>
+                  <td><div class="spark" id="sp1"></div></td>
+                </tr>
+              </table>
+            </div>
+
+            <div>
+              <div class="lbl" style="margin-bottom:1px">Receiving</div>
+              <table class="lt">
+                <tr>
+                  <th class="l"></th>
+                  <th class="grp" colspan="3" style="border-bottom:1px solid var(--line-soft)">latency ms</th>
+                  <th class="grp" colspan="3" style="border-bottom:1px solid var(--line-soft)">loss ‰</th>
+                  <th class="grp" colspan="2" style="border-bottom:1px solid var(--line-soft)">window</th>
+                  <th></th>
+                </tr>
+                <tr>
+                  <th class="l">receiver</th><th>decode p50</th><th>decode p95</th>
+                  <th>lost</th><th>late</th><th>reorder</th>
+                  <th>s</th><th>samples</th>
+                </tr>
+                <tr>
+                  <td class="l"><div class="who"><span class="dot good"></span>Gaming PC</div><div class="addr">192.168.1.50:47778</div></td>
+                  <td class="n">4.20</td><td class="n">12.0</td><td class="n">18.4</td>
+                  <td class="n">1</td><td class="n">0</td><td class="n">0</td>
+                  <td class="n">4.95</td><td class="n">300</td>
+                  <td><span class="btn sm ghost">Reset</span></td>
+                </tr>
+                <tr>
+                  <td class="l"><div class="who"><span class="dot warn"></span>Tablet</div><div class="addr">10.0.0.4:47778</div></td>
+                  <td class="n">9.8</td><td class="n">31.2</td><td class="n" style="color:var(--warn)">64.0</td>
+                  <td class="n" style="color:var(--warn)">4</td><td class="n" style="color:var(--warn)">3</td><td class="n">3</td>
+                  <td class="n">4.95</td><td class="n">288</td>
+                  <td><span class="btn sm ghost">Reset</span></td>
+                </tr>
+                <tr>
+                  <td class="l"><div class="who"><span class="dot bad"></span>Phone</div><div class="addr">10.0.0.9:47778</div></td>
+                  <td class="n" style="color:#ff8fa0">22.6</td><td class="n">48.0</td><td class="n" style="color:#ff8fa0">112.4</td>
+                  <td class="n" style="color:#ff8fa0">27</td><td class="n" style="color:#ff8fa0">18</td><td class="n">7</td>
+                  <td class="n">4.95</td><td class="n">240</td>
+                  <td><span class="btn sm ghost">Reset</span></td>
+                </tr>
+                <tr>
+                  <td class="l"><div class="who"><span class="dot none"></span>Laptop</div><div class="addr">192.168.1.51:47778</div></td>
+                  <td class="na" colspan="7">no data — connected, waiting for frames</td>
+                  <td class="n">0</td>
+                  <td><span class="btn sm ghost">Reset</span></td>
+                </tr>
+              </table>
+            </div>
+
+            <div class="lfoot">
+              <span style="display:inline-flex;align-items:center;gap:4px"><span class="dot good" style="width:5px;height:5px"></span>healthy ≤ 1 ‰ · p95 ≤ 30 ms</span>
+              <span class="sep"></span>
+              <span style="display:inline-flex;align-items:center;gap:4px"><span class="dot warn" style="width:5px;height:5px"></span>degraded ≤ 10 ‰ · ≤ 60 ms</span>
+              <span class="sep"></span>
+              <span style="display:inline-flex;align-items:center;gap:4px"><span class="dot bad" style="width:5px;height:5px"></span>failing beyond that</span>
+              <span class="sep"></span>
+              <span>reset clears the window, not lifetime counters</span>
+            </div>
+          </div>
+        </div>
+        <div class="stagecap">
+          <span>full-width dock · 1010 px</span><span style="color:#2a3141">|</span>
+          <span>per mille, not percent</span><span style="color:#2a3141">|</span>
+          <span>no sparkline for a receiver — a sparkline needs samples</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Why these columns</h3>
+          <div class="rl"><span class="k">per mille</span><span class="v">14 ‰ is 1.4 %. A percent column rounds it to <code>0.0 %</code> and hides a real problem.</span></div>
+          <div class="rl"><span class="k">jitter</span><span class="v">p95 only. A mean jitter of 2 ms with a 40 ms tail feels worse than it reads.</span></div>
+          <div class="rl"><span class="k">decode</span><span class="v">Both p50 and p95: the median is the cost, the tail is the stutter.</span></div>
+          <div class="rl"><span class="k">reorder</span><span class="v">Shown but not coloured — reordering is handled, so it is information, not health.</span></div>
+          <div class="rl"><span class="k">samples</span><span class="v">The gate for every other cell. <code>0</code> means the row says “no data”.</span></div>
+        </div>
+        <div class="rcard">
+          <h3>Rule</h3>
+          <p class="rnote">
+            Health is computed from the worst of loss, late and decode p95, not from a single column. The thresholds are
+            printed in the dock footer so a red row can be argued with — and a receiver that stops sending keeps its last
+            window greyed rather than disappearing.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 3 MULTIVIEW ============ -->
+  <section class="sec">
+    <div class="sh"><span class="num">3</span><h2>Multiview</h2><span class="file">MultiviewDock.qml</span></div>
+    <p class="stag">Grid, tiles and projectors — a schematic that labels PGM and PVW truthfully, and says when it cannot render.</p>
+
+    <div class="pair">
+      <div class="stage">
+        <div class="dock" style="width:568px">
+          <div class="dh">
+            <span class="ttl">Multiview</span>
+            <span class="chip warn">preview only</span>
+            <span class="sp"></span>
+            <span class="chip ghost">2×2</span><span class="chip ghost">3×2</span><span class="chip ghost">3×3</span><span class="chip ghost">1+5</span>
+          </div>
+          <div class="db">
+            <div class="mv">
+              <div class="tile pgm">
+                <div class="art" style="background:radial-gradient(90% 120% at 30% 20%,#1d3a5e,#0b1420 70%)"></div>
+                <span class="badge">PGM</span><span class="nm">Gameplay</span><span class="idx">1</span>
+              </div>
+              <div class="tile pvw">
+                <div class="art" style="background:radial-gradient(80% 100% at 60% 30%,#3a2a44,#140f1c 72%)"></div>
+                <span class="badge">PVW</span><span class="nm">Talking head</span><span class="idx">2</span>
+              </div>
+              <div class="tile safe">
+                <div class="art" style="background:linear-gradient(160deg,#152436,#0b1220)"></div>
+                <span class="nm">Alerts</span><span class="idx">3</span>
+              </div>
+              <div class="tile sel">
+                <div class="art" style="background:linear-gradient(160deg,#12202e,#0a1018)"></div>
+                <span class="nm">Chat</span><span class="idx">4</span>
+              </div>
+              <div class="tile">
+                <div class="art" style="background:linear-gradient(160deg,#1a1b2e,#0c0d16)"></div>
+                <span class="nm">Break</span><span class="idx">5</span>
+              </div>
+              <div class="tile safe">
+                <div class="art" style="background:linear-gradient(160deg,#101d2c,#080e16)"></div>
+                <span class="nm">Music</span><span class="idx">6</span>
+              </div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:7px">
+              <div class="gl">
+                <div class="field"><span>Grid</span><div class="f">3 × 2 <span class="u">auto</span></div></div>
+                <div class="field"><span>Gap</span><div class="f">8<span class="u">px</span></div></div>
+              </div>
+              <div class="gl">
+                <div class="field"><span>Margin</span><div class="f">16<span class="u">px</span></div></div>
+                <div class="field"><span>Safe areas</span><div class="f">on<span class="u">per tile</span></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="dock" style="width:286px">
+          <div class="dh"><span class="ttl">Tiles</span><span class="sp"></span><span class="chip">6</span></div>
+          <div class="db" style="gap:1px">
+            <div class="tilerow"><span class="ix">1</span><span>Gameplay</span><span class="fit">contain</span><span class="grip">⋮⋮</span></div>
+            <div class="tilerow"><span class="ix">2</span><span>Talking head</span><span class="fit">contain</span><span class="grip">⋮⋮</span></div>
+            <div class="tilerow"><span class="ix">3</span><span>Alerts</span><span class="fit">cover</span><span class="grip">⋮⋮</span></div>
+            <div class="tilerow on"><span class="ix">4</span><span>Chat</span><span class="fit">stretch</span><span class="grip">⋮⋮</span></div>
+            <div class="tilerow"><span class="ix">5</span><span>Break</span><span class="fit">contain</span><span class="grip">⋮⋮</span></div>
+            <div class="tilerow"><span class="ix">6</span><span>Music</span><span class="fit">contain</span><span class="grip">⋮⋮</span></div>
+            <div style="display:flex;gap:5px;margin-top:6px">
+              <span class="btn sm ghost" style="flex:1;justify-content:center">Add tile</span>
+              <span class="btn sm ghost" style="flex:1;justify-content:center">Auto-fill</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="stagecap">
+          <span>docks 568 + 286 px</span><span style="color:#2a3141">|</span>
+          <span>PGM red / PVW amber, the same two colours as everywhere else</span>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="rcard">
+          <h3>Projectors</h3>
+          <div class="projcard">
+            <div class="row">
+              <div class="disp">16:9</div>
+              <div style="min-width:0">
+                <div class="nm">Multiview</div>
+                <div class="sub">Dell U2720 · display 2 · 2560×1440</div>
+              </div>
+            </div>
+            <div style="display:flex;gap:5px">
+              <span class="btn sm off" style="flex:1;justify-content:center">Open</span>
+              <span class="btn sm ghost" style="justify-content:center">Change</span>
+            </div>
+          </div>
+          <div style="display:flex;gap:5px;margin-top:6px">
+            <span class="btn sm ghost" style="flex:1;justify-content:center">+ Program</span>
+            <span class="btn sm ghost" style="flex:1;justify-content:center">+ Preview</span>
+          </div>
+          <div class="banner" style="margin-top:7px">
+            <svg class="i sm" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/></svg>
+            <div>The projector renderer is not in this build. Geometry and displays save; Open is disabled until it is.</div>
+          </div>
+        </div>
+
+        <div class="rcard">
+          <h3>Notes</h3>
+          <div class="rl"><span class="k">tiles</span><span class="v">Numbered rows match the numbers in the grid. Drag ordering is not in the kit yet, so the number is the contract.</span></div>
+          <div class="rl"><span class="k">airspace</span><span class="v">A projector is a native child window: it composites above QML, so it never overlaps a dock.</span></div>
+          <div class="rl"><span class="k">safe</span><span class="v">Dashed 9 % inset marks the action-safe area on every tile that has one enabled.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<style>
+  .gl{display:grid;gap:5px}
+  .gl .field{display:grid;grid-template-columns:60px 1fr;align-items:center;gap:7px;font-size:10.5px;color:var(--muted);min-height:24px}
+  .gl .field .f{height:24px;border-radius:6px;background:#05070d;border:1px solid var(--line);display:flex;align-items:center;padding:0 7px;font:10.5px var(--mono);color:var(--text)}
+  .gl .field .f .u{margin-left:auto;font:9px var(--mono);color:#5d6779}
+  .banner{display:flex;gap:6px;align-items:flex-start;padding:6px 7px;border-radius:6px;font-size:10px;line-height:1.45;
+          background:rgba(255,192,77,.08);border:1px solid rgba(255,192,77,.34);color:#ffe3b0}
+  .banner .i{color:var(--warn);margin-top:1px}
+</style>
+
+<script>
+(function(){
+  // 60 samples over 60 s. Deterministic so the page always renders the same evidence.
+  let s = 20261204;
+  const rnd = () => (s = (s * 1664525 + 1013904223) % 4294967296) / 4294967296;
+  const MAX = 24, DEADLINE = 16.7;
+  const vals = [];
+  for (let i = 0; i < 60; i++) {
+    let v = 9.2 + rnd() * 2.2;
+    if (i % 17 === 5) v = 11.6 + rnd() * 0.8;   // a heavier scene cut
+    if (i === 43) v = 21.4;                      // the one queued frame
+    vals.push(v);
+  }
+  const cols = document.getElementById('cols');
+  const spike = 43;
+  vals.forEach((v, i) => {
+    const col = document.createElement('div');
+    col.className = 'col' + (i === spike ? ' u' : '');
+    const h = (v / MAX) * 100;
+    col.innerHTML = `<i style="height:${h.toFixed(2)}%"></i>` +
+      (v > DEADLINE ? `<u style="bottom:${(DEADLINE / MAX) * 100}%;height:${(((v - DEADLINE) / MAX) * 100).toFixed(2)}%"></u>` : '');
+    cols.appendChild(col);
+  });
+  // the callout sits above the offending bar, inside the plot
+  const call = document.getElementById('call');
+  call.style.left = `calc(${(spike / 60) * 100}% - 46px)`;
+
+  // sender sparkline: bitrate over the last 60 s
+  const sp = document.getElementById('sp1');
+  let t = 8821;
+  const tr = () => (t = (t * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let i = 0; i < 20; i++) {
+    const b = document.createElement('i');
+    b.style.height = (45 + tr() * 55).toFixed(0) + '%';
+    sp.appendChild(b);
+  }
+})();
+</script>
+</body>
+</html>
