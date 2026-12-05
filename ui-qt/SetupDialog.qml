@@ -105,39 +105,9 @@ FerrousDialog {
         implicitHeight: Theme.controlMd
     }
 
-    component FlatSlider: Slider {
+    component FlatSlider: FerrousSlider {
         id: slider
-        implicitHeight: 24
-        hoverEnabled: true
-
-        background: Rectangle {
-            x: 0
-            y: (slider.height - 4) / 2
-            width: slider.width
-            height: 4
-            radius: 2
-            color: Theme.track
-
-            Rectangle {
-                width: slider.visualPosition * parent.width
-                height: parent.height
-                radius: 2
-                color: slider.pressed ? Theme.accent : Theme.accentDim
-            }
-        }
-
-        handle: Rectangle {
-            x: slider.visualPosition * (slider.width - width)
-            y: (slider.height - height) / 2
-            width: 14
-            height: 14
-            radius: 7
-            color: slider.pressed ? Theme.accent
-                                  : slider.hovered ? Qt.lighter(Theme.accent, 1.12)
-                                                   : Theme.surface
-            border.width: 1
-            border.color: slider.hovered ? Theme.accent : Theme.border
-        }
+        implicitHeight: Theme.controlSm
     }
 
     headerActions: [
@@ -275,7 +245,7 @@ FerrousDialog {
                             anchors.right: parent.right
                             anchors.rightMargin: 20
                             anchors.top: parent.top
-                            anchors.topMargin: 12
+                            anchors.topMargin: Theme.space4
                             spacing: Theme.space3
 
                             RowLayout {
@@ -308,8 +278,8 @@ FerrousDialog {
                                 width: parent.width
                                 visible: setupDialog.advancedOpen
                                 columns: 4
-                                columnSpacing: 10
-                                rowSpacing: 6
+                                columnSpacing: Theme.space4
+                                rowSpacing: Theme.space3
 
                                 FieldLabel { text: "Resolution" }
                                 TinyCombo {
@@ -646,10 +616,10 @@ FerrousDialog {
                                     id: chosenColumn
                                     anchors.left: parent.left
                                     anchors.right: parent.right
-                                    anchors.leftMargin: 12
-                                    anchors.rightMargin: 12
+                                    anchors.leftMargin: Theme.space4
+                                    anchors.rightMargin: Theme.space4
                                     anchors.top: parent.top
-                                    anchors.topMargin: 12
+                                    anchors.topMargin: Theme.space4
                                     spacing: Theme.space3
 
                                     RowLayout {
@@ -681,7 +651,7 @@ FerrousDialog {
                                         width: parent.width
                                         visible: setupDialog.hasChosen()
                                         columns: 6
-                                        columnSpacing: 12
+                                        columnSpacing: Theme.space4
 
                                         FieldLabel { text: "RESOLUTION" }
                                         FieldLabel { text: "FPS" }

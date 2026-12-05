@@ -17,7 +17,7 @@ ColumnLayout {
     signal edited(string name, var value)
     signal pickedSource(string sourceText)
 
-    spacing: 3
+    spacing: Theme.space2
 
     readonly property string fieldType: field.type !== undefined ? String(field.type) : "string"
     readonly property string sourceName: field.source !== undefined ? String(field.source) : ""
@@ -126,13 +126,13 @@ ColumnLayout {
 
     RowLayout {
         Layout.fillWidth: true
-        spacing: 6
+        spacing: Theme.space3
 
         Text {
             text: root.label
             color: Theme.muted
             font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             Layout.fillWidth: true
             elide: Text.ElideRight
         }
@@ -162,31 +162,11 @@ ColumnLayout {
     }
 
     // ---- bool -------------------------------------------------------------------------------
-    CheckBox {
+    FerrousCheck {
         Layout.fillWidth: true
         visible: root.fieldType === "bool"
         checked: root.boolValue
         text: root.boolValue ? "On" : "Off"
-        font.family: Theme.uiFont
-        font.pixelSize: 11
-        palette.text: Theme.text
-        palette.windowText: Theme.text
-        indicator: Rectangle {
-            implicitWidth: 16
-            implicitHeight: 16
-            radius: 4
-            color: parent.checked ? Theme.accent : Theme.panelFill
-            border.width: 1
-            border.color: parent.checked ? Theme.accent : Theme.border
-
-            Text {
-                anchors.centerIn: parent
-                text: "✓"
-                visible: root.boolValue
-                color: Theme.accentInk
-                font.pixelSize: 10
-            }
-        }
         onToggled: {
             root.boolValue = checked
             root.commit(checked)
@@ -197,7 +177,7 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         visible: root.fieldType === "int" || root.fieldType === "float"
-        spacing: 4
+        spacing: Theme.space2
 
         FerrousButton {
             text: "−"
@@ -212,25 +192,19 @@ ColumnLayout {
             }
         }
 
-        TextField {
+        FerrousField {
             id: numberField
             Layout.fillWidth: true
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMono
+            fill: Theme.panelFill
             text: root.fieldType === "int" ? String(Math.round(root.numberValue))
                                            : String(Number(root.numberValue).toFixed(2))
-            color: Theme.text
-            font.family: Theme.monoFont
-            font.pixelSize: 11
             horizontalAlignment: TextInput.AlignRight
             validator: DoubleValidator {
                 bottom: root.minValue()
                 top: root.maxValue()
                 decimals: root.fieldType === "int" ? 0 : 2
-            }
-            background: Rectangle {
-                color: Theme.panelFill
-                radius: Theme.radiusSm
-                border.width: 1
-                border.color: numberField.activeFocus ? Theme.accentDim : Theme.border
             }
             onEditingFinished: {
                 const parsed = Number(text)
@@ -261,7 +235,7 @@ ColumnLayout {
             text: root.unit
             color: Theme.faint
             font.family: Theme.monoFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
         }
     }
 
@@ -274,38 +248,26 @@ ColumnLayout {
     }
 
     // ---- string / text / path ---------------------------------------------------------------
-    TextField {
+    FerrousField {
         Layout.fillWidth: true
+        fill: Theme.panelFill
         visible: root.fieldType === "string" || root.fieldType === "path" || root.fieldType === "text"
         text: root.textValue
         placeholderText: root.optional ? "optional" : "required"
-        color: Theme.text
-        placeholderTextColor: Theme.faint
-        font.family: Theme.uiFont
-        font.pixelSize: 11
         echoMode: root.secret ? TextInput.Password : TextInput.Normal
         onTextEdited: root.textValue = text
         onActiveFocusChanged: if (!activeFocus && root.textValue !== String(
                                   root.value === undefined || root.value === null
                                   ? "" : root.value))
                                   root.commit(root.textValue)
-        background: Rectangle {
-            color: Theme.panelFill
-            radius: Theme.radiusSm
-            border.width: 1
-            border.color: parent.activeFocus ? Theme.accentDim : Theme.border
-        }
     }
 
-    TextArea {
+    FerrousArea {
         Layout.fillWidth: true
+        fill: Theme.panelFill
         visible: root.fieldType === "text"
         text: root.textValue
         placeholderText: root.optional ? "optional" : "required"
-        color: Theme.text
-        placeholderTextColor: Theme.faint
-        font.family: Theme.uiFont
-        font.pixelSize: 11
         wrapMode: TextEdit.Wrap
         implicitHeight: 64
         onTextChanged: {
@@ -314,18 +276,12 @@ ColumnLayout {
             root.textValue = text
             root.commit(text)
         }
-        background: Rectangle {
-            color: Theme.panelFill
-            radius: Theme.radiusSm
-            border.width: 1
-            border.color: parent.activeFocus ? Theme.accentDim : Theme.border
-        }
     }
 
     RowLayout {
         Layout.fillWidth: true
         visible: root.fieldType === "path"
-        spacing: 4
+        spacing: Theme.space2
 
         FerrousButton {
             text: "Browse…"
@@ -347,17 +303,20 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         visible: root.fieldType === "choice"
-        spacing: 4
+        spacing: Theme.space2
 
-        ComboBox {
+        FerrousCombo {
             id: choiceBox
             Layout.fillWidth: true
+            fill: Theme.panelFill
+            // The closed box shows the stored choice (or a hint), not whatever
+            // currentIndex happens to name.
+            displayText: root.choiceText !== "" ? root.choiceText : "Choose…"
+            placeholder: root.choiceText === ""
             model: root.entries
             textRole: "label"
             currentIndex: root.currentIndex
             Accessible.name: root.label
-            font.family: Theme.uiFont
-            font.pixelSize: 11
             onActivated: function (index) {
                 if (index < 0 || index >= root.entries.length)
                     return
@@ -368,35 +327,6 @@ ColumnLayout {
                     root.pickedSource(String(entry.sourceText))
                 else
                     root.commit(entry.value)
-            }
-            contentItem: Text {
-                leftPadding: 8
-                text: root.choiceText !== "" ? root.choiceText : "Choose…"
-                color: root.choiceText !== "" ? Theme.text : Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: 11
-                elide: Text.ElideRight
-                verticalAlignment: Text.AlignVCenter
-            }
-            background: Rectangle {
-                color: Theme.panelFill
-                radius: Theme.radiusSm
-                border.width: 1
-                border.color: choiceBox.activeFocus ? Theme.accentDim : Theme.border
-            }
-            delegate: ItemDelegate {
-                width: choiceBox.width
-                contentItem: Text {
-                    text: modelData.label !== undefined ? String(modelData.label) : ""
-                    color: Theme.text
-                    font.family: Theme.uiFont
-                    font.pixelSize: 11
-                    elide: Text.ElideRight
-                }
-                background: Rectangle {
-                    color: hovered ? Theme.hover : "transparent"
-                    radius: Theme.radiusSm
-                }
             }
         }
 
@@ -424,7 +354,7 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         visible: root.fieldType === "color"
-        spacing: 6
+        spacing: Theme.space3
 
         Rectangle {
             implicitWidth: 44
@@ -448,7 +378,7 @@ ColumnLayout {
             text: root.bgraLabel()
             color: Theme.faint
             font.family: Theme.monoFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
         }
 
         FerrousButton {
@@ -471,31 +401,11 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         visible: root.fieldType === "size"
-        spacing: 6
+        spacing: Theme.space3
 
-        CheckBox {
+        FerrousCheck {
             text: "Auto"
             checked: root.sizeAuto
-            font.family: Theme.uiFont
-            font.pixelSize: 10
-            palette.text: Theme.text
-            palette.windowText: Theme.text
-            indicator: Rectangle {
-                implicitWidth: 14
-                implicitHeight: 14
-                radius: 4
-                color: parent.checked ? Theme.accent : Theme.panelFill
-                border.width: 1
-                border.color: parent.checked ? Theme.accent : Theme.border
-
-                Text {
-                    anchors.centerIn: parent
-                    text: "✓"
-                    visible: root.sizeAuto
-                    color: Theme.accentInk
-                    font.pixelSize: 9
-                }
-            }
             onToggled: {
                 root.sizeAuto = checked
                 root.commit(checked ? null : [root.sizeWidth > 0 ? root.sizeWidth : 1280,
@@ -503,47 +413,35 @@ ColumnLayout {
             }
         }
 
-        TextField {
+        FerrousField {
             Layout.preferredWidth: 64
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMono
+            fill: Theme.panelFill
             enabled: !root.sizeAuto
             text: String(root.sizeWidth)
-            color: Theme.text
-            font.family: Theme.monoFont
-            font.pixelSize: 10
             horizontalAlignment: TextInput.AlignRight
             validator: IntValidator { bottom: 1; top: 16384 }
             onEditingFinished: {
                 root.sizeWidth = Number(text)
                 root.commit([root.sizeWidth, root.sizeHeight])
             }
-            background: Rectangle {
-                color: Theme.panelFill
-                radius: Theme.radiusSm
-                border.width: 1
-                border.color: Theme.border
-            }
         }
 
         Text { text: "×"; color: Theme.faint; font.pixelSize: 10 }
 
-        TextField {
+        FerrousField {
             Layout.preferredWidth: 64
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMono
+            fill: Theme.panelFill
             enabled: !root.sizeAuto
             text: String(root.sizeHeight)
-            color: Theme.text
-            font.family: Theme.monoFont
-            font.pixelSize: 10
             horizontalAlignment: TextInput.AlignRight
             validator: IntValidator { bottom: 1; top: 16384 }
             onEditingFinished: {
                 root.sizeHeight = Number(text)
                 root.commit([root.sizeWidth, root.sizeHeight])
-            }
-            background: Rectangle {
-                color: Theme.panelFill
-                radius: Theme.radiusSm
-                border.width: 1
-                border.color: Theme.border
             }
         }
     }
@@ -552,7 +450,7 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         visible: root.fieldType === "outline"
-        spacing: 6
+        spacing: Theme.space3
 
         Rectangle {
             implicitWidth: 44
@@ -571,23 +469,17 @@ ColumnLayout {
             }
         }
 
-        TextField {
+        FerrousField {
             Layout.preferredWidth: 56
-            text: String(Math.round(root.outlineWidth))
-            color: Theme.text
             font.family: Theme.monoFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMono
+            fill: Theme.panelFill
+            text: String(Math.round(root.outlineWidth))
             horizontalAlignment: TextInput.AlignRight
             validator: IntValidator { bottom: 0; top: 64 }
             onEditingFinished: {
                 root.outlineWidth = Number(text)
                 root.commit([root.colourValue, root.outlineWidth])
-            }
-            background: Rectangle {
-                color: Theme.panelFill
-                radius: Theme.radiusSm
-                border.width: 1
-                border.color: Theme.border
             }
         }
 
@@ -596,13 +488,13 @@ ColumnLayout {
     }
 
     // ---- json -------------------------------------------------------------------------------
-    TextArea {
+    FerrousArea {
         Layout.fillWidth: true
+        font.family: Theme.monoFont
+        font.pixelSize: Theme.fontMono
+        fill: Theme.panelFill
         visible: root.fieldType === "json"
         text: root.jsonValue
-        color: Theme.text
-        font.family: Theme.monoFont
-        font.pixelSize: 10
         wrapMode: TextEdit.Wrap
         implicitHeight: 72
         onTextChanged: {
@@ -610,12 +502,6 @@ ColumnLayout {
                 return
             root.jsonValue = text
             root.commit(text)
-        }
-        background: Rectangle {
-            color: Theme.panelFill
-            radius: Theme.radiusSm
-            border.width: 1
-            border.color: Theme.border
         }
     }
 
@@ -627,7 +513,7 @@ ColumnLayout {
                                      : root.note
         color: root.requiredMissing() ? Theme.warn : Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 9
+        font.pixelSize: Theme.fontMicro
         wrapMode: Text.WordWrap
     }
 

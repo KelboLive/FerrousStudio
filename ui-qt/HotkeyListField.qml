@@ -299,7 +299,7 @@ Column {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
-                anchors.margins: 8
+                anchors.margins: Theme.space3
                 spacing: Theme.space2
 
                 RowLayout {
@@ -379,8 +379,8 @@ Column {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        anchors.leftMargin: 8
-                        anchors.rightMargin: 8
+                        anchors.leftMargin: Theme.space3
+                        anchors.rightMargin: Theme.space3
                         text: card.listening
                               ? "Listening… press the chord now. Escape cancels."
                               : (root.keysFor(card.index) !== ""
@@ -433,30 +433,21 @@ Column {
                         font.pixelSize: Theme.fontMicro
                     }
 
-                    TextField {
+                    FerrousField {
                         id: padField
                         Layout.fillWidth: true
-                        implicitHeight: 24
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMono
+                        compact: true
                         text: card.modelData.pad !== undefined ? card.modelData.pad : ""
                         placeholderText: "Soundboard pad id"
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
-                        color: Theme.text
-                        background: Rectangle {
-                            color: Theme.surface
-                            radius: Theme.radiusSm
-                            border.width: 1
-                            border.color: Theme.border
-                        }
                         onEditingFinished: root.setField(card.index, "pad", text)
                     }
 
-                    ComboBox {
-                        implicitHeight: 24
+                    FerrousCombo {
+                        compact: true
                         implicitWidth: 140
                         model: root.padChoices()
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
                         onActivated: {
                             padField.text = currentText
                             root.setField(card.index, "pad", currentText)
@@ -654,10 +645,9 @@ Column {
                     font.pixelSize: Theme.fontMicro
                 }
 
-                ComboBox {
+                FerrousCombo {
                     id: actionCombo
                     Layout.fillWidth: true
-                    implicitHeight: 26
                     textRole: "label"
                     valueRole: "id"
                     model: {
@@ -670,8 +660,6 @@ Column {
                         }
                         return out
                     }
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMicro
                     onActivated: addPopup.selectAction(currentValue)
                 }
             }
@@ -694,35 +682,26 @@ Column {
                         font.pixelSize: Theme.fontMicro
                     }
 
-                    TextField {
+                    FerrousField {
                         id: paramField
                         Layout.fillWidth: true
-                        implicitHeight: 24
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMono
+                        compact: true
                         text: addPopup.params[modelData.name] !== undefined
                               ? addPopup.params[modelData.name] : ""
                         placeholderText: modelData.kind === "soundboard_pad"
                                          ? "Soundboard pad id" : modelData.name
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
-                        color: Theme.text
-                        background: Rectangle {
-                            color: Theme.surface
-                            radius: Theme.radiusSm
-                            border.width: 1
-                            border.color: Theme.border
-                        }
                         onTextEdited: addPopup.params[modelData.name] = text
                     }
 
-                    ComboBox {
+                    FerrousCombo {
+                        compact: true
                         visible: modelData.kind === "scene"
                                  || modelData.kind === "source"
                                  || modelData.kind === "soundboard_pad"
-                        implicitHeight: 24
                         implicitWidth: 120
                         model: root.choicesFor(modelData.kind)
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
                         onActivated: {
                             paramField.text = currentText
                             addPopup.params[modelData.name] = currentText
@@ -757,8 +736,8 @@ Column {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        anchors.leftMargin: 8
-                        anchors.rightMargin: 8
+                        anchors.leftMargin: Theme.space3
+                        anchors.rightMargin: Theme.space3
                         text: hotkeysBridge.capturing && root.addCapture
                               ? "Listening… press the chord. Escape cancels."
                               : (addPopup.capturedKeys !== "" ? addPopup.capturedKeys

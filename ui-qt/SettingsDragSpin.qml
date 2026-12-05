@@ -157,23 +157,19 @@ Item {
             color: Theme.lineSoft
         }
 
-        TextField {
+        FerrousField {
             id: field
             Layout.fillWidth: true
             Layout.fillHeight: true
-            readOnly: root.readOnly
-            selectByMouse: true
-            horizontalAlignment: Text.AlignRight
             font.family: Theme.monoFont
-            font.pixelSize: Theme.fontTable
-            color: Theme.text
-            leftPadding: 6
-            rightPadding: 4
-            topPadding: 0
-            bottomPadding: 0
+            font.pixelSize: Theme.fontMono
+            bare: true
+            leftPadding: Theme.space3
+            rightPadding: Theme.space2
+            readOnly: root.readOnly
+            horizontalAlignment: Text.AlignRight
             Accessible.name: root.accessibleName
             Accessible.description: root.accessibleValue
-            background: Rectangle { color: "transparent" }
 
             validator: DoubleValidator {
                 bottom: root.from
@@ -192,7 +188,7 @@ Item {
         }
 
         Text {
-            Layout.rightMargin: 4
+            Layout.rightMargin: Theme.space2
             visible: root.unit !== ""
             text: root.unit
             color: Theme.faint

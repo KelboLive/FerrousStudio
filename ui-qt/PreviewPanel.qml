@@ -236,17 +236,12 @@ Rectangle {
                     visible: root.verifyFixtures && !root.nativeFallback
                     z: 20
 
-                    ComboBox {
+                    FerrousCombo {
                         id: overlayCombo
+                        // Low-opacity fill so the texture stays visible under
+                        // the closed control.
+                        fill: Qt.rgba(0, 0, 0, 0.55)
                         width: 168
-                        height: 28
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
-                        // Basic style reads buttonText for the closed value
-                        // and dark for the drop-down arrow. Keep the popup
-                        // delegates on the default palette (dark on light).
-                        palette.buttonText: Theme.text
-                        palette.dark: Theme.muted
                         model: [
                             "Overlay: take 01",
                             "Overlay: take 02",
@@ -260,15 +255,6 @@ Rectangle {
                             overlayCombo.popup.width = overlayCombo.width
                         }
 
-                        // Low-opacity style so the texture stays visible under
-                        // the closed control.
-                        background: Rectangle {
-                            radius: Theme.radiusSm
-                            color: Qt.rgba(0, 0, 0, 0.55)
-                            border.width: 1
-                            border.color: overlayCombo.hovered ? Theme.accent
-                                                               : Theme.border
-                        }
                     }
 
                     FerrousButton {
@@ -302,7 +288,7 @@ Rectangle {
                     contentItem: Column {
                         spacing: Theme.space3
                         anchors.fill: parent
-                        anchors.margins: 16
+                        anchors.margins: Theme.space5
                         // Verify fixture only (C15): name it so the object is not
                         // an anonymous focus stop in the evidence walk. Popup is
                         // not an Item, so the role/name live on its content.

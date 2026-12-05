@@ -586,12 +586,15 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: Theme.space2
 
-                ComboBox {
+                FerrousCombo {
                     id: presetCombo
+                    objectName: "filtersPresetCombo"
                     Layout.fillWidth: true
-                    implicitHeight: 24
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
+                    compact: true
+                    // Empty state: nothing to pick, so the combo is disabled and
+                    // its hint is drawn as a placeholder (faint), not as a value.
+                    enabled: filtersBridge.presetCount > 0
+                    placeholder: filtersBridge.presetCount === 0
                     model: filtersBridge.presets
                     textRole: "label"
                     displayText: filtersBridge.presetCount === 0
@@ -632,25 +635,11 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: Theme.space2
 
-                TextField {
+                FerrousField {
                     id: presetNameField
                     Layout.fillWidth: true
-                    implicitHeight: 24
+                    compact: true
                     placeholderText: "Preset name"
-                    selectByMouse: true
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMicro
-                    color: Theme.text
-                    leftPadding: 6
-                    rightPadding: 6
-                    topPadding: 0
-                    bottomPadding: 0
-                    background: Rectangle {
-                        color: Theme.surface
-                        radius: Theme.radiusSm
-                        border.width: 1
-                        border.color: presetNameField.activeFocus ? Theme.accent : Theme.border
-                    }
                     onAccepted: root.savePreset()
                 }
 

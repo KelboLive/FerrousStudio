@@ -110,12 +110,9 @@ Rectangle {
             Layout.fillWidth: true
             spacing: Theme.space3
 
-            ComboBox {
+            FerrousCombo {
                 id: picker
                 Layout.fillWidth: true
-                implicitHeight: 26
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
                 model: vst3Bridge.plugins
                 textRole: "label"
                 currentIndex: vst3Bridge.selectedIndex
@@ -248,11 +245,9 @@ Rectangle {
                 font.letterSpacing: 1
             }
 
-            ComboBox {
+            FerrousCombo {
                 Layout.fillWidth: true
-                implicitHeight: 24
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
+                compact: true
                 model: vst3Bridge.programs
                 enabled: vst3Bridge.hasPrograms
                 currentIndex: vst3Bridge.currentProgram
@@ -341,7 +336,7 @@ Rectangle {
                     ListView {
                         id: paramList
                         anchors.fill: parent
-                        anchors.margins: 4
+                        anchors.margins: Theme.space2
                         clip: true
                         spacing: Theme.space1
                         model: vst3Bridge.params
@@ -388,23 +383,29 @@ Rectangle {
                                         elide: Text.ElideRight
                                     }
 
+                                    // Units and value are two fixed columns, so the numbers
+                                    // line up down the list whether or not a row has units.
                                     Text {
-                                        visible: paramRow.units !== ""
+                                        Layout.preferredWidth: 32
                                         text: paramRow.units
                                         color: Theme.faint
                                         font.family: Theme.monoFont
                                         font.pixelSize: Theme.fontMicro
+                                        elide: Text.ElideRight
                                     }
 
                                     Text {
+                                        Layout.preferredWidth: 56
+                                        horizontalAlignment: Text.AlignRight
                                         text: root.formatValue(paramRow)
                                         color: paramRow.readOnly ? Theme.faint : Theme.muted
                                         font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
+                                        font.pixelSize: Theme.fontMono
+                                        elide: Text.ElideRight
                                     }
                                 }
 
-                                Slider {
+                                FerrousSlider {
                                     Layout.fillWidth: true
                                     implicitHeight: Theme.controlSm
                                     from: 0

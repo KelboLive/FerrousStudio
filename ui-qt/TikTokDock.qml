@@ -24,25 +24,9 @@ Rectangle {
     border.width: 1
     border.color: Theme.lineSoft
 
-    component Field: TextField {
-        id: control
-
+    component Field: FerrousField {
         Layout.fillWidth: true
-        Layout.preferredHeight: 26
-        color: Theme.text
-        placeholderTextColor: Theme.faint
-        font.family: Theme.uiFont
-        font.pixelSize: Theme.fontTable
-        selectByMouse: true
-        leftPadding: 8
-        rightPadding: 8
-
-        background: Rectangle {
-            radius: Theme.radiusSm
-            color: Theme.panel
-            border.width: 1
-            border.color: control.activeFocus ? Theme.accent : Theme.border
-        }
+        fill: Theme.panel
     }
 
     component Toggle: FerrousButton {
@@ -84,7 +68,7 @@ Rectangle {
             ColumnLayout {
                 id: unavailableColumn
                 anchors.fill: parent
-                anchors.margins: 12
+                anchors.margins: Theme.space4
                 spacing: Theme.space3
 
                 Text {
@@ -426,7 +410,7 @@ Rectangle {
             ListView {
                 id: categoryList
                 anchors.fill: parent
-                anchors.margins: 4
+                anchors.margins: Theme.space2
                 model: tiktokBridge.categories
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.vertical: ScrollBar { }

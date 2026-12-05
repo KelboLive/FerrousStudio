@@ -450,20 +450,16 @@ FerrousDialog {
                     border.width: notesArea.activeFocus ? Theme.focusWidth : Theme.borderWidth
                     border.color: notesArea.activeFocus ? Theme.accent : Theme.border
 
-                    TextArea {
+                    FerrousArea {
                         id: notesArea
+                        bare: true
                         anchors.fill: parent
                         anchors.margins: Theme.space3
                         text: diagnosticsBridge.notes
-                        color: Theme.text
                         placeholderText: qsTr("What happened? Steps, expected result. "
                                               + "Included word for word; a known secret is "
                                               + "still scrubbed.")
-                        placeholderTextColor: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontBody
                         wrapMode: TextArea.Wrap
-                        background: null
                         onTextChanged: {
                             if (text !== diagnosticsBridge.notes)
                                 diagnosticsBridge.notes = text

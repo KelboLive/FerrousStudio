@@ -56,27 +56,15 @@ Rectangle {
                     onClicked: browserBridge.reload()
                 }
 
-                TextField {
+                FerrousField {
                     id: urlField
-
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMono
+                    fill: Theme.panel
+                    compact: true
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 24
                     text: ""
                     placeholderText: "https://example.com"
-                    placeholderTextColor: Theme.faint
-                    color: Theme.text
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMeta
-                    selectByMouse: true
-                    leftPadding: 7
-                    rightPadding: 7
-
-                    background: Rectangle {
-                        radius: Theme.radiusSm
-                        color: Theme.panel
-                        border.width: 1
-                        border.color: urlField.activeFocus ? Theme.accent : Theme.border
-                    }
 
                     Component.onCompleted: {
                         text = browserBridge.url
@@ -118,7 +106,7 @@ Rectangle {
                     color: browserBridge.ready ? Theme.ok
                            : browserBridge.status.indexOf("failed") >= 0 ? Theme.warn
                                                                          : Theme.faint
-                    Layout.leftMargin: 2
+                    Layout.leftMargin: Theme.space1
                 }
             }
         }
@@ -196,7 +184,7 @@ Rectangle {
 
                 Text {
                     Layout.alignment: Qt.AlignHCenter
-                    Layout.topMargin: 4
+                    Layout.topMargin: Theme.space2
                     text: "Native page · in-scene QML cannot draw over it"
                     color: Theme.faint
                     font.family: Theme.uiFont

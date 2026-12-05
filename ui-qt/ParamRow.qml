@@ -49,7 +49,7 @@ Item {
             }
         }
 
-        Slider {
+        FerrousSlider {
             id: slider
             Layout.fillWidth: true
             Layout.preferredHeight: 26
@@ -59,37 +59,7 @@ Item {
             value: root.value
             onMoved: root.value = value
 
-            background: Rectangle {
-                x: 0
-                y: (slider.height - 4) / 2
-                width: slider.width
-                height: 4
-                radius: 2
-                color: Theme.track
 
-                Rectangle {
-                    width: slider.visualPosition * parent.width
-                    height: parent.height
-                    radius: 2
-                    color: slider.pressed ? Theme.accent : Theme.accentDim
-                    Behavior on color { ColorAnimation { duration: Theme.animMs } }
-                }
-            }
-
-            handle: Rectangle {
-                x: slider.visualPosition * (slider.width - width)
-                y: (slider.height - height) / 2
-                width: 12
-                height: 12
-                radius: 6
-                color: slider.pressed ? Theme.accent
-                                      : slider.hovered ? Qt.lighter(Theme.accent, 1.12)
-                                                       : Theme.text
-                border.width: 1
-                border.color: slider.hovered ? Theme.accent : Theme.border
-                Behavior on color { ColorAnimation { duration: Theme.animMs } }
-                Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
-            }
         }
     }
 }

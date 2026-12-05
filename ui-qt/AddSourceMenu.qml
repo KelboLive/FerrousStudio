@@ -157,13 +157,13 @@ Popup {
         RowLayout {
             Layout.fillWidth: true
             Layout.margins: Theme.pad
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 text: "ADD SOURCE"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 font.bold: true
                 font.letterSpacing: 1.2
             }
@@ -174,7 +174,7 @@ Popup {
                                           : "Engine starting…"
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
 
@@ -185,17 +185,14 @@ Popup {
             }
         }
 
-        TextField {
+        FerrousField {
             id: searchField
             Layout.fillWidth: true
             Layout.leftMargin: Theme.pad
             Layout.rightMargin: Theme.pad
             Layout.bottomMargin: 6
+            fill: Theme.panelFill
             placeholderText: "Search source kinds…"
-            color: Theme.text
-            placeholderTextColor: Theme.faint
-            font.family: Theme.uiFont
-            font.pixelSize: 11
             enabled: engineBridge.loaded
             onTextEdited: {
                 root.query = text
@@ -214,12 +211,6 @@ Popup {
                 const first = root.firstKind()
                 if (first >= 0)
                     root.activate(first)
-            }
-            background: Rectangle {
-                color: Theme.panelFill
-                radius: Theme.radiusSm
-                border.width: 1
-                border.color: searchField.activeFocus ? Theme.accentDim : Theme.border
             }
         }
 
@@ -274,11 +265,11 @@ Popup {
                     visible: modelData.section
                     anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: 12
+                    anchors.leftMargin: Theme.space4
                     text: modelData.section ? String(modelData.label).toUpperCase() : ""
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     font.bold: true
                     font.letterSpacing: 1.0
                 }
@@ -312,20 +303,20 @@ Popup {
                     visible: !modelData.section
                     anchors.left: parent.left
                     anchors.right: parent.right
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 12
+                    anchors.leftMargin: Theme.space4
+                    anchors.rightMargin: Theme.space4
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Row {
                         width: parent.width
-                        spacing: 6
+                        spacing: Theme.space3
 
                         Text {
                             text: !modelData.section ? String(modelData.label) : ""
                             color: Theme.text
                             font.family: Theme.uiFont
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.fontTable
                             font.weight: Font.DemiBold
                         }
 
@@ -360,7 +351,7 @@ Popup {
                 text: engineBridge.loaded ? "No source kind matches" : "Engine starting…"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 11
+                font.pixelSize: Theme.fontTable
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
             }

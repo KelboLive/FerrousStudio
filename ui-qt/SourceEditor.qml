@@ -284,7 +284,7 @@ Item {
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: Theme.pad
-        spacing: 6
+        spacing: Theme.space3
 
         // Empty state.
         Text {
@@ -293,7 +293,7 @@ Item {
             text: "Select a source in the Sources dock to edit its settings."
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 11
+            font.pixelSize: Theme.fontTable
             wrapMode: Text.WordWrap
         }
 
@@ -302,7 +302,7 @@ Item {
             visible: root.kindName !== ""
                      && (root.createMode || root.nativeWidth > 0
                          || root.kindData.synthetic === true)
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 Layout.fillWidth: true
@@ -313,7 +313,7 @@ Item {
                                                          : root.kindName)
                 color: Theme.text
                 font.family: Theme.uiFont
-                font.pixelSize: 12
+                font.pixelSize: Theme.fontBody
                 font.weight: Font.DemiBold
                 elide: Text.ElideRight
             }
@@ -363,26 +363,17 @@ Item {
             text: root.kindData.help !== undefined ? String(root.kindData.help) : ""
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
         }
 
-        TextField {
+        FerrousField {
             Layout.fillWidth: true
+            fill: Theme.panelFill
             visible: root.createMode
             text: root.createName
             placeholderText: "Source name"
-            color: Theme.text
-            placeholderTextColor: Theme.faint
-            font.family: Theme.uiFont
-            font.pixelSize: 11
             onTextEdited: root.createName = text
-            background: Rectangle {
-                color: Theme.panelFill
-                radius: Theme.radiusSm
-                border.width: 1
-                border.color: Theme.border
-            }
         }
 
         // The engine's error, verbatim. The stored config is never cleared or substituted.
@@ -400,14 +391,14 @@ Item {
                 id: errorColumn
                 anchors.fill: parent
                 anchors.margins: 6
-                spacing: 2
+                spacing: Theme.space1
 
                 Text {
                     Layout.fillWidth: true
                     text: "The engine reports:"
                     color: Theme.warn
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     font.bold: true
                 }
 
@@ -416,7 +407,7 @@ Item {
                     text: root.engineError
                     color: Theme.text
                     font.family: Theme.monoFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     wrapMode: Text.WordWrap
                     maximumLineCount: 2
                     elide: Text.ElideRight
@@ -424,7 +415,7 @@ Item {
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 4
+                    spacing: Theme.space2
 
                     FerrousButton {
                         visible: !root.pluginSettings
@@ -445,7 +436,7 @@ Item {
             text: "This build cannot edit " + root.kindName + "; its stored config is shown as-is."
             color: Theme.warn
             font.family: Theme.uiFont
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
         }
 
@@ -495,7 +486,7 @@ Item {
 
             ColumnLayout {
                 width: parent.width - 8
-                spacing: 8
+                spacing: Theme.space3
 
                 Repeater {
                     model: root.editFields
@@ -510,22 +501,17 @@ Item {
             }
         }
 
-        TextArea {
+        FerrousArea {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMono
+            fill: Theme.panelFill
             visible: root.kindName !== "" && root.fields.length === 0
             readOnly: true
             text: root.draftText
             color: Theme.muted
-            font.family: Theme.monoFont
-            font.pixelSize: 9
             wrapMode: TextEdit.Wrap
-            background: Rectangle {
-                color: Theme.panelFill
-                radius: Theme.radiusSm
-                border.width: 1
-                border.color: Theme.border
-            }
         }
 
         Text {
@@ -534,14 +520,14 @@ Item {
             text: "Fill in: " + root.missingRequired().join(", ")
             color: Theme.warn
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
             wrapMode: Text.WordWrap
         }
 
         RowLayout {
             Layout.fillWidth: true
             visible: root.kindName !== ""
-            spacing: 6
+            spacing: Theme.space3
 
             FerrousButton {
                 Layout.fillWidth: true

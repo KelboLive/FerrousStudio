@@ -534,7 +534,7 @@ Rectangle {
                             Repeater {
                                 model: chooseGroup.rows
 
-                                delegate: CheckBox {
+                                delegate: FerrousCheck {
                                     id: check
 
                                     required property string statId
@@ -542,39 +542,13 @@ Rectangle {
                                     required property bool shown
 
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: 22
                                     spacing: Theme.space3
                                     text: check.label
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMeta
-                                    palette.windowText: Theme.text
-                                    palette.text: Theme.text
                                     Component.onCompleted: check.checked = check.shown
                                     onToggled: statsBridge.setVisible(check.statId, checked)
 
                                     // Basic's default indicator is a white system
                                     // square; paint a theme-tinted one instead.
-                                    indicator: Rectangle {
-                                        x: 0
-                                        y: (check.height - height) / 2
-                                        implicitWidth: 14
-                                        implicitHeight: 14
-                                        radius: 3
-                                        color: check.checked ? Theme.accent : "transparent"
-                                        border.width: 1
-                                        border.color: check.checked ? Theme.accent
-                                                                    : Theme.border
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            visible: check.checked
-                                            text: "✓"
-                                            color: Theme.accentInk
-                                            font.family: Theme.uiFont
-                                            font.pixelSize: Theme.fontMicro
-                                            font.bold: true
-                                        }
-                                    }
 
                                     Connections {
                                         target: statsBridge

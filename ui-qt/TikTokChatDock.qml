@@ -43,25 +43,9 @@ Rectangle {
         }
     }
 
-    component Field: TextField {
-        id: control
-
+    component Field: FerrousField {
         Layout.fillWidth: true
-        Layout.preferredHeight: 26
-        color: Theme.text
-        placeholderTextColor: Theme.faint
-        font.family: Theme.uiFont
-        font.pixelSize: Theme.fontTable
-        selectByMouse: true
-        leftPadding: 8
-        rightPadding: 8
-
-        background: Rectangle {
-            radius: Theme.radiusSm
-            color: Theme.panel
-            border.width: 1
-            border.color: control.activeFocus ? Theme.accent : Theme.border
-        }
+        fill: Theme.panel
     }
 
     function glyph(kind) {
@@ -240,7 +224,7 @@ Rectangle {
             ListView {
                 id: feed
                 anchors.fill: parent
-                anchors.margins: 2
+                anchors.margins: Theme.space1
                 model: tiktokChat
                 boundsBehavior: Flickable.StopAtBounds
                 flickableDirection: Flickable.VerticalFlick
