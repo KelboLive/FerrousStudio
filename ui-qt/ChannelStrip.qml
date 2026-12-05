@@ -47,8 +47,8 @@ Item {
     signal trackMaskEdited(int mask)
     signal delayChanged(int delayMs)
 
-    implicitWidth: 92
-    implicitHeight: 118
+    implicitWidth: Theme.scaled(92)
+    implicitHeight: Theme.scaled(118)
     clip: true
 
     // A short dock (150 % on a 1366x768 panel, or a splitter dragged up) keeps

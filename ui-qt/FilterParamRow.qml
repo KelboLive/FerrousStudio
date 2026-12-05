@@ -295,6 +295,9 @@ Item {
                         bare: true
                         horizontalAlignment: Text.AlignRight
                         padding: 0
+                        // No placeholder on a channel cell, so the component's
+                        // placeholder fallback named it "" (docs/A11Y-GAPS.md §1).
+                        Accessible.name: qsTr("Red")
                         validator: IntValidator { bottom: 0; top: 255 }
                         onEditingFinished: root.commitChannel(0, text)
                     }
@@ -331,6 +334,7 @@ Item {
                         bare: true
                         horizontalAlignment: Text.AlignRight
                         padding: 0
+                        Accessible.name: qsTr("Green")
                         validator: IntValidator { bottom: 0; top: 255 }
                         onEditingFinished: root.commitChannel(1, text)
                     }
@@ -367,6 +371,7 @@ Item {
                         bare: true
                         horizontalAlignment: Text.AlignRight
                         padding: 0
+                        Accessible.name: qsTr("Blue")
                         validator: IntValidator { bottom: 0; top: 255 }
                         onEditingFinished: root.commitChannel(2, text)
                     }

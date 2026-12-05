@@ -1,3 +1,33 @@
+# Round 2 (a11y/pass, 2026-12-05) - read this first
+
+`a11y.diff` below was never applied and no longer applies to the tip (the component migration and scene
+groups moved every file it touched). Its contents landed, re-cut, as commits `f2b16d0` (names, status
+announcements) and `707fc32` (contrast) on `a11y/pass`; treat `a11y.diff` as superseded. The rows it left
+open are closed in the same branch (`6703854` reorder keys + Ctrl+L, `dd8a378` text scaling, `74a23a5` focus,
+`d890e87` timer gating); the status of every row of `docs/A11Y-GAPS.md` is at the end of that file.
+
+## `main-qml.patch` - the `Main.qml` hunks (not applied; `Main.qml` is another lane's file)
+
+`git apply --ignore-whitespace docs/wip/a11y/main-qml.patch` (checked against 690c01d). What it changes:
+
+1. **Window floor** (`windowGeometry()`, `windowBox`): the default size and the floor are computed from the work
+   area and the Windows text size and are held 16 px inside the work area. 911x512 (1366x768 at 150 %) gives
+   895x496 instead of the old 520 px height; every screen that fit the old numbers gets the same numbers
+   (1920x1040 -> 1440x860, floor 1100x700). Case 347's restore uses the same box.
+2. **fps timer**: runs for verify/bench runs, or while an engine is up and the window is active; stops and
+   zeroes the readout otherwise.
+3. **`id: statusBar`** on the StatusBar instance (the new cases measure it).
+4. **Cases 416-437** (22): scene and source Ctrl+Up/Down/Ctrl+L through `a11yProbe.sendKey`, pad-grid roving focus
+   and one-Tab-stop, the text-size ramp at 100/125/150/200 % with the window geometry and the status bar, and the
+   new contrast tokens in all three themes (pad ink 108 pairs, edges, chat text >= 14.5:1).
+5. **The run's single exit** (`finishVerify("end")`) moves from case 415 to 437. If a lane has appended cases after
+   415 since, re-point it to the last one.
+
+For text scaling beyond these cases: `FERROUS_TEXT_SCALE=150 ferrous_qt.exe --verify-sizes` (and 125, 200) runs
+the size gate at that Windows text size.
+
+---
+
 # a11y lane — contrast, names and status announcements
 
 Cheap, high-value rows from `docs/A11Y-GAPS.md` §1 and §3, fixed as a unified diff

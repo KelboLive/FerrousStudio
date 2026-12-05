@@ -36,6 +36,26 @@ QtObject {
     readonly property string displayFont: "Segoe UI Semibold"
     readonly property string monoFont: "Cascadia Mono"
 
+    // ------------------------------------------------------- text scale
+    // Windows "Text size" (Settings > Accessibility > Text size, 100..225 %) as a factor.
+    // main.cpp's textScaleBridge reads HKCU\Software\Microsoft\Accessibility\TextScaleFactor
+    // and re-reads it when Windows broadcasts a settings change, so the shell follows the slider
+    // without a restart. It scales *text and the metrics that hold text* (the type ramp, icon
+    // boxes, row/control/rail heights) and nothing else: spacing, borders, radii and the focus
+    // ring stay put, and display scaling (125/150 % monitors) is still Qt's PassThrough
+    // rounding, so a monitor's scale and the text-size slider never multiply into each other.
+    // At 100 % every token below equals the integer it replaced. `textScaleOverride` > 0
+    // replaces the OS value (the verify harness sets 1.25 / 1.5 / 2.0).
+    property real textScaleOverride: 0
+    readonly property real textScale: Math.max(1, Math.min(2.25,
+        textScaleOverride > 0 ? textScaleOverride
+                              : (typeof textScaleBridge !== "undefined"
+                                 ? textScaleBridge.percent / 100 : 1)))
+    // The one rounding rule: integer pixels only (Qt 6.8.3 drops a fractional pixelSize).
+    function scaled(px) {
+        return Math.round(px * textScale)
+    }
+
     // ------------------------------------------------------------ type ramp
     // One integer ramp for the whole shell (docs/UI-REFRESH.md §3.2). Integer
     // pixel sizes only: Qt 6.8.3 silently drops a fractional pixelSize.
@@ -46,14 +66,14 @@ QtObject {
     //  13  title  panel/tab title, toolbar product name
     //  16  heading dialog title only
     //  22  display one hero number per screen
-    readonly property int fontMicro: 9
-    readonly property int fontMeta: 10
-    readonly property int fontTable: 11
-    readonly property int fontBody: 12
-    readonly property int fontTitle: 13
-    readonly property int fontHeading: 16
-    readonly property int fontDisplay: 22
-    readonly property int fontMono: 11
+    readonly property int fontMicro: scaled(9)
+    readonly property int fontMeta: scaled(10)
+    readonly property int fontTable: scaled(11)
+    readonly property int fontBody: scaled(12)
+    readonly property int fontTitle: scaled(13)
+    readonly property int fontHeading: scaled(16)
+    readonly property int fontDisplay: scaled(22)
+    readonly property int fontMono: scaled(11)
 
     // ------------------------------------------------------------ spacing
     // The only layout spacing values. 1 px rules/borders, the 2 px focus ring
@@ -67,20 +87,20 @@ QtObject {
     readonly property int space7: 32
 
     // ------------------------------------------------------------ density
-    readonly property int rowDock: 30
-    readonly property int rowTable: 22
-    readonly property int rowForm: 36
-    readonly property int rowFormSlider: 44
-    readonly property int railHeight: 28
-    readonly property int controlSm: 24
-    readonly property int controlMd: 28
-    readonly property int controlLg: 32
+    readonly property int rowDock: scaled(30)
+    readonly property int rowTable: scaled(22)
+    readonly property int rowForm: scaled(36)
+    readonly property int rowFormSlider: scaled(44)
+    readonly property int railHeight: scaled(28)
+    readonly property int controlSm: scaled(24)
+    readonly property int controlMd: scaled(28)
+    readonly property int controlLg: scaled(32)
 
     // ------------------------------------------------------------ icons
-    readonly property int iconSm: 12
-    readonly property int iconMd: 16
-    readonly property int iconLg: 20
-    readonly property int iconXl: 24
+    readonly property int iconSm: scaled(12)
+    readonly property int iconMd: scaled(16)
+    readonly property int iconLg: scaled(20)
+    readonly property int iconXl: scaled(24)
     // Segoe MDL2 Assets ships with Windows 10/11; no bundled icon font.
     readonly property string iconFont: "Segoe MDL2 Assets"
 
@@ -234,6 +254,33 @@ QtObject {
         return l > 150 ? "#000000" : "#ffffff"
     }
 
+    // `inkOn`'s choice, kept wherever it already clears AA and swapped to the
+    // other ink where it does not. That is right for the fixed palette, but a
+    // fill the user picked (a Soundboard pad colour) can sit either side of
+    // inkOn's 150 luma line: a 25 %-lightened teal/amber/green pad stayed white
+    // at 2.97-3.59:1. A failing primary always swaps to a contrast above
+    // 4.58:1, because the two curves cross at relative luminance 0.179 — a
+    // white ink that fails means the fill is lighter than that cross-over.
+    function legibleInk(bg) {
+        const dark = Qt.rgba(0, 0, 0, 1)
+        const light = Qt.rgba(1, 1, 1, 1)
+        const preferDark = inkOn(bg) === "#000000"
+        const primary = preferDark ? dark : light
+        if (contrastRatio(primary, bg) >= 4.5)
+            return primary
+        return preferDark ? light : dark
+    }
+
+    // Secondary text on `bg`: the ink at 64 % while that still clears AA, full
+    // ink where it does not. A 9 px second line at 64 % measured 2.88-4.24:1 on
+    // every pad colour (docs/A11Y-GAPS.md §3), because 64 % ink over its own
+    // fill lands close to the fill's luminance.
+    function subInkOn(ink, bg) {
+        const faded = Qt.rgba(ink.r, ink.g, ink.b, 0.64)
+        return contrastRatio(composite(faded, bg), bg) >= 4.5
+                ? faded : Qt.rgba(ink.r, ink.g, ink.b, 1)
+    }
+
     // ------------------------------------------------------- contrast helpers
     // WCAG 2.1 relative luminance / contrast ratio. Used by the --verify a11y
     // cases to check the palette rather than trusting the audit's numbers.
@@ -332,11 +379,35 @@ QtObject {
     readonly property color pressedSurface: lerp(surface, Qt.rgba(1, 1, 1, 1), 0.14)
     readonly property color hoverBorder: lerpPremul(lineSoft, Qt.rgba(1, 1, 1, 1), 0.14)
 
+    // Resting input boundary (WCAG 1.4.11, 3:1). `border` is a hairline that
+    // separates surfaces, not the edge that identifies a control: on the panel
+    // it is 1.31:1 (Graphite), 1.38 Glass, 1.35 Broadcast, and the field fill
+    // itself is only 1.11:1 from the panel, so a resting text field read as a
+    // blank patch of panel (docs/A11Y-GAPS.md §3). 68 % along the existing
+    // border -> faint ramp is the first step that clears 3:1 against both the
+    // fill and the panel (3.03 / 3.58 / 3.21 on the fill, 3.37 / 3.89 / 3.55 on
+    // the panel) without reading as a second, louder outline. Hover steps one
+    // notch further, so a hovered field is never dimmer than a resting one
+    // (4.27 / 5.02 / 4.49).
+    readonly property color fieldEdge: lerp(border, faint, 0.68)
+    readonly property color fieldEdgeHover: lerp(fieldEdge, muted, 0.5)
+
     // Selection fill: theme.rs `accent().linear_multiply(0.35)`, i.e. the
     // palette accent at 35 % alpha over the panel.
     readonly property color selectionFill: Qt.rgba(accent.r, accent.g, accent.b, 0.35)
     readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, 0.20)
     readonly property color accentDim: Qt.rgba(accent.r, accent.g, accent.b, 0.42)
+
+    // Selection edge (WCAG 1.4.11, 3:1). `accentDim` (42 %) measures 2.32
+    // Graphite / 2.23 Glass / 1.80 Broadcast against the panel, so a selected
+    // button's state rested on its DemiBold label alone. 75 % of the same
+    // accent keeps the hue the selected fill already has (accentSoft) and
+    // clears 3:1 on the panel and on a surface in all three shells: 4.76 /
+    // 4.41 / 3.36 on panel, 4.44 / 4.00 / 3.12 on surface. It stays the accent
+    // hue on purpose: selection already reads as accent (the fill), so this is
+    // only a stronger edge, not a second meaning (unlike the focus ring, which
+    // docs/wip/focus/Decision.md keeps off Broadcast's tally red).
+    readonly property color selectedEdge: Qt.rgba(accent.r, accent.g, accent.b, 0.75)
 
     // Convenience track colour (mirrors the old ui-qt Theme.qml); not a
     // theme.rs token.
@@ -352,7 +423,7 @@ QtObject {
     readonly property real radiusPanel: active.radius
     readonly property real radiusControl: active.radiusSm
     readonly property real radiusBadge: active.radiusXs
-    readonly property real tabHeight: active.tabHeight
+    readonly property real tabHeight: Math.round(active.tabHeight * textScale)
     // pad/gap stay as aliases for one release (docs/UI-REFRESH.md §3.1): they
     // now resolve to the spacing scale, not to per-theme values.
     readonly property real pad: space4

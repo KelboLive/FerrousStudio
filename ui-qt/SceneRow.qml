@@ -140,8 +140,8 @@ Item {
         // tally; the word stays legible (11.25/11.33/14.80).
         Rectangle {
             visible: row.live
-            implicitWidth: 34
-            implicitHeight: 16
+            implicitWidth: Theme.scaled(34)
+            implicitHeight: Theme.scaled(16)
             radius: Theme.pill(height)
             color: Qt.rgba(Theme.live.r, Theme.live.g, Theme.live.b, 0.18)
 

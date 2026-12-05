@@ -44,6 +44,12 @@ Rectangle {
     signal released(string padId)
     signal editRequested(string padId)
     signal contextRequested(string padId, real sceneX, real sceneY)
+    // Arrow/Home/End: ask the grid to move the keyboard to the neighbouring pad (Qt.Key_*).
+    signal navigate(int key)
+
+    // Roving focus (docs/A11Y-GAPS.md §2): the grid is one Tab stop. Only the pad the grid
+    // names is reachable with Tab; the arrow keys move between the rest.
+    property bool tabStop: true
 
     // theme.rs uses linear_multiply(0.55) for a custom pad colour.
     readonly property color baseColor: hasCustomColor ? Qt.rgba(padColor.r * 0.55, padColor.g * 0.55, padColor.b * 0.55, 1) : Theme.surface
@@ -56,8 +62,16 @@ Rectangle {
             return Theme.lerp(baseColor, Qt.rgba(1, 1, 1, 1), 0.10);
         return baseColor;
     }
-    readonly property color ink: Theme.inkOn(fillColor)
-    readonly property color subInk: Qt.rgba(ink.r, ink.g, ink.b, 0.64)
+    // Ink is measured against the fill it is drawn on rather than decided from
+    // a luma threshold alone (docs/A11Y-GAPS.md §3): the 25 % active lightening
+    // kept white ink at 2.97 teal / 3.15 amber / 3.59 green, where black
+    // measures 7.07 / 6.66 / 5.86, so the active pad swaps ink. Fills that
+    // already passed keep the palette's choice. The fill ladder (rest, hover,
+    // pressed, active) is unchanged. The second line keeps its 64 % hierarchy
+    // wherever that still clears AA and goes to full ink where it does not
+    // (9 px at 64 % measured 2.88-4.81).
+    readonly property color ink: Theme.legibleInk(fillColor)
+    readonly property color subInk: Theme.subInkOn(ink, fillColor)
 
     property bool pressedFlash: false
 
@@ -97,7 +111,7 @@ Rectangle {
     border.color: active ? Theme.ok : (selected || activeFocus ? Theme.text : Theme.hoverBorder)
     scale: (pointer.pressed || (momentary && held)) ? 0.975 : 1.0
     opacity: enabled ? 1.0 : 0.45
-    activeFocusOnTab: true
+    activeFocusOnTab: root.tabStop
 
     Behavior on color {
         ColorAnimation {
@@ -162,7 +176,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.right: parent.right
         anchors.margins: 4
-        height: 14
+        height: Theme.scaled(14)
         width: hotkeyText.implicitWidth + 8
         radius: 3
         color: Qt.rgba(0, 0, 0, 0.28)
@@ -186,8 +200,8 @@ Rectangle {
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.margins: 4
-        height: 14
-        width: 16
+        height: Theme.scaled(14)
+        width: Theme.scaled(16)
         radius: 3
         color: Qt.rgba(0, 0, 0, 0.28)
 
@@ -284,6 +298,11 @@ Rectangle {
     Keys.onPressed: function (event) {
         if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
             root.beginPress();
+            event.accepted = true;
+        } else if (event.key === Qt.Key_Left || event.key === Qt.Key_Right
+                   || event.key === Qt.Key_Up || event.key === Qt.Key_Down
+                   || event.key === Qt.Key_Home || event.key === Qt.Key_End) {
+            root.navigate(event.key);
             event.accepted = true;
         }
     }

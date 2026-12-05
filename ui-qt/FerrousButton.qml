@@ -146,7 +146,7 @@ Button {
             if (control.accent || control.danger)
                 return "transparent";
             if (control.selected || control.checked)
-                return Theme.accentDim;
+                return Theme.selectedEdge;
             if (hover.hovered || control.down)
                 return Theme.hoverBorder;
             return Theme.border;

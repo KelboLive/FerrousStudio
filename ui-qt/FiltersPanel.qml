@@ -253,7 +253,7 @@ Rectangle {
                             text: modelData.header ? modelData.label.toUpperCase()
                                                    : modelData.label
                             enabled: !modelData.header
-                            font.pixelSize: modelData.header ? 9 : 11
+                            font.pixelSize: Theme.scaled(modelData.header ? 9 : 11)
                             font.bold: modelData.header
                             font.family: Theme.uiFont
                             onTriggered: {

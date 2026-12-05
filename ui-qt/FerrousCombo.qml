@@ -98,11 +98,12 @@ ComboBox {
         radius: Theme.radiusSm
         border.width: (control.visualFocus || control.invalid) ? Theme.focusWidth
                                                                : Theme.borderWidth
-        border.color: control.invalid ? Theme.live
+        // Same edge as FerrousField (3:1 boundary); invalid is amber, not on-air red.
+        border.color: control.invalid ? Theme.warn
                                        : control.visualFocus ? Theme.accent
                                                              : (hover.hovered || control.down)
-                                                               ? Theme.hoverBorder
-                                                               : Theme.border
+                                                               ? Theme.fieldEdgeHover
+                                                               : Theme.fieldEdge
         Behavior on color { ColorAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic } }
         Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
     }

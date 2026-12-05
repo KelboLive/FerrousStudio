@@ -152,7 +152,7 @@ ColumnLayout {
                 text: "address"
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 8
+                font.pixelSize: Theme.scaled(8)
             }
 
             ToolTip.visible: addressHover.hovered
@@ -294,7 +294,7 @@ ColumnLayout {
             text: root.field.url === true ? "a file or a stream URL" : "a file"
             color: Theme.faint
             font.family: Theme.monoFont
-            font.pixelSize: 8
+            font.pixelSize: Theme.scaled(8)
             elide: Text.ElideRight
         }
     }
@@ -428,7 +428,7 @@ ColumnLayout {
             }
         }
 
-        Text { text: "×"; color: Theme.faint; font.pixelSize: 10 }
+        Text { text: "×"; color: Theme.faint; font.pixelSize: Theme.scaled(10) }
 
         FerrousField {
             Layout.preferredWidth: 64
@@ -483,7 +483,7 @@ ColumnLayout {
             }
         }
 
-        Text { text: "px"; color: Theme.faint; font.family: Theme.monoFont; font.pixelSize: 9 }
+        Text { text: "px"; color: Theme.faint; font.family: Theme.monoFont; font.pixelSize: Theme.scaled(9) }
         Item { Layout.fillWidth: true }
     }
 

@@ -18,6 +18,7 @@
 #include "sharedpreviewcontroller.h"
 #include "soundboardstore.h"
 #include "statsbridge.h"
+#include "textscalebridge.h"
 #include "tiktokbridge.h"
 #include "verticalbridge.h"
 #include "verticalpreviewcontroller.h"
@@ -205,12 +206,22 @@ int main(int argc, char *argv[])
     QGuiApplication::setPalette(appPalette);
 
     const QString uiFont = resolveUiFont();
-    QFont appFont(uiFont);
-    // 12 px matches Theme.fontBody (the ramp is integer pixels only; a
-    // fractional point size is legal here but inconsistent with every QML
-    // declaration). This is what KDDW's tab bar and title bar inherit.
-    appFont.setPixelSize(12);
-    QGuiApplication::setFont(appFont);
+    // Windows "Text size" (100..225 %). The same integer rule as Theme.scaled():
+    // round(12 * percent / 100), so 100 % is the 12 px it always was.
+    TextScaleBridge textScale;
+    app.installNativeEventFilter(&textScale);
+    const auto applyAppFont = [&textScale, &uiFont]() {
+        QFont appFont(uiFont);
+        // 12 px matches Theme.fontBody at 100 % (the ramp is integer pixels
+        // only; a fractional point size is legal here but inconsistent with
+        // every QML declaration). This is what KDDW's tab bar and title bar
+        // inherit, so it follows the text-size slider too.
+        appFont.setPixelSize(qRound(12.0 * textScale.percent() / 100.0));
+        QGuiApplication::setFont(appFont);
+    };
+    applyAppFont();
+    QObject::connect(&textScale, &TextScaleBridge::percentChanged, &app, applyAppFont);
+    qInfo() << "text size:" << textScale.percent() << "%";
 
     qInfo().noquote() << "font:" << uiFont << "| mono:" << monoFamily();
     qInfo() << "RHI: Direct3D11";
@@ -726,6 +737,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("verticalPreview"), &verticalPreview);
     qml.rootContext()->setContextProperty(QStringLiteral("dockLayout"), &dockLayout);
     qml.rootContext()->setContextProperty(QStringLiteral("a11yProbe"), &probe);
+    qml.rootContext()->setContextProperty(QStringLiteral("textScaleBridge"), &textScale);
     qml.rootContext()->setContextProperty(QStringLiteral("browserBridge"), &browser);
     qml.rootContext()->setContextProperty(QStringLiteral("soundboardStore"), &soundboard);
     qml.rootContext()->setContextProperty(QStringLiteral("tiktokBridge"), &tiktok);

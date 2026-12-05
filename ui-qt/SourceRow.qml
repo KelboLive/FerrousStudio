@@ -145,6 +145,15 @@ Item {
                 anchors.fill: parent
                 enabled: row.isGroup
                 cursorShape: Qt.PointingHandCursor
+                // The click target carries the name, not the glyph Text above
+                // (a decorative character a screen reader would read as a
+                // symbol). docs/A11Y-GAPS.md §1.
+                Accessible.role: Accessible.Button
+                Accessible.name: row.collapsed ? qsTr("Expand %1").arg(row.label)
+                                               : qsTr("Collapse %1").arg(row.label)
+                // Every non-group row keeps an empty slot of this width, so the
+                // disabled target is not a control the reader should see.
+                Accessible.ignored: !row.isGroup
                 onClicked: row.collapseToggled()
             }
         }
@@ -160,6 +169,9 @@ Item {
                 anchors.centerIn: parent
                 width: 14
                 height: 14
+                // The glyph is drawn in a 14-unit box; follow the text-size slider by scaling it
+                // about its centre (identity at 100 %), stroke included.
+                scale: Theme.scaled(14) / 14
                 ShapePath {
                     fillColor: "transparent"
                     strokeColor: row.locked ? Theme.accent : (lockHover.hovered ? Theme.muted : Theme.faint)
@@ -175,6 +187,7 @@ Item {
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
+                Accessible.role: Accessible.Button
                 Accessible.name: row.locked ? qsTr("Unlock %1").arg(row.label)
                                             : qsTr("Lock %1").arg(row.label)
                 onClicked: row.lockToggled()
@@ -192,13 +205,16 @@ Item {
                 color: row.sourceVisible ? (row.dimmed ? Theme.faint : Theme.muted) : Theme.faint
                 font.family: Theme.iconFont
                 font.pixelSize: Theme.iconMd
-                Accessible.name: row.sourceVisible ? qsTr("Hide %1").arg(row.label)
-                                                   : qsTr("Show %1").arg(row.label)
+                // Decorative: the name lives on the click target below.
+                Accessible.ignored: true
             }
 
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
+                Accessible.role: Accessible.Button
+                Accessible.name: row.sourceVisible ? qsTr("Hide %1").arg(row.label)
+                                                   : qsTr("Show %1").arg(row.label)
                 onClicked: row.visibilityToggled()
             }
         }
@@ -261,7 +277,7 @@ Item {
             elide: Text.ElideRight
             color: (row.sourceVisible && !row.dimmed)
                    ? ((row.selected || hover.hovered) ? Theme.text : Theme.muted)
-                   : Theme.faint
+                   : ((row.selected || hover.hovered) ? Theme.muted : Theme.faint)
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontBody
             font.weight: row.selected ? Font.DemiBold : Font.Normal
@@ -272,7 +288,7 @@ Item {
         Rectangle {
             visible: row.kindLabel !== "" && row.kindLabel !== row.label
             implicitWidth: kindText.implicitWidth + Theme.space3
-            implicitHeight: 18
+            implicitHeight: Theme.scaled(18)
             radius: Theme.radiusBadge
             color: Theme.surface
             border.width: Theme.borderWidth
@@ -295,7 +311,7 @@ Item {
         Rectangle {
             visible: row.stateText !== ""
             implicitWidth: stateLabel.implicitWidth + 8
-            height: 16
+            height: Theme.scaled(16)
             radius: Theme.radiusSm
             color: Theme.surface
             border.width: 1
@@ -321,7 +337,8 @@ Item {
         Text {
             visible: row.isGroup
             text: row.childCount
-            color: Theme.faint
+            // faint on the hover/selected fill is 3.64:1 (9 px text); muted is 4.62:1.
+            color: (row.selected || hover.hovered) ? Theme.muted : Theme.faint
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMicro
             horizontalAlignment: Text.AlignRight
@@ -335,7 +352,8 @@ Item {
             font.family: Theme.iconFont
             font.pixelSize: Theme.iconSm
             color: Theme.faint
-            Accessible.name: qsTr("locked")
+            // Decorative: the row's own description already ends ", locked".
+            Accessible.ignored: true
         }
     }
 

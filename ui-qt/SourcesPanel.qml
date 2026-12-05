@@ -129,8 +129,77 @@ Rectangle {
                ? root.rows[root.selectedIndex] : null
     }
 
+    // Keyboard reorder (docs/A11Y-GAPS.md, the drag-only blocker). Ctrl+Up/Down moves the
+    // selected row past its neighbouring *sibling* (same parent, so inside a group it stays in the
+    // group and at top level it hops over a whole collapsed group), through the same
+    // moveSource(id, engine index of the sibling) a drop onto that row commits. A locked source does
+    // not move (as with the drag grip); the refusal is spoken and shown inline like an engine one.
+    function moveSelectedBy(delta) {
+        const row = root.selectedRow()
+        if (row === null)
+            return false
+        const id = Number(row.id)
+        let to = -1
+        for (let i = root.selectedIndex + delta; i >= 0 && i < root.rows.length; i += delta) {
+            if (Number(root.rows[i].parent) === Number(row.parent)) {
+                to = i
+                break
+            }
+        }
+        let message = ""
+        let ok = false
+        if (row.locked === true) {
+            message = qsTr("%1 is locked; unlock it to move it").arg(row.name)
+        } else if (to < 0) {
+            message = delta < 0 ? qsTr("%1 is already first").arg(row.name)
+                                : qsTr("%1 is already last").arg(row.name)
+        } else {
+            root.actionError = ""
+            ok = engineBridge.moveSource(id, root.engineIndexOf(Number(root.rows[to].id)))
+            if (!ok)
+                message = engineBridge.lastError
+        }
+        const at = root.indexOfId(id)
+        if (at >= 0) {
+            root.selectedIndex = at
+            sources.currentIndex = at
+        }
+        if (ok) {
+            root.actionError = ""
+            Accessible.announce(qsTr("%1 moved to position %2 of %3")
+                                    .arg(row.name).arg(root.selectedIndex + 1).arg(root.rows.length),
+                                Accessible.Polite)
+        } else {
+            root.actionError = message
+            Accessible.announce(message, Accessible.Polite)
+        }
+        return ok
+    }
+
+    // Ctrl+L: lock or unlock the current source from the keyboard (the lock toggle was mouse-only).
+    function toggleSelectedLock() {
+        const row = root.selectedRow()
+        if (row === null || row.isGroup === true)
+            return false
+        const nowLocked = row.locked !== true
+        const ok = engineBridge.setSourceLocked(Number(row.id), nowLocked)
+        if (ok)
+            Accessible.announce(nowLocked ? qsTr("%1 locked").arg(row.name)
+                                          : qsTr("%1 unlocked").arg(row.name),
+                                Accessible.Polite)
+        return ok
+    }
+
     function handleListKey(event) {
-        if (event.key === Qt.Key_Down) {
+        const ctrlOnly = (event.modifiers & Qt.ControlModifier) !== 0
+                && (event.modifiers & (Qt.AltModifier | Qt.ShiftModifier)) === 0
+        if (ctrlOnly && (event.key === Qt.Key_Down || event.key === Qt.Key_Up)) {
+            root.moveSelectedBy(event.key === Qt.Key_Down ? 1 : -1)
+            event.accepted = true
+        } else if (ctrlOnly && event.key === Qt.Key_L) {
+            root.toggleSelectedLock()
+            event.accepted = true
+        } else if (event.key === Qt.Key_Down) {
             root.moveSelection(1)
             event.accepted = true
         } else if (event.key === Qt.Key_Up) {
@@ -384,12 +453,26 @@ Rectangle {
         return String(state.state)
     }
 
-    // One poll for every row's size/error. Visible only: an idle dock does no work.
+    // One poll for every row's size/error. It runs only while someone can see the rows: the dock
+    // is visible, the app is the active window (a minimised or backgrounded shell polled at 1 Hz
+    // for nobody, docs/A11Y-GAPS.md §5) and there is at least one row. Coming back to the app
+    // refreshes once at once, so the first thing seen is current. The verify run keeps polling
+    // whether or not its window has focus (case 299 waits on this poll).
     Timer {
         interval: 1000
         repeat: true
-        running: root.visible && engineBridge.ready
+        running: root.visible && engineBridge.ready && root.rows.length > 0
+                 && (Qt.application.state === Qt.ApplicationActive || verifyMode)
         onTriggered: engineBridge.refreshSourceStates()
+    }
+
+    Connections {
+        target: Qt.application
+        function onStateChanged() {
+            if (Qt.application.state === Qt.ApplicationActive && root.visible
+                    && engineBridge.ready && root.rows.length > 0)
+                engineBridge.refreshSourceStates()
+        }
     }
 
     function removeSelected() {
@@ -699,6 +782,26 @@ Rectangle {
                 onClicked: {
                     rowMenu.close()
                     root.newEmptyGroup()
+                }
+            }
+            FerrousButton {
+                Layout.fillWidth: true
+                text: qsTr("Move up")
+                compact: true
+                enabled: rowMenu.current !== null && root.selectedIndex > 0
+                onClicked: {
+                    rowMenu.close()
+                    root.moveSelectedBy(-1)
+                }
+            }
+            FerrousButton {
+                Layout.fillWidth: true
+                text: qsTr("Move down")
+                compact: true
+                enabled: rowMenu.current !== null && root.selectedIndex < root.rows.length - 1
+                onClicked: {
+                    rowMenu.close()
+                    root.moveSelectedBy(1)
                 }
             }
             FerrousButton {

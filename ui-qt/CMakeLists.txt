@@ -51,6 +51,7 @@ qt_add_executable(ferrous_qt
     main.cpp
     a11yprobe.h
     a11yprobe.cpp
+    textscalebridge.h
     enginebridge.h
     enginebridge.cpp
     profilestore.h

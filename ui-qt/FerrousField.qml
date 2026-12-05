@@ -82,10 +82,13 @@ TextField {
         radius: Theme.radiusSm
         border.width: (control.keyboardFocus || control.invalid) ? Theme.focusWidth
                                                                  : Theme.borderWidth
-        border.color: control.invalid ? Theme.live
+        // Invalid is amber (Theme.warn), never the on-air red. The resting and
+        // hover edges clear the 3:1 non-text bar (WCAG 1.4.11): the plain
+        // `border` was 1.31:1 on the panel.
+        border.color: control.invalid ? Theme.warn
                                        : control.keyboardFocus ? Theme.accent
-                                                               : hover.hovered ? Theme.hoverBorder
-                                                                               : Theme.border
+                                                               : hover.hovered ? Theme.fieldEdgeHover
+                                                                               : Theme.fieldEdge
         Behavior on color { ColorAnimation { duration: Theme.animMs } }
         Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
     }
