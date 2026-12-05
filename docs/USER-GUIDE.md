@@ -112,8 +112,12 @@ this Qt profile** before Import. A failed settings apply or a refused collection
 reason and records nothing. **Skip for now** is remembered, so the dialog is not offered again at
 launch; it is not permanent, because Settings reopens the same dialog.
 
-The dock layout finding is real data from the classic profile, but it is not applied: use
-**LAYOUT** in the toolbar to reproduce it by hand.
+The dock layout is **applied** after the settings and scene collection land: the dialog says what was
+applied and what could not be carried. Not carried: tab order, collapsed groups and side bars, exact
+split shares (applied as initial sizes), Simple mode, focus and tab-strip scroll, and classic custom
+docks. Floating windows are clamped to the screen. Qt-only docks (VST3, Filters, Multiview, Ferrous
+Link, Browser, and Vertical when absent) stay closed - reopen them from **View**. A refused plan
+leaves the workspace exactly as it was, and re-running the import from Settings is safe.
 
 The only files the two shells share are the preset stores in `%APPDATA%\Ferrous Studio`:
 `settings-presets.json` and `filter-presets.json`. A preset saved in one shell appears in the
