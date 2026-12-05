@@ -113,6 +113,8 @@ param(
     [string]$HidePanel = "",
     # Evidence: record this collection instead of the shell's default (schema: collections/Default.json).
     [string]$CollectionFile = "",
+    # Evidence: B-frames for the seeded NVENC settings (-1 keeps the engine default, 2).
+    [int]$BFrames = -1,
     [switch]$Keep,
 
     # Overwrite an existing -Output file.
