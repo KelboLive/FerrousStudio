@@ -358,7 +358,7 @@ Item {
                     text: root.nativeWidth + " × " + root.nativeHeight
                     color: Theme.faint
                     font.family: Theme.monoFont
-                    font.pixelSize: 8
+                    font.pixelSize: Theme.scaled(8)
                 }
             }
         }
@@ -620,7 +620,7 @@ Item {
             text: root.statusText !== "" ? root.statusText : engineBridge.collectionStatus
             color: Theme.faint
             font.family: Theme.monoFont
-            font.pixelSize: 8
+            font.pixelSize: Theme.scaled(8)
             elide: Text.ElideRight
         }
     }

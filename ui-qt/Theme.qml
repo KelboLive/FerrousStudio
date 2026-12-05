@@ -36,6 +36,26 @@ QtObject {
     readonly property string displayFont: "Segoe UI Semibold"
     readonly property string monoFont: "Cascadia Mono"
 
+    // ------------------------------------------------------- text scale
+    // Windows "Text size" (Settings > Accessibility > Text size, 100..225 %) as a factor.
+    // main.cpp's textScaleBridge reads HKCU\Software\Microsoft\Accessibility\TextScaleFactor
+    // and re-reads it when Windows broadcasts a settings change, so the shell follows the slider
+    // without a restart. It scales *text and the metrics that hold text* (the type ramp, icon
+    // boxes, row/control/rail heights) and nothing else: spacing, borders, radii and the focus
+    // ring stay put, and display scaling (125/150 % monitors) is still Qt's PassThrough
+    // rounding, so a monitor's scale and the text-size slider never multiply into each other.
+    // At 100 % every token below equals the integer it replaced. `textScaleOverride` > 0
+    // replaces the OS value (the verify harness sets 1.25 / 1.5 / 2.0).
+    property real textScaleOverride: 0
+    readonly property real textScale: Math.max(1, Math.min(2.25,
+        textScaleOverride > 0 ? textScaleOverride
+                              : (typeof textScaleBridge !== "undefined"
+                                 ? textScaleBridge.percent / 100 : 1)))
+    // The one rounding rule: integer pixels only (Qt 6.8.3 drops a fractional pixelSize).
+    function scaled(px) {
+        return Math.round(px * textScale)
+    }
+
     // ------------------------------------------------------------ type ramp
     // One integer ramp for the whole shell (docs/UI-REFRESH.md §3.2). Integer
     // pixel sizes only: Qt 6.8.3 silently drops a fractional pixelSize.
@@ -46,14 +66,14 @@ QtObject {
     //  13  title  panel/tab title, toolbar product name
     //  16  heading dialog title only
     //  22  display one hero number per screen
-    readonly property int fontMicro: 9
-    readonly property int fontMeta: 10
-    readonly property int fontTable: 11
-    readonly property int fontBody: 12
-    readonly property int fontTitle: 13
-    readonly property int fontHeading: 16
-    readonly property int fontDisplay: 22
-    readonly property int fontMono: 11
+    readonly property int fontMicro: scaled(9)
+    readonly property int fontMeta: scaled(10)
+    readonly property int fontTable: scaled(11)
+    readonly property int fontBody: scaled(12)
+    readonly property int fontTitle: scaled(13)
+    readonly property int fontHeading: scaled(16)
+    readonly property int fontDisplay: scaled(22)
+    readonly property int fontMono: scaled(11)
 
     // ------------------------------------------------------------ spacing
     // The only layout spacing values. 1 px rules/borders, the 2 px focus ring
@@ -67,20 +87,20 @@ QtObject {
     readonly property int space7: 32
 
     // ------------------------------------------------------------ density
-    readonly property int rowDock: 30
-    readonly property int rowTable: 22
-    readonly property int rowForm: 36
-    readonly property int rowFormSlider: 44
-    readonly property int railHeight: 28
-    readonly property int controlSm: 24
-    readonly property int controlMd: 28
-    readonly property int controlLg: 32
+    readonly property int rowDock: scaled(30)
+    readonly property int rowTable: scaled(22)
+    readonly property int rowForm: scaled(36)
+    readonly property int rowFormSlider: scaled(44)
+    readonly property int railHeight: scaled(28)
+    readonly property int controlSm: scaled(24)
+    readonly property int controlMd: scaled(28)
+    readonly property int controlLg: scaled(32)
 
     // ------------------------------------------------------------ icons
-    readonly property int iconSm: 12
-    readonly property int iconMd: 16
-    readonly property int iconLg: 20
-    readonly property int iconXl: 24
+    readonly property int iconSm: scaled(12)
+    readonly property int iconMd: scaled(16)
+    readonly property int iconLg: scaled(20)
+    readonly property int iconXl: scaled(24)
     // Segoe MDL2 Assets ships with Windows 10/11; no bundled icon font.
     readonly property string iconFont: "Segoe MDL2 Assets"
 
@@ -403,7 +423,7 @@ QtObject {
     readonly property real radiusPanel: active.radius
     readonly property real radiusControl: active.radiusSm
     readonly property real radiusBadge: active.radiusXs
-    readonly property real tabHeight: active.tabHeight
+    readonly property real tabHeight: Math.round(active.tabHeight * textScale)
     // pad/gap stay as aliases for one release (docs/UI-REFRESH.md §3.1): they
     // now resolve to the spacing scale, not to per-theme values.
     readonly property real pad: space4

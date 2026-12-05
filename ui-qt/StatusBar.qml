@@ -64,7 +64,7 @@ Rectangle {
     // is a change (engine coming up, or a failure).
     Component.onCompleted: root.lastAnnounced = root.statusLine
 
-    implicitHeight: 26
+    implicitHeight: Theme.scaled(26)
     color: Theme.chrome
 
     Rectangle {
@@ -205,7 +205,7 @@ Rectangle {
             iconOnly: true
             glyph: "\uE946"
             implicitHeight: Theme.controlSm
-            implicitWidth: 24
+            implicitWidth: Theme.scaled(24)
             Accessible.name: qsTr("Diagnostics")
             ToolTip.visible: diagnosticsHover.hovered
             ToolTip.text: root.diagnostics ? qsTr("Hide diagnostics")

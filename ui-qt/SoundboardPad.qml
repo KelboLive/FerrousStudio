@@ -170,7 +170,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.right: parent.right
         anchors.margins: 4
-        height: 14
+        height: Theme.scaled(14)
         width: hotkeyText.implicitWidth + 8
         radius: 3
         color: Qt.rgba(0, 0, 0, 0.28)
@@ -194,8 +194,8 @@ Rectangle {
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.margins: 4
-        height: 14
-        width: 16
+        height: Theme.scaled(14)
+        width: Theme.scaled(16)
         radius: 3
         color: Qt.rgba(0, 0, 0, 0.28)
 

@@ -88,7 +88,7 @@ Rectangle {
         return button.background.border.width
     }
 
-    implicitHeight: 54
+    implicitHeight: Theme.scaled(54)
     color: Theme.chrome
 
     Rectangle {
@@ -109,7 +109,7 @@ Rectangle {
         property string tooltip: ""
 
         implicitWidth: Math.min(160, chipText.implicitWidth + Theme.space4 + 14)
-        implicitHeight: 24
+        implicitHeight: Theme.scaled(24)
         radius: Theme.pill(height)
         color: Theme.surface
         border.width: Theme.borderWidth
@@ -167,8 +167,8 @@ Rectangle {
         spacing: Theme.space2
 
         Rectangle {
-            width: 28
-            height: 28
+            width: Theme.scaled(28)
+            height: Theme.scaled(28)
             radius: Theme.radiusControl
             color: Theme.accent
 
@@ -196,7 +196,7 @@ Rectangle {
         // missing affordance; the Scenes dock is the control).
         Rectangle {
             implicitWidth: sceneRow.implicitWidth + Theme.space4
-            implicitHeight: 30
+            implicitHeight: Theme.scaled(30)
             radius: Theme.radiusControl
             color: Theme.surface
             border.width: Theme.borderWidth
@@ -282,7 +282,7 @@ Rectangle {
             parent: viewButton
             x: 0
             y: viewButton.height + Theme.space1
-            width: 220
+            width: Theme.scaled(220)
 
             background: Rectangle {
                 color: Theme.popupFill
@@ -420,7 +420,7 @@ Rectangle {
             id: layoutButton
             text: qsTr("Layout")
             compact: true
-            implicitWidth: 96
+            implicitWidth: Theme.scaled(96)
             onClicked: layoutMenu.open()
         }
 
@@ -429,7 +429,7 @@ Rectangle {
             parent: layoutButton
             x: 0
             y: layoutButton.height + Theme.space1
-            width: 190
+            width: Theme.scaled(190)
 
             background: Rectangle {
                 color: Theme.popupFill

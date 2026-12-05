@@ -169,6 +169,9 @@ Item {
                 anchors.centerIn: parent
                 width: 14
                 height: 14
+                // The glyph is drawn in a 14-unit box; follow the text-size slider by scaling it
+                // about its centre (identity at 100 %), stroke included.
+                scale: Theme.scaled(14) / 14
                 ShapePath {
                     fillColor: "transparent"
                     strokeColor: row.locked ? Theme.accent : (lockHover.hovered ? Theme.muted : Theme.faint)
@@ -285,7 +288,7 @@ Item {
         Rectangle {
             visible: row.kindLabel !== "" && row.kindLabel !== row.label
             implicitWidth: kindText.implicitWidth + Theme.space3
-            implicitHeight: 18
+            implicitHeight: Theme.scaled(18)
             radius: Theme.radiusBadge
             color: Theme.surface
             border.width: Theme.borderWidth
@@ -308,7 +311,7 @@ Item {
         Rectangle {
             visible: row.stateText !== ""
             implicitWidth: stateLabel.implicitWidth + 8
-            height: 16
+            height: Theme.scaled(16)
             radius: Theme.radiusSm
             color: Theme.surface
             border.width: 1

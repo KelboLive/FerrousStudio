@@ -223,7 +223,7 @@ ColumnLayout {
             text: "host " + root.hostPid
             color: Theme.faint
             font.family: Theme.monoFont
-            font.pixelSize: 8
+            font.pixelSize: Theme.scaled(8)
         }
 
         FerrousButton {

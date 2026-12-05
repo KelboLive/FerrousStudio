@@ -141,7 +141,7 @@ Rectangle {
         parent: moreButton
         x: 0
         y: moreButton.height + Theme.space1
-        width: 180
+        width: Theme.scaled(180)
 
         background: Rectangle {
             color: Theme.popupFill
