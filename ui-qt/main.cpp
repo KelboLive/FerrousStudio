@@ -53,6 +53,35 @@
 
 #include <objbase.h>
 #include <windows.h>
+#include <psapi.h>
+
+#pragma comment(lib, "psapi.lib")
+
+// Evidence for the commit-exhaustion investigation (docs/wip/leak/): one line at startup and one at
+// shutdown showing this process's private commit next to the *system* commit and kernel pools. A
+// private figure that returns to baseline while the system figure stays high means the charge is not
+// our heap (driver/kernel or a foreign process), which a working-set column cannot show.
+static void logCommit(const char *where)
+{
+    if (!qEnvironmentVariableIsSet("FERROUS_COMMIT_LOG"))
+        return;
+    PROCESS_MEMORY_COUNTERS_EX pmc {};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(),
+                              reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc), sizeof(pmc)))
+        return;
+    PERFORMANCE_INFORMATION pi { sizeof(PERFORMANCE_INFORMATION) };
+    if (!GetPerformanceInfo(&pi, sizeof(pi)))
+        return;
+    const double mb = 1.0 / (1024.0 * 1024.0);
+    qInfo().noquote() << "[commit]" << where
+                      << "private" << (pmc.PrivateUsage * mb)
+                      << "peak" << (pmc.PeakPagefileUsage * mb)
+                      << "ws" << (pmc.WorkingSetSize * mb)
+                      << "| system committed" << (double(pi.CommitTotal) * pi.PageSize * mb)
+                      << "/" << (double(pi.CommitLimit) * pi.PageSize * mb)
+                      << "pagedpool" << (double(pi.KernelPaged) * pi.PageSize * mb)
+                      << "nonpagedpool" << (double(pi.KernelNonpaged) * pi.PageSize * mb);
+}
 
 namespace {
 
@@ -702,6 +731,8 @@ int main(int argc, char *argv[])
                       << "| reduce motion:" << (!animationsEnabled ? "on" : "off");
 
     qml.loadFromModule(QStringLiteral("FerrousShell"), QStringLiteral("Main"));
+
+    logCommit("startup");
     if (qml.rootObjects().isEmpty()) {
         qCritical() << "failed to load FerrousShell/Main";
         return 1;
@@ -1022,6 +1053,8 @@ int main(int argc, char *argv[])
     // The service shutdown/free runs on a worker; the bridge stays alive until
     // after that so a late wake-up cannot touch a freed handle.
     tiktok.shutdown();
+    logCommit("shutdown");
+
     if (comReady)
         CoUninitialize();
     return exitCode;
