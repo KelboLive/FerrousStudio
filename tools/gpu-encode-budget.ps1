@@ -30,12 +30,14 @@ $env:PATH = "D:\Qt\6.8.3\msvc2022_64\bin;$env:PATH"
 
 function Get-RowConfig([string]$name) {
     switch ($name) {
-        "x264" { @{ Encoder = "libx264"; Preset = "veryfast"; Env = @{}; NeedsNvenc = $false } }
-        "nvenc" { @{ Encoder = "h264_nvenc"; Preset = "p4"; Env = @{}; NeedsNvenc = $true } }
-        "nvenc-no-lookahead" { @{ Encoder = "h264_nvenc"; Preset = "p4"; Env = @{ FERROUS_NVENC_LOOKAHEAD = "0" }; NeedsNvenc = $true } }
-        "nvenc-no-vp" { @{ Encoder = "h264_nvenc"; Preset = "p4"; Env = @{ FERROUS_SKIP_VP_BLIT = "1" }; NeedsNvenc = $true } }
-        "nvenc-d1b" { @{ Encoder = "h264_nvenc"; Preset = "p4"; Env = @{ FERROUS_ENCODER_SLOT_SHARED = "1" }; NeedsNvenc = $true } }
-        default { throw "unknown row '$name' (x264, nvenc, nvenc-no-lookahead, nvenc-no-vp, nvenc-d1b)" }
+        "x264" { @{ Encoder = "libx264"; Preset = "veryfast"; Env = @{}; NeedsNvenc = $false; BFrames = -1 } }
+        "nvenc" { @{ Encoder = "h264_nvenc"; Preset = "p4"; Env = @{}; NeedsNvenc = $true; BFrames = -1 } }
+        "nvenc-no-lookahead" { @{ Encoder = "h264_nvenc"; Preset = "p4"; Env = @{ FERROUS_NVENC_LOOKAHEAD = "0" }; NeedsNvenc = $true; BFrames = -1 } }
+        "nvenc-b0" { @{ Encoder = "h264_nvenc"; Preset = "p4"; Env = @{}; NeedsNvenc = $true; BFrames = 0 } }
+        "nvenc-lowgpu" { @{ Encoder = "h264_nvenc"; Preset = "p3"; Env = @{ FERROUS_NVENC_LOOKAHEAD = "0" }; NeedsNvenc = $true; BFrames = 0 } }
+        "nvenc-no-vp" { @{ Encoder = "h264_nvenc"; Preset = "p4"; Env = @{ FERROUS_SKIP_VP_BLIT = "1" }; NeedsNvenc = $true; BFrames = -1 } }
+        "nvenc-d1b" { @{ Encoder = "h264_nvenc"; Preset = "p4"; Env = @{ FERROUS_ENCODER_SLOT_SHARED = "1" }; NeedsNvenc = $true; BFrames = -1 } }
+        default { throw "unknown row '$name' (x264, nvenc, nvenc-no-lookahead, nvenc-b0, nvenc-lowgpu, nvenc-no-vp, nvenc-d1b)" }
     }
 }
 
@@ -67,11 +69,11 @@ foreach ($name in $Rows) {
         $attempt++
         foreach ($k in $cfg.Env.Keys) { Set-Item -Path ("env:" + $k) -Value $cfg.Env[$k] }
         $log = Join-Path $env:TEMP ("gpu-budget-" + $name + "-" + $attempt + ".log")
-        $job = Start-Job -ArgumentList $log, $cfg.Encoder, $cfg.Preset, $Minutes, $repo, $Exe -ScriptBlock {
-            param($l, $enc, $preset, $mins, $r, $exe)
+        $job = Start-Job -ArgumentList $log, $cfg.Encoder, $cfg.Preset, $Minutes, $repo, $Exe, $cfg.BFrames -ScriptBlock {
+            param($l, $enc, $preset, $mins, $r, $exe, $bf)
             Set-Location $r
             pwsh -NoProfile -File tools\soak-av.ps1 -Exe $exe -Shell qt -Minutes $mins -Fps 60 `
-                -Width 1920 -Height 1080 -Encoder $enc -Preset $preset -Quality 20 -HidePanel preview -Keep *> $l
+                -Width 1920 -Height 1080 -Encoder $enc -Preset $preset -Quality 20 -BFrames $bf -HidePanel preview -Keep *> $l
         }
         $pidQt = 0
         $deadline = (Get-Date).AddSeconds(60)
