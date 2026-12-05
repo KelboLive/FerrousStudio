@@ -283,7 +283,8 @@ false, cpu_fallback: false, reason: null` rather than inventing a loss.
 
 The Qt Add Source dialog and the per-source Properties body used to be hand-written and could
 offer only four kinds with no way to choose a monitor, window, camera or process. Four additive
-JSON calls close the ABI half; the shell editor remains:
+JSON calls close the ABI half; the Add Source dialog now consumes them (KNOWN-ISSUES F-10), and the
+per-kind Properties body remains:
 
 ```c
 /* Every display. index is the value DisplayCapture.monitor_index stores; id/device_name are

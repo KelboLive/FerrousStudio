@@ -443,9 +443,8 @@ rewrite them at save.**
   semantics, so an old build reading the file behaves as it always did; after a reorder it is wrong
   in the same way it is wrong today.
 - The FFI's authoritative collection is in memory (`ferrous-ffi/src/engine.rs:632-667`,
-  `:739-761`), and the Qt shell does not persist collections yet (KI-07,
-  `KNOWN-ISSUES.md:55`; `DESIGN-PERSISTENCE.md:143-164`). Therefore this rule works for both shells
-  without waiting for the Qt store.
+  `:739-761`), and the Qt shell now persists collections itself (KNOWN-ISSUES F-09), so this rule
+  works for both shells.
 
 ### 3.4 If the groups `schema_version` lands
 

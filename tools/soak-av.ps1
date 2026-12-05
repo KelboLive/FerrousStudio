@@ -19,18 +19,16 @@
 #   collections/Default.json (deterministic test scene) and starts recording
 #   through the hotkey in that profile.
 #
-#   -Shell qt (the Qt shell): the Qt shell does NOT read profiles, active.json or
-#   a settings document from disk. EngineBridge starts the engine with the
-#   compiled Settings::default() and applies ferrous_engine_settings_json back;
-#   so the recording uses the engine defaults: the default "Scene" with a
-#   Display Capture source, desktop/mic audio, 1920x1080@60, libx264 quality 20,
-#   MKV in the engine's default recording folder (the Videos known folder),
-#   named with the default "%Y-%m-%d %H-%M-%S" pattern. The script therefore
-#   polls that folder for a new .mkv/.mp4 and moves the finished file to
-#   -Output. FERROUS_CONFIG_DIR (preset store) and FERROUS_LOG_DIR (engine log)
-#   are pointed at the temp work folder; the shell's own AppData folder
-#   (%APPDATA%\Ferrous\Ferrous Studio Qt Shell: dock layout, WebView2 profile)
-#   is not touched by the soak.
+#   -Shell qt (the Qt shell): the shell reads its own profile store, so the soak
+#   points FERROUS_QT_PROFILE_DIR at a fresh temp store (empty first run) and
+#   measures the compiled Settings::default() + a --settings seed for the encoder
+#   when one is requested: the default "Scene" with a Display Capture source,
+#   desktop/mic audio, 1920x1080@60, libx264 quality 20, MKV in the engine's
+#   default recording folder (the Videos known folder), named with the default
+#   "%Y-%m-%d %H-%M-%S" pattern. The script polls that folder for a new .mkv/.mp4
+#   and moves the finished file to -Output. FERROUS_CONFIG_DIR (preset store),
+#   FERROUS_LOG_DIR (engine log) and the Qt profile are all inside the temp work
+#   folder; %APPDATA%\Ferrous\Ferrous Studio Qt Shell is not touched by the soak.
 #
 # -Shell auto (default) picks qt when the -Exe is/contains ferrous_qt, otherwise
 # egui. The live profile is never modified: -ConfigDir is only a source that is
@@ -1810,9 +1808,9 @@ try {
         PassThru         = $true
     }
     if ($ShellMode -eq "qt" -and $PSBoundParameters.ContainsKey("Encoder")) {
-        # The Qt shell does not read the profile this script writes, so an encoder chosen here has to
-        # arrive as a settings seed. The shell merges it over the live document and applies it through
-        # the same call the Settings dialog uses.
+        # The Qt profile store is a fresh temp store (below), so an encoder chosen here arrives as a
+        # settings seed. The shell merges it over the live document and applies it through the same
+        # call the Settings dialog uses.
         $encCommon = @{ encoder = $Encoder; preset = $Preset; quality = $Quality }
         if ($BFrames -ge 0) { $encCommon.b_frames = $BFrames }
         $seed = @{
@@ -1849,6 +1847,9 @@ try {
         # platform allows a redirected stderr. The GUI subsystem has no console,
         # so Qt otherwise sends qInfo to OutputDebugString only.
         $appEnv.FERROUS_LOG_DIR = $script:QtLogDir
+        # Fresh Qt profile store: the shell now persists settings/collections, so without this the
+        # soak would read (and potentially write) the operator's real profile.
+        $appEnv.FERROUS_QT_PROFILE_DIR = (Join-Path $WorkDir "qt-profile")
         $appEnv.QT_ASSUME_STDERR_HAS_CONSOLE = "1"
         $startParams.RedirectStandardError = $script:QtStdErr
         $startParams.RedirectStandardOutput = $script:QtStdOut

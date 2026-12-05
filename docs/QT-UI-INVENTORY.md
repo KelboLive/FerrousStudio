@@ -48,7 +48,7 @@ The Qt shell has **16 KDDW dock ids** (`ui-qt/Main.qml:700-918`) and persists th
 | id (schema v10) | Title | Default | State in the tree | Evidence |
 |---|---|---|---|---|
 | `scenes` | Scenes | left split, 250 px | **Engine-backed** list + CRUD; `ScenesPanel` | `c792658`, `e15de1b` |
-| `sources` | Sources | left, below Scenes, 300 px | **Engine-backed** active-scene list, visibility, rename, move; `SourcesPanel`. Add Source offers four kinds only (KI-06) | `c792658`, `e15de1b` |
+| `sources` | Sources | left, below Scenes, 300 px | **Engine-backed** active-scene list, visibility, rename, move, keyboard reorder; `SourcesPanel`. Add Source is catalog-driven (18 kinds with pickers, F-10) | `c792658`, `e15de1b` |
 | `preview` | Preview | centre | **Live**: engine shared D3D12 preview ring in `TextureItem`, local D3D11 gradient for first paint/fallback, native child-HWND swapchain as the diagnostic last resort; `PreviewPanel` | `f49f2c9`, `6280c58` |
 | `controls` | Controls | right split, 340 px | **Engine-backed** record/stream/replay/vcam with the pending-state contract; `ControlsPanel` | `73b229f`, `34c0ad4` |
 | `properties` | Properties | right, below Controls, 300 px | **Engine-backed** selected-source transform/filters; hosts `vst3` and `filters` as tabs; `PropertiesPanel` | `c792658`, `e15de1b`, `9251107` |

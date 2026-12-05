@@ -241,7 +241,8 @@ signals: void studioChanged();
   `false`; the UI shows it as a toast through the bridge's existing error path **(unverified name)**.
 * Persistence: save "studio mode on" in the Qt store (the `configbridge` the persist work added; key name
   is yours to pick) and re-apply it after `ENGINE_STARTED` **only if** `studioAvailable`; then re-select
-  the saved preview scene if it still exists. The engine does not persist across a restart (§1.2).
+  the saved preview scene if it still exists. Studio state is runtime-only even though settings and
+  collections now persist (KNOWN-ISSUES F-09); the saved preview scene is not a settings field yet.
 
 ### 2.2 The preview pane
 

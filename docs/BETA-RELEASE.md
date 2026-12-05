@@ -290,9 +290,10 @@ pwsh -File tools/soak-av.ps1 -Shell qt `
 
 What it does and does not cover:
 
-- It reads no profile. The Qt shell starts from engine defaults (1920×1080@60, libx264, MKV, the
-  Videos folder), so the run measures those defaults, not the shell's Settings. `-RecordFolder`
-  only tells the script where to poll.
+- It reads no user profile. The soak points `FERROUS_QT_PROFILE_DIR` at a fresh temp store, so the
+  shell starts from the compiled defaults (1920x1080@60, libx264, MKV, the Videos folder) and the run
+  measures those defaults, not the operator's Settings. `-RecordFolder` only tells the script where to
+  poll.
 - `ffprobe` is not in the payload; the soak finds it on `PATH` or in `dist\`. Only `ffmpeg.exe` is
   bundled.
 - The packaged payload now carries `ffmpeg.exe` beside the exe, so this run uses the bundled
@@ -587,24 +588,26 @@ find it. Replace `<version>`, `<date>` and the link.
 > It is a preview, not a replacement. Keep 1.1.x for anything you need to keep.
 >
 > **Known limits in this build**
-> - Scenes and engine settings are not saved between runs. Settings last until you exit; save a
->   Settings preset if you need to reproduce them. The dock layout, TikTok settings, VST3 state and
->   presets do persist.
+> - Scenes and engine settings persist in the shell's own profile (`%APPDATA%\Ferrous\Ferrous Studio
+>   Qt Shell`), saved 1 s after a settings apply and 2 s after a collection edit, with the previous
+>   file kept as `.bak`. Mixer solo/master and a live device switch remain runtime-only.
 > - The first run can import settings and the scene collection from the old app. The old dock
 >   layout is listed but not applied, so the Qt workspace stays as it was.
-> - Add Source offers Color, Test Pattern, Display Capture and Application Audio only. There is no
->   Window, Game, Camera, Media, Text or Browser source.
+> - Add Source lists the engine's full catalog (18 kinds on Windows) with monitor/window/camera/
+>   process/plugin/URL/sender pickers; the Properties body still edits transform fields only.
 > - The preview is output only: move and scale a source from Properties, not by dragging.
-> - The vertical canvas is a schematic placement editor; there is no live vertical preview.
+> - The vertical canvas has a live shared-ring preview and vertical stream destinations; its size
+>   comes from Settings → Video, and there is no vertical-first workspace or TikTok RTMP go-live.
 > - VST3 plugins are hosted and editable, but no audio is routed through them.
 > - Multiview and projectors are configuration and preview only; there is no multiview output.
 > - No templates, scene doctor, loudness advice, watchdog incidents, stream-key validation,
 >   automation, chat rules or update check. The libraries exist; the panels do not.
 > - HDR and 10-bit are out of scope. Everything is SDR 8-bit.
-> - A GPU reset or driver update is not recovered automatically; restart the app.
+> - A GPU reset or driver update is recovered automatically (the compositor rebuilds and outputs
+>   restart); after repeated losses the engine falls back to the CPU compositor until restart.
 > - FFmpeg ships with this build (a pinned GPL build; `ffprobe` is not included). If the binary is
->   missing or quarantined, Record and Stream still fail only after you press Start: run View →
->   Pre-flight checks before recording.
+>   missing or quarantined, a startup banner names it and Record/Stream/Replay are refused before
+>   queueing; View → Pre-flight checks shows the resolved path and version.
 > - The dock library cannot reorder tabs or use side bars, and a floating dock has its own scene
 >   graph.
 > - Global hotkeys cannot implement key-up, so a Soundboard Hold pad fires once; remote control is

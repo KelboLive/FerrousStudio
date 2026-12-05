@@ -239,10 +239,11 @@ gone) and `hwnd` → live window (falling back to `title_contains`). The editor 
 priced in §6 (package 1). This also fixes E4 (two windows with one title) and makes "the device
 moved" detectable instead of silent.
 
-**B — a shell-side sidecar** mapping item id → `{display_id, hwnd, device_path}`. Rejected as the
-primary mechanism: Qt does not persist the collection yet (S-19), so the sidecar would be the only
-copy of the identity and would desync the first time egui or the importer writes a collection. It
-is acceptable as a stopgap only for `--verify` fixtures.
+**B - a shell-side sidecar** mapping item id → `{display_id, hwnd, device_path}`. Rejected as the
+primary mechanism: Qt did not persist the collection when this was written (S-19; the store now ships,
+KNOWN-ISSUES F-09), so the sidecar would have been the only copy of the identity and would desync the
+first time egui or the importer wrote a collection. It is acceptable as a stopgap only for `--verify`
+fixtures.
 
 If A is deferred, the design still works, but §3.4's "stale" state can only be *computed by
 position* for monitors (index ≥ count) and by title for windows — say so in the UI rather than

@@ -18,11 +18,9 @@ that is the only way this page can be useful before the next doc sweep.
   defers it.
 - **What ships:** BETA-RELEASE §1.1, including its `branch` markers. Two rows were still marked
   `branch` at the last edit (`feat/source-editor`, `feat/obs-properties`); this tree has them.
-- **Tester-facing copy:** [KNOWN-ISSUES.md](KNOWN-ISSUES.md). It lags the tree in four places —
-  KI-06 still says four source kinds, KI-03 says there are no transitions, KI-07 says nothing
-  persists, and BETA-RELEASE §1.2 still lists scene groups as unimplemented. The tree has the
-  catalog-driven editor, both transition dialogs, the Qt `ProfileStore`, and groups; the rows below
-  cite the code, and the stale doc is named where it matters.
+- **Tester-facing copy:** [KNOWN-ISSUES.md](KNOWN-ISSUES.md) was audited against this tree on
+  2026-12-05 and corrected (F-09/F-10, and KI-03/05/06/07/26/27/31). Rows below cite the code; if a
+  document still says "four source kinds" or "nothing persists", it predates that audit.
 - **[PARITY-MATRIX.md](PARITY-MATRIX.md)** is pinned to `a161b18` and is stale for S-03, S-04, S-07,
   S-08, S-12, S-19 and A-01. Use it for design and effort, not for status.
 

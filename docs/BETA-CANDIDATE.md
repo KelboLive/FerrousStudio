@@ -48,10 +48,13 @@ The config-kept half of the check always runs and passes.
 
 ## What this build is not
 
-The vertical canvas is a placement editor (no live vertical output, no vertical preview). There is no Studio Mode or
-multiview output, no direct preview manipulation, and the filter chain lives on scene sources only. VST3 hosts but does
-not route audio. Scenes and engine settings do not persist between runs; only the dock layout, TikTok settings, VST3
-state and presets do. Text scaling from Windows is ignored (a11y gap, open). The full list is `BETA-NOTES.md` §4.
+The vertical canvas has a live shared-ring preview, vertical stream destinations and a vertical
+recording companion (`Settings → Record → Also record a 9:16 file`), but no vertical-first workspace
+and no TikTok RTMP go-live. There is no Studio Mode or multiview/projector output, no direct preview
+manipulation, and the filter chain lives on scene sources only. VST3 hosts but does not route audio.
+Scenes and engine settings persist in the shell's own profile; only mixer solo/master and hotkeys that
+the engine keeps as live state are reset. Windows text scaling is supported (100–225 %). The full list
+is `BETA-NOTES.md` §4.
 
 ## Soak result
 

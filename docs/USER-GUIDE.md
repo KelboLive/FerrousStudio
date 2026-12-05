@@ -23,12 +23,11 @@ Not in this build — plainly:
 
 | Missing | What happens today |
 |---|---|
-| Settings and scene persistence | Engine settings and scenes are not saved between runs. The engine starts from defaults every launch; applied settings last until you exit (save a Settings **preset** to keep them); scenes and sources are gone after a restart. The dock layout, TikTok settings, VST3 state, Soundboard pads and presets do persist. |
-| Window / game / camera / media / text / browser sources | Add Source offers Color, Test Pattern, Display Capture and Application Audio only. |
+| Per-source settings editors | **Properties** edits X, Y, uniform scale and opacity only. The per-kind body (monitor, window, game, camera, media file, text/font, browser URL/CSS, application process) is not built; Add Source can create those kinds with sensible defaults and pickers. |
 | Canvas editing | The preview is output only. Move and scale a source from Properties, not by dragging in the preview. |
 | Templates, scene doctor, watchdog incidents, stream-key validation, bitrate ladder, update check | The Rust libraries exist; none of them has a panel in this shell. |
 | Per-source cost in Performance | The engine does not publish it; the dock says so instead of guessing. |
-| Ferrous Link receiver quality | The outputs snapshot carries receiver jitter, loss and decode timing, but no dock shows it and there is no reset button. |
+| Ferrous Link receiver quality | The Link dock shows connected/error state, fps, kbps, RTT, latency, dropped/late/decode counts, and has a Reset that clears the quality window only (lifetime counters keep running). |
 | Multiview / projector output | The Multiview dock edits and previews the configuration only. The renderer that draws it is not built (P1-6). |
 | HDR / 10-bit | Out of scope. Everything is SDR 8-bit; a `RGBA16F` preview request is refused by the engine. |
 | GPU device-loss recovery (M2) | Not implemented. A GPU reset means restarting the app. |
@@ -314,18 +313,20 @@ Scenes are not written to disk in this build. See §1.
 The **Sources** dock shows the active scene only. The eye toggles visibility, the badge shows the
 kind, `✎` / F2 renames, `−` / Delete removes, and the grip reorders within the scene.
 
-`+ Add Source` offers four kinds:
+`+ Add Source` lists the engine's catalog, grouped as Video capture, Audio, Image/text/media, Scene
+elements, Plugins and Network. The Windows build offers 18 kinds:
 
-| Kind | What it creates |
-|---|---|
-| Color | A 1280 × 720 solid colour source. The colour is fixed in this shell (no picker). |
-| Test Pattern | A 1280 × 720 test pattern. |
-| Display Capture | Monitor 1 (`monitor_index 0`) with the cursor, via the Windows Graphics Capture path. There is no monitor picker. |
-| Application Audio | An application-audio source with an empty process name. There is no process picker. |
+| Section | Kinds | Notes |
+|---|---|---|
+| Video capture | Display Capture (WGC), Display Capture (DXGI), Window, Game, Camera | Pick-first: a monitor, window, running game or camera is chosen in the dialog. |
+| Audio | Application Audio | Picks a process. |
+| Image, text, media | Image, Media, Text, Color, Test Pattern | Files use a picker; text carries its font and outline fields. |
+| Scene elements | Scene (nested), Clone, Group | Scene and Clone pick an existing scene/source; Group is created by grouping. |
+| Plugins | Native plugin, OBS plugin source | Pick-first; requires the plugin/host. |
+| Network | Browser, Ferrous Link receiver | URL or sender/PIN. |
 
-There is no Window Capture, Game Capture, Camera, Media, Image, Text, Browser source or Source
-Clone in this shell. For those, use the egui build, or import an OBS collection that already
-contains them (§7) and accept that only mapped kinds survive.
+An engine-owned kind (Scene, Clone, Group) is created by its engine operation, not from this menu.
+The per-kind **Properties** body is still transform-only; see the table at the top of this section.
 
 ### Move, scale, fade
 
@@ -424,7 +425,7 @@ integrated loudness.
 6. **Devices** opens the live device list; see below.
 
 Solo, master gain and a device switched from **Devices** are runtime state: they are not in the
-settings document, and because settings are not persisted they are lost on restart (KNOWN-ISSUES
+settings document, so they are lost on restart even though settings now persist (KNOWN-ISSUES
 KI-12). Set the device fields in `Settings → Audio` if you need a repeatable device.
 
 The meter timer runs at 30 Hz while the window is focused and 10 Hz when it is not, so a background
@@ -818,8 +819,8 @@ mute, transition, Soundboard play and stop-all. Two of them do nothing yet: `tog
 action, and a Soundboard **Hold** pad bound to a global hotkey fires once because `RegisterHotKey`
 has no key-up; use the on-screen pad for a true hold. These limits are KI-22.
 
-Bindings live in the engine settings document, which this build does not persist, so they are gone
-after a restart (KI-07).
+Bindings live in the engine settings document, which the shell now persists; they survive a restart
+(F-09).
 
 ### Remote control (obs-websocket v5)
 
@@ -852,7 +853,7 @@ for.
 
 | Area | State |
 |---|---|
-| Profile/collection persistence, profiles, named layouts | Not implemented. Scenes and settings are not persisted (KI-07); only the dock layout, TikTok/VST3/browser state, Soundboard pads and the preset files survive. |
+| Profile/collection persistence, profiles, named layouts | **Implemented.** Settings and collections persist in the shell's own store (`%APPDATA%\Ferrous\Ferrous Studio Qt Shell`), atomic with a `.bak`, one writer; named profiles/collections exist as files, and the OBS-migrated layout has the documented KDDW limits (KI-08). |
 | OBS import extras | One collection per pass; no encoder choice from the profile; no multi-collection pass (KI-10). |
 | Scene templates and collection merge (`ferrous-templates-ffi`) | Library only. |
 | Scene doctor (`ferrous-scenecheck-ffi`) | Library only. |

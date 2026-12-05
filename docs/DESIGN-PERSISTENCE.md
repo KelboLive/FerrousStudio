@@ -161,9 +161,9 @@ device and now records the successful choice in the settings snapshot (the gap t
   `Settings.audio.*_device`. So `ferrous_engine_settings_json` still reports the old device after a
   switch, and persisting that document would silently revert the user's choice on restart. This is
   the one FFI gap in §6.4.
-- **No normal profile persistence.** The only artifact of the engine settings document is the
-  `%TEMP%` diagnostic above; scenes exist only in the engine. This is KI-07
-  (`docs/KNOWN-ISSUES.md:55`) and the U-02/S-19 gap.
+- **No normal profile persistence** *(historical: the store shipped — see KNOWN-ISSUES F-09; this
+  paragraph records the pre-store state that U-02/S-19 described)*. The only artifact of the engine
+  settings document was the `%TEMP%` diagnostic above; scenes existed only in the engine.
 
 ---
 

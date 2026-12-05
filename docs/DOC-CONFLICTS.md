@@ -49,7 +49,9 @@ by `ferrous_source_kinds_json` (`:982`); `ui-qt/AddSourceMenu.qml:52-54` builds 
 `engineBridge.sourceKinds`, wired at `ui-qt/SourcesPanel.qml:719-721`. Native Plugin Source is
 catalogued but unavailable without a plugin DLL (`capture.rs:880-889`).
 **Which is right:** B for this tree; A only for a build cut without `feat/source-editor`, which
-`BETA-RELEASE.md:30` still marks `branch` — this tree has that branch's files.
+`BETA-RELEASE.md:30` still marks `branch` - this tree has that branch's files.
+**Resolved (2026-12-05):** KNOWN-ISSUES KI-06 is removed (F-10 records the fix); this section stays as
+the history of the conflict.
 **Corrected one-liner:** "Add Source is generated from the engine catalogue (18 kinds, pick-first
 editors for devices and files); Native Plugin Source needs a plugin DLL. A build without
 `feat/source-editor` offers four."

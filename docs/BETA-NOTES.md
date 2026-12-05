@@ -3,9 +3,10 @@
 ## 1. What this beta is
 
 The new Qt interface around the same engine the 1.1.x app already uses: capture, compositing, NVENC
-encoding, audio and Ferrous Link are real. It is pre-release, a preview not a replacement — keep the
-classic app for anything you need to keep. Scenes and engine settings do not persist; every launch
-starts from engine defaults.
+encoding, audio and Ferrous Link are real. It is pre-release, a preview not a replacement - keep the
+classic app for anything you need to keep. Scenes and engine settings now persist in the shell's own
+profile (`%APPDATA%\Ferrous\Ferrous Studio Qt Shell`), and the first run can import the classic
+profile and collection; the dock layout, TikTok/VST3/browser state and presets persist as before.
 
 ## 2. Install and first run
 
@@ -43,15 +44,18 @@ a Settings preset if one matters.
 
 ## 4. Known limits
 
-- Scenes and engine settings do not survive a restart; only the dock layout, TikTok settings, VST3
-  state and presets persist.
-- Add Source is generated from the engine's own catalogue of seventeen kinds: display capture (two
+- Settings and scenes persist in the shell's own profile (`%APPDATA%\Ferrous\Ferrous Studio Qt
+  Shell`), saved 1 s after an apply and 2 s after a collection edit. Mixer solo/master and a live
+  device switch are runtime-only.
+- Add Source is generated from the engine's own catalogue of eighteen kinds: display capture (two
   paths - WGC and a DXGI Desktop Duplication prototype), window, game, video device (camera),
   application audio, image, media, text, colour, test pattern, scene, clone, group, OBS plugin,
   browser and Ferrous Link receiver. The pickers enumerate real monitors, windows, cameras and
   audio devices; nothing in that menu is a placeholder.
 - The preview is output only: move and scale from Properties, not by dragging.
-- The vertical canvas is a placement editor: no live vertical output, no vertical preview.
+- The vertical canvas has a live shared-ring preview, vertical stream destinations and a vertical
+  recording companion (`Settings → Record → Also record a 9:16 file`); no vertical-first workspace
+  and no TikTok RTMP go-live.
 - VST3 routes no audio; plugins run in-process, so a crash takes the shell.
 - No multiview output, no Studio Mode; multiview and projectors only edit configuration.
 - No templates, scene doctor, loudness advice, watchdog incidents, stream-key validation, automation,

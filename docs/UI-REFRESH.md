@@ -1288,8 +1288,8 @@ menu, preview menu and direct manipulation. Status: **decided** (call made, not 
    `minimumWidth` is 1100, so 720×520 is unreachable. Evidence covers 1100×700, 1440×860 and 1920×1080;
    720×520 is a synthetic stress capture, not a supported size. Status: **decided**.
 
-10. **Stale docs: KI-03, KI-05, KI-06.** The code contradicts all three: transitions are implemented (eight
-    kinds, collection default plus per-scene override, 300 ms fade default), GPU device loss recovers in
-    place (compositor rebuild, outputs survive, preview re-opens), and Add Source is catalog-driven (18
-    kinds, pick-first editors; Native Plugin Source needs a plugin DLL). `docs/DOC-CONFLICTS.md` holds the
-    claims, code citations and corrected one-liners; update it, do not restate it here. Status: **decided**.
+10. **Stale docs corrected (2026-12-05).** KI-05 (device loss), KI-06 (four kinds) and KI-07
+    (nothing persists) were wrong and are fixed in KNOWN-ISSUES (F-09/F-10/F-11); KI-03 is narrowed
+    to no canvas editing/Studio Mode (transitions are implemented); KI-26/27/31 were updated.
+    `PARITY-MATRIX` S-03/S-19/U-02 and the beta notes follow. `DOC-CONFLICTS.md` keeps the history.
+    Status: **done**.
