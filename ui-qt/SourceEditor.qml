@@ -280,11 +280,22 @@ Item {
         }
     }
 
+    // Live size/error line: only while the editor is on screen *and* the app is the active window
+    // (docs/A11Y-GAPS.md §5); re-read once when the app comes back.
     Timer {
         interval: 1000
         repeat: true
         running: root.visible && root.sourceId > 0
+                 && (Qt.application.state === Qt.ApplicationActive || verifyMode)
         onTriggered: root.refreshInfo()
+    }
+
+    Connections {
+        target: Qt.application
+        function onStateChanged() {
+            if (Qt.application.state === Qt.ApplicationActive && root.visible && root.sourceId > 0)
+                root.refreshInfo()
+        }
     }
 
     ColumnLayout {

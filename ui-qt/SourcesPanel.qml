@@ -453,12 +453,26 @@ Rectangle {
         return String(state.state)
     }
 
-    // One poll for every row's size/error. Visible only: an idle dock does no work.
+    // One poll for every row's size/error. It runs only while someone can see the rows: the dock
+    // is visible, the app is the active window (a minimised or backgrounded shell polled at 1 Hz
+    // for nobody, docs/A11Y-GAPS.md §5) and there is at least one row. Coming back to the app
+    // refreshes once at once, so the first thing seen is current. The verify run keeps polling
+    // whether or not its window has focus (case 299 waits on this poll).
     Timer {
         interval: 1000
         repeat: true
-        running: root.visible && engineBridge.ready
+        running: root.visible && engineBridge.ready && root.rows.length > 0
+                 && (Qt.application.state === Qt.ApplicationActive || verifyMode)
         onTriggered: engineBridge.refreshSourceStates()
+    }
+
+    Connections {
+        target: Qt.application
+        function onStateChanged() {
+            if (Qt.application.state === Qt.ApplicationActive && root.visible
+                    && engineBridge.ready && root.rows.length > 0)
+                engineBridge.refreshSourceStates()
+        }
     }
 
     function removeSelected() {
