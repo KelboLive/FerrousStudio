@@ -39,6 +39,10 @@ class DockLayoutController : public QObject
     // commands, verify). Used by the app-side dock keyboard route as a fallback
     // when KDDW reports no focused dock.
     Q_PROPERTY(QString lastActivated READ lastActivated NOTIFY lastActivatedChanged)
+    // Compact JSON report of the last applyPlanJson() call (mapping, counts,
+    // what could not be carried). Empty until a plan has been applied/refused.
+    Q_PROPERTY(QString lastPlanReport READ lastPlanReport NOTIFY planStatusChanged)
+    Q_PROPERTY(bool lastPlanApplied READ lastPlanApplied NOTIFY planStatusChanged)
 
 public:
     explicit DockLayoutController(QObject *parent = nullptr);
@@ -54,6 +58,8 @@ public:
     int layoutVersion() const { return m_layoutVersion; }
     QString lastError() const { return m_lastError; }
     QString lastActivated() const { return m_lastActivated; }
+    QString lastPlanReport() const { return m_planReport; }
+    bool lastPlanApplied() const { return m_planApplied; }
 
     void setStoragePath(const QString &path);
 
@@ -72,6 +78,16 @@ public:
     // Capture the freshly built default layout, then re-apply it on demand.
     Q_INVOKABLE void captureDefault();
     Q_INVOKABLE bool resetToDefault();
+
+    // Applies a `ferrous.layout.plan/1` document (as emitted by
+    // `ferrous_migrate_layout_json` / the classic profile's `ui.layout`) onto
+    // the manifest's KDDW docks. The plan is validated first; the live layout is
+    // snapshotted before a single dock is touched; the rebuilt layout is
+    // verified with the same manifest check restoreFrom() uses; on any
+    // mismatch the snapshot is restored (and the startup default if that also
+    // fails). No second rollback mechanism and no raw LayoutSaver JSON is
+    // generated. Returns true only when the verified layout is the plan's.
+    Q_INVOKABLE bool applyPlanJson(const QString &planJson);
 
     // Small automation helpers used by the toolbar and --verify run.
     Q_INVOKABLE bool tabPanel(const QString &dock, const QString &into);
@@ -108,6 +124,7 @@ signals:
     void availableChanged();
     void layoutVersionChanged();
     void lastActivatedChanged();
+    void planStatusChanged();
 
 private:
     QJsonObject buildEnvelope() const;
@@ -124,6 +141,8 @@ private:
     QString m_statusText = QStringLiteral("no layout loaded");
     QString m_lastError;
     QString m_lastActivated;
+    QString m_planReport;
+    bool m_planApplied = false;
     int m_layoutVersion = 0;
     QByteArray m_defaultLayout;
     bool m_restoreAttempted = false;

@@ -13,8 +13,9 @@ import QtQuick.Layouts
 //
 // Nothing changes until Import. The plan is the crate's redacted document:
 // secret values are never present, only "redacted" (the dialog shows counts).
-// The dock layout is reported only — the KDDW mapping is not implemented yet,
-// and the dialog says so.
+// The dock layout is applied by the shell (DockLayoutController) after the
+// settings/scene halves; the section below says what was applied and what a
+// KDDW projection cannot carry.
 //
 // Integer font.pixelSize only (Qt 6.8.3 qml.exe rejects fractional sizes).
 FerrousDialog {
@@ -70,6 +71,15 @@ FerrousDialog {
             names.push(dock.title !== "" ? dock.title : dock.id)
         }
         return names.join(", ")
+    }
+
+    // What the KDDW projection cannot carry: the per-plan entries recorded by
+    // the apply (custom docks, crate warnings) when there are any, otherwise
+    // the fixed limits so the dialog is honest before Import too.
+    function notCarriedLabels() {
+        if (migrateBridge.layoutNotCarried && migrateBridge.layoutNotCarried.length > 0)
+            return migrateBridge.layoutNotCarried
+        return migrateBridge.layoutLimits
     }
 
     component SectionLabel: Text {
@@ -646,14 +656,22 @@ FerrousDialog {
                                  && migrateBridge.layout.state !== undefined
                         spacing: Theme.space2
 
-                        SectionLabel { text: "DOCK LAYOUT — REPORTED, NOT APPLIED YET" }
+                        SectionLabel {
+                            text: migrateBridge.layoutApplied
+                                  ? "DOCK LAYOUT — APPLIED"
+                                  : migrateBridge.layoutApplyState === "refused"
+                                    ? "DOCK LAYOUT — NOT APPLIED"
+                                    : "DOCK LAYOUT — APPLIED ON IMPORT"
+                        }
 
                         Rectangle {
                             width: parent.width
                             height: layoutNoteColumn.height + 14
                             color: Theme.chrome
                             border.width: 1
-                            border.color: Theme.accentDim
+                            border.color: migrateBridge.layoutApplied ? Theme.ok
+                                          : migrateBridge.layoutApplyState === "refused"
+                                            ? Theme.warn : Theme.accentDim
                             radius: Theme.radiusSm
 
                             Column {
@@ -663,11 +681,25 @@ FerrousDialog {
                                 width: parent.width - 20
                                 spacing: Theme.space2
 
+                                // Status line: what was applied (or why not).
                                 Text {
                                     width: parent.width
-                                    text: "The classic dock arrangement is read and reported here, but "
-                                          + "it is not applied: the KDDW layout mapping is not "
-                                          + "implemented yet. Your current Qt layout stays as it is."
+                                    visible: migrateBridge.layoutApplyText !== ""
+                                    text: migrateBridge.layoutApplyText
+                                    color: migrateBridge.layoutApplied ? Theme.ok : Theme.warn
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: Theme.fontMeta
+                                    wrapMode: Text.WordWrap
+                                }
+
+                                Text {
+                                    width: parent.width
+                                    visible: !migrateBridge.layoutApplied
+                                             && migrateBridge.layoutApplyState !== "refused"
+                                    text: "The classic arrangement is applied through the Qt dock "
+                                          + "layout when you press Import: the same panels, the "
+                                          + "same order, the same tab groups. Nothing is applied "
+                                          + "before that."
                                     color: Theme.text
                                     font.family: Theme.uiFont
                                     font.pixelSize: Theme.fontMeta
@@ -697,14 +729,33 @@ FerrousDialog {
                                     font.pixelSize: Theme.fontMicro
                                     wrapMode: Text.WordWrap
                                 }
+                            }
+                        }
+
+                        // What a KDDW projection cannot carry. After an apply the
+                        // per-plan entries (custom docks, crate warnings) come
+                        // first, then the fixed limits.
+                        Column {
+                            width: parent.width
+                            spacing: Theme.space1
+
+                            Text {
+                                width: parent.width
+                                text: "cannot carry over ("
+                                      + firstRunDialog.notCarriedLabels().length + ")"
+                                color: Theme.faint
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMicro
+                                font.weight: Font.DemiBold
+                            }
+
+                            Repeater {
+                                model: firstRunDialog.notCarriedLabels()
 
                                 Text {
+                                    required property string modelData
                                     width: parent.width
-                                    visible: migrateBridge.layout.cannotCarryOver !== undefined
-                                             && migrateBridge.layout.cannotCarryOver.length > 0
-                                    text: "cannot carry over: "
-                                          + (migrateBridge.layout.cannotCarryOver !== undefined
-                                             ? migrateBridge.layout.cannotCarryOver.join("; ") : "")
+                                    text: "· " + modelData
                                     color: Theme.faint
                                     font.family: Theme.monoFont
                                     font.pixelSize: Theme.fontMicro

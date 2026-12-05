@@ -363,29 +363,42 @@ pool (both read files); nothing in the library writes.
   engine's `settings_applied` / `settings_failed` event, then applies the
   collection through `EngineBridge::setCollectionJson` and waits until the
   engine's scene list shows the imported scenes.
-- `layoutPlan()` (and the plan's `layout` block) is **reported but not
-  applied**. The KDDW mapping is not implemented; the dialog states that in a
-  banner and lists the mapped docks, the default placement, the closed docks,
-  floating windows, Simple mode and the `cannot_carry_over[]` limits.
+- `layoutPlanJson()` is the **full** `ferrous.layout.plan/1` document
+  (`ferrous_migrate_layout_json`, converted on the same worker as discovery).
+  The plan block in the consent document is only a summary; the tree, tab
+  groups, floating rects and Simple flag come from this document.
+- **The dock layout is applied**, not just reported: after the settings and
+  scene halves land, `MigrateBridge::applyLayoutPlan()` hands the plan to
+  `DockLayoutController::applyPlanJson()`, which validates it, snapshots the
+  live layout, rebuilds the docks and verifies the result through the same
+  manifest check `restoreFrom()` uses (rollback on mismatch). See
+  [Classic layout migration](#classic-layout-migration) for the mapping and the
+  limits; the dialog's status line says what was applied and what could not be
+  carried. A refused layout does not fail the settings/collection import.
 
 `FirstRunDialog.qml` is an in-window `Popup` (no KDDW dock, no native child
 HWND, integer `font.pixelSize` only). It is offered once when a legacy profile
 is found and the migration is unanswered. It shows what was found, what will be
 imported (settings and scene collection, both ticked by default), what will be
-dropped, unsupported sources, warnings, the reported-only layout and the
-secrets count. **Nothing changes until Import.** When the engine already has
-scenes beyond the default, the dialog requires an explicit "replace the scene
-collection" confirmation; a non-empty Qt profile is never overwritten silently.
+dropped, unsupported sources, warnings, the dock layout (its status line once
+applied) and the secrets count. **Nothing changes until Import.** When the
+engine already has scenes beyond the default, the dialog requires an explicit
+"replace the scene collection" confirmation; a non-empty Qt profile is never
+overwritten silently.
 
 - **Skip** is permanent for launch: the answer (`imported`/`skipped`) is stored
   under `migration/*` in the shell's normal `QSettings`. `--verify` and
   `--verify-restore` use `<verify-dir>/migrate-settings.ini`, and evidence runs
   never auto-open the dialog.
 - **Re-run**: `View → Settings… → Migrate from the classic app…` opens the same
-  dialog explicitly; the done flag does not block it.
+  dialog explicitly; the done flag does not block it. Importing again re-applies
+  the same plan: the applier rebuilds from the document, so a re-run cannot
+  duplicate a dock or reorder a tab (verified by comparing a normalised dock
+  signature before and after).
 - On success the dialog reports the result and marks the migration done. A
   failed settings apply or a refused collection reports the engine's own reason
-  and records nothing.
+  and records nothing. A refused *layout* is reported in the layout section and
+  leaves the previous layout in place.
 
 ```powershell
 cargo build --release -p ferrous-migrate-ffi   # ferrous_migrate_ffi.dll
@@ -416,6 +429,36 @@ run then logs:
   logged);
 - skip persistence (`reloadDone()` reads the INI back as `skipped`);
 - the explicit re-run from Settings (`100-migration-rerun.png`).
+- the **classic layout** block (phases 2, after the scene-transition, Link and
+  source-editor shots).
+  `writeLayoutFixturesForVerify(<verify>/layout-fixtures)` writes the classic
+  profile used by the apply (`classic-layout.ron` + `classic-layout-profile.json`
+  with `simple_mode: true`, two columns, a Scenes/Sources group, a
+  Preview/Controls/Mixer/Stats column, Properties floating at 300,200 500x400,
+  Soundboard closed) and `classic-layout-invalid.plan.json` (unknown dock id,
+  contradicting one-id group, negative floating width). The run logs:
+  - `classic layout invalid apply refused: true | reason: unknown dock id
+    'nonsense' …` and `refused left the layout intact: true` (the normalised
+    dock signature is identical before/after);
+  - `classic layout fixture apply: true`, the status line, the full apply report,
+    the open/closed id sets, `tab group of three: true controls,mixer,stats`,
+    `left column group: true scenes,sources`, `floating rect: true` and
+    `closed panel: true`;
+  - `279/281/283-classic-layout-status-{graphite,glass,broadcast}.png` (the
+    dialog's status line) and `280/282/284-classic-layout-*.png` (the migrated
+    arrangement itself), plus `278-classic-layout-invalid-rollback.png`;
+  - `classic layout idempotent: true` (the same plan applied twice leaves an
+    identical signature) and `classic layout rerun import: applied | signature
+    unchanged: true` after a full wizard re-run from Settings.
+  `--verify` never saves the migrated layout, so the envelope written by the
+  earlier layout phase is still the fixture `--verify-restore` loads.
+- The block is self-contained, so it also runs alone through the two-tier
+  harness: `--verify-smoke 2 --verify-from 312 --verify-to 325` boots to the
+  engine/first-frame prelude, jumps to the block once and ends with
+  `[verify] summary: … RESULT=PASS` and exit 0 (`verifyAssert` decides the
+  code). A lane smoke needs the jump to happen **once**: `verifyJumped` guards
+  it, otherwise the jump condition is true on every tick inside the block and
+  the run re-enters its first case forever.
 
 To see Qt/QML diagnostics from the GUI-subsystem exe:
 
@@ -589,6 +632,74 @@ versioned envelope; the raw `LayoutSaver` JSON is a *projection* inside it:
 - The canonical long-term model remains the RON/plan from `qt-layout-spike`;
   this envelope is the Qt-shell projection for this step. Replacing the
   `layout` object with a plan applier does not change the envelope contract.
+
+### Classic layout migration
+
+`DockLayoutController::applyPlanJson()` applies the migration crate's neutral
+`ferrous.layout.plan/1` document. Dock identity is the same manifest the envelope uses
+used by the envelope - the plan's `docks[].id` / node tab ids **are** the KDDW
+`uniqueName`s, so nothing matches on titles.
+
+| Plan (`layout.rs` output) | KDDW call |
+|---|---|
+| `main` `tabs` node | first tab `MainWindow::addDockWidget(anchor)`, the rest `anchor->addDockWidgetAsTab(...)` in the saved order |
+| `main` `split` node (`dir`, `children[].share`) | first child placed at the parent's location, each later child `addDockWidget(child, OnRight/OnBottom, previousSibling, InitialOption(size))`; `size` is the share of the parent box |
+| `grid` node | rows of nested splitters (`columns` per row): order and shares survive, grid-wide resize coupling does not |
+| `floating[]` surface | first tab `open()` + `setFloating(true)`, the rest tabbed into the same native window, rect `setFloatingGeometry(...)` |
+| `docks[].state == "closed"` (and the Qt-only panels the plan does not know) | left closed; `forceClose()`, then a hidden tab placeholder is recorded in the root group (`addDockWidget(..., InitialOption(StartHidden))`) so View reopens it docked instead of as a bare floating window |
+| `groups[].active` | `DockWidget::setAsCurrentTab()` after the build |
+| `simple_mode` | reported; the arrangement the flag produced is what is applied (the Qt shell has no Simple switch) |
+
+The applier is a transaction around the existing restore mechanism:
+
+1. **Validate first.** `ferrous.layout.plan/1` schema; every tab id in the
+   sixteen-panel manifest (except `custom-N`, which is reported as not carried);
+   no duplicate id; non-empty tab groups; `active` in range; positive finite
+   split shares; positive floating `w`/`h`; `groups[]`/`docks[]` must agree with
+   the tree (a declared one-id group that contradicts the tree is refused);
+   state `docked`/`floating`/`closed` must match where the tree put the dock.
+   Nothing is touched before this passes.
+2. **Snapshot** with `LayoutSaver::serializeLayout()` (the same recovery bytes
+   `restoreFrom()` uses). If the snapshot fails the apply is refused.
+3. **Rebuild** from the plan (close every dock first, then place).
+4. **Verify** with `verifyManifestState()`: the open/floating partition and the
+   tab-group membership expected from the plan. On any mismatch the snapshot is
+   restored; if that also fails the startup default is re-applied. The status is
+   `classic layout not applied; previous layout restored` (or `rollback
+   incomplete`) and the report names the reason. There is **no** generated
+   `LayoutSaver` JSON and no second rollback path.
+
+**What cannot be carried** (also listed in the dialog and in
+`MigrateBridge::layoutLimits()`, which the user guide should quote):
+
+- tab order inside a group: KDDW 2.5.1 has no tab-reorder API, so tabs are added
+  in the saved order and cannot be moved afterwards;
+- collapsed groups and side bars: KDDW has no collapsed/auto-hide equivalent, a
+  collapsed group opens expanded;
+- exact split shares: applied as initial sizes and adjusted to each panel's
+  minimum;
+- Simple mode: no Qt switch; the arrangement it produced is what is applied;
+- focus, tab-strip scroll and cached rectangles: runtime state neither format
+  stores;
+- floating rects are applied 1:1 (egui points and KDDW window geometry are both
+  device-independent, so multiplying by `devicePixelRatio` would double a 150 %
+  window) and clamped to a connected screen;
+- `custom-N` docks: no Qt equivalent, the Browser panel is not substituted;
+- the five Qt-only panels the classic layout never named (`vst3`, `filters`,
+  `multiview`, `link`, `browser` - and `vertical` when the classic profile had
+  no Vertical canvas) stay closed; View reopens them where KDDW remembers;
+- a panel the classic layout had closed is left closed; reopening it from View
+  returns it to its previous docked place, not to an egui anchor (the classic
+  layout stores no anchor for a closed dock).
+
+**Schema:** applying needs no new persisted field and no further bump. The
+result is an ordinary `ferrous.dock-layout` envelope at the current
+`schemaVersion` (11, seventeen panels) written by the normal save path, so the
+applier invalidates nothing that the Link dock's v11 bump had not already
+invalidated. Provenance lives in the status line and in the controller's
+`lastPlanReport` JSON
+(`ok/applied/reason/rollback/counts/panels/closed/floating/notCarried/warnings`),
+not in the envelope.
 
 ## Controls dock (engine outputs)
 

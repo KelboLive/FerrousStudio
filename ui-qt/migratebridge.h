@@ -28,11 +28,12 @@ class QSettings;
 //     sources, warnings, `blocking[]`, and the secret-free plan document
 //     (`planJson`). No secret value is ever exposed here: the plan redacts them
 //     and this bridge never reads the conversion documents out loud.
-//   * `convertSettings(path)` / `convertCollection(path)` /
+//   * `settingsJson(path)` / `collectionJson(path)` /
 //     `layoutPlan(path)` are the conversions the import uses. The first two
 //     contain secrets (they are the data to apply) and are only ever passed to
-//     the engine; they are never logged or displayed. `layoutPlan()` is
-//     reported only.
+//     the engine; they are never logged or displayed. `layoutPlan()` is the
+//     neutral dock plan (no secrets) and is applied through
+//     DockLayoutController by `applyLayoutPlan()`.
 //   * `importNow()` converts on the worker, applies the settings through
 //     `EngineBridge::applySettingsAsync`, waits for the engine's
 //     `settings_applied` / `settings_failed` event, then applies the collection
@@ -42,13 +43,15 @@ class QSettings;
 //     `migration/*` in the shell's normal QSettings; `--verify` injects an INI
 //     beside the evidence so no operator profile is touched.
 //
-// The dock layout is deliberately **reported but not applied**: the KDDW
-// mapping is not implemented, so the dialog says so and the bridge exposes
-// `layout` as data only.
+// The dock layout is applied after the settings and scene halves land:
+// `applyLayoutPlan()` validates the plan, lets the dock controller snapshot and
+// rebuild the workspace transactionally, and records a status line for the
+// dialog (what was applied, what could not be carried).
 //
 // A missing DLL is not fatal: `available` stays false, `detail` lists the paths
 // tried, and the dialog reports "migration bridge unavailable".
 class EngineBridge;
+class DockLayoutController;
 
 class MigrateBridge final : public QObject
 {
@@ -110,6 +113,17 @@ class MigrateBridge final : public QObject
     Q_PROPERTY(QString importText READ importText NOTIFY importChanged)
     Q_PROPERTY(bool importSucceeded READ importSucceeded NOTIFY importChanged)
 
+    // ---- dock layout apply ------------------------------------------------
+    // The classic dock layout (the plan's `main`/`floating` tree) is applied
+    // through DockLayoutController after the settings/collection halves land.
+    // idle | applied | refused | unavailable
+    Q_PROPERTY(QString layoutApplyState READ layoutApplyState NOTIFY layoutApplyChanged)
+    Q_PROPERTY(QString layoutApplyText READ layoutApplyText NOTIFY layoutApplyChanged)
+    Q_PROPERTY(bool layoutApplied READ layoutApplied NOTIFY layoutApplyChanged)
+    Q_PROPERTY(QStringList layoutNotCarried READ layoutNotCarried NOTIFY layoutApplyChanged)
+    Q_PROPERTY(QStringList layoutLimits READ layoutLimits CONSTANT)
+    Q_PROPERTY(QString layoutApplyReport READ layoutApplyReport NOTIFY layoutApplyChanged)
+
     // ---- done flag --------------------------------------------------------
     Q_PROPERTY(bool done READ done NOTIFY doneChanged)
     Q_PROPERTY(QString doneReason READ doneReason NOTIFY doneChanged)
@@ -117,7 +131,8 @@ class MigrateBridge final : public QObject
     Q_PROPERTY(bool autoPromptAllowed READ autoPromptAllowed NOTIFY stateChanged)
 
 public:
-    explicit MigrateBridge(EngineBridge *engine, QObject *parent = nullptr);
+    explicit MigrateBridge(EngineBridge *engine, DockLayoutController *layout,
+                           QObject *parent = nullptr);
     ~MigrateBridge() override;
 
     bool available() const;
@@ -172,6 +187,15 @@ public:
     QString importText() const { return m_importText; }
     bool importSucceeded() const { return m_importState == QLatin1String("applied"); }
 
+    QString layoutApplyState() const { return m_layoutApplyState; }
+    QString layoutApplyText() const { return m_layoutApplyText; }
+    bool layoutApplied() const { return m_layoutApplyState == QLatin1String("applied"); }
+    QStringList layoutNotCarried() const { return m_layoutNotCarried; }
+    QString layoutApplyReport() const { return m_layoutApplyReport; }
+    // The fixed limits of a KDDW projection of an egui layout (tab reordering,
+    // side bars/collapsed groups, exact shares, simple mode, focus/scroll).
+    static QStringList layoutLimits();
+
     bool done() const { return m_done; }
     QString doneReason() const { return m_doneReason; }
     QString doneAt() const { return m_doneAt; }
@@ -218,6 +242,23 @@ public:
     // discovery/plan and returns true (the dialog is opened by the caller).
     Q_INVOKABLE bool prepareRerun();
 
+    // Applies a `ferrous.layout.plan/1` document through DockLayoutController
+    // and records the outcome for the dialog. Called by the import and by the
+    // evidence run; idempotent (the controller rebuilds from the plan, so a
+    // second call cannot duplicate or reorder docks).
+    Q_INVOKABLE bool applyLayoutPlan(const QString &planJson);
+    // The full plan converted with `ferrous_migrate_layout_json` during the
+    // last successful refresh (empty when the crate refused the layout).
+    Q_INVOKABLE QString layoutPlanJson() const { return m_fullLayoutPlanJson; }
+
+    // Writes the classic-layout fixtures beside the migration fixture (an
+    // arrangeable RON layout: two columns, a three-tab group, a floating
+    // window, a closed panel, simple mode) plus the invalid plan used to prove
+    // the rollback. Returns the directory. Verify mode only.
+    Q_INVOKABLE QString writeLayoutFixturesForVerify(const QString &dir);
+    Q_INVOKABLE QString validLayoutFixturePlan() const;
+    Q_INVOKABLE QString invalidLayoutFixturePlan() const;
+
     // --verify helpers (only act with setVerifyMode(true)).
     void setVerifyMode(bool verify);
     void setAutoPromptAllowed(bool allowed);
@@ -232,13 +273,15 @@ signals:
     void choiceChanged();
     void importChanged();
     void doneChanged();
+    void layoutApplyChanged();
     // Emitted once when a first-run answer is wanted and the dialog is allowed.
     void promptWanted();
 
 private:
     void loadLibrary();
     void handleDiscovery(qint32 discoverCode, qint32 planCode, const QString &discoverJson,
-                         const QString &planJson, const QString &error);
+                         const QString &planJson, const QString &layoutPlanJson,
+                         const QString &error);
     void applyDiscovery(const QJsonObject &root);
     void applyPlan(const QJsonObject &root);
     void resetPlan();
@@ -252,12 +295,15 @@ private:
     void markDone(const QString &reason);
     void loadDone();
     void setImportState(const QString &state, const QString &text);
+    void setLayoutApply(const QString &state, const QString &text);
+    void resetLayoutApply();
     bool engineScenesBeyondDefault();
     QStringList engineSceneNames() const;
     QString takeError() const;
     QSettings *makeSettings() const;
 
     EngineBridge *m_engine = nullptr;
+    DockLayoutController *m_layoutController = nullptr;
 
     QLibrary *m_library = nullptr;
     QString m_libraryPath;
@@ -300,6 +346,13 @@ private:
     bool m_canApply = false;
     bool m_nothingToMigrate = true;
     QString m_planId;
+    QString m_fullLayoutPlanJson;
+    QString m_layoutApplyState = QStringLiteral("idle");
+    QString m_layoutApplyText;
+    QString m_layoutApplyReport;
+    QStringList m_layoutNotCarried;
+    QString m_validFixturePlan;
+    QString m_invalidFixturePlan;
     QString m_settingsFingerprint;
     QString m_collectionFingerprint;
     QVariantMap m_counts;

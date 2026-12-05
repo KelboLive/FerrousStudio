@@ -1,5 +1,6 @@
 #include "migratebridge.h"
 
+#include "docklayoutcontroller.h"
 #include "enginebridge.h"
 #include "profilestore.h"
 
@@ -109,9 +110,11 @@ private:
 
 } // namespace
 
-MigrateBridge::MigrateBridge(EngineBridge *engine, QObject *parent)
+MigrateBridge::MigrateBridge(EngineBridge *engine, DockLayoutController *layout,
+                             QObject *parent)
     : QObject(parent)
     , m_engine(engine)
+    , m_layoutController(layout)
 {
     m_pool.setMaxThreadCount(1);
     m_pool.setExpiryTimeout(-1);
@@ -408,15 +411,31 @@ void MigrateBridge::refresh(bool autoPrompt)
             m_stringFreeFn(planRaw);
         const QString planError = planCode == FERROUS_MIGRATE_OK ? QString() : takeError();
 
+        // The consent plan's `layout` block is only a summary. The tree the
+        // shell applies comes from `ferrous_migrate_layout_json`, the crate's
+        // neutral `ferrous.layout.plan/1` document. It carries dock ids,
+        // shares, floating rects and the Simple flag - no secrets.
+        char *layoutRaw = nullptr;
+        const qint32 layoutCode = m_layoutFn(nullptr, &layoutRaw);
+        const QString layoutPlanJson =
+            layoutRaw ? QString::fromUtf8(layoutRaw) : QString();
+        if (layoutRaw)
+            m_stringFreeFn(layoutRaw);
+        const QString layoutError = layoutCode == FERROUS_MIGRATE_OK ? QString() : takeError();
+
         QMetaObject::invokeMethod(
             this,
-            [this, discoverCode, planCode, discoverJson, planJson, discoverError, planError]() {
+            [this, discoverCode, planCode, discoverJson, planJson, layoutPlanJson,
+             discoverError, planError, layoutError]() {
                 m_busy = false;
                 emit stateChanged();
                 QString error = discoverError;
                 if (planCode != FERROUS_MIGRATE_OK && error.isEmpty())
                     error = planError;
-                handleDiscovery(discoverCode, planCode, discoverJson, planJson, error);
+                if (!layoutError.isEmpty())
+                    qInfo().noquote() << "[migrate] layout plan unavailable:" << layoutError;
+                handleDiscovery(discoverCode, planCode, discoverJson, planJson,
+                                layoutPlanJson, error);
             },
             Qt::QueuedConnection);
     }));
@@ -448,7 +467,7 @@ bool MigrateBridge::startAutoPrompt()
 
 void MigrateBridge::handleDiscovery(qint32 discoverCode, qint32 planCode,
                                     const QString &discoverJson, const QString &planJson,
-                                    const QString &error)
+                                    const QString &layoutPlanJson, const QString &error)
 {
     resetPlan();
 
@@ -492,6 +511,7 @@ void MigrateBridge::handleDiscovery(qint32 discoverCode, qint32 planCode,
         return;
     }
     applyPlan(planDocument.object());
+    m_fullLayoutPlanJson = layoutPlanJson;
 
     qInfo().noquote() << "[migrate] discovery:"
                       << (m_found ? QStringLiteral("legacy profile found") : QStringLiteral("none"))
@@ -599,6 +619,8 @@ void MigrateBridge::resetPlan()
     m_blocking.clear();
     m_warnings.clear();
     m_layout.clear();
+    m_fullLayoutPlanJson.clear();
+    resetLayoutApply();
     m_settingsState = QStringLiteral("missing");
     m_collectionState = QStringLiteral("missing");
     m_settingsPath.clear();
@@ -904,6 +926,108 @@ bool MigrateBridge::prepareRerun()
     return true;
 }
 
+QStringList MigrateBridge::layoutLimits()
+{
+    // What a KDDW projection of an egui layout cannot reproduce. Both the
+    // dialog and the README list exactly this text.
+    return {
+        QStringLiteral("tab order inside a group: KDDW 2.5.1 has no tab-reorder API, so the tabs "
+                       "are added in the saved order and cannot be moved afterwards"),
+        QStringLiteral("collapsed groups and side bars: KDDW has no collapsed/auto-hide "
+                       "equivalent, so a group the classic app had collapsed opens expanded"),
+        QStringLiteral("exact split shares: shares are applied as initial sizes and KDDW may "
+                       "adjust them to each panel's minimum size"),
+        QStringLiteral("Simple mode: the Qt shell has no Simple switch; the arrangement the flag "
+                       "produced is what is applied"),
+        QStringLiteral("focus, tab-strip scroll and cached rectangles: runtime state that neither "
+                       "format stores"),
+        QStringLiteral("floating rects saved in egui points are applied 1:1 (both are "
+                       "device-independent) and clamped to a connected screen"),
+        QStringLiteral("custom docks (custom-N) have no Qt equivalent; the Qt shell's Browser "
+                       "panel is not substituted"),
+        QStringLiteral("panels the classic layout did not know (VST3, Filters, Multiview, "
+                       "Browser) stay closed after the apply"),
+    };
+}
+
+void MigrateBridge::setLayoutApply(const QString &state, const QString &text)
+{
+    if (m_layoutApplyState == state && m_layoutApplyText == text)
+        return;
+    m_layoutApplyState = state;
+    m_layoutApplyText = text;
+    emit layoutApplyChanged();
+}
+
+void MigrateBridge::resetLayoutApply()
+{
+    m_layoutNotCarried.clear();
+    m_layoutApplyReport.clear();
+    setLayoutApply(QStringLiteral("idle"), QString());
+}
+
+bool MigrateBridge::applyLayoutPlan(const QString &planJson)
+{
+    if (!m_layoutController) {
+        m_layoutApplyReport.clear();
+        m_layoutNotCarried = layoutLimits();
+        setLayoutApply(QStringLiteral("unavailable"),
+                       QStringLiteral("Dock layout not applied: the layout controller is not "
+                                      "available."));
+        return false;
+    }
+    if (planJson.trimmed().isEmpty()) {
+        m_layoutApplyReport.clear();
+        m_layoutNotCarried = layoutLimits();
+        setLayoutApply(QStringLiteral("unavailable"),
+                       QStringLiteral("Dock layout not applied: the classic profile has no "
+                                      "layout document the crate could convert."));
+        return false;
+    }
+
+    const bool ok = m_layoutController->applyPlanJson(planJson);
+    m_layoutApplyReport = m_layoutController->lastPlanReport();
+    const QJsonObject report = QJsonDocument::fromJson(m_layoutApplyReport.toUtf8()).object();
+    const QJsonObject counts = report.value(QStringLiteral("counts")).toObject();
+
+    m_layoutNotCarried = layoutLimits();
+    for (const QJsonValue &value : report.value(QStringLiteral("notCarried")).toArray()) {
+        m_layoutNotCarried.prepend(
+            QStringLiteral("custom dock '%1' from the classic layout").arg(value.toString()));
+    }
+    for (const QJsonValue &value : report.value(QStringLiteral("warnings")).toArray())
+        m_layoutNotCarried.append(value.toString());
+
+    if (ok) {
+        setLayoutApply(
+            QStringLiteral("applied"),
+            QStringLiteral("Applied the classic dock layout: %1 panel(s) in %2 tab group(s), "
+                           "%3 floating window(s), %4 panel(s) left closed. %5 item(s) could not "
+                           "be carried (see below).")
+                .arg(counts.value(QStringLiteral("placed")).toInt())
+                .arg(counts.value(QStringLiteral("groups")).toInt())
+                .arg(counts.value(QStringLiteral("floating")).toInt())
+                .arg(counts.value(QStringLiteral("closed")).toInt())
+                .arg(m_layoutNotCarried.size()));
+        if (!m_verifyMode && m_layoutController->save()) {
+            qInfo().noquote() << "[migrate] dock layout applied and saved";
+        }
+    } else {
+        const QString reason = report.value(QStringLiteral("reason")).toString();
+        const QString rollback = report.value(QStringLiteral("rollback")).toString();
+        setLayoutApply(
+            QStringLiteral("refused"),
+            QStringLiteral("Dock layout not applied%1: %2")
+                .arg(rollback.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(rollback),
+                     reason.isEmpty() ? QStringLiteral("the plan was refused") : reason));
+    }
+    qInfo().noquote() << "[migrate] dock layout apply:"
+                      << (ok ? QStringLiteral("applied") : QStringLiteral("refused"))
+                      << "| report bytes:" << m_layoutApplyReport.size()
+                      << "| not carried:" << m_layoutNotCarried.size();
+    return ok;
+}
+
 bool MigrateBridge::importNow()
 {
     if (!canImport()) {
@@ -1129,7 +1253,7 @@ void MigrateBridge::finishImport()
                      .arg(scenes)
                      .arg(sources);
     }
-    const QString summary =
+    QString summary =
         QStringLiteral("Migration complete: %1. The engine re-read the result; nothing else "
                        "was changed.")
             .arg(parts.join(QStringLiteral(" and ")));
@@ -1167,6 +1291,15 @@ void MigrateBridge::finishImport()
     // Drop the secret-bearing documents; the engine has them now.
     m_pendingSettingsJson.clear();
     m_pendingCollectionJson.clear();
+
+    // The dock layout is the shell's own: it is built from the plan by
+    // DockLayoutController, which validates, snapshots and rolls back. A
+    // refusal is reported but does not fail the settings/collection import.
+    if (m_canApply) {
+        applyLayoutPlan(m_fullLayoutPlanJson);
+        if (!m_layoutApplyText.isEmpty())
+            summary += QLatin1Char(' ') + m_layoutApplyText;
+    }
 
     setImportState(QStringLiteral("applied"), summary);
     markDone(QStringLiteral("imported"));
@@ -1218,7 +1351,8 @@ QString MigrateBridge::verifyReport() const
                "nothing=%13 | blocking=%14 | planId=%15 | counts=scenes:%16,sources:%17,"
                "destinations:%18,hotkeys:%19 | drop=%20 | invalid=%21 | adjusted=%22 | "
                "skipped=%23 | warnings=%24 | layout=mapped:%25,floating:%26,simple:%27 | "
-               "secrets=%28 | secretLeaks=%29 | done=%30/%31")
+               "secrets=%28 | secretLeaks=%29 | done=%30/%31 | layoutApply=%32 | "
+               "layoutPlanBytes=%33 | notCarried=%34")
         .arg(available() ? QStringLiteral("yes") : QStringLiteral("no"))
         .arg(m_libraryPath.isEmpty() ? QStringLiteral("-") : shortPath(m_libraryPath))
         .arg(m_abiVersionText.isEmpty() ? QStringLiteral("-") : m_abiVersionText)
@@ -1250,7 +1384,10 @@ QString MigrateBridge::verifyReport() const
         .arg(m_secrets.size())
         .arg(secretLeaks)
         .arg(m_done ? QStringLiteral("yes") : QStringLiteral("no"))
-        .arg(m_doneReason.isEmpty() ? QStringLiteral("-") : m_doneReason);
+        .arg(m_doneReason.isEmpty() ? QStringLiteral("-") : m_doneReason)
+        .arg(m_layoutApplyState)
+        .arg(m_fullLayoutPlanJson.size())
+        .arg(m_layoutNotCarried.size());
 }
 
 int MigrateBridge::planSecretLeaks() const
@@ -1444,4 +1581,133 @@ QString MigrateBridge::writeFixtureForVerify(const QString &dir)
     qInfo().noquote() << "[migrate] verify fixture written:" << shortPath(folder)
                       << "| secrets:" << m_fixtureSecrets.size() << "(values not logged)";
     return folder;
+}
+
+QString MigrateBridge::writeLayoutFixturesForVerify(const QString &dir)
+{
+    if (!m_verifyMode)
+        return QString();
+
+    const QString folder = QDir(dir).absolutePath();
+    if (!QDir().mkpath(folder))
+        return QString();
+
+    // A classic layout that exercises every mapping rule the shell has: two
+    // columns (a horizontal split), a tab group of three (Controls/Mixer/Stats,
+    // third tab current), one floating window (Properties, 500x400 at 300,200)
+    // and one panel closed by absence (Soundboard). `ui.simple_mode` is true and
+    // `ui.layout_rev` is 2, so the crate keeps the flag (rev<2 would turn it
+    // off for an arranged layout).
+    static const char *kClassicLayout =
+        "(surfaces:[Main((nodes:[Linear((rect:(min:(x:0.0,y:0.0),max:(x:1440.0,y:860.0)),"
+        "dir:Horizontal,children:[(1),(2)],shares:[0.25,0.75],fully_collapsed:false,"
+        "collapsed_leaf_count:0)),Leaf((rect:(min:(x:0.0,y:0.0),max:(x:360.0,y:860.0)),"
+        "viewport:(min:(x:0.0,y:0.0),max:(x:360.0,y:860.0)),tabs:[Scenes,Sources],active:(0),"
+        "scroll:0.0,collapsed:false,tab_bar_hidden:false)),Linear((rect:(min:(x:360.0,y:0.0),"
+        "max:(x:1440.0,y:860.0)),dir:Vertical,children:[(3),(4)],shares:[0.7,0.3],"
+        "fully_collapsed:false,collapsed_leaf_count:0)),Leaf((rect:(min:(x:360.0,y:0.0),"
+        "max:(x:1440.0,y:602.0)),viewport:(min:(x:360.0,y:0.0),max:(x:1440.0,y:602.0)),"
+        "tabs:[Preview],active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false)),"
+        "Leaf((rect:(min:(x:360.0,y:602.0),max:(x:1440.0,y:860.0)),viewport:(min:(x:360.0,"
+        "y:602.0),max:(x:1440.0,y:860.0)),tabs:[Controls,Mixer,Stats],active:(2),scroll:0.0,"
+        "collapsed:false,tab_bar_hidden:false))],focused_node:Some((2)),collapsed:false,"
+        "collapsed_leaf_count:0)),Window((nodes:[Leaf((rect:(min:(x:0.0,y:0.0),max:(x:500.0,"
+        "y:400.0)),viewport:(min:(x:0.0,y:0.0),max:(x:500.0,y:400.0)),tabs:[Properties],"
+        "active:(0),scroll:0.0,collapsed:false,tab_bar_hidden:false))],focused_node:None,"
+        "collapsed:false,collapsed_leaf_count:0),(screen_rect:Some((min:(x:300.0,y:200.0),"
+        "max:(x:800.0,y:600.0))),dragged:false,next_position:None,next_size:None,"
+        "expanded_height:None,new:false,minimized:false))],focused_surface:Some((0)))";
+
+    const QString layoutText = QString::fromLatin1(kClassicLayout);
+    const QString ronPath = QDir(folder).filePath(QStringLiteral("classic-layout.ron"));
+    const QString profilePath =
+        QDir(folder).filePath(QStringLiteral("classic-layout-profile.json"));
+
+    {
+        QSaveFile file(ronPath);
+        if (!file.open(QIODevice::WriteOnly))
+            return QString();
+        file.write(layoutText.toUtf8());
+        if (!file.commit())
+            return QString();
+    }
+
+    // A profile document (not a bare RON file) so Simple mode travels with it.
+    const QJsonObject ui {
+        { QStringLiteral("layout_rev"), 2 },
+        { QStringLiteral("simple_mode"), true },
+        { QStringLiteral("layout"), layoutText },
+    };
+    {
+        QSaveFile file(profilePath);
+        if (!file.open(QIODevice::WriteOnly))
+            return QString();
+        file.write(QJsonDocument(QJsonObject { { QStringLiteral("ui"), ui } })
+                       .toJson(QJsonDocument::Indented));
+        if (!file.commit())
+            return QString();
+    }
+
+    // The crate converts the profile into the neutral plan; the shell never
+    // parses RON itself. Kept so the evidence run applies the exact same
+    // document a real import does.
+    m_validFixturePlan = layoutPlan(profilePath);
+    if (!m_validFixturePlan.isEmpty()) {
+        QSaveFile file(QDir(folder).filePath(QStringLiteral("classic-layout.plan.json")));
+        if (file.open(QIODevice::WriteOnly)) {
+            file.write(m_validFixturePlan.toUtf8());
+            file.commit();
+        }
+    }
+
+    // Deliberately invalid: an unknown dock id, a declared one-id tab group
+    // that contradicts the tree, and a floating rect with a negative width.
+    // The shell must refuse it before touching a single dock.
+    m_invalidFixturePlan = QStringLiteral(R"({
+  "schema": "ferrous.layout.plan/1",
+  "state": "ok",
+  "simple_mode": false,
+  "main": {
+    "type": "split",
+    "dir": "horizontal",
+    "children": [
+      { "share": 0.3, "node": { "type": "tabs", "group": "g1",
+                                "tabs": ["scenes", "sources"], "active": 0 } },
+      { "share": 0.7, "node": { "type": "tabs", "group": "g2",
+                                "tabs": ["preview", "nonsense"], "active": 0 } }
+    ]
+  },
+  "floating": [
+    { "id": "float1", "tree": { "type": "tabs", "group": "g3",
+                                "tabs": ["properties"], "active": 0 },
+      "rect": { "x": 100, "y": 100, "w": -40, "h": 300 } }
+  ],
+  "groups": [
+    { "id": "g1", "tabs": ["scenes", "sources"] },
+    { "id": "g9", "tabs": ["stats"] }
+  ],
+  "docks": []
+})");
+    {
+        QSaveFile file(QDir(folder).filePath(QStringLiteral("classic-layout-invalid.plan.json")));
+        if (file.open(QIODevice::WriteOnly)) {
+            file.write(m_invalidFixturePlan.toUtf8());
+            file.commit();
+        }
+    }
+
+    qInfo().noquote() << "[migrate] layout fixtures written:" << shortPath(folder)
+                      << "| plan bytes:" << m_validFixturePlan.size()
+                      << "| invalid plan bytes:" << m_invalidFixturePlan.size();
+    return folder;
+}
+
+QString MigrateBridge::validLayoutFixturePlan() const
+{
+    return m_verifyMode ? m_validFixturePlan : QString();
+}
+
+QString MigrateBridge::invalidLayoutFixturePlan() const
+{
+    return m_verifyMode ? m_invalidFixturePlan : QString();
 }

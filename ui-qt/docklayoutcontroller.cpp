@@ -6,8 +6,10 @@
 #include <kddockwidgets/kddockwidgets_version.h>
 #include <kddockwidgets/core/DockRegistry.h>
 #include <kddockwidgets/core/DockWidget.h>
+#include <kddockwidgets/core/FloatingWindow.h>
 #include <kddockwidgets/core/Group.h>
 #include <kddockwidgets/core/MainWindow.h>
+#include <kddockwidgets/core/View.h>
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -16,6 +18,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPixmap>
@@ -28,6 +31,7 @@
 #include <QWindow>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 
@@ -81,6 +85,504 @@ QString dockTitle(const QString &name)
     if (name == QStringLiteral("vertical"))
         return QStringLiteral("Vertical");
     return name;
+}
+
+// ---------------------------------------------------------------- plan model
+//
+// `ferrous.layout.plan/1`, as emitted by `ferrous_migrate_layout_json` (the
+// crate's layout.rs): a neutral tree of `tabs` / `split` / `grid` nodes, a
+// `floating[]` list with egui-point rects, the `groups[]` / `docks[]` summary
+// and the Simple-mode flag. Dock ids are the same ids the manifest uses, so
+// nothing here matches on titles.
+constexpr const char *kPlanSchema = "ferrous.layout.plan/1";
+
+struct PlanNode {
+    enum class Kind { Tabs, Split, Grid, Drop };
+    Kind kind = Kind::Tabs;
+    // split: "horizontal" | "vertical"; grid: 1..n columns.
+    QString dir = QStringLiteral("horizontal");
+    int columns = 1;
+    QStringList tabs;
+    int active = 0;
+    double share = 1.0;
+    QVector<PlanNode> children;
+};
+
+struct PlanSurface {
+    PlanNode tree;
+    QRect rect;      // egui points; null when the window had no saved rect
+    QSize defaultSize;
+};
+
+struct PlanDocument {
+    bool hasMain = false;
+    PlanNode main;
+    QVector<PlanSurface> floating;
+    QHash<QString, QString> placement;   // id -> "docked" | "floating"
+    QHash<QString, QString> declared;    // docks[].state
+    QStringList notCarried;
+    QStringList warnings;
+    bool simpleMode = false;
+    int tabGroups = 0;
+    int openCount = 0;
+};
+
+double planNumber(const QJsonValue &value, double fallback)
+{
+    if (!value.isDouble())
+        return fallback;
+    const double number = value.toDouble();
+    return std::isfinite(number) ? number : fallback;
+}
+
+void collectIds(const PlanNode &node, QStringList *out)
+{
+    if (node.kind == PlanNode::Kind::Tabs) {
+        out->append(node.tabs);
+        return;
+    }
+    for (const PlanNode &child : node.children)
+        collectIds(child, out);
+}
+
+void collectTabSets(const PlanNode &node, QSet<QString> *sets)
+{
+    if (node.kind == PlanNode::Kind::Tabs) {
+        QStringList sorted = node.tabs;
+        std::sort(sorted.begin(), sorted.end());
+        sets->insert(sorted.join(QLatin1Char('\x1f')));
+        return;
+    }
+    for (const PlanNode &child : node.children)
+        collectTabSets(child, sets);
+}
+
+// Drops empty leaves (a group whose only docks were custom ids) and joins
+// single-child splits, mirroring the crate's own tidy().
+PlanNode tidyNode(PlanNode node)
+{
+    if (node.kind == PlanNode::Kind::Tabs)
+        return node.tabs.isEmpty() ? PlanNode {} : node;
+    if (node.kind == PlanNode::Kind::Drop)
+        return node;
+
+    QVector<PlanNode> kids;
+    for (PlanNode child : node.children) {
+        child = tidyNode(child);
+        if (child.kind != PlanNode::Kind::Drop && !(child.kind == PlanNode::Kind::Tabs
+                                                    && child.tabs.isEmpty())) {
+            kids.append(child);
+        }
+    }
+    node.children = kids;
+    if (kids.isEmpty()) {
+        PlanNode drop;
+        drop.kind = PlanNode::Kind::Drop;
+        return drop;
+    }
+    if (kids.size() == 1)
+        return kids.constFirst();
+    return node;
+}
+
+bool parsePlanNode(const QJsonValue &value, PlanDocument *doc, int depth, PlanNode *out,
+                   QString *error)
+{
+    const auto fail = [error](const QString &message) {
+        if (error)
+            *error = message;
+        return false;
+    };
+    if (!value.isObject())
+        return fail(QStringLiteral("a layout node is not an object"));
+    if (depth > 32)
+        return fail(QStringLiteral("the layout plan is nested deeper than 32 levels"));
+
+    const QJsonObject object = value.toObject();
+    const QString type = object.value(QStringLiteral("type")).toString();
+
+    if (type == QStringLiteral("tabs")) {
+        const QJsonArray tabs = object.value(QStringLiteral("tabs")).toArray();
+        if (tabs.isEmpty())
+            return fail(QStringLiteral("a tab group in the layout plan has no docks"));
+        // `active` indexes the *saved* list, which can include dropped custom
+        // docks; keep the mapping so the current tab survives the drop.
+        const int savedActive = object.value(QStringLiteral("active")).toInt(0);
+        if (savedActive < 0 || savedActive >= tabs.size())
+            return fail(QStringLiteral("tab group active index %1 is out of range for %2 tab(s)")
+                            .arg(savedActive)
+                            .arg(tabs.size()));
+        const QStringList manifest = DockLayoutController::panelNames();
+        int active = 0;
+        for (int i = 0; i < tabs.size(); ++i) {
+            const QString id = tabs.at(i).toString();
+            if (id.isEmpty())
+                return fail(QStringLiteral("a tab group in the layout plan names an empty dock id"));
+            if (id.startsWith(QLatin1String("custom-"))) {
+                // The classic app's user-defined browser docks have no Qt
+                // equivalent; they are reported, never applied.
+                if (!doc->notCarried.contains(id))
+                    doc->notCarried.append(id);
+                continue;
+            }
+            if (!manifest.contains(id))
+                return fail(QStringLiteral("unknown dock id '%1' in the layout plan").arg(id));
+            if (doc->placement.contains(id))
+                return fail(QStringLiteral("dock '%1' appears more than once in the layout plan")
+                                .arg(id));
+            doc->placement.insert(id, QStringLiteral("docked"));
+            if (i == savedActive)
+                active = out->tabs.size();
+            out->tabs.append(id);
+        }
+        out->kind = PlanNode::Kind::Tabs;
+        out->active = out->tabs.isEmpty() ? 0 : qBound(0, active, out->tabs.size() - 1);
+        if (out->tabs.isEmpty()) {
+            out->kind = PlanNode::Kind::Drop;
+            return true;
+        }
+        ++doc->tabGroups;
+        return true;
+    }
+
+    if (type == QStringLiteral("split")) {
+        const QString dir = object.value(QStringLiteral("dir")).toString();
+        if (dir == QStringLiteral("vertical")) {
+            out->dir = QStringLiteral("vertical");
+        } else if (dir == QStringLiteral("horizontal") || dir.isEmpty()) {
+            out->dir = QStringLiteral("horizontal");
+        } else {
+            doc->warnings.append(
+                QStringLiteral("split direction '%1' is not known; it was applied as horizontal")
+                    .arg(dir));
+            out->dir = QStringLiteral("horizontal");
+        }
+        const QJsonArray children = object.value(QStringLiteral("children")).toArray();
+        if (children.isEmpty())
+            return fail(QStringLiteral("a split in the layout plan has no children"));
+        for (const QJsonValue &childValue : children) {
+            if (!childValue.isObject())
+                return fail(QStringLiteral("a split child is not an object"));
+            const QJsonObject child = childValue.toObject();
+            const double share = planNumber(child.value(QStringLiteral("share")), 1.0);
+            if (!(share > 0.0))
+                return fail(QStringLiteral("a split share is %1; shares must be positive")
+                                .arg(share));
+            PlanNode kid;
+            if (!parsePlanNode(child.value(QStringLiteral("node")), doc, depth + 1, &kid, error))
+                return false;
+            kid.share = share;
+            out->children.append(kid);
+        }
+        out->kind = PlanNode::Kind::Split;
+        return true;
+    }
+
+    if (type == QStringLiteral("grid")) {
+        const int columns = object.value(QStringLiteral("columns")).toInt(1);
+        if (columns < 1)
+            return fail(QStringLiteral("a grid in the layout plan has %1 columns").arg(columns));
+        const QJsonArray children = object.value(QStringLiteral("children")).toArray();
+        if (children.isEmpty())
+            return fail(QStringLiteral("a grid in the layout plan has no children"));
+        out->columns = columns;
+        for (const QJsonValue &childValue : children) {
+            PlanNode kid;
+            if (!parsePlanNode(childValue, doc, depth + 1, &kid, error))
+                return false;
+            out->children.append(kid);
+        }
+        out->kind = PlanNode::Kind::Grid;
+        return true;
+    }
+
+    return fail(QStringLiteral("unknown layout node type '%1'").arg(type));
+}
+
+bool parsePlanDocument(const QJsonObject &root, PlanDocument *doc, QString *error)
+{
+    const auto fail = [error](const QString &message) {
+        if (error)
+            *error = message;
+        return false;
+    };
+
+    if (root.value(QStringLiteral("schema")).toString() != QString::fromLatin1(kPlanSchema))
+        return fail(QStringLiteral("not a %1 document (schema '%2')")
+                        .arg(QString::fromLatin1(kPlanSchema),
+                             root.value(QStringLiteral("schema")).toString()));
+    doc->simpleMode = root.value(QStringLiteral("simple_mode")).toBool();
+
+    const QJsonValue main = root.value(QStringLiteral("main"));
+    if (main.isObject()) {
+        PlanNode node;
+        if (!parsePlanNode(main, doc, 0, &node, error))
+            return false;
+        node = tidyNode(node);
+        if (node.kind != PlanNode::Kind::Drop) {
+            doc->main = node;
+            doc->hasMain = true;
+        }
+    }
+
+    // Floating surfaces are separate windows. Their docks are marked
+    // "floating" (not "docked") so the manifest check can tell them apart.
+    for (const QJsonValue &value : root.value(QStringLiteral("floating")).toArray()) {
+        if (!value.isObject())
+            return fail(QStringLiteral("a floating window in the layout plan is not an object"));
+        const QJsonObject surfaceObject = value.toObject();
+        PlanSurface surface;
+        if (!parsePlanNode(surfaceObject.value(QStringLiteral("tree")), doc, 0, &surface.tree,
+                           error)) {
+            return false;
+        }
+        surface.tree = tidyNode(surface.tree);
+        if (surface.tree.kind == PlanNode::Kind::Drop)
+            continue;
+        QStringList ids;
+        collectIds(surface.tree, &ids);
+        for (const QString &id : ids) {
+            doc->placement.insert(id, QStringLiteral("floating"));
+        }
+        const QJsonValue rectValue = surfaceObject.value(QStringLiteral("rect"));
+        if (rectValue.isObject()) {
+            const QJsonObject rect = rectValue.toObject();
+            const double x = planNumber(rect.value(QStringLiteral("x")), 0.0);
+            const double y = planNumber(rect.value(QStringLiteral("y")), 0.0);
+            const double w = planNumber(rect.value(QStringLiteral("w")), -1.0);
+            const double h = planNumber(rect.value(QStringLiteral("h")), -1.0);
+            if (!(w > 0.0) || !(h > 0.0)) {
+                return fail(QStringLiteral("floating window '%1' has an invalid rect (%2 x %3)")
+                                .arg(surfaceObject.value(QStringLiteral("id")).toString())
+                                .arg(w)
+                                .arg(h));
+            }
+            surface.rect = QRect(qRound(x), qRound(y), qRound(w), qRound(h));
+        }
+        const QJsonObject defaultSize =
+            surfaceObject.value(QStringLiteral("default_size")).toObject();
+        const int dw = defaultSize.value(QStringLiteral("w")).toInt(380);
+        const int dh = defaultSize.value(QStringLiteral("h")).toInt(300);
+        surface.defaultSize = QSize(qMax(120, dw), qMax(90, dh));
+        doc->floating.append(surface);
+    }
+
+    if (!doc->hasMain && doc->floating.isEmpty())
+        return fail(QStringLiteral("the layout plan places no docks"));
+
+    // The declared groups must describe tab groups that exist in the tree. A
+    // one-id group that names a dock placed in a different group is a
+    // contradiction and refuses the plan (the envelope's own group check has
+    // the same property, so a bad plan cannot produce a fake "verified" state).
+    QSet<QString> tabSets;
+    if (doc->hasMain)
+        collectTabSets(doc->main, &tabSets);
+    for (const PlanSurface &surface : doc->floating)
+        collectTabSets(surface.tree, &tabSets);
+    QSet<QString> groupIds;
+    for (const QJsonValue &value : root.value(QStringLiteral("groups")).toArray()) {
+        const QJsonObject group = value.toObject();
+        const QString groupId = group.value(QStringLiteral("id")).toString();
+        if (!groupId.isEmpty() && groupIds.contains(groupId))
+            return fail(QStringLiteral("tab group '%1' is declared twice").arg(groupId));
+        groupIds.insert(groupId);
+        QStringList ids;
+        for (const QJsonValue &tab : group.value(QStringLiteral("tabs")).toArray()) {
+            const QString id = tab.toString();
+            if (!id.startsWith(QLatin1String("custom-"))
+                && !DockLayoutController::panelNames().contains(id)) {
+                return fail(QStringLiteral("tab group '%1' names unknown dock '%2'")
+                                .arg(groupId, id));
+            }
+            ids.append(id);
+        }
+        if (ids.isEmpty())
+            return fail(QStringLiteral("tab group '%1' lists no docks").arg(groupId));
+        QStringList sorted = ids;
+        std::sort(sorted.begin(), sorted.end());
+        if (!tabSets.contains(sorted.join(QLatin1Char('\x1f')))) {
+            return fail(QStringLiteral("tab group '%1' {%2} does not match any tab group in "
+                                       "the layout tree")
+                            .arg(groupId, ids.join(QLatin1Char(','))));
+        }
+    }
+
+    // `docks[]` is the plan's own summary; a row may not contradict the tree.
+    for (const QJsonValue &value : root.value(QStringLiteral("docks")).toArray()) {
+        const QJsonObject row = value.toObject();
+        const QString id = row.value(QStringLiteral("id")).toString();
+        const QString state = row.value(QStringLiteral("state")).toString();
+        if (id.startsWith(QLatin1String("custom-")))
+            continue;
+        if (!DockLayoutController::panelNames().contains(id))
+            return fail(QStringLiteral("the layout plan's dock list names unknown dock '%1'")
+                            .arg(id));
+        if (state != QLatin1String("docked") && state != QLatin1String("floating")
+            && state != QLatin1String("closed")) {
+            return fail(QStringLiteral("dock '%1' has an unknown state '%2'").arg(id, state));
+        }
+        doc->declared.insert(id, state);
+        const auto placed = doc->placement.constFind(id);
+        if (state == QLatin1String("closed")) {
+            if (placed != doc->placement.constEnd())
+                return fail(QStringLiteral("dock '%1' is marked closed but appears in the layout")
+                                .arg(id));
+        } else if (placed == doc->placement.constEnd()) {
+            return fail(QStringLiteral("dock '%1' is marked %2 but is not in the layout")
+                            .arg(id, state));
+        } else if (*placed != state) {
+            return fail(QStringLiteral("dock '%1' is marked %2 but is placed %3")
+                            .arg(id, state, *placed));
+        }
+    }
+
+    doc->openCount = doc->placement.size();
+    return true;
+}
+
+// --------------------------------------------------------------- plan builder
+struct PlanBuilder {
+    KDDockWidgets::Core::MainWindow *main = nullptr;
+    // Non-null while a floating surface is being built: adds go into that
+    // window (DockWidget::addDockWidgetToContainingWindow) instead of main.
+    KDDockWidgets::Core::DockWidget *host = nullptr;
+    QString prefilled;                 // dock already placed (floating rep)
+    QStringList activeDocks;           // tab to make current after the build
+    QString error;
+
+    KDDockWidgets::Core::DockWidget *dock(const QString &id)
+    {
+        auto *found = KDDockWidgets::DockRegistry::self()->dockByName(id);
+        if (!found && error.isEmpty())
+            error = QStringLiteral("panel '%1' was not created by the shell").arg(id);
+        return found;
+    }
+
+    void add(KDDockWidgets::Core::DockWidget *dw, KDDockWidgets::Location location,
+             KDDockWidgets::Core::DockWidget *relativeTo, const QSize &preferred)
+    {
+        const KDDockWidgets::InitialOption option(preferred);
+        if (host) {
+            host->addDockWidgetToContainingWindow(dw, location, relativeTo, option);
+        } else if (relativeTo) {
+            main->addDockWidget(dw, location, relativeTo, option);
+        } else {
+            main->addDockWidget(dw, location);
+        }
+    }
+
+    QString place(const PlanNode &node, KDDockWidgets::Location location,
+                  KDDockWidgets::Core::DockWidget *relativeTo, const QSize &box)
+    {
+        if (!error.isEmpty())
+            return QString();
+
+        if (node.kind == PlanNode::Kind::Drop)
+            return QString();
+
+        if (node.kind == PlanNode::Kind::Tabs) {
+            KDDockWidgets::Core::DockWidget *first = nullptr;
+            int start = 0;
+            if (!prefilled.isEmpty() && node.tabs.constFirst() == prefilled) {
+                first = dock(prefilled);
+                prefilled.clear();
+                start = 1;
+            }
+            if (!first) {
+                first = dock(node.tabs.constFirst());
+                if (!first)
+                    return QString();
+                // Only the additive axis of the parent split is a size hint;
+                // the orthogonal axis is the sibling's extent.
+                add(first, location, relativeTo, box);
+                start = 1;
+            }
+            for (int i = start; i < node.tabs.size(); ++i) {
+                auto *other = dock(node.tabs.at(i));
+                if (!other)
+                    return QString();
+                first->addDockWidgetAsTab(other);
+            }
+            if (node.tabs.size() > 1)
+                activeDocks.append(node.tabs.at(node.active));
+            return first->uniqueName();
+        }
+
+        if (node.kind == PlanNode::Kind::Grid) {
+            // KDDW has no grid container: rows of nested splitters preserve
+            // order and shares; a column resize no longer moves the row.
+            const int columns = qMax(1, node.columns);
+            PlanNode rows;
+            rows.kind = PlanNode::Kind::Split;
+            rows.dir = QStringLiteral("vertical");
+            const int rowCount = (node.children.size() + columns - 1) / columns;
+            for (int start = 0; start < node.children.size(); start += columns) {
+                const int count = qMin(columns, node.children.size() - start);
+                PlanNode row;
+                row.kind = PlanNode::Kind::Split;
+                row.dir = QStringLiteral("horizontal");
+                row.share = 1.0 / rowCount;
+                for (int c = 0; c < count; ++c) {
+                    PlanNode kid = node.children.at(start + c);
+                    kid.share = 1.0 / count;
+                    row.children.append(kid);
+                }
+                rows.children.append(row);
+            }
+            return place(rows, location, relativeTo, box);
+        }
+
+        QString firstRep;
+        QString previousRep;
+        for (int i = 0; i < node.children.size(); ++i) {
+            const PlanNode &kid = node.children.at(i);
+            const bool horizontal = node.dir != QLatin1String("vertical");
+            QSize kidBox = horizontal
+                ? QSize(qMax(48, qRound(box.width() * kid.share)), box.height())
+                : QSize(box.width(), qMax(32, qRound(box.height() * kid.share)));
+            QString rep;
+            if (i == 0) {
+                rep = place(kid, location, relativeTo, kidBox);
+            } else {
+                auto *previous = dock(previousRep);
+                if (!previous)
+                    return QString();
+                rep = place(kid,
+                            horizontal ? KDDockWidgets::Location_OnRight
+                                       : KDDockWidgets::Location_OnBottom,
+                            previous, kidBox);
+            }
+            if (rep.isEmpty())
+                return QString();
+            if (i == 0)
+                firstRep = rep;
+            previousRep = rep;
+        }
+        return firstRep;
+    }
+};
+
+// egui points and KDDW window geometry are both device-independent, so the
+// conversion is 1:1 (multiplying by devicePixelRatio would double a 150 %
+// window). The rect is clamped to a connected screen so a layout saved on a
+// larger monitor cannot open a floating panel off-screen.
+QRect floatingGeometryInLogicalPixels(const QRect &points, QScreen *screen)
+{
+    QRect rect = points;
+    const QRect available = screen ? screen->availableGeometry() : QRect(0, 0, 1920, 1080);
+    rect.setWidth(qBound(160, rect.width(), qMax(200, available.width() - 40)));
+    rect.setHeight(qBound(120, rect.height(), qMax(160, available.height() - 40)));
+    if (!available.contains(rect)) {
+        if (rect.right() > available.right())
+            rect.moveRight(available.right() - 8);
+        if (rect.left() < available.left())
+            rect.moveLeft(available.left() + 8);
+        if (rect.bottom() > available.bottom())
+            rect.moveBottom(available.bottom() - 8);
+        if (rect.top() < available.top())
+            rect.moveTop(available.top() + 8);
+    }
+    return rect;
 }
 
 } // namespace
@@ -662,6 +1164,259 @@ bool DockLayoutController::resetToDefault()
     return true;
 }
 
+namespace {
+
+void appendGroupExpectations(const PlanNode &node, QJsonArray *groups)
+{
+    if (node.kind == PlanNode::Kind::Tabs) {
+        if (node.tabs.size() >= 2)
+            groups->append(QJsonObject { { "docks", QJsonArray::fromStringList(node.tabs) } });
+        return;
+    }
+    for (const PlanNode &child : node.children)
+        appendGroupExpectations(child, groups);
+}
+
+} // namespace
+
+bool DockLayoutController::applyPlanJson(const QString &planJson)
+{
+    const auto publish = [this](bool ok, const QJsonObject &report) {
+        m_planReport = QString::fromUtf8(QJsonDocument(report).toJson(QJsonDocument::Compact));
+        m_planApplied = ok;
+        emit planStatusChanged();
+        return ok;
+    };
+
+    PlanDocument plan;
+    QString error;
+    QJsonParseError parseError {};
+    const QJsonDocument document = QJsonDocument::fromJson(planJson.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        const QString reason = parseError.error != QJsonParseError::NoError
+            ? parseError.errorString()
+            : QStringLiteral("the layout plan is not a JSON object");
+        setStatus(QStringLiteral("classic layout not applied"), reason);
+        qWarning().noquote() << "[layout] plan refused:" << reason;
+        return publish(false, QJsonObject { { "ok", false },
+                                            { "applied", false },
+                                            { "refused", true },
+                                            { "reason", reason } });
+    }
+    if (!parsePlanDocument(document.object(), &plan, &error)) {
+        setStatus(QStringLiteral("classic layout not applied"), error);
+        qWarning().noquote() << "[layout] plan refused:" << error;
+        return publish(false, QJsonObject { { "ok", false },
+                                            { "applied", false },
+                                            { "refused", true },
+                                            { "reason", error } });
+    }
+
+    const QStringList manifest = panelNames();
+    QJsonArray placedPanels;
+    QJsonArray closedPanels;
+    QJsonArray panels;
+    for (const QString &name : manifest) {
+        const auto placement = plan.placement.constFind(name);
+        const bool open = placement != plan.placement.constEnd();
+        const bool floating = open && *placement == QLatin1String("floating");
+        panels.append(QJsonObject { { "name", name }, { "open", open }, { "floating", floating } });
+        (open ? placedPanels : closedPanels).append(name);
+    }
+    QJsonArray expectedGroups;
+    if (plan.hasMain)
+        appendGroupExpectations(plan.main, &expectedGroups);
+    for (const PlanSurface &surface : plan.floating)
+        appendGroupExpectations(surface.tree, &expectedGroups);
+    const QJsonObject expectation { { "panels", panels }, { "groups", expectedGroups } };
+
+    const auto report = [&](bool ok, const QString &reason, const QString &rollback) {
+        QJsonArray floating;
+        for (const PlanSurface &surface : plan.floating) {
+            QStringList ids;
+            collectIds(surface.tree, &ids);
+            QJsonObject row { { "docks", QJsonArray::fromStringList(ids) } };
+            if (!surface.rect.isNull()) {
+                row["rect"] = QJsonObject { { "x", surface.rect.x() },
+                                            { "y", surface.rect.y() },
+                                            { "width", surface.rect.width() },
+                                            { "height", surface.rect.height() } };
+            }
+            auto *dock = ids.isEmpty() ? nullptr
+                                       : KDDockWidgets::DockRegistry::self()->dockByName(ids.constFirst());
+            if (dock && dock->isOpen() && dock->isFloating() && dock->floatingWindow()
+                && dock->floatingWindow()->view()) {
+                const QRect actual = dock->floatingWindow()->view()->geometry();
+                row["actual"] = QJsonObject { { "x", actual.x() },
+                                              { "y", actual.y() },
+                                              { "width", actual.width() },
+                                              { "height", actual.height() } };
+            }
+            floating.append(row);
+        }
+        return QJsonObject {
+            { "ok", ok },
+            { "applied", ok },
+            { "refused", false },
+            { "reason", reason },
+            { "rollback", rollback },
+            { "simpleMode", plan.simpleMode },
+            { "counts",
+              QJsonObject { { "placed", plan.openCount },
+                            { "groups", plan.tabGroups },
+                            { "floating", plan.floating.size() },
+                            { "closed", manifest.size() - plan.openCount } } },
+            { "panels", placedPanels },
+            { "closed", closedPanels },
+            { "floating", floating },
+            { "notCarried", QJsonArray::fromStringList(plan.notCarried) },
+            { "warnings", QJsonArray::fromStringList(plan.warnings) },
+        };
+    };
+
+    // Snapshot before the first mutation: the transaction's only recovery
+    // point (LayoutSaver is not transactional, the shell rolls back itself).
+    QByteArray recovery;
+    if (!snapshotCurrent(&recovery)) {
+        const QString reason = QStringLiteral("the current layout could not be snapshotted");
+        setStatus(QStringLiteral("classic layout not applied"), reason);
+        return publish(false, report(false, reason, QString()));
+    }
+
+    auto *registry = KDDockWidgets::DockRegistry::self();
+    for (const QString &name : manifest) {
+        if (auto *dock = registry->dockByName(name)) {
+            if (dock->isOpen())
+                dock->forceClose();
+        }
+    }
+
+    PlanBuilder builder;
+    builder.main = registry->mainWindowByName(QString::fromLatin1(kMainWindowName));
+    if (!builder.main) {
+        builder.error = QStringLiteral("the KDDW main window '%1' is not registered")
+                            .arg(QString::fromLatin1(kMainWindowName));
+    }
+    QSize canvas;
+    if (builder.main && builder.main->view())
+        canvas = builder.main->view()->size();
+    if (canvas.width() < 240 || canvas.height() < 200)
+        canvas = QSize(1400, 760);
+
+    QString rootRep;
+    if (builder.error.isEmpty() && plan.hasMain)
+        rootRep = builder.place(plan.main, KDDockWidgets::Location_OnLeft, nullptr, canvas);
+
+    for (const PlanSurface &surface : plan.floating) {
+        if (!builder.error.isEmpty())
+            break;
+        QStringList ids;
+        collectIds(surface.tree, &ids);
+        if (ids.isEmpty())
+            continue;
+        auto *first = builder.dock(ids.constFirst());
+        if (!first) {
+            builder.error = QStringLiteral("floating panel '%1' was not created")
+                                .arg(ids.constFirst());
+            break;
+        }
+        // open() restores the remembered docked place; setFloating() then
+        // detaches it into its own native window so the surface's own tree can
+        // be built inside it.
+        first->open();
+        first->setFloating(true);
+        if (!first->isFloating()) {
+            builder.error = QStringLiteral("panel '%1' could not be floated").arg(ids.constFirst());
+            break;
+        }
+        builder.host = first;
+        builder.prefilled = ids.constFirst();
+        const QSize box = surface.rect.isNull() ? surface.defaultSize : surface.rect.size();
+        builder.place(surface.tree, KDDockWidgets::Location_OnLeft, nullptr, box);
+        builder.host = nullptr;
+        builder.prefilled.clear();
+        if (!builder.error.isEmpty())
+            break;
+        QScreen *screen = rootWindow() ? rootWindow()->screen() : QGuiApplication::primaryScreen();
+        const QRect points = surface.rect.isNull()
+            ? QRect(canvas.width() - box.width() - 40, 90, box.width(), box.height())
+            : surface.rect;
+        first->setFloatingGeometry(floatingGeometryInLogicalPixels(points, screen));
+    }
+
+    // Panels the plan left out keep a hidden tab slot in the root group. That
+    // gives View -> panel a real docked place to reopen into (KDDW records a
+    // placeholder, not a group member, so the manifest check is unaffected) and
+    // a valid remembered location instead of a bare floating window.
+    if (!rootRep.isEmpty() && builder.error.isEmpty()) {
+        if (auto *anchor = registry->dockByName(rootRep)) {
+            for (const QString &name : manifest) {
+                if (plan.placement.contains(name))
+                    continue;
+                if (auto *dock = registry->dockByName(name)) {
+                    builder.main->addDockWidget(
+                        dock, KDDockWidgets::Location_OnLeft, anchor,
+                        KDDockWidgets::InitialOption(
+                            KDDockWidgets::InitialVisibilityOption::StartHidden));
+                }
+            }
+        }
+    }
+
+    for (const QString &id : builder.activeDocks) {
+        if (auto *dock = registry->dockByName(id))
+            dock->setAsCurrentTab();
+    }
+
+    QString verifyError;
+    const bool verified =
+        builder.error.isEmpty() && verifyManifestState(expectation, &verifyError);
+    if (!verified) {
+        const QString reason =
+            builder.error.isEmpty() ? verifyError : builder.error;
+        const KDDockWidgets::RestoreOptions options =
+            KDDockWidgets::RestoreOptions(KDDockWidgets::RestoreOption_RelativeToMainWindow)
+            | KDDockWidgets::RestoreOption_CloseUnknownDockWidgets;
+        QString rollbackText;
+        bool rollbackOk = false;
+        if (!recovery.isEmpty()) {
+            KDDockWidgets::LayoutSaver rollback(options);
+            rollbackOk = rollback.restoreLayout(recovery);
+        }
+        if (!rollbackOk) {
+            QString defaultError;
+            const bool defaultOk = applyDefault(&defaultError);
+            rollbackText = defaultOk
+                ? QStringLiteral("previous layout lost; the startup default was re-applied")
+                : QStringLiteral("rollback and default both failed: %1").arg(defaultError);
+        } else {
+            rollbackText = QStringLiteral("previous layout restored");
+        }
+        setStatus(rollbackOk ? QStringLiteral("classic layout not applied; previous layout "
+                                              "restored")
+                             : QStringLiteral("classic layout not applied; rollback incomplete"),
+                  reason);
+        qWarning().noquote() << "[layout] classic apply rejected:" << reason
+                             << "| rollback:" << rollbackText;
+        return publish(false, report(false, reason, rollbackText));
+    }
+
+    m_layoutVersion += 1;   // the workspace changed; the next save records it
+    emit layoutVersionChanged();
+    setStatus(QStringLiteral("classic layout applied: %1 panel(s), %2 tab group(s), %3 "
+                             "floating, %4 closed")
+                  .arg(plan.openCount)
+                  .arg(plan.tabGroups)
+                  .arg(plan.floating.size())
+                  .arg(manifest.size() - plan.openCount));
+    qInfo().noquote() << "[layout] classic layout applied | panels:" << plan.openCount
+                      << "| groups:" << plan.tabGroups << "| floating:"
+                      << plan.floating.size()
+                      << "| closed:" << manifest.size() - plan.openCount
+                      << "| not carried:" << plan.notCarried.size();
+    return publish(true, report(true, QString(), QString()));
+}
+
 bool DockLayoutController::tabPanel(const QString &dockName, const QString &intoName)
 {
     auto *registry = KDDockWidgets::DockRegistry::self();
@@ -934,7 +1689,7 @@ QString DockLayoutController::panelReport() const
                 groupDocks.append(other->uniqueName());
             break;
         }
-        panels.append(QJsonObject {
+        QJsonObject row {
             { "name", name },
             { "title", dock->title() },
             { "open", dock->isOpen() },
@@ -942,7 +1697,18 @@ QString DockLayoutController::panelReport() const
             { "tabbed", dock->isTabbed() },
             { "tabIndex", dock->tabIndex() },
             { "tabGroup", groupDocks },
-        });
+        };
+        // Floating geometry is reported for the migration/verify asserts
+        // (device-independent pixels). Additive: older readers ignore it.
+        if (dock->isOpen() && dock->isFloating() && dock->floatingWindow()
+            && dock->floatingWindow()->view()) {
+            const QRect rect = dock->floatingWindow()->view()->geometry();
+            row["floatingRect"] = QJsonObject { { "x", rect.x() },
+                                                { "y", rect.y() },
+                                                { "width", rect.width() },
+                                                { "height", rect.height() } };
+        }
+        panels.append(row);
     }
 
     QJsonArray groups;
@@ -950,6 +1716,8 @@ QString DockLayoutController::panelReport() const
         QJsonArray docks;
         for (auto *dock : group->dockWidgets())
             docks.append(dock->uniqueName());
+        if (docks.isEmpty())
+            continue;   // a torn-down group left in the registry
         groups.append(QJsonObject {
             { "docks", docks },
             { "currentIndex", group->currentIndex() },
