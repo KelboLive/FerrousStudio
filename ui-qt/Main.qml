@@ -7442,7 +7442,7 @@ ApplicationWindow {
             case 350:
                 {
                     const audit = verifyAudit.report("hotkeys", settingsDialog)
-                    root.verifyAssert("hotkeys has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("hotkeys has no stock Qt control left" + (audit.truncated ? " (audit truncated)" : ""), audit.stock.length === 0 && !audit.truncated)
                     root.verifyAssert("hotkeys uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
                     const combo = verifyAudit.find(settingsDialog, "combo", function (c) {
                         return c.textRole === "label" && c.valueRole === "id" })
@@ -7481,7 +7481,7 @@ ApplicationWindow {
             case 354:
                 {
                     const audit = verifyAudit.report("multiview", multiviewPanel)
-                    root.verifyAssert("multiview has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("multiview has no stock Qt control left" + (audit.truncated ? " (audit truncated)" : ""), audit.stock.length === 0 && !audit.truncated)
                     root.verifyAssert("multiview uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
                     root.verifyMig.mvFit = multiviewBridge.tileCount > 0 ? multiviewBridge.tiles[0].fit : ""
                     if (root.verifyMig.mvFit !== "")
@@ -7536,7 +7536,7 @@ ApplicationWindow {
             case 358:
                 {
                     const audit = verifyAudit.report("padeditor", soundboardPanel)
-                    root.verifyAssert("padeditor has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("padeditor has no stock Qt control left" + (audit.truncated ? " (audit truncated)" : ""), audit.stock.length === 0 && !audit.truncated)
                     root.verifyAssert("padeditor uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
                     const volume = verifyAudit.find(soundboardPanel, "slider", function (s) { return s.from === 0 && s.to === 2 })
                     root.verifyMig.padVolume = volume
@@ -7578,7 +7578,7 @@ ApplicationWindow {
             case 362:
                 {
                     const audit = verifyAudit.report("preview", previewPanel)
-                    root.verifyAssert("preview has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("preview has no stock Qt control left" + (audit.truncated ? " (audit truncated)" : ""), audit.stock.length === 0 && !audit.truncated)
                     root.verifyAssert("preview uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
                     const combo = verifyAudit.find(previewPanel, "combo", function (c) {
                         return c.model.length === 3 && c.model[0] === "Overlay: take 01" })
@@ -7617,7 +7617,7 @@ ApplicationWindow {
             case 366:
                 {
                     const audit = verifyAudit.report("vertical", verticalPanel)
-                    root.verifyAssert("vertical has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("vertical has no stock Qt control left" + (audit.truncated ? " (audit truncated)" : ""), audit.stock.length === 0 && !audit.truncated)
                     root.verifyAssert("vertical uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
                     const mode = verifyAudit.find(verticalPanel, "combo", function (c) {
                         return c.model.length === 4 && c.model[3] === "centre" })
@@ -7658,7 +7658,7 @@ ApplicationWindow {
             case 370:
                 {
                     const audit = verifyAudit.report("vst3", vst3Panel)
-                    root.verifyAssert("vst3 has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("vst3 has no stock Qt control left" + (audit.truncated ? " (audit truncated)" : ""), audit.stock.length === 0 && !audit.truncated)
                     root.verifyAssert("vst3 uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
                     root.verifyMig.vstPicker = verifyAudit.find(vst3Panel, "combo", function (c) { return c.textRole === "label" })
                     root.verifyMig.vstAvailable = vst3Bridge.available && vst3Bridge.pluginCount > 0 && !vst3Bridge.scanning
@@ -7691,7 +7691,7 @@ ApplicationWindow {
             case 374:
                 {
                     const audit = verifyAudit.report("controls", controlsPanel)
-                    root.verifyAssert("controls has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("controls has no stock Qt control left" + (audit.truncated ? " (audit truncated)" : ""), audit.stock.length === 0 && !audit.truncated)
                     root.verifyAssert("controls uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
                     root.verifyMig.ctExpanded = controlsPanel.sessionExpanded
                     root.verifyMig.ctPreset = controlsPanel.sessionPreset
@@ -7730,7 +7730,7 @@ ApplicationWindow {
             case 378:
                 {
                     const audit = verifyAudit.report("filters", filtersPanel)
-                    root.verifyAssert("filters has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("filters has no stock Qt control left" + (audit.truncated ? " (audit truncated)" : ""), audit.stock.length === 0 && !audit.truncated)
                     root.verifyAssert("filters uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
                     const name = verifyAudit.find(filtersPanel, "field", function (f) { return f.placeholderText === "Preset name" })
                     root.verifyMig.fpName = name

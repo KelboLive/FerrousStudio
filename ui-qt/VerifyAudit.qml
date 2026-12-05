@@ -34,13 +34,46 @@ QtObject {
     // Depth-first walk over declared children, popups and content items. A Ferrous
     // control is reported through onControl(kind, item) and not entered; a stock
     // control through onStock(item). Returns the number of nodes visited.
+    //
+    // Two guards matter as much as the walk itself:
+    //  * `seen` is a Set. An array with indexOf made this quadratic, and a settings
+    //    dialog with a hotkey list has enough nodes to block the GUI thread for
+    //    minutes (case 350 sat for 185 s until the watchdog killed the run).
+    //  * a wall-clock budget. Any tree walk that can run over user data gets a
+    //    deadline; on expiry the scan is marked truncated so the assertion reports
+    //    it instead of the shell appearing to hang.
+    readonly property bool truncated: _truncated
+    property bool _truncated: false
+    readonly property int timeBudgetMs: 1500
+
     function walk(root, onControl, onStock) {
         let nodes = 0
-        const seen = []
+        let seen = null
+        try { seen = new Set() } catch (e) { seen = null }
+        const seenArray = seen === null ? [] : null
+        const deadline = Date.now() + audit.timeBudgetMs
+        audit._truncated = false
+        function already(o) {
+            if (seen !== null) {
+                if (seen.has(o))
+                    return true
+                seen.add(o)
+                return false
+            }
+            if (seenArray.indexOf(o) >= 0)
+                return true
+            seenArray.push(o)
+            return false
+        }
         function visit(o, depth) {
-            if (!o || depth > 60 || nodes > 40000 || seen.indexOf(o) >= 0)
+            if (!o || depth > 60 || nodes > 40000)
                 return
-            seen.push(o)
+            if ((nodes & 255) === 0 && Date.now() > deadline) {
+                audit._truncated = true
+                return
+            }
+            if (already(o))
+                return
             nodes += 1
             const kind = kindOf(o)
             if (kind !== "") {
@@ -63,13 +96,14 @@ QtObject {
     }
 
     function scan(root) {
-        const result = { combo: 0, field: 0, area: 0, check: 0, slider: 0, stock: [], nodes: 0 }
+        const result = { combo: 0, field: 0, area: 0, check: 0, slider: 0, stock: [], nodes: 0, truncated: false }
         result.nodes = walk(root,
                             function (kind, o) { result[kind] += 1 },
                             function (o) {
                                 result.stock.push(String(o).replace(/\(0x[0-9a-f]+\)$/, "")
                                                   + (o.objectName ? "#" + o.objectName : ""))
                             })
+        result.truncated = audit._truncated
         return result
     }
 
@@ -89,7 +123,7 @@ QtObject {
         console.log("[verify] migrate", label, "| combo:", r.combo, "| field:", r.field,
                     "| area:", r.area, "| check:", r.check, "| slider:", r.slider,
                     "| stock:", r.stock.length, r.stock.length ? "[" + r.stock.join(", ") + "]" : "",
-                    "| nodes:", r.nodes)
+                    "| nodes:", r.nodes, r.truncated ? "| TRUNCATED (time budget)" : "")
         return r
     }
 }
