@@ -20,12 +20,49 @@ Rectangle {
 
     // One status bar for the whole window: the name is the product line, so a
     // screen reader can ask "where am I" and get the engine state, not silence.
+    //
+    // The bar is also the shell's one announcement channel (docs/A11Y-GAPS.md
+    // §1: "nothing announces ready->none, record start/stop or last error").
+    // Qt Quick has no live region, but Qt 6.8 has Accessible.announce(), the
+    // QAccessibleAnnouncementEvent path, which the Windows backend turns into a
+    // UIA notification that NVDA and Narrator speak without focus moving here.
+    // The update path is the bridges' own NOTIFY signals (statusChanged /
+    // OutputState.changed) and a last-value compare, so there is no timer and a
+    // repaint that did not change the line speaks nothing.
+    readonly property string statusLine: (engineBridge.ready ? qsTr("Engine ready")
+                                         : engineBridge.loaded ? qsTr("Engine starting")
+                                                               : qsTr("No engine"))
+                                         + (controlsBridge.record.state === "running"
+                                            ? qsTr(", recording") : "")
+                                         + (engineBridge.lastError !== ""
+                                            ? qsTr(", last error: %1").arg(engineBridge.lastError)
+                                            : "")
+    property string lastAnnounced: ""
+
+    function announceStatus() {
+        if (statusLine === lastAnnounced)
+            return;
+        lastAnnounced = statusLine;
+        Accessible.announce(statusLine, engineBridge.lastError !== ""
+                            ? Accessible.Assertive : Accessible.Polite);
+    }
+
     Accessible.role: Accessible.StatusBar
-    Accessible.name: (engineBridge.ready ? qsTr("Engine ready") : qsTr("No engine"))
-                     + (sharedPreview.active && sharedPreview.fps > 0.5
-                        ? qsTr(", preview %1 fps").arg(sharedPreview.fps.toFixed(0)) : "")
-                     + (engineBridge.lastError !== ""
-                        ? qsTr(", last error: %1").arg(engineBridge.lastError) : "")
+    Accessible.name: statusLine
+
+    Connections {
+        target: engineBridge
+        function onStatusChanged() { root.announceStatus() }
+    }
+
+    Connections {
+        target: controlsBridge.record
+        function onChanged() { root.announceStatus() }
+    }
+
+    // Launch state is not news: record it silently, so the first thing spoken
+    // is a change (engine coming up, or a failure).
+    Component.onCompleted: root.lastAnnounced = root.statusLine
 
     implicitHeight: 26
     color: Theme.chrome

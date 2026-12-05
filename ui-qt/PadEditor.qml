@@ -271,6 +271,9 @@ Rectangle {
                     Layout.fillWidth: true
                     fill: Theme.panel
                     compact: true
+                    // The label above is a sibling Text; the combo itself has to
+                    // carry the name (docs/A11Y-GAPS.md §1).
+                    Accessible.name: qsTr("Sound slot")
                     model: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"]
                 }
             }
@@ -334,6 +337,7 @@ Rectangle {
                     Layout.fillWidth: true
                     fill: Theme.panel
                     compact: true
+                    Accessible.name: qsTr("Pressed again")
                     enabled: root.holdMode !== "momentary"
                     model: ["Restarts it", "Plays another copy", "Stops it"]
                     onActivated: root.retrigger = index === 1 ? "overlap" : index === 2 ? "stop" : "restart"
@@ -358,6 +362,12 @@ Rectangle {
                 to: 2
                 stepSize: 0.01
                 value: 1
+                // Same shape as TransformRow.qml:116-120: Qt 6.8's Slider has no
+                // value interface for the screen reader, so the value rides in
+                // the description ("Volume"), not in the "Volume" Text beside it.
+                Accessible.role: Accessible.Slider
+                Accessible.name: qsTr("Volume")
+                Accessible.description: root.fmtDb(volumeSlider.value)
             }
             Text {
                 Layout.preferredWidth: 54

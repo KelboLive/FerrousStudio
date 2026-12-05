@@ -145,6 +145,15 @@ Item {
                 anchors.fill: parent
                 enabled: row.isGroup
                 cursorShape: Qt.PointingHandCursor
+                // The click target carries the name, not the glyph Text above
+                // (a decorative character a screen reader would read as a
+                // symbol). docs/A11Y-GAPS.md §1.
+                Accessible.role: Accessible.Button
+                Accessible.name: row.collapsed ? qsTr("Expand %1").arg(row.label)
+                                               : qsTr("Collapse %1").arg(row.label)
+                // Every non-group row keeps an empty slot of this width, so the
+                // disabled target is not a control the reader should see.
+                Accessible.ignored: !row.isGroup
                 onClicked: row.collapseToggled()
             }
         }
@@ -175,6 +184,7 @@ Item {
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
+                Accessible.role: Accessible.Button
                 Accessible.name: row.locked ? qsTr("Unlock %1").arg(row.label)
                                             : qsTr("Lock %1").arg(row.label)
                 onClicked: row.lockToggled()
@@ -192,13 +202,16 @@ Item {
                 color: row.sourceVisible ? (row.dimmed ? Theme.faint : Theme.muted) : Theme.faint
                 font.family: Theme.iconFont
                 font.pixelSize: Theme.iconMd
-                Accessible.name: row.sourceVisible ? qsTr("Hide %1").arg(row.label)
-                                                   : qsTr("Show %1").arg(row.label)
+                // Decorative: the name lives on the click target below.
+                Accessible.ignored: true
             }
 
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
+                Accessible.role: Accessible.Button
+                Accessible.name: row.sourceVisible ? qsTr("Hide %1").arg(row.label)
+                                                   : qsTr("Show %1").arg(row.label)
                 onClicked: row.visibilityToggled()
             }
         }
@@ -335,7 +348,8 @@ Item {
             font.family: Theme.iconFont
             font.pixelSize: Theme.iconSm
             color: Theme.faint
-            Accessible.name: qsTr("locked")
+            // Decorative: the row's own description already ends ", locked".
+            Accessible.ignored: true
         }
     }
 

@@ -117,6 +117,12 @@ Rectangle {
 
         HoverHandler { id: chipHover }
 
+        // The chip is one phrase ("Engine ready"), not a dot and a word: name it as that, and
+        // carry the tooltip (mouse-only before) as the description a screen reader can reach.
+        Accessible.role: Accessible.StaticText
+        Accessible.name: chip.label
+        Accessible.description: chip.tooltip
+
         Row {
             anchors.centerIn: parent
             spacing: Theme.space2
@@ -473,6 +479,11 @@ Rectangle {
             implicitHeight: Theme.controlMd
             accent: controlsBridge.record.state !== "running"
             danger: controlsBridge.record.state === "running"
+            // The visible text carries a glyph ("● Record", "■ Stop"), which a screen reader
+            // spoke as "black circle Record". The name is the action in words.
+            Accessible.name: controlsBridge.record.state === "running" ? qsTr("Stop recording")
+                             : controlsBridge.record.pending ? qsTr("Starting recording")
+                                                             : qsTr("Record")
             enabled: controlsBridge.available && !controlsBridge.record.pending
             onClicked: controlsBridge.record.state === "running"
                        ? controlsBridge.stopRecord()
