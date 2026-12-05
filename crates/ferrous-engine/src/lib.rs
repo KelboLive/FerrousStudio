@@ -644,6 +644,11 @@ pub struct EngineStatus {
     /// Frames the compositor itself missed its deadline on.
     pub lagged_frames: u64,
     pub recording: OutputStatus,
+    /// The vertical companion file (`RecordSettings::vertical_too`), when the main recording has
+    /// one. `reconnecting` is always false here: a vertical-file failure is dropped, not retried
+    /// (see `Outputs::record_vertical`'s doc comment); `active` alone tells whether it is still
+    /// writing.
+    pub recording_vertical: OutputStatus,
     pub streaming: OutputStatus,
     /// The replay buffer (main canvas). The vertical buffer, when on, adds its own encoder; its
     /// numbers are not reported separately yet.
@@ -652,6 +657,7 @@ pub struct EngineStatus {
     /// frames and NV12 bytes a camera app has accepted.
     pub vcam: OutputStatus,
     pub recording_path: Option<PathBuf>,
+    pub recording_vertical_path: Option<PathBuf>,
     /// "GPU: `<adapter>`" or "CPU".
     pub renderer: String,
     /// GPU time of the main compositing pass (GPU compositor with timestamp support).
@@ -1130,6 +1136,12 @@ struct Outputs {
     record_path: Option<PathBuf>,
     /// The recording as configured (before any `(recovered)` suffix), for the join on the final stop.
     record_base: Option<RecordJoinTarget>,
+    /// The vertical companion file (`RecordSettings::vertical_too`), when the main recording has
+    /// one. Started and stopped alongside `record`/`record_path`, but has no M3 bounded-restart of
+    /// its own: a failure here is dropped and warned about, never retried, and never takes `record`
+    /// down with it (see `docs/wip/vertical-record/REPORT.md`).
+    record_vertical: Option<Output>,
+    record_vertical_path: Option<PathBuf>,
     stream: Option<Output>,
     stream_retry: Option<StreamRetry>,
     /// The configuration of the running record output, for an M3 restart.
@@ -2509,6 +2521,9 @@ impl Engine {
         if let Some(r) = &o.record {
             v.push(("Recording encoder".to_string(), r.pid()));
         }
+        if let Some(r) = &o.record_vertical {
+            v.push(("Vertical recording encoder".to_string(), r.pid()));
+        }
         if let Some((r, _)) = &o.replay {
             v.push(("Replay buffer encoder".to_string(), r.pid()));
         }
@@ -2535,6 +2550,9 @@ impl Engine {
             outs.record.is_none() && outs.record_retry.is_some(),
         );
         st.recording_path = outs.record_path.clone();
+        // No retry/reconnecting state: a vertical-file failure drops it rather than restarting it.
+        st.recording_vertical = output_status(outs.record_vertical.as_ref(), false);
+        st.recording_vertical_path = outs.record_vertical_path.clone();
         st.streaming = output_status(outs.stream.as_ref(), outs.stream_retry.is_some());
         st.replay = output_status(
             outs.replay.as_ref().map(|(out, _)| out),
@@ -2780,18 +2798,57 @@ impl Control {
             audio_tracks: ferrous_output::tracks_from_mask(s.record.audio_tracks),
         };
         let out = start_output(&self.shared, &self.audio, cfg.clone(), cancel)?;
-        let mut o = self.shared.outputs.lock();
-        // A start replaces any recovery a previous failure left behind (the caller saw
-        // `is_recording()` false only after the engine had given up).
-        o.record_retry = None;
-        o.record_cfg = Some(cfg);
-        o.record = Some(out);
-        o.record_path = Some(path.clone());
-        o.record_base = Some(RecordJoinTarget {
-            base: path.clone(),
-            ffmpeg,
-            enabled: s.record.join_recovered_segments,
-        });
+        {
+            let mut o = self.shared.outputs.lock();
+            // A start replaces any recovery a previous failure left behind (the caller saw
+            // `is_recording()` false only after the engine had given up).
+            o.record_retry = None;
+            o.record_cfg = Some(cfg.clone());
+            o.record = Some(out);
+            o.record_path = Some(path.clone());
+            o.record_base = Some(RecordJoinTarget {
+                base: path.clone(),
+                ffmpeg,
+                enabled: s.record.join_recovered_segments,
+            });
+        }
+        // The vertical companion file (req: "Also record 9:16"). Best-effort: it must not undo the
+        // main recording already started above, so its own start failure is only an event, never a
+        // propagated `Err` — the caller's `path` is the main file either way.
+        if let (true, Some((vw, vh))) = (s.record.vertical_too, s.video.vertical) {
+            if cancel.is_cancelled() {
+                // The main file is live; the caller's stop path tears it down like any other
+                // cancelled-after-partial-start case.
+                anyhow::bail!("the start was cancelled");
+            }
+            let vpath = ferrous_output::vertical_recording_path(&path);
+            let vcfg = OutputConfig {
+                target: Target::File {
+                    path: vpath.clone(),
+                    format: s.record.format,
+                },
+                video: ferrous_core::VideoSettings {
+                    base_width: vw,
+                    base_height: vh,
+                    output_width: vw,
+                    output_height: vh,
+                    ..cfg.video.clone()
+                },
+                ..cfg
+            };
+            match start_output_on(&self.shared, &self.audio, vcfg, true, cancel) {
+                Ok(vout) => {
+                    let mut o = self.shared.outputs.lock();
+                    o.record_vertical = Some(vout);
+                    o.record_vertical_path = Some(vpath);
+                }
+                Err(e) => {
+                    let _ = self.shared.events.try_send(EngineEvent::Error(format!(
+                        "Vertical recording did not start: {e:#}"
+                    )));
+                }
+            }
+        }
         Ok(path)
     }
 
@@ -2806,13 +2863,40 @@ impl Control {
         // Detach this output from a shared GPU session first: the drain thread stops holding a
         // consumer even if the encoder is between pictures.
         self.shared.release_encoder_leases(EncoderKind::Record);
-        let (out, path, join) = {
+        let (out, path, join, v_out, v_path) = {
             let mut o = self.shared.outputs.lock();
             // A stop during a recovery gap cancels the pending restart.
             o.record_retry = None;
             o.record_cfg = None;
-            (o.record.take(), o.record_path.take(), o.record_base.take())
+            (
+                o.record.take(),
+                o.record_path.take(),
+                o.record_base.take(),
+                o.record_vertical.take(),
+                o.record_vertical_path.take(),
+            )
         };
+        // The vertical companion finalises on its own thread and never gates the main file's
+        // completion below (same "its failure must not kill the main recording" rule as a mid-
+        // recording failure, req #3).
+        if let Some(v_out) = v_out {
+            let events = self.shared.events.clone();
+            thread::spawn(move || {
+                let result = v_out.stop();
+                match &result {
+                    Ok(()) => {
+                        let p = v_path.map(|p| p.display().to_string()).unwrap_or_default();
+                        let _ = events
+                            .try_send(EngineEvent::Info(format!("Vertical recording saved: {p}")));
+                    }
+                    Err(e) => {
+                        let _ = events.try_send(EngineEvent::Error(format!(
+                            "Vertical recording failed to finalise: {e}"
+                        )));
+                    }
+                }
+            });
+        }
         let Some(out) = out else {
             // A recording that already stopped for good (a permanent failure or the last recovery)
             // left its segments on disk: join them, still off the caller's thread.
@@ -4884,12 +4968,16 @@ fn render_loop(
             let o = shared.outputs.lock();
             (
                 o.replay_vertical.is_some()
+                    || o.record_vertical.is_some()
                     || o.extras.iter().any(|e| e.vertical && e.output.is_some()),
                 // An output encoded on the GPU (zero copy) never looks at the picture on the CPU, so the
                 // BGRA read-back is only for the ones FFmpeg encodes.
                 o.replay_vertical
                     .as_ref()
                     .is_some_and(|(r, _)| r.needs_bgra_from_cpu())
+                    || o.record_vertical
+                        .as_ref()
+                        .is_some_and(|r| r.needs_bgra_from_cpu())
                     || o.extras.iter().any(|e| {
                         e.vertical && e.output.as_ref().is_some_and(|x| x.needs_bgra_from_cpu())
                     }),
@@ -5074,6 +5162,9 @@ fn render_loop(
                 }
             }
             if let (Some((r, _)), Some(v)) = (&o.replay_vertical, &vcanvas) {
+                r.push_frame(v);
+            }
+            if let (Some(r), Some(v)) = (&o.record_vertical, &vcanvas) {
                 r.push_frame(v);
             }
             if let Some(r) = &o.record {
@@ -5395,7 +5486,13 @@ fn render_loop(
                 }
                 {
                     let o = shared.outputs.lock();
-                    pids.extend(o.stream.iter().chain(o.record.iter()).map(|x| x.pid()));
+                    pids.extend(
+                        o.stream
+                            .iter()
+                            .chain(o.record.iter())
+                            .chain(o.record_vertical.iter())
+                            .map(|x| x.pid()),
+                    );
                     pids.extend(
                         o.replay
                             .iter()
@@ -7157,6 +7254,20 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
                 dir: Some(dir),
             });
         }
+        // Vertical recording companion: unlike every other output above, no bounded restart of its
+        // own (`Outputs::record_vertical`'s doc comment) — a failure here is dropped and warned
+        // about, and must never touch `record_retry` below (req #3: "a failure of the vertical file
+        // must not kill the main recording").
+        if o.record_vertical.as_ref().is_some_and(|r| !r.is_running()) {
+            let v = o.record_vertical.take().unwrap();
+            let _ = o.record_vertical_path.take();
+            let failure = output_failure(&v, "FFmpeg exited");
+            let _ = shared.events.try_send(EngineEvent::Error(format!(
+                "Vertical recording stopped ({}): {}; the main recording continues",
+                failure.class, failure.message
+            )));
+            retired.push(Retired { out: v, dir: None });
+        }
         // Recording: the same bounded restart, but each attempt is a **new** segment next to the
         // failed file (which stays exactly as it was).
         if o.record.as_ref().is_some_and(|r| !r.is_running()) {
@@ -7181,6 +7292,31 @@ fn supervise(shared: &Arc<Shared>, audio: &Arc<AudioEngine>) {
                     let _ = thread::Builder::new()
                         .name("recording-join".into())
                         .spawn(move || join_finished_recording(&events, join));
+                }
+                // The main recording ended for good: a still-running vertical companion would be
+                // left orphaned (no main file to pair with), so stop and finalise it too.
+                if let Some(v) = o.record_vertical.take() {
+                    let v_path = o.record_vertical_path.take();
+                    let events = shared.events.clone();
+                    let _ = thread::Builder::new()
+                        .name("vertical-record-stop".into())
+                        .spawn(move || {
+                            let result = v.stop();
+                            match &result {
+                                Ok(()) => {
+                                    let p =
+                                        v_path.map(|p| p.display().to_string()).unwrap_or_default();
+                                    let _ = events.try_send(EngineEvent::Info(format!(
+                                        "Vertical recording saved: {p}"
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = events.try_send(EngineEvent::Error(format!(
+                                        "Vertical recording failed to finalise: {e}"
+                                    )));
+                                }
+                            }
+                        });
                 }
             }
             retired.push(Retired {

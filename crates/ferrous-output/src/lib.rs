@@ -120,6 +120,30 @@ pub fn recording_path(folder: &Path, filename_format: &str, format: RecordingFor
     path
 }
 
+/// The vertical companion file next to a recording: `base` with `-vertical` appended to the file
+/// stem, before the extension — e.g. `2026-01-02 03-04-05.mkv` becomes
+/// `2026-01-02 03-04-05-vertical.mkv` (`RecordSettings::vertical_too`, see
+/// `docs/wip/vertical-record/REPORT.md` for why this convention and not a subfolder or a different
+/// separator).
+///
+/// `base` already went through [`recording_path`]'s own existence check, so this does not repeat
+/// one: unlike [`recovery::recovered_recording_path`]/`join::joined_recording_path`, which append a
+/// suffix to a file that may already be on disk, `base` is the path this process is about to create
+/// for the first time, and its `-vertical` twin is created at the same moment.
+pub fn vertical_recording_path(base: &Path) -> PathBuf {
+    let dir = base.parent().unwrap_or_else(|| Path::new("."));
+    // `base`'s stem already went through `recording_stem`'s sanitizing, so it is valid UTF-8 in
+    // practice; the fallback only guards a base path built some other way.
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("recording");
+    match base.extension().and_then(|e| e.to_str()) {
+        Some(ext) => dir.join(format!("{stem}-vertical.{ext}")),
+        None => dir.join(format!("{stem}-vertical")),
+    }
+}
+
 /// The file name (no extension) for a recording: the user's date/time pattern, made safe. A pattern chrono
 /// can't format falls back to the default, and anything that would leave the recording folder
 /// (separators, `..`, characters Windows forbids, reserved device names) is replaced.
@@ -1292,6 +1316,19 @@ fn output_label(target: &Target) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_recording_path_inserts_the_suffix_before_the_extension() {
+        assert_eq!(
+            vertical_recording_path(Path::new("D:/Clips/2026-01-02 03-04-05.mkv")),
+            Path::new("D:/Clips/2026-01-02 03-04-05-vertical.mkv")
+        );
+        // No extension: the suffix still lands on the stem, nothing is dropped.
+        assert_eq!(
+            vertical_recording_path(Path::new("D:/Clips/recording")),
+            Path::new("D:/Clips/recording-vertical")
+        );
+    }
 
     /// A saved replay plays its segments back to back: no timestamp hole (a visible hitch) at the
     /// segment boundaries, in video or audio.
