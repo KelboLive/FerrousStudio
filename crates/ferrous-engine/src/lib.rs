@@ -193,10 +193,11 @@ impl Default for PreviewConfig {
     }
 }
 
-/// Request for one shareable D3D12 preview target. The ring is allocated at the compositor canvas
-/// size; `width`/`height` are hints for future scaled canvases and are reported back in
-/// [`SharedPreview`]. `format` is BGRA8 today (`Rgba16F` is defined for the future HDR canvas and
-/// currently fails with an unsupported error).
+/// Request for one shareable D3D12 preview target. The ring is allocated at the canvas size of the
+/// renderer that composes it (the program size for `"program"`/`"preview"`, the vertical canvas
+/// size for `"vertical"`); `width`/`height` are hints for future scaled canvases and are reported
+/// back in [`SharedPreview`]. `format` is BGRA8 today (`Rgba16F` is defined for the future HDR
+/// canvas and currently fails with an unsupported error).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SharedPreviewConfig {
     pub width: u32,
@@ -1427,11 +1428,12 @@ struct Shared {
     studio: Mutex<StudioState>,
     studio_preview: Mutex<Option<Arc<PreviewFrame>>>,
     preview_cfg: Mutex<PreviewConfig>,
-    /// Requested shareable preview per target (`None` = off). The render thread creates the rings.
-    shared_preview_cfg: Mutex<[Option<SharedPreviewConfig>; CanvasTarget::COUNT]>,
+    /// Requested shareable preview per target (`None` = off), including the vertical target the
+    /// vertical renderer hosts. The render thread creates the rings.
+    shared_preview_cfg: Mutex<[Option<SharedPreviewConfig>; CanvasTarget::SLOTS]>,
     /// Latest submitted shared slot per target, polled by the shell. Each published generation
     /// holds a lease while published.
-    shared_preview: Mutex<[Option<PublishedSharedPreview>; CanvasTarget::COUNT]>,
+    shared_preview: Mutex<[Option<PublishedSharedPreview>; CanvasTarget::SLOTS]>,
     /// Whether the active renderer can host a shared ring at all (set from the compositor probe,
     /// cleared when the device is rebuilt or the renderer falls back to the CPU). Studio mode's
     /// FFI availability bit reads this: a build with the render half still cannot show a preview
@@ -1933,8 +1935,8 @@ impl Engine {
             studio: Mutex::new(StudioState::default()),
             studio_preview: Mutex::new(None),
             preview_cfg: Mutex::new(PreviewConfig::default()),
-            shared_preview_cfg: Mutex::new([None, None]),
-            shared_preview: Mutex::new([None, None]),
+            shared_preview_cfg: Mutex::new([None, None, None]),
+            shared_preview: Mutex::new([None, None, None]),
             shared_preview_support: Mutex::new(SharedPreviewSupport::default()),
             studio_preview_ring: AtomicBool::new(false),
             source_retry: Arc::new(Mutex::new(HashSet::new())),
@@ -2213,7 +2215,9 @@ impl Engine {
         self.set_shared_target(CanvasTarget::Program, cfg);
     }
 
-    /// Requests the shareable ring for one target (`Some`) or turns it off (`None`).
+    /// Requests the shareable ring for one target (`Some`) or turns it off (`None`). `"vertical"`
+    /// is the vertical renderer's program target: its ring is allocated at the vertical canvas
+    /// size, on its own compositor.
     ///
     /// Cheap and asynchronous, like [`Self::set_shared_preview`]: the render thread creates or
     /// retires the ring on its next frame, at the canvas size of the frame. Turning a target off
@@ -3969,6 +3973,10 @@ fn render_loop(
     // The last composed picture with CPU pixels: the virtual camera re-publishes it on frames where
     // no BGRA read-back was made (it takes whole frames at 30 fps, not every composed frame).
     let mut vcam_last: Option<VideoFrame> = None;
+    // The last vertical picture: when the shared vertical ring is the only consumer, the canvas
+    // composes on the ring's due frames (the dock draws at 30 fps), and the frames in between reuse
+    // this picture for the source-lifecycle accounting.
+    let mut vertical_last: Option<VideoFrame> = None;
     let vcam_interval = Duration::from_millis(1000 / ferrous_vcam::FPS as u64 - 2);
     // Whether the last program picture was read back as BGRA: with pipelined read-back that is
     // this frame's picture, so the virtual camera's deadline can avoid asking for one already
@@ -3992,9 +4000,10 @@ fn render_loop(
                 consumers: 1,
             });
     }
-    // Per-target ring settings applied to the compositor (program, preview).
-    let mut applied_shared: [Option<SharedPreviewConfig>; CanvasTarget::COUNT] =
-        [None; CanvasTarget::COUNT];
+    // Per-target ring settings applied to the compositor (program and preview on the main
+    // renderer, vertical on the vertical one).
+    let mut applied_shared: [Option<SharedPreviewConfig>; CanvasTarget::SLOTS] =
+        [None; CanvasTarget::SLOTS];
     // The last picture the FFmpeg-process outputs were given and when: a device rebuild repeats it for the
     // frames nobody could produce (M2 stage 3). Clones share the pixels; nothing is copied.
     let mut last_cpu_frame: Option<VideoFrame> = None;
@@ -4023,7 +4032,7 @@ fn render_loop(
             loss_guard.set_health(device_healths(&compositor, &vertical));
             // The shared-preview rings went to the retired list with the old compositor; the next
             // frame creates new ones (new generations) if they are still wanted.
-            applied_shared = [None; CanvasTarget::COUNT];
+            applied_shared = [None; CanvasTarget::SLOTS];
             compositor.force_next_draw();
             if let Some((_, vr)) = vertical.as_mut() {
                 vr.force_next_draw();
@@ -4169,8 +4178,9 @@ fn render_loop(
             && shared.shared_preview_support.lock().supported;
         let shared_wanted = requested_shared[CanvasTarget::Program.index()].is_some()
             && shared.shared_preview_support.lock().supported;
-        // Either ring is allocated at the compositor canvas size, so any of them keeps the base
-        // size (P0-6 must not shrink the canvas under a live generation).
+        // Either main-renderer ring is allocated at the compositor canvas size, so any of them
+        // keeps the base size (P0-6 must not shrink the canvas under a live generation). The
+        // vertical ring is allocated on the vertical renderer, so it never pins the main canvas.
         let any_shared_wanted = shared_wanted || preview_shared_wanted;
 
         let scenes = shared.scenes.lock().clone();
@@ -4615,14 +4625,76 @@ fn render_loop(
             }
             applied_shared[index] = requested_shared[index];
         }
-        // Per-target rate gate: the program target publishes every frame unless its config asks
-        // otherwise; the preview target defaults to 30 fps, the rate the pane is drawn at.
+        // The vertical target belongs to the vertical renderer, which composes at the vertical
+        // canvas size (1080x1920 and whatever Settings > Video says). Creating its ring on
+        // `compositor` would allocate it at the program size, so it is applied here, to `vr`, under
+        // the same rules as the loop above.
+        {
+            let index = CanvasTarget::Vertical.index();
+            let requested = requested_shared[index];
+            match vertical.as_mut() {
+                Some((size, vr)) => {
+                    let reshaped = match (requested, applied_shared[index]) {
+                        (Some(requested), Some(applied)) => {
+                            requested.format != applied.format
+                                || requested.consumers != applied.consumers
+                        }
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    match (reshaped, requested) {
+                        (true, Some(cfg)) => {
+                            let consumers = usize::try_from(cfg.consumers).unwrap_or(1);
+                            match vr.enable_shared_target_for(
+                                CanvasTarget::Vertical,
+                                cfg.format,
+                                consumers,
+                            ) {
+                                Ok(()) => log::info!(
+                                    "shared vertical target enabled: {}x{} {} ({} slots, {} consumer(s), {} MB)",
+                                    size.0,
+                                    size.1,
+                                    cfg.format.label(),
+                                    ferrous_render::RING_SIZE,
+                                    vr.shared_target_consumers(CanvasTarget::Vertical),
+                                    vr.shared_target_vram(CanvasTarget::Vertical).unwrap_or(0)
+                                        / (1024 * 1024)
+                                ),
+                                Err(error) => {
+                                    log::warn!("shared vertical target unavailable: {error:#}")
+                                }
+                            }
+                        }
+                        (true, None) => {
+                            // End the engine's publication hold first: a ring that is disabled while
+                            // still held is kept as retired until the consumer releases it.
+                            shared.shared_preview.lock()[index] = None;
+                            vr.disable_shared_target(CanvasTarget::Vertical);
+                            log::info!("shared vertical target disabled: {}x{}", size.0, size.1);
+                        }
+                        _ => {}
+                    }
+                    applied_shared[index] = requested;
+                }
+                None => {
+                    // No vertical renderer this run (the vertical canvas is off): the target only
+                    // exists on it. Drop the publication, ending the hold on a retired generation.
+                    if applied_shared[index].is_some() {
+                        shared.shared_preview.lock()[index] = None;
+                    }
+                    applied_shared[index] = None;
+                }
+            }
+        }
+        // Per-target rate gate: the program and vertical targets publish every frame unless their
+        // config asks otherwise; the preview target defaults to 30 fps, the rate the pane is drawn
+        // at.
         let target_due = |target: CanvasTarget| -> bool {
             let Some(cfg) = applied_shared[target.index()] else {
                 return false;
             };
             let max_fps = match (cfg.max_fps, target) {
-                (0, CanvasTarget::Program) => 0,
+                (0, CanvasTarget::Program | CanvasTarget::Vertical) => 0,
                 (0, _) => 30,
                 (n, _) => n,
             };
@@ -4829,9 +4901,41 @@ fn render_loop(
             && (preview_due || (pipelined_readback && (frame_no + 1).is_multiple_of(divisor)));
         let mut v_gpu_preview = None;
         let mut v_window_preview = None;
-        // Composited only when a vertical output, its preview on screen or a transition uses it.
-        let v_needed = v_outputs || in_transition || (pcfg.enabled && pcfg.vertical);
+        // Composited only when a vertical output, its preview on screen, a transition, or a
+        // shared-preview consumer showing the "vertical" ring uses it.
+        let v_shared_wanted = applied_shared[CanvasTarget::Vertical.index()].is_some();
+        let v_needed =
+            v_outputs || in_transition || (pcfg.enabled && pcfg.vertical) || v_shared_wanted;
         let vcanvas = vertical.as_mut().filter(|_| v_needed).map(|(size, vr)| {
+            // The "vertical" shared target is this renderer's program ring: a compose below draws
+            // straight into its next slot (no second pass, no read-back), but only while its rate
+            // gate is due and a consumer holds it — plus one frame per generation, because a
+            // consumer can only acquire a ring it has been handed.
+            // The request (the dock being visible) is the demand, exactly as for the program ring:
+            // the shell leases a slot per painted frame, so `held` is false between leases and
+            // gating a publication on it starves the preview. The lease only protects the slot it
+            // is reading; the ring depth covers that.
+            let v_ring_ready = applied_shared[CanvasTarget::Vertical.index()].is_some()
+                && vr.shared_target_consumers(CanvasTarget::Vertical) > 0;
+            let v_ring_due = v_ring_ready && target_due(CanvasTarget::Vertical);
+            // The shared ring is a 30 fps editor view of an already-composed canvas. When it is the
+            // only consumer (no vertical output, transition or CPU preview), compose on its due
+            // frames instead of every render frame: a moving 1080x1920 canvas otherwise pays a
+            // second full composition at 60 fps for a picture drawn at 30.
+            let v_ring_only = v_shared_wanted
+                && !v_outputs
+                && transition.is_none()
+                && !(pcfg.enabled && pcfg.vertical);
+            if v_ring_only && !v_ring_due {
+                if let Some(last) = &vertical_last {
+                    return last.clone();
+                }
+            }
+            // A normal frame is the ring's publication. A CPU-blended transition is assembled
+            // after the two composes, so it is drawn into the ring once below instead.
+            vr.set_shared_target_live(
+                (v_ring_due && transition.is_none()).then_some(CanvasTarget::Vertical),
+            );
             // Like the program picture: read the vertical canvas back a frame late instead of waiting for the
             // GPU on every changed frame (a transition needs both pictures current, so it waits).
             vr.set_pipelined(pipelined_readback && transition.is_none());
@@ -4886,20 +4990,38 @@ fn render_loop(
                 }
                 _ => to,
             };
-            if v_encoding && transition.is_some() {
-                vr.set_encode_pts(Some(frame_no));
+            if (v_encoding || v_ring_due) && transition.is_some() {
+                // The blended picture the vertical outputs get is this one; the ring (and a GPU
+                // encoder) needs it too, so draw it once more into the live target.
+                vr.set_shared_target_live(v_ring_due.then_some(CanvasTarget::Vertical));
+                vr.set_encode_pts(v_encoding.then_some(frame_no));
+                if !v_encoding {
+                    // The ring is the only consumer of this extra pass: no CPU read-back.
+                    vr.set_bgra(false);
+                }
                 let _ = vr.compose(&[Layer {
                     frame: &out,
                     transform: Default::default(),
                     filters: &[],
                 }]);
                 vr.set_encode_pts(None);
+                vr.set_bgra(true);
             }
+            if v_ring_due {
+                if let Some(preview) = vr.shared_target(CanvasTarget::Vertical) {
+                    publish_shared_preview(&shared, CanvasTarget::Vertical, preview);
+                }
+            }
+            // Later vertical work (the next frame, a nested compose) must not land in the ring.
+            vr.set_shared_target_live(None);
             if v_encoding {
                 vr.encoders_tick(frame_no);
             }
             out
         });
+        if let Some(picture) = &vcanvas {
+            vertical_last = Some(picture.clone());
+        }
         // Next sync: sources only a canvas that isn't drawn would show can rest. A change of which canvas is
         // drawn re-checks at the next periodic sync (a quarter of a second).
         let drawn = CanvasUse::from_frame(!main_idle, vcanvas.is_some());
@@ -5516,9 +5638,10 @@ fn rebuild_compositors(
     // retired and the device it lives on is dead, so nothing may still be pinning it when it gets
     // there: drop the publication first. A consumer that acquired the generation keeps its own lease
     // (and the ring with it) until it releases; only the engine's hold goes.
-    *shared.shared_preview.lock() = [None, None];
-    // Both rings die with the device: the next frame re-enables every requested target under the new
-    // epoch, and until then nothing may claim a studio preview can be shown.
+    *shared.shared_preview.lock() = [None, None, None];
+    // Every ring dies with the device: the next frame re-enables every requested target (the
+    // program/preview ones on the main compositor, the vertical one on the vertical renderer)
+    // under the new epoch, and until then nothing may claim a studio preview can be shown.
     shared.studio_preview_ring.store(false, Ordering::Relaxed);
     // The shell's own device is dead too when the compositor drew on it: stop lending it.
     if compositor.uses_window_device() {
@@ -7582,6 +7705,33 @@ mod preview_target_gate_tests {
     fn no_ring_means_no_compose() {
         assert!(!preview_target_due(false, true, false, true));
         assert!(!preview_target_due(false, true, true, true));
+    }
+
+    /// The vertical shared target publishes under the same rule as the studio preview target: the
+    /// first frame of a generation is published so a consumer can acquire the ring, then only a
+    /// held target publishes, and only on its due ticks.
+    #[test]
+    fn an_unheld_vertical_target_publishes_only_the_first_frame_of_a_generation() {
+        assert!(
+            preview_target_due(true, false, false, true),
+            "the first frame of a generation is published even while nobody holds it"
+        );
+        assert!(
+            !preview_target_due(true, false, true, true),
+            "a withheld vertical target publishes nothing after that first frame"
+        );
+        assert!(
+            preview_target_due(true, true, true, true),
+            "held: publishes"
+        );
+        assert!(
+            !preview_target_due(true, true, true, false),
+            "held: still rate-gated"
+        );
+        assert!(
+            !preview_target_due(false, false, false, true),
+            "no vertical ring, no publication"
+        );
     }
 }
 

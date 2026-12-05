@@ -196,6 +196,11 @@ qt_add_qml_module(ferrous_qt
     SOURCES
         textureitem.h
         textureitem.cpp
+        # VerticalPreviewController + its QQuickItem. They live in the qml module
+        # (not add_executable) because VerticalTextureItem is a QML_ELEMENT that
+        # VerticalPanel.qml instantiates.
+        verticalpreviewcontroller.h
+        verticalpreviewcontroller.cpp
     QML_FILES
         ${FERROUS_QML_FILES}
 )

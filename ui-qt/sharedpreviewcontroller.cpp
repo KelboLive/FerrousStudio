@@ -214,7 +214,12 @@ void SharedPreviewController::applyCpuPreview(bool wanted, bool force)
     if (!force && m_cpuPreview == target)
         return;
 
-    const qint32 code = m_bridge->previewSetConfig(wanted, wanted);
+    // The vertical flag is deliberately off: this shell has no CPU consumer for the vertical
+    // canvas. The V dock draws the shared ring when it is live and its schematic otherwise, and
+    // `ferrous_preview_copy_rgba` is still a stub. Passing `wanted` for both made the engine
+    // compose and read back a 720-px vertical picture every frame even when the vertical ring
+    // (or nothing at all) was showing it. Only the egui shell consumes CPU vertical frames.
+    const qint32 code = m_bridge->previewSetConfig(wanted, false);
     if (code == FERROUS_E_UNSUPPORTED) {
         // Older DLL: keep the engine's default (CPU preview on) and never spam.
         m_cpuPreview = -2;
@@ -231,7 +236,8 @@ void SharedPreviewController::applyCpuPreview(bool wanted, bool force)
     m_cpuPreview = target;
     qInfo().noquote() << "[preview-config] engine CPU preview"
                       << (wanted ? "on (a fallback may read its frames)"
-                                 : "off (shared ring is the source; no compose/read-back)");
+                                 : "off (shared ring is the source; no compose/read-back)")
+                      << "| vertical CPU off (its ring or the schematic is the source)";
 }
 
 void SharedPreviewController::setFormat(const QString &name)

@@ -96,6 +96,7 @@ These either remove GPU work or touch only CPU/disk/lifetime:
 | B6 browser shared texture | CEF/WebView2 GPU compositing may add GPU work even as it removes CPU work. Measure; the JPEG/dirty-rect interim is safe. |
 | B7 GPU media | If hardware decode is already on, removing the readback is a win. If it switches software decode to hardware, it raises `VideoDecode`; gate per source and keep software as an option. |
 | B12 auto-tune | Runs a short encode benchmark. User-triggered only; never on idle launch. |
+| Vertical shared preview ring | The vertical canvas is already composed whenever a vertical output or transition needs it; the ring adds a publish of that picture only while the Vertical dock is visible (30 fps, no CPU read-back), and the compose is gated to the ring's due frames when the preview is its only consumer. Measured with `tools/vertical-cost.ps1` (1080p60, 1080x1920 vertical canvas, RTX 4070 Ti SUPER): static scene **8.8 % V-visible vs 8.8 % V-closed**; animated test pattern **17.9 % vs 9.4 %** (per-run counter noise ~±2 pp; the engine's own number is the stable one: vertical compose **0.76 ms/frame** at 30 fps, 1.51 ms before the gate); dock hidden **0.0 %**. |
 | P2-3 10-bit/HDR output | More bandwidth and encoder work. Out of scope until the user chooses it explicitly. |
 
 ### Rejected under this constraint — do not implement as written
@@ -139,6 +140,12 @@ For startup tasks, also record:
 
 For UI tasks, use `log_ui_rate`, `FERROUS_PERF_LOG`, and a 60 s idle capture with the window
 focused and unfocused.
+
+For the vertical preview, `pwsh -File tools/vertical-cost.ps1 -Scene static|animated` measures the
+three states (V visible / V closed / both closed) on a controlled scene, seeded through
+`FERROUS_QT_PROFILE_DIR`, and prints the engine's own vertical-compose time and the dock's
+publication rate. A run whose horizontal preview ends on its local gradient is marked invalid: the
+3D counter is only comparable while both states draw the same program ring.
 
 ---
 

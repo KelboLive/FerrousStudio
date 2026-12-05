@@ -17,28 +17,40 @@ use crate::shared::SharedCanvasRing;
 use crate::shared::{SharedPreview, SharedPreviewFormat};
 use crate::Layer;
 
-/// A shareable canvas this compositor publishes. The shell's three targets map onto two
-/// compositors: `"program"` and `"preview"` are targets of the main renderer, `"vertical"` is the
-/// program target of the vertical renderer (a follow-up; the plumbing here serves it unchanged).
+/// A shareable canvas a compositor publishes. The shell's three targets map onto two compositors:
+/// `"program"` and `"preview"` are targets of the main renderer, `"vertical"` is the program target
+/// of the vertical renderer. That renderer composes at the vertical canvas size (1080x1920, say)
+/// while the main one composes at the program size, so the vertical ring is allocated by the
+/// vertical renderer and never by the main compositor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CanvasTarget {
     /// The program picture: what the outputs encode and the main pane shows.
     Program,
     /// Studio mode's preview scene: composed on its own tick, never on the program's path.
     Preview,
+    /// The vertical canvas's program picture. Owned by the vertical renderer (a separate compositor
+    /// at the vertical canvas size); the main renderer keeps a slot for it but never allocates it.
+    Vertical,
 }
 
 impl CanvasTarget {
-    /// How many targets one compositor hosts.
+    /// Targets the main renderer hosts (program and studio preview). [`Self::ALL`] is this list:
+    /// the vertical target is applied to its own renderer so it cannot be allocated at the main
+    /// canvas size.
     pub const COUNT: usize = 2;
 
-    /// Every target, in index order.
+    /// Every main-renderer target, in index order.
     pub const ALL: [CanvasTarget; Self::COUNT] = [Self::Program, Self::Preview];
+
+    /// Per-target storage arity, covering [`Self::Vertical`] too. Both renderers size their ring
+    /// arrays with this; a renderer only ever allocates the targets it composes.
+    pub const SLOTS: usize = 3;
 
     pub fn index(self) -> usize {
         match self {
             CanvasTarget::Program => 0,
             CanvasTarget::Preview => 1,
+            CanvasTarget::Vertical => 2,
         }
     }
 
@@ -47,19 +59,19 @@ impl CanvasTarget {
         match self {
             CanvasTarget::Program => "program",
             CanvasTarget::Preview => "preview",
+            CanvasTarget::Vertical => "vertical",
         }
     }
 }
 
 impl std::str::FromStr for CanvasTarget {
-    /// `"vertical"` is a real target name that this release does not implement: callers map it to
-    /// an unsupported answer before asking here.
     type Err = ();
 
     fn from_str(name: &str) -> Result<Self, ()> {
         match name {
             "program" => Ok(CanvasTarget::Program),
             "preview" => Ok(CanvasTarget::Preview),
+            "vertical" => Ok(CanvasTarget::Vertical),
             _ => Err(()),
         }
     }
@@ -945,6 +957,9 @@ impl GpuCompositor {
 
     /// [`Self::enable_shared_target`] with a consumer count (`1..=4`): every consumer of the same
     /// generation gets its own fence per slot. `1` is byte-for-byte today's protocol.
+    ///
+    /// The ring is allocated at *this* compositor's canvas size, so enable
+    /// [`CanvasTarget::Vertical`] on the vertical renderer only: it composes the vertical canvas.
     pub fn enable_shared_target_for(
         &mut self,
         target: CanvasTarget,
@@ -1031,9 +1046,11 @@ impl GpuCompositor {
         self.shared_live == Some(target)
     }
 
-    /// Whether the next composition is the program picture destined for the program ring.
+    /// Whether the next composition is destined for a shared ring of any target (program, studio
+    /// preview or vertical). A live ring must draw every composition: a memo hit would skip the
+    /// submit the ring's consumer waits on, so `Renderer` turns the memo off while this is true.
     pub fn shared_preview_live(&self) -> bool {
-        self.shared_live == Some(CanvasTarget::Program)
+        self.shared_live.is_some()
     }
 
     /// Metadata of the last slot submitted to `target`'s ring.
@@ -2665,18 +2682,19 @@ pub struct GpuCompositor {
     preview_generation: u64,
     /// The last composition drew the preview texture.
     preview_drawn: bool,
-    /// The shareable preview rings, one per [`CanvasTarget`] (Windows/DX12). Off unless the engine
-    /// enables a target.
+    /// The shareable preview rings, one slot per [`CanvasTarget`] (Windows/DX12). Off unless the
+    /// engine enables a target; a renderer only allocates the targets it composes (the main one:
+    /// program and preview; the vertical one: vertical).
     #[cfg(windows)]
-    shared_rings: [Option<TargetRing>; CanvasTarget::COUNT],
+    shared_rings: [Option<TargetRing>; CanvasTarget::SLOTS],
     /// Rings retired by a resize/disable, kept alive while a consumer still holds that generation.
     #[cfg(windows)]
     shared_retired: Vec<SharedCanvasRing>,
     /// Metadata of the most recently submitted shared slot, per target (published to the shell).
-    shared_last: [Option<SharedPreview>; CanvasTarget::COUNT],
-    /// The target the next composition goes to. `None` = the private canvas. Only ever
-    /// `Some(Program)` around the program composition; the preview target is composed by
-    /// [`GpuCompositor::compose_side`], which does not go through `record`.
+    shared_last: [Option<SharedPreview>; CanvasTarget::SLOTS],
+    /// The target the next composition goes to. `None` = the private canvas. The program and
+    /// vertical targets are drawn by this compositor's own `record`; the preview target is
+    /// composed by [`GpuCompositor::compose_side`], which does not go through `record`.
     shared_live: Option<CanvasTarget>,
     /// NV12 buffers handed out recently, reused once their frames are dropped (a 1440p frame is
     /// 5.5 MB: a fresh one every frame meant hundreds of MB/s of new memory for the OS to zero).
@@ -2699,7 +2717,10 @@ impl Drop for GpuCompositor {
         // The render thread can be restarted (a settings apply). Hand the shared rings to the
         // process-wide keeper so a Qt frame that still holds a generation can finish sampling.
         let mut rings = std::mem::take(&mut self.shared_retired);
-        for target in CanvasTarget::ALL {
+        for target in CanvasTarget::ALL
+            .into_iter()
+            .chain([CanvasTarget::Vertical])
+        {
             if let Some(existing) = self.shared_rings[target.index()].take() {
                 rings.push(existing.ring);
             }
@@ -3055,10 +3076,10 @@ impl GpuCompositor {
             preview_generation: 0,
             preview_drawn: false,
             #[cfg(windows)]
-            shared_rings: [None, None],
+            shared_rings: [None, None, None],
             #[cfg(windows)]
             shared_retired: Vec::new(),
-            shared_last: [None, None],
+            shared_last: [None, None, None],
             shared_live: None,
             nv12_pool: Vec::new(),
             target_view,
@@ -3415,7 +3436,7 @@ impl GpuCompositor {
         self.spare_yuv.clear();
         self.side_used.clear();
         self.side_held.clear();
-        self.shared_last = [None, None];
+        self.shared_last = [None, None, None];
         self.shared_live = None;
         self.perf_pass_ms = None;
         self.perf_yuv_ms = None;
@@ -4804,11 +4825,10 @@ impl GpuCompositor {
         // tile compose always draws into the persistent canvas and copies it out instead.
         let target_needed =
             self.want_bgra || nv12 || preview.is_some() || self.encode_pts.is_some();
-        let shared_slot = if self.shared_live == Some(CanvasTarget::Program) {
-            self.begin_shared_frame(CanvasTarget::Program)
-        } else {
-            None
-        };
+        // The live target's ring: the program ring on the main renderer, the vertical ring on the
+        // vertical one. A full compose draws straight into its next slot.
+        let shared_target = self.shared_live;
+        let shared_slot = shared_target.and_then(|target| self.begin_shared_frame(target));
         // Consume this frame's damage (a pipelined prime calls `record` twice: the first call draws
         // the tiles, the second sees an empty plan and only copies the finished canvas out).
         let mut tile = std::mem::take(&mut self.tile_plan);
@@ -4829,9 +4849,9 @@ impl GpuCompositor {
             #[cfg(not(windows))]
             Some(()) => (self.target_view.clone(), None),
             None if compose_to_canvas => (self.target_view.clone(), None),
-            None => match shared_slot {
-                Some(slot) => self.shared_frame_targets(CanvasTarget::Program, slot),
-                None => (self.target_view.clone(), None),
+            None => match (shared_target, shared_slot) {
+                (Some(target), Some(slot)) => self.shared_frame_targets(target, slot),
+                _ => (self.target_view.clone(), None),
             },
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -4890,8 +4910,8 @@ impl GpuCompositor {
             // because the shared texture is not a COPY_DST and never leaves the render state the
             // ring's fence hand-off expects).
             if let Some(shared) = shared_slot {
-                if let Some(slot_view) = self.shared_rings[CanvasTarget::Program.index()]
-                    .as_ref()
+                if let Some(slot_view) = shared_target
+                    .and_then(|target| self.shared_rings[target.index()].as_ref())
                     .map(|target| target.ring.slot_view(shared).clone())
                 {
                     self.blit_canvas_to(&mut enc, &slot_view);
@@ -5064,9 +5084,9 @@ impl GpuCompositor {
                 }
             }
         }
-        if let Some(slot) = shared_slot {
-            if let Some(target) = self.shared_rings[CanvasTarget::Program.index()].as_mut() {
-                self.shared_last[CanvasTarget::Program.index()] = Some(target.ring.publish(slot));
+        if let (Some(index), Some(slot)) = (shared_target.map(CanvasTarget::index), shared_slot) {
+            if let Some(ring) = self.shared_rings[index].as_mut() {
+                self.shared_last[index] = Some(ring.ring.publish(slot));
             }
         }
 
@@ -9891,6 +9911,100 @@ mod shared_preview_tests {
             [30, 60, 90, 255],
             "the preview ring holds the preview scene (its own compose)"
         );
+    }
+
+    /// The "vertical" target is the vertical renderer's program ring: it is allocated at the
+    /// vertical canvas size (90x160 here, not the main canvas's 128x64), and that renderer's own
+    /// compose — not an extra pass, not the main picture — is what the ring holds.
+    #[test]
+    fn the_vertical_target_is_allocated_at_the_vertical_canvas_size() {
+        const VW: u32 = 90;
+        const VH: u32 = 160;
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-vertical-target") else {
+            return;
+        };
+        let mut vertical = match GpuCompositor::from_device(&adapter, device, queue, VW, VH, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip vertical-target test: {error:#}");
+                return;
+            }
+        };
+        if vertical.shared_preview_supported().is_err() {
+            eprintln!("skip vertical-target test: not Direct3D 12");
+            return;
+        }
+        vertical
+            .enable_shared_target(CanvasTarget::Vertical, SharedPreviewFormat::Bgra8)
+            .expect("vertical ring");
+        assert_eq!(
+            vertical.size(),
+            (VW, VH),
+            "the vertical renderer composes at the vertical canvas size"
+        );
+        assert_eq!(
+            vertical.shared_target_consumers(CanvasTarget::Vertical),
+            1,
+            "the ring is enabled on the vertical renderer"
+        );
+        assert!(
+            vertical
+                .shared_target_vram(CanvasTarget::Vertical)
+                .is_some(),
+            "slots allocated at 90x160, the vertical canvas size"
+        );
+
+        // The ring is the consumer: no BGRA read-back, one compose (the publication itself).
+        vertical.set_want_bgra(false);
+        let before = vertical.take_pipeline_counters();
+        let frame = VideoFrame::solid(VW, VH, [7, 8, 9, 255]);
+        vertical.set_shared_target_live(Some(CanvasTarget::Vertical));
+        let out = vertical.compose_into(&[layer_of(&frame)], Vec::new(), false);
+        vertical.set_shared_target_live(None);
+        let after = vertical.take_pipeline_counters();
+        assert!(
+            out.data.is_empty(),
+            "no CPU read-back while the ring shows the picture"
+        );
+        assert_eq!(after.readbacks - before.readbacks, 0);
+        assert_eq!(after.compose_passes - before.compose_passes, 1);
+        let meta = vertical
+            .shared_target(CanvasTarget::Vertical)
+            .expect("vertical publication");
+        assert_eq!(
+            (meta.width, meta.height),
+            (VW, VH),
+            "published at the vertical canvas size"
+        );
+        assert!(
+            vertical.shared_target(CanvasTarget::Program).is_none(),
+            "the vertical compositor publishes its vertical ring, not a program ring"
+        );
+
+        // Read it back on D3D11 the way a shell consumer would.
+        let reader = D3d11Readback::new(
+            luid_from_i64(meta.luid),
+            HANDLE(meta.handle as *mut _),
+            HANDLE(meta.fence_handle as *mut _),
+        )
+        .expect("open the published ring on D3D11");
+        let (pitch, data) = reader.read(meta.signal_value).expect("read the slot");
+        let px = D3d11Readback::pixel(&data, pitch, 4, 4).to_vec();
+        reader
+            .release(meta.free_value)
+            .expect("signal the slot free");
+        assert_eq!(px, [7, 8, 9, 255], "the ring holds the vertical picture");
+
+        // The main renderer never hosts it: at the main size there is no vertical ring unless some
+        // caller explicitly enables one there (the engine never does).
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-main-no-vertical") else {
+            return;
+        };
+        if let Ok(main) = GpuCompositor::from_device(&adapter, device, queue, W, H, false) {
+            assert!(main.shared_target_vram(CanvasTarget::Vertical).is_none());
+            assert_eq!(main.shared_target_consumers(CanvasTarget::Vertical), 0);
+        }
     }
 
     /// The invariant that keeps the program honest: a preview side render moves only the passes it

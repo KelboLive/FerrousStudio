@@ -45,9 +45,11 @@ pub struct FerrousPreviewConfig {
 /// Request for one shared preview target's ring. Set `struct_size` to
 /// `sizeof(FerrousSharedPreviewConfig)`.
 ///
-/// `width`/`height` are hints; the ring is allocated at the compositor canvas size and the real
-/// size is reported by [`ferrous_preview_shared_acquire_target`]. Enabling a different format,
-/// consumer count or size creates a new generation once the compositor can render it.
+/// `width`/`height` are hints; the ring is allocated at the canvas size of the renderer that
+/// composes the target (the program size for `"program"`/`"preview"`, the vertical canvas size for
+/// `"vertical"`) and the real size is reported by [`ferrous_preview_shared_acquire_target`].
+/// Enabling a different format, consumer count or size creates a new generation once the renderer
+/// can compose it.
 ///
 /// Additive fields (`max_fps`, `consumers`): a caller that passes the size of the older struct (or
 /// `0`) gets `max_fps = 0` and `consumers = 0`, i.e. the engine defaults and one consumer.
@@ -207,38 +209,26 @@ pub unsafe extern "C" fn ferrous_preview_copy_rgba(
 /// Why a target name was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TargetNameError {
-    /// A real target name this release does not implement.
-    Unsupported,
     /// Not a target name at all.
     Unknown,
 }
 
-/// `"program"` / `"preview"`; `"vertical"` is named but unimplemented.
+/// `"program"`, `"preview"` or `"vertical"` (the vertical renderer's program target).
 fn target_from_name(name: &str) -> Result<CanvasTarget, TargetNameError> {
-    match name {
-        "vertical" => Err(TargetNameError::Unsupported),
-        other => other
-            .parse::<CanvasTarget>()
-            .map_err(|()| TargetNameError::Unknown),
-    }
+    name.parse::<CanvasTarget>()
+        .map_err(|()| TargetNameError::Unknown)
 }
 
-/// The target name the shared-preview calls take (`"program"` / `"preview"`), as an ABI code plus
-/// the message `ferrous_engine_last_error` should carry.
+/// The target name the shared-preview calls take (`"program"` / `"preview"` / `"vertical"`), as an
+/// ABI code plus the message `ferrous_engine_last_error` should carry.
 fn parse_target(handle: &FerrousEngine, name: &str) -> Result<CanvasTarget, FerrousCode> {
     target_from_name(name).map_err(|error| match error {
-        TargetNameError::Unsupported => {
-            remember_error(
-                handle,
-                "the vertical canvas has no shared target in this build; use \"program\" or \"preview\""
-                    .to_string(),
-            );
-            FERROUS_E_UNSUPPORTED
-        }
         TargetNameError::Unknown => {
             remember_error(
                 handle,
-                format!("unknown shared preview target \"{name}\": use \"program\" or \"preview\""),
+                format!(
+                    "unknown shared preview target \"{name}\": use \"program\", \"preview\" or \"vertical\""
+                ),
             );
             FERROUS_E_INVALID
         }
@@ -280,8 +270,9 @@ unsafe fn read_shared_config(
 
 /// Enables (or reconfigures) the shareable D3D12 ring of `target`.
 ///
-/// `target` is `"program"` (the default the old call used) or `"preview"` (studio mode's pane).
-/// `"vertical"` is `FERROUS_E_UNSUPPORTED`; any other name is `FERROUS_E_INVALID` and is named in
+/// `target` is `"program"` (the default the old call used), `"preview"` (studio mode's pane) or
+/// `"vertical"` (the vertical canvas, published by the vertical renderer's own program ring, which
+/// is allocated at the vertical canvas size). Any other name is `FERROUS_E_INVALID` and is named in
 /// `ferrous_engine_last_error`.
 ///
 /// # Safety
@@ -445,9 +436,8 @@ pub unsafe extern "C" fn ferrous_preview_shared_acquire(
 ///
 /// On success `out` is filled and one reference is added to `generation`; pair it with
 /// [`ferrous_preview_shared_release`]. Returns `FERROUS_E_AGAIN` before the first frame is ready,
-/// `FERROUS_E_UNSUPPORTED` when the renderer cannot share a texture (or `target` is `"vertical"`
-/// in this release), and `FERROUS_E_INVALID` for bad pointers/struct sizes or an unknown target.
-/// The handles are borrowed; do not close them.
+/// `FERROUS_E_UNSUPPORTED` when the renderer cannot share a texture, and `FERROUS_E_INVALID` for
+/// bad pointers/struct sizes or an unknown target. The handles are borrowed; do not close them.
 ///
 /// # Safety
 /// `handle` must be live; `target` must be null or NUL-terminated UTF-8; `out` must be writable for
@@ -623,12 +613,13 @@ mod tests {
     }
 
     #[test]
-    fn target_names_are_program_and_preview_and_vertical_is_unsupported() {
+    fn target_names_are_program_preview_and_vertical() {
         assert_eq!(target_from_name("program"), Ok(CanvasTarget::Program));
         assert_eq!(target_from_name("preview"), Ok(CanvasTarget::Preview));
         assert_eq!(
             target_from_name("vertical"),
-            Err(TargetNameError::Unsupported)
+            Ok(CanvasTarget::Vertical),
+            "\"vertical\" is the vertical renderer's program target"
         );
         assert_eq!(target_from_name("Program"), Err(TargetNameError::Unknown));
         assert_eq!(target_from_name(""), Err(TargetNameError::Unknown));

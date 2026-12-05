@@ -299,9 +299,10 @@ int32_t ferrous_preview_shared_enable(FerrousEngine*, const FerrousSharedPreview
 int32_t ferrous_preview_shared_disable(FerrousEngine*);
 int32_t ferrous_preview_shared_acquire(FerrousEngine*, FerrousSharedPreview*);
 int32_t ferrous_preview_shared_release(FerrousEngine*, uint64_t generation);
-/* Target-aware calls: target is "program" or "preview" ("vertical" is FERROUS_E_UNSUPPORTED,
-   an unknown name is FERROUS_E_INVALID and is named in the last error). Release stays generation-
-   keyed: generations are process-unique across targets. */
+/* Target-aware calls: target is "program", "preview" or "vertical" (the vertical renderer's
+   program picture, at the vertical canvas size; an unknown name is FERROUS_E_INVALID and is
+   named in the last error). Release stays generation-keyed: generations are process-unique
+   across targets. */
 int32_t ferrous_preview_shared_enable_target(FerrousEngine*, const char *target,
                                              const FerrousSharedPreviewConfig*);
 int32_t ferrous_preview_shared_disable_target(FerrousEngine*, const char *target);

@@ -69,6 +69,85 @@ QByteArray escapedJson(const QByteArray &utf8)
     return out;
 }
 
+// The live settings document's destinations as the session map the stream
+// entry point accepts: {"Name": ["server", "key"], ...}. The engine matches a
+// destination by name; a caller-supplied pair wins so a per-session key is not
+// replaced by the saved one. Every name/server/key is escaped here, and the
+// resulting document is wiped by the caller after the FFI has copied it.
+QByteArray destinationsFromSettings(const QString &settingsJson,
+                                   const QJsonObject &overrides)
+{
+    QByteArray out("{");
+    bool first = true;
+    QStringList seen;
+
+    const auto append = [&out, &first, &seen](const QString &name, const QString &server,
+                                              const QString &key) {
+        if (name.isEmpty() || seen.contains(name))
+            return;
+        seen.append(name);
+        if (!first)
+            out += ',';
+        first = false;
+        out += '"';
+        out += escapedJson(name.toUtf8());
+        out += "\":[\"";
+        out += escapedJson(server.toUtf8());
+        out += "\",\"";
+        out += escapedJson(key.toUtf8());
+        out += "\"]";
+    };
+
+    for (auto it = overrides.begin(); it != overrides.end(); ++it) {
+        const QJsonArray pair = it.value().toArray();
+        if (pair.size() < 2)
+            continue;
+        append(it.key(), pair.at(0).toString(), pair.at(1).toString());
+    }
+
+    const QJsonDocument document = QJsonDocument::fromJson(settingsJson.toUtf8());
+    if (document.isObject()) {
+        const QJsonArray destinations =
+            document.object().value(QStringLiteral("destinations")).toArray();
+        for (const QJsonValue &value : destinations) {
+            const QJsonObject destination = value.toObject();
+            append(destination.value(QStringLiteral("name")).toString(),
+                   destination.value(QStringLiteral("server")).toString(),
+                   destination.value(QStringLiteral("key")).toString());
+        }
+    }
+
+    out += '}';
+    return out;
+}
+
+// A stream session document with the live settings destinations in it. The
+// caller's `main` (and any destination it supplied) is kept; a missing
+// `main` is left missing so the engine uses the saved server and key.
+QByteArray sessionWithDestinations(const QString &sessionJson, const QString &settingsJson)
+{
+    QJsonParseError parseError{};
+    const QJsonDocument parsed = QJsonDocument::fromJson(sessionJson.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !parsed.isObject())
+        return sessionJson.toUtf8();
+
+    QJsonObject session = parsed.object();
+    const QJsonObject overrides = session.value(QStringLiteral("destinations")).toObject();
+    session.remove(QStringLiteral("destinations"));
+
+    QByteArray out = QJsonDocument(session).toJson(QJsonDocument::Compact);
+    if (!out.endsWith('}'))
+        return sessionJson.toUtf8();
+    const bool empty = out == QByteArrayLiteral("{}");
+    out.chop(1);
+    if (!empty)
+        out += ',';
+    out += "\"destinations\":";
+    out += destinationsFromSettings(settingsJson, overrides);
+    out += '}';
+    return out;
+}
+
 QString codeText(qint32 code)
 {
     switch (code) {
@@ -575,6 +654,9 @@ void EngineBridge::reset()
     m_previewDisable = nullptr;
     m_previewAcquire = nullptr;
     m_previewRelease = nullptr;
+    m_previewEnableTarget = nullptr;
+    m_previewDisableTarget = nullptr;
+    m_previewAcquireTarget = nullptr;
     m_previewSetConfig = nullptr;
     m_streamStart = nullptr;
     m_streamStop = nullptr;
@@ -889,6 +971,14 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_preview_shared_acquire"));
     m_previewRelease = reinterpret_cast<PreviewSharedReleaseFn>(
         m_library->resolve("ferrous_preview_shared_release"));
+    // Optional: the target-named ring ("preview"/"vertical"). A DLL that predates
+    // them keeps the program-only path and the Vertical dock stays schematic.
+    m_previewEnableTarget = reinterpret_cast<PreviewSharedEnableTargetFn>(
+        m_library->resolve("ferrous_preview_shared_enable_target"));
+    m_previewDisableTarget = reinterpret_cast<PreviewSharedDisableTargetFn>(
+        m_library->resolve("ferrous_preview_shared_disable_target"));
+    m_previewAcquireTarget = reinterpret_cast<PreviewSharedAcquireTargetFn>(
+        m_library->resolve("ferrous_preview_shared_acquire_target"));
     m_previewSetConfig = reinterpret_cast<PreviewSetConfigFn>(
         m_library->resolve("ferrous_preview_set_config"));
     m_streamStart = reinterpret_cast<StreamStartFn>(
@@ -1001,6 +1091,9 @@ void EngineBridge::probe()
         {"ferrous_preview_shared_disable", m_previewDisable != nullptr, false},
         {"ferrous_preview_shared_acquire", m_previewAcquire != nullptr, false},
         {"ferrous_preview_shared_release", m_previewRelease != nullptr, false},
+        {"ferrous_preview_shared_enable_target", m_previewEnableTarget != nullptr, false},
+        {"ferrous_preview_shared_disable_target", m_previewDisableTarget != nullptr, false},
+        {"ferrous_preview_shared_acquire_target", m_previewAcquireTarget != nullptr, false},
         {"ferrous_preview_set_config", m_previewSetConfig != nullptr, false},
         {"ferrous_stream_start", m_streamStart != nullptr, false},
         {"ferrous_stream_stop", m_streamStop != nullptr, false},
@@ -1180,13 +1273,24 @@ bool EngineBridge::startStreamWithCredentials(const QString &server, const QByte
 
     const QByteArray serverUtf8 = server.toUtf8();
     QByteArray escapedKey = escapedJson(key);
+    // The live destinations are added explicitly so a Vertical (or any other)
+    // destination starts with this session instead of relying on the engine's
+    // saved-settings fallback. A caller-supplied key is never logged.
+    QString settings = settingsJson();
+    QByteArray destinations = destinationsFromSettings(settings, QJsonObject());
+    settings.fill(QChar('\0'));
+    settings.clear();
     QByteArray document;
-    document.reserve(serverUtf8.size() + escapedKey.size() + 48);
+    document.reserve(serverUtf8.size() + escapedKey.size() + destinations.size() + 64);
     document += "{\"main\":[\"";
     document += escapedJson(serverUtf8);
     document += "\",\"";
     document += escapedKey;
-    document += "\"],\"destinations\":{}}";
+    document += "\"],\"destinations\":";
+    document += destinations;
+    document += '}';
+    destinations.fill('\0');
+    destinations.clear();
     escapedKey.fill('\0');
     escapedKey.clear();
 
@@ -1273,7 +1377,15 @@ qint32 EngineBridge::streamStartJson(const QString &sessionJson)
 {
     if (m_engine == nullptr || m_streamStart == nullptr)
         return FERROUS_E_NOT_RUNNING;
-    QByteArray document = sessionJson.toUtf8();
+    // Read the live settings here (GUI thread, before the FFI call) and add
+    // every configured destination to the session document. The saved
+    // document is read-only here: it is fetched, copied into the document and
+    // dropped. The document itself is wiped after the call because a custom
+    // session may carry a stream key.
+    QString settings = settingsJson();
+    QByteArray document = sessionWithDestinations(sessionJson, settings);
+    settings.fill(QChar('\0'));
+    settings.clear();
     const qint32 code = m_streamStart(m_engine, document.constData());
     // The FFI copies the document into its worker job. Never keep or log it:
     // a custom session may carry a stream key.
@@ -4923,4 +5035,65 @@ int EngineBridge::previewSharedRelease(quint64 generation)
     if (m_engine == nullptr || m_previewRelease == nullptr)
         return FERROUS_E_UNSUPPORTED;
     return m_previewRelease(m_engine, generation);
+}
+
+bool EngineBridge::previewSharedTargetResolved() const
+{
+    return previewSharedResolved() && m_previewEnableTarget != nullptr
+        && m_previewDisableTarget != nullptr && m_previewAcquireTarget != nullptr;
+}
+
+int EngineBridge::previewSharedEnableTarget(const QString &target, quint32 width,
+                                            quint32 height, quint32 format)
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_previewEnableTarget == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    const QByteArray name = target.toUtf8();
+    if (name.isEmpty() || name.contains('\0'))
+        return FERROUS_E_INVALID;
+    FerrousSharedPreviewConfig config{};
+    config.struct_size = sizeof(FerrousSharedPreviewConfig);
+    // 0x0 are hints, not a resize request: the ring is allocated at the target's
+    // compositor canvas size and the real size comes back from acquire_target.
+    config.width = width;
+    config.height = height;
+    config.format = format;
+    // The vertical pane is an editor view (docs/GPU-BUDGET.md: publish less, not more). It never
+    // needs more than the pane's cadence, so the target defaults to 30 fps unless the measurement
+    // hook overrides it. 0 = the engine's default for the target.
+    static const quint32 ringFps = [] {
+        bool ok = false;
+        const uint parsed = qEnvironmentVariableIntValue("FERROUS_VERTICAL_RING_FPS", &ok);
+        return (ok && parsed <= 240) ? quint32(parsed) : quint32(30);
+    }();
+    config.max_fps = ringFps;
+    config.consumers = 1;
+    return m_previewEnableTarget(m_engine, name.constData(), &config);
+}
+
+int EngineBridge::previewSharedDisableTarget(const QString &target)
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_previewDisableTarget == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    const QByteArray name = target.toUtf8();
+    if (name.isEmpty() || name.contains('\0'))
+        return FERROUS_E_INVALID;
+    return m_previewDisableTarget(m_engine, name.constData());
+}
+
+int EngineBridge::previewSharedAcquireTarget(const QString &target, FerrousSharedPreview *out)
+{
+    if (out == nullptr)
+        return FERROUS_E_INVALID;
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_previewAcquireTarget == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    const QByteArray name = target.toUtf8();
+    if (name.isEmpty() || name.contains('\0'))
+        return FERROUS_E_INVALID;
+    std::memset(out, 0, sizeof(*out));
+    out->struct_size = sizeof(FerrousSharedPreview);
+    return m_previewAcquireTarget(m_engine, name.constData(), out);
 }

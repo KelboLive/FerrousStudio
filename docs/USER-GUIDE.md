@@ -15,7 +15,8 @@ Working: engine lifecycle, the program preview, Scenes/Sources/Properties, Contr
 stream, replay, virtual camera), Mixer (solo, master gain, live device switching, per-track
 loudness), Stats, Performance, the Filters tab, the VST3 tab, the Browser dock, the Soundboard dock
 (no audio yet), the TikTok LIVE docks, the Multiview dock (configuration only), the Vertical canvas
-dock (schematic preview), global hotkeys, the obs-websocket remote server, first-run migration,
+dock (live vertical preview through the shared GPU ring, with the placement editor and schematic as
+its fallback), global hotkeys, the obs-websocket remote server, first-run migration,
 Setup & Benchmark, Pre-flight, Import from OBS, Save diagnostics and Settings.
 
 Not in this build — plainly:

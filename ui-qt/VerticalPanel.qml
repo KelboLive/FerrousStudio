@@ -9,10 +9,14 @@ import QtQuick.Layouts
 // `ferrous_vertical_validate_json` and Apply writes the scene's `vertical`
 // array through `ferrous_engine_set_collection`, then reads it back.
 //
-// The canvas below is a SCHEMATIC preview: placement boxes (x/y/scale/rotation,
-// crop-aware), the advisory safe-area bands from the crate's presets and a
-// label per source. The shell does not draw a live vertical frame; the engine
-// renders from the same placements once they are applied.
+// The canvas below draws the engine's "vertical" shared-preview target while
+// that target is live (the already-composed vertical frame, imported as a
+// scene-graph texture — no second render and no CPU read-back), with the
+// placement boxes (x/y/scale/rotation, crop-aware), the advisory safe-area
+// bands from the crate's presets and a label per source on top of it. When the
+// target is unavailable the same boxes are the schematic preview, with the
+// reason in the notice below the header. The engine renders from the same
+// placements once they are applied.
 Rectangle {
     id: root
 
@@ -128,8 +132,14 @@ Rectangle {
             }
 
             MiniChip {
-                label: "SCHEMATIC PREVIEW"
-                highlight: Theme.warn
+                // Live means the shared vertical ring is delivering frames; the
+                // schematic is the fallback, never the default.
+                label: verticalPreview.live
+                       ? "LIVE VERTICAL" + (verticalPreview.fps > 0
+                                            ? " · " + Math.round(verticalPreview.fps) + " fps"
+                                            : "")
+                       : "SCHEMATIC PREVIEW"
+                highlight: verticalPreview.live ? Theme.ok : Theme.warn
             }
 
             Item { Layout.fillWidth: true }
@@ -155,16 +165,24 @@ Rectangle {
             radius: Theme.radiusSm
             color: Theme.surface
             border.width: 1
-            border.color: Theme.warn
+            border.color: verticalPreview.live ? Theme.ok : Theme.warn
 
             Text {
                 id: noticeText
                 anchors.fill: parent
                 anchors.margins: 5
-                text: "Schematic preview. These are the scene's vertical placement boxes and the "
-                      + "advisory safe-area bands, not a live vertical frame. The engine renders "
-                      + "the same placements; Apply stores them in the scene."
-                color: Theme.warn
+                text: verticalPreview.live
+                      ? "Live vertical canvas. The picture is the engine's already-composed vertical "
+                        + "frame, imported as a shared BGRA8 texture; the boxes and safe-area bands "
+                        + "below are the placements drawn on top of it."
+                      : "Schematic preview. "
+                        + (verticalPreview.reasonText !== ""
+                           ? verticalPreview.reasonText + " "
+                           : "")
+                        + "These are the scene's vertical placement boxes and the advisory "
+                        + "safe-area bands, not a live vertical frame. The engine renders the same "
+                        + "placements; Apply stores them in the scene."
+                color: verticalPreview.live ? Theme.ok : Theme.warn
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
@@ -215,6 +233,10 @@ Rectangle {
                           + " · " + verticalBridge.aspectText
                           + (verticalBridge.presetId === "custom" ? " · custom" : "")
                           + " · editor canvas (output size: Settings → Video)"
+                          + (verticalPreview.live
+                             ? " · live texture " + verticalPreview.width + "×"
+                               + verticalPreview.height
+                             : "")
                     color: Theme.faint
                     font.family: Theme.monoFont
                     font.pixelSize: Theme.fontMicro
@@ -244,6 +266,21 @@ Rectangle {
                         color: Theme.panel
                         border.width: 1
                         border.color: Theme.border
+                    }
+
+                    // Live vertical picture: the engine's shared BGRA8 ring for the
+                    // "vertical" target, imported as a scene-graph texture (the same
+                    // protocol as the horizontal Preview pane: shared fence waited
+                    // before sampling, free_value signalled after submission, no CPU
+                    // read-back and no second render of the scene). The item is
+                    // aspect-correct by construction — the frame is the canvas — so
+                    // it fills the frame exactly. It stays visible so it keeps
+                    // acquiring; it draws nothing while the ring is not delivering,
+                    // which reveals the schematic beneath.
+                    VerticalTextureItem {
+                        id: verticalTexture
+                        anchors.fill: parent
+                        controller: verticalPreview
                     }
 
                     // Top / bottom platform chrome (advisory; from the crate).

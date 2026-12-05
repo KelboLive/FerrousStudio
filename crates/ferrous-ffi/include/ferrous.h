@@ -1311,8 +1311,9 @@ FerrousCode ferrous_preview_copy_rgba(struct FerrousEngine *handle, uint8_t *dst
 /**
  * Enables (or reconfigures) the shareable D3D12 ring of `target`.
  *
- * `target` is `"program"` (the default the old call used) or `"preview"` (studio mode's pane).
- * `"vertical"` is `FERROUS_E_UNSUPPORTED`; any other name is `FERROUS_E_INVALID` and is named in
+ * `target` is `"program"` (the default the old call used), `"preview"` (studio mode's pane) or
+ * `"vertical"` (the vertical renderer's program picture, allocated at the vertical canvas size).
+ * Any other name is `FERROUS_E_INVALID` and is named in
  * `ferrous_engine_last_error`.
  *
  * # Safety
@@ -1359,8 +1360,8 @@ FerrousCode ferrous_preview_shared_acquire(struct FerrousEngine *handle, struct 
  *
  * On success `out` is filled and one reference is added to `generation`; pair it with
  * [`ferrous_preview_shared_release`]. Returns `FERROUS_E_AGAIN` before the first frame is ready,
- * `FERROUS_E_UNSUPPORTED` when the renderer cannot share a texture (or `target` is `"vertical"`
- * in this release), and `FERROUS_E_INVALID` for bad pointers/struct sizes or an unknown target.
+ * `FERROUS_E_UNSUPPORTED` when the renderer cannot share a texture, and `FERROUS_E_INVALID` for
+ * bad pointers/struct sizes or an unknown target.
  * The handles are borrowed; do not close them.
  *
  * # Safety

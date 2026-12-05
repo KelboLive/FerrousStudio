@@ -353,6 +353,20 @@ public:
     int previewSharedAcquire(FerrousSharedPreview *out);
     int previewSharedRelease(quint64 generation);
 
+    // ---- Target-named shared preview (docs/PLAN-STUDIO-RENDER.md §5) --------
+    // The calls above stay "program". These name the target and are what the
+    // Vertical dock uses (`"vertical"`). Release stays the generation-scoped
+    // call above: generations are process-unique across targets.
+    //
+    // Same locking as the calls above: safe from the scene-graph render thread
+    // while the GUI thread probes/enables, and the handle cannot be destroyed
+    // mid-call.
+    bool previewSharedTargetResolved() const;
+    int previewSharedEnableTarget(const QString &target, quint32 width, quint32 height,
+                                  quint32 format);
+    int previewSharedDisableTarget(const QString &target);
+    int previewSharedAcquireTarget(const QString &target, FerrousSharedPreview *out);
+
     // Tells the engine which CPU preview canvases the shell still reads.
     // `ferrous_preview_set_config` runs the 1280-px compose pass, the BGRA
     // read-back and the frame notification for every enabled canvas, every
@@ -572,6 +586,13 @@ private:
     using PreviewSharedDisableFn = qint32 (*)(FerrousEngine *);
     using PreviewSharedAcquireFn = qint32 (*)(FerrousEngine *, FerrousSharedPreview *);
     using PreviewSharedReleaseFn = qint32 (*)(FerrousEngine *, quint64);
+    // Target-named variants ("program" | "preview" | "vertical", docs/PLAN-STUDIO-RENDER.md §5).
+    // `preview` and `vertical` are additive exports: a DLL that predates them leaves these null.
+    using PreviewSharedEnableTargetFn = qint32 (*)(FerrousEngine *, const char *,
+                                                   const FerrousSharedPreviewConfig *);
+    using PreviewSharedDisableTargetFn = qint32 (*)(FerrousEngine *, const char *);
+    using PreviewSharedAcquireTargetFn = qint32 (*)(FerrousEngine *, const char *,
+                                                    FerrousSharedPreview *);
     using PreviewSetConfigFn = qint32 (*)(FerrousEngine *, const FerrousPreviewConfig *);
     using StreamStartFn = qint32 (*)(FerrousEngine *, const char *);
     using StreamStopFn = void (*)(FerrousEngine *);
@@ -716,6 +737,9 @@ private:
     PreviewSharedDisableFn m_previewDisable = nullptr;
     PreviewSharedAcquireFn m_previewAcquire = nullptr;
     PreviewSharedReleaseFn m_previewRelease = nullptr;
+    PreviewSharedEnableTargetFn m_previewEnableTarget = nullptr;
+    PreviewSharedDisableTargetFn m_previewDisableTarget = nullptr;
+    PreviewSharedAcquireTargetFn m_previewAcquireTarget = nullptr;
     PreviewSetConfigFn m_previewSetConfig = nullptr;
     StreamStartFn m_streamStart = nullptr;
     StreamStopFn m_streamStop = nullptr;

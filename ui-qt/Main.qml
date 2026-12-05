@@ -505,6 +505,17 @@ ApplicationWindow {
         value: previewPanel.visible && root.visible && root.visibility !== Window.Minimized
     }
 
+    // Vertical dock: same demand signal as the Preview pane, for the same reason. The vertical
+    // shared ring is a request, and a requested ring keeps the vertical canvas composing, so only a
+    // visible dock (KDDW reports a closed dock and a non-current tab as `visible: false`) in a
+    // non-minimised window may ask for it.
+    Binding {
+        target: verticalPreview
+        property: "paneVisible"
+        when: root.layoutReady
+        value: verticalPanel.visible && root.visible && root.visibility !== Window.Minimized
+    }
+
     onNativeFallbackChanged: {
         sharedPreview.enabled = !nativeFallback
         previewBridge.enabled = nativeFallback
@@ -1890,6 +1901,16 @@ ApplicationWindow {
                     dockLayout.resetToDefault()
             }
             root.layoutReady = true
+            if (showPanelName !== "") {
+                for (let i = 0; i < root.dockWidgets.length; ++i) {
+                    const dw = root.dockWidgets[i]
+                    if (dw.uniqueName === showPanelName) {
+                        dw.open()
+                        dockLayout.activatePanel(showPanelName)
+                        break
+                    }
+                }
+            }
             if (hidePanelName !== "") {
                 if (hidePanelDelayMs > 0)
                     hidePanelTimer.start()

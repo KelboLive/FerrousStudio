@@ -1477,16 +1477,21 @@ fn shared_preview_target_names_are_checked_before_any_work() {
             FERROUS_E_INVALID
         );
 
-        // "vertical" is a real target this build does not implement: unsupported, not "unknown".
-        assert_eq!(
-            ferrous_preview_shared_enable_target(ptr, vertical.as_ptr(), &config),
-            FERROUS_E_UNSUPPORTED
+        // "vertical" is a real target name now (the vertical renderer's program ring). On an engine
+        // without shared-preview support it may still be unsupported - but never "unknown", and the
+        // error must not claim the target does not exist any more.
+        let vertical_enable = ferrous_preview_shared_enable_target(ptr, vertical.as_ptr(), &config);
+        assert_ne!(
+            vertical_enable, FERROUS_E_INVALID,
+            "'vertical' is a known target name"
         );
-        assert!(
-            handle_error(ptr).contains("vertical"),
-            "the unsupported target is named: {}",
-            handle_error(ptr)
-        );
+        if vertical_enable == FERROUS_E_UNSUPPORTED {
+            assert!(
+                !handle_error(ptr).contains("no shared target"),
+                "vertical is a target now: {}",
+                handle_error(ptr)
+            );
+        }
         // A name that is not a target at all is invalid, and named.
         assert_eq!(
             ferrous_preview_shared_enable_target(ptr, bogus.as_ptr(), &config),

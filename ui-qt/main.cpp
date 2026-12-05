@@ -20,6 +20,7 @@
 #include "statsbridge.h"
 #include "tiktokbridge.h"
 #include "verticalbridge.h"
+#include "verticalpreviewcontroller.h"
 #include "vst3bridge.h"
 #include "webviewhost.h"
 
@@ -337,6 +338,14 @@ int main(int argc, char *argv[])
 
     SharedPreviewController sharedPreview(&bridge);
 
+    // The Vertical dock draws the engine's "vertical" shared-preview target: the
+    // same BGRA8 ring + shared fence protocol as the Preview pane, so the live
+    // vertical frame is imported as a texture (no CPU read-back, no second render
+    // of the scene). It is enabled only while the dock is on screen (Main.qml's
+    // paneVisible binding) and falls back to the schematic when the engine cannot
+    // publish the target.
+    VerticalPreviewController verticalPreview(&bridge);
+
     // Persistence goes to the real profile location in normal runs, and into
     // the screenshot directory for --verify / --verify-restore so evidence runs
     // never touch a user profile. --layout-file overrides both.
@@ -368,6 +377,12 @@ int main(int argc, char *argv[])
     const int hideAfterIndex = arguments.indexOf(QStringLiteral("--hide-panel-after"));
     if (hideAfterIndex >= 0 && hideAfterIndex + 1 < arguments.size())
         hidePanelDelayMs = arguments.at(hideAfterIndex + 1).toInt();
+    // The symmetric evidence flag: open one panel after the layout is applied (the vertical dock
+    // starts closed), so a measurement can compare a visible panel with the same panel hidden.
+    QString showPanelName;
+    const int showPanelIndex = arguments.indexOf(QStringLiteral("--show-panel"));
+    if (showPanelIndex >= 0 && showPanelIndex + 1 < arguments.size())
+        showPanelName = arguments.at(showPanelIndex + 1);
 
     // Evidence/test override for the TikTok settings document. Given, the
     // bridge also uses an in-memory token store, so a packaged smoke test never
@@ -708,6 +723,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("statsBridge"), &stats);
     qml.rootContext()->setContextProperty(QStringLiteral("previewBridge"), &preview);
     qml.rootContext()->setContextProperty(QStringLiteral("sharedPreview"), &sharedPreview);
+    qml.rootContext()->setContextProperty(QStringLiteral("verticalPreview"), &verticalPreview);
     qml.rootContext()->setContextProperty(QStringLiteral("dockLayout"), &dockLayout);
     qml.rootContext()->setContextProperty(QStringLiteral("a11yProbe"), &probe);
     qml.rootContext()->setContextProperty(QStringLiteral("browserBridge"), &browser);
@@ -733,6 +749,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("verifyDir"), verifyDir);
     qml.rootContext()->setContextProperty(QStringLiteral("hidePanelName"), hidePanelName);
     qml.rootContext()->setContextProperty(QStringLiteral("hidePanelDelayMs"), hidePanelDelayMs);
+    qml.rootContext()->setContextProperty(QStringLiteral("showPanelName"), showPanelName);
     // Accessibility pass: Windows' animation switch, read once and consumed by
     // Theme.reduceMotion (a 0 ms transition still applies its final value).
     const bool animationsEnabled = osAnimationsEnabled();
