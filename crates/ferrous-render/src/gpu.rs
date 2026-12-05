@@ -2352,24 +2352,50 @@ static SHARED_PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// change recreates the compositor and therefore the wgpu device; keeping these rings here (and
 /// hence their wgpu textures, which keep the device alive) makes an in-flight Qt frame safe.
 #[cfg(windows)]
-static RETIRED_SHARED_RINGS: std::sync::Mutex<Vec<SharedCanvasRing>> =
+static RETIRED_SHARED_RINGS: std::sync::Mutex<Vec<(SharedCanvasRing, std::time::Instant)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// How long a retired generation may stay "held" before the lease is treated as leaked. A consumer
+/// releases its lease every Qt frame, so a generation untouched for this long is a bug (a wedged
+/// render thread or an abandoned acquire); keeping it would pin the whole D3D12 device for the life of
+/// the process. Dropping it is the last resort and is logged.
+#[cfg(windows)]
+const RETIRED_RING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(windows)]
+fn retain_live_rings(rings: &mut Vec<(SharedCanvasRing, std::time::Instant)>) {
+    let now = std::time::Instant::now();
+    rings.retain(|(ring, kept)| {
+        let live = ring.in_use();
+        let age = now.duration_since(*kept);
+        if live && age > RETIRED_RING_MAX_AGE {
+            log::warn!(
+                "[ring] retired shared generation {} still held after {:.1}s; dropping it (leaked lease)",
+                ring.generation(),
+                age.as_secs_f32()
+            );
+            return false;
+        }
+        live
+    });
+}
 
 #[cfg(windows)]
 fn prune_retired_rings() {
     let mut rings = RETIRED_SHARED_RINGS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    rings.retain(SharedCanvasRing::in_use);
+    retain_live_rings(&mut rings);
 }
 
 #[cfg(windows)]
 fn keep_retired_rings(rings: impl IntoIterator<Item = SharedCanvasRing>) {
+    let now = std::time::Instant::now();
     let mut keeper = RETIRED_SHARED_RINGS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    keeper.extend(rings);
-    keeper.retain(SharedCanvasRing::in_use);
+    keeper.extend(rings.into_iter().map(|ring| (ring, now)));
+    retain_live_rings(&mut keeper);
 }
 
 /// A retired shared-preview ring that is still kept, for the per-rebuild log line and the probe.
@@ -2388,7 +2414,7 @@ pub fn retired_shared_rings() -> Vec<RetiredRingInfo> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
-            .map(|r| RetiredRingInfo {
+            .map(|(r, _)| RetiredRingInfo {
                 generation: r.generation(),
                 users: r.users(),
             })
