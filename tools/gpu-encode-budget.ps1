@@ -22,6 +22,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# `pwsh -File` passes `-Rows a,b,c` as ONE literal token; split it the same way
+# tools/pipeline-budget.ps1 handles -Scenes.
+$Rows = @($Rows | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 if (-not (Test-Path $Exe)) { throw "exe not found: $Exe" }
