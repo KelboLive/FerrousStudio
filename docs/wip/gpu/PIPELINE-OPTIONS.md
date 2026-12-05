@@ -13,10 +13,11 @@ Options, cheapest to deepest:
 
 ## 1. Encoder profile (hours; quality trade, no code risk)
 
-`FERROUS_NVENC_LOOKAHEAD=0` measured **9.6 % vs 11.6 %**. B-frames (default 2) are under measurement.
-A "Performance" profile = no look-ahead, B-frames 0, preset p3, CQ raised one step to compensate.
-Compression efficiency drops a few percent at the same bitrate; visual quality at high bitrate is
-close. OBS exposes both and defaults them off for recordings.
+Measured end to end with `tools/gpu-encode-budget.ps1`:
+default (B=2, look-ahead 8) **12.2 %**; B-frames 0 **10.5 %**; low-GPU (B=0, look-ahead 0, p3)
+**10.0 % / 16.1 % peak**. The whole feature surface is therefore **~2.2 pp** — real, safe and
+user-selectable, but not the 6.5 pp. Compression efficiency drops a few percent at the same bitrate;
+visual quality at high bitrate is close. OBS exposes both and defaults them off for recordings.
 
 Ship as a setting ("Encoding effort: Performance / Balanced / Quality"), default Balanced.
 

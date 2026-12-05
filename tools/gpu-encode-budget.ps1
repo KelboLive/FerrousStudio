@@ -114,7 +114,7 @@ foreach ($name in $Rows) {
         $row.Row, $(if ($row.Valid) { "ok  " } else { "BAD " }), $row.D3dAvg, $row.D3dMax, $row.VencAvg, $row.Note
 }
 
-if ($Csv) { $results | Export-Csv -NoTypeInformation -Path $Csv }
+if ($Csv) { $results | Export-Csv -Path $Csv }
 $bad = @($results | Where-Object { -not $_.Valid })
 if ($bad.Count) { "INVALID ROWS: " + (($bad | ForEach-Object Row) -join ", "); exit 1 }
 exit 0

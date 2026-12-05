@@ -26,6 +26,8 @@ the app's own timestamps agree.
 | NVENC, display capture, 1080p60 | **10.9 % / 15.6 %** | 5.6–6.0 % | baseline |
 | **libx264** (FFmpeg process), same scene | **5.1 % / 11.6 %** | – | NVENC path costs **+5.8–6.6 pp** |
 | NVENC, `FERROUS_NVENC_LOOKAHEAD=0` | **9.6 % / 16.9 %** | 5.6 % | look-ahead is **2.0 pp**, not the rest (validated run: encoder session present, VideoEncode 6.2 vs 5.6 %) |
+| NVENC, **B-frames 0** | **10.5 % / 17.8 %** | 6.5 % | B-frames are **1.7 pp** of the 12.2 % default |
+| NVENC, **low-GPU profile** (B=0, look-ahead 0, p3) | **10.0 % / 16.1 %** | 4.9 % | the whole feature surface is **2.2 pp**; the rest is the hand-off |
 | NVENC, p1 vs p4 | 9.0 % vs 10.5 % | 3.3 % vs 6.0 % | preset moves VideoEncode, not the 6 pp |
 | NVENC, **D1-B** (`slot_shared=1`) | 13.1 % / 18.5 % | – | both copies removed (`canvas copies 0`, `slot copies 0`), 3D **did not fall**; also loses B3 tiling |
 | NVENC at 720p vs 1440p canvas | **10.9 % vs 10.9 %** | – | not pixel-bound |
