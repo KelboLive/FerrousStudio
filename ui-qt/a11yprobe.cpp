@@ -192,16 +192,12 @@ bool A11yProbe::sendKeyTo(QObject *windowObject, int key, int modifiers)
     return press.isAccepted() || release.isAccepted();
 }
 
-bool A11yProbe::sendKeyToFocus(int key, int modifiers)
+bool A11yProbe::sendKeyToItem(QObject *itemObject, int key, int modifiers)
 {
-    QWindow *window = nullptr;
-    if (auto *item = qobject_cast<QQuickItem *>(QGuiApplication::focusObject()))
-        window = item->window();
-    if (!window)
-        window = QGuiApplication::focusWindow();
-    if (!window)
-        window = qobject_cast<QWindow *>(m_window.data());
-    return sendKeyTo(window, key, modifiers);
+    auto *item = qobject_cast<QQuickItem *>(itemObject);
+    if (!item || !item->window())
+        return false;
+    return sendKeyTo(item->window(), key, modifiers);
 }
 
 bool A11yProbe::sendTab(bool backwards)

@@ -56,9 +56,9 @@ public:
     // Same, to an explicit window: a floated panel is its own QQuickWindow, and a key event sent
     // to the root window never reaches its focus item.
     Q_INVOKABLE bool sendKeyTo(QObject *window, int key, int modifiers = 0);
-    // Same, to the window of the application's current focus object. QML's `Item.window` is not
-    // always resolvable from a dock panel, so this asks Qt directly.
-    Q_INVOKABLE bool sendKeyToFocus(int key, int modifiers = 0);
+    // Same, to the window of an item (a floated dock's panel), regardless of which window the
+    // application currently considers focused. The pad grid is such a case in the full suite.
+    Q_INVOKABLE bool sendKeyToItem(QObject *item, int key, int modifiers = 0);
     Q_INVOKABLE bool sendTab(bool backwards = false);
     Q_INVOKABLE bool sendEscape();
     Q_INVOKABLE bool sendReturn();

@@ -3441,7 +3441,11 @@ fn capture_probe_and_source_catalog_reach_the_desktop() {
             ));
             assert!(kind["needs_pick"].is_array());
             let fields = kind["fields"].as_array().expect("fields array");
-            assert!(!fields.is_empty(), "{} has no fields", kind["kind"]);
+            // Engine-owned kinds (scene, clone, group) are produced by engine operations and carry
+            // no editable fields; every kind a user creates from Add Source must have at least one.
+            if !kind["engine_owned"].as_bool().unwrap_or(false) {
+                assert!(!fields.is_empty(), "{} has no fields", kind["kind"]);
+            }
             for field in fields {
                 assert!(field["name"].as_str().is_some());
                 assert!(field["label"].as_str().is_some());

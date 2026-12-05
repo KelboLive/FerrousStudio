@@ -7956,16 +7956,16 @@ ApplicationWindow {
                     soundboardPanel.movePadFocus(1, Qt.Key_Home)   // keyboard to the first pad
                     root.verifyAssert("a11y: the pad grid starts on its first pad",
                                       soundboardPanel.rovingIndex === 0)
-                    // The soundboard was floated in the previous case, so it is its own window;
-                    // send to the window of the item that actually has focus.
-                    a11yProbe.sendKeyToFocus(Qt.Key_Right)
+                    // The soundboard was floated in the previous case: send to the panel's own
+                    // window so the keys do not depend on which window is considered focused.
+                    a11yProbe.sendKeyToItem(soundboardPanel, Qt.Key_Right)
                 }
                 break
             case 430:
                 {
                     root.verifyAssert("a11y: Right moves the keyboard to the next pad",
                                       soundboardPanel.rovingIndex === 1)
-                    a11yProbe.sendKeyToFocus(Qt.Key_End)
+                    a11yProbe.sendKeyToItem(soundboardPanel, Qt.Key_End)
                 }
                 break
             case 431:
