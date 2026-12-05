@@ -1184,6 +1184,13 @@ impl Poller {
                 std::thread::yield_now();
             }
         });
+        // Wait for the first poll before the caller starts mutating. Otherwise a loaded machine can
+        // run the mutation loop and `finish()` before this thread is scheduled at all, and the
+        // liveness assertion fails for a scheduler reason, not a concurrency one.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while polls.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         Self {
             stop,
             polls,
