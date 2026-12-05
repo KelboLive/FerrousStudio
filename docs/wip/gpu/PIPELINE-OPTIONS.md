@@ -37,7 +37,7 @@ the trade is 1–2 % compression efficiency and a second encoder backend to main
 This is the best single-PC architecture if the hardware is present, and the only option that removes
 the ~6 pp rather than halving it.
 
-## 4. NVENC's native D3D12 input (weeks; the actual answer)
+## 4. NVENC's native D3D12 input - measured as NOT the answer
 
 Since Video Codec SDK 12.x the NVENC guide documents D3D12 input: a `D3D12_HEAP_TYPE_DEFAULT` NV12
 texture, registered with `NvEncRegisterResource` (set `NV_ENC_REGISTER_RESOURCE::pInputFencePoint` and
@@ -53,10 +53,10 @@ D3D12 input will read the same. The spike must therefore be judged by the 3D num
 compiling: if it stays ~10 %, NVENC's submit is the floor and the only removing option is encoding on
 another engine.
 
-Spike first: register one D3D12 NV12 texture and encode one frame on this driver (13.1). Then replace
-the `fabric.rs` BGRA-slot + VP path with an NV12 ring on the compositor's device. Watch the session
-rule that bit us with D3D11: two sessions on one device returned `NV_ENC_ERR_INVALID_DEVICE`; the same
-question must be re-answered for a D3D12 input device when stream+record run together.
+**Measured 2026-12-05: this does not reduce 3D.** A static scene with zero copies/conversions/compose
+still costs NVENC ~15 % (10 % with look-ahead/B off), and FFmpeg's own NVENC wrapper reads 12.2 % for
+the same encode. The cost is NVENC's per-frame submission, not the hand-off, so a D3D12 input has
+nothing to remove. The spike is cancelled; see `ATTRIBUTION.md` §2b.
 
 ## 4b. CUDA interop (superseded)
 

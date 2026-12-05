@@ -493,7 +493,14 @@ impl Session {
         let f = &self.api.f;
         let codec = cfg.codec.guid();
         let preset = preset_guid(cfg.preset);
-        let tuning = NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_HIGH_QUALITY;
+        // Tuning decides how much motion work the encoder does up front. HIGH_QUALITY is the shipped
+        // default; LOW_LATENCY/ULTRA_LOW_LATENCY are the single-PC levers and are env-selectable for
+        // measurement (`FERROUS_NVENC_TUNING=lowlatency|ultralowlatency`).
+        let tuning = match std::env::var("FERROUS_NVENC_TUNING").as_deref() {
+            Ok("lowlatency") => NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_LOW_LATENCY,
+            Ok("ultralowlatency") => NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            _ => NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_HIGH_QUALITY,
+        };
         let mut pc: NV_ENC_PRESET_CONFIG = std::mem::zeroed();
         pc.version = struct_ver(5) | (1 << 31);
         pc.presetCfg.version = struct_ver(9) | (1 << 31);
@@ -548,7 +555,9 @@ impl Session {
         }
         // The same first pass FFmpeg's NVENC options pick: full resolution on the slowest presets (p6, p7),
         // quarter resolution on the others.
-        rc.multiPass = if !cfg.multipass {
+        let multipass =
+            cfg.multipass && !std::env::var("FERROUS_NVENC_MULTIPASS").is_ok_and(|v| v == "0");
+        rc.multiPass = if !multipass {
             _NV_ENC_MULTI_PASS_NV_ENC_MULTI_PASS_DISABLED
         } else if cfg.preset >= 6 {
             _NV_ENC_MULTI_PASS_NV_ENC_TWO_PASS_FULL_RESOLUTION

@@ -39,6 +39,28 @@ mode, look-ahead, preset, resolution/pixels. The only surviving delta is the **N
 D3D11 video-processor BGRA→NV12 blit (step 3) and/or the NVENC submission handshake (step 4), which no
 engine timestamp currently covers.
 
+## 2b. The floor: static frames and a reference encoder
+
+A solid-colour scene removes every GPU step we own (compose, copies, VP, readbacks all read 0.00) and
+leaves only the encoder re-submitting the same picture:
+
+| Static colour, 1080p60 | 3D avg / peak | VideoEncode |
+|---|---|---|
+| libx264 | **0.1 % / 0.1 %** | 0.0 % |
+| NVENC, default (look-ahead 8, B=2) | **14.9 % / 21.2 %** | 6.2 % |
+| NVENC, look-ahead 0 + B=0 | **10.2 % / 16.9 %** | 6.0 % |
+| FFmpeg's `h264_nvenc` p4 (reference) | **12.2 % / 15.6 %** | - |
+| FFmpeg's `h264_nvenc` p1 (reference) | **14.4 % / 16.9 %** | - |
+
+Also flat: multi-pass on/off (14.1 vs 15.1 %) and `NV_ENC_TUNING_INFO` high-quality vs low-latency
+(14.1 vs 14.4 %). The card-wide 3D total tracks the pid (15.4 % vs 14.9 %), so the reading is real.
+
+**Conclusion: ~10-12 % of the 3D engine is NVENC's own cost at 1080p60 on this driver, and our
+pipeline is at parity with the reference libavcodec NVENC wrapper OBS uses.** No input-plumbing change
+(D3D12 input, CUDA) removes it: there is nothing left to copy or convert in the static state. The only
+lever we own is the feature profile (look-ahead/B-frames: up to 4.7 pp) and, for removing it entirely,
+encoding on another engine.
+
 ## 3. Why OBS does not pay it
 
 libobs is D3D11 end to end: capture → one local texture → one compositor pass → **NV12 written on the
