@@ -661,21 +661,13 @@ Item {
                 width: parent.width
                 spacing: Theme.space2
 
-                TextArea {
+                FerrousArea {
                     id: objectArea
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMono
                     width: parent.width
                     implicitHeight: 54
-                    selectByMouse: true
                     wrapMode: TextEdit.Wrap
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMeta
-                    color: Theme.text
-                    background: Rectangle {
-                        color: Theme.surface
-                        radius: Theme.radiusControl
-                        border.width: Theme.borderWidth
-                        border.color: Theme.border
-                    }
                 }
 
                 RowLayout {

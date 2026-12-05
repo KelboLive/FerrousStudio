@@ -184,8 +184,8 @@ Rectangle {
         GridLayout {
             Layout.fillWidth: true
             columns: 2
-            columnSpacing: 10
-            rowSpacing: 6
+            columnSpacing: Theme.space4
+            rowSpacing: Theme.space3
 
             ColumnLayout {
                 Layout.fillWidth: true
@@ -197,25 +197,13 @@ Rectangle {
                     font.pixelSize: Theme.fontMeta
                     font.letterSpacing: 0.3
                 }
-                TextField {
+                FerrousField {
                     id: labelField
                     Layout.fillWidth: true
-                    implicitHeight: 24
-                    color: Theme.text
+                    fill: Theme.panel
+                    compact: true
                     placeholderText: "Pad label"
-                    placeholderTextColor: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontTable
-                    selectByMouse: true
-                    leftPadding: 7
-                    rightPadding: 7
                     onAccepted: root.applyCurrent()
-                    background: Rectangle {
-                        color: Theme.panel
-                        radius: Theme.radiusSm
-                        border.width: 1
-                        border.color: labelField.activeFocus ? Theme.accent : Theme.border
-                    }
                 }
             }
 
@@ -232,25 +220,13 @@ Rectangle {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: Theme.space2
-                    TextField {
+                    FerrousField {
                         id: soundField
                         Layout.fillWidth: true
-                        implicitHeight: 24
-                        color: Theme.text
+                        fill: Theme.panel
+                        compact: true
                         placeholderText: "e.g. applause.ogg"
-                        placeholderTextColor: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontTable
-                        selectByMouse: true
-                        leftPadding: 7
-                        rightPadding: 7
                         onAccepted: root.applyCurrent()
-                        background: Rectangle {
-                            color: Theme.panel
-                            radius: Theme.radiusSm
-                            border.width: 1
-                            border.color: soundField.activeFocus ? Theme.accent : Theme.border
-                        }
                     }
                     FerrousButton {
                         Layout.preferredWidth: 54
@@ -271,24 +247,12 @@ Rectangle {
                     font.pixelSize: Theme.fontMeta
                     font.letterSpacing: 0.3
                 }
-                TextField {
+                FerrousField {
                     id: hotkeyField
                     Layout.fillWidth: true
-                    implicitHeight: 24
-                    color: Theme.text
+                    fill: Theme.panel
+                    compact: true
                     placeholderText: "Ctrl+Shift+1"
-                    placeholderTextColor: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontTable
-                    selectByMouse: true
-                    leftPadding: 7
-                    rightPadding: 7
-                    background: Rectangle {
-                        color: Theme.panel
-                        radius: Theme.radiusSm
-                        border.width: 1
-                        border.color: hotkeyField.activeFocus ? Theme.accent : Theme.border
-                    }
                 }
             }
 
@@ -302,43 +266,12 @@ Rectangle {
                     font.pixelSize: Theme.fontMeta
                     font.letterSpacing: 0.3
                 }
-                ComboBox {
+                FerrousCombo {
                     id: slotBox
                     Layout.fillWidth: true
-                    implicitHeight: 24
+                    fill: Theme.panel
+                    compact: true
                     model: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"]
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontTable
-                    palette.window: Theme.surface
-                    palette.windowText: Theme.text
-                    palette.base: Theme.panel
-                    palette.text: Theme.text
-                    palette.button: Theme.surface
-                    palette.buttonText: Theme.text
-                    palette.highlight: Theme.accent
-                    palette.highlightedText: Theme.accentInk
-                    contentItem: Text {
-                        leftPadding: 7
-                        rightPadding: 18
-                        text: slotBox.displayText
-                        color: Theme.text
-                        font: slotBox.font
-                        verticalAlignment: Text.AlignVCenter
-                        elide: Text.ElideRight
-                    }
-                    background: Rectangle {
-                        color: Theme.panel
-                        radius: Theme.radiusSm
-                        border.width: 1
-                        border.color: slotBox.activeFocus ? Theme.accent : Theme.border
-                    }
-                    indicator: Text {
-                        x: slotBox.width - width - 6
-                        y: (slotBox.height - height) / 2
-                        text: "▾"
-                        color: Theme.muted
-                        font.pixelSize: Theme.fontMeta
-                    }
                 }
             }
 
@@ -396,45 +329,14 @@ Rectangle {
                     font.pixelSize: Theme.fontMeta
                     font.letterSpacing: 0.3
                 }
-                ComboBox {
+                FerrousCombo {
                     id: retriggerBox
                     Layout.fillWidth: true
-                    implicitHeight: 24
+                    fill: Theme.panel
+                    compact: true
                     enabled: root.holdMode !== "momentary"
                     model: ["Restarts it", "Plays another copy", "Stops it"]
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontTable
-                    palette.window: Theme.surface
-                    palette.windowText: Theme.text
-                    palette.base: Theme.panel
-                    palette.text: Theme.text
-                    palette.button: Theme.surface
-                    palette.buttonText: Theme.text
-                    palette.highlight: Theme.accent
-                    palette.highlightedText: Theme.accentInk
                     onActivated: root.retrigger = index === 1 ? "overlap" : index === 2 ? "stop" : "restart"
-                    contentItem: Text {
-                        leftPadding: 7
-                        rightPadding: 18
-                        text: retriggerBox.displayText
-                        color: retriggerBox.enabled ? Theme.text : Theme.faint
-                        font: retriggerBox.font
-                        verticalAlignment: Text.AlignVCenter
-                        elide: Text.ElideRight
-                    }
-                    background: Rectangle {
-                        color: Theme.panel
-                        radius: Theme.radiusSm
-                        border.width: 1
-                        border.color: retriggerBox.activeFocus ? Theme.accent : Theme.border
-                    }
-                    indicator: Text {
-                        x: retriggerBox.width - width - 6
-                        y: (retriggerBox.height - height) / 2
-                        text: "▾"
-                        color: Theme.muted
-                        font.pixelSize: Theme.fontMeta
-                    }
                 }
             }
         }
@@ -449,38 +351,13 @@ Rectangle {
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
             }
-            Slider {
+            FerrousSlider {
                 id: volumeSlider
                 Layout.fillWidth: true
                 from: 0
                 to: 2
                 stepSize: 0.01
                 value: 1
-                palette.highlight: Theme.accent
-                background: Rectangle {
-                    x: 0
-                    y: (parent.height - height) / 2
-                    width: parent.width
-                    height: 3
-                    radius: 1.5
-                    color: Theme.surface
-                    Rectangle {
-                        width: parent.width * volumeSlider.visualPosition
-                        height: parent.height
-                        radius: parent.radius
-                        color: Theme.accent
-                    }
-                }
-                handle: Rectangle {
-                    x: volumeSlider.leftPadding + volumeSlider.visualPosition * (volumeSlider.availableWidth - width)
-                    y: (volumeSlider.height - height) / 2
-                    width: 12
-                    height: 12
-                    radius: 6
-                    color: Theme.text
-                    border.width: 1
-                    border.color: Theme.accent
-                }
             }
             Text {
                 Layout.preferredWidth: 54
@@ -531,20 +408,17 @@ Rectangle {
                 }
             }
 
-            TextField {
+            FerrousField {
                 id: colorField
                 Layout.preferredWidth: 78
-                implicitHeight: 24
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontMono
+                fill: Theme.panel
+                compact: true
                 text: root.padColor
                 placeholderText: "#rrggbb"
-                color: Theme.text
-                placeholderTextColor: Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: Theme.fontMeta
-                selectByMouse: true
-                leftPadding: 6
-                rightPadding: 6
                 property bool hexValid: true
+                invalid: !hexValid
                 onTextChanged: {
                     if (text.trim() === "") {
                         hexValid = true;
@@ -553,12 +427,6 @@ Rectangle {
                     hexValid = validHex(text) !== "";
                     if (hexValid)
                         root.padColor = validHex(text);
-                }
-                background: Rectangle {
-                    color: Theme.panel
-                    radius: Theme.radiusSm
-                    border.width: 1
-                    border.color: colorField.activeFocus ? (colorField.hexValid ? Theme.accent : Theme.rec) : (colorField.hexValid ? Theme.border : Theme.rec)
                 }
             }
 
@@ -575,7 +443,7 @@ Rectangle {
 
         RowLayout {
             Layout.fillWidth: true
-            Layout.topMargin: 2
+            Layout.topMargin: Theme.space1
             spacing: Theme.space2
 
             FerrousButton {

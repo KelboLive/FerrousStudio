@@ -178,6 +178,9 @@ set(FERROUS_QML_FILES
     FerrousField.qml
     FerrousCheck.qml
     FerrousCombo.qml
+    FerrousArea.qml
+    FerrousSlider.qml
+    VerifyAudit.qml
     FerrousDialog.qml
     TransitionEditor.qml
     SceneTransitionDialog.qml

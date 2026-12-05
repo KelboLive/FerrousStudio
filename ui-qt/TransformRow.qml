@@ -96,7 +96,7 @@ Item {
             }
         }
 
-        Slider {
+        FerrousSlider {
             id: slider
             Layout.fillWidth: true
             // 24 px hit target for a 6 px track: the handle can be grabbed in
@@ -113,37 +113,9 @@ Item {
             snapMode: Slider.SnapAlways
             value: root.value
 
-            background: Rectangle {
-                x: 0
-                y: (parent.height - 6) / 2
-                width: parent.width
-                height: 6
-                radius: 3
-                color: Theme.track
-
-                Rectangle {
-                    width: parent.width * Math.max(0, Math.min(1,
-                        (slider.value - slider.from) / Math.max(0.0001, slider.to - slider.from)))
-                    height: parent.height
-                    radius: 3
-                    color: Theme.accentDim
-                }
-            }
 
             // Form slider language (C10): 10 px round handle; the mixer fader is
             // the only other slider and it stays a 20x10 audio key.
-            handle: Rectangle {
-                x: slider.leftPadding + (slider.availableWidth - width)
-                   * Math.max(0, Math.min(1,
-                        (slider.value - slider.from) / Math.max(0.0001, slider.to - slider.from)))
-                y: slider.topPadding + (slider.availableHeight - height) / 2
-                width: 10
-                height: 10
-                radius: 5
-                color: slider.pressed ? Theme.accent : Theme.text
-                border.width: Theme.borderWidth
-                border.color: Theme.border
-            }
 
             onMoved: {
                 root.value = value

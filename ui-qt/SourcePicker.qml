@@ -208,13 +208,13 @@ Popup {
         RowLayout {
             Layout.fillWidth: true
             Layout.margins: Theme.pad
-            spacing: 6
+            spacing: Theme.space3
 
             Text {
                 text: root.subject.toUpperCase()
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 font.bold: true
                 font.letterSpacing: 1.2
             }
@@ -224,7 +224,7 @@ Popup {
                 text: root.filtered.length + " of " + root.entries.length
                 color: Theme.faint
                 font.family: Theme.monoFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
 
@@ -261,14 +261,14 @@ Popup {
                 id: statusColumn
                 anchors.fill: parent
                 anchors.margins: 6
-                spacing: 2
+                spacing: Theme.space1
 
                 Text {
                     Layout.fillWidth: true
                     text: root.statusTitle()
                     color: root.statusWarn() ? Theme.warn : Theme.text
                     font.family: Theme.uiFont
-                    font.pixelSize: 10
+                    font.pixelSize: Theme.fontMeta
                     font.bold: true
                     elide: Text.ElideRight
                 }
@@ -279,30 +279,21 @@ Popup {
                     text: root.statusDetail()
                     color: Theme.muted
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     wrapMode: Text.WordWrap
                 }
             }
         }
 
-        TextField {
+        FerrousField {
             id: searchField
             Layout.fillWidth: true
             Layout.leftMargin: Theme.pad
             Layout.rightMargin: Theme.pad
             Layout.bottomMargin: 6
+            fill: Theme.panelFill
             visible: root.searchable
             placeholderText: "Search…"
-            font.family: Theme.uiFont
-            font.pixelSize: 11
-            color: Theme.text
-            placeholderTextColor: Theme.faint
-            background: Rectangle {
-                color: Theme.panelFill
-                radius: Theme.radiusSm
-                border.width: 1
-                border.color: searchField.activeFocus ? Theme.accentDim : Theme.border
-            }
             onTextEdited: {
                 root.query = text
                 root.applyFilter()
@@ -364,11 +355,11 @@ Popup {
                     visible: modelData.section === true
                     anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: 12
+                    anchors.leftMargin: Theme.space4
                     text: modelData.section === true ? String(modelData.label).toUpperCase() : ""
                     color: Theme.faint
                     font.family: Theme.uiFont
-                    font.pixelSize: 9
+                    font.pixelSize: Theme.fontMicro
                     font.bold: true
                     font.letterSpacing: 1.0
                 }
@@ -399,10 +390,10 @@ Popup {
                     visible: modelData.section !== true
                     anchors.left: parent.left
                     anchors.right: parent.right
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 12
+                    anchors.leftMargin: Theme.space4
+                    anchors.rightMargin: Theme.space4
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
+                    spacing: Theme.space1
 
                     Text {
                         width: parent.width
@@ -410,7 +401,7 @@ Popup {
                               : (modelData.label !== undefined ? String(modelData.label) : "")
                         color: Theme.text
                         font.family: Theme.uiFont
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fontBody
                         elide: Text.ElideRight
                     }
 
@@ -441,7 +432,7 @@ Popup {
                       : "No match for the search"
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 11
+                font.pixelSize: Theme.fontTable
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
             }

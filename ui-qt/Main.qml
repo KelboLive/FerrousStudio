@@ -7025,6 +7025,358 @@ ApplicationWindow {
                             engineBridge.sourceCatalogStatus)
                 root.finishVerify("end")
                 break
+            case 350:
+                {
+                    const audit = verifyAudit.report("hotkeys", settingsDialog)
+                    root.verifyAssert("hotkeys has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("hotkeys uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
+                    const combo = verifyAudit.find(settingsDialog, "combo", function (c) {
+                        return c.textRole === "label" && c.valueRole === "id" })
+                    root.verifyMig.hotkeysBindings = hotkeysBridge.bindingCount
+                    root.verifyMig.hotkeysExpect = hotkeysBridge.hotkeyActions().filter(function (a) {
+                        return a.listed_in_settings === true || a.bound_from === "soundboard_pad" }).length
+                    root.verifyMig.hotkeysCombo = combo
+                }
+                dockLayout.captureRoot(verifyDir + "/mig-01-hotkeys-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 351:
+                {
+                    const combo = root.verifyMig.hotkeysCombo
+                    root.verifyAssert("hotkeys action combo found", combo !== null)
+                    if (combo !== null)
+                        root.verifyAssert("hotkeys action combo model unchanged: " + combo.count + " of "
+                                          + root.verifyMig.hotkeysExpect, combo.count === root.verifyMig.hotkeysExpect)
+                    root.verifyAssert("hotkeys bindings unchanged by showing the editor",
+                                      hotkeysBridge.bindingCount === root.verifyMig.hotkeysBindings)
+                }
+                dockLayout.captureRoot(verifyDir + "/mig-01-hotkeys-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 352:
+                dockLayout.captureRoot(verifyDir + "/mig-01-hotkeys-broadcast.png")
+                Theme.setStyleByName("graphite")
+                {
+                    settingsDialog.closeDialog()
+                }
+                break
+            case 353:
+                // Component migration 2/8: Multiview. Open it; the next tick has the controls laid out.
+                dockLayout.floatPanel("multiview", 560, 820)
+                break
+            case 354:
+                {
+                    const audit = verifyAudit.report("multiview", multiviewPanel)
+                    root.verifyAssert("multiview has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("multiview uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
+                    root.verifyMig.mvFit = multiviewBridge.tileCount > 0 ? multiviewBridge.tiles[0].fit : ""
+                    if (root.verifyMig.mvFit !== "")
+                        multiviewBridge.setTileFit(0, root.verifyMig.mvFit === "cover" ? "stretch" : "cover")
+                    root.verifyMig.mvWant = multiviewBridge.tileCount > 0 ? multiviewBridge.tiles[0].fit : ""
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-02-multiview-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 355:
+                {
+                    const fit = verifyAudit.find(multiviewPanel, "combo", function (c) {
+                        return c.model.length === 3 && c.model[0] === "contain" && c.model[2] === "stretch" })
+                    root.verifyAssert("multiview fit combo found", fit !== null)
+                    if (fit !== null && root.verifyMig.mvWant !== "")
+                        root.verifyAssert("multiview fit combo follows the bridge: " + fit.currentText + " == "
+                                          + root.verifyMig.mvWant, fit.currentText === root.verifyMig.mvWant)
+                    const scene = verifyAudit.find(multiviewPanel, "combo", function (c) { return c.editable })
+                    root.verifyAssert("multiview editable scene combo found", scene !== null)
+                    if (scene !== null && multiviewBridge.tileCount > 0)
+                        root.verifyAssert("multiview editable combo keeps editText: " + scene.editText,
+                                          scene.editText === multiviewBridge.tiles[0].scene)
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-02-multiview-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 356:
+                dockLayout.captureFloating(verifyDir + "/mig-02-multiview-broadcast.png")
+                Theme.setStyleByName("graphite")
+                {
+                    if (root.verifyMig.mvFit !== "")
+                        multiviewBridge.setTileFit(0, root.verifyMig.mvFit)
+                    dockLayout.dockPanel("multiview")
+                }
+                break
+            case 357:
+                // Component migration 3/8: PadEditor (soundboard). Open it; the next tick has the controls laid out.
+                if (!soundboardDw.isOpen)
+                    soundboardDw.open()
+                if (!soundboardPanel.padById("pad-3")) {
+                    soundboardPanel.setPads([])
+                    soundboardPanel.idCounter = 0
+                    const names = ["Air Horn", "Applause", "Rimshot"]
+                    for (let i = 0; i < names.length; ++i)
+                        soundboardPanel.addPad({ label: names[i], soundName: "x.wav", soundSlot: String(i + 1),
+                                                 hotkey: String(i + 1), color: "#6aa7ff", holdMode: "latch",
+                                                 retrigger: "restart", volume: 1.0 })
+                }
+                dockLayout.floatPanel("soundboard", 700, 640)
+                soundboardPanel.openEditor("pad-3")
+                break
+            case 358:
+                {
+                    const audit = verifyAudit.report("padeditor", soundboardPanel)
+                    root.verifyAssert("padeditor has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("padeditor uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
+                    const volume = verifyAudit.find(soundboardPanel, "slider", function (s) { return s.from === 0 && s.to === 2 })
+                    root.verifyMig.padVolume = volume
+                    if (volume !== null) {
+                        root.verifyMig.padVolumeBefore = volume.value
+                        volume.value = 1.5
+                    }
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-03-padeditor-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 359:
+                {
+                    const volume = root.verifyMig.padVolume
+                    root.verifyAssert("pad volume slider found (0..2)", volume !== null)
+                    if (volume !== null)
+                        root.verifyAssert("pad volume slider holds a set: " + volume.value, volume.value === 1.5)
+                    const label = verifyAudit.find(soundboardPanel, "field", function (f) { return f.placeholderText === "Pad label" })
+                    const pad = soundboardPanel.padById("pad-3")
+                    root.verifyAssert("pad label field shows the loaded pad", label !== null && !!pad && label.text === pad.label)
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-03-padeditor-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 360:
+                dockLayout.captureFloating(verifyDir + "/mig-03-padeditor-broadcast.png")
+                Theme.setStyleByName("graphite")
+                {
+                    if (root.verifyMig.padVolume !== null)
+                        root.verifyMig.padVolume.value = root.verifyMig.padVolumeBefore
+                    soundboardPanel.closeEditor()
+                    dockLayout.dockPanel("soundboard")
+                }
+                break
+            case 361:
+                // Component migration 4/8: Preview (overlay combo fixture). Open it; the next tick has the controls laid out.
+                dockLayout.activatePanel("preview")
+                break
+            case 362:
+                {
+                    const audit = verifyAudit.report("preview", previewPanel)
+                    root.verifyAssert("preview has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("preview uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
+                    const combo = verifyAudit.find(previewPanel, "combo", function (c) {
+                        return c.model.length === 3 && c.model[0] === "Overlay: take 01" })
+                    root.verifyMig.pvCombo = combo
+                    if (combo !== null) {
+                        root.verifyMig.pvBefore = combo.currentIndex
+                        combo.currentIndex = 2
+                    }
+                }
+                dockLayout.captureRoot(verifyDir + "/mig-04-preview-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 363:
+                {
+                    const combo = root.verifyMig.pvCombo
+                    root.verifyAssert("preview overlay combo found", combo !== null)
+                    if (combo !== null)
+                        root.verifyAssert("preview overlay combo holds a set: " + combo.currentText,
+                                          combo.currentText === "Overlay: take 03")
+                }
+                dockLayout.captureRoot(verifyDir + "/mig-04-preview-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 364:
+                dockLayout.captureRoot(verifyDir + "/mig-04-preview-broadcast.png")
+                Theme.setStyleByName("graphite")
+                {
+                    if (root.verifyMig.pvCombo !== null)
+                        root.verifyMig.pvCombo.currentIndex = root.verifyMig.pvBefore
+                }
+                break
+            case 365:
+                // Component migration 5/8: Vertical. Open it; the next tick has the controls laid out.
+                dockLayout.floatPanel("vertical", 560, 820)
+                break
+            case 366:
+                {
+                    const audit = verifyAudit.report("vertical", verticalPanel)
+                    root.verifyAssert("vertical has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("vertical uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
+                    const mode = verifyAudit.find(verticalPanel, "combo", function (c) {
+                        return c.model.length === 4 && c.model[3] === "centre" })
+                    root.verifyMig.vtMode = mode
+                    if (mode !== null && verticalBridge.available) {
+                        root.verifyMig.vtBefore = mode.currentText
+                        verticalBridge.setMode(mode.currentText === "fill" ? "fit" : "fill")
+                        root.verifyMig.vtWant = mode.currentText === "fill" ? "fit" : "fill"
+                    }
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-05-vertical-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 367:
+                {
+                    const mode = root.verifyMig.vtMode
+                    root.verifyAssert("vertical mode combo found", mode !== null)
+                    if (mode !== null && verticalBridge.available && root.verifyMig.vtWant !== undefined)
+                        root.verifyAssert("vertical mode combo follows the bridge: " + mode.currentText
+                                          + " == " + root.verifyMig.vtWant, mode.currentText === root.verifyMig.vtWant)
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-05-vertical-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 368:
+                dockLayout.captureFloating(verifyDir + "/mig-05-vertical-broadcast.png")
+                Theme.setStyleByName("graphite")
+                {
+                    if (root.verifyMig.vtBefore !== undefined && verticalBridge.available)
+                        verticalBridge.setMode(root.verifyMig.vtBefore)
+                    dockLayout.dockPanel("vertical")
+                }
+                break
+            case 369:
+                // Component migration 6/8: Vst3. Open it; the next tick has the controls laid out.
+                dockLayout.floatPanel("vst3", 520, 700)
+                break
+            case 370:
+                {
+                    const audit = verifyAudit.report("vst3", vst3Panel)
+                    root.verifyAssert("vst3 has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("vst3 uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
+                    root.verifyMig.vstPicker = verifyAudit.find(vst3Panel, "combo", function (c) { return c.textRole === "label" })
+                    root.verifyMig.vstAvailable = vst3Bridge.available && vst3Bridge.pluginCount > 0 && !vst3Bridge.scanning
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-06-vst3-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 371:
+                {
+                    const picker = root.verifyMig.vstPicker
+                    root.verifyAssert("vst3 plugin picker found", picker !== null)
+                    if (picker !== null)
+                        root.verifyAssert("vst3 plugin picker enabled == bridge state (" + picker.enabled + ")",
+                                          picker.enabled === root.verifyMig.vstAvailable)
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-06-vst3-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 372:
+                dockLayout.captureFloating(verifyDir + "/mig-06-vst3-broadcast.png")
+                Theme.setStyleByName("graphite")
+                {
+                    dockLayout.dockPanel("vst3")
+                }
+                break
+            case 373:
+                // Component migration 7/8: Controls (stream session editor). Open it; the next tick has the controls laid out.
+                dockLayout.floatPanel("controls", 520, 780)
+                break
+            case 374:
+                {
+                    const audit = verifyAudit.report("controls", controlsPanel)
+                    root.verifyAssert("controls has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("controls uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
+                    root.verifyMig.ctExpanded = controlsPanel.sessionExpanded
+                    root.verifyMig.ctPreset = controlsPanel.sessionPreset
+                    controlsPanel.sessionExpanded = true
+                    controlsPanel.sessionPreset = 1
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-07-controls-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 375:
+                {
+                    const server = verifyAudit.find(controlsPanel, "field", function (f) { return f.placeholderText === "rtmp://ingest.example/live" })
+                    const key = verifyAudit.find(controlsPanel, "field", function (f) { return f.placeholderText === "Stream key (masked)" })
+                    root.verifyAssert("controls server + key fields found", server !== null && key !== null)
+                    if (server !== null && key !== null) {
+                        root.verifyAssert("controls custom preset shows the server and key fields", server.visible && key.visible)
+                        root.verifyAssert("controls key field stays masked", key.echoMode === TextInput.Password)
+                    }
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-07-controls-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 376:
+                dockLayout.captureFloating(verifyDir + "/mig-07-controls-broadcast.png")
+                Theme.setStyleByName("graphite")
+                {
+                    controlsPanel.sessionPreset = root.verifyMig.ctPreset
+                    controlsPanel.sessionExpanded = root.verifyMig.ctExpanded
+                    dockLayout.dockPanel("controls")
+                }
+                break
+            case 377:
+                // Component migration 8/8: Filters (preset bar). Open it; the next tick has the controls laid out.
+                dockLayout.floatPanel("filters", 560, 780)
+                break
+            case 378:
+                {
+                    const audit = verifyAudit.report("filters", filtersPanel)
+                    root.verifyAssert("filters has no stock Qt control left", audit.stock.length === 0)
+                    root.verifyAssert("filters uses the shared controls", audit.combo + audit.field + audit.area + audit.check + audit.slider > 0)
+                    const name = verifyAudit.find(filtersPanel, "field", function (f) { return f.placeholderText === "Preset name" })
+                    root.verifyMig.fpName = name
+                    if (name !== null)
+                        name.text = "migration verify"
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-08-filters-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 379:
+                {
+                    const name = root.verifyMig.fpName
+                    root.verifyAssert("filters preset name field found", name !== null)
+                    if (name !== null)
+                        root.verifyAssert("filters preset name field holds a set", name.text === "migration verify")
+                    const preset = verifyAudit.find(filtersPanel, "combo", function (c) { return c.objectName === "filtersPresetCombo" })
+                    root.verifyAssert("filters preset combo found", preset !== null)
+                    if (preset !== null) {
+                        root.verifyAssert("filters preset combo: disabled iff no presets (" + filtersBridge.presetCount + ")",
+                                          preset.enabled === (filtersBridge.presetCount > 0))
+                        root.verifyAssert("filters preset combo: hint drawn as a placeholder iff no presets",
+                                          preset.placeholder === (filtersBridge.presetCount === 0))
+                    }
+                }
+                dockLayout.captureFloating(verifyDir + "/mig-08-filters-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 380:
+                dockLayout.captureFloating(verifyDir + "/mig-08-filters-broadcast.png")
+                Theme.setStyleByName("graphite")
+                {
+                    if (root.verifyMig.fpName !== null)
+                        root.verifyMig.fpName.text = ""
+                    dockLayout.dockPanel("filters")
+                }
+                break
+            case 381:
+                // Every dock and dialog, once: no stock control may be left anywhere in the shell.
+                {
+                    const roots = {
+                        scenes: scenesPanel, sources: sourcesPanel, preview: previewPanel, controls: controlsPanel,
+                        properties: propertiesPanel, mixer: mixerPanel, stats: statsPanel,
+                        performance: performancePanel, link: linkPanel, browser: browserPanel,
+                        soundboard: soundboardPanel, tiktok: tiktokPanel, tiktokChat: tiktokChatPanel,
+                        vst3: vst3Panel, filters: filtersPanel, multiview: multiviewPanel, vertical: verticalPanel,
+                        settings: settingsDialog, setup: setupDialog, preflight: preflightDialog,
+                        diagnostics: diagnosticsDialog, obsImport: obsImportDialog, firstRun: firstRunDialog,
+                        sourcePicker: verifySourcePicker
+                    }
+                    let stock = 0
+                    let controls = 0
+                    for (const name in roots) {
+                        const r = verifyAudit.report("all/" + name, roots[name])
+                        stock += r.stock.length
+                        controls += r.combo + r.field + r.area + r.check + r.slider
+                    }
+                    root.verifyAssert("migration: no stock Qt control left in the shell (" + stock + ", "
+                                      + controls + " shared controls)", stock === 0)
+                }
+                break
             }
             root.advanceVerify()
         }

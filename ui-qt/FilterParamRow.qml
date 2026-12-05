@@ -197,27 +197,14 @@ Item {
             spacing: Theme.space2
             visible: root.kind === "text" || root.kind === "path" || root.kind === "color"
 
-            TextField {
+            FerrousField {
                 id: textField
                 Layout.fillWidth: true
-                implicitHeight: 24
-                selectByMouse: true
                 font.family: Theme.monoFont
-                font.pixelSize: Theme.fontMicro
-                color: Theme.text
-                leftPadding: 6
-                rightPadding: 6
-                topPadding: 0
-                bottomPadding: 0
+                font.pixelSize: Theme.fontMono
+                compact: true
+                invalid: root.marked
                 placeholderText: root.param.nonEmpty === true ? "required" : ""
-                background: Rectangle {
-                    color: Theme.surface
-                    radius: Theme.radiusSm
-                    border.width: 1
-                    border.color: root.marked ? Theme.warn
-                                              : (textField.activeFocus ? Theme.accent
-                                                                       : Theme.border)
-                }
                 onEditingFinished: {
                     if (!root.loading)
                         root.edited(root.paramId, text)
@@ -245,14 +232,12 @@ Item {
         }
 
         // ---------------------------------------------------------------- bool
-        CheckBox {
+        FerrousCheck {
             id: boolCheck
             visible: root.kind === "bool"
             Layout.fillWidth: true
             implicitHeight: Theme.controlSm
             text: checked ? "On" : "Off"
-            font.family: Theme.uiFont
-            font.pixelSize: Theme.fontMeta
             onToggled: {
                 if (!root.loading)
                     root.edited(root.paramId, checked)
@@ -260,15 +245,10 @@ Item {
         }
 
         // ---------------------------------------------------------------- enum
-        ComboBox {
+        FerrousCombo {
             id: enumCombo
             visible: root.kind === "enum" && root.hasOptions
             Layout.fillWidth: true
-            implicitHeight: 26
-            leftPadding: 8
-            rightPadding: 8
-            font.family: Theme.uiFont
-            font.pixelSize: Theme.fontMeta
             model: root.param.options
             textRole: "label"
             onActivated: function (index) {
@@ -288,10 +268,11 @@ Item {
             Rectangle {
                 Layout.preferredWidth: 58
                 implicitHeight: 24
-                radius: Theme.radiusSm
+                radius: Theme.radiusControl
                 color: Theme.surface
-                border.width: 1
-                border.color: root.marked ? Theme.warn : Theme.border
+                border.width: redField.activeFocus || root.marked ? Theme.focusWidth : Theme.borderWidth
+                border.color: root.marked ? Theme.warn
+                                          : redField.activeFocus ? Theme.accent : Theme.border
 
                 RowLayout {
                     anchors.fill: parent
@@ -306,17 +287,15 @@ Item {
                         font.pixelSize: Theme.fontMicro
                     }
 
-                    TextField {
+                    FerrousField {
                         id: redField
                         Layout.fillWidth: true
-                        selectByMouse: true
-                        horizontalAlignment: Text.AlignRight
                         font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
-                        color: Theme.text
+                        font.pixelSize: Theme.fontMono
+                        bare: true
+                        horizontalAlignment: Text.AlignRight
                         padding: 0
                         validator: IntValidator { bottom: 0; top: 255 }
-                        background: Rectangle { color: "transparent" }
                         onEditingFinished: root.commitChannel(0, text)
                     }
                 }
@@ -327,8 +306,9 @@ Item {
                 implicitHeight: 24
                 radius: Theme.radiusSm
                 color: Theme.surface
-                border.width: 1
-                border.color: root.marked ? Theme.warn : Theme.border
+                border.width: greenField.activeFocus || root.marked ? Theme.focusWidth : Theme.borderWidth
+                border.color: root.marked ? Theme.warn
+                                          : greenField.activeFocus ? Theme.accent : Theme.border
 
                 RowLayout {
                     anchors.fill: parent
@@ -343,17 +323,15 @@ Item {
                         font.pixelSize: Theme.fontMicro
                     }
 
-                    TextField {
+                    FerrousField {
                         id: greenField
                         Layout.fillWidth: true
-                        selectByMouse: true
-                        horizontalAlignment: Text.AlignRight
                         font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
-                        color: Theme.text
+                        font.pixelSize: Theme.fontMono
+                        bare: true
+                        horizontalAlignment: Text.AlignRight
                         padding: 0
                         validator: IntValidator { bottom: 0; top: 255 }
-                        background: Rectangle { color: "transparent" }
                         onEditingFinished: root.commitChannel(1, text)
                     }
                 }
@@ -364,8 +342,9 @@ Item {
                 implicitHeight: 24
                 radius: Theme.radiusSm
                 color: Theme.surface
-                border.width: 1
-                border.color: root.marked ? Theme.warn : Theme.border
+                border.width: blueField.activeFocus || root.marked ? Theme.focusWidth : Theme.borderWidth
+                border.color: root.marked ? Theme.warn
+                                          : blueField.activeFocus ? Theme.accent : Theme.border
 
                 RowLayout {
                     anchors.fill: parent
@@ -380,17 +359,15 @@ Item {
                         font.pixelSize: Theme.fontMicro
                     }
 
-                    TextField {
+                    FerrousField {
                         id: blueField
                         Layout.fillWidth: true
-                        selectByMouse: true
-                        horizontalAlignment: Text.AlignRight
                         font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
-                        color: Theme.text
+                        font.pixelSize: Theme.fontMono
+                        bare: true
+                        horizontalAlignment: Text.AlignRight
                         padding: 0
                         validator: IntValidator { bottom: 0; top: 255 }
-                        background: Rectangle { color: "transparent" }
                         onEditingFinished: root.commitChannel(2, text)
                     }
                 }

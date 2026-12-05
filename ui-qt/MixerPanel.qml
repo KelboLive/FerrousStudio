@@ -264,12 +264,13 @@ Rectangle {
 
                     // Master fader: ferrous_audio_set_master_volume, the post-mix
                     // gain for every track and the monitor mix.
-                    Slider {
+                    FerrousSlider {
                         id: masterFader
                         Layout.fillHeight: true
                         Layout.minimumHeight: 0
                         Layout.preferredHeight: 32
                         Layout.preferredWidth: 26
+                        dimmed: !masterFader.enabled
                         orientation: Qt.Vertical
                         hoverEnabled: true
                         enabled: mixerBridge.masterVolumeFfiAvailable
@@ -286,36 +287,7 @@ Rectangle {
                                 mixerBridge.commitMasterVolume()
                         }
 
-                        background: Rectangle {
-                            x: (masterFader.width - 6) / 2
-                            y: 0
-                            width: 6
-                            height: masterFader.height
-                            radius: 3
-                            color: Theme.track
 
-                            Rectangle {
-                                y: (1 - masterFader.visualPosition) * masterFader.height
-                                width: parent.width
-                                height: (1 - masterFader.visualPosition) * masterFader.height
-                                radius: 3
-                                color: !masterFader.enabled ? Theme.faint
-                                       : masterFader.pressed ? Theme.accent : Theme.accentDim
-                            }
-                        }
-
-                        handle: Rectangle {
-                            x: (masterFader.width - width) / 2
-                            y: (1 - masterFader.visualPosition) * (masterFader.height - height)
-                            width: 20
-                            height: 10
-                            radius: 3
-                            color: masterFader.pressed ? Theme.accent
-                                   : masterFader.hovered ? Qt.lighter(Theme.accent, 1.12)
-                                                         : Theme.surface
-                            border.width: 1
-                            border.color: masterFader.hovered ? Theme.accent : Theme.border
-                        }
 
                         ToolTip.visible: faderHover.hovered
                         ToolTip.text: mixerBridge.masterVolumeFfiAvailable
@@ -675,8 +647,8 @@ Rectangle {
 
                     Text {
                         anchors.fill: parent
-                        anchors.leftMargin: 4
-                        anchors.rightMargin: 4
+                        anchors.leftMargin: Theme.space2
+                        anchors.rightMargin: Theme.space2
                         verticalAlignment: Text.AlignVCenter
                         text: modelData
                         color: modelData === mixerBridge.selectedDesktopDevice ? Theme.accent
@@ -750,8 +722,8 @@ Rectangle {
 
                     Text {
                         anchors.fill: parent
-                        anchors.leftMargin: 4
-                        anchors.rightMargin: 4
+                        anchors.leftMargin: Theme.space2
+                        anchors.rightMargin: Theme.space2
                         verticalAlignment: Text.AlignVCenter
                         text: modelData
                         color: modelData === mixerBridge.selectedMicDevice ? Theme.accent

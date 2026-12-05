@@ -198,13 +198,13 @@ ColumnLayout {
     // ---- header ------------------------------------------------------------------------------
     RowLayout {
         Layout.fillWidth: true
-        spacing: 6
+        spacing: Theme.space3
 
         Text {
             text: "OBS PLUGIN"
             color: Theme.faint
             font.family: Theme.uiFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
             font.bold: true
             font.letterSpacing: 1.0
         }
@@ -214,7 +214,7 @@ ColumnLayout {
             text: root.typeId !== "" ? root.typeId : ""
             color: Theme.muted
             font.family: Theme.monoFont
-            font.pixelSize: 9
+            font.pixelSize: Theme.fontMicro
             elide: Text.ElideRight
         }
 
@@ -248,8 +248,8 @@ ColumnLayout {
         ColumnLayout {
             id: bannerColumn
             anchors.fill: parent
-            anchors.margins: 8
-            spacing: 3
+            anchors.margins: Theme.space3
+            spacing: Theme.space2
 
             Text {
                 Layout.fillWidth: true
@@ -257,7 +257,7 @@ ColumnLayout {
                                       : "The plugin host answered with an error."
                 color: root.errored ? Theme.warn : Theme.text
                 font.family: Theme.uiFont
-                font.pixelSize: 10
+                font.pixelSize: Theme.fontMeta
                 font.bold: true
                 wrapMode: Text.WordWrap
             }
@@ -269,7 +269,7 @@ ColumnLayout {
                 text: root.errored ? root.errorText : root.rowStatus
                 color: Theme.muted
                 font.family: Theme.monoFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
             }
 
@@ -279,13 +279,13 @@ ColumnLayout {
                 text: "The host did not answer within 10 s. Press Retry to ask again."
                 color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 6
+                spacing: Theme.space3
 
                 FerrousButton {
                     text: "Retry"
@@ -313,7 +313,7 @@ ColumnLayout {
                 text: root.localNote
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
             }
         }
@@ -326,7 +326,7 @@ ColumnLayout {
         text: "Asking the plugin for its properties…"
         color: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 10
+        font.pixelSize: Theme.fontMeta
         wrapMode: Text.WordWrap
     }
 
@@ -336,7 +336,7 @@ ColumnLayout {
         text: "This source has no settings."
         color: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 10
+        font.pixelSize: Theme.fontMeta
         wrapMode: Text.WordWrap
     }
 
@@ -358,7 +358,7 @@ ColumnLayout {
 
         ColumnLayout {
             width: parent.width - 8
-            spacing: 6
+            spacing: Theme.space3
 
             Repeater {
                 model: root.rows
@@ -382,20 +382,20 @@ ColumnLayout {
 
                     Layout.fillWidth: true
                     Layout.leftMargin: depth * 10
-                    spacing: 3
+                    spacing: Theme.space2
 
                     // A group is a section, not a widget.
                     ColumnLayout {
                         visible: row.group
                         Layout.fillWidth: true
-                        spacing: 2
+                        spacing: Theme.space1
 
                         Text {
                             Layout.fillWidth: true
                             text: row.fieldName
                             color: Theme.text
                             font.family: Theme.uiFont
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.fontMeta
                             font.bold: true
                             elide: Text.ElideRight
                         }
@@ -414,7 +414,7 @@ ColumnLayout {
                         text: row.fieldName
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontMeta
                         elide: Text.ElideRight
                     }
 
@@ -424,37 +424,17 @@ ColumnLayout {
                         text: row.description
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
 
                     // -- bool -----------------------------------------------------------------
-                    CheckBox {
+                    FerrousCheck {
                         Layout.fillWidth: true
                         visible: !row.group && row.kind === "bool"
                         checked: row.fieldValue === true
                         enabled: !row.readOnly
                         text: row.fieldValue === true ? "On" : "Off"
-                        font.family: Theme.uiFont
-                        font.pixelSize: 10
-                        palette.text: Theme.text
-                        palette.windowText: Theme.text
-                        indicator: Rectangle {
-                            implicitWidth: 14
-                            implicitHeight: 14
-                            radius: 3
-                            color: parent.checked ? Theme.accent : Theme.panelFill
-                            border.width: 1
-                            border.color: parent.checked ? Theme.accent : Theme.border
-
-                            Text {
-                                anchors.centerIn: parent
-                                text: "✓"
-                                visible: parent.parent.checked
-                                color: Theme.accentInk
-                                font.pixelSize: 9
-                            }
-                        }
                         onToggled: root.write(row.fieldName, checked)
                     }
 
@@ -476,25 +456,19 @@ ColumnLayout {
                     }
 
                     // -- int / float without a range: plain entry -----------------------------
-                    TextField {
+                    FerrousField {
                         Layout.fillWidth: true
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMono
+                        fill: Theme.panelFill
                         visible: !row.group && (row.kind === "int" || row.kind === "float")
                                  && !root.hasRange(row.node)
                         text: row.fieldValue === undefined || row.fieldValue === null
                               ? "" : String(row.fieldValue)
                         readOnly: row.readOnly
-                        color: Theme.text
-                        font.family: Theme.monoFont
-                        font.pixelSize: 10
                         validator: DoubleValidator {
                             bottom: root.rangeMin(row.node)
                             top: root.rangeMax(row.node)
-                        }
-                        background: Rectangle {
-                            color: Theme.panelFill
-                            radius: Theme.radiusSm
-                            border.width: 1
-                            border.color: parent.activeFocus ? Theme.accentDim : Theme.border
                         }
                         onEditingFinished: {
                             const parsed = Number(text)
@@ -508,8 +482,9 @@ ColumnLayout {
                     }
 
                     // -- text (single line, multiline, password, info) ------------------------
-                    TextField {
+                    FerrousField {
                         Layout.fillWidth: true
+                        fill: Theme.panelFill
                         visible: !row.group && row.kind === "text" && row.node.multiline !== true
                                  && row.node.info !== true
                         text: row.fieldValue === undefined || row.fieldValue === null
@@ -517,15 +492,6 @@ ColumnLayout {
                         readOnly: row.readOnly
                         echoMode: row.node.password === true ? TextInput.Password
                                                              : TextInput.Normal
-                        color: Theme.text
-                        font.family: Theme.uiFont
-                        font.pixelSize: 10
-                        background: Rectangle {
-                            color: Theme.panelFill
-                            radius: Theme.radiusSm
-                            border.width: 1
-                            border.color: parent.activeFocus ? Theme.accentDim : Theme.border
-                        }
                         onEditingFinished: {
                             const current = row.fieldValue === undefined || row.fieldValue === null
                                             ? "" : String(row.fieldValue)
@@ -534,24 +500,16 @@ ColumnLayout {
                         }
                     }
 
-                    TextArea {
+                    FerrousArea {
                         Layout.fillWidth: true
+                        fill: Theme.panelFill
                         visible: !row.group && row.kind === "text" && row.node.multiline === true
                                  && row.node.info !== true
                         text: row.fieldValue === undefined || row.fieldValue === null
                               ? "" : String(row.fieldValue)
                         readOnly: row.readOnly
-                        color: Theme.text
-                        font.family: Theme.uiFont
-                        font.pixelSize: 10
                         wrapMode: TextEdit.Wrap
                         implicitHeight: 64
-                        background: Rectangle {
-                            color: Theme.panelFill
-                            radius: Theme.radiusSm
-                            border.width: 1
-                            border.color: parent.activeFocus ? Theme.accentDim : Theme.border
-                        }
                         onActiveFocusChanged: {
                             if (activeFocus)
                                 return
@@ -570,7 +528,7 @@ ColumnLayout {
                               ? "" : String(row.fieldValue)
                         color: Theme.muted
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
 
@@ -578,22 +536,16 @@ ColumnLayout {
                     RowLayout {
                         Layout.fillWidth: true
                         visible: !row.group && row.kind === "path"
-                        spacing: 4
+                        spacing: Theme.space2
 
-                        TextField {
+                        FerrousField {
                             Layout.fillWidth: true
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMono
+                            fill: Theme.panelFill
                             text: row.fieldValue === undefined || row.fieldValue === null
                                   ? "" : String(row.fieldValue)
                             readOnly: row.readOnly
-                            color: Theme.text
-                            font.family: Theme.monoFont
-                            font.pixelSize: 9
-                            background: Rectangle {
-                                color: Theme.panelFill
-                                radius: Theme.radiusSm
-                                border.width: 1
-                                border.color: parent.activeFocus ? Theme.accentDim : Theme.border
-                            }
                             onEditingFinished: {
                                 const current = row.fieldValue === undefined
                                                 || row.fieldValue === null
@@ -619,47 +571,19 @@ ColumnLayout {
                     }
 
                     // -- list ------------------------------------------------------------------
-                    ComboBox {
+                    FerrousCombo {
                         id: listBox
                         Layout.fillWidth: true
+                        fill: Theme.panelFill
+                        displayText: listBox.currentIndex >= 0
+                                     && listBox.currentIndex < listBox.model.length
+                                     ? String(listBox.model[listBox.currentIndex].name) : "—"
+                        placeholder: listBox.currentIndex < 0
                         visible: !row.group && row.kind === "list"
                         enabled: !row.readOnly
                         model: row.node.items !== undefined ? row.node.items : []
                         textRole: "name"
                         currentIndex: root.comboIndex(row.node)
-                        font.family: Theme.uiFont
-                        font.pixelSize: 10
-                        contentItem: Text {
-                            leftPadding: 8
-                            text: listBox.currentIndex >= 0
-                                  && listBox.currentIndex < listBox.model.length
-                                  ? String(listBox.model[listBox.currentIndex].name) : "—"
-                            color: Theme.text
-                            font.family: Theme.uiFont
-                            font.pixelSize: 10
-                            elide: Text.ElideRight
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        background: Rectangle {
-                            color: Theme.panelFill
-                            radius: Theme.radiusSm
-                            border.width: 1
-                            border.color: listBox.activeFocus ? Theme.accentDim : Theme.border
-                        }
-                        delegate: ItemDelegate {
-                            width: listBox.width
-                            contentItem: Text {
-                                text: modelData.name !== undefined ? String(modelData.name) : ""
-                                color: Theme.text
-                                font.family: Theme.uiFont
-                                font.pixelSize: 10
-                                elide: Text.ElideRight
-                            }
-                            background: Rectangle {
-                                color: hovered ? Theme.hover : "transparent"
-                                radius: Theme.radiusSm
-                            }
-                        }
                         onActivated: function (index) {
                             if (index < 0 || index >= listBox.model.length)
                                 return
@@ -671,7 +595,7 @@ ColumnLayout {
                     RowLayout {
                         Layout.fillWidth: true
                         visible: !row.group && row.kind === "color"
-                        spacing: 6
+                        spacing: Theme.space3
 
                         Rectangle {
                             implicitWidth: 44
@@ -698,7 +622,7 @@ ColumnLayout {
                                   ? "" : "0x" + Number(row.fieldValue >>> 0).toString(16).toUpperCase()
                             color: Theme.faint
                             font.family: Theme.monoFont
-                            font.pixelSize: 9
+                            font.pixelSize: Theme.fontMicro
                         }
 
                         FerrousButton {
@@ -735,7 +659,7 @@ ColumnLayout {
                               + " · the font picker is not exposed by the ABI"
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
 
@@ -749,7 +673,7 @@ ColumnLayout {
                               + (row.fieldValue === undefined ? "—" : JSON.stringify(row.fieldValue))
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: 9
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
                 }
@@ -763,7 +687,7 @@ ColumnLayout {
         text: root.localNote
         color: Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: 9
+        font.pixelSize: Theme.fontMicro
         wrapMode: Text.WordWrap
     }
 

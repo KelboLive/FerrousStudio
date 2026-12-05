@@ -187,7 +187,7 @@ Rectangle {
                 Item {
                     id: previewCanvas
                     anchors.fill: parent
-                    anchors.margins: 2
+                    anchors.margins: Theme.space1
 
                     onWidthChanged: root.syncCanvas()
                     onHeightChanged: root.syncCanvas()
@@ -325,8 +325,8 @@ Rectangle {
 
                                 Text {
                                     anchors.fill: parent
-                                    anchors.leftMargin: 4
-                                    anchors.rightMargin: 4
+                                    anchors.leftMargin: Theme.space2
+                                    anchors.rightMargin: Theme.space2
                                     text: modelData.labelText
                                     color: Theme.text
                                     font.family: Theme.uiFont
@@ -516,12 +516,10 @@ Rectangle {
                         }
                     }
 
-                    ComboBox {
+                    FerrousCombo {
                         id: labelPositionBox
                         Layout.fillWidth: true
-                        implicitHeight: 24
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
+                        compact: true
                         model: ["top-left", "top-right", "bottom-left", "bottom-right"]
                         currentIndex: Math.max(0, model.indexOf(multiviewBridge.labelPosition))
                         enabled: multiviewBridge.labelsEnabled
@@ -614,13 +612,11 @@ Rectangle {
                                         Layout.preferredWidth: 44
                                     }
 
-                                    ComboBox {
+                                    FerrousCombo {
                                         id: tileSceneBox
                                         Layout.fillWidth: true
-                                        implicitHeight: 24
+                                        compact: true
                                         editable: true
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMicro
                                         model: root.sceneNames()
                                         Component.onCompleted: editText = modelData.scene
                                         onActivated: multiviewBridge.setTileScene(
@@ -636,12 +632,10 @@ Rectangle {
                                                       + "pick one from the collection)"
                                     }
 
-                                    ComboBox {
+                                    FerrousCombo {
                                         id: tileFitBox
-                                        implicitWidth: 78
-                                        implicitHeight: 24
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMicro
+                                        compact: true
+                                        implicitWidth: 96
                                         model: ["contain", "cover", "stretch"]
                                         currentIndex: Math.max(0, model.indexOf(modelData.fit))
                                         onActivated: multiviewBridge.setTileFit(
@@ -669,27 +663,12 @@ Rectangle {
                                         font.pixelSize: Theme.fontMicro
                                     }
 
-                                    TextField {
+                                    FerrousField {
                                         id: tileLabelField
                                         Layout.fillWidth: true
-                                        implicitHeight: 22
+                                        compact: true
                                         text: modelData.labelOverride
                                         placeholderText: "scene name"
-                                        selectByMouse: true
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMicro
-                                        color: Theme.text
-                                        leftPadding: 6
-                                        rightPadding: 6
-                                        topPadding: 0
-                                        bottomPadding: 0
-                                        background: Rectangle {
-                                            color: Theme.surface
-                                            radius: Theme.radiusSm
-                                            border.width: 1
-                                            border.color: tileLabelField.activeFocus
-                                                          ? Theme.accent : Theme.border
-                                        }
                                         onEditingFinished: multiviewBridge.setTileLabelOverride(
                                                                 modelData.index, text)
                                     }
@@ -766,36 +745,21 @@ Rectangle {
                                     Layout.fillWidth: true
                                     spacing: Theme.space2
 
-                                    TextField {
+                                    FerrousField {
                                         id: projectorIdField
                                         Layout.preferredWidth: 92
-                                        implicitHeight: 22
-                                        text: modelData.id
-                                        selectByMouse: true
                                         font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
-                                        color: Theme.text
-                                        leftPadding: 5
-                                        rightPadding: 5
-                                        topPadding: 0
-                                        bottomPadding: 0
-                                        background: Rectangle {
-                                            color: Theme.surface
-                                            radius: Theme.radiusSm
-                                            border.width: 1
-                                            border.color: projectorIdField.activeFocus
-                                                          ? Theme.accent : Theme.border
-                                        }
+                                        font.pixelSize: Theme.fontMono
+                                        compact: true
+                                        text: modelData.id
                                         onEditingFinished: multiviewBridge.setProjectorId(
                                                                 modelData.index, text)
                                     }
 
-                                    ComboBox {
+                                    FerrousCombo {
                                         id: targetBox
                                         Layout.fillWidth: true
-                                        implicitHeight: 24
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMicro
+                                        compact: true
                                         model: ["scene", "program", "multiview"]
                                         currentIndex: Math.max(0,
                                                                model.indexOf(modelData.target))
@@ -813,13 +777,11 @@ Rectangle {
                                     }
                                 }
 
-                                ComboBox {
+                                FerrousCombo {
                                     Layout.fillWidth: true
-                                    implicitHeight: 24
+                                    compact: true
                                     visible: modelData.target === "scene"
                                     editable: true
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMicro
                                     model: root.sceneNames()
                                     Component.onCompleted: editText = modelData.scene
                                     onActivated: multiviewBridge.setProjectorScene(
@@ -842,27 +804,12 @@ Rectangle {
                                         font.pixelSize: Theme.fontMicro
                                     }
 
-                                    TextField {
+                                    FerrousField {
                                         id: displayField
                                         Layout.fillWidth: true
-                                        implicitHeight: 22
+                                        compact: true
                                         text: modelData.display
                                         placeholderText: "default display"
-                                        selectByMouse: true
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMicro
-                                        color: Theme.text
-                                        leftPadding: 5
-                                        rightPadding: 5
-                                        topPadding: 0
-                                        bottomPadding: 0
-                                        background: Rectangle {
-                                            color: Theme.surface
-                                            radius: Theme.radiusSm
-                                            border.width: 1
-                                            border.color: displayField.activeFocus
-                                                          ? Theme.accent : Theme.border
-                                        }
                                         onEditingFinished: multiviewBridge.setProjectorDisplay(
                                                                 modelData.index, text)
                                     }

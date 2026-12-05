@@ -142,9 +142,10 @@ Item {
             Layout.fillHeight: true
             spacing: Theme.space3
 
-            Slider {
+            FerrousSlider {
                 id: fader
                 Layout.fillHeight: true
+                dimmed: root.muted
                 // The dock can be short: the fader gives way first so the
                 // readouts and the M/S/MON row never spill past the dock edge.
                 Layout.minimumHeight: 0
@@ -165,39 +166,7 @@ Item {
                         root.volumeCommitted()
                 }
 
-                background: Rectangle {
-                    x: (fader.width - 6) / 2
-                    y: 0
-                    width: 6
-                    height: fader.height
-                    radius: 3
-                    color: Theme.track
 
-                    Rectangle {
-                        y: (1 - fader.visualPosition) * fader.height
-                        width: parent.width
-                        height: (1 - fader.visualPosition) * fader.height
-                        radius: 3
-                        color: root.muted ? Theme.faint
-                                          : fader.pressed ? Theme.accent : Theme.accentDim
-                        Behavior on color { ColorAnimation { duration: Theme.animMs } }
-                    }
-                }
-
-                handle: Rectangle {
-                    x: (fader.width - width) / 2
-                    y: (1 - fader.visualPosition) * (fader.height - height)
-                    width: 20
-                    height: 10
-                    radius: 3
-                    color: fader.pressed ? Theme.accent
-                                         : fader.hovered ? Qt.lighter(Theme.accent, 1.12)
-                                                         : Theme.surface
-                    border.width: Theme.borderWidth
-                    border.color: fader.hovered ? Theme.accent : Theme.border
-                    Behavior on color { ColorAnimation { duration: Theme.animMs } }
-                    Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
-                }
             }
 
             Item {

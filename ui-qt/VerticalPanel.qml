@@ -210,8 +210,8 @@ Rectangle {
                     anchors.bottom: parent.bottom
                     anchors.topMargin: 20
                     anchors.bottomMargin: 6
-                    anchors.leftMargin: 2
-                    anchors.rightMargin: 2
+                    anchors.leftMargin: Theme.space1
+                    anchors.rightMargin: Theme.space1
 
                 // The canvas frame is the vertical canvas, aspect-correct.
                 Item {
@@ -341,7 +341,7 @@ Rectangle {
                             Text {
                                 anchors.left: parent.left
                                 anchors.top: parent.top
-                                anchors.margins: 2
+                                anchors.margins: Theme.space1
                                 width: Math.max(0, parent.width - 4)
                                 text: modelData.name + (modelData.offCanvas ? " · off canvas" : "")
                                 color: Theme.text
@@ -397,7 +397,7 @@ Rectangle {
 
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 8
+                    anchors.margins: Theme.space3
                     spacing: Theme.space3
 
                     SectionLabel { text: "CANVAS" }
@@ -406,12 +406,10 @@ Rectangle {
                         Layout.fillWidth: true
                         spacing: Theme.space2
 
-                        ComboBox {
+                        FerrousCombo {
                             id: presetBox
                             Layout.fillWidth: true
-                            implicitHeight: 24
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
+                            compact: true
                             model: verticalBridge.canvasPresets
                             textRole: "label"
                             currentIndex: root.presetIndex()
@@ -426,12 +424,10 @@ Rectangle {
                             ToolTip.text: "Canvas size from ferrous_vertical_presets_json()"
                         }
 
-                        ComboBox {
+                        FerrousCombo {
                             id: modeBox
                             Layout.preferredWidth: 96
-                            implicitHeight: 24
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
+                            compact: true
                             model: ["fit", "fill", "stretch", "centre"]
                             currentIndex: root.modeIndex()
                             enabled: verticalBridge.available

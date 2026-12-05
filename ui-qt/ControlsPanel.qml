@@ -293,74 +293,40 @@ Rectangle {
                             font.letterSpacing: 1
                         }
 
-                        ComboBox {
+                        FerrousCombo {
                             id: sessionCombo
                             Layout.fillWidth: true
-                            implicitHeight: 24
-                            leftPadding: 8
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMeta
+                            compact: true
                             model: ["Saved stream settings", "Custom server + key"]
                             currentIndex: root.sessionPreset
                             onActivated: root.sessionPreset = currentIndex
-
-                            background: Rectangle {
-                                color: Theme.surface
-                                radius: Theme.radiusSm
-                                border.width: 1
-                                border.color: Theme.border
-                            }
-
-                            contentItem: Text {
-                                text: sessionCombo.displayText
-                                color: Theme.text
-                                font: sessionCombo.font
-                                elide: Text.ElideRight
-                                verticalAlignment: Text.AlignVCenter
-                            }
                         }
                     }
 
-                    TextField {
+                    FerrousField {
                         id: serverField
                         Layout.fillWidth: true
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMono
+                        compact: true
                         visible: root.sessionPreset === 1
-                        implicitHeight: 24
                         placeholderText: "rtmp://ingest.example/live"
                         Accessible.name: qsTr("Stream server URL")
                         Accessible.description: qsTr("Sent to the engine only; never logged")
-                        color: Theme.text
-                        placeholderTextColor: Theme.faint
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMeta
-                        background: Rectangle {
-                            color: Theme.surface
-                            radius: Theme.radiusSm
-                            border.width: 1
-                            border.color: serverField.activeFocus ? Theme.accent : Theme.border
-                        }
                     }
 
-                    TextField {
+                    FerrousField {
                         id: keyField
                         Layout.fillWidth: true
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMono
+                        compact: true
                         visible: root.sessionPreset === 1
-                        implicitHeight: 24
                         placeholderText: "Stream key (masked)"
                         echoMode: TextInput.Password
                         passwordCharacter: "•"
                         Accessible.name: qsTr("Stream key")
                         Accessible.description: qsTr("Sent to the engine only; never logged")
-                        color: Theme.text
-                        placeholderTextColor: Theme.faint
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMeta
-                        background: Rectangle {
-                            color: Theme.surface
-                            radius: Theme.radiusSm
-                            border.width: 1
-                            border.color: keyField.activeFocus ? Theme.accent : Theme.border
-                        }
                     }
 
                     Text {

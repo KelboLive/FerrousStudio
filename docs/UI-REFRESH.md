@@ -1212,3 +1212,13 @@ buttons remain mouse-only (Ctrl+W/Ctrl+Shift+W and the rail `⋯` are the keyboa
 from Phase 1 and still KI-26.
 
 
+
+### 10.6 Component migration status (2026-12-04)
+
+Every stock `ComboBox`, `TextField`, `TextArea`, `CheckBox` and `Slider` outside the shared `Ferrous*`
+components has been replaced; the site-by-site list is `docs/UI-COMPONENT-INVENTORY.md` (70 sites at
+base, 0 after). The shared components grew once, not per panel: `FerrousField`/`FerrousCombo` gained
+`invalid`, `compact`, `fill`, `bare`/`placeholder`; `FerrousCheck` gained `invalid` and a pressed fill;
+`FerrousSlider` and `FerrousArea` are new. Verify cases 349-381 (`mig-NN-*`) assert `stock == 0` per panel
+and for the whole shell. Known token gaps: no container-dependent field fill token, no non-grid margin
+token (6/5/3/7/10/14/20 remain), `pixelSize` 8 is outside the ramp, no translucent overlay field token.
