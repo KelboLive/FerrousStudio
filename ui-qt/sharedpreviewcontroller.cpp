@@ -419,6 +419,18 @@ void SharedPreviewController::onStatsTick()
     const bool pathChanged = engineActive != m_enginePath;
     m_enginePath = engineActive;
 
+    // The pane draws exactly one producer. While the engine ring is the source, the local BGRA
+    // gradient is not on screen: pausing it stops a 60 Hz D3D11 render for a texture nobody samples.
+    // It is resumed the moment the path falls back (engine stalled/unsupported/disabled), so the
+    // fallback still has frames.
+    if (pathChanged && m_local) {
+        if (m_enginePath) {
+            m_local->setPaused(true);
+        } else if (m_enabled) {
+            m_local->setPaused(false);
+        }
+    }
+
     if (m_enginePath) {
         m_fps = m_engine->fps();
         m_producerInfo = m_engine->detail();
