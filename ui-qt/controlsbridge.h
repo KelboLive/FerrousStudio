@@ -140,6 +140,11 @@ class ControlsBridge final : public QObject
     Q_PROPERTY(int pollHz READ pollHz CONSTANT)
     Q_PROPERTY(QString snapshotText READ snapshotText NOTIFY statusChanged)
     Q_PROPERTY(QObject *record READ record CONSTANT)
+    // RecordSettings::vertical_too's companion file: no start/stop of its own (it starts and stops
+    // with `record`), so it has a state/active/path/bytes/frames reading but never goes "pending"
+    // and is never a `slotForSubject` target (see ferrous_outputs_get_json's record_vertical doc
+    // comment, ferrous-ffi/src/outputs.rs).
+    Q_PROPERTY(QObject *recordVertical READ recordVertical CONSTANT)
     Q_PROPERTY(QObject *stream READ stream CONSTANT)
     Q_PROPERTY(QObject *replay READ replay CONSTANT)
     Q_PROPERTY(QObject *vcam READ vcam CONSTANT)
@@ -197,6 +202,7 @@ public:
     QString snapshotText() const { return m_snapshotText; }
 
     OutputState *record() const { return m_record; }
+    OutputState *recordVertical() const { return m_recordVertical; }
     OutputState *stream() const { return m_stream; }
     OutputState *replay() const { return m_replay; }
     OutputState *vcam() const { return m_vcam; }
@@ -243,6 +249,7 @@ private:
     EngineBridge *m_engine = nullptr;
     PreflightBridge *m_preflight = nullptr;
     OutputState *m_record = nullptr;
+    OutputState *m_recordVertical = nullptr;
     OutputState *m_stream = nullptr;
     OutputState *m_replay = nullptr;
     OutputState *m_vcam = nullptr;

@@ -313,6 +313,8 @@ ControlsBridge::ControlsBridge(EngineBridge *engine, QObject *parent)
     : QObject(parent), m_engine(engine)
 {
     m_record = new OutputState(QStringLiteral("record"), QStringLiteral("RECORD"), this);
+    m_recordVertical = new OutputState(QStringLiteral("record_vertical"),
+                                        QStringLiteral("RECORD (VERTICAL)"), this);
     m_stream = new OutputState(QStringLiteral("stream"), QStringLiteral("STREAM"), this);
     m_replay = new OutputState(QStringLiteral("replay"), QStringLiteral("REPLAY"), this);
     m_vcam = new OutputState(QStringLiteral("vcam"), QStringLiteral("VIRTUAL CAMERA"), this);
@@ -332,7 +334,7 @@ ControlsBridge::ControlsBridge(EngineBridge *engine, QObject *parent)
         connect(m_engine, &EngineBridge::eventLogged, this, &ControlsBridge::onEngineEvent);
     }
 
-    for (OutputState *slot : {m_record, m_stream, m_replay, m_vcam}) {
+    for (OutputState *slot : {m_record, m_recordVertical, m_stream, m_replay, m_vcam}) {
         connect(slot, &OutputState::changed, this, &ControlsBridge::outputsChanged);
     }
 
@@ -551,6 +553,7 @@ void ControlsBridge::onEngineStatusChanged()
         // the handle, so show them idle instead of stale running chips.
         m_engineEpoch = epoch;
         m_record->reset();
+        m_recordVertical->reset();
         m_stream->reset();
         m_replay->reset();
         m_vcam->reset();
@@ -617,6 +620,9 @@ void ControlsBridge::refreshOutputs()
     }
 
     m_record->updateFromJson(object.value(QStringLiteral("record")).toObject());
+    // Additive and optional: an older engine build's JSON simply lacks this key, and
+    // updateFromJson(QJsonObject()) (an empty object) is a documented no-op (see its early return).
+    m_recordVertical->updateFromJson(object.value(QStringLiteral("record_vertical")).toObject());
     m_stream->updateFromJson(object.value(QStringLiteral("stream")).toObject());
     m_replay->updateFromJson(object.value(QStringLiteral("replay")).toObject());
     m_vcam->updateFromJson(object.value(QStringLiteral("vcam")).toObject());
