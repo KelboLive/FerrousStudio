@@ -3,6 +3,7 @@
 #include <QAccessible>
 #include <QAccessibleInterface>
 #include <QCoreApplication>
+#include <QGuiApplication>
 #include <QKeyEvent>
 #include <QQmlProperty>
 #include <QQuickItem>
@@ -175,7 +176,12 @@ QString A11yProbe::describeItem(QObject *item) const
 
 bool A11yProbe::sendKey(int key, int modifiers)
 {
-    auto *window = qobject_cast<QQuickWindow *>(m_window.data());
+    return sendKeyTo(m_window.data(), key, modifiers);
+}
+
+bool A11yProbe::sendKeyTo(QObject *windowObject, int key, int modifiers)
+{
+    auto *window = qobject_cast<QQuickWindow *>(windowObject);
     if (!window || key == 0)
         return false;
     const auto mods = Qt::KeyboardModifiers(modifiers);
@@ -184,6 +190,18 @@ bool A11yProbe::sendKey(int key, int modifiers)
     QKeyEvent release(QEvent::KeyRelease, key, mods);
     QCoreApplication::sendEvent(window, &release);
     return press.isAccepted() || release.isAccepted();
+}
+
+bool A11yProbe::sendKeyToFocus(int key, int modifiers)
+{
+    QWindow *window = nullptr;
+    if (auto *item = qobject_cast<QQuickItem *>(QGuiApplication::focusObject()))
+        window = item->window();
+    if (!window)
+        window = QGuiApplication::focusWindow();
+    if (!window)
+        window = qobject_cast<QWindow *>(m_window.data());
+    return sendKeyTo(window, key, modifiers);
 }
 
 bool A11yProbe::sendTab(bool backwards)

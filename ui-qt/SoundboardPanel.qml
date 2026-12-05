@@ -76,6 +76,9 @@ Rectangle {
             scroll.contentY = at.y;
         else if (at.y + pad.height > scroll.contentY + scroll.height)
             scroll.contentY = at.y + pad.height - scroll.height;
+        // Scrolling the grid must not take the focus from the pad it scrolled to; a floated dock's
+        // content item otherwise ends up with it and the next arrow key goes nowhere.
+        pad.forceActiveFocus(Qt.TabFocusReason);
     }
 
     readonly property int effectiveColumns: Math.max(1, Math.min(requestedColumns, fitColumns))

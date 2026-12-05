@@ -119,5 +119,16 @@ substitute for a compile.
   uncommitted working-tree changes, not a commit to rebase onto). Nothing to rebase onto yet; once it
   lands, re-check `ControlsPanel.qml`/`enginebridge.*` for a real conflict with this branch's FFI/Qt
   commits (this branch only added a new key/property to each; it reordered nothing).
-- **Session-sharing measurement**: see "The zero-copy path" above — not measured, only inherited by
+- **Session-sharing measurement**: see "The zero-copy path" above - not measured, only inherited by
   construction from the existing `start_output_on` path.
+
+## Integration (main branch, 2026-12-05)
+
+The five commits were cherry-picked onto `ui/modern-shell` after the vertical preview/stream batch
+(`9251322`) with no conflicts. The Rust compiled first try, and
+`cargo test -p ferrous-engine --test vertical_record_e2e` passes 3/3 on this machine.
+`OutputCard` is an inline component inside `ControlsPanel.qml`
+(`component OutputCard: Rectangle`), not a separate file, so the reason above for leaving the QML
+untouched does not hold; the card control remains a small follow-up. The toggle ships as the
+Settings > Record field (`record.vertical_too`), which the schema-driven window already renders.
+
