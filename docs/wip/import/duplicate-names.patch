@@ -1,0 +1,397 @@
+--- a/crates/ferrous-core/src/import_obs.rs
++++ b/crates/ferrous-core/src/import_obs.rs
+@@ -5,7 +5,7 @@
+ //! transition are carried over. Anything without an Ferrous equivalent is
+ //! listed in the report instead of being silently dropped.
+ 
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::path::{Path, PathBuf};
+ 
+ use serde_json::Value;
+@@ -423,15 +423,80 @@
+     }
+ }
+ 
++/// The OBS definitions behind each display name, in file order.
++///
++/// OBS addresses a source by its display name, so a collection can hold two definitions with one
++/// name (a hand-edited or merged file). A `HashMap<String, &Value>` kept only the last of them:
++/// every scene item resolved to it and the other sources were dropped without a report line.
++/// Keeping them all and taking the next free one imports each referenced source; a name with one
++/// definition always resolves to it, and extra uses reuse the last, as OBS's own lookup does.
++///
++/// Public so `ferrous-obsimport-ffi`'s report can pair its rows with the same definition the
++/// importer used.
++pub struct SourceNames<'a> {
++    defs: HashMap<String, Vec<&'a Value>>,
++    taken: HashMap<String, Vec<bool>>,
++}
++
++impl<'a> SourceNames<'a> {
++    pub fn new(definitions: impl Iterator<Item = &'a Value>) -> Self {
++        let mut defs: HashMap<String, Vec<&'a Value>> = HashMap::new();
++        for definition in definitions {
++            if let Some(name) = definition["name"].as_str() {
++                defs.entry(name.to_string()).or_default().push(definition);
++            }
++        }
++        Self {
++            defs,
++            taken: HashMap::new(),
++        }
++    }
++
++    /// The next free definition named `name`, preferring OBS source id `want` ("scene", "group")
++    /// when one is free: a scene and a group may share a name in a broken file, and the scene pass
++    /// must not take the group's entry.
++    pub fn take(&mut self, name: &str, want: Option<&str>) -> Option<&'a Value> {
++        let definitions = self.defs.get(name)?;
++        let count = definitions.len();
++        let taken = self
++            .taken
++            .entry(name.to_string())
++            .or_insert_with(|| vec![false; count]);
++        let at = want
++            .and_then(|kind| {
++                definitions
++                    .iter()
++                    .enumerate()
++                    .position(|(i, definition)| !taken[i] && (*definition)["id"] == kind)
++            })
++            .or_else(|| taken.iter().position(|used| !used))
++            .unwrap_or(count - 1);
++        taken[at] = true;
++        Some(definitions[at])
++    }
++}
++
++/// `base` if free, else the first free "base (2)", "base (3)", …: a repeated OBS name is
++/// disambiguated rather than refused. Nested scenes are referenced by name and the scene doctor
++/// treats two items with one name as a warning, so both namespaces stay unique.
++fn unique_name(base: &str, taken: &mut HashSet<String>) -> String {
++    if taken.insert(base.to_string()) {
++        return base.to_string();
++    }
++    (2..)
++        .map(|n| format!("{base} ({n})"))
++        .find(|candidate| taken.insert(candidate.clone()))
++        .expect("an unused suffix always exists")
++}
++
+ pub fn import_json(text: &str) -> anyhow::Result<(SceneCollection, ImportReport)> {
+     let root: Value = serde_json::from_str(text)?;
+     let sources = root["sources"].as_array().cloned().unwrap_or_default();
+     let groups = root["groups"].as_array().cloned().unwrap_or_default();
+-    let by_name: HashMap<String, &Value> = sources
+-        .iter()
+-        .chain(groups.iter())
+-        .filter_map(|s| Some((s["name"].as_str()?.to_string(), s)))
+-        .collect();
++    // Two views of the same definitions: importing a top-level scene must not consume the
++    // definition its own items are about to reference.
++    let mut scene_defs = SourceNames::new(sources.iter().chain(groups.iter()));
++    let mut item_defs = SourceNames::new(sources.iter().chain(groups.iter()));
+     let mut report = ImportReport::default();
+ 
+     // Scenes in OBS's display order, falling back to source order.
+@@ -458,11 +523,27 @@
+ 
+     let mut coll = SceneCollection::default();
+     coll.scenes.clear();
+-    for name in scene_names.iter().chain(group_names.iter()) {
+-        let Some(src) = by_name.get(name) else {
++    // Separate cursors: importing a top-level scene must not consume the definition its own items
++    // are about to reference.
++    let mut scene_names_taken: HashSet<String> = HashSet::new();
++    for (name, want) in scene_names
++        .iter()
++        .map(|name| (name, Some("scene")))
++        .chain(group_names.iter().map(|name| (name, Some("group"))))
++    {
++        let Some(src) = scene_defs.take(name, want) else {
+             continue;
+         };
+-        let mut scene = Scene::new(name.clone());
++        // Two scenes (or a scene and a group) with one name cannot both be addressed: nested
++        // scenes are referenced by name. Keep both, named apart, and say which one moved.
++        let scene_name = unique_name(name, &mut scene_names_taken);
++        if scene_name != name.as_str() {
++            report.skipped.push(format!(
++                "\"{name}\": more than one OBS scene has this name; this one is imported as \"{scene_name}\""
++            ));
++        }
++        let mut scene = Scene::new(scene_name);
++        let mut item_names: HashSet<String> = HashSet::new();
+         // OBS lists items bottom-to-top, same as Ferrous.
+         for it in src["settings"]["items"]
+             .as_array()
+@@ -470,7 +551,7 @@
+             .unwrap_or_default()
+         {
+             let item_name = it["name"].as_str().unwrap_or_default().to_string();
+-            let Some(s) = by_name.get(&item_name) else {
++            let Some(s) = item_defs.take(&item_name, None) else {
+                 report
+                     .skipped
+                     .push(format!("\"{item_name}\": source missing from the file"));
+@@ -491,6 +572,15 @@
+                     continue;
+                 }
+             };
++            // One scene can hold two items named alike (two OBS sources of one name). Their ids
++            // are unique, but the Sources list and the scene doctor address rows by name, so the
++            // repeat gets "Display (2)" and the report says so.
++            let display_name = unique_name(&item_name, &mut item_names);
++            if display_name != item_name {
++                report.skipped.push(format!(
++                    "\"{item_name}\": another source in this scene has this name; this one is imported as \"{display_name}\""
++                ));
++            }
+             let transform = Transform {
+                 x: f(&it["pos"], "x", 0.0),
+                 y: f(&it["pos"], "y", 0.0),
+@@ -547,7 +637,7 @@
+             let id = coll.alloc_id();
+             scene.items.push(SceneItem {
+                 id,
+-                name: item_name,
++                name: display_name,
+                 source: cfg,
+                 visible: it["visible"].as_bool().unwrap_or(true),
+                 locked: it["locked"].as_bool().unwrap_or(false),
+@@ -912,6 +1002,77 @@
+         );
+     }
+ 
++    /// OBS resolves a source by name; a file with two "Display" entries used to collapse them, so
++    /// every item showed the last definition and the first was gone with no report line. Each
++    /// reference now pairs with its own definition.
++    #[test]
++    fn duplicate_source_names_import_every_source() {
++        const DUPLICATES: &str = r#"{
++          "name": "Dupes",
++          "scene_order": [{"name": "A"}, {"name": "B"}],
++          "sources": [
++            {"id": "scene", "name": "A", "settings": {"items": [
++              {"name": "Display", "pos": {"x": 0, "y": 0}, "scale": {"x": 1, "y": 1}}]}},
++            {"id": "scene", "name": "B", "settings": {"items": [
++              {"name": "Display", "pos": {"x": 0, "y": 0}, "scale": {"x": 1, "y": 1}}]}},
++            {"id": "monitor_capture", "name": "Display", "settings": {"monitor": 0}},
++            {"id": "monitor_capture", "name": "Display", "settings": {"monitor": 1}}
++          ]
++        }"#;
++        let (c, r) = import_json(DUPLICATES).unwrap();
++        assert_eq!((r.scenes, r.items), (2, 2));
++        let monitor = |scene: usize| match &c.scenes[scene].items[0].source {
++            SourceConfig::DisplayCapture { monitor_index, .. } => *monitor_index,
++            other => panic!("{other:?}"),
++        };
++        // Each item keeps its own source instead of both resolving to the last definition.
++        assert_eq!((monitor(0), monitor(1)), (0, 1));
++        // Same name in different scenes stays as OBS names it; the rows differ by scene.
++        assert_eq!(c.scenes[0].items[0].name, "Display");
++        assert_eq!(c.scenes[1].items[0].name, "Display");
++        assert_ne!(c.scenes[0].items[0].id, c.scenes[1].items[0].id);
++        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
++    }
++
++    /// Two sources of one name in one scene cannot both be "Display": the second is imported
++    /// under a unique name, and the report names the change instead of dropping one.
++    #[test]
++    fn repeated_item_names_are_disambiguated_and_reported() {
++        const DUPLICATES: &str = r#"{
++          "name": "Dupes",
++          "scene_order": [{"name": "A"}],
++          "sources": [
++            {"id": "scene", "name": "A", "settings": {"items": [
++              {"name": "Display", "pos": {"x": 0, "y": 0}, "scale": {"x": 1, "y": 1}},
++              {"name": "Display", "pos": {"x": 100, "y": 0}, "scale": {"x": 1, "y": 1}}]}},
++            {"id": "monitor_capture", "name": "Display", "settings": {"monitor": 0}},
++            {"id": "color_source_v3", "name": "Display", "settings": {"color": 4278190335}}
++          ]
++        }"#;
++        let (c, r) = import_json(DUPLICATES).unwrap();
++        let items = &c.scenes[0].items;
++        assert_eq!(
++            items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
++            ["Display", "Display (2)"]
++        );
++        assert!(matches!(
++            items[0].source,
++            SourceConfig::DisplayCapture {
++                monitor_index: 0,
++                ..
++            }
++        ));
++        assert!(matches!(items[1].source, SourceConfig::Color { .. }));
++        assert_ne!(items[0].id, items[1].id);
++        assert!(
++            r.skipped
++                .iter()
++                .any(|s| s.contains("imported as \"Display (2)\"")),
++            "{:?}",
++            r.skipped
++        );
++    }
++
+     #[test]
+     fn top_left_align_without_bounds_is_unchanged() {
+         let p = PendingLayout {
+--- a/crates/ferrous-obsimport-ffi/src/report.rs
++++ b/crates/ferrous-obsimport-ffi/src/report.rs
+@@ -18,7 +18,7 @@
+ 
+ use std::collections::{HashMap, HashSet};
+ 
+-use ferrous_core::import_obs::ImportReport;
++use ferrous_core::import_obs::{ImportReport, SourceNames};
+ use ferrous_core::{SceneCollection, SourceConfig};
+ use serde_json::{json, Map, Value};
+ 
+@@ -90,44 +90,58 @@
+ /// The alignment of OBS items with the imported collection failed: the importer changed.
+ struct Misaligned;
+ 
++/// Whether `imported` is `obs` or the importer's disambiguated variant of it ("Name (2)"): a
++/// repeated OBS name is imported under a unique display name, and its row must still find it, or
++/// every such import would fall back to the `rows_incomplete` warning.
++fn same_name(imported: &str, obs: &str) -> bool {
++    imported == obs
++        || imported
++            .strip_prefix(obs)
++            .and_then(|rest| rest.strip_prefix(" ("))
++            .and_then(|rest| rest.strip_suffix(')'))
++            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
++}
++
+ fn collect_rows(root: &Value, coll: &SceneCollection) -> Result<Vec<Row>, Misaligned> {
+     let empty = Vec::new();
+     let sources = root["sources"].as_array().unwrap_or(&empty);
+     let groups = root["groups"].as_array().unwrap_or(&empty);
+-    let by_name: HashMap<&str, &Value> = sources
+-        .iter()
+-        .chain(groups.iter())
+-        .filter_map(|s| Some((s["name"].as_str()?, s)))
+-        .collect();
+-
+-    let mut names: Vec<&str> = root["scene_order"]
++    // The same pairing the importer uses, so every row names the source that item became.
++    let mut scene_defs = SourceNames::new(sources.iter().chain(groups.iter()));
++    let mut item_defs = SourceNames::new(sources.iter().chain(groups.iter()));
++
++    let mut scene_names: Vec<&str> = root["scene_order"]
+         .as_array()
+         .map(|a| a.iter().filter_map(|o| o["name"].as_str()).collect())
+         .unwrap_or_default();
+-    if names.is_empty() {
+-        names = sources
++    if scene_names.is_empty() {
++        scene_names = sources
+             .iter()
+             .filter(|s| s["id"] == "scene")
+             .filter_map(|s| s["name"].as_str())
+             .collect();
+     }
+-    names.extend(groups.iter().filter_map(|g| g["name"].as_str()));
++    let group_names: Vec<&str> = groups.iter().filter_map(|g| g["name"].as_str()).collect();
+ 
+     let mut rows = Vec::new();
+     let mut scene_idx = 0usize;
+-    for name in names {
+-        let Some(src) = by_name.get(name) else {
++    for (name, want) in scene_names
++        .iter()
++        .map(|name| (*name, Some("scene")))
++        .chain(group_names.iter().map(|name| (*name, Some("group"))))
++    {
++        let Some(src) = scene_defs.take(name, want) else {
+             continue;
+         };
+         let scene = coll.scenes.get(scene_idx).ok_or(Misaligned)?;
+-        if scene.name != name {
++        if !same_name(&scene.name, name) {
+             return Err(Misaligned);
+         }
+         scene_idx += 1;
+         let mut kept = 0usize;
+         for it in src["settings"]["items"].as_array().unwrap_or(&empty) {
+             let item = it["name"].as_str().unwrap_or_default().to_string();
+-            let Some(s) = by_name.get(item.as_str()) else {
++            let Some(s) = item_defs.take(&item, None) else {
+                 rows.push(Row {
+                     scene: name.to_string(),
+                     item,
+@@ -143,7 +157,7 @@
+                 continue;
+             };
+             let ci = match scene.items.get(kept) {
+-                Some(ci) if ci.name == item => ci,
++                Some(ci) if same_name(&ci.name, &item) => ci,
+                 // The importer dropped it (its reason is under `skipped`): still list it.
+                 _ => {
+                     rows.push(Row {
+@@ -262,6 +276,10 @@
+                 None,
+                 "The source is not in the OBS file, so the item was left out.".into(),
+             )
++        } else if rest.starts_with("another source in this scene has this name")
++            || rest.starts_with("more than one OBS scene has this name")
++        {
++            ("rename", Some(item), None, rest)
+         } else if let Some(f) = rest
+             .strip_prefix("filter `")
+             .and_then(|r| r.split_once('`'))
+--- a/crates/ferrous-obsimport-ffi/tests/abi.rs
++++ b/crates/ferrous-obsimport-ffi/tests/abi.rs
+@@ -319,6 +319,39 @@
+         .unwrap()
+         .iter()
+         .any(|s| s["kind"] == "audio_device" && s["item"] == "DesktopAudioDevice1"));
++}
++
++#[test]
++fn a_repeated_source_name_keeps_both_rows_and_their_kinds() {
++    let text = r#"{"name":"x","scene_order":[{"name":"S"}],"sources":[
++        {"id":"scene","name":"S","settings":{"items":[
++          {"name":"Display","pos":{"x":0,"y":0},"scale":{"x":1,"y":1}},
++          {"name":"Display","pos":{"x":100,"y":0},"scale":{"x":1,"y":1}}]}},
++        {"id":"monitor_capture","name":"Display","settings":{"monitor":0}},
++        {"id":"color_source_v3","name":"Display","settings":{"color":4278190335}}]}"#;
++    let t = cs(text);
++    let v = ok_json(call(|o| unsafe { ferrous_obs_import_json(t.as_ptr(), o) }));
++    let rows = v["report"]["sources"].as_array().unwrap();
++    assert_eq!(rows.len(), 2);
++    // Both OBS items are listed with the source they actually resolved to, not one row twice.
++    assert_eq!(rows[0]["obs_kind"], "monitor_capture");
++    assert_eq!(rows[1]["obs_kind"], "color_source_v3");
++    assert!(rows[0]["item_id"].as_u64() != rows[1]["item_id"].as_u64());
++    // The second was imported under a unique name; the report says so in a `rename` entry.
++    let renamed = v["report"]["skipped"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .find(|s| s["kind"] == "rename")
++        .expect("rename entry");
++    assert_eq!(renamed["item"], "Display");
++    assert!(renamed["reason"].as_str().unwrap().contains("Display (2)"));
++    // Aligned by pairing, not the `rows_incomplete` fallback.
++    assert!(!v["report"]["warnings"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .any(|w| w["code"] == "rows_incomplete"));
+ }
+ 
+ #[test]
+--- a/crates/ferrous-obsimport-ffi/README.md
++++ b/crates/ferrous-obsimport-ffi/README.md
+@@ -118,6 +118,8 @@
+   - `kind: "transition"`: the transition is replaced (Fade, or a built-in wipe); `what` is its id.
+   - `kind: "audio_device"`: OBS's global desktop/mic device settings, which are not part of a scene
+     collection.
++  - `kind: "rename"`: a repeated OBS scene or source name, imported under a unique name; `reason`
++    says which (`"Display"` becomes `"Display (2)"`), so nothing is dropped.
+   - `kind: "other"`: anything else the importer said.
+   Every entry has a `reason` (plain language, for the wizard) and the importer's own text in
+   `message`. The kind and fields are derived from that text; if the importer's wording ever changes,

@@ -1,0 +1,143 @@
+# Icons in the build: ui-qt/CMakeLists.txt (+ .gitignore for the generated tree).
+#
+# What this does:
+#   1. registers icons/Icon.qml as a QML type of the FerrousShell module,
+#   2. runs ui-qt/icons/generate-tinted.ps1 at configure time for the 12 palette
+#      hexes read off Theme.qml (3 shells x text/muted/accent + good/warn/live),
+#   3. embeds the 40 base svgs and their 12x40 generated variants as RESOURCES of
+#      the QML module, so Icon.qml's relative lookup works unchanged,
+#   4. fixes the MSVC /wd4702 cache-file path so it also matches QML files in a
+#      subdirectory (icons/Icon.qml is the first one).
+#
+# Not in this diff, on purpose: no new Qt module, no effect, no runtime tint, and
+# no MDL2 call site is changed -- the component is registered but unused, so the
+# shell looks exactly as it does today and the change reverts by deleting it.
+#
+# Generated output is not committed: .gitignore gains /ui-qt/icons/variants/.
+
+diff --git a/.gitignore b/.gitignore
+index 1111111..2222222 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -12,3 +12,6 @@
+ *.mp4
+ *.zip
+ *.log
++
++# Written by CMake from ui-qt/icons/generate-tinted.ps1. Build output, never committed.
++/ui-qt/icons/variants/
+
+diff --git a/ui-qt/CMakeLists.txt b/ui-qt/CMakeLists.txt
+--- a/ui-qt/CMakeLists.txt
++++ b/ui-qt/CMakeLists.txt
+@@ -187,6 +187,73 @@ set(FERROUS_QML_FILES
+     DockRail.qml
+     TabBtn.qml
+     ParamRow.qml
++    icons/Icon.qml
+ )
+ 
++# ------------------------------------------------------------------- icons
++# The svgs are stroked with `currentColor`, which Qt 6.8 paints black: QML has no
++# colour context for it and docs/GPU-BUDGET.md rejects a per-icon shader pass. The
++# shell therefore loads only the per-colour files generate-tinted.ps1 writes, and
++# those must exist before qt_add_qml_module() collects RESOURCES -- rcc embeds a
++# file list fixed at configure time, so this is a configure step, not a POST_BUILD
++# one (that runs after rcc and fails on a clean tree).
++set(FERROUS_ICON_COLORS
++    e9edf4 8f99ab 6aa7ff 46c97a f2c04a e5484d   # graphite: text muted accent good warn live
++    f1ecff b4a7d1 c084fc                        # studioGlass: text muted accent
++    ffffff 9c9ca6 ff3b30                        # broadcast: text muted accent
++)
++list(REMOVE_DUPLICATES FERROUS_ICON_COLORS)
++if(NOT FERROUS_ICON_COLORS)
++    message(FATAL_ERROR "icons: FERROUS_ICON_COLORS is empty; every Icon would load a black svg")
++endif()
++
++# The palette, the manifest and the generator are inputs to the generated tree, so
++# a palette edit, a new icon entry or a script fix has to re-run this block.
++set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
++    "${CMAKE_CURRENT_SOURCE_DIR}/Theme.qml"
++    "${CMAKE_CURRENT_SOURCE_DIR}/icons/manifest.json"
++    "${CMAKE_CURRENT_SOURCE_DIR}/icons/generate-tinted.ps1")
++
++# manifest.json is the list of record (ui-qt/icons/README.md §3): base svgs and
++# variants are both derived from it, so adding an icon needs no edit here. The
++# resource paths stay identical to the source tree (icons/*.svg,
++# icons/variants/<rrggbb>/*.svg) because Icon.qml resolves them relatively.
++file(READ "${CMAKE_CURRENT_SOURCE_DIR}/icons/manifest.json" ferrous_icon_manifest)
++string(JSON ferrous_icon_count LENGTH "${ferrous_icon_manifest}" icons)
++math(EXPR ferrous_icon_last "${ferrous_icon_count} - 1")
++set(FERROUS_ICON_FILES)
++foreach(ferrous_icon_index RANGE 0 ${ferrous_icon_last})
++    string(JSON ferrous_icon_name GET "${ferrous_icon_manifest}" icons ${ferrous_icon_index} name)
++    list(APPEND FERROUS_ICON_FILES "icons/${ferrous_icon_name}.svg")
++    foreach(ferrous_icon_hex IN LISTS FERROUS_ICON_COLORS)
++        list(APPEND FERROUS_ICON_FILES
++             "icons/variants/${ferrous_icon_hex}/${ferrous_icon_name}.svg")
++    endforeach()
++endforeach()
++
++# Fail loudly rather than ship untinted glyphs: no PowerShell, a failed lint, or a
++# colour that produced no file is a configure error here, not a warning.
++find_program(FERROUS_POWERSHELL NAMES pwsh powershell)
++if(NOT FERROUS_POWERSHELL)
++    message(FATAL_ERROR
++        "icons: no PowerShell (pwsh or powershell) on PATH. "
++        "ui-qt/icons/generate-tinted.ps1 writes the tinted variants the shell embeds; "
++        "without it the build would ship black icons. Install PowerShell or configure "
++        "with -DFERROUS_POWERSHELL=<path>.")
++endif()
++
++set(ferrous_icon_color_arg "")
++foreach(ferrous_icon_hex IN LISTS FERROUS_ICON_COLORS)
++    string(APPEND ferrous_icon_color_arg "#${ferrous_icon_hex},")
++endforeach()
++string(REGEX REPLACE ",$" "" ferrous_icon_color_arg "${ferrous_icon_color_arg}")
++
++execute_process(
++    COMMAND "${FERROUS_POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy Bypass
++            -File "${CMAKE_CURRENT_SOURCE_DIR}/icons/generate-tinted.ps1"
++            -Color "${ferrous_icon_color_arg}"
++    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
++    RESULT_VARIABLE ferrous_icon_result
++    OUTPUT_VARIABLE ferrous_icon_out
++    ERROR_VARIABLE ferrous_icon_err)
++if(NOT ferrous_icon_result EQUAL 0)
++    message(FATAL_ERROR
++        "icons: generate-tinted.ps1 exited ${ferrous_icon_result}; no tinted variants, "
++        "so the build would ship black icons.\n${ferrous_icon_out}${ferrous_icon_err}")
++endif()
++
++# The script exits 0 even for a colour it skipped, so prove every file it was
++# supposed to write is there before rcc is given the list.
++foreach(ferrous_icon_file IN LISTS FERROUS_ICON_FILES)
++    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${ferrous_icon_file}")
++        message(FATAL_ERROR
++            "icons: ${ferrous_icon_file} is missing after generate-tinted.ps1 "
++            "(exit 0, no file) -- refusing to build a shell with black glyphs")
++    endif()
++endforeach()
++
+ qt_add_qml_module(ferrous_qt
+@@ -199,3 +266,5 @@ qt_add_qml_module(ferrous_qt
+     QML_FILES
+         ${FERROUS_QML_FILES}
++    RESOURCES
++        ${FERROUS_ICON_FILES}
+ )
+@@ -209,11 +278,15 @@ if(MSVC)
+     foreach(_qml_file IN LISTS FERROUS_QML_FILES)
+-        get_filename_component(_qml_stem "${_qml_file}" NAME_WE)
++        # qmlcachegen names its output after the file's path relative to this
++        # directory (icons/Icon.qml -> .rcc/qmlcache/ferrous_qt_icons/Icon_qml.cpp),
++        # so a NAME_WE-only path missed every file in a subdirectory.
++        get_filename_component(_qml_abs "${_qml_file}" ABSOLUTE)
++        file(RELATIVE_PATH _qml_rel "${CMAKE_CURRENT_SOURCE_DIR}" "${_qml_abs}")
++        string(REGEX REPLACE "\\.qml$" "_qml" _qml_rel "${_qml_rel}")
+         set_source_files_properties(
+-            "${CMAKE_CURRENT_BINARY_DIR}/.rcc/qmlcache/ferrous_qt_${_qml_stem}_qml.cpp"
++            "${CMAKE_CURRENT_BINARY_DIR}/.rcc/qmlcache/ferrous_qt_${_qml_rel}.cpp"
+             PROPERTIES COMPILE_OPTIONS "/wd4702")
+     endforeach()
+ endif()

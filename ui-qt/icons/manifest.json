@@ -1,0 +1,220 @@
+{
+  "$comment": "Ferrous Studio Qt icon set. Source of record for name -> description, preview sheets and a generated CMake resource list. See README.md. Inert until a lane registers it.",
+  "schema": 1,
+  "grid": 24,
+  "strokeWidth": 1.7,
+  "strokeLinecap": "round",
+  "strokeLinejoin": "round",
+  "fill": "none",
+  "sizes": [12, 14, 16, 20, 24],
+  "sourceRoot": "ui-qt/icons",
+  "resourcePatterns": ["icons/*.svg", "icons/variants/**/*.svg"],
+  "tinting": {
+    "mode": "build-time-variants",
+    "generator": "generate-tinted.ps1",
+    "variantRoot": "variants/<rrggbb>/",
+    "note": "Qt 6.8 renders stroke=currentColor as black; there is no runtime tint without Qt5Compat effects or a shader pass. Icon.qml loads variants only when tinted: true."
+  },
+  "icons": [
+    {
+      "name": "camera",
+      "group": "source",
+      "description": "Camera or capture device: a camera body with a lens cone."
+    },
+    {
+      "name": "check",
+      "group": "status",
+      "description": "Confirm: a single tick."
+    },
+    {
+      "name": "chevron-down",
+      "group": "navigation",
+      "description": "Disclosure, collapsed: a chevron pointing down."
+    },
+    {
+      "name": "chevron-right",
+      "group": "navigation",
+      "description": "Disclosure, collapsed sideways: a chevron pointing right."
+    },
+    {
+      "name": "clock",
+      "group": "status",
+      "description": "Time or duration: a clock face with an hour hand."
+    },
+    {
+      "name": "close",
+      "group": "action",
+      "description": "Dismiss or remove: an X."
+    },
+    {
+      "name": "cloud",
+      "group": "status",
+      "description": "Cloud service or sync target: a cloud outline."
+    },
+    {
+      "name": "command",
+      "group": "navigation",
+      "description": "Command palette: the looped-square command key."
+    },
+    {
+      "name": "display",
+      "group": "source",
+      "description": "Display capture: a monitor on a stand."
+    },
+    {
+      "name": "external",
+      "group": "action",
+      "description": "Open elsewhere: a box with an arrow leaving it."
+    },
+    {
+      "name": "eye",
+      "group": "state",
+      "description": "Visible: an open eye with a pupil."
+    },
+    {
+      "name": "eye-off",
+      "group": "state",
+      "description": "Hidden: the eye crossed out by a slash."
+    },
+    {
+      "name": "file",
+      "group": "file",
+      "description": "A document: a page with a folded corner."
+    },
+    {
+      "name": "filter",
+      "group": "editing",
+      "description": "A filter chain: a funnel."
+    },
+    {
+      "name": "folder",
+      "group": "file",
+      "description": "A directory: a folder outline."
+    },
+    {
+      "name": "grip",
+      "group": "action",
+      "description": "Drag handle: two columns of three dots."
+    },
+    {
+      "name": "group",
+      "group": "source",
+      "description": "Scene group or collection: stacked frames."
+    },
+    {
+      "name": "info",
+      "group": "status",
+      "description": "Information: an i in a ring."
+    },
+    {
+      "name": "link",
+      "group": "action",
+      "description": "Linked or associated: two interlocking links."
+    },
+    {
+      "name": "lock",
+      "group": "state",
+      "description": "Locked: a padlock with a closed shackle."
+    },
+    {
+      "name": "microphone",
+      "group": "audio",
+      "description": "Microphone: a capsule with a cradle and stand."
+    },
+    {
+      "name": "pause",
+      "group": "transport",
+      "description": "Pause: two bars."
+    },
+    {
+      "name": "play",
+      "group": "transport",
+      "description": "Play: a right-pointing triangle."
+    },
+    {
+      "name": "plus",
+      "group": "action",
+      "description": "Add: a plus sign."
+    },
+    {
+      "name": "record",
+      "group": "transport",
+      "description": "Record: a ring around a dot. The dot fills when armed."
+    },
+    {
+      "name": "refresh",
+      "group": "action",
+      "description": "Re-read or rescan: two arrows in a circle."
+    },
+    {
+      "name": "replay",
+      "group": "transport",
+      "description": "Replay buffer: a circular arrow with a clock hand."
+    },
+    {
+      "name": "scene",
+      "group": "source",
+      "description": "Scene: three stacked layers."
+    },
+    {
+      "name": "scissors",
+      "group": "editing",
+      "description": "Cut or trim: open blades with two handles."
+    },
+    {
+      "name": "search",
+      "group": "action",
+      "description": "Search: a magnifier."
+    },
+    {
+      "name": "settings",
+      "group": "action",
+      "description": "Settings: a cog with a centre hole."
+    },
+    {
+      "name": "sliders",
+      "group": "editing",
+      "description": "Adjustment rows: three faders at different positions."
+    },
+    {
+      "name": "speaker",
+      "group": "audio",
+      "description": "Speaker output: a cone with sound waves."
+    },
+    {
+      "name": "stop",
+      "group": "transport",
+      "description": "Stop: a rounded square."
+    },
+    {
+      "name": "transition",
+      "group": "editing",
+      "description": "Scene transition: two overlapping frames (a dissolve)."
+    },
+    {
+      "name": "trash",
+      "group": "action",
+      "description": "Delete: a bin with a lid and ribs."
+    },
+    {
+      "name": "unlock",
+      "group": "state",
+      "description": "Unlocked: a padlock with an open shackle."
+    },
+    {
+      "name": "vcam",
+      "group": "output",
+      "description": "Virtual camera: a camera body emitting a signal arc."
+    },
+    {
+      "name": "warning",
+      "group": "status",
+      "description": "Warning: a triangle with an exclamation mark."
+    },
+    {
+      "name": "wifi",
+      "group": "status",
+      "description": "Network signal: three arcs over a dot."
+    }
+  ]
+}
