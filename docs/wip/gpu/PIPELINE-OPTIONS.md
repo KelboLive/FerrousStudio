@@ -37,11 +37,24 @@ the trade is 1–2 % compression efficiency and a second encoder backend to main
 This is the best single-PC architecture if the hardware is present, and the only option that removes
 the ~6 pp rather than halving it.
 
-## 4. CUDA interop for NVENC (weeks; removes the D3D11 device)
+## 4. NVENC's native D3D12 input (weeks; the actual answer)
 
-NVENC accepts CUDA arrays. Convert to NV12 with a CUDA kernel from the D3D12 shared texture and feed
-NVENC directly: no D3D11 device, no video processor, no second conversion. NVIDIA-only, which is
-acceptable — NVENC is NVIDIA-only anyway. This is OBS's shape without leaving D3D12.
+Since Video Codec SDK 12.x the NVENC programming guide documents D3D12 input buffers: create the
+input as a `D3D12_HEAP_TYPE_DEFAULT` NV12 texture, register it with `NvEncRegisterResource` +
+`NV_ENC_REGISTER_RESOURCE_PARAMS_D3D12` and explicit `pInputFencePoint`/`pOutputFencePoint`, then
+encode. This removes the D3D11 device, the shared BGRA slot and the video processor in one move, keeps
+the full NVENC feature set (look-ahead, B-frames, CQ) and needs **no CUDA** and no second encoder
+stack. The repo's bindings already carry those D3D12 register structs (unused today).
+
+Spike first: register one D3D12 NV12 texture and encode one frame on this driver (13.1). Then replace
+the `fabric.rs` BGRA-slot + VP path with an NV12 ring on the compositor's device. Watch the session
+rule that bit us with D3D11: two sessions on one device returned `NV_ENC_ERR_INVALID_DEVICE`; the same
+question must be re-answered for a D3D12 input device when stream+record run together.
+
+## 4b. CUDA interop (superseded)
+
+CUDA arrays were a way to reach the same place without D3D11. With NVENC's own D3D12 input there is no
+reason to add a CUDA context.
 
 ## 5. D3D12 Video Encode (spike first)
 

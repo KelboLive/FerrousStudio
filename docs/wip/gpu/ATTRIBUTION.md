@@ -51,8 +51,10 @@ Ours crosses D3D12 (compose) → D3D11 (conversion) → NVENC, and the measured 
 
 1. **Timestamp step 3 and 4** (the VP blit's D3D11 queue and the NVENC submit). One run names which
    half of the 6 pp it is. Nothing else should be attempted before this.
-2. If it is the VP blit → **same-device NV12**: render the Y/UV planes on the D3D12 device and share
-   the NV12 texture with NVENC (`docs/wip/nv12/ANALYSIS.md`). Removes step 3 and the shared BGRA slot.
+2. If it is the VP blit or the D3D11 interop → **NVENC native D3D12 input**: compose NV12 on the
+   D3D12 device, register it with `NvEncRegisterResource` + `NV_ENC_REGISTER_RESOURCE_PARAMS_D3D12`
+   (fence points) and encode. Removes the D3D11 device, the shared BGRA slot and the VP outright;
+   CUDA is not needed. This is the structural fix (`docs/wip/gpu/PIPELINE-OPTIONS.md` §4).
 3. If it is the NVENC handshake → the submission/fence path in `ferrous-nvenc`; compare with libobs'
    `nvenc_encode` serialisation.
 
