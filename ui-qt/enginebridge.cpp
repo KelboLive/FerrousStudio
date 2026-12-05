@@ -4864,6 +4864,16 @@ int EngineBridge::previewSharedEnable(quint32 width, quint32 height, quint32 for
     config.width = width;
     config.height = height;
     config.format = format;
+    // The ring publishes every frame by default (0 = the engine default). A 30 fps preview ring is a
+    // known lever for the single-PC case, but its measured saving could not be separated from window
+    // occlusion on the test machine, and it changes preview smoothness - so it stays opt-in until it
+    // is measured with the pane genuinely painting. FERROUS_PREVIEW_RING_FPS=<n> sets the rate.
+    static const quint32 ringFps = [] {
+        bool ok = false;
+        const uint parsed = qEnvironmentVariableIntValue("FERROUS_PREVIEW_RING_FPS", &ok);
+        return (ok && parsed <= 240) ? quint32(parsed) : quint32(0);
+    }();
+    config.max_fps = ringFps;
     return m_previewEnable(m_engine, &config);
 }
 

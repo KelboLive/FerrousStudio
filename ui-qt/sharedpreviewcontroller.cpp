@@ -152,8 +152,11 @@ void SharedPreviewController::setPaneVisible(bool visible)
 
     // The ring is a request, not a subscription: withdraw it while nothing draws it, or the engine
     // keeps composing the program canvas for a preview that is not on screen.
+    // Evidence hook (FERROUS_KEEP_RING=1): keep the ring requested while the pane is hidden, so the
+    // unheld-ring cost can be measured. Never set in normal use.
+    static const bool keepRing = qEnvironmentVariableIsSet("FERROUS_KEEP_RING");
     if (m_engine)
-        m_engine->setEnabled(m_enabled && visible);
+        m_engine->setEnabled(m_enabled && (visible || keepRing));
 
     // The local gradient is a 60 Hz D3D11 producer; it must not run for a hidden pane either.
     if (m_local) {

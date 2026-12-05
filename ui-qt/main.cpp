@@ -332,9 +332,13 @@ int main(int argc, char *argv[])
     // Evidence flag: close one panel after the startup layout is applied. Used to measure the engine
     // with a preview that is not on screen (GPU budget: an unshown preview must not compose).
     QString hidePanelName;
+    int hidePanelDelayMs = 0;
     const int hidePanelIndex = arguments.indexOf(QStringLiteral("--hide-panel"));
     if (hidePanelIndex >= 0 && hidePanelIndex + 1 < arguments.size())
         hidePanelName = arguments.at(hidePanelIndex + 1);
+    const int hideAfterIndex = arguments.indexOf(QStringLiteral("--hide-panel-after"));
+    if (hideAfterIndex >= 0 && hideAfterIndex + 1 < arguments.size())
+        hidePanelDelayMs = arguments.at(hideAfterIndex + 1).toInt();
 
     // Evidence/test override for the TikTok settings document. Given, the
     // bridge also uses an in-memory token store, so a packaged smoke test never
@@ -688,6 +692,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("benchMode"), benchMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyDir"), verifyDir);
     qml.rootContext()->setContextProperty(QStringLiteral("hidePanelName"), hidePanelName);
+    qml.rootContext()->setContextProperty(QStringLiteral("hidePanelDelayMs"), hidePanelDelayMs);
     // Accessibility pass: Windows' animation switch, read once and consumed by
     // Theme.reduceMotion (a 0 ms transition still applies its final value).
     const bool animationsEnabled = osAnimationsEnabled();

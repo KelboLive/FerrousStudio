@@ -749,10 +749,12 @@ fn group_accepts(
         && ConfigHash::of(config) == ConfigHash::of(group_config)
 }
 
-/// D1-B prototype switch: compose straight into the group's slot instead of copying the canvas.
+/// D1-B: compose straight into the group's slot instead of copying the canvas.
 ///
-/// Off by default. Enabling it changes where a frame is drawn (and disables B3 tile reuse for the
-/// frames it draws), so it is a measured experiment, not a shipped default.
+/// Opt-in. Measured 2026-12-05 at 1080p60 NVENC: enabling it removed both canvas copies
+/// (`canvas copies 0`, `slot copies 0`) and 3D did **not** fall (13.1 % vs 10.5 %, and it loses B3
+/// tile reuse), so the copies are not the cost. Keeping the copy path keeps tiling. Enable with
+/// `FERROUS_ENCODER_SLOT_SHARED=1` for experiments.
 fn slot_shared_enabled() -> bool {
     std::env::var("FERROUS_ENCODER_SLOT_SHARED").is_ok_and(|v| !v.is_empty() && v != "0")
 }
@@ -4040,6 +4042,9 @@ impl GpuCompositor {
         #[cfg(windows)]
         if !side
             && self.slot_shared
+            // Mirror begin_slot_compose: a frame with a live shared ring takes the copy path, so it
+            // must keep B3 tiling or the copy lands on an untracked canvas.
+            && self.shared_live.is_none()
             && self.encode_pts.is_some()
             && !self.want_bgra
             && self.preview_size().is_none()

@@ -30,6 +30,15 @@ maintenance**: fixes only, no new features (`BETA-RELEASE.md` §1.3).
 **Status-log caveat:** Appendix D and `BEYOND-OBS.md` §8 lag the commits (P1-2, B2 and B12 are
 still marked open); this page follows the commits and code comments.
 
+**GPU attribution (2026-12-05).** The 3D cost during a 1080p60 NVENC record is **11.6 %** against
+**5.1 %** on libx264: the +6.5 pp is the NVENC hand-off. Four explanations were measured and falsified
+— capture (a scene with no capture reads *higher*, 16.9 %), compose (`render_bench` 0.01–0.03 ms), the
+canvas→slot copy (D1-B removes both copies, 3D unchanged at 13.1 %), look-ahead (0 vs 8 = 9.6 vs
+11.6 %), resolution (720p = 1440p = 10.9 %). What remains is the D3D11 video-processor BGRA→NV12 blit
+and its per-frame hand-off; `FERROUS_SKIP_VP_BLIT=1` measures it. Evidence and reproduce commands:
+`docs/wip/gpu/ATTRIBUTION.md`; the measurement runbook for a machine where the preview actually paints
+is `docs/wip/gpu/MEASURE-RUNBOOK.md`.
+
 ## Done
 
 ### Pipeline

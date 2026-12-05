@@ -1841,6 +1841,14 @@ ApplicationWindow {
         startupLayoutTimer.start()
     }
 
+    // Evidence only: close the panel after it has been live for a while, so the state a user reaches
+    // by closing the preview mid-stream (a lease in flight) can be measured.
+    Timer {
+        id: hidePanelTimer
+        interval: hidePanelDelayMs
+        repeat: false
+        onTriggered: dockLayout.closePanel(hidePanelName)
+    }
     // First layout pass: fix the nested-split column widths, capture the canonical default, then load the
     // saved envelope when there is one. `buildDefaultLayout()` above is a registry operation: it leaves
     // the docks reported open but nothing is materialised in the dock area until a layout pass applies
@@ -1861,8 +1869,12 @@ ApplicationWindow {
                     dockLayout.resetToDefault()
             }
             root.layoutReady = true
-            if (hidePanelName !== "")
-                dockLayout.closePanel(hidePanelName)
+            if (hidePanelName !== "") {
+                if (hidePanelDelayMs > 0)
+                    hidePanelTimer.start()
+                else
+                    dockLayout.closePanel(hidePanelName)
+            }
             // Migration may rewrite the whole layout (it force-closes every dock first), so it must
             // not start against a half-built or half-restored workspace.
             migrateBridge.startAutoPrompt()

@@ -26,11 +26,18 @@ Two samplers were used and that matters:
 | Old build, encoding, no layout | 12.1 % / 15.5 % (videoencode 12.4 %) | `kept on by: main preview or projector window 100 %` |
 | Old build, idle, no layout | 5.5 % / 10.8 % | `main canvas rendered 100 % … main preview 100 %` |
 
-The one row that was **not** a measurement: an early matrix run reported `79.6 % / 105.1 %` for the
-"pane hidden, ring requested" state. Neither the state nor the number reproduces: the same state under
-the corrected probe reads 4.0 % and 1.1 %, one instance, with the ring verifiably still requested
-(`kept on by: program ring request 100 %`). The 105.1 % max is the tell that the sampler was summing
-more than one instance at some samples. **Treat 79.6 % as withdrawn.**
+The row that needs care: an early matrix run reported `79.6 % / 105.1 %` for the "pane hidden,
+ring requested" state. I first withdrew it because `105.1 %` cannot be one engine — but the red-team
+review (`docs/wip/redteam/COUNTER.md`) showed this process has **exactly one** 3D instance, so the sum
+*is* the instance value and the 79.6 % average is a genuine per-process reading. The two attempts that
+re-measured 4.0 % / 1.1 % closed the pane through `--hide-panel`, which does **not** recreate the state
+that costs the 13 ms/frame: the pane was materialised, leased frames, and the lease was then abandoned
+(`frames=6` frozen in the original). That is a race, not a flag.
+
+**Current status: observed once, mechanism identified, controlled bench pending.** The bench is
+`FERROUS_KEEP_RING=1` (keep the request while the pane is hidden) with
+`FERROUS_RING_UNHELD_HZ=0` (old every-frame writes) vs the default 1 (guarded writes), same binary,
+same 30 s. See §6.
 
 ---
 
@@ -93,9 +100,15 @@ plus `Get-Counter '\GPU Engine(*)\Utilization Percentage'` summed card-wide for 
 
 ## 5. Open
 
-- **Engine defence for an orphaned consumer**: if the last lease is never returned (an in-process item
-  teardown race), `SharedCanvasRing::prepare` can stage a `Wait` the producer can never satisfy
-  (`docs/wip/stall/AUDIT.md` §11). The shell no longer enters it; the ring should still time out a slot.
+- **Engine defence for an orphaned consumer** — now implemented as a gate on the ring *write*, not on the
+  compose decision: `ring_write_due(held, unheld_frames, keepalive)` in `crates/ferrous-engine/src/lib.rs`.
+  A held ring always writes; a lease gap of up to `RING_LEASE_GRACE_FRAMES` (2) keeps a flickering
+  per-Qt-frame lease smooth; an unheld ring writes once a second
+  (`FERROUS_RING_UNHELD_HZ`, default 1) so a returning consumer can always acquire, which is what makes
+  the rule latch-free. `FERROUS_RING_UNHELD_HZ=0` restores the old every-frame behaviour for A/B.
+- **Controlled bench** — `FERROUS_KEEP_RING=1` keeps the request while the pane is hidden. Run A
+  (`RING_UNHELD_HZ=0`) should show the ~80 % state; run B (default 1) should show ~1 %. If A does not
+  reproduce, the 79.6 % needs another explanation before anything is claimed about it.
 - **U1 / conditional idle tick**: the visible idle is ~5 %; capping the window's present rate to the
   engine's 60 fps is worth ~0.4–0.6 pp and its failure mode is the very freeze this investigation was
   about (`docs/wip/present/AUDIT.md`). Not worth the risk before a beta test; it belongs in the

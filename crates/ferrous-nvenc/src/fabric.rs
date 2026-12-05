@@ -806,18 +806,26 @@ impl Converter {
         };
         let out = self.output_view(&ring, slot)?;
         // 3. One conversion for the whole group.
-        // SAFETY: the stream struct's view is released right after the call.
-        unsafe {
-            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(self.in_views[bgra].clone())),
-                ..Default::default()
-            };
-            let streams = [stream];
-            let result = self.vctx.VideoProcessorBlt(&self.vp, &out, 0, &streams);
-            let [mut stream] = streams;
-            ManuallyDrop::drop(&mut stream.pInputSurface);
-            result?;
+        // Test-only (`FERROUS_SKIP_VP_BLIT=1`): skip the video-processor conversion while keeping the
+        // whole hand-off (publish, signals, NVENC submit). The recording repeats stale pictures, which
+        // is fine for attribution - it isolates what the D3D11 video processor itself costs the 3D
+        // engine. Never set in normal use.
+        let skip_vp =
+            std::env::var("FERROUS_SKIP_VP_BLIT").is_ok_and(|v| !v.is_empty() && v != "0");
+        if !skip_vp {
+            // SAFETY: the stream struct's view is released right after the call.
+            unsafe {
+                let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: true.into(),
+                    pInputSurface: ManuallyDrop::new(Some(self.in_views[bgra].clone())),
+                    ..Default::default()
+                };
+                let streams = [stream];
+                let result = self.vctx.VideoProcessorBlt(&self.vp, &out, 0, &streams);
+                let [mut stream] = streams;
+                ManuallyDrop::drop(&mut stream.pInputSurface);
+                result?;
+            }
         }
         // 4. Publish, then signal: sessions see the fence only after the picture is in the slot.
         ring.publish(slot, value);
@@ -826,7 +834,16 @@ impl Converter {
             // The BGRA slot may be overwritten once the conversion above has run.
             self.context4.Signal(&self.free11, value)?;
         }
-        unsafe { self.context.Flush() };
+        // A Flush() per frame forces the D3D11 queue to be submitted on every conversion. Test-only
+        // switch so its cost can be measured: `FERROUS_NO_VP_FLUSH=1` leaves the signals queued (the
+        // next blit or the session's own submission still drains them).
+        static FLUSH_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let flush_off = *FLUSH_OFF.get_or_init(|| {
+            std::env::var("FERROUS_NO_VP_FLUSH").is_ok_and(|v| !v.is_empty() && v != "0")
+        });
+        if !flush_off {
+            unsafe { self.context.Flush() };
+        }
         ring.conversions.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

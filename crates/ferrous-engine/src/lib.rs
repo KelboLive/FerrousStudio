@@ -4399,6 +4399,10 @@ fn render_loop(
         // between leases would stop publishing, and a consumer can only re-hold by acquiring a new
         // frame — the preview would latch off. The Preview/studio target keeps its own guard because
         // its consumer protocol publishes a first frame per generation.
+        // The request is the demand signal (the shell withdraws it when the pane is off screen). A
+        // `held`-sampled write gate was tried and removed: the pane can only acquire a newly
+        // published frame, so any tick that stops publishing latches the preview at the keep-alive
+        // rate (measured: 6 fps with the pane visible).
         let main_reasons = {
             let o = shared.outputs.lock();
             [

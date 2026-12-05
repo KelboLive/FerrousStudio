@@ -111,6 +111,8 @@ param(
     # still stopped; -Keep never leaves Ferrous running.
     # Evidence: close this panel after the layout applies (e.g. "preview").
     [string]$HidePanel = "",
+    # Evidence: record this collection instead of the shell's default (schema: collections/Default.json).
+    [string]$CollectionFile = "",
     [switch]$Keep,
 
     # Overwrite an existing -Output file.
@@ -1741,9 +1743,17 @@ if ($ShellMode -eq "egui") {
 } else {
     Add-Report ("config:    {0} (isolated preset store + engine log; no profile is read)" -f $WorkDir)
     Add-Report ("scene:     engine default (Scene / Display Capture, desktop + mic audio)")
-    Add-Report ("encoding:  engine default (libx264 quality 20, 1920x1080@60, MKV)")
+    # The Qt shell ignores the profile but DOES apply the --settings seed, so the banner must name the
+    # encoder that will actually run, not the engine default.
+    $seeded = $PSBoundParameters.ContainsKey("Encoder")
+    $encLine = if ($seeded) {
+        "seeded {0} preset {1} quality {2}" -f $Encoder, $Preset, $Quality
+    } else {
+        "engine default (libx264 quality 20)"
+    }
+    Add-Report ("encoding:  {0}, {1}x{2}@{3}, MKV" -f $encLine, $Width, $Height, $Fps)
     Add-Report ("record dir: {0}" -f $recordDir)
-    Add-Report ("expected:  {0} min (recorded with the Qt shell defaults)" -f $Minutes)
+    Add-Report ("expected:  {0} min ({1})" -f $Minutes, $(if ($seeded) { "seeded settings" } else { "engine defaults" }))
 }
 if ($script:DeviceLossActive) {
     $totalFrames = [double]$Minutes * 60.0 * $Fps
@@ -1865,6 +1875,12 @@ try {
         }
     }
     $script:AppPid = $script:AppProcess.Id
+    if ($CollectionFile) {
+        $collDir = Join-Path $WorkDir 'collections'
+        New-Item -ItemType Directory -Force -Path $collDir | Out-Null
+        Copy-Item -LiteralPath $CollectionFile -Destination (Join-Path $collDir 'Default.json') -Force
+        Write-Step ("collection: {0} -> {1}" -f $CollectionFile, (Join-Path $collDir 'Default.json'))
+    }
     Write-Step ("launching {0} (pid {1}) with FERROUS_CONFIG_DIR={2}" -f $ShellMode, $script:AppPid, $WorkDir)
 
     $deadline = (Get-Date).AddSeconds($StartupTimeoutSec)
