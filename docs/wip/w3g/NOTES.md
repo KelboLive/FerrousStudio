@@ -47,7 +47,7 @@ files shows **zero removals** in all four files and **zero changes in `Soundboar
 | `columns`, `rows`, `padMinWidth`, `padMinHeight`, `padMaxHeight`, `padGap`, `defaultHoldMode` | the `SoundboardPanel` instance in `dw-soundboard`, the harness |
 | `editMode`, `selectedPadId`, `editorOpen`, `playingCount` | verify cases 57-63, harness sidebar |
 | `seedDemoPads`, `idCounter` | the instance, verify cases 57 and 357, harness |
-| `padCount`, `requestedColumns`, `effectiveColumns`, `fitColumns`, `gridWidth`, `cellWidth`, `rowHeight`, `cellHeight` | verify case 58 (logs `effectiveColumns`), harness assert `gridColumns` |
+| `padCount`, `requestedColumns`, `effectiveColumns`, `fitColumns`, `gridWidth`, `cellWidth`, `rowFitHeight`, `cellHeight` | verify case 58 (logs `effectiveColumns`), harness assert `gridColumns` |
 | `pads` (read-only `ListModel`, roles `padId`/`label`/`soundName`/`soundSlot`/`hotkey`/`color`/`holdMode`/`retrigger`/`volume`/`playing`) | `soundboardPadList()` → `soundboardStore.persist` |
 | `keyHeldPadId`, `previewPadId` | internal keyboard/preview state |
 | `padTriggered(var)`, `padReleased(string)`, `padAdded(var)`, `padRemoved(string)`, `padPatched(var)`, `stopAllRequested`, `browseRequested(string)` | the instance's `onPad*` wiring to `soundboardStore` |
@@ -129,11 +129,12 @@ the mockup's "amber = held" and keeps a green ring meaning "this pad is sounding
   `Theme.text` (11 px DemiBold) and the key is the state colour at 9 px mono — legible in all three
   shells regardless of the pad's colour.
 - **Selection and keyboard focus are 2 px rings drawn outside the cell** (`anchors.margins: -2`), so
-  neither changes layout. The shipped 1.5 px border (A11Y-AUDIT §1.1's "only focus indicator") is
-  gone; the focus ring uses `activeFocus`, not `visualFocus`, because the pad is a plain `Rectangle`
-  and `visualFocus` is a `Control`-only property — the ring therefore also follows a click, exactly
-  as the shipped pad's border did. Flag for review if keyboard-only is required: it would need the
-  pad to become a `Control` (a bigger change than this lane).
+  neither changes layout. The shipped 1.5 px border (the A11Y-AUDIT's headline table notes
+  `SoundboardPad` was the only control with a visible focus indicator) is gone; the focus ring uses
+  `activeFocus`, not `visualFocus`, because the pad is a plain `Rectangle` and `visualFocus` is a
+  `Control`-only property — the ring therefore also follows a click, exactly as the shipped pad's
+  border did. Flag for review if keyboard-only is required: it would need the pad to become a
+  `Control` (a bigger change than this lane).
 - **No animation while a pad sounds.** The three-bar ripple was an infinite `SequentialAnimation`
   running for the whole playback, i.e. per-frame work during every sound; it is replaced by a static
   lit waveform. What remains is the kit's event motion only: 90 ms colour, 70 ms press scale (both
@@ -237,8 +238,8 @@ a position** — the model has no duration, so it never grows.
 7. **`focus: true` stays on the panel root** even though A11Y-AUDIT §1.6 asks for it to be dropped:
    the panel's local chord matching (`Keys.onPressed` → `pressPad`, `keyHeldPadId`) is a documented
    behaviour and only works while the panel holds focus; the real hotkey path is the global bridge
-   (`Main.qml:8234`), so this is the in-dock fallback. Dropping it should be a separate task that
-   rehomes chord matching.
+   (the `onSoundboardPadRequested` handler in `Main.qml`), so this is the in-dock fallback. Dropping
+   it should be a separate task that rehomes chord matching.
 8. **No `FocusRevealer`** for the scrolling grid → editor: the component does not exist yet
    (A11Y-AUDIT §2.3); `openEditor()` still scrolls the editor into view the way it always did.
 9. **The "sound name" line on a pad is gone.** At 44-64 px the pad carries name + key (mockup); the
@@ -279,9 +280,11 @@ a position** — the model has no duration, so it never grows.
   `35/35b-soundboard-dock`, `36-soundboard-pressed`, `37-soundboard-editor`,
   `39/39b-soundboard-restored`, `mig-03-padeditor-{graphite,glass,broadcast}`.
 - Comments that now describe the old pixels (not part of this lane's output, worth a one-line edit
-  with the apply): `Main.qml:2145-2146` ("bright fill, green border, level bars" — now an amber ring
-  and `HELD` for a momentary pad), and `SOUNDBOARD.md` §"Visual behaviour" (custom colour × 0.55 as
-  the fill, `✎`/`■` header text buttons, `EDIT PAD` eyebrow).
+  with the apply): the comment above verify case 59 ("bright fill, green border, level bars" — a
+  momentary pad now reads as an amber ring + `HELD`), and `SOUNDBOARD.md` §"Visual behaviour" (custom
+  colour × 0.55 as the fill, `✎`/`■` header text buttons, `EDIT PAD` eyebrow).
+  (`Main.qml` is being edited by another lane while this was written, so line numbers move; the
+  citations above are by symbol and case number on purpose.)
 - The two `--verify` performance/a11y runs should get cheaper, not costlier: the pads no longer run
   an infinite animation while playing, and the panel adds no `ShaderEffect`, `MultiEffect`,
   `grabToImage` or texture.

@@ -190,7 +190,7 @@ Rectangle {
         function rowTitle(kind, user, nickname, gift, count, kindLabel) {
             const who = handle(user, nickname)
             if (kind === "gift") {
-                const sent = gift !== "" ? count + "\u00d7 " + gift : qsTr("gifts")
+                const sent = gift !== "" ? count + "\u00d7 " + gift : qsTr("a gift")
                 return who !== "" ? who + " \u00b7 " + sent : sent
             }
             if (kind === "viewers")
@@ -215,12 +215,12 @@ Rectangle {
             if (kind === "share")
                 return qsTr("shared the LIVE")
             if (kind === "like")
-                return qsTr("liked \u00d7%1 \u00b7 %2 total").arg(room.compact(count), room.compact(total))
+                return qsTr("liked \u00d7%1 \u00b7 %2 total").arg(room.compact(count)).arg(room.compact(total))
             if (kind === "viewers")
-                return qsTr("%1 watching \u00b7 %2 total").arg(room.compact(count), room.compact(total))
+                return qsTr("%1 watching \u00b7 %2 total").arg(room.compact(count)).arg(room.compact(total))
             if (kind === "gift") {
-                let sentence = qsTr("sent %1\u00d7 %2").arg(room.compact(count),
-                                                            gift !== "" ? gift : qsTr("a gift"))
+                let sentence = qsTr("sent %1\u00d7 %2").arg(room.compact(count))
+                        .arg(gift !== "" ? gift : qsTr("a gift"))
                 if (diamonds > 0)
                     sentence += qsTr(" \u00b7 %1 diamonds").arg(room.compact(count * diamonds))
                 return text !== "" ? text : sentence

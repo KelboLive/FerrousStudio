@@ -15,8 +15,12 @@ import FerrousShell
 // The window is deliberately 900x600: a real Soundboard float is 640 px wide,
 // and the extra height leaves the inline PadEditor fully visible.
 //
-// The demo seeds all three pad states at once (green playing, amber held, grey
-// idle) so 01-grid.png is the three-state evidence, not just an idle grid.
+// The verify run seeds all three pad states at once (green playing, amber
+// held, grey idle) so 01-grid.png is the three-state evidence, not just an idle
+// grid; the interactive demo leaves the board in the green state plus the open
+// editor. Each state change gets its own tick before the capture: grabToImage
+// renders after the tick returns, so a capture in the same tick as a change
+// would photograph the previous frame.
 ApplicationWindow {
     id: root
 

@@ -1222,3 +1222,74 @@ base, 0 after). The shared components grew once, not per panel: `FerrousField`/`
 `FerrousSlider` and `FerrousArea` are new. Verify cases 349-381 (`mig-NN-*`) assert `stock == 0` per panel
 and for the whole shell. Known token gaps: no container-dependent field fill token, no non-grid margin
 token (6/5/3/7/10/14/20 remain), `pixelSize` 8 is outside the ramp, no translucent overlay field token.
+
+---
+
+## 12 · Decisions of record (2026-12-04, night pass)
+
+Calls made while the mockups, build lanes and a11y pass converged. Where this conflicts with earlier text,
+this wins; nothing above is deleted or renumbered. The kit is now **24 parts** (was 21), adding the source
+menu, preview menu and direct manipulation. Status: **decided** (call made, not in the tree),
+**implemented** (in the tree, verified), **mockup-only** (drawn, no code).
+
+1. **Canvas model — option A.** One scene collection; a source keeps one capture and gains a per-canvas
+   placement, visibility flag and scene tag (H / V / BOTH). The switch filters the same lists, not a second
+   project. Tags are deferred: the collection has no scene-level canvas field, so `BOTH` would be invented
+   and only `V` is derivable. Two collections are rejected: every capture and audio source would duplicate,
+   the state to sync doubles, and GPU cost doubles for the same picture. `ui-vertical-workspace.html`;
+   status: **mockup-only** — the model is not in the engine.
+
+2. **Properties and Filters are dialogs.** Both open from the source context menu (right-click selects
+   first, then opens) and from a double-click; the freed column goes to the preview. Each is about one
+   selected source, so a permanent dock costs a column for a sometimes action — OBS made the same call. The
+   precondition is the source context menu, which does not exist: no `SourceContextMenu.qml`, and the
+   per-row menus are not the shared app-wide menu in `ui-kit.html`. `docs/wip/dialogs/` holds both,
+   unregistered. Status: **decided**.
+
+3. **Direct manipulation on both canvases.** Move, eight scale handles, Alt-crop, rotate dot, arrow nudge;
+   the vertical canvas also snaps to the TikTok trim bands (plus edges, centre, items; Alt disables). Both
+   canvases behave identically and the canvas clips rather than refusing. Crop, rotate and flip are modelled
+   in `Transform` but unexposed in the Qt UI; flip has no model field. `ui-kit.html`,
+   `ui-vertical-workspace.html` §3–4. Status: **mockup-only**.
+
+4. **Tally keys, never switches, for outputs.** A switch is only for an immediate preference. Record red,
+   replay `accent`, camera `accent2`. The kit draws the camera cyan, but `Theme.qml` has no cyan token and
+   hard-coding one breaks the three shells, so the key uses the palette's second accent (violet / teal /
+   orange). Open gap: a real cyan reporting token. `ui-switches.html`; status: **implemented** in the
+   Controls drop-in (`w3d`), not merged.
+
+5. **Invalid is amber; red stays on-air only.** Reverses the kit's earlier red invalid field (`.num.inv`).
+   One colour, one meaning: red is LIVE / REC / Stop and destructive actions; anything needing a decision is
+   amber. At merge `FerrousField` / `FerrousCombo` go from `Theme.live` to `Theme.warn` (follow-ups in the
+   w1a notes). Status: **decided** — the drop-ins still draw red.
+
+6. **Focus ring colour - decided.** Two rules disagreed: the kit said 2 px accent while the shipped tree
+   drew 2 px text, and on Broadcast `accent` **is** the tally red (measured ΔE76 23.2 from `live`, i.e.
+   the same red). The ring is now `Theme.focusRing`: accent in Graphite and Studio Glass, text in
+   Broadcast and high contrast, 2 px wide and 2 px outboard, driven only by `visualFocus`. Blends of the
+   accent toward white stay at ΔE 11-45, so a computed colour could not fix it; the conditional is the
+   honest answer. `docs/wip/focus/Decision.md` holds the 12-row measurement table. Status: **decided,
+   patch authored** (also adds `FerrousButton.focusRingWidth`, which `Toolbar.themeButtonRingWidth()`
+   must read or verify cases 340-342 fail).
+   for the focus lane. Status: **open**.
+
+7. **Icon set: 40 SVGs, tinted at build time.** 40 base glyphs, 24 viewBox, 1.7 stroke; 12 palette colours
+   generated at configure time into 480 variants, compiled as qrc. Measured: Qt 6.8 cannot tint
+   `currentColor` at runtime without a shader or `MultiEffect` pass, which `GPU-BUDGET.md` rejects;
+   `Qt5Compat` is absent. The generator fails configure loudly rather than shipping black icons.
+   `docs/wip/icons-build`; status: **decided**, build prepared, not applied.
+
+8. **9 px floor, and the app ignores OS text scaling.** Every mockup is checked at 9 px (computed, including
+   `font:` shorthand). But the shell pins its font at 12 px and its ramp to integers, so Windows text size
+   at 125 / 150 % enlarges nothing — `A11Y-GAPS.md` §4 rates this a blocker. Status: **implemented in the
+   mockups; the scaling gap is open**.
+
+9. **Window minimum.** `Main.qml` floors the window at `max(720, min(1100, desktop - 32))`; on a 1440 panel
+   `minimumWidth` is 1100, so 720×520 is unreachable. Evidence covers 1100×700, 1440×860 and 1920×1080;
+   720×520 is a synthetic stress capture, not a supported size. Status: **decided**.
+
+10. **Stale docs: KI-03, KI-05, KI-06.** The code contradicts all three: transitions are implemented (eight
+    kinds, collection default plus per-scene override, 300 ms fade default), GPU device loss recovers in
+    place (compositor rebuild, outputs survive, preview re-opens), and Add Source is catalog-driven (18
+    kinds, pick-first editors; Native Plugin Source needs a plugin DLL). `docs/DOC-CONFLICTS.md` holds the
+    claims, code citations and corrected one-liners; update it, do not restate it here. Status: **decided**.

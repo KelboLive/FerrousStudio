@@ -1,0 +1,313 @@
+--- a/ui-qt/Theme.qml
++++ b/ui-qt/Theme.qml
+@@ -234,6 +234,33 @@
+         return l > 150 ? "#000000" : "#ffffff"
+     }
+ 
++    // `inkOn`'s choice, kept wherever it already clears AA and swapped to the
++    // other ink where it does not. That is right for the fixed palette, but a
++    // fill the user picked (a Soundboard pad colour) can sit either side of
++    // inkOn's 150 luma line: a 25 %-lightened teal/amber/green pad stayed white
++    // at 2.97-3.59:1. A failing primary always swaps to a contrast above
++    // 4.58:1, because the two curves cross at relative luminance 0.179 — a
++    // white ink that fails means the fill is lighter than that cross-over.
++    function legibleInk(bg) {
++        const dark = Qt.rgba(0, 0, 0, 1)
++        const light = Qt.rgba(1, 1, 1, 1)
++        const preferDark = inkOn(bg) === "#000000"
++        const primary = preferDark ? dark : light
++        if (contrastRatio(primary, bg) >= 4.5)
++            return primary
++        return preferDark ? light : dark
++    }
++
++    // Secondary text on `bg`: the ink at 64 % while that still clears AA, full
++    // ink where it does not. A 9 px second line at 64 % measured 2.88-4.24:1 on
++    // every pad colour (docs/A11Y-GAPS.md §3), because 64 % ink over its own
++    // fill lands close to the fill's luminance.
++    function subInkOn(ink, bg) {
++        const faded = Qt.rgba(ink.r, ink.g, ink.b, 0.64)
++        return contrastRatio(composite(faded, bg), bg) >= 4.5
++                ? faded : Qt.rgba(ink.r, ink.g, ink.b, 1)
++    }
++
+     // ------------------------------------------------------- contrast helpers
+     // WCAG 2.1 relative luminance / contrast ratio. Used by the --verify a11y
+     // cases to check the palette rather than trusting the audit's numbers.
+@@ -332,11 +359,35 @@
+     readonly property color pressedSurface: lerp(surface, Qt.rgba(1, 1, 1, 1), 0.14)
+     readonly property color hoverBorder: lerpPremul(lineSoft, Qt.rgba(1, 1, 1, 1), 0.14)
+ 
++    // Resting input boundary (WCAG 1.4.11, 3:1). `border` is a hairline that
++    // separates surfaces, not the edge that identifies a control: on the panel
++    // it is 1.31:1 (Graphite), 1.38 Glass, 1.35 Broadcast, and the field fill
++    // itself is only 1.11:1 from the panel, so a resting text field read as a
++    // blank patch of panel (docs/A11Y-GAPS.md §3). 68 % along the existing
++    // border -> faint ramp is the first step that clears 3:1 against both the
++    // fill and the panel (3.03 / 3.58 / 3.21 on the fill, 3.37 / 3.89 / 3.55 on
++    // the panel) without reading as a second, louder outline. Hover steps one
++    // notch further, so a hovered field is never dimmer than a resting one
++    // (4.27 / 5.02 / 4.49).
++    readonly property color fieldEdge: lerp(border, faint, 0.68)
++    readonly property color fieldEdgeHover: lerp(fieldEdge, muted, 0.5)
++
+     // Selection fill: theme.rs `accent().linear_multiply(0.35)`, i.e. the
+     // palette accent at 35 % alpha over the panel.
+     readonly property color selectionFill: Qt.rgba(accent.r, accent.g, accent.b, 0.35)
+     readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, 0.20)
+     readonly property color accentDim: Qt.rgba(accent.r, accent.g, accent.b, 0.42)
++
++    // Selection edge (WCAG 1.4.11, 3:1). `accentDim` (42 %) measures 2.32
++    // Graphite / 2.23 Glass / 1.80 Broadcast against the panel, so a selected
++    // button's state rested on its DemiBold label alone. 75 % of the same
++    // accent keeps the hue the selected fill already has (accentSoft) and
++    // clears 3:1 on the panel and on a surface in all three shells: 4.76 /
++    // 4.41 / 3.36 on panel, 4.44 / 4.00 / 3.12 on surface. It stays the accent
++    // hue on purpose: selection already reads as accent (the fill), so this is
++    // only a stronger edge, not a second meaning (unlike the focus ring, which
++    // docs/wip/focus/Decision.md keeps off Broadcast's tally red).
++    readonly property color selectedEdge: Qt.rgba(accent.r, accent.g, accent.b, 0.75)
+ 
+     // Convenience track colour (mirrors the old ui-qt Theme.qml); not a
+     // theme.rs token.
+--- a/ui-qt/SoundboardPad.qml
++++ b/ui-qt/SoundboardPad.qml
+@@ -56,8 +56,16 @@
+             return Theme.lerp(baseColor, Qt.rgba(1, 1, 1, 1), 0.10);
+         return baseColor;
+     }
+-    readonly property color ink: Theme.inkOn(fillColor)
+-    readonly property color subInk: Qt.rgba(ink.r, ink.g, ink.b, 0.64)
++    // Ink is measured against the fill it is drawn on rather than decided from
++    // a luma threshold alone (docs/A11Y-GAPS.md §3): the 25 % active lightening
++    // kept white ink at 2.97 teal / 3.15 amber / 3.59 green, where black
++    // measures 7.07 / 6.66 / 5.86, so the active pad swaps ink. Fills that
++    // already passed keep the palette's choice. The fill ladder (rest, hover,
++    // pressed, active) is unchanged. The second line keeps its 64 % hierarchy
++    // wherever that still clears AA and goes to full ink where it does not
++    // (9 px at 64 % measured 2.88-4.81).
++    readonly property color ink: Theme.legibleInk(fillColor)
++    readonly property color subInk: Theme.subInkOn(ink, fillColor)
+ 
+     property bool pressedFlash: false
+ 
+--- a/ui-qt/FerrousField.qml
++++ b/ui-qt/FerrousField.qml
+@@ -8,9 +8,11 @@
+ // Combos use FerrousCombo for the same surface recipe; this is the single-line
+ // text/path/number field so Settings rows and dialogs stop inventing one.
+ //
+-// States (docs/UI-REFRESH.md §3.6): rest / hover (hoverBorder) / focus (2 px
++// States (docs/UI-REFRESH.md §3.6): rest / hover (fieldEdgeHover) / focus (2 px
+ // accent ring) / invalid (2 px warn ring, so error never relies on colour
+ // alone) / disabled (disabledOpacity). A text field has no pressed state.
++// The resting edge is `Theme.fieldEdge`, not the `border` hairline: 1.4.11
++// wants 3:1 for the boundary that identifies the control (docs/A11Y-GAPS.md §3).
+ TextField {
+     id: control
+ 
+@@ -49,8 +51,8 @@
+                                                                : Theme.borderWidth
+         border.color: control.invalid ? Theme.warn
+                                        : control.activeFocus ? Theme.accent
+-                                                             : hover.hovered ? Theme.hoverBorder
+-                                                                             : Theme.border
++                                                             : hover.hovered ? Theme.fieldEdgeHover
++                                                                             : Theme.fieldEdge
+         Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
+     }
+ }
+--- a/ui-qt/FerrousButton.qml
++++ b/ui-qt/FerrousButton.qml
+@@ -8,7 +8,8 @@
+ //   pressed   pressedSurface, text label (no motion)
+ //   focus     2 px text ring (accentInk on an accent/danger fill); the ring lives
+ //             on the anchored background, so it never changes the layout
+-//   selected  accentSoft fill + accentDim border, full-contrast label
++//   selected  accentSoft fill + selectedEdge border (WCAG 1.4.11 3:1),
++//             full-contrast label
+ //   disabled  fill and border at 40 %, faint label, hover ignored
+ //
+ // The only fill alphas are hover 0.08, pressed 0.14, selected 0.20 and disabled
+@@ -112,7 +113,7 @@
+             if (control.accent || control.danger)
+                 return "transparent";
+             if (control.selected || control.checked)
+-                return Theme.accentDim;
++                return Theme.selectedEdge;
+             if (hover.hovered)
+                 return Theme.hoverBorder;
+             return Theme.border;
+--- a/ui-qt/SourceRow.qml
++++ b/ui-qt/SourceRow.qml
+@@ -145,6 +145,15 @@
+                 anchors.fill: parent
+                 enabled: row.isGroup
+                 cursorShape: Qt.PointingHandCursor
++                // The click target carries the name, not the glyph Text above
++                // (a decorative character a screen reader would read as a
++                // symbol). docs/A11Y-GAPS.md §1.
++                Accessible.role: Accessible.Button
++                Accessible.name: row.collapsed ? qsTr("Expand %1").arg(row.label)
++                                               : qsTr("Collapse %1").arg(row.label)
++                // Every non-group row keeps an empty slot of this width, so the
++                // disabled target is not a control the reader should see.
++                Accessible.ignored: !row.isGroup
+                 onClicked: row.collapseToggled()
+             }
+         }
+@@ -175,6 +184,7 @@
+             MouseArea {
+                 anchors.fill: parent
+                 cursorShape: Qt.PointingHandCursor
++                Accessible.role: Accessible.Button
+                 Accessible.name: row.locked ? qsTr("Unlock %1").arg(row.label)
+                                             : qsTr("Lock %1").arg(row.label)
+                 onClicked: row.lockToggled()
+@@ -192,13 +202,16 @@
+                 color: row.sourceVisible ? (row.dimmed ? Theme.faint : Theme.muted) : Theme.faint
+                 font.family: Theme.iconFont
+                 font.pixelSize: Theme.iconMd
+-                Accessible.name: row.sourceVisible ? qsTr("Hide %1").arg(row.label)
+-                                                   : qsTr("Show %1").arg(row.label)
++                // Decorative: the name lives on the click target below.
++                Accessible.ignored: true
+             }
+ 
+             MouseArea {
+                 anchors.fill: parent
+                 cursorShape: Qt.PointingHandCursor
++                Accessible.role: Accessible.Button
++                Accessible.name: row.sourceVisible ? qsTr("Hide %1").arg(row.label)
++                                                   : qsTr("Show %1").arg(row.label)
+                 onClicked: row.visibilityToggled()
+             }
+         }
+@@ -335,7 +348,8 @@
+             font.family: Theme.iconFont
+             font.pixelSize: Theme.iconSm
+             color: Theme.faint
+-            Accessible.name: qsTr("locked")
++            // Decorative: the row's own description already ends ", locked".
++            Accessible.ignored: true
+         }
+     }
+ 
+--- a/ui-qt/PadEditor.qml
++++ b/ui-qt/PadEditor.qml
+@@ -271,6 +271,9 @@
+                     Layout.fillWidth: true
+                     fill: Theme.panel
+                     compact: true
++                    // The label above is a sibling Text; the combo itself has to
++                    // carry the name (docs/A11Y-GAPS.md §1).
++                    Accessible.name: qsTr("Sound slot")
+                     model: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"]
+                 }
+             }
+@@ -334,6 +337,7 @@
+                     Layout.fillWidth: true
+                     fill: Theme.panel
+                     compact: true
++                    Accessible.name: qsTr("Pressed again")
+                     enabled: root.holdMode !== "momentary"
+                     model: ["Restarts it", "Plays another copy", "Stops it"]
+                     onActivated: root.retrigger = index === 1 ? "overlap" : index === 2 ? "stop" : "restart"
+@@ -358,6 +362,12 @@
+                 to: 2
+                 stepSize: 0.01
+                 value: 1
++                // Same shape as TransformRow.qml:116-120: Qt 6.8's Slider has no
++                // value interface for the screen reader, so the value rides in
++                // the description ("Volume"), not in the "Volume" Text beside it.
++                Accessible.role: Accessible.Slider
++                Accessible.name: qsTr("Volume")
++                Accessible.description: root.fmtDb(volumeSlider.value)
+             }
+             Text {
+                 Layout.preferredWidth: 54
+--- a/ui-qt/FilterParamRow.qml
++++ b/ui-qt/FilterParamRow.qml
+@@ -295,6 +295,9 @@
+                         bare: true
+                         horizontalAlignment: Text.AlignRight
+                         padding: 0
++                        // No placeholder on a channel cell, so the component's
++                        // placeholder fallback named it "" (docs/A11Y-GAPS.md §1).
++                        Accessible.name: qsTr("Red")
+                         validator: IntValidator { bottom: 0; top: 255 }
+                         onEditingFinished: root.commitChannel(0, text)
+                     }
+@@ -331,6 +334,7 @@
+                         bare: true
+                         horizontalAlignment: Text.AlignRight
+                         padding: 0
++                        Accessible.name: qsTr("Green")
+                         validator: IntValidator { bottom: 0; top: 255 }
+                         onEditingFinished: root.commitChannel(1, text)
+                     }
+@@ -367,6 +371,7 @@
+                         bare: true
+                         horizontalAlignment: Text.AlignRight
+                         padding: 0
++                        Accessible.name: qsTr("Blue")
+                         validator: IntValidator { bottom: 0; top: 255 }
+                         onEditingFinished: root.commitChannel(2, text)
+                     }
+--- a/ui-qt/StatusBar.qml
++++ b/ui-qt/StatusBar.qml
+@@ -20,12 +20,49 @@
+ 
+     // One status bar for the whole window: the name is the product line, so a
+     // screen reader can ask "where am I" and get the engine state, not silence.
++    //
++    // The bar is also the shell's one announcement channel (docs/A11Y-GAPS.md
++    // §1: "nothing announces ready->none, record start/stop or last error").
++    // Qt Quick has no live region, but Qt 6.8 has Accessible.announce(), the
++    // QAccessibleAnnouncementEvent path, which the Windows backend turns into a
++    // UIA notification that NVDA and Narrator speak without focus moving here.
++    // The update path is the bridges' own NOTIFY signals (statusChanged /
++    // OutputState.changed) and a last-value compare, so there is no timer and a
++    // repaint that did not change the line speaks nothing.
++    readonly property string statusLine: (engineBridge.ready ? qsTr("Engine ready")
++                                         : engineBridge.loaded ? qsTr("Engine starting")
++                                                               : qsTr("No engine"))
++                                         + (controlsBridge.record.state === "running"
++                                            ? qsTr(", recording") : "")
++                                         + (engineBridge.lastError !== ""
++                                            ? qsTr(", last error: %1").arg(engineBridge.lastError)
++                                            : "")
++    property string lastAnnounced: ""
++
++    function announceStatus() {
++        if (statusLine === lastAnnounced)
++            return;
++        lastAnnounced = statusLine;
++        Accessible.announce(statusLine, engineBridge.lastError !== ""
++                            ? Accessible.Assertive : Accessible.Polite);
++    }
++
+     Accessible.role: Accessible.StatusBar
+-    Accessible.name: (engineBridge.ready ? qsTr("Engine ready") : qsTr("No engine"))
+-                     + (sharedPreview.active && sharedPreview.fps > 0.5
+-                        ? qsTr(", preview %1 fps").arg(sharedPreview.fps.toFixed(0)) : "")
+-                     + (engineBridge.lastError !== ""
+-                        ? qsTr(", last error: %1").arg(engineBridge.lastError) : "")
++    Accessible.name: statusLine
++
++    Connections {
++        target: engineBridge
++        function onStatusChanged() { root.announceStatus() }
++    }
++
++    Connections {
++        target: controlsBridge.record
++        function onChanged() { root.announceStatus() }
++    }
++
++    // Launch state is not news: record it silently, so the first thing spoken
++    // is a change (engine coming up, or a failure).
++    Component.onCompleted: root.lastAnnounced = root.statusLine
+ 
+     implicitHeight: 26
+     color: Theme.chrome

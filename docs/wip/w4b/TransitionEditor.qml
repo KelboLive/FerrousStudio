@@ -218,6 +218,7 @@ Item {
         softness = kind.softness !== undefined ? Number(kind.softness) : 0.08
         softnessSpin.value = softness
         cutPointMs = kind.cut_point_ms !== undefined ? Number(kind.cut_point_ms) : 500
+        cutSpin.value = cutPointMs
         wipeIndex = kind.wipe !== undefined ? indexIn(wipes, kind.wipe) : 0
         wipeCombo.currentIndex = wipeIndex
         loading = false
@@ -284,6 +285,7 @@ Item {
         if (ms === Math.round(root.cutPointMs))
             return
         root.cutPointMs = ms
+        cutSpin.value = ms
         root.commit()
     }
 
@@ -292,6 +294,7 @@ Item {
         if (ms === Math.round(root.cutPointMs))
             return
         root.cutPointMs = ms
+        cutSpin.value = ms
         root.commit()
     }
 
@@ -319,6 +322,29 @@ Item {
         return qsTr("within the %1 transition").arg(root.timeText(window))
     }
 
+    // The direction is the travel direction (ferrous-render/src/transitions.rs:
+    // 30-38), so a Swipe "Left" moves the picture left, i.e. the incoming scene
+    // enters from the right, and a Slide "Left" pushes the outgoing one left.
+    function entryPhrase(direction) {
+        if (direction === "Left")
+            return qsTr("from the right")
+        if (direction === "Right")
+            return qsTr("from the left")
+        if (direction === "Up")
+            return qsTr("from below")
+        return qsTr("from above")
+    }
+
+    function exitPhrase(direction) {
+        if (direction === "Left")
+            return qsTr("to the left")
+        if (direction === "Right")
+            return qsTr("to the right")
+        if (direction === "Up")
+            return qsTr("to the top")
+        return qsTr("to the bottom")
+    }
+
     // A sentence about the saved value, not a preview: the ABI has no call that
     // plays a transition on demand (ui-recovery.html, Decisions "preview").
     function previewText() {
@@ -336,12 +362,12 @@ Item {
                         + "incoming scene fades in; %2 ms in total.").arg(root.hexColor).arg(window)
         if (id === "swipe")
             return qsTr("On the next Program switch: the incoming scene slides in over the "
-                        + "outgoing one from the %1 for %2 ms.")
-                    .arg(directions[directionIndex].toLowerCase()).arg(window)
+                        + "outgoing one %1 for %2 ms.")
+                    .arg(entryPhrase(directions[directionIndex])).arg(window)
         if (id === "slide")
             return qsTr("On the next Program switch: the incoming scene pushes the outgoing "
-                        + "one out to the %1 for %2 ms.")
-                    .arg(directions[directionIndex].toLowerCase()).arg(window)
+                        + "one %1 for %2 ms.")
+                    .arg(exitPhrase(directions[directionIndex])).arg(window)
         if (id === "stinger") {
             if (window <= 0)
                 return qsTr("A 0 ms duration is a hard cut: the stinger never plays.")
@@ -739,11 +765,18 @@ Item {
 
                 FieldLabel { text: qsTr("Cut at") }
 
-                Text {
-                    text: qsTr("%1 ms").arg(Math.round(root.cutPointMs))
-                    color: Theme.text
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMeta
+                SettingsDragSpin {
+                    id: cutSpin
+                    Layout.preferredWidth: 110
+                    from: 0
+                    to: 5000
+                    step: 10
+                    unit: "ms"
+                    accessibleName: qsTr("Cut point")
+                    onCommitted: function (v) {
+                        root.cutPointMs = v
+                        root.commit()
+                    }
                 }
 
                 Item { Layout.fillWidth: true }
