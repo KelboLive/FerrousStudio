@@ -1342,3 +1342,63 @@ mod tests {
         crate::set_gpu_capture(false);
     }
 }
+
+#[cfg(test)]
+mod ffmpeg_gpu_gap_probe {
+    //! Phase 0 of `docs/wip/ffmpeg-gpu/DESIGN.md` (B7, second half): the real, per-file probe for
+    //! "which path does this file take and why" — the deterministic container-support reference
+    //! table lives instead in `crates/ferrous-capture/tests/ffmpeg_gpu_gap_probe.rs`, which needs no
+    //! access to this module's private items. This one lives here, like the other hardware-only
+    //! tests above, because it calls `MfMediaSource::start` directly and this module isn't `pub`.
+    use super::MfMediaSource;
+
+    /// For every file in `FERROUS_TEST_MEDIA_DIR`, try to open it through Media Foundation and
+    /// report whether it opened and, from the `Err`, why not. This is the one piece of Phase 0 that
+    /// needs a Windows machine and real files — codec support inside an MF-capable container (HEVC,
+    /// AV1-in-MP4 in particular) depends on which optional codec extensions are installed, which is
+    /// a fact about this machine, not about the source code (see the module doc comment at the top
+    /// of this file and `docs/wip/ffmpeg-gpu/REPORT.md`).
+    ///
+    /// ```text
+    /// set FERROUS_TEST_MEDIA_DIR=C:\Users\you\Videos
+    /// cargo test -p ferrous-capture --lib ffmpeg_gpu_gap_probe -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs a Windows machine and FERROUS_TEST_MEDIA_DIR=<folder of real sample files>"]
+    fn probe_real_media_reports_which_path_is_chosen() {
+        let dir = std::env::var("FERROUS_TEST_MEDIA_DIR")
+            .expect("set FERROUS_TEST_MEDIA_DIR to a folder of sample media files");
+        let entries = std::fs::read_dir(&dir).expect("FERROUS_TEST_MEDIA_DIR must be a real folder");
+
+        println!("{:<40} {:<6} {:<5} path_chosen", "file", "ext", "opens");
+        let mut any = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            any = true;
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let input = path.to_string_lossy().to_string();
+            // hw_decode=true, no audio sink, 60 fps canvas: the brief's "typical streamer media
+            // folder" case with hardware decoding on, the configuration this task cares about.
+            let result = MfMediaSource::start(&input, false, true, None, 60);
+            let (opens, detail) = match &result {
+                Ok(_) => ("yes", String::new()),
+                Err(e) => ("no", format!("{e:#}")),
+            };
+            let chosen = if opens == "yes" { "mfmedia (GPU)" } else { "ffsource (CPU)" };
+            println!(
+                "{:<40} {:<6} {:<5} {chosen}  {detail}",
+                path.file_name().unwrap().to_string_lossy(),
+                ext,
+                opens,
+            );
+        }
+        assert!(any, "FERROUS_TEST_MEDIA_DIR had no files to probe");
+    }
+}
