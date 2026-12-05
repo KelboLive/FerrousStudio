@@ -1,14 +1,26 @@
 import QtQuick
 import QtQuick.Controls
 
-// One Ferrous combo box (§4 C02/C11): the same 28 px surface as FerrousField,
-// an MDL2 chevron instead of the stock indicator, and a tokenised popup
-// (popupFill, radiusControl, 1 px border, 28 px rows). Used by Settings, the
-// transition picker and every panel so a dropdown is no longer a stock control.
+// One Ferrous combo box: the same 28 px surface as FerrousField, an MDL2
+// chevron instead of the stock indicator, and a tokenised popup (popupFill,
+// radiusSm, 1 px border, 28 px rows / 24 px when compact). Used by Settings,
+// the transition picker and every panel so a dropdown is no longer a stock
+// control.
 //
-// States (docs/UI-REFRESH.md §3.6): rest / hover (hoverBorder) / pressed while
-// the popup is open (pressed fill) / focus (2 px accent ring) / invalid (2 px
-// warn ring) / disabled (disabledOpacity).
+// States, as FerrousField (docs/mockups/ui-kit.html "Focus" cell,
+// docs/mockups/README.md "State"):
+//
+//   rest      fill, 1 px border, muted chevron
+//   hover     fill + 4.5 % white, hoverBorder (90 ms)
+//   pressed   fill at -8 % brightness while the popup is open
+//   focus     2 px accent border, keyboard only (visualFocus)
+//   invalid   2 px red border (wins over focus)
+//   disabled  40 % opacity, hover ignored
+//
+// The popup is a menu, not a control: rows hover to accentSoft and the open
+// panel is popupFill with a 1 px border (ui-kit.html "Context menu"). No
+// shadow: a popup shadow is an extra blended pass and this dock-level popup has
+// never drawn one (docs/GPU-BUDGET.md).
 //
 // `editable: true` keeps the stock contract (editText, accepted(), activated()):
 // the content item is always a TextField, exactly as the Basic style does it,
@@ -24,6 +36,15 @@ ComboBox {
     // True while displayText is a hint ("Choose…") rather than a value.
     property bool placeholder: false
 
+    // White at `t` laid over `c`, keeping c's own alpha: the kit's hover is an
+    // overlay, not a second fill.
+    function lift(c, t) {
+        return Qt.rgba(c.r + (1 - c.r) * t,
+                       c.g + (1 - c.g) * t,
+                       c.b + (1 - c.b) * t,
+                       c.a)
+    }
+
     implicitHeight: compact ? Theme.controlSm : Theme.controlMd
     opacity: enabled ? 1.0 : Theme.disabledOpacity
     font.family: Theme.uiFont
@@ -31,7 +52,7 @@ ComboBox {
     leftPadding: Theme.space3
     rightPadding: Theme.space3
 
-    HoverHandler { id: hover }
+    HoverHandler { id: hover; enabled: control.enabled }
 
     indicator: Text {
         x: control.width - width - Theme.space3
@@ -65,14 +86,24 @@ ComboBox {
     }
 
     background: Rectangle {
-        color: control.down ? Theme.pressed : control.fill
-        radius: Theme.radiusControl
-        border.width: (control.activeFocus || control.invalid) ? Theme.focusWidth
+        color: {
+            if (!control.enabled)
+                return control.fill;
+            if (control.down)
+                return Theme.shade(control.fill, 0.92);
+            if (hover.hovered)
+                return control.lift(control.fill, 0.045);
+            return control.fill;
+        }
+        radius: Theme.radiusSm
+        border.width: (control.visualFocus || control.invalid) ? Theme.focusWidth
                                                                : Theme.borderWidth
-        border.color: control.invalid ? Theme.warn
-                                       : control.activeFocus ? Theme.accent
-                                                             : hover.hovered ? Theme.hoverBorder
-                                                                             : Theme.border
+        border.color: control.invalid ? Theme.live
+                                       : control.visualFocus ? Theme.accent
+                                                             : (hover.hovered || control.down)
+                                                               ? Theme.hoverBorder
+                                                               : Theme.border
+        Behavior on color { ColorAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic } }
         Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
     }
 
@@ -84,7 +115,7 @@ ComboBox {
 
         background: Rectangle {
             color: Theme.popupFill
-            radius: Theme.radiusControl
+            radius: Theme.radiusSm
             border.width: Theme.borderWidth
             border.color: Theme.border
         }
@@ -105,7 +136,7 @@ ComboBox {
         required property var modelData
 
         width: control.width - Theme.space1 * 2
-        height: Theme.controlMd
+        height: control.compact ? Theme.controlSm : Theme.controlMd
         highlighted: control.highlightedIndex === index
 
         contentItem: Text {
@@ -122,8 +153,10 @@ ComboBox {
         }
 
         background: Rectangle {
-            radius: Theme.radiusXs
-            color: row.highlighted ? Theme.hover
+            // Menu rows: accentSoft on the highlighted row (ui-kit "Context
+            // menu"), the pressed fill while the pointer is down.
+            radius: Theme.radiusSm
+            color: row.highlighted ? Theme.accentSoft
                                    : row.down ? Theme.pressed : "transparent"
         }
     }

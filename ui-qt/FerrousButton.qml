@@ -1,18 +1,29 @@
 import QtQuick
 import QtQuick.Controls
 
-// Flat Ferrous button with the documented state model (docs/UI-REFRESH.md §3.6):
+// Ferrous button — the one button every panel uses, restyled to the UI kit's
+// state model (docs/mockups/ui-kit.html "Focus" cell, docs/mockups/README.md
+// "State"):
 //
-//   rest      surface fill, 1 px border, muted label
-//   hover     hoverSurface + hoverBorder, text label
-//   pressed   pressedSurface, text label (no motion)
-//   focus     2 px text ring (accentInk on an accent/danger fill); the ring lives
-//             on the anchored background, so it never changes the layout
-//   selected  accentSoft fill + accentDim border, full-contrast label
-//   disabled  fill and border at 40 %, faint label, hover ignored
+//   rest      surface (or accent / rec / accentSoft) fill, 1 px border, muted label
+//   hover     fill + 4.5 % white, hoverBorder, label at full contrast (90 ms)
+//   pressed   1 px down, fill at -8 % brightness
+//   focus     2 px accent ring, 2 px outside the fill; keyboard only
+//   selected  accentSoft fill + accentDim border (also the `checked` look)
+//   disabled  40 % opacity, hover ignored, no ring
 //
-// The only fill alphas are hover 0.08, pressed 0.14, selected 0.20 and disabled
-// 0.40 — no component invents another one.
+// Fill alphas are never hand-rolled per call site: hover and press are derived
+// from the rest fill (white overlay 0.045, shade 0.92), so accent, danger,
+// selected and plain buttons all move by the same amount.
+//
+// Public surface is unchanged from the 1.1.x component (accent, danger,
+// compact, selected, iconOnly, glyph, radius, plus stock Button: text,
+// checkable/checked, enabled, Accessible.*, ToolTip.*, onClicked). The focus
+// ring moved out of `background` into a sibling `focusRing` so it can be drawn
+// 2 px outside the plate without changing layout; `background` is still the
+// same Rectangle with the same border, and a call site that supplies its own
+// `background` still wins and still owns its own focus treatment (no second
+// ring is drawn — see `focusRing.visible`).
 Button {
     id: control
 
@@ -27,6 +38,26 @@ Button {
     // Corner radius of the fill. Segmented controls pass 0 for inner segments.
     property real radius: Theme.radiusSm
 
+    // White at `t` laid over `c`, keeping c's own alpha: the kit's hover is an
+    // overlay, not a second fill, so a translucent selected wash keeps its alpha.
+    function lift(c, t) {
+        return Qt.rgba(c.r + (1 - c.r) * t,
+                       c.g + (1 - c.g) * t,
+                       c.b + (1 - c.b) * t,
+                       c.a)
+    }
+
+    // The fill before hover/press. Accent and danger are fills, not tints.
+    readonly property color restFill: {
+        if (control.selected || control.checked)
+            return Theme.accentSoft
+        if (control.accent)
+            return Theme.accent
+        if (control.danger)
+            return Theme.rec
+        return Theme.surface
+    }
+
     hoverEnabled: true
     implicitHeight: iconOnly ? Theme.controlSm : (compact ? Theme.controlSm : 30)
     implicitWidth: iconOnly ? Theme.controlSm : implicitContentWidth + leftPadding + rightPadding
@@ -37,7 +68,34 @@ Button {
     font.weight: (accent || selected) ? Font.DemiBold : Font.Normal
     opacity: enabled ? 1.0 : Theme.disabledOpacity
 
+    // Press: the whole control (plate, label, ring) drops 1 px. A transform, so
+    // nothing reflows; instant, because a 1 px move eased over 60 ms reads as a
+    // wobble rather than as contact.
+    transform: Translate { y: control.down && control.enabled ? 1 : 0 }
+
     HoverHandler { id: hover; enabled: control.enabled }
+
+    // 2 px accent ring, 2 px outside the plate (ui-kit "Focus": outline 2 px,
+    // offset 2 px, radius = the control's). Behind the plate (z: -1) so the
+    // fill masks its inner edge and only the offset ring is visible; nothing
+    // about it is part of the control's geometry.
+    Rectangle {
+        id: focusRing
+        z: -1
+        anchors.fill: parent
+        anchors.margins: -(Theme.focusWidth + Theme.space1)
+        radius: control.radius
+        color: "transparent"
+        border.width: Theme.focusWidth
+        // Dark ink would disappear against the panel; on an accent/danger fill
+        // the ring is text-coloured, on every other fill it is the accent.
+        border.color: (control.accent || control.danger) ? Theme.text : Theme.accent
+        // visualFocus is activeFocus restricted to the keyboard (Tab / shortcut),
+        // so a mouse click focuses the button without drawing the ring. A call
+        // site that replaces `background` draws its own focus treatment
+        // (Settings rail, FerrousSegmented) and must not get a second ring.
+        visible: control.visualFocus && control.enabled && control.background === plate
+    }
 
     contentItem: Text {
         text: control.glyph !== "" ? control.glyph : control.text
@@ -50,11 +108,6 @@ Button {
         color: {
             if (!control.enabled)
                 return Theme.disabledText;
-            // Keyboard focus is signalled by the 2 px ring below; the label goes
-            // to full text contrast in every non-filled state so the ring never
-            // relies on colour alone.
-            if (control.visualFocus && !(control.accent || control.danger))
-                return Theme.text;
             // Dark ink on the red accent/danger fills: AA in all three themes
             // (Broadcast's white on #ff3b30 was 3.55:1).
             if (control.danger)
@@ -63,57 +116,38 @@ Button {
                 return Theme.accentInk;
             if (control.selected || control.checked)
                 return Theme.text;
-            // `down` keeps the label at full contrast even if the pointer left
-            // the control mid-press: muted on the pressed fill measured 3.77:1
-            // (Graphite) / 3.95:1 (Broadcast).
-            return (hover.hovered || control.down) ? Theme.text : Theme.muted;
+            // `down` and `visualFocus` keep the label at full contrast even if
+            // the pointer left the control mid-press: muted on the pressed fill
+            // measured 3.77:1 (Graphite) / 3.95:1 (Broadcast).
+            return (control.visualFocus || hover.hovered || control.down) ? Theme.text
+                                                                          : Theme.muted;
         }
         Behavior on color { ColorAnimation { duration: Theme.animMs } }
     }
 
     background: Rectangle {
+        id: plate
         radius: control.radius
         color: {
+            // Disabled is the 40 % item opacity above, applied once. The fill no
+            // longer dims itself on top of that (0.40 fill x 0.40 item = 0.16).
             if (!control.enabled)
-                return Qt.rgba(control.selected ? Theme.accent.r : Theme.surface.r,
-                               control.selected ? Theme.accent.g : Theme.surface.g,
-                               control.selected ? Theme.accent.b : Theme.surface.b,
-                               control.selected ? 0.20 : 0.40);
-            if (control.accent) {
-                if (control.down)
-                    return Qt.darker(Theme.accent, 1.18);
-                if (hover.hovered)
-                    return Qt.lighter(Theme.accent, 1.12);
-                return Theme.accent;
-            }
-            if (control.danger) {
-                if (control.down)
-                    return Qt.darker(Theme.rec, 1.18);
-                if (hover.hovered)
-                    return Qt.lighter(Theme.rec, 1.12);
-                return Theme.rec;
-            }
-            if (control.selected || control.checked)
-                return Theme.accentSoft;
+                return control.restFill;
             if (control.down)
-                return Theme.pressed;
+                return Theme.shade(control.restFill, 0.92);
             if (hover.hovered)
-                return Theme.hover;
-            return Theme.surface;
+                return control.lift(control.restFill, 0.045);
+            return control.restFill;
         }
-        // 2 px keyboard ring. The background is anchored to the control, so the
-        // width change cannot move the layout (no padding change).
-        border.width: control.visualFocus ? Theme.focusWidth : Theme.borderWidth
+        border.width: Theme.borderWidth
         border.color: {
             if (!control.enabled)
-                return Qt.rgba(Theme.border.r, Theme.border.g, Theme.border.b, 0.40);
-            if (control.visualFocus)
-                return (control.accent || control.danger) ? Theme.accentInk : Theme.text;
+                return Theme.border;
             if (control.accent || control.danger)
                 return "transparent";
             if (control.selected || control.checked)
                 return Theme.accentDim;
-            if (hover.hovered)
+            if (hover.hovered || control.down)
                 return Theme.hoverBorder;
             return Theme.border;
         }

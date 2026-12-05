@@ -1,16 +1,31 @@
 import QtQuick
 import QtQuick.Controls
 
-// One Ferrous slider (docs/UI-REFRESH.md §3.6/§4 C10). Horizontal is the form
-// slider: 4 px track, accentDim fill (accent while dragged), 12 px round handle.
-// Vertical is the mixer fader: 6 px track and a 20x10 key.
+// One Ferrous slider (§3.6/§4 C10) — one fader language for both orientations.
 //
-// States: rest / hover (handle lightens, border accent) / pressed (accent) /
-// focus (2 px text ring around the handle, so the ring never moves the layout) /
-// disabled (disabledOpacity). `dimmed` greys the fill for a muted channel.
+// Horizontal is the form slider (4 px well, 10 × 14 cap); vertical is the mixer
+// fader (10 px well, 20 × 10 cap with a grip line). Both are the kit's rounded
+// key over a dark well, not the old white puck vs 20 × 9 rect pair that
+// docs/UI-REFRESH.md flagged as "two fader languages". Radius is the kit's
+// "bars" rung (2) for the well and the fill and radiusBadge for the cap, so the
+// caps still follow the theme (ui-mixer-obs.html `.vol`).
 //
-// Geometry uses visualPosition, which for a vertical slider is 0 at the top
-// (the maximum) — the fill therefore grows from the bottom edge up to the key.
+// The value model is untouched and ballistics-free: from / to / value /
+// stepSize / snapMode / orientation behave exactly as QQuickSlider says,
+// visualPosition still drives the fill, nothing animates the value (the 20 ms
+// fader ramp and the 250 ms mute fade live in mixerbridge, not here), and the
+// handle geometry is the 1.1.x expression so a fader cannot drift.
+//
+// States: rest / hover (cap +4.5 % white, accent edge) / pressed (accent cap,
+// fill at full accent, no value animation) / focus (2 px accent ring, keyboard
+// only, flush on the cap so a 20 px key in a 26 px column cannot clip) /
+// disabled (40 %). `dimmed` greys the fill for a muted strip or an unavailable
+// master — it does not move the handle.
+//
+// The public surface is unchanged: Slider plus `dimmed`, and the same
+// implicitWidth / implicitHeight (26 × 120 vertical, 120 × 20 horizontal) that
+// ChannelStrip, MixerPanel, ParamRow, TransformRow, PadEditor, SetupDialog and
+// Vst3Panel size against.
 Slider {
     id: control
 
@@ -23,13 +38,15 @@ Slider {
     opacity: enabled ? 1.0 : Theme.disabledOpacity
 
     background: Rectangle {
-        readonly property int thickness: control.vertical ? 6 : 4
+        // A well, not a strip of surface: the kit's track is darker than the
+        // panel, which is what makes the fill read as "lit".
+        readonly property int thickness: control.vertical ? 10 : 4
         x: control.vertical ? (control.width - thickness) / 2 : control.leftPadding
         y: control.vertical ? control.topPadding : (control.height - thickness) / 2
         width: control.vertical ? thickness : control.availableWidth
         height: control.vertical ? control.availableHeight : thickness
-        radius: thickness / 2
-        color: Theme.track
+        radius: 2
+        color: Theme.bg
 
         Rectangle {
             x: 0
@@ -37,7 +54,9 @@ Slider {
             width: control.vertical ? parent.width
                                     : control.visualPosition * parent.width
             height: control.vertical ? parent.height - y : parent.height
-            radius: parent.radius
+            radius: 2
+            // Muted freezes at the faint fill; dragging lifts it to full accent
+            // so the fader says "you are moving this one".
             color: control.dimmed ? Theme.faint
                                   : control.pressed ? Theme.accent : Theme.accentDim
             Behavior on color { ColorAnimation { duration: Theme.animMs } }
@@ -45,31 +64,51 @@ Slider {
     }
 
     handle: Rectangle {
+        id: cap
+
+        // Cap face: the raised-surface token (surface + 8 % white), which is
+        // the kit's `.vol .knob` grey without its gradient — the GPU budget
+        // does not pay for a 2 px ramp.
+        readonly property color face: Theme.hoverSurface
+
         x: control.vertical ? control.leftPadding + (control.availableWidth - width) / 2
                             : control.leftPadding + control.visualPosition
                               * (control.availableWidth - width)
         y: control.vertical ? control.topPadding + control.visualPosition
                               * (control.availableHeight - height)
                             : control.topPadding + (control.availableHeight - height) / 2
-        implicitWidth: control.vertical ? 20 : 12
-        implicitHeight: control.vertical ? 10 : 12
-        radius: control.vertical ? 3 : width / 2
+        implicitWidth: control.vertical ? 20 : 10
+        implicitHeight: control.vertical ? 10 : 14
+        radius: Theme.radiusBadge
         color: control.pressed ? Theme.accent
-                               : control.hovered ? Qt.lighter(Theme.accent, 1.12)
-                                                 : (control.vertical ? Theme.surface : Theme.text)
+                               : control.hovered
+                                 ? Theme.lerp(cap.face, Qt.rgba(1, 1, 1, 1), 0.045)
+                                 : cap.face
         border.width: Theme.borderWidth
-        border.color: control.hovered || control.pressed ? Theme.accent : Theme.border
+        border.color: (control.hovered || control.pressed) ? Theme.accent : Theme.border
         Behavior on color { ColorAnimation { duration: Theme.animMs } }
         Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
 
-        // 2 px keyboard ring outside the key; the key itself does not move.
+        // Grip line: the vertical fader reads as a key you can grab, not a puck.
+        Rectangle {
+            visible: control.vertical
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.verticalCenter: parent.verticalCenter
+            width: 8
+            height: 1
+            color: control.pressed ? Theme.accentInk : Theme.muted
+        }
+
+        // 2 px accent ring, keyboard only. It is flush with the cap rather than
+        // offset by 2 px: a 20 × 10 key centred in a 26 px column has 3 px on
+        // each side, so an offset ring would be clipped by the mixer dock.
         Rectangle {
             anchors.fill: parent
             anchors.margins: -Theme.focusWidth
             radius: parent.radius + Theme.focusWidth
             color: "transparent"
             border.width: Theme.focusWidth
-            border.color: Theme.text
+            border.color: Theme.accent
             visible: control.visualFocus
         }
     }

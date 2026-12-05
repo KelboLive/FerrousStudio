@@ -385,6 +385,10 @@ QtObject {
     // (6-14) because each theme style has its own corner values.
     readonly property color line: lineSoft
     readonly property color good: ok
+    // Keyboard focus ring. Accent everywhere except Broadcast, whose accent IS the tally red
+    // (measured dE76 23.2 from live): a red ring would read as on air. See wip/focus/Decision.md.
+    readonly property color focusRing: (highContrast || style === Theme.Style.Broadcast) ? text : accent
+    readonly property real focusOffset: 2
     readonly property color bad: live
     readonly property real radiusMd: radiusSm
     readonly property real radiusLg: radius
