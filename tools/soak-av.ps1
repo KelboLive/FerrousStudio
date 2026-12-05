@@ -1811,10 +1811,12 @@ try {
         # The Qt shell does not read the profile this script writes, so an encoder chosen here has to
         # arrive as a settings seed. The shell merges it over the live document and applies it through
         # the same call the Settings dialog uses.
+        $encCommon = @{ encoder = $Encoder; preset = $Preset; quality = $Quality }
+        if ($BFrames -ge 0) { $encCommon.b_frames = $BFrames }
         $seed = @{
-            stream = @{ encoder = @{ encoder = $Encoder; preset = $Preset; quality = $Quality } }
+            stream = @{ encoder = $encCommon }
             record = @{ same_as_stream = $false
-                        encoder = @{ encoder = $Encoder; preset = $Preset; quality = $Quality } }
+                encoder = $encCommon }
         } | ConvertTo-Json -Depth 6
         $seedPath = Join-Path $WorkDir "soak-settings.json"
         [System.IO.File]::WriteAllText($seedPath, $seed)
