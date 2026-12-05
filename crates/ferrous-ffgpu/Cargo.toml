@@ -1,0 +1,11 @@
+[package]
+name = "ferrous-ffgpu"
+description = "Pure protocol/state-machine for the ffdecode helper (B7 FFmpeg GPU-resident media): ring slot/seq/fence bookkeeping, message framing, and the bounded-restart policy. No FFI, no hardware, no windows-rs dependency: see docs/wip/ffmpeg-gpu/DESIGN.md for what calls this and tools/ffdecode/ for the helper process itself."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -211,3 +211,27 @@ it is also not an overwhelming win), the scaffold is kept deliberately small: th
 with real unit tests, and a helper skeleton whose unsafe/FFmpeg surface is entirely `TODO(verify)`
 stubs, per `crates/ferrous-mf-encode`'s precedent earlier this project. See
 `crates/ferrous-ffgpu/` and `tools/ffdecode/`.
+
+### CMake sketch (not wired into any build yet)
+
+Per the brief: a documented sketch only, so `tools/ffdecode/` compiles in CI only once the build
+plan — which pinned FFmpeg dev libs/headers, which codecs are compiled in, the GPL review — is
+agreed with the owner. Not a real `CMakeLists.txt` in this change.
+
+```cmake
+# tools/ffdecode/CMakeLists.txt  (sketch — do not build from this verbatim without the owner's
+# build-plan sign-off: it needs FFmpeg's dev headers/import libs for the pinned build, which are
+# not currently a tracked part of this repo the way the runtime ffmpeg.exe is)
+cmake_minimum_required(VERSION 3.20)
+project(ffdecode LANGUAGES CXX)
+add_executable(ffdecode
+    src/main.cpp
+    src/interop.cpp
+    src/protocol.cpp
+)
+target_link_libraries(ffdecode PRIVATE
+    avformat avcodec avutil   # from the same pinned FFmpeg source as ferrous-encode's ffmpeg.exe
+    d3d11 dxgi
+)
+# Mirrors CLAUDE.md's Qt worktree build note: a worktree builds into its own tree, never shared.
+```
