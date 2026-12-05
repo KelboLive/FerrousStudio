@@ -522,6 +522,10 @@ ApplicationWindow {
         statsBridge.setDockVisible("stats", statsPanel.visible)
         statsBridge.setDockVisible("performance", performancePanel.visible)
         statsBridge.setDockVisible("link", linkPanel.visible)
+        // The mixer meters are a 30 Hz FFI poll; they stop when the dock is off screen or the window
+        // is minimised (panel.visible alone does not cover a minimised window).
+        mixerBridge.setDockVisible(mixerPanel.visible
+                                   && root.visibility !== Window.Minimized)
     }
 
     Connections {
@@ -533,6 +537,13 @@ ApplicationWindow {
         target: performancePanel
         function onVisibleChanged() { root.updateStatsVisibility() }
     }
+
+    Connections {
+        target: mixerPanel
+        function onVisibleChanged() { root.updateStatsVisibility() }
+    }
+
+    onVisibilityChanged: root.updateStatsVisibility()
 
     Connections {
         target: linkPanel

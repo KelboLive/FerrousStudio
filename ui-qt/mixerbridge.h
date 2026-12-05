@@ -207,6 +207,9 @@ public:
     // Called by Main.qml when ApplicationWindow.active changes: 30 Hz focused,
     // 10 Hz unfocused.
     Q_INVOKABLE void setWindowActive(bool active);
+    // Whether the Mixer dock is on screen. Meters, fader state and loudness stop when it is not:
+    // 30 Hz FFI snapshots + dataChanged for strip widgets nobody can see is pure waste.
+    Q_INVOKABLE void setDockVisible(bool visible);
     // Loads the OS device lists on the worker thread (never the GUI thread).
     Q_INVOKABLE void refreshDevices();
     // Switches the live capture device. `target` is "desktop" (output loopback)
@@ -278,6 +281,7 @@ private:
     };
 
     void onEngineStatusChanged();
+    void updateTimers();
     void onEngineEpochChanged();
     void pollMeters();
     void pollState();
@@ -318,6 +322,7 @@ private:
     bool m_masterVolumeOverride = false;
     float m_pendingMasterVolume = 1.0f;
     bool m_windowActive = true;
+    bool m_dockVisible = true;
     int m_meterHz = 30;
     int m_loudnessHz = 4;
     int m_stateHz = 2;

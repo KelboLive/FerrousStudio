@@ -104,11 +104,18 @@ void PreviewController::setEnabled(bool enabled)
             m_childShown = false;
         }
         setActive(false);
+        m_trackTimer.stop();
+        m_statsTimer.stop();
         setStatusText(QStringLiteral("preview disabled"));
     } else {
         m_rendererFailed = false;
         setStatusText(QStringLiteral("preview resuming"));
         m_renderer.setPaused(false);
+        if (m_childHwnd) {
+            m_lastHeartbeatNs = m_heartbeatClock.nsecsElapsed();
+            m_trackTimer.start();
+            m_statsTimer.start();
+        }
     }
     emit enabledChanged();
     updateGeometry();
@@ -160,8 +167,13 @@ void PreviewController::attach(QObject *windowObject, QQuickItem *item)
     }
 
     m_lastHeartbeatNs = m_heartbeatClock.nsecsElapsed();
-    m_trackTimer.start();
-    m_statsTimer.start();
+    // Only run the 16 ms tracker and the 1 Hz logger when the child-HWND fallback is actually on.
+    // They used to start unconditionally, so a disabled (default) fallback still tracked geometry
+    // and logged `[preview-stats]` every second.
+    if (m_enabled) {
+        m_trackTimer.start();
+        m_statsTimer.start();
+    }
     updateGeometry();
 
     qInfo().noquote() << "[preview] attached to" << m_window->title()

@@ -325,6 +325,35 @@ void MixerBridge::updateStatus()
     }
 }
 
+void MixerBridge::setDockVisible(bool visible)
+{
+    if (m_dockVisible == visible)
+        return;
+    m_dockVisible = visible;
+    updateTimers();
+    qInfo().noquote() << "[mixer] dock" << (visible ? "visible" : "hidden")
+                      << "| sampling" << (visible ? "on" : "off");
+}
+
+/// Starts or stops the mixer polls from the two gates that matter: the engine is ready and the dock
+/// is actually on screen. The 30 Hz snapshot and the loudness poll are the expensive ones.
+void MixerBridge::updateTimers()
+{
+    const bool ready = m_engine != nullptr && m_engine->ready() && available();
+    if (!ready || !m_dockVisible) {
+        m_meterTimer.stop();
+        m_stateTimer.stop();
+        m_loudnessTimer.stop();
+        return;
+    }
+    updateMeterInterval();
+    if (!m_meterTimer.isActive())
+        m_meterTimer.start();
+    if (!m_stateTimer.isActive())
+        m_stateTimer.start();
+    if (loudnessAvailable() && !m_loudnessTimer.isActive())
+        m_loudnessTimer.start();
+}
 void MixerBridge::updateMeterInterval()
 {
     const int hz = m_windowActive ? 30 : 10;
@@ -399,24 +428,11 @@ void MixerBridge::onEngineStatusChanged()
         onEngineEpochChanged();
     }
 
-    const bool ready = m_engine->ready() && available();
-    if (ready) {
-        updateMeterInterval();
-        if (!m_meterTimer.isActive())
-            m_meterTimer.start();
-        if (!m_stateTimer.isActive())
-            m_stateTimer.start();
-        if (loudnessAvailable() && !m_loudnessTimer.isActive())
-            m_loudnessTimer.start();
-        if (!m_devicesRequested) {
-            m_devicesRequested = true;
-            refreshDevices();
-        }
-    } else {
-        m_meterTimer.stop();
-        m_stateTimer.stop();
-        m_loudnessTimer.stop();
+    if (m_engine->ready() && available() && !m_devicesRequested) {
+        m_devicesRequested = true;
+        refreshDevices();
     }
+    updateTimers();
     updateStatus();
     emit statusChanged();
 }
