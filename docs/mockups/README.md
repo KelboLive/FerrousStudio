@@ -14,6 +14,11 @@ anything shown is paintable by the shell today.
 | `ui-kit.html` | The 21 nooks: scrollbar, tooltip, menu, tabs, splitter, focus, drag, toast, status bar, loading, empty, banner, chips, table, number, colour, file, progress, keys, staged diff, tally key |
 | `ui-data-docks.html` | Performance (frame time against the deadline), Ferrous Link (sender + receiver health), Multiview (grid, tiles, projectors) |
 | `ui-editing-docks.html` | Filters (chain, A/B preview, picker), Vertical canvas (handles, trim bands, targets), Soundboard (pads, pad editor, mixer strip) |
+| `ui-firstrun.html` | First run (migration consent + engine-failed), Setup / auto-tune, Pre-flight |
+| `ui-recovery.html` | Diagnostics, OBS import (tree, conflicts, report), scene transitions with the stinger editor |
+| `ui-source-editor.html` | The per-kind source editor and the generated OBS property form |
+| `ui-chrome.html` | Command palette, dialog frame, status bar, toasts, and the 52-icon set |
+| `ui-vertical-workspace.html` | **Proposal**: vertical-first workspace - canvas switch, per-canvas scenes and sources, free manipulation, the OBS transform set, the right-click menu, hiding the preview |
 | `ui-mixer-obs.html` | Mixer as rows in a bottom dock — the approved form |
 | `ui-mixer-vertical.html` | Mixer as channel strips, for a rack or a wide bottom dock |
 | `ui-switches.html` | The decision record for arming an output (tally key over switch) |
@@ -56,6 +61,6 @@ meaningful. A number is never invented — `samples == 0` is "no data", not "0 %
 
 ## What has no mockup yet
 
-`docs/UI-REDESIGN-COVERAGE.md` is the checklist. Still **NONE**: the OBS property form, transitions, and the First run /
-Setup / Pre-flight / Diagnostics / OBS import dialogs. They inherit everything above; they do not need a new language, only
-a layout decision each.
+`docs/UI-REDESIGN-COVERAGE.md` is the checklist. Still **NONE**: the About / update / crash surface, the uninstaller page, the Studio Glass backdrop (a GPU decision) and
+the soundboard preview. And note what PASS means here: every page is an HTML mockup, not implemented QML - wave 1
+(tokens, icons, kit) is still the gate for all of it.
