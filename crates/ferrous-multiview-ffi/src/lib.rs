@@ -26,7 +26,6 @@
 mod config;
 mod error;
 mod geometry;
-mod grid;
 mod strings;
 mod validate;
 

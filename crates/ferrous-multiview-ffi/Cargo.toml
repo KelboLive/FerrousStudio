@@ -14,6 +14,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # Pure data and integer math: no GPU, no engine, no window system, and no ferrous-core, so the
 # contract builds and tests on any OS.
 [dependencies]
+ferrous-multiview = { path = "../ferrous-multiview" }
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true

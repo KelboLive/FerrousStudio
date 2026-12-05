@@ -1,0 +1,14 @@
+[package]
+name = "ferrous-multiview"
+description = "Multiview grid and projector configuration and geometry: pure data and integer math, no FFI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferrous_multiview"
+
+# No GPU, no engine, no window system, no ferrous-core: the engine links this, and so can anything.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

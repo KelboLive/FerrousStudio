@@ -19,10 +19,10 @@
 
 use crate::config::{Grid, Tile, MAX_GRID};
 
-pub(crate) const MIN_TILE_W: i64 = 64;
-pub(crate) const MIN_TILE_H: i64 = 36;
-pub(crate) const READABLE_W: i64 = 160;
-pub(crate) const READABLE_H: i64 = 90;
+pub const MIN_TILE_W: i64 = 64;
+pub const MIN_TILE_H: i64 = 36;
+pub const READABLE_W: i64 = 160;
+pub const READABLE_H: i64 = 90;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
