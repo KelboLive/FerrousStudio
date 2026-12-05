@@ -25,7 +25,7 @@ all 17.
 |---|---|---|---|
 | Scenes | `ScenesPanel.qml` 334 | **PASS** | tiles + transition card mocked (v4). Row view still exists for long lists? decide |
 | Sources | `SourcesPanel.qml` 633 | **PASS** | tree mockup exists; needs drag ghost + drop states |
-| Properties | `PropertiesPanel.qml` 485 | **PASS** | form kit mocked; needs the field states at 100 % |
+| Properties | `PropertiesPanel.qml` 485 | **PASS** | **dock removed**: Properties is a dialog from the source menu or a double-click (OBS behaviour); the freed column goes to the preview. Field states still need the 100 % pass |
 | Preview | `PreviewPanel.qml` 346 | **PASS** | PGM/PVW mocked; needs the fallback path styled the same |
 | Controls | `ControlsPanel.qml` 360 | **PASS** | mocked this pass: idle + live |
 | Mixer | `MixerPanel.qml` 685 | **PASS** | rows, ballistics, blended zones mocked |

@@ -194,6 +194,138 @@
   .mini4 .cell span{font:9px var(--mono);color:#5d6779}
   .mini4 .cell .f{height:22px;border-radius:6px;background:#05070d;border:1px solid var(--line);display:flex;align-items:center;
                   justify-content:flex-end;padding:0 5px;font:10px var(--mono);color:var(--text)}
+  /* ---------- the app frame, at fidelity ---------- */
+  .win{box-shadow:0 60px 140px -70px #000,0 0 0 1px rgba(255,255,255,.02)}
+  .bar{height:40px;gap:10px;padding:0 11px;background:linear-gradient(180deg,#080b13,#06080f)}
+  .mark{width:20px;height:20px;border-radius:6px}
+  .cmdk{width:286px;height:26px;display:flex;align-items:center;gap:7px;padding:0 8px;border:1px solid #1d2536;
+        border-radius:6px;background:#05070d;color:#5d6779;font-size:10.5px}
+  .cmdk .kbd{margin-left:auto}
+  .body{grid-template-columns:204px 244px 1fr 304px;height:566px;gap:9px}
+  .dock{box-shadow:0 1px 0 rgba(255,255,255,.035) inset,0 18px 40px -34px #000}
+  .dh{height:32px;padding:0 9px;background:linear-gradient(180deg,#0a0e17,#070a12)}
+  .dh .ttl{font-size:11.5px;letter-spacing:-.005em}
+  .db{padding:6px;gap:1px}
+
+  /* scene + source rows */
+  .scene{display:grid;grid-template-columns:36px 1fr auto;align-items:center;gap:8px;padding:4px 6px;border-radius:6px;
+         border-left:2px solid transparent}
+  .scene:hover{background:rgba(255,255,255,.04)}
+  .scene.on{background:linear-gradient(90deg,rgba(95,139,255,.16),rgba(95,139,255,.04));border-left-color:var(--accent)}
+  .scene .th{width:36px;height:20px;border-radius:3px;border:1px solid #232c3e;background:
+      radial-gradient(120% 100% at 30% 20%,#2a4a6b,#0d1622 70%)}
+  .scene .th.b{background:radial-gradient(120% 100% at 60% 30%,#4a3550,#160f1c 70%)}
+  .scene .th.c{background:radial-gradient(120% 100% at 40% 40%,#1f4038,#0a1512 70%)}
+  .scene .nm{font-size:11px;color:#dbe4f4;line-height:1.25}
+  .scene .sub{font:9px var(--mono);color:#5d6779;margin-top:1px}
+
+  .srow{display:grid;grid-template-columns:16px 1fr auto auto;align-items:center;gap:7px;height:32px;padding:0 6px;
+        border-radius:6px;border-left:2px solid transparent}
+  .srow:hover{background:rgba(255,255,255,.045)}
+  .srow.on{background:linear-gradient(90deg,rgba(95,139,255,.16),rgba(95,139,255,.04));border-left-color:var(--accent)}
+  .srow .ic{width:16px;height:16px;color:#8b96a9}
+  .srow .nm{font-size:11px;color:#dbe4f4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .srow .tag{font:700 9px var(--mono);letter-spacing:.05em;color:#5d6779}
+  .srow .tag.v{color:#9db4ff}
+  .srow .keys{display:flex;gap:3px;opacity:.85}
+  .keyic{width:16px;height:14px;border-radius:3px;display:grid;place-items:center;color:#5d6779;border:1px solid transparent}
+  .keyic .i{width:9px;height:9px}
+  .grouprow{display:flex;align-items:center;gap:6px;height:26px;padding:0 6px;font:9px var(--mono);
+            letter-spacing:.08em;text-transform:uppercase;color:#5d6779}
+
+  /* preview with real content */
+  .pcanvas{position:relative;width:300px;height:533px;border-radius:12px;overflow:hidden;border:1px solid #232c3e;
+           background:linear-gradient(180deg,#12202f 0%,#1b3a52 42%,#2c4a5e 54%,#16241d 54%,#0a120f 100%)}
+  .pcanvas .sun{position:absolute;right:38px;top:70px;width:34px;height:34px;border-radius:999px;
+                background:radial-gradient(circle,#ffd9a0,#c98f4a 70%);box-shadow:0 0 40px rgba(255,200,120,.35)}
+  .pcanvas .hill{position:absolute;left:-10%;right:-10%;height:120px;top:210px;
+                 background:#132430;clip-path:polygon(0 60%,18% 34%,34% 52%,52% 22%,70% 48%,86% 30%,100% 56%,100% 100%,0 100%)}
+  .pcanvas .hud{position:absolute;left:12px;top:96px;display:grid;gap:6px}
+  .pcanvas .hud i{display:block;height:7px;border-radius:2px;background:rgba(244,247,255,.5)}
+  .pcanvas .hud i:nth-child(1){width:74px}
+  .pcanvas .hud i:nth-child(2){width:52px;background:rgba(244,247,255,.3)}
+  .pcanvas .hud i:nth-child(3){width:64px;background:rgba(55,224,160,.7)}
+  .pcanvas .topline{position:absolute;left:10px;top:9px;display:flex;gap:5px;z-index:6}
+
+  .pip{position:absolute;right:44px;bottom:31%;width:104px;height:104px;border-radius:8px;overflow:hidden;
+       border:1.5px solid var(--accent);box-shadow:0 10px 30px -12px rgba(0,0,0,.9),0 0 0 1px rgba(95,139,255,.25)}
+  .pip .feed{position:absolute;inset:0;background:radial-gradient(90% 80% at 50% 30%,#3a3f52,#141826 72%)}
+  .pip .head{position:absolute;left:50%;top:30%;width:30px;height:30px;margin-left:-15px;border-radius:999px;background:#c9a27e}
+  .pip .body{position:absolute;left:50%;top:52%;width:70px;height:60px;margin-left:-35px;border-radius:8px 8px 0 0;
+             background:linear-gradient(180deg,#2f5f70,#1c3843)}
+  .pip .lbl{position:absolute;left:5px;bottom:4px;font:9px var(--mono);color:#dfe8ff;text-shadow:0 1px 2px #000}
+  .pip .h{position:absolute;width:6px;height:6px;background:#eaf1ff;border-radius:2px;box-shadow:0 0 0 1px rgba(0,0,0,.6)}
+  .pip .rot{position:absolute;left:50%;top:-15px;margin-left:-5px;width:10px;height:10px;border-radius:999px;background:#eaf1ff}
+
+  .chatov{position:absolute;left:9px;bottom:27%;width:58%;display:grid;gap:4px;z-index:5}
+  .chatov .m{background:rgba(4,5,10,.62);border:1px solid rgba(244,247,255,.08);border-radius:6px;padding:4px 6px;
+             font-size:10.5px;line-height:1.35;color:#e6ecf7;backdrop-filter:blur(2px)}
+  .chatov .m b{color:#9db4ff;font-weight:650}
+  .chatov .m.g b{color:#ffb3c1}
+  .alertov{position:absolute;right:44px;top:74px;display:flex;align-items:center;gap:6px;padding:5px 8px;z-index:6;
+           border-radius:8px;background:rgba(10,14,24,.86);border:1px solid rgba(255,192,77,.45);
+           font-size:10px;color:#ffe3b0;box-shadow:0 10px 24px -14px #000}
+  .sizebadge2{position:absolute;right:44px;bottom:calc(31% + 110px);z-index:7;font:9px var(--mono);color:#dfe8ff;
+              background:rgba(10,14,24,.92);border:1px solid rgba(95,139,255,.5);border-radius:3px;padding:2px 5px}
+
+  /* properties */
+  .tabs2{display:flex;gap:2px;border-bottom:1px solid var(--line);padding:0 6px}
+  .tabs2 span{padding:5px 8px;font-size:10.5px;color:#7f8ea8;border-bottom:2px solid transparent}
+  .tabs2 span.on{color:#eaf0ff;border-bottom-color:var(--accent)}
+  .fld2{display:grid;grid-template-columns:66px minmax(0,1fr);align-items:center;gap:7px;font-size:10px;color:#8b96a9;min-height:26px}
+  .fld2 .f{height:26px;border-radius:6px;background:#05070d;border:1px solid #1d2536;display:flex;align-items:center;
+           padding:0 7px;font:10.5px var(--mono);color:#eef2fa}
+  .fld2 .f .u{margin-left:auto;font:9px var(--mono);color:#4c5566}
+  .fld2 .f.sel{border-color:rgba(95,139,255,.55);box-shadow:0 0 0 2px rgba(95,139,255,.18)}
+
+  /* mixer at fidelity */
+  .mixer{height:140px;grid-template-columns:1fr 1fr 236px;gap:14px;padding:10px 12px;background:linear-gradient(180deg,#080b13,#05070d)}
+  .ch{display:grid;grid-template-columns:16px 74px 1fr 46px 22px;align-items:center;gap:8px;font-size:10px;color:#9aa6bd;height:30px}
+  .ch .ic{width:14px;height:14px;color:#7f8ea8}
+  .ch .m{position:relative;height:7px;border-radius:999px;background:#05070d;border:1px solid #10151f;overflow:hidden}
+  .ch .m .sc{position:absolute;inset:0;opacity:.2;background:linear-gradient(90deg,var(--good) 0 58%,var(--warn) 66% 82%,var(--live) 90%)}
+  .ch .m .li{position:absolute;inset:0;background:linear-gradient(90deg,var(--good) 0 58%,var(--warn) 66% 82%,var(--live) 90%)}
+  .ch .m .pk{position:absolute;top:-2px;bottom:-2px;width:2px;background:#eef3ff;opacity:.9}
+  .ch .db{font:9.5px var(--mono);color:#c9d3e4;text-align:right}
+  .out{display:grid;gap:6px;align-content:center}
+  .outrow{display:flex;align-items:center;gap:6px;font:9.5px var(--mono);color:#8b96a9}
+  .tally2{width:34px;height:30px;border-radius:8px;display:grid;place-items:center;position:relative;
+          background:linear-gradient(180deg,#141a27,#0d111b);border:1px solid #232b3d;color:#6f7a90;
+          box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+  .tally2 .i{width:13px;height:13px}
+  .tally2::after{content:"";position:absolute;left:6px;right:6px;bottom:4px;height:2px;border-radius:1px;background:#1b2231}
+  .tally2.rec.on{color:#fff;border-color:transparent;
+                 background:linear-gradient(180deg,#ff6b81,#e0344f);box-shadow:0 0 16px -3px rgba(255,77,109,.9)}
+  .tally2.rec.on::after{background:rgba(0,0,0,.3)}
+  /* ---------- TikTok LIVE platform overlay ---------- */
+  .plat{position:absolute;inset:0;z-index:4;pointer-events:none}
+  .plat .z{position:absolute;border:1px dashed rgba(255,192,77,.34);background:rgba(255,192,77,.04);border-radius:3px}
+  .plat .z b{position:absolute;font:9px var(--mono);font-weight:400;letter-spacing:.04em;color:#d9b26a;white-space:nowrap}
+  .plat .ztop{left:0;right:0;top:0;height:11.5%}
+  .plat .ztop b{right:5px;bottom:3px}
+  .plat .zbot{left:0;right:0;bottom:0;height:21.9%}
+  .plat .zbot b{left:5px;top:3px}
+  .plat .zrail{right:0;top:31%;width:11%;height:41%}
+  .plat .zrail b{left:50%;bottom:3px;transform:translateX(-50%);font-size:9px;letter-spacing:.06em}
+  .plat .zcmt{left:0;bottom:23.5%;width:63%;height:19.5%;border-color:rgba(154,166,189,.2);background:rgba(154,166,189,.035)}
+  .plat .zcmt b{left:5px;top:3px;color:#7f8ea8}
+  /* what the platform draws there, at 28 % so it can never be mistaken for content */
+  .plat .mock{position:absolute;opacity:.28}
+  .plat .mhost{left:8px;right:8px;top:9px;display:flex;align-items:center;gap:6px}
+  .plat .mhost i{width:17px;height:17px;border-radius:999px;background:#cfd8e6;flex:none}
+  .plat .mhost u{display:block;height:5px;border-radius:2px;background:#cfd8e6;text-decoration:none}
+  .plat .mhost u.a{width:46px}
+  .plat .mhost u.b{width:26px;opacity:.65}
+  .plat .mhost .pill{margin-left:auto;width:34px;height:13px;border-radius:999px;background:#cfd8e6}
+  .plat .mrail{right:7px;top:34%;display:grid;gap:13px;justify-items:center}
+  .plat .mrail i{width:19px;height:19px;border-radius:999px;background:#cfd8e6}
+  .plat .mgift{left:8px;right:8px;bottom:10px;display:flex;gap:6px;align-items:center}
+  .plat .mgift i{width:34px;height:15px;border-radius:999px;background:#cfd8e6;flex:none}
+  .plat .mcmt{left:8px;bottom:26%;display:grid;gap:5px}
+  .plat .mcmt u{display:block;height:5px;border-radius:2px;background:#cfd8e6;text-decoration:none}
+  .plat .mcmt u.a{width:96px}
+  .plat .mcmt u.b{width:74px;opacity:.7}
+  .plat .mcmt u.c{width:86px;opacity:.55}
   /* context menu, OBS set */
   .menu{width:286px;border:1px solid #232c3e;border-radius:8px;background:#0c0f18;padding:4px;
         box-shadow:0 24px 50px -28px #000}
@@ -234,127 +366,31 @@
   </p>
   <div class="tok">one collection · per-canvas placement and visibility · shared capture and audio · move and scale on both canvases, always</div>
 
-  <!-- ================= 1 · THE WINDOW IN VERTICAL MODE ================= -->
+  <!-- ================= 1 · THE LAYOUT ================= -->
   <section class="sec">
-    <div class="sh"><span class="num">1</span><h2>Vertical, as you would work in it</h2><span class="file">Main.qml · Toolbar · ScenesPanel · SourcesPanel · PreviewPanel · PropertiesPanel</span></div>
-    <p class="stag">The switch sits in the app bar. Everything below it — lists, canvas, properties — is scoped to the canvas you picked.</p>
+    <div class="sh"><span class="num">1</span><h2>The layout lives on its own page</h2><span class="file">ui-vertical-studio.html</span></div>
+    <p class="stag">The window is the approved studio layout from <code>ui-studio-v4.html</code>, switched to vertical — not a new frame. This page covers the behaviour the switch adds.</p>
 
-    <div class="win">
-      <div class="bar">
-        <span class="mark">F</span><span class="name">Ferrous Studio</span>
-        <span class="chip ghost">TikTok · Gameplay</span>
-        <span class="sp"></span>
-
-        <div class="switch" title="Which canvas the editors edit">
-          <span><i class="g"></i>Horizontal</span>
-          <span class="on"><i class="g v"></i>Vertical</span>
-        </div>
-        <span class="kbd">Ctrl+Alt+V</span>
-
-        <span class="sp"></span>
-        <span class="chip ghost">View</span><span class="chip ghost">Layout</span>
-        <span class="chip good"><span class="dot good" style="width:5px;height:5px"></span>Ready</span>
-        <span class="chip live">● REC</span>
-        <span class="btn pri">Stream</span>
+    <div class="duo">
+      <div class="frame" style="justify-items:stretch;align-content:start">
+        <span class="cap">WHAT CHANGES IN THE LAYOUT</span>
+        <div class="rl"><span class="k">app bar</span><span class="v">Scene chip, then the <code>Horizontal | Vertical</code> switch, then the command field. The switch is the only new control.</span></div>
+        <div class="rl"><span class="k">preview</span><span class="v">9:16 becomes the program screen; the 16:9 output becomes the small idle thumbnail. The safe-area chip is on.</span></div>
+        <div class="rl"><span class="k">scenes</span><span class="v">The same tiles, with a <code>V</code> or <code>BOTH</code> tag. No new dock.</span></div>
+        <div class="rl"><span class="k">properties</span><span class="v"><b>No dock.</b> Properties is a dialog from the source menu or a double-click, like OBS. The freed column is preview.</span></div>
       </div>
-
-      <div class="body">
-        <!-- scenes -->
-        <div class="dock">
-          <div class="dh"><span class="ttl">Scenes</span><span class="chip acc" style="padding:1px 5px">V</span><span class="sp"></span><span class="chip ghost">+</span></div>
-          <div class="db">
-            <div class="row on"><span class="g">⋮⋮</span><span>Gameplay</span><span class="tag v">V</span></div>
-            <div class="row"><span class="g">⋮⋮</span><span>Just chatting</span><span class="tag v">V</span></div>
-            <div class="row"><span class="g">⋮⋮</span><span>Starting soon</span><span class="tag b">BOTH</span></div>
-            <div class="row"><span class="g">⋮⋮</span><span>Full screen game</span><span class="tag">H</span></div>
-            <div class="row dim"><span class="g">⋮⋮</span><span>BRB</span><span class="tag v">V</span></div>
-          </div>
-          <div class="foot">2 scenes hidden here · Horizontal only</div>
-        </div>
-
-        <!-- sources -->
-        <div class="dock">
-          <div class="dh"><span class="ttl">Sources</span><span class="sp"></span><span class="chip">6</span></div>
-          <div class="db">
-            <div class="row on"><span class="g">⋮⋮</span><span>Camera</span><span class="tag v">V</span></div>
-            <div class="row"><span class="g">⋮⋮</span><span>Gameplay</span><span class="tag b">BOTH</span></div>
-            <div class="row"><span class="g">⋮⋮</span><span>Chat</span><span class="tag v">V</span></div>
-            <div class="row"><span class="g">⋮⋮</span><span>Alerts</span><span class="tag b">BOTH</span></div>
-            <div class="row"><span class="g">⋮⋮</span><span>Microphone</span><span class="tag b">BOTH</span></div>
-            <div class="row dim"><span class="g">⋮⋮</span><span>Full-bleed game</span><span class="tag">H</span></div>
-          </div>
-          <div class="foot">1 hidden here · add source</div>
-        </div>
-
-        <!-- vertical program -->
-        <div class="stagecol">
-          <div class="canvas">
-            <div class="art"></div>
-            <div class="thirds"></div>
-            <div class="band" style="top:0;height:11.5%">220 px</div>
-            <div class="band btm" style="bottom:0;height:21.9%">420 px</div>
-
-            <div class="hud">
-              <span class="chip live" style="padding:1px 5px">● LIVE</span>
-              <span class="chip" style="padding:1px 5px">1080 × 1920</span>
-            </div>
-
-            <div class="pl" style="left:4%;right:4%;top:14%;height:42%"><span class="lab">Gameplay</span>fit · fill</div>
-            <div class="pl quiet" style="left:4%;top:60%;width:44%;height:24%"><span class="lab">Chat</span>40 %</div>
-            <div class="pl sel" style="right:4%;top:60%;width:44%;height:24%">
-              <span class="h tl"></span><span class="h tr"></span><span class="h tc"></span>
-              <span class="h bl"></span><span class="h br"></span><span class="h bc"></span>
-              <span class="h ml"></span><span class="h mr"></span>
-              <span class="lab">Camera</span>pip · fill
-            </div>
-            <div class="sizebadge" style="right:4%;top:calc(60% - 20px)">Camera · x 512 y 1152 · 476 × 461</div>
-          </div>
-        </div>
-
-        <!-- properties -->
-        <div class="dock">
-          <div class="dh"><span class="ttl">Properties</span><span class="sp"></span><span class="kicker">Camera</span></div>
-          <div class="prop">
-            <div style="display:flex;gap:4px;align-items:center">
-              <span class="chip acc">Shown on</span>
-              <div class="seg3" style="flex:1">
-                <span>Both</span><span>H</span><span class="on">V</span>
-              </div>
-            </div>
-            <div class="fld"><span>X</span><div class="f">512<span class="u">px</span></div></div>
-            <div class="fld"><span>Y</span><div class="f">1152<span class="u">px</span></div></div>
-            <div class="fld"><span>Width</span><div class="f">476<span class="u">px</span></div></div>
-            <div class="fld"><span>Height</span><div class="f">461<span class="u">px</span></div></div>
-            <div class="fld"><span>Fit</span><div class="f">Fill<span class="u">centre</span></div></div>
-            <div class="hint">Drag on the canvas, or type here. Values are this canvas only — switching to Horizontal shows its own numbers.</div>
-          </div>
-          <div class="foot" style="justify-content:space-between"><span>2 changes staged</span><span class="chip acc" style="padding:1px 5px">Apply</span></div>
-        </div>
+      <div class="frame" style="justify-items:stretch;align-content:start">
+        <span class="cap">WHY A DIALOG BEATS THE DOCK</span>
+        <p class="rnote">
+          A Properties dock is only ever about one selected source, so it costs a column on every screen to serve a
+          sometimes action. OBS made it a dialog for the same reason. The staged-diff pattern survives: fields change
+          in the dialog, OK applies, Cancel leaves the source untouched.
+        </p>
+        <p class="rnote" style="margin-top:6px">
+          Transform is not in the dialog: it opens <b>Edit Transform</b>, which is where the numbers belong (§4).
+          Filters keep their dock — they are a list you work through, not one source's form.
+        </p>
       </div>
-
-      <div class="mixer">
-        <div style="display:grid;gap:6px">
-          <div class="ch"><span class="nm">Desktop</span><div class="m"><span class="sc"></span><span class="li" style="clip-path:inset(0 58% 0 0)"></span></div><span class="db">−14.2</span><span class="key">M</span></div>
-          <div class="ch"><span class="nm">Mic / Aux</span><div class="m"><span class="sc"></span><span class="li" style="clip-path:inset(0 44% 0 0)"></span></div><span class="db">−6.0</span><span class="key">M</span></div>
-          <div class="ch"><span class="nm">Soundboard</span><div class="m"><span class="sc"></span><span class="li" style="clip-path:inset(0 88% 0 0)"></span></div><span class="db">−∞</span><span class="key">M</span></div>
-        </div>
-        <div style="display:grid;gap:6px">
-          <div class="ch"><span class="nm">Camera</span><div class="m"><span class="sc"></span><span class="li" style="display:none"></span></div><span class="db">−∞</span><span class="key">M</span></div>
-          <div class="ch"><span class="nm">Chat</span><div class="m"><span class="sc"></span><span class="li" style="display:none"></span></div><span class="db">−∞</span><span class="key">M</span></div>
-          <div class="ch"><span class="nm">Master</span><div class="m"><span class="sc"></span><span class="li" style="clip-path:inset(0 34% 0 0)"></span></div><span class="db">−3.4</span><span class="key" style="color:#fff;background:linear-gradient(180deg,#ff6b81,#e0344f);border-color:transparent">M</span></div>
-        </div>
-        <div style="display:grid;gap:6px;align-content:center">
-          <span class="chip good" style="justify-self:start"><span class="dot live" style="width:5px;height:5px"></span>vertical · 1080 × 1920</span>
-          <span class="chip ghost" style="justify-self:start">horizontal · idle</span>
-          <span class="hint">Audio is one mixer for both canvases. The vertical encoder is its own session.</span>
-        </div>
-      </div>
-    </div>
-
-    <div class="notes">
-      <div><b>The switch is a view, not a mode</b>Both canvases render regardless. Switching changes the scene list, the source list, the canvas and the properties panel — never what is being encoded.</div>
-      <div><b>Tags say where a thing lives</b>A source can be <i>both</i>, <i>H only</i> or <i>V only</i>; the list you are looking at hides the ones that do not belong, with a count so nothing feels lost.</div>
-      <div><b>One capture, two placements</b>Gameplay is captured once and has a rectangle on each canvas. That is why the vertical canvas costs no second capture and why the GPU budget stays honest.</div>
     </div>
   </section>
 
@@ -445,8 +481,12 @@
             <div class="canvas" style="width:232px">
               <div class="art"></div>
               <div class="thirds"></div>
-              <div class="band" style="top:0;height:11.5%">220</div>
-              <div class="band btm" style="bottom:0;height:21.9%">420</div>
+              <div class="plat">
+                <div class="z ztop"><b>220</b></div>
+                <div class="z zbot"><b>420</b><span class="mock mgift"><i style="width:22px;height:11px"></i><i style="width:22px;height:11px"></i><i style="width:22px;height:11px"></i></span></div>
+                <div class="z zrail"><span class="mock mrail"><i style="width:14px;height:14px"></i><i style="width:14px;height:14px"></i><i style="width:14px;height:14px"></i></span></div>
+                <div class="z zcmt"><b>comments</b></div>
+              </div>
               <div class="pl" style="left:4%;right:4%;top:14%;height:42%"><span class="lab">Gameplay</span></div>
               <div class="pl quiet" style="left:4%;top:60%;width:44%;height:24%"><span class="lab">Chat</span></div>
               <div class="pl sel" style="right:4%;top:56%;width:44%;height:24%;opacity:.6;border-style:dashed">
@@ -629,8 +669,8 @@
           <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h6"/></svg><span>Scale filtering</span><span class="ar">▸</span></div>
           <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><circle cx="8" cy="12" r="4"/><circle cx="16" cy="12" r="4"/></svg><span>Blending mode</span><span class="ar">▸</span></div>
           <div class="msep"></div>
-          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><path d="M9 7v10M15 7v10"/></svg><span>Filters…</span><span class="k"></span></div>
-          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 7h16v10H4z"/><path d="M9 12h6"/></svg><span>Properties</span><span class="k"></span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><path d="M9 7v10M15 7v10"/></svg><span>Filters…</span><span class="k">dock</span></div>
+          <div class="mit"><svg class="i sm" viewBox="0 0 24 24"><path d="M4 7h16v10H4z"/><path d="M9 12h6"/></svg><span>Properties…</span><span class="k"></span></div>
           <div class="msep"></div>
           <div class="mit dim"><span></span><span>Copy filters</span><span class="k"></span></div>
           <div class="mit dim"><span></span><span>Paste filters</span><span class="k">none</span></div>

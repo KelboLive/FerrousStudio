@@ -18,6 +18,7 @@ anything shown is paintable by the shell today.
 | `ui-recovery.html` | Diagnostics, OBS import (tree, conflicts, report), scene transitions with the stinger editor |
 | `ui-source-editor.html` | The per-kind source editor and the generated OBS property form |
 | `ui-chrome.html` | Command palette, dialog frame, status bar, toasts, and the 52-icon set |
+| `ui-vertical-studio.html` | The approved studio layout switched to vertical: H\|V switch, 9:16 program, tagged scenes and sources, TikTok LIVE zones, Properties as a dialog |
 | `ui-vertical-workspace.html` | **Proposal**: vertical-first workspace - canvas switch, per-canvas scenes and sources, free manipulation, the OBS transform set, the right-click menu, hiding the preview |
 | `ui-mixer-obs.html` | Mixer as rows in a bottom dock — the approved form |
 | `ui-mixer-vertical.html` | Mixer as channel strips, for a rack or a wide bottom dock |
