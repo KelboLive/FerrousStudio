@@ -34,6 +34,10 @@ GPL-3.0-or-later. Qt is LGPLv3, KDDockWidgets GPL-2.0/3.0, wry MIT/Apache.
 - Capture: `crates/ferrous-capture` (DXGI/WGC held rings, MF media, browser).
 - Encode/output: `ferrous-nvenc` (pools, session sharing), `ferrous-output` (FFmpeg, keyframes).
 - Link/audio/plugins: `ferrous-link`, `ferrous-audio`, `ferrous-obs`, `tools/obs-host`.
+- Multiview/projectors: `ferrous-multiview` (the logic: config, geometry, grid, validation — a plain
+  rlib, link it from Rust) and `ferrous-multiview-ffi` (only the C exports over it; the Qt shell loads
+  that DLL). Do not make the engine depend on the `-ffi` crate: a cdylib in the engine's dependency
+  graph makes `ferrous_ffi.dll` re-export that crate's `#[no_mangle]` symbols.
 - FFI: `crates/ferrous-ffi` + `include/ferrous.h` (cbindgen).
 - UI: `app/` (egui, shipping) and `ui-qt/` (Qt, in progress).
 - Docs: `docs/`. Do not rewrite the briefs; update task logs with evidence.

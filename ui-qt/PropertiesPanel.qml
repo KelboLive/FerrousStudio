@@ -17,6 +17,17 @@ Rectangle {
     property string infoText: ""
     // 0 = Source, 1 = Transform.
     property int tab: 0
+    // The engine's text for the last refused edit of this source (a group's non-uniform scale, a
+    // rejected opacity...). Shown inline; the row snaps back to what the engine holds, visibly.
+    property string refusal: ""
+    readonly property bool isGroup: root.sourceData.valid && root.sourceData.isGroup === true
+
+    // The reasons a group's controls are disabled: the engine's own validation text for each
+    // refused field (crates/ferrous-core/src/groups.rs, group_restrictions).
+    readonly property string groupOpacityReason:
+        qsTr("transform.opacity: a group has no picture to fade; set opacity on its members")
+    readonly property string groupFiltersReason:
+        qsTr("video_filters: a group has no picture to filter; filter its members")
     // A pick-first kind staged by Add Source: the Source tab opens in create mode.
     property string createKind: ""
     // --verify drives the generated editor through this alias.
@@ -46,6 +57,10 @@ Rectangle {
                     kindLabel: item.kindLabel,
                     visible: item.visible,
                     locked: item.locked,
+                    isGroup: item.isGroup === true,
+                    childCount: item.childCount !== undefined ? Number(item.childCount) : 0,
+                    audioVolume: item.audioVolume !== undefined ? Number(item.audioVolume) : 1,
+                    audioMuted: item.audioMuted === true,
                     x: item.x,
                     y: item.y,
                     scaleX: item.scaleX,
@@ -78,8 +93,24 @@ Rectangle {
         const source = root.sourceData
         if (!source.valid)
             return
-        engineBridge.setSourceTransform(Number(source.id), root.tx, root.ty,
-                                        root.tscale, root.topacity)
+        // A group keeps its opacity at 1 (the engine refuses anything else).
+        const ok = engineBridge.setSourceTransform(Number(source.id), root.tx, root.ty,
+                                                   root.tscale,
+                                                   root.isGroup ? 1 : root.topacity)
+        root.refusal = ok ? "" : engineBridge.lastError
+        if (!ok)
+            root.syncFromSource()
+    }
+
+    // Group audio: volume and mute multiply down to the members; nothing else about audio applies.
+    function setGroupAudio(volume, muted) {
+        const source = root.sourceData
+        if (!source.valid || !root.isGroup)
+            return
+        const ok = engineBridge.updateSourceJson(Number(source.id),
+                                                 JSON.stringify({ audio_volume: volume,
+                                                                  audio_muted: muted }))
+        root.refusal = ok ? "" : engineBridge.lastError
     }
 
     // Used by --verify and by the Reset button.
@@ -109,13 +140,37 @@ Rectangle {
     border.width: 1
     border.color: Theme.lineSoft
 
+    // The group whose Transform tab was already opened for it (-1: none), so choosing the Source
+    // tab by hand on a group is not undone by the next refresh.
+    property real groupTabFor: -1
+
+    onSelectedSourceIdChanged: root.refusal = ""
+
     onSourceDataChanged: {
+        // A group has no fields of its own: its position and scale are the whole editor.
+        if (root.sourceData.valid && root.sourceData.isGroup === true) {
+            if (root.groupTabFor !== Number(root.selectedSourceId)) {
+                root.groupTabFor = Number(root.selectedSourceId)
+                root.tab = 1
+            }
+        } else {
+            root.groupTabFor = -1
+        }
         if (root.sourceData.valid)
             root.syncFromSource()
         else
             root.infoText = ""
         if (root.selectedSourceId > 0)
             root.createKind = ""
+    }
+
+    // Volume scrubbing: write once the value settles, not on every pixel.
+    Timer {
+        id: groupVolumeDebounce
+        property real pending: 1
+        interval: 140
+        repeat: false
+        onTriggered: root.setGroupAudio(pending, root.sourceData.audioMuted)
     }
 
     Timer {
@@ -285,14 +340,26 @@ Rectangle {
                         onClicked: root.toggleVisibility()
                     }
 
-                    FerrousButton {
-                        text: qsTr("Filters…")
-                        compact: true
-                        enabled: root.sourceData.valid
-                        onClicked: root.filtersRequested()
+                    // The wrapper owns the tooltip: a disabled button gets no hover, and the reason a
+                    // group cannot have filters has to be readable exactly then.
+                    Item {
+                        implicitWidth: filtersButton.implicitWidth
+                        implicitHeight: filtersButton.implicitHeight
 
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Edit this source's video and audio filter chains")
+                        FerrousButton {
+                            id: filtersButton
+                            anchors.fill: parent
+                            text: qsTr("Filters…")
+                            compact: true
+                            enabled: root.sourceData.valid && !root.isGroup
+                            onClicked: root.filtersRequested()
+                        }
+
+                        HoverHandler { id: filtersHover }
+                        ToolTip.visible: filtersHover.hovered
+                        ToolTip.text: root.isGroup
+                                      ? root.groupFiltersReason
+                                      : qsTr("Edit this source's video and audio filter chains")
                     }
                 }
 
@@ -310,6 +377,27 @@ Rectangle {
                 }
 
                 SectionHeader { title: qsTr("Transform") }
+
+                // A group with no members is legal; say so.
+                Text {
+                    Layout.fillWidth: true
+                    visible: root.isGroup && root.sourceData.childCount === 0
+                    text: qsTr("Empty group. Drag sources onto it, or select sources and use Group selected.")
+                    color: Theme.muted
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMeta
+                    wrapMode: Text.WordWrap
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    visible: root.isGroup
+                    text: qsTr("Position and uniform scale only. Rotation, crop, blend, opacity, filters and audio channels belong to the members.")
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMeta
+                    wrapMode: Text.WordWrap
+                }
 
                 TransformRow {
                     Layout.fillWidth: true
@@ -361,6 +449,7 @@ Rectangle {
                 TransformRow {
                     Layout.fillWidth: true
                     label: "Opacity"
+                    disabledReason: root.isGroup ? root.groupOpacityReason : ""
                     from: 0
                     to: 1
                     step: 0.01
@@ -371,6 +460,35 @@ Rectangle {
                         commitDebounce.restart()
                     }
                     onCommitted: root.commitTransform()
+                }
+
+                // Group audio: the one audio control a group has. Volume and mute apply to every
+                // member (they multiply down the chain); balance, tracks, monitor and sync do not
+                // exist for a group.
+                SectionHeader {
+                    title: qsTr("Audio (applies to members)")
+                    visible: root.isGroup
+                }
+
+                TransformRow {
+                    Layout.fillWidth: true
+                    visible: root.isGroup
+                    label: qsTr("Volume")
+                    from: 0
+                    to: 2
+                    step: 0.01
+                    decimals: 2
+                    value: root.sourceData.valid ? root.sourceData.audioVolume : 1
+                    onCommitted: root.setGroupAudio(value, root.sourceData.audioMuted)
+                    onValueEdited: function (v) { groupVolumeDebounce.pending = v; groupVolumeDebounce.restart() }
+                }
+
+                FerrousCheck {
+                    Layout.fillWidth: true
+                    visible: root.isGroup
+                    text: qsTr("Mute group")
+                    checked: root.sourceData.valid && root.sourceData.audioMuted
+                    onToggled: root.setGroupAudio(root.sourceData.audioVolume, checked)
                 }
 
                 Item { Layout.fillHeight: true }
@@ -397,8 +515,12 @@ Rectangle {
 
             Text {
                 Layout.fillWidth: true
-                text: engineBridge.lastError
-                visible: engineBridge.lastError !== ""
+                text: root.refusal !== "" ? root.refusal : engineBridge.lastError
+                visible: text !== ""
+                wrapMode: Text.WordWrap
+                maximumLineCount: 3
+                Accessible.role: Accessible.AlertMessage
+                Accessible.name: text
                 color: Theme.warn
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta

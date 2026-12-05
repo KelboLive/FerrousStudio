@@ -16,6 +16,12 @@ Item {
     property string kindName: ""
     property var kindData: ({})
     property var fields: []
+    // A kind the engine composes itself (group): no fields because its transform is the Transform
+    // tab and its members are the Sources tree, not because this build cannot edit it. The
+    // catalog says so (`engine_owned` + `note`), so the editor shows that instead of the
+    // "newer build" warning and the raw config.
+    readonly property bool engineOwnedEmpty: root.kindName !== "" && root.fields.length === 0
+                                              && root.kindData.engine_owned === true
     property var needsPick: []
     property var draftValues: ({})
     property string draftText: ""
@@ -429,10 +435,47 @@ Item {
             }
         }
 
+        // An engine-owned kind with no fields: say what it is and where its controls are.
+        ColumnLayout {
+            Layout.fillWidth: true
+            visible: root.engineOwnedEmpty
+            spacing: Theme.space2
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("No fields: this source has no settings of its own.")
+                color: Theme.text
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontBody
+                wrapMode: Text.WordWrap
+            }
+
+            Text {
+                Layout.fillWidth: true
+                visible: text !== ""
+                text: root.kindData.note !== undefined ? String(root.kindData.note) : ""
+                color: Theme.muted
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
+                wrapMode: Text.WordWrap
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("Position and scale are on the Transform tab; members are in the Sources list.")
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
+                wrapMode: Text.WordWrap
+            }
+
+            Item { Layout.fillHeight: true }
+        }
+
         // Unknown kind: a collection from a newer build. Show the raw config; never rewrite it.
         Text {
             Layout.fillWidth: true
-            visible: root.kindName !== "" && root.fields.length === 0
+            visible: root.kindName !== "" && root.fields.length === 0 && !root.engineOwnedEmpty
             text: "This build cannot edit " + root.kindName + "; its stored config is shown as-is."
             color: Theme.warn
             font.family: Theme.uiFont
@@ -507,7 +550,7 @@ Item {
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMono
             fill: Theme.panelFill
-            visible: root.kindName !== "" && root.fields.length === 0
+            visible: root.kindName !== "" && root.fields.length === 0 && !root.engineOwnedEmpty
             readOnly: true
             text: root.draftText
             color: Theme.muted
@@ -526,7 +569,7 @@ Item {
 
         RowLayout {
             Layout.fillWidth: true
-            visible: root.kindName !== ""
+            visible: root.kindName !== "" && !root.engineOwnedEmpty
             spacing: Theme.space3
 
             FerrousButton {

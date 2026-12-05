@@ -36,6 +36,20 @@ Rectangle {
         return index < 0 ? 0 : index
     }
 
+    // The bridge is the source of truth for the mapping mode. `currentIndex` cannot be a binding:
+    // a user selection assigns it internally, which silently breaks the binding, and the combo then
+    // stops following the bridge. The verify case caught exactly that (it showed the old mode).
+    function syncModeBox() {
+        const index = root.modeIndex()
+        if (modeBox.currentIndex !== index)
+            modeBox.currentIndex = index
+    }
+
+    Connections {
+        target: verticalBridge
+        function onCanvasChanged() { root.syncModeBox() }
+    }
+
     // A floating KDDW window has no shared glass backdrop, so Studio Glass uses
     // the solid panel colour here (same rule as MultiviewPanel).
     color: Theme.glassy ? Theme.panel : Theme.panelFill
@@ -429,9 +443,12 @@ Rectangle {
                             Layout.preferredWidth: 96
                             compact: true
                             model: ["fit", "fill", "stretch", "centre"]
-                            currentIndex: root.modeIndex()
                             enabled: verticalBridge.available
-                            onActivated: function (index) { verticalBridge.setMode(currentText) }
+                            Component.onCompleted: root.syncModeBox()
+                            onActivated: function (index) {
+                                verticalBridge.setMode(model[index])
+                                root.syncModeBox()
+                            }
 
                             ToolTip.visible: hovered && !verifyMode
                             ToolTip.text: "Mapping used for sources without a placement yet"

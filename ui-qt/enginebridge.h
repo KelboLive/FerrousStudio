@@ -90,6 +90,13 @@ class EngineBridge final : public QObject
     // (bottom-most first) with id/name/kind/visible/locked and the transform.
     Q_PROPERTY(QVariantList scenes READ scenes NOTIFY collectionChanged)
     Q_PROPERTY(QVariantList sources READ sources NOTIFY collectionChanged)
+    // The Sources tree: `sources` re-ordered so a group is followed by its members (indented by
+    // `depth`), minus the members of a collapsed group. Every row is the same map as in `sources`
+    // (its `index` is still the engine list position, the argument moveSource takes). Selection and
+    // keyboard navigation run on this list, so they can never land on a hidden row.
+    Q_PROPERTY(QVariantList sourceRows READ sourceRows NOTIFY collectionChanged)
+    // Id of the group the last groupSources() call created (0 before any).
+    Q_PROPERTY(qulonglong lastGroupId READ lastGroupId NOTIFY collectionChanged)
     Q_PROPERTY(int activeScene READ activeScene NOTIFY collectionChanged)
     Q_PROPERTY(QString activeSceneName READ activeSceneName NOTIFY collectionChanged)
     Q_PROPERTY(QString collectionJson READ collectionJson NOTIFY collectionChanged)
@@ -163,6 +170,8 @@ public:
 
     QVariantList scenes() const { return m_scenes; }
     QVariantList sources() const { return m_sources; }
+    QVariantList sourceRows() const { return m_sourceRows; }
+    qulonglong lastGroupId() const { return m_lastGroupId; }
     int activeScene() const { return m_activeScene; }
     QString activeSceneName() const { return m_activeSceneName; }
     QString collectionJson() const { return m_collectionJsonText; }
@@ -218,6 +227,22 @@ public:
     Q_INVOKABLE bool renameSource(qulonglong id, const QString &name);
     Q_INVOKABLE bool moveSource(qulonglong id, int index);
     Q_INVOKABLE bool setSourceVisible(qulonglong id, bool visible);
+    // Scene groups. `setSourceParent` is ferrous_source_set_parent: `parentId` 0 = top level,
+    // `keepVisual` rewrites the placement so the picture does not move (what a drag wants). A
+    // refusal (cycle, depth, not a group, other scene) returns false with the engine's text in
+    // `lastError`. `setSourceCollapsed` persists the row's chevron through the item patch.
+    Q_INVOKABLE bool setSourceParent(qulonglong id, qulonglong parentId, bool keepVisual = true);
+    Q_INVOKABLE bool setSourceCollapsed(qulonglong id, bool collapsed);
+    // An empty group at (x, y) in the active scene (uniform scale 1).
+    Q_INVOKABLE bool addGroup(double x, double y, const QString &name = QString());
+    // Group-selected: one new group at the members' bounding-box origin, then set_parent(member,
+    // group, keep_visual) per id, as ONE queued mutation (a retry resumes, never adds twice).
+    // `lastGroupId` is the new group afterwards.
+    Q_INVOKABLE bool groupSources(const QVariantList &ids, const QString &name = QString());
+    // Ungroup: set_parent(child, 0, keep_visual) for each direct child, then remove the group.
+    Q_INVOKABLE bool ungroupSource(qulonglong groupId);
+    // The programme canvas in pixels ("width"/"height") from the engine's video settings.
+    Q_INVOKABLE QVariantMap canvasSize();
     Q_INVOKABLE bool setSourceTransform(qulonglong id, double x, double y, double scale,
                                         double opacity);
     Q_INVOKABLE bool updateSourceJson(qulonglong id, const QString &itemJson);
@@ -531,6 +556,7 @@ private:
     using SourceRemoveFn = qint32 (*)(FerrousEngine *, quint64);
     using SourceMoveFn = qint32 (*)(FerrousEngine *, quint64, quint32, quint32);
     using SourceSetVisibleFn = qint32 (*)(FerrousEngine *, quint64, quint8);
+    using SourceSetParentFn = qint32 (*)(FerrousEngine *, quint64, quint64, quint8);
     using SourceInfoFn = qint32 (*)(FerrousEngine *, quint64, quint32 *, quint32 *, char **);
     using PreviewSharedSupportedFn = qint32 (*)(FerrousEngine *);
     using PreviewSharedEnableFn = qint32 (*)(FerrousEngine *,
@@ -632,6 +658,7 @@ private:
     bool enqueueMutation(const QString &label, const std::function<qint32()> &operation);
     void processMutations();
     void scheduleCollectionRefresh();
+    static QVariantList buildSourceTree(QVariantList &flat);
     void recordMutationError(const QString &label, qint32 code);
     QString kindLabelFromCatalog(const QString &kind);
     QVariantMap catalogEntry(const QString &kind) const;
@@ -664,6 +691,7 @@ private:
     SourceRemoveFn m_sourceRemove = nullptr;
     SourceMoveFn m_sourceMove = nullptr;
     SourceSetVisibleFn m_sourceSetVisible = nullptr;
+    SourceSetParentFn m_sourceSetParent = nullptr;
     SourceInfoFn m_sourceInfoFn = nullptr;
     SourceKindsJsonFn m_sourceKindsFn = nullptr;
     CaptureListJsonFn m_monitorsFn = nullptr;
@@ -771,6 +799,8 @@ private:
 
     QVariantList m_scenes;
     QVariantList m_sources;
+    QVariantList m_sourceRows;
+    qulonglong m_lastGroupId = 0;
     int m_activeScene = 0;
     QString m_activeSceneName;
     QString m_collectionJsonText;

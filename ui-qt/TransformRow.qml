@@ -15,11 +15,20 @@ Item {
     property real value: 0
     property int decimals: 0
     property string suffix: ""
+    // Non-empty = the row cannot be edited, and this is why (the engine's own validation text).
+    // The row stays visible and is dimmed with the reason as its tooltip instead of disappearing.
+    property string disabledReason: ""
 
     signal valueEdited(real value)
     signal committed()
 
     implicitHeight: Theme.rowFormSlider
+
+    // On the row itself, not on the dimmed content, so the tooltip still shows when disabled.
+    HoverHandler { id: rowHover }
+    ToolTip.visible: rowHover.hovered && root.disabledReason !== ""
+    ToolTip.text: root.disabledReason
+    Accessible.description: root.disabledReason !== "" ? root.disabledReason : ""
 
     // The Slider's own `value: root.value` binding is broken by user input, so
     // mirror external updates (panel sync after a collection refresh) here.
@@ -35,6 +44,8 @@ Item {
     ColumnLayout {
         anchors.fill: parent
         spacing: Theme.space2
+        enabled: root.disabledReason === ""
+        opacity: enabled ? 1 : Theme.disabledOpacity
 
         RowLayout {
             Layout.fillWidth: true

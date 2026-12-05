@@ -2,15 +2,28 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Engine-backed Sources dock for the active scene. The model is
-// EngineBridge.sources (id/name/kind/visible/locked/transform from
-// ferrous_engine_collection_json()). Every interaction maps to a source FFI
-// call: addSourceJson, rename/update, set_visible, move and remove.
+// Engine-backed Sources dock for the active scene. The list model is EngineBridge.sourceRows: the
+// scene's flat item list in tree order (a group, then its members) with the members of a collapsed
+// group already removed by the bridge, so selection and keyboard navigation can only land on a row
+// that is on screen. Each row still carries its engine list position as `index` (what moveSource
+// takes). Every interaction maps to a source FFI call: addSourceJson, rename/update, set_visible,
+// move, remove and set_parent (drop on a group).
 Rectangle {
     id: root
 
     property real selectedSourceId: -1
+    // Index into `rows` (the visible tree), not into the engine's flat list.
     property int selectedIndex: -1
+    // The visible tree rows; the single place the panel reads them from.
+    readonly property var rows: engineBridge.sourceRows
+    // Ctrl+click multi-selection (ids), used by Group selected. The current row is always part of
+    // the effective set (`groupTargets()`), so a plain selection groups just that source.
+    property var multiIds: []
+    // Drag feedback: the row being dragged and the row it currently hovers.
+    property int dragFrom: -1
+    property int dragTo: -1
+    // The engine's refusal text for the last group/drop action, shown inline until the next one.
+    property string actionError: ""
 
     // Dock chrome (C03): KDDW owns the title; the guest draws the 28 px rail.
     property bool dockActive: false
@@ -38,6 +51,39 @@ Rectangle {
         root.selectIndex(sources.currentIndex)
     }
 
+    // Left collapses an expanded group (or jumps to the parent group); Right expands a collapsed
+    // group (or steps into its first member).
+    function collapseKey(expand) {
+        const row = root.selectedRow()
+        if (row === null)
+            return false
+        if (expand) {
+            if (row.isGroup && row.collapsed) {
+                engineBridge.setSourceCollapsed(Number(row.id), false)
+                return true
+            }
+            if (row.isGroup && row.childCount > 0) {
+                root.moveSelection(1)
+                return true
+            }
+            return false
+        }
+        if (row.isGroup && !row.collapsed && row.childCount > 0) {
+            engineBridge.setSourceCollapsed(Number(row.id), true)
+            return true
+        }
+        if (Number(row.parent) !== 0) {
+            root.selectId(Number(row.parent))
+            return true
+        }
+        return false
+    }
+
+    function selectedRow() {
+        return root.selectedIndex >= 0 && root.selectedIndex < root.rows.length
+               ? root.rows[root.selectedIndex] : null
+    }
+
     function handleListKey(event) {
         if (event.key === Qt.Key_Down) {
             root.moveSelection(1)
@@ -52,6 +98,14 @@ Rectangle {
         } else if (event.key === Qt.Key_End) {
             sources.currentIndex = sources.count - 1
             root.selectIndex(sources.currentIndex)
+            event.accepted = true
+        } else if (event.key === Qt.Key_Left || event.key === Qt.Key_Right) {
+            event.accepted = root.collapseKey(event.key === Qt.Key_Right)
+        } else if (event.key === Qt.Key_G && (event.modifiers & Qt.ControlModifier)) {
+            if (event.modifiers & Qt.ShiftModifier)
+                root.ungroupSelected()
+            else
+                root.groupSelected()
             event.accepted = true
         } else if (event.key === Qt.Key_F2 || event.key === Qt.Key_Return
                 || event.key === Qt.Key_Enter) {
@@ -78,21 +132,133 @@ Rectangle {
     }
 
     function indexOfId(id) {
-        for (let i = 0; i < engineBridge.sources.length; ++i) {
-            if (Number(engineBridge.sources[i].id) === Number(id))
+        for (let i = 0; i < root.rows.length; ++i) {
+            if (Number(root.rows[i].id) === Number(id))
+                return i
+        }
+        return -1
+    }
+
+    // Position in the engine's flat list (what moveSource takes), -1 when the id is not in the scene.
+    function engineIndexOf(id) {
+        const all = engineBridge.sources
+        for (let i = 0; i < all.length; ++i) {
+            if (Number(all[i].id) === Number(id))
                 return i
         }
         return -1
     }
 
     function selectIndex(index) {
-        if (index < 0 || index >= engineBridge.sources.length) {
+        root.multiIds = []
+        root.actionError = ""
+        if (index < 0 || index >= root.rows.length) {
             root.selectedIndex = -1
             root.sourceSelected(-1)
             return
         }
         root.selectedIndex = index
-        root.sourceSelected(Number(engineBridge.sources[index].id))
+        root.sourceSelected(Number(root.rows[index].id))
+    }
+
+    // ---- Groups ---------------------------------------------------------------------------
+
+    // Ctrl+click: add or remove a row from the set Group selected acts on.
+    function toggleMulti(index) {
+        if (index < 0 || index >= root.rows.length)
+            return
+        const id = Number(root.rows[index].id)
+        const next = root.multiIds.slice()
+        const at = next.indexOf(id)
+        if (at >= 0)
+            next.splice(at, 1)
+        else
+            next.push(id)
+        // The current row is implicit; seed it so the first Ctrl+click adds to it.
+        if (root.selectedSourceId >= 0 && next.indexOf(Number(root.selectedSourceId)) < 0
+                && root.multiIds.length === 0)
+            next.push(Number(root.selectedSourceId))
+        root.multiIds = next
+    }
+
+    function groupTargets() {
+        if (root.multiIds.length > 0)
+            return root.multiIds.slice()
+        return root.selectedSourceId >= 0 ? [Number(root.selectedSourceId)] : []
+    }
+
+    function showRefusal(ok) {
+        root.actionError = ok ? "" : engineBridge.lastError
+        return ok
+    }
+
+    function groupSelected() {
+        const ids = root.groupTargets()
+        if (ids.length === 0)
+            return false
+        const ok = root.showRefusal(engineBridge.groupSources(ids))
+        if (ok && engineBridge.lastGroupId > 0)
+            root.selectId(Number(engineBridge.lastGroupId))
+        return ok
+    }
+
+    function newEmptyGroup() {
+        const canvas = engineBridge.canvasSize()
+        const ok = root.showRefusal(engineBridge.addGroup(canvas.width / 2, canvas.height / 2))
+        if (ok && root.rows.length > 0) {
+            // The new group is the last item of the flat list and is top level: the last tree row.
+            root.selectIndex(root.rows.length - 1)
+        }
+        return ok
+    }
+
+    function ungroupSelected() {
+        const row = root.selectedRow()
+        if (row === null || row.isGroup !== true)
+            return false
+        const id = Number(row.id)
+        const ok = root.showRefusal(engineBridge.ungroupSource(id))
+        if (ok)
+            root.selectIndex(Math.min(root.selectedIndex, root.rows.length - 1))
+        return ok
+    }
+
+    // What a drop of `from` onto `to` (indices into `rows`) means:
+    //   - onto a group row: move into that group, placement kept on screen;
+    //   - onto any other row: take that row's parent (top level when it is top level) and its
+    //     place in the list, i.e. the existing reorder.
+    // Returns {kind: "into"|"above"|"below"|"none"} so the rows can show it while dragging.
+    function dropKind(from, to) {
+        if (from < 0 || to < 0 || from === to || from >= root.rows.length || to >= root.rows.length)
+            return "none"
+        const target = root.rows[to]
+        if (target.isGroup === true)
+            return "into"
+        return to < from ? "above" : "below"
+    }
+
+    function commitDrop(from, to) {
+        const source = root.rows[from]
+        const target = root.rows[to]
+        const id = Number(source.id)
+        root.actionError = ""
+        let ok = true
+        if (target.isGroup === true) {
+            // Dropping a member onto its own group is a no-op; anything else re-parents.
+            if (Number(source.parent) !== Number(target.id))
+                ok = engineBridge.setSourceParent(id, Number(target.id), true)
+        } else {
+            const wanted = Number(target.parent)
+            if (Number(source.parent) !== wanted)
+                ok = engineBridge.setSourceParent(id, wanted, true)
+            if (ok)
+                ok = engineBridge.moveSource(id, root.engineIndexOf(Number(target.id)))
+        }
+        root.showRefusal(ok)
+        // A refused drop leaves the engine untouched; keep the selection on the dragged row.
+        root.selectedIndex = root.indexOfId(id)
+        root.sourceSelected(id)
+        return ok
     }
 
     function selectId(id) {
@@ -103,7 +269,7 @@ Rectangle {
         const before = engineBridge.sources.length
         engineBridge.addSourceKind(kind)
         if (engineBridge.sources.length > before)
-            root.selectIndex(engineBridge.sources.length - 1)
+            root.selectIndex(root.rows.length - 1)
     }
 
     function openAddMenu() {
@@ -182,34 +348,36 @@ Rectangle {
     }
 
     function removeSelected() {
-        if (root.selectedIndex < 0 || root.selectedIndex >= engineBridge.sources.length)
+        if (root.selectedIndex < 0 || root.selectedIndex >= root.rows.length)
             return
-        const id = Number(engineBridge.sources[root.selectedIndex].id)
+        const row = root.rows[root.selectedIndex]
+        const id = Number(row.id)
+        // Removing a group removes its members (engine rule); the rail tooltip says so.
         engineBridge.removeSource(id)
-        const next = Math.max(0, Math.min(root.selectedIndex, engineBridge.sources.length - 1))
+        const next = Math.max(0, Math.min(root.selectedIndex, root.rows.length - 1))
         root.selectIndex(next)
     }
 
     function beginRenameSelected() {
-        if (root.selectedIndex < 0 || root.selectedIndex >= engineBridge.sources.length)
+        if (root.selectedIndex < 0 || root.selectedIndex >= root.rows.length)
             return
         renameDialog.openFor("Rename source",
-                             engineBridge.sources[root.selectedIndex].name,
+                             root.rows[root.selectedIndex].name,
                              "Only the item name changes; its id, scene and transform stay put.")
     }
 
     function applyRename(name) {
-        if (root.selectedIndex < 0 || root.selectedIndex >= engineBridge.sources.length)
+        if (root.selectedIndex < 0 || root.selectedIndex >= root.rows.length)
             return
-        const id = Number(engineBridge.sources[root.selectedIndex].id)
+        const id = Number(root.rows[root.selectedIndex].id)
         engineBridge.renameSource(id, name)
         renameDialog.close()
     }
 
     function toggleSelectedVisibility() {
-        if (root.selectedIndex < 0 || root.selectedIndex >= engineBridge.sources.length)
+        if (root.selectedIndex < 0 || root.selectedIndex >= root.rows.length)
             return
-        const source = engineBridge.sources[root.selectedIndex]
+        const source = root.rows[root.selectedIndex]
         engineBridge.setSourceVisible(Number(source.id), !source.visible)
     }
 
@@ -263,7 +431,7 @@ Rectangle {
                 visible: engineBridge.sources.length > 0
                 clip: true
                 spacing: Theme.space1
-                model: engineBridge.sources
+                model: root.rows
                 boundsBehavior: Flickable.StopAtBounds
 
                 // Keyboard: the list is the Tab stop; Up/Down/Home/End select
@@ -276,6 +444,7 @@ Rectangle {
                 Accessible.name: qsTr("Sources, %1 items").arg(engineBridge.sources.length)
 
                 delegate: SourceRow {
+                    id: rowItem
                     width: sources.width
                     sourceId: Number(modelData.id)
                     label: modelData.name !== undefined ? modelData.name : ""
@@ -285,7 +454,15 @@ Rectangle {
                     selected: Number(modelData.id) === Number(root.selectedSourceId)
                     keyboardCurrent: ListView.isCurrentItem && sources.activeFocus
                     rowIndex: index
-                    rowCount: engineBridge.sources.length
+                    rowCount: root.rows.length
+                    depth: modelData.depth !== undefined ? Number(modelData.depth) : 0
+                    isGroup: modelData.isGroup === true
+                    childCount: modelData.childCount !== undefined ? Number(modelData.childCount) : 0
+                    collapsed: modelData.collapsed === true
+                    effectiveVisible: modelData.effectiveVisible !== false
+                    multiSelected: root.multiIds.indexOf(Number(modelData.id)) >= 0
+                    dropHint: root.dragFrom >= 0 && root.dragTo === index
+                              ? root.dropKind(root.dragFrom, root.dragTo) : ""
                     stateText: root.stateText(Number(modelData.id), modelData.synthetic === true)
                     stateTone: root.stateTone(Number(modelData.id), modelData.synthetic === true)
                     stateDetail: {
@@ -302,11 +479,21 @@ Rectangle {
                     }
                     onVisibilityToggled: engineBridge.setSourceVisible(Number(modelData.id),
                                                                       !modelData.visible)
+                    onCollapseToggled: engineBridge.setSourceCollapsed(Number(modelData.id),
+                                                                       !modelData.collapsed)
+                    onToggleSelected: root.toggleMulti(index)
+                    onContextRequested: function (x, y) {
+                        root.selectIndex(index)
+                        rowMenu.openAt(rowItem, x, y)
+                    }
+                    onDragPreview: function (from, to) {
+                        root.dragFrom = from === to ? -1 : from
+                        root.dragTo = from === to ? -1 : to
+                    }
                     onDragCommitted: function (from, to) {
-                        const id = Number(engineBridge.sources[from].id)
-                        engineBridge.moveSource(id, to)
-                        root.selectedIndex = root.indexOfId(id)
-                        root.sourceSelected(id)
+                        root.dragFrom = -1
+                        root.dragTo = -1
+                        root.commitDrop(from, to)
                     }
                 }
             }
@@ -332,10 +519,25 @@ Rectangle {
                 }
             }
 
+            // A refused group action or drop: the engine's own text, inline, until the next action.
+            Text {
+                Layout.fillWidth: true
+                visible: root.actionError !== ""
+                text: root.actionError
+                color: Theme.warn
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
+                wrapMode: Text.WordWrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+                Accessible.role: Accessible.AlertMessage
+                Accessible.name: root.actionError
+            }
+
             // One error line, and only when there is one (C15: no status run-on).
             Text {
                 Layout.fillWidth: true
-                visible: engineBridge.lastError !== ""
+                visible: engineBridge.lastError !== "" && root.actionError === ""
                 text: engineBridge.lastError
                 color: Theme.warn
                 font.family: Theme.uiFont
@@ -345,12 +547,89 @@ Rectangle {
         }
     }
 
+    // Row context menu: Group / Ungroup / New empty group / Collapse. Built from the shared button,
+    // no stock menu control; it opens at the pointer and closes on any pick or outside click.
+    Popup {
+        id: rowMenu
+        padding: Theme.space2
+        modal: false
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        width: 200
+
+        function openAt(item, x, y) {
+            const point = item.mapToItem(root, x, y)
+            rowMenu.x = Math.max(Theme.space2, Math.min(root.width - rowMenu.width - Theme.space2,
+                                                         point.x))
+            rowMenu.y = Math.max(Theme.space2, Math.min(root.height - rowMenu.height - Theme.space2,
+                                                         point.y))
+            rowMenu.open()
+        }
+
+        readonly property var current: root.selectedRow()
+        readonly property bool onGroup: current !== null && current.isGroup === true
+
+        background: Rectangle {
+            color: Theme.popupFill
+            radius: Theme.radiusSm
+            border.width: Theme.borderWidth
+            border.color: Theme.border
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.space1
+
+            FerrousButton {
+                Layout.fillWidth: true
+                text: root.multiIds.length > 1 ? qsTr("Group selected (%1)").arg(root.multiIds.length)
+                                               : qsTr("Group selected")
+                compact: true
+                enabled: root.groupTargets().length > 0
+                onClicked: {
+                    rowMenu.close()
+                    root.groupSelected()
+                }
+            }
+            FerrousButton {
+                Layout.fillWidth: true
+                text: qsTr("Ungroup")
+                compact: true
+                enabled: rowMenu.onGroup
+                onClicked: {
+                    rowMenu.close()
+                    root.ungroupSelected()
+                }
+            }
+            FerrousButton {
+                Layout.fillWidth: true
+                text: qsTr("New empty group")
+                compact: true
+                onClicked: {
+                    rowMenu.close()
+                    root.newEmptyGroup()
+                }
+            }
+            FerrousButton {
+                Layout.fillWidth: true
+                visible: rowMenu.onGroup
+                text: rowMenu.current !== null && rowMenu.current.collapsed === true
+                      ? qsTr("Expand") : qsTr("Collapse")
+                compact: true
+                onClicked: {
+                    rowMenu.close()
+                    engineBridge.setSourceCollapsed(Number(rowMenu.current.id),
+                                                    !(rowMenu.current.collapsed === true))
+                }
+            }
+        }
+    }
+
     AddSourceMenu {
         id: addMenu
         onPickFirst: function (kind) { root.createSourceRequested(kind) }
         onSourceAdded: {
-            if (engineBridge.sources.length > 0)
-                root.selectIndex(engineBridge.sources.length - 1)
+            if (root.rows.length > 0)
+                root.selectIndex(root.rows.length - 1)
         }
     }
 
@@ -371,13 +650,34 @@ Rectangle {
         target: engineBridge
         function onCollectionChanged() {
             if (root.selectedSourceId >= 0) {
-                const found = root.indexOfId(root.selectedSourceId)
+                let found = root.indexOfId(root.selectedSourceId)
+                if (found < 0) {
+                    // Collapsing a group hides its members: the selection moves up to the
+                    // collapsed group instead of pointing at a row that is no longer listed.
+                    const all = engineBridge.sources
+                    let walk = root.engineIndexOf(root.selectedSourceId)
+                    for (let hops = 0; walk >= 0 && hops < 17 && found < 0; ++hops) {
+                        const parentId = Number(all[walk].parent)
+                        if (parentId === 0)
+                            break
+                        found = root.indexOfId(parentId)
+                        walk = root.engineIndexOf(parentId)
+                    }
+                }
                 if (found < 0) {
                     root.selectedIndex = -1
                     root.sourceSelected(-1)
                 } else {
                     root.selectedIndex = found
+                    if (Number(root.rows[found].id) !== Number(root.selectedSourceId))
+                        root.sourceSelected(Number(root.rows[found].id))
                 }
+            }
+            // Drop multi-selected ids that no longer exist.
+            if (root.multiIds.length > 0) {
+                const kept = root.multiIds.filter(function (id) { return root.engineIndexOf(id) >= 0 })
+                if (kept.length !== root.multiIds.length)
+                    root.multiIds = kept
             }
             // A rebuild resets ListView.currentIndex; restore the cursor.
             if (sources.currentIndex !== root.selectedIndex)

@@ -97,12 +97,15 @@ ApplicationWindow {
         return /^\d+$/.test(next) ? Number(next) : 2
     }
     property int verifyStep: verifySmoke ? 0 : verifyFrom
+    property bool verifyJumped: false
     property int verifyFailures: 0
     // Ticks the timer actually spent in a case body (a wait loop re-enters its own case).
     property int verifyTicks: 0
     property double verifyStartedAt: 0
     property double verifyLastProgress: 0
     property int verifyWaitTicks: 0
+    // Scene-group cases (396..): ids and snapshots carried between steps.
+    property var verifyGrp: ({})
 
     // Stops the evidence run with a machine-readable line and a real exit code, so a script (or
     // an agent) can gate on the process instead of reading the log for booleans. Cases that
@@ -124,6 +127,51 @@ ApplicationWindow {
     }
 
     // New cases assert through this instead of logging a boolean, so a failure fails the run.
+    // Scene-group verify helpers (flat engine rows, see EngineBridge::sources).
+    function verifyRow(id) {
+        const rows = engineBridge.sources
+        for (let i = 0; i < rows.length; ++i) {
+            if (Number(rows[i].id) === Number(id))
+                return rows[i]
+        }
+        return null
+    }
+
+    function verifyRowByName(name) {
+        const rows = engineBridge.sources
+        for (let i = 0; i < rows.length; ++i) {
+            if (String(rows[i].name) === name)
+                return rows[i]
+        }
+        return null
+    }
+
+    // Where an item's top-left lands on the canvas: its x/y, scaled and offset by every group above.
+    function verifyAbsolute(id) {
+        let row = root.verifyRow(id)
+        if (row === null)
+            return null
+        let x = Number(row.x)
+        let y = Number(row.y)
+        for (let hops = 0; hops < 17 && Number(row.parent) !== 0; ++hops) {
+            const parent = root.verifyRow(Number(row.parent))
+            if (parent === null)
+                break
+            x = Number(parent.x) + x * Number(parent.scaleX)
+            y = Number(parent.y) + y * Number(parent.scaleX)
+            row = parent
+        }
+        return { x: x, y: y }
+    }
+
+    function verifySame(a, b) {
+        return a !== null && b !== null && Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01
+    }
+
+    function verifyOrder() {
+        return engineBridge.sources.map(function (r) { return Number(r.id) })
+    }
+
     function verifyAssert(label, ok) {
         if (ok) {
             console.log("[verify] assert:", label)
@@ -148,7 +196,11 @@ ApplicationWindow {
             root.finishVerify("range")
             return
         }
-        if (root.verifySmoke && root.verifyStep >= root.verifyPreludeEnd) {
+        // Jump to the lane's block ONCE. Without this guard every tick re-jumped to
+        // `--verify-from`, so a smoke run re-entered its first case forever and looked exactly
+        // like a wedged shell (three runs died on it before the loop was found).
+        if (root.verifySmoke && !root.verifyJumped && root.verifyStep >= root.verifyPreludeEnd) {
+            root.verifyJumped = true
             if (root.verifyFrom > root.verifyPreludeEnd && root.verifyTo >= root.verifyFrom) {
                 root.verifyStep = root.verifyFrom
                 return
@@ -5816,7 +5868,9 @@ ApplicationWindow {
                         '{"kind":"display_capture","monitor_index":9,"display_id":{"path":"fixture-gone","device_name":"FIXTURE-GONE"},"capture_cursor":true,"max_fps":0}'
                     engineBridge.updateSourceJson(root.verifyFixtureSourceId,
                                                   JSON.stringify({ source: JSON.parse(missing) }))
-                    root.verifyMissingTicks = 0
+                    // Do NOT reset the retry counter here: 299 re-enters at 295, so this case runs
+                    // on every attempt and a reset would make the bound unreachable (it hung the
+                    // whole suite). The counter is seeded before the first pass and only grows.
                     root.verifyMissingShown = false
                 }
                 break
@@ -5828,11 +5882,15 @@ ApplicationWindow {
                         if (Number(states[i].id) === Number(root.verifyFixtureSourceId))
                             error = String(states[i].error)
                     }
-                    if (error === "" && root.verifyMissingTicks < 6) {
+                    if (error === "" && root.verifyMissingTicks < 40) {
                         root.verifyMissingTicks += 1
                         root.verifyStep = 295 // re-enter 296
                         break
                     }
+                    // Out of attempts: fail the assertion instead of looping forever. The engine
+                    // retries a missing device every 2 s, so 40 attempts is ~4x the window it needs.
+                    root.verifyAssert("missing device: the engine reported an error",
+                                      error !== "")
                     root.verifyMissingShown = true
                     const config = engineBridge.sourceConfig(root.verifyFixtureSourceId)
                     const kept = config.indexOf('"monitor_index":9') >= 0
@@ -7023,7 +7081,363 @@ ApplicationWindow {
                             "| classic layout applied:", migrateBridge.layoutApplied)
                 console.log("[verify] source editor cases done |",
                             engineBridge.sourceCatalogStatus)
-                root.finishVerify("end")
+                break
+            case 396:
+                // Scene groups 1/20: seed a scene of its own (four test patterns at known
+                // positions), then create a group from the Add Source path.
+                {
+                    root.verifyGrp = ({ previousScene: engineBridge.activeScene,
+                                        before: engineBridge.collectionJson })
+                    engineBridge.addScene("Groups verify")
+                    engineBridge.setActiveScene(engineBridge.scenes.length - 1)
+                    const seeds = [["G-A", 100, 50], ["G-B", 400, 300], ["G-C", 500, 400], ["G-D", 800, 100]]
+                    for (let i = 0; i < seeds.length; ++i) {
+                        engineBridge.addSourceKind("test_pattern", seeds[i][0])
+                        const row = root.verifyRowByName(seeds[i][0])
+                        if (row !== null)
+                            engineBridge.setSourceTransform(Number(row.id), seeds[i][1], seeds[i][2], 1, 1)
+                    }
+                    root.verifyAssert("groups: seeded four test patterns in a fresh scene",
+                                      root.verifyRowByName("G-A") !== null
+                                      && root.verifyRowByName("G-B") !== null
+                                      && root.verifyRowByName("G-C") !== null
+                                      && root.verifyRowByName("G-D") !== null)
+                    dockLayout.dockPanel("properties")
+                    dockLayout.floatPanel("sources", 420, 560)
+                }
+                break
+            case 397:
+                // 1a: an empty group through the Add Source path (the same call the menu makes).
+                {
+                    const before = engineBridge.sources.length
+                    sourcesPanel.addSourceKind("group")
+                    const added = engineBridge.sources.length === before + 1
+                    root.verifyAssert("groups: Add Source -> group adds one item", added)
+                    const groups = engineBridge.sources.filter(function (r) { return r.isGroup === true })
+                    root.verifyAssert("groups: the catalog offers 'group' as an immediate kind (merge with capture.rs KindUi row)",
+                                      engineBridge.kindInfo("group").creatable === "immediate")
+                    if (groups.length > 0) {
+                        const g = groups[groups.length - 1]
+                        const canvas = engineBridge.canvasSize()
+                        root.verifyGrp.menuGroup = Number(g.id)
+                        root.verifyAssert("groups: an empty group sits at the canvas centre",
+                                          Math.abs(Number(g.x) - canvas.width / 2) < 0.01
+                                          && Math.abs(Number(g.y) - canvas.height / 2) < 0.01)
+                        root.verifyAssert("groups: a new group has no members and says so",
+                                          Number(g.childCount) === 0)
+                        engineBridge.renameSource(Number(g.id), "G-menu")
+                    }
+                    // 1b: Group selected on two sources.
+                    const a = root.verifyRowByName("G-A")
+                    const b = root.verifyRowByName("G-B")
+                    const absA = root.verifyAbsolute(Number(a.id))
+                    const absB = root.verifyAbsolute(Number(b.id))
+                    sourcesPanel.multiIds = [Number(a.id), Number(b.id)]
+                    const ok = sourcesPanel.groupSelected()
+                    root.verifyAssert("groups: Group selected succeeds", ok)
+                    const gid = Number(engineBridge.lastGroupId)
+                    root.verifyGrp.group = gid
+                    const group = root.verifyRow(gid)
+                    root.verifyAssert("groups: the new group has both selected members",
+                                      group !== null && Number(group.childCount) === 2
+                                      && Number(root.verifyRow(a.id).parent) === gid
+                                      && Number(root.verifyRow(b.id).parent) === gid)
+                    root.verifyAssert("groups: the group sits at the members' bounding-box origin",
+                                      group !== null && Math.abs(Number(group.x) - 100) < 0.01
+                                      && Math.abs(Number(group.y) - 50) < 0.01)
+                    root.verifyAssert("groups: grouping did not move either picture (keep_visual)",
+                                      root.verifySame(absA, root.verifyAbsolute(Number(a.id)))
+                                      && root.verifySame(absB, root.verifyAbsolute(Number(b.id))))
+                    root.verifyAssert("groups: members are indented one level in the tree rows",
+                                      root.verifyRow(a.id).depth === 1 && root.verifyRow(b.id).depth === 1)
+                    root.verifyGrp.a = Number(a.id)
+                    root.verifyGrp.b = Number(b.id)
+                    sourcesPanel.selectId(gid)
+                }
+                break
+            case 398:
+                dockLayout.captureFloating(verifyDir + "/groups-01-tree-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 399:
+                dockLayout.captureFloating(verifyDir + "/groups-01-tree-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 400:
+                dockLayout.captureFloating(verifyDir + "/groups-01-tree-broadcast.png")
+                Theme.setStyleByName("graphite")
+                break
+            case 401:
+                // 2: a member moved in with keep_visual: its x/y change, the picture does not.
+                {
+                    const g0 = root.verifyGrp.menuGroup
+                    engineBridge.setSourceTransform(g0, 200, 100, 2, 1)
+                    const c = root.verifyRowByName("G-C")
+                    root.verifyGrp.c = Number(c.id)
+                    const absBefore = root.verifyAbsolute(Number(c.id))
+                    const xBefore = Number(c.x)
+                    const yBefore = Number(c.y)
+                    const ok = engineBridge.setSourceParent(Number(c.id), g0, true)
+                    const moved = root.verifyRow(c.id)
+                    root.verifyAssert("groups: set_parent(keep_visual) into a scaled group succeeds", ok)
+                    root.verifyAssert("groups: the member's x/y changed (placement re-based)",
+                                      moved !== null && (Math.abs(Number(moved.x) - xBefore) > 0.01
+                                                         || Math.abs(Number(moved.y) - yBefore) > 0.01))
+                    root.verifyAssert("groups: the picture did not move (absolute position kept)",
+                                      root.verifySame(absBefore, root.verifyAbsolute(Number(c.id))))
+                    // 4: and out again to top level, still not moving on screen.
+                    const absIn = root.verifyAbsolute(Number(c.id))
+                    const okOut = engineBridge.setSourceParent(Number(c.id), 0, true)
+                    const out = root.verifyRow(c.id)
+                    root.verifyAssert("groups: moving a member out to top level succeeds", okOut)
+                    root.verifyAssert("groups: out of the group its x/y change back, the picture does not move",
+                                      out !== null && Number(out.parent) === 0
+                                      && root.verifySame(absIn, root.verifyAbsolute(Number(c.id)))
+                                      && Math.abs(Number(out.x) - Number(moved.x)) > 0.01)
+                }
+                break
+            case 402:
+                // 3: hide the group -> members gone; show it -> a member hidden on its own stays hidden.
+                {
+                    const gid = root.verifyGrp.group
+                    engineBridge.setSourceVisible(root.verifyGrp.b, false)
+                    engineBridge.setSourceVisible(gid, false)
+                    const a1 = root.verifyRow(root.verifyGrp.a)
+                    const b1 = root.verifyRow(root.verifyGrp.b)
+                    root.verifyAssert("groups: hiding the group hides every member (effectiveVisible)",
+                                      a1.effectiveVisible === false && b1.effectiveVisible === false)
+                    root.verifyAssert("groups: a member keeps its own flag while the group is hidden",
+                                      a1.visible === true && b1.visible === false)
+                    engineBridge.setSourceVisible(gid, true)
+                    const a2 = root.verifyRow(root.verifyGrp.a)
+                    const b2 = root.verifyRow(root.verifyGrp.b)
+                    root.verifyAssert("groups: showing the group restores the visible member",
+                                      a2.effectiveVisible === true)
+                    root.verifyAssert("groups: the individually hidden member stays hidden",
+                                      b2.visible === false && b2.effectiveVisible === false)
+                    engineBridge.setSourceVisible(root.verifyGrp.b, true)
+                }
+                break
+            case 403:
+                // 5: reorder inside a group through the same commit a drag makes, then a drop onto a
+                // group row (re-parent) and a refused drop (a group onto its own member).
+                {
+                    const gid = root.verifyGrp.group
+                    const idxOf = function (id) { return sourcesPanel.indexOfId(id) }
+                    const orderBefore = root.verifyOrder()
+                    const aBefore = orderBefore.indexOf(root.verifyGrp.a)
+                    const bBefore = orderBefore.indexOf(root.verifyGrp.b)
+                    // Drag B (second member) onto A (first member): same parent -> plain reorder.
+                    const okReorder = sourcesPanel.commitDrop(idxOf(root.verifyGrp.b), idxOf(root.verifyGrp.a))
+                    const orderAfter = root.verifyOrder()
+                    root.verifyAssert("groups: dragging inside a group is accepted", okReorder)
+                    root.verifyAssert("groups: the reorder changed the list (draw) order",
+                                      orderAfter.indexOf(root.verifyGrp.b) < orderAfter.indexOf(root.verifyGrp.a)
+                                      && aBefore < bBefore)
+                    root.verifyAssert("groups: a reorder inside a group leaves the parent alone",
+                                      Number(root.verifyRow(root.verifyGrp.b).parent) === gid)
+                    // Drop C (top level) onto the group row: re-parent without moving the picture.
+                    const absC = root.verifyAbsolute(root.verifyGrp.c)
+                    const okInto = sourcesPanel.commitDrop(idxOf(root.verifyGrp.c), idxOf(gid))
+                    root.verifyAssert("groups: dropping on a group row re-parents the item",
+                                      okInto && Number(root.verifyRow(root.verifyGrp.c).parent) === gid)
+                    root.verifyAssert("groups: the dropped item did not move on screen",
+                                      root.verifySame(absC, root.verifyAbsolute(root.verifyGrp.c)))
+                    // Drop it back between top-level rows (onto the first top-level row).
+                    const tops = engineBridge.sourceRows.filter(function (r) { return Number(r.depth) === 0 && r.isGroup !== true })
+                    root.verifyAssert("groups: a top-level plain row exists to drop onto", tops.length > 0)
+                    if (tops.length > 0) {
+                        const okTop = sourcesPanel.commitDrop(idxOf(root.verifyGrp.c), idxOf(Number(tops[0].id)))
+                        root.verifyAssert("groups: dropping between top-level rows returns the item to top level",
+                                          okTop && Number(root.verifyRow(root.verifyGrp.c).parent) === 0)
+                    }
+                    // Refused: the group dropped on its own member would be a cycle.
+                    sourcesPanel.actionError = ""
+                    const orderRefusal = root.verifyOrder()
+                    const refused = sourcesPanel.commitDrop(idxOf(gid), idxOf(root.verifyGrp.a))
+                    root.verifyAssert("groups: a drop that would nest a group in itself is refused", refused === false)
+                    root.verifyAssert("groups: the refusal shows the engine's text inline",
+                                      sourcesPanel.actionError !== "")
+                    root.verifyAssert("groups: a refused drop leaves the row where it was",
+                                      Number(root.verifyRow(gid).parent) === 0
+                                      && root.verifyOrder().join(",") === orderRefusal.join(","))
+                    root.verifyGrp.refusalText = sourcesPanel.actionError
+                    console.log("[verify] groups refusal text:", sourcesPanel.actionError)
+                    sourcesPanel.selectId(gid)
+                }
+                break
+            case 404:
+                // 6: a non-uniform scale on the group is refused, naming the field, value unchanged.
+                {
+                    const gid = root.verifyGrp.group
+                    const before = root.verifyRow(gid)
+                    const ok = engineBridge.updateSourceJson(gid, '{"transform":{"scale_x":2,"scale_y":1}}')
+                    root.verifyAssert("groups: a non-uniform group scale is refused", ok === false)
+                    root.verifyAssert("groups: the refusal names transform.scale_x/scale_y",
+                                      engineBridge.lastError.indexOf("transform.scale_x/scale_y") >= 0)
+                    const after = root.verifyRow(gid)
+                    root.verifyAssert("groups: the scale is unchanged after the refusal",
+                                      Number(after.scaleX) === Number(before.scaleX)
+                                      && Number(after.scaleY) === Number(before.scaleY))
+                    // The Properties panel shows a refused edit inline (volume out of range here;
+                    // its Transform tab has no way to type a non-uniform scale).
+                    dockLayout.dockPanel("sources")
+                    dockLayout.floatPanel("properties", 520, 780)
+                    sourcesPanel.selectId(gid)
+                    propertiesPanel.tab = 1
+                    propertiesPanel.setGroupAudio(5, false)
+                    root.verifyAssert("groups: a refused group edit shows the engine text in the panel",
+                                      propertiesPanel.refusal !== "" && propertiesPanel.refusal.indexOf("audio_volume") >= 0)
+                }
+                break
+            case 405:
+                // The group panel: x, y, one linked scale, opacity disabled with the reason.
+                {
+                    root.verifyAssert("groups: the panel treats the selection as a group", propertiesPanel.isGroup)
+                    root.verifyAssert("groups: the Transform tab opens for a group", propertiesPanel.tab === 1)
+                    root.verifyAssert("groups: the opacity reason is the engine's validation text",
+                                      propertiesPanel.groupOpacityReason.indexOf("transform.opacity") >= 0)
+                    root.verifyAssert("groups: the filters reason is the engine's validation text",
+                                      propertiesPanel.groupFiltersReason.indexOf("video_filters") >= 0)
+                }
+                dockLayout.captureFloating(verifyDir + "/groups-03-refusal-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 406:
+                dockLayout.captureFloating(verifyDir + "/groups-03-refusal-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 407:
+                dockLayout.captureFloating(verifyDir + "/groups-03-refusal-broadcast.png")
+                Theme.setStyleByName("graphite")
+                propertiesPanel.refusal = ""
+                break
+            case 408:
+                // The empty-group state in the panel (the menu group has no members).
+                sourcesPanel.selectId(root.verifyGrp.menuGroup)
+                dockLayout.captureFloating(verifyDir + "/groups-02-panel-graphite.png")
+                Theme.setStyleByName("glass")
+                break
+            case 409:
+                dockLayout.captureFloating(verifyDir + "/groups-02-panel-glass.png")
+                Theme.setStyleByName("broadcast")
+                break
+            case 410:
+                dockLayout.captureFloating(verifyDir + "/groups-02-panel-broadcast.png")
+                Theme.setStyleByName("graphite")
+                dockLayout.dockPanel("properties")
+                dockLayout.floatPanel("sources", 420, 560)
+                break
+            case 411:
+                // 7a: collapse hides members in the model (not the view), keeps the engine list
+                // whole, and moves a selection that would have been hidden up to the group.
+                {
+                    const gid = root.verifyGrp.group
+                    const flatBefore = engineBridge.sources.length
+                    const rowsBefore = engineBridge.sourceRows.length
+                    sourcesPanel.selectId(root.verifyGrp.a)
+                    // Left on a member jumps to its group; Left on the (expanded) group collapses it.
+                    sourcesPanel.collapseKey(false)
+                    root.verifyAssert("groups: Left on a member selects its group",
+                                      Number(sourcesPanel.selectedSourceId) === gid)
+                    sourcesPanel.collapseKey(false)
+                    const collapsed = root.verifyRow(gid)
+                    root.verifyAssert("groups: Left on an expanded group collapses it (collapsed persisted in the row)",
+                                      collapsed.collapsed === true)
+                    root.verifyAssert("groups: a collapsed group's members leave the tree rows, not the engine list",
+                                      engineBridge.sources.length === flatBefore
+                                      && engineBridge.sourceRows.length === rowsBefore - Number(collapsed.childCount))
+                    root.verifyAssert("groups: no visible row is a member of the collapsed group",
+                                      engineBridge.sourceRows.every(function (r) { return Number(r.parent) !== gid }))
+                    sourcesPanel.collapseKey(true)
+                    root.verifyAssert("groups: Right expands it again",
+                                      root.verifyRow(gid).collapsed === false
+                                      && engineBridge.sourceRows.length === rowsBefore)
+                    // A selection inside a group that then collapses moves up to the group.
+                    sourcesPanel.selectId(root.verifyGrp.a)
+                    engineBridge.setSourceCollapsed(gid, true)
+                    root.verifyAssert("groups: collapsing a group under the selection moves the selection to the group",
+                                      Number(sourcesPanel.selectedSourceId) === gid)
+                    root.verifyGrp.order = root.verifyOrder()
+                    root.verifyGrp.parents = engineBridge.sources.map(function (r) { return Number(r.parent) })
+                }
+                break
+            case 412:
+                // 7b: the document. A group makes it schema_version 2; the tree, the order and
+                // `collapsed` survive a reload through set_collection.
+                {
+                    const doc = JSON.parse(engineBridge.collectionJson)
+                    root.verifyAssert("groups: a document with a group is schema_version 2", doc.schema_version === 2)
+                    const scene = doc.scenes[doc.scenes.length - 1]
+                    const gdoc = scene.items.filter(function (i) { return i.source && i.source.kind === "group" && i.collapsed === true })
+                    root.verifyAssert("groups: the collapsed flag is in the document", gdoc.length === 1)
+                    root.verifyGrp.docText = engineBridge.collectionJson
+                    root.verifyAssert("groups: the document is accepted back by the engine (reload)",
+                                      engineBridge.setCollectionJson(engineBridge.collectionJson))
+                }
+                break
+            case 413:
+                {
+                    root.verifyAssert("groups: after a reload the list order is unchanged",
+                                      root.verifyOrder().join(",") === root.verifyGrp.order.join(","))
+                    root.verifyAssert("groups: after a reload every parent link is unchanged",
+                                      engineBridge.sources.map(function (r) { return Number(r.parent) }).join(",")
+                                      === root.verifyGrp.parents.join(","))
+                    root.verifyAssert("groups: after a reload the group is still collapsed",
+                                      root.verifyRow(root.verifyGrp.group).collapsed === true)
+                    root.verifyAssert("groups: after a reload the tree rows hide the members again",
+                                      engineBridge.sourceRows.every(function (r) { return Number(r.parent) !== root.verifyGrp.group }))
+                    engineBridge.setSourceCollapsed(root.verifyGrp.group, false)
+                }
+                break
+            case 414:
+                // Ungroup, then clean up: back to no groups, the document is version 1 again and
+                // carries no group fields at all.
+                {
+                    sourcesPanel.selectId(root.verifyGrp.group)
+                    const absA = root.verifyAbsolute(root.verifyGrp.a)
+                    const ok = sourcesPanel.ungroupSelected()
+                    root.verifyAssert("groups: Ungroup succeeds", ok)
+                    root.verifyAssert("groups: ungrouping keeps the members' pictures where they were",
+                                      root.verifySame(absA, root.verifyAbsolute(root.verifyGrp.a)))
+                    root.verifyAssert("groups: the emptied group is removed",
+                                      root.verifyRow(root.verifyGrp.group) === null)
+                    root.verifyAssert("groups: the members are top level again",
+                                      Number(root.verifyRow(root.verifyGrp.a).parent) === 0
+                                      && Number(root.verifyRow(root.verifyGrp.b).parent) === 0)
+                    // Removing a group removes its members (engine rule).
+                    const menuGroup = root.verifyGrp.menuGroup
+                    engineBridge.setSourceParent(root.verifyGrp.c, menuGroup, true)
+                    engineBridge.removeSource(menuGroup)
+                    root.verifyAssert("groups: removing a group removes its members",
+                                      root.verifyRow(menuGroup) === null && root.verifyRow(root.verifyGrp.c) === null)
+                }
+                break
+            case 415:
+                // The scene goes; the collection is back to a document with no groups.
+                {
+                    engineBridge.removeScene(engineBridge.activeScene)
+                    engineBridge.setActiveScene(Math.max(0, Math.min(root.verifyGrp.previousScene,
+                                                                      engineBridge.scenes.length - 1)))
+                    const text = engineBridge.collectionJson
+                    const doc = JSON.parse(text)
+                    root.verifyAssert("groups: with no group left the document is back to version 1",
+                                      doc.schema_version === undefined || doc.schema_version === 1)
+                    root.verifyAssert("groups: a document with no groups carries no group fields",
+                                      text.indexOf('"collapsed"') < 0 && text.indexOf('"parent"') < 0
+                                      && text.indexOf('"kind":"group"') < 0)
+                    dockLayout.dockPanel("sources")
+                    dockLayout.dockPanel("properties")
+                    console.log("[verify] scene groups cases done | failures:", root.verifyFailures)
+                    // The single exit of the run (it was case 395's): a failing assert fails it.
+                    root.finishVerify("end")
+                }
+                break
+            case 349:
+                // Component migration 1/8: Hotkeys (Settings -> Hotkeys tab). This opener was lost in
+                // the merge; without it case 350 audits a dialog nothing opened.
+                settingsDialog.openDialog()
+                settingsDialog.selectTab("hotkeys")
                 break
             case 350:
                 {

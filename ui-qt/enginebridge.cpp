@@ -14,6 +14,7 @@
 #include <QMutexLocker>
 #include <QPointer>
 #include <QRunnable>
+#include <QSharedPointer>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QStringList>
@@ -557,6 +558,7 @@ void EngineBridge::reset()
     m_sourceRemove = nullptr;
     m_sourceMove = nullptr;
     m_sourceSetVisible = nullptr;
+    m_sourceSetParent = nullptr;
     m_sourceInfoFn = nullptr;
     m_sourceKindsFn = nullptr;
     m_monitorsFn = nullptr;
@@ -640,6 +642,8 @@ void EngineBridge::reset()
     m_pendingMutations.clear();
     m_scenes.clear();
     m_sources.clear();
+    m_sourceRows.clear();
+    m_lastGroupId = 0;
     m_activeScene = 0;
     m_activeSceneName.clear();
     m_collectionJsonText.clear();
@@ -847,6 +851,10 @@ void EngineBridge::probe()
     m_sourceMove = reinterpret_cast<SourceMoveFn>(m_library->resolve("ferrous_source_move"));
     m_sourceSetVisible = reinterpret_cast<SourceSetVisibleFn>(
         m_library->resolve("ferrous_source_set_visible"));
+    // Optional: a library built before scene groups does not export it, and the group actions
+    // then report FERROUS_E_UNSUPPORTED instead of crashing.
+    m_sourceSetParent = reinterpret_cast<SourceSetParentFn>(
+        m_library->resolve("ferrous_source_set_parent"));
     m_sourceInfoFn = reinterpret_cast<SourceInfoFn>(m_library->resolve("ferrous_source_info"));
     m_sourceKindsFn = reinterpret_cast<SourceKindsJsonFn>(
         m_library->resolve("ferrous_source_kinds_json"));
@@ -978,6 +986,7 @@ void EngineBridge::probe()
         {"ferrous_source_remove", m_sourceRemove != nullptr, false},
         {"ferrous_source_move", m_sourceMove != nullptr, false},
         {"ferrous_source_set_visible", m_sourceSetVisible != nullptr, false},
+        {"ferrous_source_set_parent", m_sourceSetParent != nullptr, false},
         {"ferrous_source_info", m_sourceInfoFn != nullptr, false},
         {"ferrous_source_kinds_json", m_sourceKindsFn != nullptr, false},
         {"ferrous_capture_monitors_json", m_monitorsFn != nullptr, false},
@@ -2499,6 +2508,15 @@ bool EngineBridge::addSourceKind(const QString &kind, const QString &name)
         { QStringLiteral("source"), QJsonObject::fromVariantMap(defaults) },
         { QStringLiteral("visible"), true },
     };
+    if (kind == QLatin1String("group")) {
+        // An empty group sits at the centre of the programme canvas.
+        const QVariantMap canvas = canvasSize();
+        item.insert(QStringLiteral("transform"),
+                    QJsonObject { { "x", canvas.value(QStringLiteral("width")).toInt() / 2.0 },
+                                  { "y", canvas.value(QStringLiteral("height")).toInt() / 2.0 },
+                                  { "scale_x", 1.0 },
+                                  { "scale_y", 1.0 } });
+    }
     const QString json =
         QString::fromUtf8(QJsonDocument(item).toJson(QJsonDocument::Compact));
     return addSourceJson(m_activeScene, json);
@@ -3750,6 +3768,18 @@ bool EngineBridge::refreshCollection()
                              item.value(QStringLiteral("visible")).toBool(true));
             sourceRow.insert(QStringLiteral("locked"),
                              item.value(QStringLiteral("locked")).toBool(false));
+            // Scene groups: `parent` is 0 for a top-level item (absent/null in the document).
+            sourceRow.insert(QStringLiteral("parent"),
+                             QVariant::fromValue<qulonglong>(
+                                 item.value(QStringLiteral("parent")).toVariant().toULongLong()));
+            sourceRow.insert(QStringLiteral("collapsed"),
+                             item.value(QStringLiteral("collapsed")).toBool(false));
+            sourceRow.insert(QStringLiteral("isGroup"), kind == QLatin1String("group"));
+            // A group's volume/mute are the only audio fields that apply to it (they multiply down).
+            sourceRow.insert(QStringLiteral("audioVolume"),
+                             item.value(QStringLiteral("audio_volume")).toDouble(1.0));
+            sourceRow.insert(QStringLiteral("audioMuted"),
+                             item.value(QStringLiteral("audio_muted")).toBool(false));
             sourceRow.insert(QStringLiteral("x"), transform.value(QStringLiteral("x")).toDouble(0));
             sourceRow.insert(QStringLiteral("y"), transform.value(QStringLiteral("y")).toDouble(0));
             sourceRow.insert(QStringLiteral("scaleX"),
@@ -3762,6 +3792,7 @@ bool EngineBridge::refreshCollection()
         }
     }
 
+    m_sourceRows = buildSourceTree(sources);
     m_scenes = scenes;
     m_sources = sources;
     m_activeScene = active;
@@ -3777,6 +3808,93 @@ bool EngineBridge::refreshCollection()
 
     emit collectionChanged();
     return true;
+}
+
+// Annotates the flat rows (engine order) with the group tree fields and returns the rows in tree
+// order: a group, then its members in list order, depth first, minus everything under a collapsed
+// group. `flat` keeps the engine order, so every positional consumer (and `moveSource`) is
+// unchanged; each row gains depth, childCount and effectiveVisible. A parent id that is not in the
+// scene (a corrupt document the engine would have repaired) is treated as top level.
+QVariantList EngineBridge::buildSourceTree(QVariantList &flat)
+{
+    const int count = int(flat.size());
+    QVector<QVariantMap> rows;
+    rows.reserve(count);
+    QHash<qulonglong, int> at;
+    for (int i = 0; i < count; ++i) {
+        rows.append(flat.at(i).toMap());
+        at.insert(rows.constLast().value(QStringLiteral("id")).toULongLong(), i);
+    }
+    QVector<int> parent(count, -1);
+    for (int i = 0; i < count; ++i) {
+        const qulonglong id = rows.at(i).value(QStringLiteral("parent")).toULongLong();
+        if (id != 0 && at.contains(id) && at.value(id) != i)
+            parent[i] = at.value(id);
+    }
+    QVector<int> childCount(count, 0);
+    QVector<QVector<int>> children(count);
+    QVector<int> top;
+    for (int i = 0; i < count; ++i) {
+        if (parent.at(i) < 0) {
+            top.append(i);
+        } else {
+            childCount[parent.at(i)] += 1;
+            children[parent.at(i)].append(i);
+        }
+    }
+    // 17 hops is one past the engine's depth limit: a chain longer than that is a cycle.
+    constexpr int kMaxHops = 17;
+    QVector<int> depth(count, 0);
+    QVector<bool> effectiveVisible(count, true);
+    QVector<bool> underCollapsed(count, false);
+    for (int i = 0; i < count; ++i) {
+        bool shown = rows.at(i).value(QStringLiteral("visible")).toBool();
+        bool hidden = false;
+        int hops = 0;
+        for (int p = parent.at(i); p >= 0 && hops < kMaxHops; p = parent.at(p), ++hops) {
+            shown = shown && rows.at(p).value(QStringLiteral("visible")).toBool();
+            hidden = hidden || rows.at(p).value(QStringLiteral("collapsed")).toBool();
+        }
+        depth[i] = hops;
+        effectiveVisible[i] = shown;
+        underCollapsed[i] = hidden;
+    }
+    for (int i = 0; i < count; ++i) {
+        rows[i].insert(QStringLiteral("depth"), depth.at(i));
+        rows[i].insert(QStringLiteral("childCount"), childCount.at(i));
+        rows[i].insert(QStringLiteral("effectiveVisible"), effectiveVisible.at(i));
+        flat[i] = rows.at(i);
+    }
+    QVariantList tree;
+    QVector<bool> placed(count, false);
+    // Explicit stack, so a deep or corrupt chain cannot overflow.
+    QVector<int> stack;
+    for (int t = int(top.size()) - 1; t >= 0; --t)
+        stack.append(top.at(t));
+    while (!stack.isEmpty()) {
+        const int i = stack.takeLast();
+        if (placed.at(i))
+            continue;
+        placed[i] = true;
+        QVariantMap row = rows.at(i);
+        row.insert(QStringLiteral("treeIndex"), int(tree.size()));
+        tree.append(row);
+        if (rows.at(i).value(QStringLiteral("collapsed")).toBool())
+            continue;
+        const QVector<int> &kids = children.at(i);
+        for (int k = int(kids.size()) - 1; k >= 0; --k)
+            stack.append(kids.at(k));
+    }
+    // A member in a parent cycle is reachable from no top-level row; keep it visible at top level
+    // rather than dropping it from the list (the engine refuses to store such a document).
+    for (int i = 0; i < count; ++i) {
+        if (!placed.at(i) && !underCollapsed.at(i)) {
+            QVariantMap row = rows.at(i);
+            row.insert(QStringLiteral("treeIndex"), int(tree.size()));
+            tree.append(row);
+        }
+    }
+    return tree;
 }
 
 bool EngineBridge::enqueueMutation(const QString &label,
@@ -3995,6 +4113,203 @@ bool EngineBridge::setSourceVisible(qulonglong id, bool visible)
                                return m_sourceSetVisible(m_engine, quint64(id),
                                                          quint8(visible ? 1 : 0));
                            });
+}
+
+bool EngineBridge::setSourceParent(qulonglong id, qulonglong parentId, bool keepVisual)
+{
+    if (m_sourceSetParent == nullptr) {
+        recordMutationError(QStringLiteral("move source into group"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    return enqueueMutation(QStringLiteral("set source %1 parent=%2").arg(id).arg(parentId),
+                           [this, id, parentId, keepVisual]() {
+                               return m_sourceSetParent(m_engine, quint64(id), quint64(parentId),
+                                                        quint8(keepVisual ? 1 : 0));
+                           });
+}
+
+bool EngineBridge::setSourceCollapsed(qulonglong id, bool collapsed)
+{
+    if (m_sourceUpdate == nullptr) {
+        recordMutationError(QStringLiteral("collapse group"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    const QJsonObject patch { { "collapsed", collapsed } };
+    const QByteArray utf8 = QJsonDocument(patch).toJson(QJsonDocument::Compact);
+    return enqueueMutation(QStringLiteral("set group %1 collapsed=%2").arg(id).arg(collapsed),
+                           [this, id, utf8]() {
+                               return m_sourceUpdate(m_engine, quint64(id), utf8.constData());
+                           });
+}
+
+QVariantMap EngineBridge::canvasSize()
+{
+    int width = 1920;
+    int height = 1080;
+    const QJsonDocument document = QJsonDocument::fromJson(settingsJson().toUtf8());
+    const QJsonObject video = document.object().value(QStringLiteral("video")).toObject();
+    if (video.value(QStringLiteral("base_width")).toInt() > 0)
+        width = video.value(QStringLiteral("base_width")).toInt();
+    if (video.value(QStringLiteral("base_height")).toInt() > 0)
+        height = video.value(QStringLiteral("base_height")).toInt();
+    return QVariantMap { { QStringLiteral("width"), width }, { QStringLiteral("height"), height } };
+}
+
+bool EngineBridge::addGroup(double x, double y, const QString &name)
+{
+    const QVariantMap entry = catalogEntry(QStringLiteral("group"));
+    const QVariantMap defaults = entry.isEmpty() ? QVariantMap { { QStringLiteral("kind"),
+                                                                    QStringLiteral("group") } }
+                                                 : entry.value(QStringLiteral("default")).toMap();
+    const QJsonObject item {
+        { QStringLiteral("name"), name.trimmed().isEmpty() ? QStringLiteral("Group") : name.trimmed() },
+        { QStringLiteral("source"), QJsonObject::fromVariantMap(defaults) },
+        { QStringLiteral("visible"), true },
+        { QStringLiteral("transform"),
+          QJsonObject { { "x", x }, { "y", y }, { "scale_x", 1.0 }, { "scale_y", 1.0 } } },
+    };
+    return addSourceJson(m_activeScene,
+                         QString::fromUtf8(QJsonDocument(item).toJson(QJsonDocument::Compact)));
+}
+
+namespace {
+// Progress of a multi-call group edit. A BUSY/AGAIN retry re-runs the whole queued lambda, so each
+// engine call is guarded by the step it belongs to: nothing is added or moved twice.
+struct GroupJob {
+    quint64 group = 0;
+    int step = 0;
+};
+} // namespace
+
+bool EngineBridge::groupSources(const QVariantList &ids, const QString &name)
+{
+    if (m_sourceAdd == nullptr || m_sourceSetParent == nullptr || m_sourceMove == nullptr) {
+        recordMutationError(QStringLiteral("group sources"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    QVector<quint64> members;
+    double originX = 0;
+    double originY = 0;
+    int topIndex = -1;
+    quint64 commonParent = 0;
+    bool first = true;
+    bool sameParent = true;
+    for (const QVariant &value : ids) {
+        const quint64 id = value.toULongLong();
+        for (const QVariant &rowValue : m_sources) {
+            const QVariantMap row = rowValue.toMap();
+            if (row.value(QStringLiteral("id")).toULongLong() != id)
+                continue;
+            const double x = row.value(QStringLiteral("x")).toDouble();
+            const double y = row.value(QStringLiteral("y")).toDouble();
+            const quint64 parent = row.value(QStringLiteral("parent")).toULongLong();
+            if (first) {
+                originX = x;
+                originY = y;
+                commonParent = parent;
+                first = false;
+            } else {
+                originX = std::min(originX, x);
+                originY = std::min(originY, y);
+                sameParent = sameParent && parent == commonParent;
+            }
+            topIndex = std::max(topIndex, row.value(QStringLiteral("index")).toInt());
+            members.append(id);
+            break;
+        }
+    }
+    if (members.isEmpty()) {
+        recordMutationError(QStringLiteral("group sources"), FERROUS_E_INVALID);
+        return false;
+    }
+    // Members already inside one group are grouped inside it; a mixed selection goes to top level.
+    const quint64 parentId = sameParent ? commonParent : 0;
+    const QJsonObject item {
+        { QStringLiteral("name"), name.trimmed().isEmpty() ? QStringLiteral("Group") : name.trimmed() },
+        { QStringLiteral("source"), QJsonObject { { "kind", "group" } } },
+        { QStringLiteral("visible"), true },
+        { QStringLiteral("transform"),
+          QJsonObject { { "x", originX }, { "y", originY }, { "scale_x", 1.0 }, { "scale_y", 1.0 } } },
+    };
+    const QByteArray utf8 = QJsonDocument(item).toJson(QJsonDocument::Compact);
+    const quint32 scene = quint32(m_activeScene);
+    const auto job = QSharedPointer<GroupJob>::create();
+    return enqueueMutation(
+        QStringLiteral("group %1 sources").arg(members.size()),
+        [this, job, scene, utf8, parentId, members, topIndex]() -> qint32 {
+            qint32 code = FERROUS_OK;
+            if (job->step == 0) {
+                quint64 id = 0;
+                code = m_sourceAdd(m_engine, scene, utf8.constData(), &id);
+                if (code != FERROUS_OK)
+                    return code;
+                job->group = id;
+                m_lastGroupId = id;
+                job->step = 1;
+            }
+            if (job->step == 1) {
+                if (parentId != 0) {
+                    code = m_sourceSetParent(m_engine, job->group, parentId, 1);
+                    if (code != FERROUS_OK)
+                        return code;
+                }
+                job->step = 2;
+            }
+            while (job->step - 2 < members.size()) {
+                code = m_sourceSetParent(m_engine, members.at(job->step - 2), job->group, 1);
+                if (code != FERROUS_OK)
+                    return code;
+                ++job->step;
+            }
+            if (job->step == 2 + members.size()) {
+                // The group takes the top-most member's place in the draw order (OBS does the same).
+                code = m_sourceMove(m_engine, job->group, scene, quint32(topIndex));
+                if (code != FERROUS_OK)
+                    return code;
+                ++job->step;
+            }
+            return FERROUS_OK;
+        });
+}
+
+bool EngineBridge::ungroupSource(qulonglong groupId)
+{
+    if (m_sourceSetParent == nullptr || m_sourceRemove == nullptr) {
+        recordMutationError(QStringLiteral("ungroup"), FERROUS_E_UNSUPPORTED);
+        return false;
+    }
+    QVector<quint64> children;
+    quint64 groupParent = 0;
+    bool isGroup = false;
+    for (const QVariant &rowValue : m_sources) {
+        const QVariantMap row = rowValue.toMap();
+        const quint64 id = row.value(QStringLiteral("id")).toULongLong();
+        if (id == groupId) {
+            isGroup = row.value(QStringLiteral("isGroup")).toBool();
+            groupParent = row.value(QStringLiteral("parent")).toULongLong();
+        } else if (row.value(QStringLiteral("parent")).toULongLong() == groupId) {
+            children.append(id);
+        }
+    }
+    if (!isGroup) {
+        recordMutationError(QStringLiteral("ungroup"), FERROUS_E_INVALID);
+        return false;
+    }
+    const auto job = QSharedPointer<GroupJob>::create();
+    return enqueueMutation(
+        QStringLiteral("ungroup %1").arg(groupId),
+        [this, job, groupId, groupParent, children]() -> qint32 {
+            // Children go to the group's own parent (top level for a top-level group), keeping
+            // their picture where it is; only then is the now-empty group removed.
+            while (job->step < children.size()) {
+                const qint32 code = m_sourceSetParent(m_engine, children.at(job->step),
+                                                      groupParent, 1);
+                if (code != FERROUS_OK)
+                    return code;
+                ++job->step;
+            }
+            return m_sourceRemove(m_engine, quint64(groupId));
+        });
 }
 
 bool EngineBridge::setSourceTransform(qulonglong id, double x, double y, double scale,
