@@ -35,7 +35,7 @@ all 17.
 | Browser | `BrowserPanel.qml` 173 | **OUT (chrome)** | WebView2 is a native child; only the frame is ours |
 | Soundboard | `SoundboardPanel.qml` 636, `SoundboardPad.qml` 278 | **NONE** | pad grid, trigger states, hold |
 | TikTok LIVE | `TikTokDock.qml` 509 | **NONE** | connection state, stream settings |
-| TikTok chat | `TikTokChatDock.qml` 326 | **NONE** | chat rows, moderation actions |
+| TikTok chat | `TikTokChatDock.qml` 326 | **PASS** | event stream by kind, gem pills, 13 px text at 14.5:1, moderation on the row |
 | VST3 | `Vst3Panel.qml` 464 | **OUT (editor)** | plugin editor is third-party; frame + parameter list are ours |
 | Filters | `FiltersPanel.qml` 622, `FilterParamRow.qml` 380 | **NONE** | chain list, preset bar, per-filter params |
 | Multiview | `MultiviewPanel.qml` 870 | **NONE** | grid geometry editor, projector list |

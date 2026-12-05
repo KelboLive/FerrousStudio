@@ -82,25 +82,30 @@
   /* chat */
   .statstrip{display:grid;grid-template-columns:repeat(6,1fr);gap:1px;background:var(--line)}
   .stat{background:var(--panel);padding:6px 4px;display:grid;gap:1px;justify-items:center}
-  .stat .k{font:8px var(--mono);letter-spacing:.08em;color:#7f8a9d}
-  .stat .v{font:600 12.5px var(--mono);font-variant-numeric:tabular-nums;color:#eef2fa}
+  .stat .k{font:8.5px var(--mono);letter-spacing:.07em;color:#8b96a9}
+  .stat .v{font:650 14px var(--mono);font-variant-numeric:tabular-nums;color:#f3f6fc}
 
-  .chatrow{display:grid;grid-template-columns:18px 1fr auto;gap:8px;align-items:start;padding:7px 9px;border-radius:6px}
+  .chatrow{display:grid;grid-template-columns:20px 1fr auto;gap:9px;align-items:start;padding:9px 10px;border-radius:7px}
   .chatrow:hover{background:var(--raise)}
-  .chatrow .who{font-size:12px;font-weight:650;color:#eaf0ff}
-  .chatrow .msg{font-size:12px;color:#c9d4e6;line-height:1.5;margin-top:2px}
-  .chatrow .meta{font:10px var(--mono);color:#8b96a9;text-align:right;white-space:nowrap}
+  .chatrow .who{font-size:13px;font-weight:650;color:#eef3ff;letter-spacing:-.005em}
+  .chatrow .msg{font-size:13px;color:#d5dfef;line-height:1.55;margin-top:3px}
+  .chatrow .meta{font:11px var(--mono);color:#96a1b4;text-align:right;white-space:nowrap;padding-top:1px}
   .chatrow.gift{background:rgba(254,44,85,.07);border:1px solid rgba(254,44,85,.28)}
   .chatrow.gift .who{color:#ffc2cd}.chatrow.gift .msg{color:#ffd9e0}
   .chatrow.join .msg,.chatrow.follow .msg{color:#95a1b4}
-  .kind{width:18px;height:18px;border-radius:5px;display:grid;place-items:center;font:700 9px var(--mono);flex:none}
+  .kind{width:20px;height:20px;border-radius:5px;display:grid;place-items:center;font:700 10px var(--mono);flex:none;margin-top:1px}
   .kind.c{background:rgba(95,139,255,.2);color:#cfe0ff}
   .kind.g{background:rgba(254,44,85,.22);color:#ffb3c1}
   .kind.j{background:rgba(34,211,238,.18);color:#d8fbff}
   .kind.f{background:rgba(55,224,160,.18);color:#c9ffe9}
   .kind.l{background:rgba(255,192,77,.18);color:#ffe6b0}
 
-  .chatlist{display:grid;gap:2px;max-height:268px;overflow:hidden}
+  .chatlist{display:grid;gap:3px}
+  /* a gift count is a number people look at, so it gets a pill and its own glyph */
+  .gem{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;
+       background:rgba(254,44,85,.16);border:1px solid rgba(254,44,85,.4);color:#ffd7e0;
+       font:700 12px var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .gem svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:1.7}
   .modrow{display:flex;gap:6px;padding:6px 8px;border-top:1px solid var(--line)}
   .modrow .btn{height:22px;padding:0 8px;font-size:10.5px}
   .empty{display:grid;justify-items:center;gap:5px;padding:16px;border:1px dashed var(--line);border-radius:8px;text-align:center}
@@ -201,7 +206,7 @@
         <div class="chatlist">
           <div class="chatrow gift"><span class="kind g">G</span>
             <div><div class="who">pixelpanda · 3× Rose</div><div class="msg">Day 12 of asking for the diamond grind</div></div>
-            <div class="meta">15 💎</div></div>
+            <div class="gem"><svg viewBox="0 0 24 24"><path d="M6 4h12l3 6-9 10L3 10z"/><path d="M3 10h18M9 4l-3 6 6 10 6-10-3-6"/></svg>15</div></div>
           <div class="chatrow"><span class="kind c">C</span>
             <div><div class="who">nova.exe</div><div class="msg">that flick was insane, clip it</div></div>
             <div class="meta">2 s</div></div>
@@ -210,7 +215,7 @@
             <div class="meta"></div></div>
           <div class="chatrow gift"><span class="kind g">G</span>
             <div><div class="who">mika_ttv · 1× Galaxy</div><div class="msg">for the win streak</div></div>
-            <div class="meta">99 💎</div></div>
+            <div class="gem"><svg viewBox="0 0 24 24"><path d="M6 4h12l3 6-9 10L3 10z"/><path d="M3 10h18M9 4l-3 6 6 10 6-10-3-6"/></svg>99</div></div>
           <div class="chatrow follow"><span class="kind f">F</span>
             <div><div class="who">ashka</div><div class="msg">followed</div></div>
             <div class="meta"></div></div>
