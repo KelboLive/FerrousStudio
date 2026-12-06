@@ -23,6 +23,15 @@ Rectangle {
 
     property string sceneName: "Main Scene"
     property real measuredFps: 0
+    // The footer reports the program rate, not the UI present rate. With the
+    // shared-ring binds the shell presents twice per engine frame (documented
+    // in docs/wip/ui-tail/QSG-DOUBLE-PRESENT.md), so frameSwapped reads ~127
+    // while the engine is producing 60. The toolbar already prefers the
+    // engine's own sample; the preview footer now does too.
+    readonly property real displayFps: statsBridge.engineFps >= 0
+                                       ? statsBridge.engineFps
+                                       : (sharedPreview.active && sharedPreview.fps > 0.5
+                                          ? sharedPreview.fps : -1)
     property bool nativeFallback: false
     property alias previewItem: previewArea
     // The approved vertical studio: the same program shown as a 9:16 canvas, fed by the engine's
@@ -291,7 +300,7 @@ Rectangle {
                             Accessible.role: Accessible.Graphic
                             Accessible.name: qsTr("Program preview")
                             Accessible.description: (root.textureLive
-                                                      ? qsTr("Live, %1 fps.").arg(root.measuredFps.toFixed(0))
+                                                      ? qsTr("Live, %1 fps.").arg(root.displayFps.toFixed(0))
                                                       : qsTr("No signal."))
                                                      + qsTr(" Scene %1.").arg(root.sceneName)
                                                      + (root.nativeFallback ? qsTr(" Native child fallback.") : "")
@@ -565,9 +574,22 @@ Rectangle {
                                 visible: root.nativeFallback ? !previewBridge.active
                                                              : !sharedPreview.active
                                 glyph: "\uE7B3"
-                                title: qsTr("No preview yet")
-                                body: qsTr("The engine is not publishing frames to the preview.")
-                                primaryText: qsTr("Diagnostics")
+                                busy: engineBridge.busy
+                                title: engineBridge.state === "failed"
+                                       ? qsTr("The engine could not start")
+                                     : engineBridge.state === "starting"
+                                       ? qsTr("Starting the engine…")
+                                     : engineBridge.state === "applying"
+                                       ? qsTr("Applying settings…")
+                                       : qsTr("No preview yet")
+                                body: engineBridge.state === "failed"
+                                      ? qsTr("There is nothing to preview until the engine starts.")
+                                    : engineBridge.state === "starting"
+                                      ? qsTr("The preview appears when the engine publishes its first frame.")
+                                    : engineBridge.state === "applying"
+                                      ? qsTr("The preview returns when the new settings land.")
+                                      : qsTr("The engine is not publishing frames to the preview.")
+                                primaryText: engineBridge.busy ? "" : qsTr("Diagnostics")
                                 onPrimaryClicked: root.dockCommand("diagnostics")
                             }
 
@@ -887,14 +909,16 @@ Rectangle {
                     Text {
                         id: rateLabel
                         anchors.centerIn: parent
-                        text: root.measuredFps > 0.5
-                              ? root.measuredFps.toFixed(1) + " fps"
+                        text: root.displayFps > 0.5
+                              ? root.displayFps.toFixed(1) + " fps"
                               : qsTr("compositor idle")
-                        color: root.measuredFps > 0.5 ? Theme.text : Theme.faint
+                        color: root.displayFps > 0.5 ? Theme.text : Theme.faint
                         font.family: Theme.monoFont
                         font.pixelSize: Theme.fontMeta
                         Accessible.role: Accessible.StaticText
-                        Accessible.name: root.measuredFps > 0.5 ? qsTr("Compositor %1 frames per second").arg(root.measuredFps.toFixed(1)) : qsTr("Compositor idle")
+                        Accessible.name: root.displayFps > 0.5
+                                         ? qsTr("Program %1 frames per second").arg(root.displayFps.toFixed(1))
+                                         : qsTr("Compositor idle")
                     }
                 }
             }

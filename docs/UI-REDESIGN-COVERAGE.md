@@ -29,8 +29,8 @@ all 17.
 | Properties | `PropertiesPanel.qml` 485 (closed), `SourcePropertiesDialog.qml` 357 | **DONE** | the dock is replaced by a dialog from the row menu or a double-click (OBS behaviour); the dock stays registered and closed so saved layouts and verify keep it. `dialog-properties-graphite.png`, `303-source-editor-graphite-2.png` |
 | Preview | `PreviewPanel.qml` 817 | **DONE** | H\|V with the zero-readback vertical pane, PGM/PVW chips, safe area + grid, fallback border. `18b-preview-floating-desktop.png`, `mig-04-preview-graphite.png`, `vertical-preview-live.png` |
 | Controls | `ControlsPanel.qml` 1143 | **DONE** | session block, three tally rows + the vertical key, live sub-lines and blocked reasons. `53-controls-panel.png`, `mig-07-controls-graphite.png` |
-| Mixer | `MixerPanel.qml` 750 | **DONE** | rows, ballistics, blended zones, device meters, solo/mute keys. `54-mixer-panel.png`, `56-mixer-glass.png` |
-| Stats | `StatsPanel.qml` 540 | **DONE** | instrument cluster, choose-stats popup, outputs table. `69-stats-graphite-2.png`, `70-stats-choose-stats-2.png` |
+| Mixer | `MixerPanel.qml` 750 | **DONE** | rows, ballistics, blended zones, device meters, solo/mute keys. The band is the mockup's 182 px with two channel columns and a 248 px master; a third row only appears with more than four channels. `54-mixer-panel.png`, `56-mixer-glass.png` |
+| Stats | `StatsPanel.qml` 540 | **DONE** | instrument cluster, choose-stats popup, outputs table. At the approved 186 px column it uses short tracked labels (FPS / RENDER / COMPOSE / DROPPED / GPU) so nothing elides; widen or float it and the full labels return. `69-stats-graphite-2.png`, `70-stats-choose-stats-2.png` |
 | Performance | `PerformancePanel.qml` 957 | **DONE** | 120-sample frame bars against 16.7 ms, p95 hairline, real passes/frame counters (no invented ms), utilisation graphs. `71-performance-graphite-2.png` |
 | Ferrous Link | `LinkPanel.qml` 748 | **DONE** | sender and receiver tables at ≥700 px, wrapped metric grid below; per-mille loss/late, decode p50/p95, reset, health rule in the footer. `271-link-graphite-2.png` |
 | Browser | `BrowserPanel.qml` 173 | **OUT (chrome)** | WebView2 is a native child; only the frame is ours |
@@ -41,6 +41,15 @@ all 17.
 | Filters | `FiltersPanel.qml` 622 (closed), `FiltersDialog.qml` 1106 | **DONE** | dialog from the row menu (OBS behaviour): ordered chain, enable keys, one expanded block, A/B preview, picker, frame cost; the dock stays registered and closed. `dialog-filters-graphite.png`, `85-filters-graphite-2.png` |
 | Multiview | `MultiviewPanel.qml` 1010 | **DONE** | 16:9 canvas with PGM/MUTED tiles, numbered tile list, projector cards that state the renderer is absent. `88-multiview-graphite-2.png` |
 | Vertical | `VerticalPanel.qml` 1137 | **DONE** | live shared-texture canvas, named trim bands, 8 handles, target chips, placement rows; schematic fallback labelled. `91-vertical-graphite-2.png`, `vertical-preview-live.png` |
+
+## 2b · Window composition (the default layout)
+
+A surface can be restyled and still be in the wrong place. This row is the whole window, from
+`docs/mockups/ui-studio-v4.html`: it is asserted by `--verify`, not judged from a screenshot.
+
+| Surface | File | Status | Notes |
+|---|---|---|---|
+| Default composition | `Main.qml` (`buildDefaultLayout`, `fitDefaultColumns`) | **DONE** | Scenes 176 \| Sources 226 \| Preview flex \| Stats 186, audio band full width at 182 px (2 channel columns + a 248 px master), Controls a closed tab in the Stats group, Stats the visible tab. `--verify` case 23 asserts all four sizes, that Controls is closed and Stats is open, and captures `13-docked-default.png`. Envelope schema v14: v11 (pre-mockup geometry), v12 (the first v4 default) and v13 (written through LayoutSaver's relative round trip, which collapsed Scenes to 80 px before the re-fit existed) are refused once each, so a stale envelope cannot hide the approved layout. Reset to default rebuilds it and re-runs the fit. |
 
 ## 3 · Dialogs and popups
 
@@ -74,8 +83,8 @@ and nobody owns them.
 | Dialog frame | `FerrousDialog.qml` 219 | **DONE** | the 52 px header/footer every dialog inherits; `dialog-filters-graphite.png`, `79-preflight-graphite.png` |
 | Glass backdrop | `GlassBackdrop.qml` 58 | **NONE** | Studio Glass is a blur, i.e. a GPU pass. Needs a measured decision, not only a look |
 | Command palette | `CommandPalette.qml` 432 | **PASS** | the overlay exists (Ctrl+K, grouped results, keyboard model); no dedicated capture yet |
-| Icon set | — | **PASS** | icons are drawn ad hoc per mockup; there is no sheet, size rule or vocabulary to implement from |
-| About / update / crash | — | **NONE** | no surface in QML and none in the mockups |
+| Icon set | `ui-qt/FerrousIcon.qml`, `docs/wip/ui-tail/ICON-SET.md` | **PASS** | the vocabulary is measured (59 glyph characters / 43 meanings / 15 meanings drawn two or more ways) and the sheet + one component exist; no panel has a call site yet, so the 90 glyph sites are unchanged |
+| About / update / crash | `AboutDialog.qml` | **DONE** | one place that states the build: name, version (`Qt.application.version`, the workspace Cargo version), renderer/ABI from the live bridge, GPL-3.0 + Qt LGPL notices, log path, update state ("no update call" is stated, not invented). `--open-dialog about`; `about-graphite.png` |
 | Uninstaller page | `installer/FerrousQt.iss` | **NONE** | the data dialog is implemented and audited (`docs/QT-PACKAGING.md`); it needs a real uninstall run to capture, so no screenshot exists |
 | Projector window | native child | **OUT (chrome)** | the dock is designed; the window is a native child (airspace) |
 
@@ -97,7 +106,7 @@ and nobody owns them.
 | Buttons, fields, combos, checks, sliders, segmented | `Ferrous*.qml` (7 files) | SYS — restyled from the tokens; checked across the captures above |
 | Meter, fader, channel row | `ChannelStrip.qml` 761 | **PASS** — the mixer rows are shipped; the standalone channel-row variant does not exist |
 | Empty state | `FerrousEmptyState.qml` 115 | SYS — needs icon + action variants |
-| Hotkey capture field | `HotkeyListField.qml` 717 | **NONE** — the "press a chord" state is a nook worth designing |
+| Hotkey capture field | `HotkeyListField.qml` 717 | **PASS** — the "press a chord" state exists (live key capture, conflict and invalid states) inside Settings → Hotkeys; `94-settings-hotkeys.png` shows the list, the capture-in-progress state still needs its own shot |
 | Filter param row | `FiltersDialog.qml` 1106 | **DONE** — the dialog draws its own draggable chain rows and parameter blocks (`dialog-filters-graphite.png`); `FilterParamRow.qml` remains for the closed dock |
 | Transform row | `TransformRow.qml` 122 | **DONE** — slider + numeric + linked scale in the source editor (`303-source-editor-graphite-2.png`) |
 | Source/scene rows | `SourceRow.qml` 401, `SceneRow.qml` 476 | **DONE** — tree/tile states, lock, visibility, rename. `22-source-selected.png`, `21-scenes-populated.png` |
@@ -139,6 +148,13 @@ For each dock and dialog: **normal · empty · loading · error**. A surface is 
 system rule: empty = icon + sentence + action; loading = skeleton in the same layout; error = inline banner with the
 engine's own text and a Retry where retrying is meaningful.
 
+The per-surface audit is `docs/wip/ui-tail/STATES-MATRIX.md` (27 surfaces, verdicts taken from the QML and the
+captures, not from intent). Two shared pieces close most of the gap: `FerrousBanner.qml` is the one inline error
+(active condition, tone, title, the bridge's own body, one action, optional dismiss, `AlertMessage` role), and
+`FerrousEmptyState` now carries `busy`, so a slow boot reads as *starting* / *applying* instead of the false
+*engine is not running*. Scenes, Sources and Preview use it; the standalone panels that used ad-hoc warn lines
+(Controls, Mixer, Multiview, VST3) use the banner.
+
 ## 8 · Out of scope, and why
 
 - **Native title bar, file pickers, message boxes, tray menu** — OS-drawn. We can only influence the app icon and the
@@ -167,6 +183,18 @@ Waves 1–3 are the beta-visible set. Waves 4–5 can land after a beta if the s
   under `ui-qt/build/verify/`). Full evidence run: `--verify`, 673 ticks, 0 failures, 830.4 s. Wave 4 (Settings,
   transitions) landed in the same integration. Theme coverage is the same for Graphite, Studio Glass and Broadcast —
   each dock/dialog capture set carries all three.
+- **2026-12-06 — the approved composition, not just the surfaces.** The default layout now *is*
+  `docs/mockups/ui-studio-v4.html` (Scenes 176 | Sources 226 | Preview flex | Stats 186, audio band full width at
+  182 px, Controls a closed tab in the Stats group) and `--verify` case 23 asserts it instead of trusting a
+  screenshot. The four columns survived a real bug found this way: KDDW redistributes the nested splits after the
+  first pass and handed back an 80 px Scenes column; the shell re-fits once the layout settles, and the envelope
+  schema moved to v14 so no stale geometry can hide it. Stats grew a narrow mode with the mockup's short tracked
+  labels, the mixer's master is the mockup's 248 px, and the preview footer reports the program rate (60.0 fps) rather
+  than the double-present artefact (127). Also this pass: `FerrousBanner` replaces the ad-hoc error lines in Controls,
+  Mixer, Multiview and VST3; Scenes/Sources/Preview gained the loading and failed phases; the stinger/matte editor
+  reports a media path that does not exist instead of showing nothing; About is captured. Full `--verify` on this
+  build: 655 ticks, 0 failures, 830.4 s, RESULT=PASS, with the composition asserts green
+  (`[layout] settled sizes: scenes 176 sources 226 stats 186 band 182`).
 - **Still open (not beta blockers, disclosed in `BETA-NOTES.md`):** command-palette capture, the glass blur decision,
-  the Hotkey "press a chord" state, About/update/crash, and an uninstaller screenshot from a real uninstall run.
+  the Hotkey "press a chord" capture, and an uninstaller screenshot from a real uninstall run.
 - **Out of reach:** native title bar and OS pickers, WebView2 content, VST3 editors, KDDW limits (unchanged).

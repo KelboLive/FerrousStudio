@@ -505,10 +505,8 @@ Rectangle {
 
             Text {
                 Layout.fillWidth: true
-                text: vst3Bridge.lastError !== ""
-                      ? vst3Bridge.lastError
-                      : (vst3Bridge.stateStatus + " · " + vst3Bridge.editorStatus)
-                color: vst3Bridge.lastError !== "" ? Theme.warn : Theme.faint
+                text: vst3Bridge.stateStatus + " · " + vst3Bridge.editorStatus
+                color: Theme.faint
                 font.family: Theme.monoFont
                 font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
@@ -526,6 +524,14 @@ Rectangle {
                 ToolTip.text: vst3Bridge.statePath
                 HoverHandler { id: stateHover }
             }
+        }
+
+        // The bridge's own failure text, when there is one.
+        FerrousBanner {
+            Layout.fillWidth: true
+            active: vst3Bridge.lastError !== ""
+            tone: "warn"
+            title: vst3Bridge.lastError
         }
     }
 }

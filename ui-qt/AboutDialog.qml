@@ -7,9 +7,11 @@ import QtQuick.Layouts
 // Every value here is live data or a documented fact, not a marketing string:
 //   * wordmark and product name: brand text, the same "FERROUS" the app bar uses;
 //   * version: Qt.application.name / .version, which QML reads straight from
-//     QGuiApplication::setApplicationName/Version (main.cpp:161-162). The shell
-//     sets 0.2.0 there; this file hardcodes no beta or version string, and an
-//     unset value is reported as missing instead of being invented;
+//     QGuiApplication::setApplicationName/Version (main.cpp:161-165; the
+//     version is the workspace Cargo.toml value compiled in as
+//     FERROUS_APP_VERSION, "dev" only when the define is missing). This file
+//     hardcodes no beta or version string, and an unset value is reported as
+//     missing instead of being invented;
 //   * renderer and engine ABI: EngineBridge::renderer / EngineBridge::abiVersion
 //     (enginebridge.h:52-54). Both are empty until the engine has started, so
 //     the row says "not reported yet" rather than guessing a backend;

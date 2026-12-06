@@ -1,0 +1,129 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+// Inline banner: the one shape for a problem that belongs in the panel, not in
+// a dialog and not in a toast. A tinted block with a glyph, one headline, the
+// engine's own text, at most one action and an optional dismiss.
+//
+// This replaces the ad-hoc warn `Text` lines (and ControlsPanel's private
+// NoteStrip) so every surface reports a failure the same way. `active` is the
+// caller's condition; the component owns `visible` so a dismissed banner stays
+// gone until the condition clears and fires again.
+Item {
+    id: root
+
+    property bool active: true
+    property string title: ""
+    property string body: ""
+    property string tone: "warn"        // "warn" | "error" | "info"
+    property string glyph: ""           // "" = chosen from the tone
+    property string actionText: ""
+    property string actionAccessibleName: ""
+    property bool actionEnabled: true
+    property bool dismissible: false
+
+    signal actionTriggered()
+    signal dismissed()
+
+    // Set by the dismiss button, reset when `active` goes true again. Callers
+    // bind `active`, never `visible`.
+    property bool dismissed: false
+
+    visible: active && !dismissed
+    implicitHeight: visible ? bannerColumn.implicitHeight + Theme.space3 * 2 : 0
+
+    readonly property color toneColor: tone === "error" ? Theme.rec
+                                    : tone === "info" ? Theme.accent
+                                    : Theme.warn
+    readonly property string toneGlyph: tone === "info" ? "\uE946" : "\uE7BA"
+
+    onActiveChanged: if (active) dismissed = false
+
+    Rectangle {
+        anchors.fill: parent
+        radius: Theme.radiusSm
+        color: Qt.rgba(root.toneColor.r, root.toneColor.g, root.toneColor.b, 0.08)
+        border.width: Theme.borderWidth
+        border.color: Qt.rgba(root.toneColor.r, root.toneColor.g, root.toneColor.b, 0.40)
+
+        ColumnLayout {
+            id: bannerColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Theme.space3
+            spacing: Theme.space2
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Theme.space3
+
+                Text {
+                    Layout.alignment: Qt.AlignTop
+                    text: root.glyph !== "" ? root.glyph : root.toneGlyph
+                    font.family: Theme.iconFont
+                    font.pixelSize: Theme.iconSm
+                    color: root.toneColor
+                    Accessible.ignored: true
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    visible: root.title !== ""
+                    text: root.title
+                    color: Theme.text
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontTable
+                    lineHeight: 16
+                    lineHeightMode: Text.FixedHeight
+                    wrapMode: Text.WordWrap
+                }
+
+                FerrousButton {
+                    visible: root.dismissible
+                    glyph: "\uE711"                 // MDL2: cancel
+                    iconOnly: true
+                    compact: true
+                    Accessible.name: qsTr("Dismiss this message")
+                    onClicked: {
+                        root.dismissed = true
+                        root.dismissed()
+                    }
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                visible: root.body !== ""
+                text: root.body
+                color: Theme.muted
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontTable
+                lineHeight: 16
+                lineHeightMode: Text.FixedHeight
+                wrapMode: Text.WordWrap
+                ToolTip.visible: bodyHover.hovered && root.body !== ""
+                ToolTip.text: root.body
+                ToolTip.delay: 400
+
+                HoverHandler { id: bodyHover }
+            }
+
+            FerrousButton {
+                visible: root.actionText !== ""
+                text: root.actionText
+                compact: true
+                enabled: root.actionEnabled
+                Accessible.name: root.actionAccessibleName !== ""
+                               ? root.actionAccessibleName : root.actionText
+                onClicked: root.actionTriggered()
+            }
+        }
+    }
+
+    Accessible.role: Accessible.AlertMessage
+    Accessible.name: root.title !== "" && root.body !== ""
+                   ? root.title + ". " + root.body
+                   : root.title !== "" ? root.title : root.body
+}

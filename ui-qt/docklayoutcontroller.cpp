@@ -40,7 +40,20 @@ constexpr const char *kSchema = "ferrous.dock-layout";
 // the Stats group; the manifest is now seventeen ids. A v10 (or older) file
 // cannot name the new dock, so it is refused before LayoutSaver sees it and the
 // default layout wins.
-constexpr int kSchemaVersion = 11;
+// v12: the approved composition (docs/mockups/ui-studio-v4.html) replaces the
+// pre-mockup default: Scenes 176 | Sources 226 | Preview | Stats 186 with the
+// audio band full width. A v11 file holds the old geometry (Scenes/Sources
+// stacked at 250, Controls 340, Mixer + Stats sharing the bottom), so it is
+// refused once and the new default applies; Reset to default also rebuilds it.
+// v13: v12 builds wrote a default back through LayoutSaver's relative-size
+// round trip, which collapsed the Scenes column to its 80 px minimum. That
+// envelope is refused too, so the declarative default (fitted in QML) is the
+// one that ships.
+// v14: v12/v13 were dev-only envelopes; v13 still recorded the 80 px Scenes
+// column because the fit ran before KDDW redistributed the nested splits. The
+// shell now re-fits once the layout settles, so any envelope written before
+// that fix is refused once more.
+constexpr int kSchemaVersion = 14;
 constexpr const char *kMainWindowName = "FerrousMain";
 
 QString kddwVersion()
@@ -1675,6 +1688,14 @@ int DockLayoutController::panelWidth(const QString &name) const
     if (!dock || dock->isFloating())
         return 0;
     return dock->sizeInLayout().width();
+}
+
+int DockLayoutController::panelHeight(const QString &name) const
+{
+    auto *dock = KDDockWidgets::DockRegistry::self()->dockByName(name);
+    if (!dock || dock->isFloating())
+        return 0;
+    return dock->sizeInLayout().height();
 }
 
 bool DockLayoutController::resizePanel(const QString &name, int left, int top, int right,

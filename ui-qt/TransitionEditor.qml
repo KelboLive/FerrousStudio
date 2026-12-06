@@ -36,10 +36,26 @@ Item {
     property bool useDefault: false
     property string statusText: ""
     // The engine's own `stinger: …` warning, verbatim, when the caller knows the
-    // media could not be opened. The shell cannot stat a path from QML and there
-    // is no media-probe ABI, so this stays empty unless a host feeds it a log
-    // line; empty means "nothing known", never "the file is fine".
+    // media could not be opened. Kept for a host that has the log line; the
+    // editor's own check below covers the ordinary case.
     property string mediaError: ""
+    // A set media path that does not exist is a real failure: the engine's
+    // media source cannot open it and logs one `stinger: …` line, then plays no
+    // video. The shell can stat the path (engineBridge.fileExists), so the
+    // editor reports it on open and on every path edit. An empty path is not an
+    // error: no media is a legal stinger/matte.
+    readonly property string pathError: {
+        const id = root.kinds[root.kindIndex >= 0 && root.kindIndex < root.kinds.length
+                              ? root.kindIndex : 1].id
+        if (id !== "stinger" && id !== "matte")
+            return ""
+        if (root.mediaPath.trim() === "")
+            return ""
+        if (engineBridge.fileExists(root.mediaPath))
+            return ""
+        return qsTr("The engine cannot open %1: no such file. The switch still runs, "
+                    + "but no video plays until the path is fixed.").arg(root.mediaPath)
+    }
 
     signal edited(var value)
 
@@ -386,7 +402,7 @@ Item {
     }
 
     function hasMediaError() {
-        return root.mediaError !== ""
+        return (root.mediaError !== "" || root.pathError !== "")
                 && (root.currentKind() === "stinger" || root.currentKind() === "matte")
     }
 
@@ -583,9 +599,9 @@ Item {
                 }
             }
 
-            // The engine's own wording, verbatim. The shell has no file check
-            // and no media probe, so this block only exists once a host has
-            // handed the editor the `stinger: …` line it saw.
+            // The engine's own wording, verbatim, when a host hands it over;
+            // otherwise the shell's own check (engineBridge.fileExists) says
+            // the path is not there. Both describe the same outcome.
             Rectangle {
                 width: parent.width
                 height: mediaErrorColumn.implicitHeight + Theme.space3 * 2
@@ -629,7 +645,7 @@ Item {
 
                         Text {
                             width: parent.width
-                            text: root.mediaError
+                            text: root.mediaError !== "" ? root.mediaError : root.pathError
                             color: Theme.muted
                             font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMicro

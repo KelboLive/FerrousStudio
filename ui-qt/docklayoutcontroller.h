@@ -111,6 +111,10 @@ public:
     // width. The shell measures a panel after first layout and nudges the
     // centre preview to restore the intended default column width.
     Q_INVOKABLE int panelWidth(const QString &name) const;
+    // Height of a docked panel in the layout. The bottom audio band is sized
+    // the same way: measured after first layout, then nudged to its approved
+    // 182 px instead of whatever share KDDW's bottom split inherited.
+    Q_INVOKABLE int panelHeight(const QString &name) const;
     Q_INVOKABLE bool resizePanel(const QString &name, int left, int top, int right, int bottom);
     Q_INVOKABLE QString panelReport() const;
     Q_INVOKABLE QString layoutSummary() const;

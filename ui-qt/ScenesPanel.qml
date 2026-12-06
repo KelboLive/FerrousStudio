@@ -500,21 +500,33 @@ Rectangle {
                 }
             }
 
-            // Empty / engine-off state (C07): title, body and one real action.
+            // Empty / loading / engine-off state (C07): title, body and one real
+            // action. `busy` is the bridge's own "starting"/"applying" phase, so
+            // a slow boot reads as "Starting the engine…" instead of the false
+            // failure "The engine is not running".
             FerrousEmptyState {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 visible: engineBridge.scenes.length === 0
                 glyph: "\uE8A5"
-                title: engineBridge.loaded ? qsTr("No scenes yet")
-                                           : qsTr("The engine is not running")
-                body: engineBridge.loaded
-                      ? qsTr("Scenes are what you switch live. Start with a blank one.")
-                      : qsTr("Scenes and sources load when ferrous_ffi.dll is available.")
-                primaryText: engineBridge.loaded ? qsTr("New scene") : qsTr("Re-scan")
-                secondaryText: qsTr("Diagnostics")
+                busy: engineBridge.busy
+                title: engineBridge.busy ? qsTr("Starting the engine…")
+                     : engineBridge.state === "failed" ? qsTr("The engine could not start")
+                     : engineBridge.loaded ? qsTr("No scenes yet")
+                     : qsTr("The engine is not running")
+                body: engineBridge.busy
+                      ? qsTr("Scenes and sources appear as soon as the engine reports ready.")
+                      : engineBridge.state === "failed"
+                        ? qsTr("Diagnostics carries the engine's own error and the log path.")
+                        : engineBridge.loaded
+                          ? qsTr("Scenes are what you switch live. Start with a blank one.")
+                          : qsTr("Scenes and sources load when ferrous_ffi.dll is available.")
+                primaryText: engineBridge.busy ? ""
+                             : engineBridge.loaded && engineBridge.state !== "failed"
+                               ? qsTr("New scene") : qsTr("Re-scan")
+                secondaryText: engineBridge.busy ? "" : qsTr("Diagnostics")
                 onPrimaryClicked: {
-                    if (engineBridge.loaded)
+                    if (engineBridge.loaded && engineBridge.state !== "failed")
                         root.addSceneNow()
                     else
                         engineBridge.probe()

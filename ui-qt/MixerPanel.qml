@@ -438,9 +438,11 @@ Rectangle {
             ColumnLayout {
                 id: masterColumn
                 Layout.fillHeight: true
-                Layout.preferredWidth: 288
-                Layout.minimumWidth: 272
-                Layout.maximumWidth: 300
+                // The mockup's band gives the master 248 px, not a third of
+                // the window: the channel rows keep the room.
+                Layout.preferredWidth: 248
+                Layout.minimumWidth: 232
+                Layout.maximumWidth: 260
                 spacing: Theme.space2
 
                 ChannelStrip {
@@ -651,14 +653,23 @@ Rectangle {
                 }
             }
 
+            // A device switch result: success stays a quiet line; a refusal is a
+            // banner with the bridge's own sentence.
             Text {
                 Layout.fillWidth: true
-                visible: mixerBridge.deviceResultText !== ""
+                visible: mixerBridge.deviceResultText !== "" && mixerBridge.deviceError === ""
                 text: mixerBridge.deviceResultText
-                color: mixerBridge.deviceError !== "" ? Theme.warn : Theme.ok
+                color: Theme.ok
                 wrapMode: Text.WordWrap
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMicro
+            }
+
+            FerrousBanner {
+                Layout.fillWidth: true
+                active: mixerBridge.deviceError !== ""
+                tone: "warn"
+                title: mixerBridge.deviceResultText
             }
 
             RowLayout {

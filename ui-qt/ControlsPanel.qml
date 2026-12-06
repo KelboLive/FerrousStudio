@@ -627,89 +627,6 @@ Rectangle {
         }
     }
 
-    // An inline note: a tinted block with a glyph, one headline, the engine's
-    // own text and at most one action. Used for the media gate and for a
-    // refused/failed start, so neither is a toast and neither is generic.
-    component NoteStrip: Rectangle {
-        id: note
-
-        property color tone: Theme.warn
-        property string glyph: "\uE7BA"             // MDL2: warning
-        property string title: ""
-        property string body: ""
-        property string actionText: ""
-        property string actionAccessibleName: ""
-        property bool actionEnabled: true
-
-        signal actionClicked()
-
-        implicitHeight: noteColumn.implicitHeight + Theme.space3 * 2
-        radius: Theme.radiusSm
-        color: root.tint(note.tone, 0.08)
-        border.width: Theme.borderWidth
-        border.color: root.tint(note.tone, 0.40)
-
-        ColumnLayout {
-            id: noteColumn
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.margins: Theme.space3
-            spacing: Theme.space2
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Theme.space3
-
-                Text {
-                    Layout.alignment: Qt.AlignTop
-                    text: note.glyph
-                    font.family: Theme.iconFont
-                    font.pixelSize: Theme.iconSm
-                    color: note.tone
-                }
-
-                Text {
-                    Layout.fillWidth: true
-                    text: note.title
-                    color: Theme.text
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontTable
-                    lineHeight: 16
-                    lineHeightMode: Text.FixedHeight
-                    wrapMode: Text.WordWrap
-                }
-            }
-
-            Text {
-                Layout.fillWidth: true
-                visible: note.body !== ""
-                text: note.body
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontTable
-                lineHeight: 16
-                lineHeightMode: Text.FixedHeight
-                wrapMode: Text.WordWrap
-                ToolTip.visible: noteHover.hovered && note.body !== ""
-                ToolTip.text: note.body
-                ToolTip.delay: 400
-
-                HoverHandler { id: noteHover }
-            }
-
-            FerrousButton {
-                visible: note.actionText !== ""
-                text: note.actionText
-                compact: true
-                enabled: note.actionEnabled
-                Accessible.name: note.actionAccessibleName !== ""
-                               ? note.actionAccessibleName : note.actionText
-                onClicked: note.actionClicked()
-            }
-        }
-    }
-
     // ----------------------------------------------------------------- layout
     ColumnLayout {
         anchors.fill: parent
@@ -1061,25 +978,25 @@ Rectangle {
                 // -------------------------------------------------- honesty
                 // The media gate sits directly under the primary action it
                 // disables: the check's own text, and a re-run of the check.
-                NoteStrip {
+                FerrousBanner {
                     Layout.fillWidth: true
-                    visible: root.mediaBlocked
-                    tone: Theme.warn
+                    active: root.mediaBlocked
+                    tone: "warn"
                     title: qsTr("FFmpeg is not usable, so recording and streaming cannot start.")
                     body: controlsBridge.mediaProblem
                     actionText: controlsBridge.mediaChecking ? qsTr("Checking…")
                                                              : qsTr("Check again")
                     actionAccessibleName: qsTr("Check the FFmpeg install again")
                     actionEnabled: !controlsBridge.mediaChecking
-                    onActionClicked: controlsBridge.recheckMedia()
+                    onActionTriggered: controlsBridge.recheckMedia()
                 }
 
                 // A start the bridge refused or an FFI call that failed. The
                 // media strip above already carries the FFmpeg case.
-                NoteStrip {
+                FerrousBanner {
                     Layout.fillWidth: true
-                    visible: root.startProblemText() !== "" && !root.mediaBlocked
-                    tone: Theme.rec
+                    active: root.startProblemText() !== "" && !root.mediaBlocked
+                    tone: "error"
                     title: root.startProblemText()
                 }
 

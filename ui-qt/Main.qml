@@ -634,13 +634,24 @@ ApplicationWindow {
     // Built once at startup, then captured by the C++ adapter as the fallback
     // layout. Restore failures roll back to this projection.
     function buildDefaultLayout() {
+        // The approved composition (docs/mockups/ui-studio-v4.html):
+        //   Scenes 176 | Sources 226 | Preview | Stats 186
+        //   Audio band full width along the bottom.
+        // The pre-mockup default was Scenes/Sources stacked in a 250 px column,
+        // Controls 340 on the right and Mixer + Performance sharing the bottom;
+        // that is not the approved window. Controls stays a closed tab in the
+        // Stats group (View → Controls reopens it) and the app bar carries the
+        // REC tally, so the main window keeps the mockup's four columns.
         dockArea.addDockWidget(previewDw, KDDW.KDDockWidgets.Location_OnRight);
         dockArea.addDockWidget(scenesDw, KDDW.KDDockWidgets.Location_OnLeft, previewDw,
-                               Qt.size(250, 0));
-        dockArea.addDockWidget(sourcesDw, KDDW.KDDockWidgets.Location_OnBottom, scenesDw,
-                               Qt.size(250, 300));
-        dockArea.addDockWidget(controlsDw, KDDW.KDDockWidgets.Location_OnRight, previewDw,
-                               Qt.size(340, 0));
+                               Qt.size(176, 0));
+        dockArea.addDockWidget(sourcesDw, KDDW.KDDockWidgets.Location_OnRight, scenesDw,
+                               Qt.size(226, 0));
+        dockArea.addDockWidget(statsDw, KDDW.KDDockWidgets.Location_OnRight, previewDw,
+                               Qt.size(186, 0));
+
+        // Controls is the mockup's separate surface, not a permanent column.
+        statsDw.addDockWidgetAsTab(controlsDw);
         // Properties and Filters are dialogs, not docks (UI-REFRESH §12.2): each
         // edits one selected source, so a permanent column was a cost for a
         // sometimes action. The column they held goes to the preview. Both docks
@@ -663,21 +674,19 @@ ApplicationWindow {
         // TikTok LIVE is a closed tab beside Browser in the same group.
         controlsDw.addDockWidgetAsTab(tiktokDw);
         tiktokDw.close();
-        dockArea.addDockWidget(mixerDw, KDDW.KDDockWidgets.Location_OnBottom, previewDw,
-                               Qt.size(0, 195));
-        dockArea.addDockWidget(statsDw, KDDW.KDDockWidgets.Location_OnRight, mixerDw,
-                               Qt.size(300, 0));
+        controlsDw.close();
+
         statsDw.addDockWidgetAsTab(performanceDw);
         // Ferrous Link (senders + receiver quality) is the third tab in the
         // Stats group and closed by default; View → Ferrous Link reopens it.
         statsDw.addDockWidgetAsTab(linkDw);
         linkDw.close();
         // Soundboard (egui View → Docks) is out of the default layout. Declaring
-        // it as a closed tab in the bottom-right group gives View → Soundboard a
+        // it as a closed tab in the Stats group gives View → Soundboard a
         // place to reopen it, matching the Browser pattern.
         statsDw.addDockWidgetAsTab(soundboardDw);
         soundboardDw.close();
-        // TikTok LIVE Chat sits with Soundboard in the bottom-right group.
+        // TikTok LIVE Chat sits with Soundboard in the Stats group.
         statsDw.addDockWidgetAsTab(tiktokChatDw);
         tiktokChatDw.close();
         // Multiview/projector configuration is out of the default layout too.
@@ -686,10 +695,18 @@ ApplicationWindow {
         statsDw.addDockWidgetAsTab(multiviewDw);
         multiviewDw.close();
         // Vertical canvas editor: closed by default, beside Multiview in the
-        // bottom-right group. It edits the scene's `vertical` placements and
+        // Stats group. It edits the scene's `vertical` placements and
         // previews them schematically; View → Vertical canvas reopens it.
         statsDw.addDockWidgetAsTab(verticalDw);
         verticalDw.close();
+
+        // Stats, not the Performance tab, is the visible right column.
+        statsDw.setAsCurrentTab();
+
+        // The audio band spans the whole window, under every column, at the
+        // mockup's 182 px (fitDefaultColumns holds that size after layout).
+        dockArea.addDockWidget(mixerDw, KDDW.KDDockWidgets.Location_OnBottom, null,
+                               Qt.size(0, 182));
     }
 
     // ------------------------------------------------- Properties / Filters dialogs
@@ -744,17 +761,35 @@ ApplicationWindow {
             filtersBridge.setParam(index, String(params[i].id), params[i].default)
     }
 
-    // KDDW's nested bottom split can collapse the left/right column to the
-    // guest's minimum width. Measure after the first layout and nudge the
-    // centre preview so the default 250 px Scenes/Sources and 340 px Controls
-    // columns match the manifest.
+    // KDDW can collapse a column or the bottom band to the guest's minimum.
+    // Measure after the first layout and nudge the neighbouring split so the
+    // approved 176 px Scenes, 226 px Sources, 186 px Stats columns and 182 px
+    // audio band hold. resizeInLayout works like QRect::adjust: positive grows
+    // that edge outward.
+    //
+    // Scenes grows from its own right edge: in the nested tree Sources is the
+    // left-most widget of its sub-layout, so a left-edge resize on Sources is
+    // ignored ("already left-most"). Growing Scenes steals from Sources, so
+    // Sources' own right edge is grown back afterwards, taking the space from
+    // the preview.
     function fitDefaultColumns() {
-        const left = dockLayout.panelWidth("scenes")
-        if (left > 0 && left < 250)
-            dockLayout.resizePanel("preview", left - 250, 0, 0, 0)
-        const right = dockLayout.panelWidth("controls")
-        if (right > 0 && right < 340)
-            dockLayout.resizePanel("preview", 0, 0, right - 340, 0)
+        const scenes = dockLayout.panelWidth("scenes")
+        if (scenes > 0 && scenes < 176)
+            dockLayout.resizePanel("scenes", 0, 0, 176 - scenes, 0)
+        const sources = dockLayout.panelWidth("sources")
+        if (sources > 0 && sources < 226)
+            dockLayout.resizePanel("sources", 0, 0, 226 - sources, 0)
+        const stats = dockLayout.panelWidth("stats")
+        if (stats > 0 && stats < 186)
+            dockLayout.resizePanel("preview", 0, 0, stats - 186, 0)
+        // The band target is KDDW's layout height, the same number the initial
+        // Qt.size(0, 182) sets: that height already carries the group chrome,
+        // and 182 is the slice of the window the mockup gives the band.
+        // resizeInLayout's `top` is inverted for this dock (measured: -32
+        // shrank a 182 px band to 150), so the delta is target - current.
+        const band = dockLayout.panelHeight("mixer")
+        if (band > 0 && Math.abs(band - 182) > 2)
+            dockLayout.resizePanel("mixer", 0, 182 - band, 0, 0)
     }
 
     // The engine stores filter parameters as f32 and widens them back to f64 when
@@ -1164,7 +1199,7 @@ ApplicationWindow {
         case "overlay": root.toggleDiagnostics(); break
         case "layout:save": dockLayout.save(); break
         case "layout:restore": dockLayout.restore(); break
-        case "layout:reset": dockLayout.resetToDefault(); break
+        case "layout:reset": dockLayout.resetToDefault(); root.fitDefaultColumns(); break
         }
     }
 
@@ -1484,7 +1519,10 @@ ApplicationWindow {
             }
             onSaveLayoutRequested: dockLayout.save()
             onRestoreLayoutRequested: dockLayout.restore()
-            onResetLayoutRequested: dockLayout.resetToDefault()
+            onResetLayoutRequested: {
+            dockLayout.resetToDefault()
+            root.fitDefaultColumns()
+        }
             onSetupRequested: setupDialog.openDialog()
             onSettingsRequested: settingsDialog.openDialog()
             onObsImportRequested: obsImportDialog.openDialog()
@@ -2106,8 +2144,30 @@ ApplicationWindow {
             // themselves, and applying a saved/applied layout first wedges the first tabPanel(). Only a
             // normal launch needs the default materialised, or the window opens with an empty dock area.
             if (!verifyMode && !benchMode && !verifyBadMode) {
-                if (!dockLayout.restoreOnStartup())
-                    dockLayout.resetToDefault()
+                if (!dockLayout.restoreOnStartup()) {
+                    // A fresh profile (or a refused envelope) keeps the
+                    // declarative layout from buildDefaultLayout(): it is the
+                    // approved composition and fitDefaultColumns() has just
+                    // corrected it. Re-applying the captured default through
+                    // LayoutSaver is not free — the relative-size round trip
+                    // hands a collapsed 80 px Scenes column and a taller band
+                    // back — so the default is applied only when the user asks
+                    // for Reset, where the same fit runs again afterwards.
+                    root.fitDefaultColumns()
+                    // KDDW can re-distribute the nested splits after the first
+                    // pass (measured: Scenes 176 at 60 ms, 80 by the time the
+                    // window is painted), so fit once more when it settles.
+                    settleFitTimer.start()
+                }
+                console.log("[layout] startup sizes:",
+                            "scenes", dockLayout.panelWidth("scenes"),
+                            "sources", dockLayout.panelWidth("sources"),
+                            "stats", dockLayout.panelWidth("stats"),
+                            "band", dockLayout.panelHeight("mixer"))
+            } else if (verifyMode) {
+                // The verify composition case asserts the same sizes, so the
+                // declarative default gets the same settle correction.
+                settleFitTimer.start()
             }
             root.layoutReady = true
             if (typeof openDialogName !== "undefined" && openDialogName !== "") {
@@ -2147,6 +2207,22 @@ ApplicationWindow {
             // Migration may rewrite the whole layout (it force-closes every dock first), so it must
             // not start against a half-built or half-restored workspace.
             migrateBridge.startAutoPrompt()
+        }
+    }
+
+    // Second fit, after the nested splits have settled. Idempotent: a layout
+    // that already holds the approved sizes is left alone.
+    Timer {
+        id: settleFitTimer
+        interval: 400
+        repeat: false
+        onTriggered: {
+            root.fitDefaultColumns()
+            console.log("[layout] settled sizes:",
+                        "scenes", dockLayout.panelWidth("scenes"),
+                        "sources", dockLayout.panelWidth("sources"),
+                        "stats", dockLayout.panelWidth("stats"),
+                        "band", dockLayout.panelHeight("mixer"))
         }
     }
 
@@ -2278,9 +2354,39 @@ ApplicationWindow {
                 previewBridge.capture("12-engine-ready-events")
                 break
             case 23:
-                // Default KDDW layout: no restore has run in --verify mode.
+                // Default KDDW layout: the approved composition (docs/mockups/
+                // ui-studio-v4.html). Asserted, not just captured: Scenes 176,
+                // Sources 226, Preview flex, Stats 186, audio band 182, and
+                // Controls a closed tab in the Stats group. A composition drift
+                // is a failed gate, not a screenshot someone has to notice.
                 previewBridge.capture("13-docked-default")
                 console.log("[verify] default layout:", dockLayout.panelReport())
+                {
+                    const report = JSON.parse(dockLayout.panelReport())
+                    const byName = {}
+                    for (let i = 0; i < report.panels.length; ++i)
+                        byName[report.panels[i].name] = report.panels[i]
+                    const scenesW = dockLayout.panelWidth("scenes")
+                    const sourcesW = dockLayout.panelWidth("sources")
+                    const statsW = dockLayout.panelWidth("stats")
+                    const bandH = dockLayout.panelHeight("mixer")
+                    console.log("[verify] composition: scenes", scenesW,
+                                "sources", sourcesW, "stats", statsW, "band", bandH)
+                    root.verifyAssert("composition Scenes 176 px",
+                                      Math.abs(scenesW - 176) <= 3)
+                    root.verifyAssert("composition Sources 226 px",
+                                      Math.abs(sourcesW - 226) <= 3)
+                    root.verifyAssert("composition Stats 186 px",
+                                      Math.abs(statsW - 186) <= 3)
+                    root.verifyAssert("composition audio band 182 px",
+                                      Math.abs(bandH - 182) <= 3)
+                    root.verifyAssert("composition Controls is a closed tab",
+                                      byName.controls !== undefined
+                                      && byName.controls.open === false)
+                    root.verifyAssert("composition Stats visible",
+                                      byName.stats !== undefined
+                                      && byName.stats.open === true)
+                }
                 break
             case 24:
                 // Tab Stats into the Controls group (two panels, one group).

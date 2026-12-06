@@ -38,8 +38,50 @@ Rectangle {
     // docked (300 px) panel: the values stay the same, the table just stops
     // pretending it has room for all five.
     readonly property bool showOutputTime: root.width >= 420
+    readonly property bool showOutputBitrate: root.width >= 260
     readonly property bool showOutputSkipped: root.width >= 500
     readonly property bool showOutputSpeed: root.width >= 600
+
+    // At the approved 186 px column the full instrument labels elide to
+    // nonsense ("Frame time (ren...", "Frames skipped (pipeli..."). The mockup's
+    // own narrow stats use short tracked labels (ENCODE, COMPOSE, DROPPED), so
+    // the dock switches to them below 240 px; widen or float the dock and the
+    // full labels come back. Only the wording changes: the rows, their order
+    // and the "Choose statistics" selection are the user's.
+    readonly property bool compact: root.width > 0 && root.width < 240
+
+    function shortLabel(statId) {
+        switch (statId) {
+        case "fps": return qsTr("FPS")
+        case "frame_interval": return qsTr("INTERVAL")
+        case "frame_time": return qsTr("RENDER")
+        case "max_frame": return qsTr("WORST")
+        case "lagged": return qsTr("MISSED")
+        case "dropped": return qsTr("DROPPED")
+        case "renderer": return qsTr("COMPOSITOR")
+        case "gpu_pass": return qsTr("COMPOSE")
+        case "gpu_wait": return qsTr("GPU WAIT")
+        case "gpu_stalls": return qsTr("GPU STALLS")
+        case "proc_cpu": return qsTr("CPU")
+        case "proc_gpu": return qsTr("GPU")
+        case "proc_mem": return qsTr("MEMORY")
+        case "proc_vram": return qsTr("VRAM")
+        case "sys_cpu": return qsTr("SYS CPU")
+        case "sys_mem": return qsTr("SYS MEM")
+        case "gpu": return qsTr("GPU")
+        case "vram_used": return qsTr("VRAM")
+        case "disk_free": return qsTr("DISK")
+        case "scene_count": return qsTr("SCENES")
+        default: return ""
+        }
+    }
+
+    // The renderer row's value is the backend's own name ("GPU: NVIDIA …"),
+    // a static fact that cannot fit 186 px; the mockup's narrow stats carry
+    // metrics only. Every other chosen row stays.
+    function compactHidden(statId) {
+        return statId === "renderer"
+    }
 
     function statusColor(status) {
         if (status === "ok")
@@ -200,7 +242,8 @@ Rectangle {
                                     required property real progress
                                     required property bool shown
 
-                                    visible: shown
+                                    visible: shown && (!root.compact
+                                                      || !root.compactHidden(statId))
                                     Layout.fillWidth: true
                                     spacing: 0
 
@@ -211,7 +254,9 @@ Rectangle {
 
                                         Text {
                                             Layout.fillWidth: true
-                                            text: rowCell.label
+                                            text: root.compact && root.shortLabel(rowCell.statId) !== ""
+                                                  ? root.shortLabel(rowCell.statId)
+                                                  : rowCell.label
                                             color: Theme.muted
                                             font.family: Theme.uiFont
                                             font.pixelSize: Theme.fontTable
@@ -221,7 +266,7 @@ Rectangle {
                                         // One right edge for every number in
                                         // every column (C12).
                                         Text {
-                                            Layout.preferredWidth: 82
+                                            Layout.preferredWidth: root.compact ? 72 : 82
                                             text: rowCell.value
                                             color: root.statusColor(rowCell.status)
                                             font.family: Theme.monoFont
@@ -323,6 +368,7 @@ Rectangle {
                         }
                         Text {
                             Layout.preferredWidth: 72
+                            visible: root.showOutputBitrate
                             text: qsTr("Bitrate")
                             color: Theme.faint
                             font.family: Theme.monoFont
@@ -405,6 +451,7 @@ Rectangle {
 
                                 Text {
                                     Layout.preferredWidth: 72
+                                    visible: root.showOutputBitrate
                                     text: outputRow.bitrateText
                                     color: Theme.muted
                                     font.family: Theme.monoFont

@@ -4543,6 +4543,17 @@ QString EngineBridge::settingsJson()
     return json;
 }
 
+bool EngineBridge::fileExists(const QString &path) const
+{
+    // The engine's media source opens the transition path as given (a relative
+    // path resolves against the process working directory), so QFileInfo is the
+    // same question the engine answers when it tries to play the stinger.
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty())
+        return false;
+    return QFileInfo::exists(trimmed);
+}
+
 void EngineBridge::autoSelectEncoderForFreshProfile(const QStringList &available)
 {
     if (m_autoEncoderDone || m_profileStore == nullptr || !m_ready)

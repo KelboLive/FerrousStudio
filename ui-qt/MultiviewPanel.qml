@@ -1143,14 +1143,22 @@ Rectangle {
 
                     Text {
                         Layout.fillWidth: true
-                        text: multiviewBridge.lastError !== "" ? multiviewBridge.lastError
-                                                              : multiviewBridge.status
-                        color: multiviewBridge.lastError !== "" ? Theme.warn : Theme.faint
+                        visible: multiviewBridge.lastError === ""
+                        text: multiviewBridge.status
+                        color: Theme.faint
                         font.family: Theme.monoFont
                         font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                         maximumLineCount: 4
                         elide: Text.ElideRight
+                    }
+
+                    // The bridge's own failure text, when there is one.
+                    FerrousBanner {
+                        Layout.fillWidth: true
+                        active: multiviewBridge.lastError !== ""
+                        tone: "warn"
+                        title: multiviewBridge.lastError
                     }
                 }
             }

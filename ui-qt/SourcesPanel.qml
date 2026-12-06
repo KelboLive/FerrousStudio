@@ -720,21 +720,35 @@ Rectangle {
                 }
             }
 
-            // Empty / engine-off state (C07).
+            // Empty / loading / engine-off state (C07). A slow boot is the
+            // bridge's "starting" phase, not the false failure "engine is not
+            // running"; an apply is its own phase and says so.
             FerrousEmptyState {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 visible: engineBridge.sources.length === 0
                 glyph: "\uE8B7"
-                title: engineBridge.loaded
+                busy: engineBridge.busy
+                title: engineBridge.state === "failed" ? qsTr("The engine could not start")
+                     : engineBridge.state === "starting" ? qsTr("Starting the engine…")
+                     : engineBridge.state === "applying" ? qsTr("Applying settings…")
+                     : engineBridge.loaded
                        ? qsTr("No sources in %1").arg(engineBridge.activeSceneName)
                        : qsTr("The engine is not running")
-                body: engineBridge.loaded
-                      ? qsTr("Add a display, a window or a test pattern to start building this scene.")
-                      : qsTr("Scenes and sources load when ferrous_ffi.dll is available.")
-                primaryText: engineBridge.loaded ? qsTr("Add source") : qsTr("Re-scan")
+                body: engineBridge.state === "failed"
+                      ? qsTr("Diagnostics carries the engine's own error and the log path.")
+                      : engineBridge.state === "starting"
+                        ? qsTr("Sources appear as soon as the engine reports ready.")
+                        : engineBridge.state === "applying"
+                          ? qsTr("The collection comes back as soon as the new settings land.")
+                          : engineBridge.loaded
+                            ? qsTr("Add a display, a window or a test pattern to start building this scene.")
+                            : qsTr("Scenes and sources load when ferrous_ffi.dll is available.")
+                primaryText: engineBridge.busy ? ""
+                             : engineBridge.loaded && engineBridge.state !== "failed"
+                               ? qsTr("Add source") : qsTr("Re-scan")
                 onPrimaryClicked: {
-                    if (engineBridge.loaded)
+                    if (engineBridge.loaded && engineBridge.state !== "failed")
                         root.openAddMenu()
                     else
                         engineBridge.probe()
@@ -742,33 +756,23 @@ Rectangle {
             }
 
             // A refused group action or drop: the engine's own text, inline, until the next action.
-            Text {
+            FerrousBanner {
                 Layout.fillWidth: true
                 Layout.leftMargin: Theme.space4
                 Layout.rightMargin: Theme.space3
-                visible: root.actionError !== ""
-                text: root.actionError
-                color: Theme.warn
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
-                wrapMode: Text.WordWrap
-                maximumLineCount: 3
-                elide: Text.ElideRight
-                Accessible.role: Accessible.AlertMessage
-                Accessible.name: root.actionError
+                active: root.actionError !== ""
+                tone: "warn"
+                title: root.actionError
             }
 
             // One error line, and only when there is one (C15: no status run-on).
-            Text {
+            FerrousBanner {
                 Layout.fillWidth: true
                 Layout.leftMargin: Theme.space4
                 Layout.rightMargin: Theme.space3
-                visible: engineBridge.lastError !== "" && root.actionError === ""
-                text: engineBridge.lastError
-                color: Theme.warn
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
-                elide: Text.ElideRight
+                active: engineBridge.lastError !== "" && root.actionError === ""
+                tone: "warn"
+                title: engineBridge.lastError
             }
         }
     }

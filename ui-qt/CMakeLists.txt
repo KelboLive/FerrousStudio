@@ -192,6 +192,7 @@ set(FERROUS_QML_FILES
     FerrousIcon.qml
     FerrousSegmented.qml
     FerrousEmptyState.qml
+    FerrousBanner.qml
     FerrousField.qml
     FerrousCheck.qml
     FerrousCombo.qml

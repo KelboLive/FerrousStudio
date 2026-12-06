@@ -214,6 +214,11 @@ public:
     // Current engine settings document (for diagnostics and the generation
     // change verify step). Empty on error.
     Q_INVOKABLE QString settingsJson();
+    // A path check for editors that name a media file (a stinger/matte
+    // transition). QML cannot stat a path; the engine's media source opens the
+    // same string, so a missing file is a real "no video will play" condition.
+    // Empty is false: callers treat an empty path as "no media chosen".
+    Q_INVOKABLE bool fileExists(const QString &path) const;
     // First-run default: when the shell has a fresh profile, the engine is still on the stock
     // libx264 encoder, and pre-flight proved NVENC, switch to h264_nvenc with the measured low-GPU
     // profile (p3, no B-frames, balanced effort) once. Never overwrites a saved or chosen encoder.
