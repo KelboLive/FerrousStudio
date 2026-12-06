@@ -46,6 +46,7 @@ members = [
     "crates/ferrous-obs",
     "crates/ferrous-tiktok",
     "crates/ferrous-tiktok-ffi",
+    "crates/ferrous-ffgpu",
     "tools/obs-host",
     "plugins/vst3-test-gain",
     "crates/ferrous-plugin-api",
