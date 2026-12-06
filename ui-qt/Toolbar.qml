@@ -5,12 +5,13 @@ import QtQuick.Window
 
 // App bar (docs/mockups/ui-studio-v4.html "appbar", 44 px): the FERROUS wordmark, the
 // collection and profile chips, the command-palette entry, fps and dropped-frame chips, the REC
-// chip (a Record button while idle), the View menu and the overflow menu.
+// chip (a Record button while idle) and the single trailing "..." key, which opens the View menu
+// (panels, appearance, layout, stream, About).
 //
 // There is no theme control here any more. Theme and glass level live in View -> Appearance
 // (AppearancePopover); keys 1, 2 and 3 still switch theme from anywhere. The engine state chip
 // moved to the status bar, which already carried it, and Stream start/stop moved to the
-// overflow menu (the Controls dock owns the session actions).
+// "..." menu (the Controls dock owns the session actions).
 //
 // Every number is real or absent: fps and dropped frames come from the stats sample and show a
 // dash until there is one (never a 0), and a collection or profile name the store has not
@@ -279,7 +280,7 @@ Rectangle {
     AppearancePopover {
         id: appearance
         parent: viewButton
-        x: 0
+        x: viewButton.width - width
         y: viewButton.height + Theme.space1
         onDismissed: viewButton.forceActiveFocus(Qt.BacktabFocusReason)
     }
@@ -355,6 +356,8 @@ Rectangle {
             implicitHeight: Theme.controlMd
             accent: !live
             danger: live
+            // Live is the mockup's red pill (radius 999); idle stays a control-radius button.
+            radius: live ? Theme.pill(height) : Theme.radiusSm
             // The visible text carries a glyph and a clock; the name is the action in words.
             Accessible.name: live ? qsTr("Stop recording")
                              : controlsBridge.record.pending ? qsTr("Starting recording")
@@ -372,18 +375,26 @@ Rectangle {
             HoverHandler { id: recordHover }
         }
 
+        // The one trailing key of the approved bar ("..."): it opens the whole View menu, which
+        // now also carries Layout and Stream. The id stays `viewButton` for the focus hooks.
         FerrousButton {
             id: viewButton
-            text: qsTr("View")
-            compact: true
+            iconOnly: true
+            glyph: "\uE712"
             implicitHeight: Theme.controlMd
+            implicitWidth: Theme.controlMd
+            Accessible.name: qsTr("View and more")
+            Accessible.description: qsTr("View menu: panels, layout, appearance, stream")
+            ToolTip.visible: hovered
+            ToolTip.text: qsTr("View, layout and stream")
+            ToolTip.delay: 400
             onClicked: viewMenu.open()
         }
 
         FerrousMenu {
             id: viewMenu
             parent: viewButton
-            x: 0
+            x: viewButton.width - width
             y: viewButton.height + Theme.space1
             width: Theme.scaled(260)
 
@@ -525,41 +536,7 @@ Rectangle {
                 onTriggered: root.floatDockRequested()
             }
 
-            onOpened: root.menuOpenChanged(true)
-            onClosed: root.menuOpenChanged(false)
-        }
-
-        // The Menu closes on the same tick that its item fires, and a Popup opened inside that
-        // tick can be dismissed by the Menu's own outside-press handling. One zero-delay
-        // single shot lets the Menu finish closing first. It runs once per click, never idle.
-        Timer {
-            id: appearanceOpener
-            interval: 0
-            repeat: false
-            onTriggered: appearance.open()
-        }
-
-        // Overflow: layout, and the session action the bar no longer carries.
-        FerrousButton {
-            id: overflowButton
-            iconOnly: true
-            glyph: ""
-            implicitHeight: Theme.controlMd
-            implicitWidth: Theme.controlMd
-            Accessible.name: qsTr("More")
-            Accessible.description: qsTr("Layout, stream and app actions")
-            ToolTip.visible: hovered
-            ToolTip.text: qsTr("Layout, stream and app actions")
-            ToolTip.delay: 400
-            onClicked: overflowMenu.open()
-        }
-
-        FerrousMenu {
-            id: overflowMenu
-            parent: overflowButton
-            x: overflowButton.width - width
-            y: overflowButton.height + Theme.space1
-            width: Theme.scaled(220)
+            FerrousMenuRule { }
 
             FerrousMenuItem {
                 text: qsTr("Save layout")
@@ -593,12 +570,24 @@ Rectangle {
 
             FerrousMenuRule { }
 
-            // Identity and licences live with the app-level actions, not in View
-            // (View is docks and layout). The dialog never checks for updates.
+            // Identity and licences. The dialog never checks for updates.
             FerrousMenuItem {
                 text: qsTr("About Ferrous Studio…")
                 onTriggered: root.aboutRequested()
             }
+
+            onOpened: root.menuOpenChanged(true)
+            onClosed: root.menuOpenChanged(false)
+        }
+
+        // The Menu closes on the same tick that its item fires, and a Popup opened inside that
+        // tick can be dismissed by the Menu's own outside-press handling. One zero-delay
+        // single shot lets the Menu finish closing first. It runs once per click, never idle.
+        Timer {
+            id: appearanceOpener
+            interval: 0
+            repeat: false
+            onTriggered: appearance.open()
         }
     }
 }
