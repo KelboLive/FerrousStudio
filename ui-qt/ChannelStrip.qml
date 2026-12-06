@@ -673,7 +673,7 @@ Item {
             font.weight: Font.DemiBold
             Accessible.role: Accessible.StaticText
             Accessible.name: root.master ? qsTr("Master gain %1").arg(root.gainText)
-                                         : qsTr("%1 gain %2").arg(root.label, root.gainText)
+                                         : qsTr("%1 gain %2").arg(root.label).arg(root.gainText)
         }
 
         // ------------------------------------------------------------- keys
