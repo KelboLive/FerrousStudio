@@ -169,10 +169,10 @@ Rectangle {
     }
 
     // ---------------------------------------------------------------- pieces
+    // Flat dock cell: the mockup's 1 px grid hairline is the only edge.
     color: Theme.panelFill
-    radius: Theme.radius
-    border.width: 1
-    border.color: Theme.lineSoft
+    radius: 0
+    border.width: 0
 
     // 20 px pill for every state label (chip radius = h / 2).
     component Pill: Rectangle {

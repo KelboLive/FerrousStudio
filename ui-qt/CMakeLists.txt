@@ -191,6 +191,8 @@ set(FERROUS_QML_FILES
     FerrousButton.qml
     FerrousIcon.qml
     FerrousDockWidgetView.qml
+    FerrousSeparator.qml
+    FerrousGroup.qml
     FerrousSegmented.qml
     FerrousEmptyState.qml
     FerrousBanner.qml

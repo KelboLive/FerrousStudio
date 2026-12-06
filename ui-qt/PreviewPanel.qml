@@ -118,10 +118,11 @@ Rectangle {
     }
 
     // ------------------------------------------------------------------ frame
+    // Flat dock cell: the mockup's 1 px grid hairline is the only edge. The
+    // native child's clip keeps its own radius (Theme.radiusSm, below).
     color: Theme.panelFill
-    radius: Theme.radius
-    border.width: 1
-    border.color: Theme.lineSoft
+    radius: 0
+    border.width: 0
 
     // The native child's rounded clip follows the active palette radius.
     Binding {

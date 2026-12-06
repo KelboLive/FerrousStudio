@@ -30,10 +30,10 @@ Rectangle {
     property bool dockActive: false
     signal dockCommand(string command)
 
+    // Flat dock cell: the mockup's 1 px grid hairline is the only edge.
     color: detached ? Theme.panel : Theme.panelFill
-    radius: Theme.radius
-    border.width: 1
-    border.color: Theme.lineSoft
+    radius: 0
+    border.width: 0
 
     // The outputs table drops its narrower columns instead of overflowing a
     // docked (300 px) panel: the values stay the same, the table just stops

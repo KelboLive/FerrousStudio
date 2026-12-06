@@ -29,10 +29,10 @@ Rectangle {
     property bool dockActive: false
     signal dockCommand(string command)
 
+    // Flat dock cell: the mockup's 1 px grid hairline is the only edge.
     color: detached ? Theme.panel : Theme.panelFill
-    radius: Theme.radius
-    border.width: 1
-    border.color: Theme.lineSoft
+    radius: 0
+    border.width: 0
 
     // 16.7 ms is one frame at 60 Hz: the engine's own output cadence, and the
     // only deadline the budget brief states.

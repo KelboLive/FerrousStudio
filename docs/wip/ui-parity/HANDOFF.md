@@ -108,3 +108,44 @@ QML errors. A11y smoke 330–332 re-run on the new tokens: 87 contrast pairs × 
 Still structural, not this batch: the mockup's docks are flush 1 px-grid cells while KDDW keeps a
 dark splitter gap with its own handles; decide whether to chase it (KDDW `Separator`/splitter
 styling) or accept it as the documented dock-framework difference.
+
+### 2026-12-06 — grid-parity batch (flush 1 px cells, owner: "1:1 parity, no compromise")
+
+The owner rejected the remaining dock-framework difference: the mockup's studio area is
+`.studio{display:grid;gap:1px;background:var(--line)}` with **flat** `.dock` cells (no radius, no
+frame) and a `border-bottom:1px solid var(--line)` header rule. The build had rounded panels with
+their own `lineSoft` frame inside KDDW's 5 px window-coloured separator strips and a
+transparent `systemPalette.mid`-framed Group — a 9 px dark gutter per boundary, measured at
+x=174–182 in `parity-vibe-normal.png`. Four coordinated changes make the grid flush:
+
+* `Config::self().setSeparatorThickness(1)` in `main.cpp` (startup-only per KDDW's contract; also
+  sets `layoutSpacing`, which defaults to the same gap).
+* `FerrousSeparator.qml` via `separatorFilename()`: fill `Theme.border` (the mockup's `--line`),
+  the stock SeparatorView drag contract forwarded unchanged (press/release/move/double-click).
+* `FerrousGroup.qml` via `groupFilename()`: derived from KDDW's `Group.qml` with every property and
+  C++ hook byte-identical and exactly three visual changes — opaque `Theme.panelFill` on the flat
+  shells (`"transparent"` on Studio Glass, where stacking two 88 % films would erase the blobs),
+  radius 0, no frame. The stock file's transparent fill let the window background show through the
+  1 px content margin and the radius-2 corners around every cell.
+* The 16 dock-guest panel roots (`ScenesPanel` … `SoundboardPanel`, `BrowserPanel` was already
+  flat) lose `radius: Theme.radius` / their 1 px `lineSoft` frame: flat cells, the hairline is the
+  only edge. `FerrousTitleBar`'s bottom rule moves `lineSoft` → `Theme.border` (the mockup's
+  `.dockh` uses the full line token).
+
+Evidence (normal run, fresh layout, 1440 x 860): `ui-qt/build/verify/parity-grid-normal.png` —
+exactly 1 px `#1B2133` hairlines at every cell boundary (x=176 / 403 / 1253 at y=300; y=651 at
+x=600) and a 1 px `#1B2133` header rule at y=74; zero white pixels outside the app-bar text (124
+bright pixels, all text); startup column widths 176 / 226 / 186 / 182 — the mockup's grid columns
+verbatim; zero `dock chrome: … not found` fallbacks. A11y smoke 330–332: 87 contrast pairs × 3
+themes, 0 below 4.5; 140-stop focus chain, 0 unnamed.
+
+Two known costs / open points, not silently dropped:
+
+* **Resize is now a 1 px target.** The mockup has no resize at all; KDDW's drag lives on the
+  separator strip, so docking edges are hairline-aimed now (double-click still works). If the owner
+  wants a fatter invisible grab margin, the MouseArea can overhang its 1 px parent — untested, the
+  neighbouring Group's hover-claiming MouseArea likely eats the overlap.
+* **Control borders stay a11y-gated.** The mockup draws control borders in `--line`, which measures
+  1.31:1 on the panel — below the 3:1 floor `docs/A11Y-GAPS.md` §3 set for identifying edges. The
+  kit keeps `fieldEdge`/`selectedEdge` (≥3:1) on inputs and selected controls; a decorative sweep of
+  tile/hairline borders toward `--line` is queued as its own step, inputs stay gated.

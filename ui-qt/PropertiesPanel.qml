@@ -135,10 +135,10 @@ Rectangle {
             engineBridge.setSourceVisible(Number(source.id), !source.visible)
     }
 
+    // Flat dock cell: the mockup's 1 px grid hairline is the only edge.
     color: Theme.panelFill
-    radius: Theme.radius
-    border.width: 1
-    border.color: Theme.lineSoft
+    radius: 0
+    border.width: 0
 
     // The group whose Transform tab was already opened for it (-1: none), so choosing the Source
     // tab by hand on a group is not undone by the next refresh.

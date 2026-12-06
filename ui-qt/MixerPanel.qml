@@ -38,10 +38,10 @@ Rectangle {
     property bool dockActive: false
     signal dockCommand(string command)
 
+    // Flat dock cell: the mockup's 1 px grid hairline is the only edge.
     color: Theme.panelFill
-    radius: Theme.radius
-    border.width: Theme.borderWidth
-    border.color: Theme.lineSoft
+    radius: 0
+    border.width: 0
     // A dock dragged very small must not spill its rows over the frame; the
     // rows scroll (Flickable) and the master block clips.
     clip: true

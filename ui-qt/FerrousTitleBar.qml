@@ -133,12 +133,15 @@ TitleBarBase {
         }
     }
 
-    // The rule under the header.
+    // The rule under the header. The mockup's .dockh carries `border-bottom:
+    // 1px solid var(--line)` — the full line token, not the softened lineSoft
+    // hairline — and this rule is also what separates the header from the
+    // flat panel below it now that the panel root has no frame of its own.
     Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         height: Theme.dividerWidth
-        color: Theme.lineSoft
+        color: Theme.border
     }
 }

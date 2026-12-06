@@ -72,10 +72,10 @@ Rectangle {
     // palette needs the solid panel colour here; a translucent film over the
     // bright preview behind the float would wash out the controls. Graphite and
     // Broadcast resolve panelFill to the same opaque panel colour.
+    // Flat dock cell: the mockup's 1 px grid hairline is the only edge.
     color: Theme.glassy ? Theme.panel : Theme.panelFill
-    radius: Theme.radius
-    border.width: 1
-    border.color: Theme.lineSoft
+    radius: 0
+    border.width: 0
 
     component SectionLabel: Text {
         Layout.fillWidth: true

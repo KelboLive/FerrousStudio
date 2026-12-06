@@ -523,10 +523,10 @@ Rectangle {
 
     // Add menu under the rail, clamped to the dock so a narrow panel never
     // overhangs (the old point.x - 150 put it off the right edge).
+    // Flat dock cell: the mockup's 1 px grid hairline is the only edge.
     color: Theme.panelFill
-    radius: Theme.radius
-    border.width: 1
-    border.color: Theme.lineSoft
+    radius: 0
+    border.width: 0
 
     ColumnLayout {
         anchors.fill: parent

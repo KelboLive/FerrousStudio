@@ -450,10 +450,10 @@ Rectangle {
         return ("" + combo).toLowerCase().replace(/control/g, "ctrl").replace(/\s+/g, "").replace(/command/g, "meta").replace(/win/g, "meta");
     }
 
+    // Flat dock cell: the mockup's 1 px grid hairline is the only edge.
     color: Theme.panelFill
-    radius: Theme.radius
-    border.width: Theme.borderWidth
-    border.color: Theme.lineSoft
+    radius: 0
+    border.width: 0
     focus: true
 
     Accessible.role: Accessible.Grouping

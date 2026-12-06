@@ -341,10 +341,10 @@ Rectangle {
         }
     }
 
+    // Flat dock cell: the mockup's 1 px grid hairline is the only edge.
     color: Theme.panelFill
-    radius: Theme.radius
-    border.width: Theme.borderWidth
-    border.color: Theme.lineSoft
+    radius: 0
+    border.width: 0
 
     // Keeping the combo and the public int in sync in both directions: the
     // verify case writes sessionPreset from outside, a click writes it here.

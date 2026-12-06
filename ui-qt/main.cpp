@@ -195,6 +195,30 @@ public:
                     KDDockWidgets::QtQuick::ViewFactory::dockwidgetFilename());
     }
 
+    // The mockup's studio grid (.studio: gap 1 px, background var(--line)) is a
+    // flush grid of flat cells separated by 1 px line-colour hairlines. KDDW's
+    // stock separator is a 5 px systemPalette.window strip between group
+    // frames; FerrousSeparator.qml paints the hairline instead. The thickness
+    // itself is Config::setSeparatorThickness(1) below (startup-only).
+    QUrl separatorFilename() const override
+    {
+        return pick(QStringLiteral("FerrousSeparator.qml"),
+                    KDDockWidgets::QtQuick::ViewFactory::separatorFilename());
+    }
+
+    // The stock Group.qml is a transparent, 1 px systemPalette.mid-framed
+    // rectangle with a 1 px content margin, so the window background showed
+    // through the margin strip and the corner radius around every dock cell.
+    // FerrousGroup.qml keeps the identical C++ wiring (groupCpp, titleBar/
+    // tabbar loaders, stack layout, MDI resize helpers) and repaints: opaque
+    // panel fill on the flat shells, transparent on Studio Glass (where the
+    // guest panel supplies its own violet film), no frame, no radius.
+    QUrl groupFilename() const override
+    {
+        return pick(QStringLiteral("FerrousGroup.qml"),
+                    KDDockWidgets::QtQuick::ViewFactory::groupFilename());
+    }
+
 private:
     static QUrl pick(const QString &file, const QUrl &fallback)
     {
@@ -239,6 +263,13 @@ int main(int argc, char *argv[])
     KDDockWidgets::Config::self().setFlags(dockFlags);
     // Owned by KDDW from here on (it must not be deleted by us).
     KDDockWidgets::Config::self().setViewFactory(new FerrousViewFactory());
+    // Mockup grid parity: docks are separated by a single 1 px line-colour
+    // hairline (FerrousSeparator.qml), not KDDW's default 5 px window-coloured
+    // strip. Startup-only per KDDW's contract; also sets layoutSpacing, which
+    // defaults to the separator thickness (the two describe the same gap).
+    // Resize remains available on the 1 px strip; the dock frames no longer
+    // add their own margins, so cells sit flush like the mockup's .studio grid.
+    KDDockWidgets::Config::self().setSeparatorThickness(1);
 
     // The Qt Quick frontend has no segmented drop indicator in 2.5.1; keep the
     // working Classic indicator and log no unsupported-feature warnings.
