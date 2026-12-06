@@ -155,3 +155,36 @@ publication rate. A run whose horizontal preview ends on its local gradient is m
 When in doubt, choose the CPU-side, allocation-removal or copy-removal change. Those improve the
 app without spending GPU. A change that makes the GPU busier is not an optimisation under this
 budget, even if it makes a number smaller somewhere else.
+
+---
+
+## 5. Measured: the Qt window presents twice per painted frame (2026-12-05)
+
+The 240 Hz panel exposed a UI cost unrelated to the engine. With a live preview the Qt window paints
+**~62-63 QML frames/s** (`updatePaintNode` counted for 16 s) but reports **~125-130 presents/s**
+(`QQuickWindow::frameSwapped`, and the app's fps readout). A minimal Qt Quick window on the same box
+reports exactly one swap per frame (240/240), so the extra frame is ours.
+
+The strongest candidate, from the code and the timing: `TextureNode` re-binds its texture
+(`QSGSimpleTextureNode::setTexture` in `acquireForRender`) inside `beforeRendering`, after the
+scene-graph sync. That call marks the node dirty and schedules a second, same-content frame for the
+next vsync. It is one extra full-window QML composite per preview frame; the engine's own compose is
+unaffected.
+
+Experiment (same build, temporary C++ present counter, 9 s static desktop each): **both `setTexture`
+calls disabled → 65-68 presents/s**; restored → 126-129/s. A same-pointer guard (`if (texture() !=
+next)`) changes nothing because the engine's 3-slot ring hands a different wrapper every frame.
+That pins the second frame on the post-sync bind, not on the timer or the render loop.
+
+Landed with this note (both remove work, neither adds a pass):
+
+- **One shared 16 ms preview driver** (`textureitem.cpp`) instead of every preview item calling
+  `update()`/`window->update()` from its own timer, which let several items request several frames
+  per period (the 155 fps reading the operator first saw).
+- **The diagnostic `mappingText` no longer embeds the per-frame serial** and refreshes at 1 Hz; it
+  used to change 60 times a second, so the QML Text was relaid out every frame.
+
+Still open (needs a QSG change, not a timer): rebind the slot texture during sync/draw rather than
+`beforeRendering`, or wrap the shared texture in one `QSGDynamicTexture` whose update does not mark
+the node dirty. Until then the UI composites each preview frame twice. Measure with `nvidia-smi`
+GPU-busy before/after; the app's fps readout counts swaps, not painted frames.

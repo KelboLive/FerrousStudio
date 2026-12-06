@@ -1,5 +1,6 @@
 #include "verticalpreviewcontroller.h"
 #include "enginebridge.h"
+#include "textureitem.h"
 
 #include "ferrous.h"
 
@@ -1074,10 +1075,10 @@ void VerticalTextureItem::onTick()
     if (!visible || !controller->demandSignal())
         return;
 
-    update();
-    // Qt Quick's render loop drops to a low-power cadence when the scene has no
-    // animations; a live preview must keep producing frames at the ring's pace.
-    w->update();
+    // The vertical pane shares the one preview driver with the program pane. Report liveness
+    // only: the driver dirties every live item and requests one window frame per 16 ms, so two
+    // panes cannot present twice per period (or at the display refresh).
+    requestPreviewFrame(this);
 }
 
 void VerticalTextureItem::setHasFrame(bool hasFrame)

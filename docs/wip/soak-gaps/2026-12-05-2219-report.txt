@@ -1,0 +1,53 @@
+Ferrous A/V soak
+started:   2026-12-05T22:19:02.3904555-05:00
+shell:     qt
+exe:       D:\Kelbo AI Dashboard Projects\FerrousStudio\target\qt-package\FerrousStudio-Qt\ferrous_qt.exe | 11,621,888 bytes |  | SHA-256 646E4DB718F84BC902CCB0B175CB44512DFD31597C6A016B30907BCCAF8E9597
+ffprobe:   C:\Users\Administrator\AppData\Local\Microsoft\WinGet\Links\ffprobe.exe
+host gpu:  NVIDIA GeForce RTX 4070 Ti SUPER, 621.01
+config:    C:\Users\Administrator\AppData\Local\Temp\ferrous-soak-config-20261205-221902 (isolated preset store + engine log; no profile is read)
+scene:     engine default (Scene / Display Capture, desktop + mic audio)
+requested: 30 min; no encoder, size or rate is asserted (the shell applies its compiled defaults and may auto-select NVENC on a fresh profile; NOT authoritative)
+record dir: C:\Users\Administrator\Videos
+expected:  30 min of wall clock only; frames are counted from the measured stream, never from these settings
+output:    C:\Users\Administrator\AppData\Local\Temp\ferrous-soak-20261205-221902.mkv
+hotkey:    Ctrl+Alt+Shift+F12
+
+recording: C:\Users\Administrator\Videos\2026-12-05 22-19-11.mkv
+
+--- ffprobe (measured) ---
+file:                  C:\Users\Administrator\AppData\Local\Temp\ferrous-soak-20261205-221902.mkv
+size:                  366,061,706 bytes (349.10 MiB)
+container duration:    1826.991 s
+video stream:          h264 (profile High), 1920x1080, r_frame_rate 60/1 (60.000 fps), avg_frame_rate 60/1 (60.000 fps), duration 1826.950 s (ffprobe stream duration)
+video encoder:         format tags.encoder 'Lavf63.21.100'
+audio stream:          aac, 48000 Hz, 2 ch, duration 1826.991 s (ffprobe stream duration)
+media start:           video 0.000 s, audio 0.000 s
+last PTS:              video 1826.933 s, audio 1826.965 s
+video frames:          109617 (packets with a PTS)
+expected frames:       109617 = 1826.950 s (video duration, ffprobe stream duration) x 60.000 fps (avg_frame_rate)
+frame-count shortfall: 0 (0.000% of expected; gate 0.100%) - measured packets vs average rate x duration
+PTS gaps > 1.5 frame:   0 (largest 0.000 s; the gaps represent 0 frame slots)
+A/V duration delta:    -0.041 s (video 1826.950 s - audio 1826.991 s)
+A/V start offset:      0.000 s (audio - video)
+measured wall clock:   1821.046 s
+
+--- host GPU (nvidia-smi) ---
+device:               NVIDIA GeForce RTX 4070 Ti SUPER, 621.01
+rule:                 >60% 3D utilisation for >60 s invalidates the run (the app's own encode is not counted); a legitimately heavy scene can trip it, so re-run on a quiet host
+series:               C:\Users\Administrator\AppData\Local\Temp\ferrous-soak-20261205-221902.mkv.gpu.csv
+sampling:             3 s, nvidia-smi utilization.gpu,memory.used,utilization.encoder
+samples:              602 (602 usable, 0 failed)
+gpu utilisation:      mean 2.3%, max 9.0%, samples > 60%: 0, longest continuous > 60%: 0.0 s
+encoder utilisation:  max n/a (context only; the app's own encode raises this, so it never gates)
+host quiet:           yes - longest stretch above 60% is 0.0 s (limit 60 s)
+
+--- checks ---
+A/V gate (limit 0.500 s):        PASS  delta 0.041 s = video 1826.950 s (ffprobe stream duration) - audio 1826.991 s (ffprobe stream duration)
+timestamp discontinuity:          none [report only; -FailOnGaps gates it]
+frame-count gate (limit 0.100%): PASS  shortfall 0 of 109617 expected = 0.000% (measured 109617 packets; expected = 1826.950 s x 60.000 fps)
+
+RESULT: PASS
+
+elapsed: 1838.8 s
+recording: C:\Users\Administrator\AppData\Local\Temp\ferrous-soak-20261205-221902.mkv
+config:    C:\Users\Administrator\AppData\Local\Temp\ferrous-soak-config-20261205-221902

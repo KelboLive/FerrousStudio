@@ -4,6 +4,8 @@
 #include "videoproducer.h"
 
 #include <QDebug>
+#include <QElapsedTimer>
+#include <QHash>
 #include <QQuickWindow>
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
@@ -24,6 +26,74 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+
+namespace {
+// One redraw timer for every preview item in the process. A per-item `update()` + `window->update()`
+// meant several items fired at different phases and the window presented two to four times per
+// 16 ms period (measured 155-199 fps while the engine ran at 60). This collects every live item
+// into one tick: it dirties them all and requests the window frame once, in the same callback.
+class PreviewFrameDriver : public QObject
+{
+public:
+    PreviewFrameDriver()
+    {
+        m_timer.setInterval(16); // ~62.5/s, the nearest whole-millisecond cadence to 60
+        m_timer.setTimerType(Qt::PreciseTimer);
+        connect(&m_timer, &QTimer::timeout, this, [this] {
+            const qint64 now = m_clock.elapsed();
+            for (auto it = m_items.begin(); it != m_items.end();) {
+                PreviewRequest &req = it.value();
+                if (!req.window || now - req.lastAsk > 250) {
+                    it = m_items.erase(it);
+                    continue;
+                }
+                it.key()->update();
+                ++it;
+            }
+            if (m_items.isEmpty())
+                m_timer.stop();
+        });
+        m_clock.start();
+    }
+
+    void request(QQuickItem *item)
+    {
+        QQuickWindow *w = item->window();
+        if (!w)
+            return;
+        if (!m_items.contains(item)) {
+            // A destroyed item/window inside the 250 ms window must not be dereferenced.
+            connect(item, &QObject::destroyed, this, [this, item] { m_items.remove(item); });
+        }
+        m_items.insert(item, PreviewRequest{w, m_clock.elapsed()});
+        if (!m_timer.isActive())
+            m_timer.start();
+    }
+
+private:
+    struct PreviewRequest
+    {
+        QQuickWindow *window = nullptr;
+        qint64 lastAsk = 0;
+    };
+    QHash<QQuickItem *, PreviewRequest> m_items;
+    QElapsedTimer m_clock;
+    QTimer m_timer;
+};
+
+PreviewFrameDriver &previewDriver()
+{
+    // Intentionally not destroyed: a static QObject would outlive QCoreApplication and warn.
+    static PreviewFrameDriver *driver = new PreviewFrameDriver;
+    return *driver;
+}
+} // namespace
+
+void requestPreviewFrame(QQuickItem *item)
+{
+    if (item)
+        previewDriver().request(item);
+}
 
 namespace {
 
@@ -225,7 +295,7 @@ public:
         QSGTexture *old = m_qsg;
         m_qsg = next;
         setOwnsTexture(false);
-        setTexture(next);
+        if (texture() != next) setTexture(next);
         if (old && old != next && !qsgIsEngineOwned(old))
             delete old;
 
@@ -428,7 +498,7 @@ public:
         QSGTexture *old = m_qsg;
         m_qsg = slot->qsg;
         setOwnsTexture(false);
-        setTexture(slot->qsg);
+        if (texture() != slot->qsg) setTexture(slot->qsg);
         // Engine wrappers are owned by their slot cache. A local wrapper is
         // retired for a few frames: the GPU may still sample it.
         if (old && old != slot->qsg && !qsgIsEngineOwned(old))
@@ -673,6 +743,7 @@ TextureItem::TextureItem(QQuickItem *parent)
 
     m_tick.setInterval(16);
     m_tick.setTimerType(Qt::PreciseTimer);
+    m_mappingClock.start();
     connect(&m_tick, &QTimer::timeout, this, &TextureItem::onTick);
 
     connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) {
@@ -830,31 +901,34 @@ void TextureItem::onTick()
     // Re-poll every tick while the engine preview is enabled so a slow or
     // stalled engine cannot break the acquire -> Wait -> draw -> signal loop.
     const bool engineLive = m_engineSource && m_engineSource->enabled();
-    if (serial != m_lastSerial || engineLive) {
+    if (serial != m_lastSerial || engineLive)
         m_lastSerial = serial;
-        update();
+
+    // Report liveness only. The shared driver marks every live item dirty and requests one window
+    // frame per 16 ms, so several preview items cannot present several times per period.
+    requestPreviewFrame(this);
+
+    // 1 Hz is plenty for a diagnostic overlay; refreshing it every tick made the text itself a
+    // second reason to repaint.
+    if (!m_mappingClock.isValid() || m_mappingClock.elapsed() >= 1000) {
+        m_mappingClock.restart();
+        updateMappingText();
     }
-
-    // Qt Quick's render loop can drop into a low-power cadence when the scene
-    // has no QML animations. A live preview must keep producing frames, so
-    // drive the window explicitly at the producer cadence.
-    w->update();
-
-    updateMappingText();
 }
 
 void TextureItem::updateMappingText()
 {
     QString text;
     if (m_engineSource) {
+        // No per-frame serial here: it changed 60 times a second, so the QML Text that shows this
+        // diagnostic was relaid out every frame and forced a second present per tick.
         text = QStringLiteral("item %1x%2 | engine %3x%4 BGRA8 | gen %5 | "
-                              "serial %6 | %7 fps | %8")
+                              "%6 fps | %7")
                    .arg(size().width(), 0, 'f', 0)
                    .arg(size().height(), 0, 'f', 0)
                    .arg(m_engineSource->width())
                    .arg(m_engineSource->height())
                    .arg(m_engineSource->generation())
-                   .arg(m_engineSource->serial())
                    .arg(m_engineSource->fps(), 0, 'f', 1)
                    .arg(m_engineSource->statusText());
     } else if (m_producer) {
@@ -1118,3 +1192,6 @@ void TextureItem::releaseResources()
         qInfo() << "[texture] released QSG node and imported texture on render thread";
     }
 }
+
+
+

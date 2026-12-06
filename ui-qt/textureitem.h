@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QPointer>
+#include <QElapsedTimer>
 #include <QQuickItem>
 #include <QTimer>
 
@@ -11,6 +12,15 @@
 class VideoProducer;
 class EnginePreviewSource;
 class TextureNode;
+class QQuickWindow;
+
+// Shared redraw driver for the preview items. Each preview used to call `update()` and
+// `window->update()` from its own 16 ms timer, so several items fired at different phases and the
+// window presented two to four times per period (the 155-199 fps the operator saw) even though the
+// engine runs at 60. Every preview item now only reports that it is live; one 16 ms tick dirties
+// all of them and requests one frame per window, so a frame can only be presented once per period.
+// The driver stops when no item has reported for 250 ms, so an idle window is not repainted.
+void requestPreviewFrame(QQuickItem *item);
 
 // QQuickItem that draws a D3D11 shared texture produced outside Qt as a normal
 // scene-graph node. Because it is ordinary QSG content, QML popups, overlays
@@ -72,6 +82,7 @@ private:
     quint64 m_lastSerial = 0;
     QSize m_lastRequested;
     QString m_mappingText;
+    QElapsedTimer m_mappingClock;
     bool m_hasFrame = false;
     std::atomic<bool> m_connectedRenderSignals{false};
 
