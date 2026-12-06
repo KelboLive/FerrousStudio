@@ -77,3 +77,34 @@ All five are resolved (owner, 2026-12-06):
 3. Convert the remaining stock `Menu {}` blocks (Scenes/Sources context menus etc.) to `FerrousMenu` + `FerrousMenuItem`.
 4. Fold rail actions into the title bar if the double header still reads as two rows.
 5. Only then move rows in `docs/UI-REDESIGN-COVERAGE.md`, each with its capture name.
+
+## 7. Result log
+
+### 2026-12-06 — vibe-parity batch (white edges + palette drift)
+
+Owner feedback on `parity-dock-chrome-normal.png`: "white edges are hideous … not at all very
+similar to the mockup". Pixel forensics found two concrete causes, both fixed:
+
+* **White edges.** KDDW's stock `DockWidgetView.qml` is a `Rectangle` with no `color` — opaque
+  white. Our panels are rounded (`Theme.radius` 12), so pure `#FFFFFF` showed through the corner
+  cut-outs wherever docks met (measured in the old capture at the Scenes/Sources boundary, and at
+  every dock edge, on all three themes). Fixed by `FerrousDockWidgetView.qml` (same contract,
+  `color: "transparent"`) wired through `FerrousViewFactory::dockwidgetFilename()`; a missing
+  resource degrades to the stock file, same `pick()` path as the title bar.
+* **Palette drift.** Graphite had drifted warm/gray next to the mockup's cool blue-blacks, and the
+  `QPalette` seed left `Mid`/`Dark`/`Light`/`Midlight`/`Shadow` unset, so KDDW's `Group.qml` frame
+  (`systemPalette.mid`) and any Basic-style fallback drew system neutrals (`#282828` strips, the
+  white view). Graphite tokens now match `ui-studio-v4.html :root` verbatim (`--bg #04050a`,
+  `--panel #0a0c15`, `--raise #10131d`, `--line #1b2133`, `--text #f4f7ff`, `--muted #9aa6bd`,
+  `--accent #5f8bff`, `--accent2 #22d3ee`) with two documented AA-gated exceptions: `faint` stays
+  `#7b8798` because the mockup's `#6b7691` measures 4.29:1 on panel (< 4.5 floor), and the palette
+  seed sets every role KDDW or a Basic control can read.
+
+Evidence (normal run, fresh layout, 1440 x 860): `ui-qt/build/verify/parity-vibe-normal.png` —
+zero white pixels in the old wedge zone, zero `dock chrome: … not found` fallback warnings, zero
+QML errors. A11y smoke 330–332 re-run on the new tokens: 87 contrast pairs × 3 themes, 0 below
+4.5; 140-stop focus chain, 0 unnamed.
+
+Still structural, not this batch: the mockup's docks are flush 1 px-grid cells while KDDW keeps a
+dark splitter gap with its own handles; decide whether to chase it (KDDW `Separator`/splitter
+styling) or accept it as the documented dock-framework difference.

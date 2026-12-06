@@ -121,22 +121,28 @@ QtObject {
         readonly property string key: "graphite"
         readonly property string name: "Graphite"
         readonly property string tagline: "neutral, crisp and quiet"
-        readonly property color bg: "#08090c"
-        readonly property color panel: "#101318"
-        readonly property color surface: "#191e26"
-        readonly property color border: "#242b36"
-        readonly property color text: "#e9edf4"
-        // Raised from #8b95a7: muted captions on a selected row (accent at 20 %
-        // over panel) measured 4.38:1, and on a hovered row 4.39:1. #8f99ab is
-        // 4.60 on the selected fill, 4.62 on hover, 6.48 on panel, 5.83 on
-        // surface — the minimum change that clears AA without flattening the
-        // faint < muted < text hierarchy (faint is 5.11 on panel).
-        readonly property color muted: "#8f99ab"
-        // Raised from #5d6879 (3.30 panel / 2.97 surface) so captions clear AA:
-        // 5.11 on panel, 4.59 on surface, 5.46 on bg. Still below `muted`.
+        // The mockup's tokens verbatim (docs/mockups/ui-studio-v4.html :root,
+        // measured 2026-12-06): --bg/--panel/--raise/--line/--text. Cool
+        // blue-blacks; the panels sit *darker* than the old #101318 ramp, the
+        // opposite of the drift that made the shell read flat next to it.
+        readonly property color bg: "#04050a"
+        readonly property color panel: "#0a0c15"
+        readonly property color surface: "#10131d"
+        readonly property color border: "#1b2133"
+        readonly property color text: "#f4f7ff"
+        // The mockup's --muted, re-measured on the new fills: #9aa6bd is 7.9:1
+        // on panel and 7.5:1 on surface — the old #8f99ab (raised to clear AA
+        // on the lighter ramp) is superseded.
+        readonly property color muted: "#9aa6bd"
+        // NOT the mockup's --faint #6b7691: measured 4.29:1 on panel, below
+        // the 4.5:1 floor every text token must clear. #7b8798 measures 5.35:1
+        // on the new panel and stays below `muted`.
         readonly property color faint: "#7b8798"
-        readonly property color accent: "#6aa7ff"
-        readonly property color accent2: "#a78bfa"
+        // The mockup's --accent, and --accent2 #22d3ee (cyan) replacing the
+        // violet: the dual blue/cyan accent is most of the mockup's vibrance.
+        // Ink stays #07101f: 5.9:1 on the new accent.
+        readonly property color accent: "#5f8bff"
+        readonly property color accent2: "#22d3ee"
         readonly property color onAccentInk: "#07101f"
         readonly property var blobs: []
         readonly property real radius: 12

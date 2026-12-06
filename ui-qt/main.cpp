@@ -187,6 +187,14 @@ public:
                     KDDockWidgets::QtQuick::ViewFactory::tabbarFilename());
     }
 
+    // The stock DockWidgetView is a colorless Rectangle (opaque white); with
+    // our rounded panels it showed as white wedges in the corner cut-outs.
+    QUrl dockwidgetFilename() const override
+    {
+        return pick(QStringLiteral("FerrousDockWidgetView.qml"),
+                    KDDockWidgets::QtQuick::ViewFactory::dockwidgetFilename());
+    }
+
 private:
     static QUrl pick(const QString &file, const QUrl &fallback)
     {
@@ -247,22 +255,33 @@ int main(int argc, char *argv[])
 
     // KDDW's stock title bars and tabs read SystemPalette / the application
     // palette, which cannot be restyled from our QML. Seed it once with
-    // Graphite's neutral values so the dock chrome is never the Windows light
-    // palette; the Ferrous panes themselves keep their own Theme colours, and
-    // the rail's 2 px accent line is the current-tab signal.
+    // Graphite's values (docs/mockups/ui-studio-v4.html :root) so the dock
+    // chrome is never the Windows light palette; the Ferrous panes themselves
+    // keep their own Theme colours. Every role KDDW or a Basic-style control
+    // can read is set: leaving one out lets Qt fall back to the system value,
+    // which is exactly how the Group border (QPalette::Mid) and the white
+    // DockWidgetView leaked bright chrome into the dark shell.
     QPalette appPalette;
-    appPalette.setColor(QPalette::Window, QColor(QStringLiteral("#101318")));
-    appPalette.setColor(QPalette::WindowText, QColor(QStringLiteral("#e9edf4")));
-    appPalette.setColor(QPalette::Base, QColor(QStringLiteral("#101318")));
-    appPalette.setColor(QPalette::AlternateBase, QColor(QStringLiteral("#191e26")));
-    appPalette.setColor(QPalette::Text, QColor(QStringLiteral("#e9edf4")));
-    appPalette.setColor(QPalette::Button, QColor(QStringLiteral("#191e26")));
-    appPalette.setColor(QPalette::ButtonText, QColor(QStringLiteral("#e9edf4")));
-    appPalette.setColor(QPalette::Highlight, QColor(QStringLiteral("#6aa7ff")));
+    appPalette.setColor(QPalette::Window, QColor(QStringLiteral("#0a0c15")));
+    appPalette.setColor(QPalette::WindowText, QColor(QStringLiteral("#f4f7ff")));
+    appPalette.setColor(QPalette::Base, QColor(QStringLiteral("#0a0c15")));
+    appPalette.setColor(QPalette::AlternateBase, QColor(QStringLiteral("#10131d")));
+    appPalette.setColor(QPalette::Text, QColor(QStringLiteral("#f4f7ff")));
+    appPalette.setColor(QPalette::Button, QColor(QStringLiteral("#10131d")));
+    appPalette.setColor(QPalette::ButtonText, QColor(QStringLiteral("#f4f7ff")));
+    appPalette.setColor(QPalette::Highlight, QColor(QStringLiteral("#5f8bff")));
     appPalette.setColor(QPalette::HighlightedText, QColor(QStringLiteral("#07101f")));
-    appPalette.setColor(QPalette::ToolTipBase, QColor(QStringLiteral("#191e26")));
-    appPalette.setColor(QPalette::ToolTipText, QColor(QStringLiteral("#e9edf4")));
+    appPalette.setColor(QPalette::ToolTipBase, QColor(QStringLiteral("#10131d")));
+    appPalette.setColor(QPalette::ToolTipText, QColor(QStringLiteral("#f4f7ff")));
     appPalette.setColor(QPalette::PlaceholderText, QColor(QStringLiteral("#7b8798")));
+    // Group.qml's 1 px frame reads Mid; FloatingWindow/TitleBarButton read Dark.
+    // Mid = the mockup's --line hairline, Dark = a dimmer edge on the same
+    // ramp, Light/Midlight = the raise ramp, Shadow = pure black.
+    appPalette.setColor(QPalette::Mid, QColor(QStringLiteral("#1b2133")));
+    appPalette.setColor(QPalette::Dark, QColor(QStringLiteral("#141926")));
+    appPalette.setColor(QPalette::Light, QColor(QStringLiteral("#191e26")));
+    appPalette.setColor(QPalette::Midlight, QColor(QStringLiteral("#141926")));
+    appPalette.setColor(QPalette::Shadow, QColor(QStringLiteral("#000000")));
     QGuiApplication::setPalette(appPalette);
 
     const QString uiFont = resolveUiFont();
