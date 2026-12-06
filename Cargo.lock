@@ -2132,10 +2132,7 @@ dependencies = [
 name = "ferrous-mf-encode"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "crossbeam-channel",
  "log",
- "parking_lot",
  "thiserror 2.0.21",
  "windows",
 ]

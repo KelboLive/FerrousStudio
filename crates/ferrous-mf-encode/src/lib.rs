@@ -133,6 +133,9 @@ pub fn pts_frames_to_100ns(pts_frames: u64, fps: u32) -> i64 {
 #[cfg(windows)]
 pub struct Encoder {
     session: interop::MftSession,
+    /// Kept for the submit path (`interop::MftSession::submit_picture`). The stub returns
+    /// `Unimplemented` before a packet can reach it, so the field is intentionally unread today.
+    #[allow(dead_code)]
     sink: Sink,
 }
 

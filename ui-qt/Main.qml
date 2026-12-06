@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
-import Qt.labs.settings
+import QtCore
 import com.kdab.dockwidgets 2.0 as KDDW
 
 // Ferrous Studio Qt shell — connected vertical slice with KDDockWidgets.
