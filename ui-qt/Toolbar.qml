@@ -54,6 +54,7 @@ Rectangle {
     signal obsImportRequested()
     signal preflightRequested()
     signal diagnosticsRequested()
+    signal aboutRequested()
     // KDDW keyboard route (Ctrl+W / Ctrl+Shift+W in Main.qml). The menu items
     // make the shortcut discoverable; the title-bar X stays mouse-only in 2.5.1.
     signal closeDockRequested()
@@ -546,9 +547,9 @@ Rectangle {
             implicitHeight: Theme.controlMd
             implicitWidth: Theme.controlMd
             Accessible.name: qsTr("More")
-            Accessible.description: qsTr("Layout and stream actions")
+            Accessible.description: qsTr("Layout, stream and app actions")
             ToolTip.visible: hovered
-            ToolTip.text: qsTr("Layout and stream actions")
+            ToolTip.text: qsTr("Layout, stream and app actions")
             ToolTip.delay: 400
             onClicked: overflowMenu.open()
         }
@@ -588,6 +589,15 @@ Rectangle {
                 onTriggered: controlsBridge.stream.state === "running"
                              ? controlsBridge.stopStream()
                              : controlsBridge.startStream("{}")
+            }
+
+            FerrousMenuRule { }
+
+            // Identity and licences live with the app-level actions, not in View
+            // (View is docks and layout). The dialog never checks for updates.
+            FerrousMenuItem {
+                text: qsTr("About Ferrous Studio…")
+                onTriggered: root.aboutRequested()
             }
         }
     }

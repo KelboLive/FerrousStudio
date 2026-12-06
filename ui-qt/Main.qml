@@ -515,6 +515,7 @@ ApplicationWindow {
                || obsImportDialog.visible
                || preflightDialog.visible
                || diagnosticsDialog.visible
+               || aboutDialog.visible
                || firstRunDialog.visible
                || sourcePropertiesDialog.visible
                || filtersDialog.visible
@@ -538,6 +539,7 @@ ApplicationWindow {
                || obsImportDialog.visible
                || preflightDialog.visible
                || diagnosticsDialog.visible
+               || aboutDialog.visible
                || firstRunDialog.visible
                || sourcePropertiesDialog.visible
                || filtersDialog.visible
@@ -1488,6 +1490,7 @@ ApplicationWindow {
             onObsImportRequested: obsImportDialog.openDialog()
             onPreflightRequested: preflightDialog.openDialog()
             onDiagnosticsRequested: diagnosticsDialog.openDialog()
+            onAboutRequested: aboutDialog.openDialog()
             onCloseDockRequested: root.closeFocusedDock()
             onFloatDockRequested: root.floatFocusedDock()
             onPaletteRequested: root.openPalette()
@@ -2110,7 +2113,9 @@ ApplicationWindow {
             if (typeof openDialogName !== "undefined" && openDialogName !== "") {
                 const openList = engineBridge.sources
                 const openId = openList.length > 0 ? Number(openList[0].id) : -1
-                if (openId > 0) {
+                if (openDialogName === "about")
+                    aboutDialog.open()
+                else if (openId > 0) {
                     if (openDialogName === "properties")
                         root.openSourceProperties(openId)
                     else if (openDialogName === "filters")
@@ -9059,6 +9064,17 @@ ApplicationWindow {
 
     DiagnosticsDialog {
         id: diagnosticsDialog
+    }
+
+    // About — version, licence, the engine log and the honest update state.
+    // Opened from the app-bar overflow menu; its one action opens the
+    // DiagnosticsDialog above, so it needs no bridge of its own.
+    AboutDialog {
+        id: aboutDialog
+        onDiagnosticsRequested: {
+            aboutDialog.close()
+            diagnosticsDialog.openDialog()
+        }
     }
 
     // First-run migration consent. An in-window Popup; shown once on a first

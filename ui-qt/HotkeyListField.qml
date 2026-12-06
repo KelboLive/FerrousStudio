@@ -49,6 +49,13 @@ Column {
     width: parent ? parent.width : 480
     spacing: Theme.space3
 
+    Accessible.role: Accessible.Grouping
+    Accessible.name: "Hotkey bindings, " + records.length
+                     + (records.length === 1 ? " binding" : " bindings")
+    Accessible.description: "Record, or Enter on a row's chord, captures the next chord. "
+                            + "Escape cancels and keeps the previous chord. Clear removes a "
+                            + "binding; a row always needs a chord."
+
     function recordFields() {
         return field.item !== undefined && field.item !== null ? field.item : []
     }
@@ -149,7 +156,28 @@ Column {
         return records[index].keys !== undefined ? records[index].keys : ""
     }
 
+    // Which of the four modifier chips a chord text lights. The crate's
+    // canonical form is Ctrl/Shift/Alt/Meta (keys.rs::canonical); `Win` is the
+    // user-facing name, so both spellings light the same chip. This only reads
+    // the staged text; it does not parse or normalise chords (the bridge does
+    // that through ferrous_hotkeys_format).
+    function chordModifierLit(chord, modifier) {
+        var parts = ("" + chord).split("+")
+        for (var i = 0; i < parts.length; ++i) {
+            var token = parts[i].trim().toLowerCase()
+            if (modifier === "Win") {
+                if (token === "meta" || token === "win" || token === "super")
+                    return true
+            } else if (token === modifier.toLowerCase()) {
+                return true
+            }
+        }
+        return false
+    }
+
     function beginRowCapture(index) {
+        if (!hotkeysBridge.available)
+            return
         if (hotkeysBridge.capturing)
             hotkeysBridge.cancelCapture()
         captureMessage = ""
@@ -242,6 +270,12 @@ Column {
             if (row !== root.pendingCaptureRow)
                 return
             root.pendingCaptureRow = -1
+            // A rejection from earlier in the same capture session must not
+            // linger once the bridge accepted a chord.
+            if (!root.addCapture && root.captureMessageRow === row) {
+                root.captureMessage = ""
+                root.captureMessageRow = -1
+            }
             root.applyCaptured(row, canonical)
         }
         function onCaptureRejected(row, message) {
@@ -341,13 +375,25 @@ Column {
                         compact: true
                         visible: !card.listening
                         text: "Record"
-                        onClicked: root.beginRowCapture(card.index)
+                        enabled: hotkeysBridge.available
+                        Accessible.name: "Record a chord for binding " + (card.index + 1)
+                        Accessible.description: "Captures the next chord. Escape cancels and "
+                                                + "keeps the current chord. "
+                                                + (hotkeysBridge.available ? ""
+                                                                           : "Hotkey validation is unavailable.")
+                        onClicked: {
+                            chordSurface.forceActiveFocus()
+                            root.beginRowCapture(card.index)
+                        }
                     }
 
                     FerrousButton {
                         compact: true
                         visible: card.listening
                         text: "Cancel"
+                        Accessible.name: "Cancel capturing the chord for binding "
+                                         + (card.index + 1)
+                        Accessible.description: "Escape does the same. The previous chord is kept."
                         onClicked: hotkeysBridge.cancelCapture()
                     }
 
@@ -356,6 +402,9 @@ Column {
                         text: "Clear"
                         enabled: card.modelData.keys !== undefined
                                  && card.modelData.keys !== ""
+                        Accessible.name: "Clear binding " + (card.index + 1)
+                        Accessible.description: "Removes the row. settings.hotkeys has no "
+                                                + "binding without a chord, so this is the unbind."
                         onClicked: root.removeRow(card.index)
                     }
 
@@ -363,47 +412,178 @@ Column {
                         compact: true
                         danger: true
                         text: "Delete"
+                        Accessible.name: "Delete binding " + (card.index + 1)
+                        Accessible.description: "Removes the row and its chord."
                         onClicked: root.removeRow(card.index)
                     }
                 }
 
+                // The chord field. Record (or Enter/Space while this item has
+                // focus) starts HotkeysBridge's capture; while it listens this
+                // surface is the whole state: a static accent border, the
+                // "Press the chord…" label and the four modifier chips. No
+                // pulse and no animation: the border is the capture cue
+                // (Theme.reduceMotion is irrelevant because nothing moves).
+                //
+                // The chips read the staged chord text, so they light once the
+                // bridge has accepted a chord. They cannot light while a key is
+                // still held: the bridge must consume KeyPress application-wide
+                // (that is how the chord reaches it before a field or shortcut),
+                // and QML only ever sees the matching KeyRelease. A live
+                // held-modifier feed needs a bridge signal; see
+                // docs/wip/ui-tail/HOTKEY-CAPTURE.md.
                 Rectangle {
+                    id: chordSurface
+                    objectName: "hotkeyCaptureSurface"
+
+                    readonly property string chord: root.keysFor(card.index)
+                    readonly property bool bound: chord !== ""
+
                     width: parent.width
-                    height: 26
+                    implicitHeight: chordColumn.implicitHeight + Theme.space3 * 2
+                    height: implicitHeight
                     radius: Theme.radiusSm
                     color: card.listening ? Theme.accentSoft : Theme.surface
-                    border.width: 1
-                    border.color: card.listening ? Theme.accent : Theme.border
+                    // Static state cue; the second border is the keyboard focus
+                    // ring, drawn inside the same edge instead of outside so the
+                    // card layout does not move when focus arrives.
+                    border.width: card.listening ? Theme.focusWidth : Theme.borderWidth
+                    border.color: card.listening ? Theme.accent
+                                  : (chordSurface.activeFocus ? Theme.selectedEdge
+                                                              : Theme.fieldEdge)
+                    activeFocusOnTab: true
 
-                    Text {
+                    Accessible.role: Accessible.Grouping
+                    Accessible.name: card.listening
+                                     ? "Capturing the chord for binding "
+                                       + (card.index + 1) + ". Press the chord. Escape cancels."
+                                     : "Chord for binding " + (card.index + 1) + ": "
+                                       + (chordSurface.bound ? chordSurface.chord : "not set")
+                    Accessible.description: "Enter or Space starts capture. Escape cancels and "
+                                            + "keeps the previous chord. Backspace is recorded "
+                                            + "as the Backspace key; a binding always needs a "
+                                            + "chord, so use Clear to unbind the row."
+
+                    function startCapture() {
+                        chordSurface.forceActiveFocus()
+                        root.beginRowCapture(card.index)
+                    }
+
+                    Keys.onPressed: function (event) {
+                        // Outside capture this item can own the keyboard; while
+                        // the bridge listens it consumes KeyPress first, so this
+                        // handler never sees a chord key.
+                        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                                || event.key === Qt.Key_Space) {
+                            event.accepted = true
+                            if (hotkeysBridge.available && !card.listening)
+                                chordSurface.startCapture()
+                            return
+                        }
+                        // Backspace is deliberately not an unset here:
+                        // settings.hotkeys has no row without a chord
+                        // (ferrous-config-ffi rejects empty keys as
+                        // keys_required), so Clear/Delete are the honest unbind.
+                    }
+
+                    Column {
+                        id: chordColumn
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.leftMargin: Theme.space3
                         anchors.rightMargin: Theme.space3
-                        text: card.listening
-                              ? "Listening… press the chord now. Escape cancels."
-                              : (root.keysFor(card.index) !== ""
-                                 ? root.keysFor(card.index)
-                                 : "No chord — press Record, then the keys.")
-                        color: card.listening ? Theme.text
-                                              : (root.keysFor(card.index) !== "" ? Theme.text
-                                                                                 : Theme.faint)
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMeta
-                        elide: Text.ElideRight
-                    }
-                }
+                        spacing: Theme.space2
 
-                Text {
-                    width: parent.width
-                    visible: root.captureMessageRow === card.index
-                             && root.captureMessage !== ""
-                    text: root.captureMessage
-                    color: Theme.warn
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMicro
-                    wrapMode: Text.WordWrap
+                        Text {
+                            width: parent.width
+                            text: card.listening
+                                  ? "Press the chord…"
+                                  : (chordSurface.bound
+                                     ? chordSurface.chord
+                                     : "No chord — press Record, then the keys.")
+                            color: card.listening ? Theme.text
+                                                  : (chordSurface.bound ? Theme.text
+                                                                        : Theme.faint)
+                            font.family: card.listening ? Theme.uiFont : Theme.monoFont
+                            font.pixelSize: card.listening ? Theme.fontBody : Theme.fontMeta
+                            font.weight: card.listening ? Font.DemiBold : Font.Normal
+                            elide: Text.ElideRight
+                        }
+
+                        Row {
+                            spacing: Theme.space2
+
+                            Repeater {
+                                // Canonical modifier order (keys.rs::canonical).
+                                // `Win` is the user-facing name for the `Meta`
+                                // token, so both spellings light this chip.
+                                model: ["Ctrl", "Alt", "Shift", "Win"]
+
+                                Rectangle {
+                                    id: modifierChip
+                                    required property string modelData
+
+                                    readonly property bool lit: !card.listening
+                                                              && root.chordModifierLit(
+                                                                     chordSurface.chord,
+                                                                     modifierChip.modelData)
+
+                                    implicitWidth: modifierChipLabel.implicitWidth
+                                                   + Theme.space3 * 2
+                                    implicitHeight: 18
+                                    width: implicitWidth
+                                    height: implicitHeight
+                                    radius: Theme.pill(height)
+                                    color: modifierChip.lit ? Theme.accentSoft : "transparent"
+                                    border.width: Theme.borderWidth
+                                    border.color: modifierChip.lit
+                                                  ? Theme.selectedEdge
+                                                  : (card.listening ? Theme.accentDim
+                                                                    : Theme.lineSoft)
+
+                                    Text {
+                                        id: modifierChipLabel
+                                        anchors.centerIn: parent
+                                        text: modifierChip.modelData
+                                        color: modifierChip.lit
+                                               ? Theme.text
+                                               : (card.listening ? Theme.muted
+                                                                 : Theme.faint)
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMicro
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            width: parent.width
+                            visible: card.listening
+                            text: "Escape cancels · Backspace is a key"
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMicro
+                            elide: Text.ElideRight
+                        }
+
+                        // The bridge's own rejection/conflict text, verbatim.
+                        // Capture stays active after a rejection, so this sits
+                        // inside the capture state instead of replacing it.
+                        Text {
+                            width: parent.width
+                            visible: root.captureMessageRow === card.index
+                                     && root.captureMessage !== ""
+                            text: root.captureMessage
+                            color: Theme.warn
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMicro
+                            wrapMode: Text.WordWrap
+                            Accessible.role: Accessible.AlertMessage
+                            Accessible.name: root.captureMessage
+                        }
+                    }
                 }
 
                 Repeater {
@@ -728,9 +908,20 @@ Column {
                     radius: Theme.radiusSm
                     color: hotkeysBridge.capturing && root.addCapture
                            ? Theme.accentSoft : Theme.surface
-                    border.width: 1
+                    border.width: hotkeysBridge.capturing && root.addCapture
+                                  ? Theme.focusWidth : Theme.borderWidth
                     border.color: hotkeysBridge.capturing && root.addCapture
-                                  ? Theme.accent : Theme.border
+                                  ? Theme.accent : Theme.fieldEdge
+
+                    Accessible.role: Accessible.Grouping
+                    Accessible.name: hotkeysBridge.capturing && root.addCapture
+                                     ? "Capturing a chord for the new binding. Press the chord. "
+                                       + "Escape cancels."
+                                     : "Chord for the new binding: "
+                                       + (addPopup.capturedKeys !== ""
+                                          ? addPopup.capturedKeys : "not recorded")
+                    Accessible.description: "Record starts capture. Escape cancels. Backspace "
+                                            + "is recorded as a key; a binding always needs a chord."
 
                     Text {
                         anchors.left: parent.left
@@ -739,12 +930,16 @@ Column {
                         anchors.leftMargin: Theme.space3
                         anchors.rightMargin: Theme.space3
                         text: hotkeysBridge.capturing && root.addCapture
-                              ? "Listening… press the chord. Escape cancels."
+                              ? "Press the chord… Escape cancels."
                               : (addPopup.capturedKeys !== "" ? addPopup.capturedKeys
                                                               : "Not recorded yet")
-                        color: addPopup.capturedKeys !== "" ? Theme.text : Theme.faint
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
+                        color: hotkeysBridge.capturing && root.addCapture
+                               ? Theme.text
+                               : (addPopup.capturedKeys !== "" ? Theme.text : Theme.faint)
+                        font.family: hotkeysBridge.capturing && root.addCapture
+                                     ? Theme.uiFont : Theme.monoFont
+                        font.pixelSize: hotkeysBridge.capturing && root.addCapture
+                                        ? Theme.fontMeta : Theme.fontMicro
                         elide: Text.ElideRight
                     }
                 }
@@ -753,6 +948,9 @@ Column {
                     compact: true
                     visible: !(hotkeysBridge.capturing && root.addCapture)
                     text: "Record"
+                    enabled: hotkeysBridge.available
+                    Accessible.name: "Record a chord for the new binding"
+                    Accessible.description: "Captures the next chord. Escape cancels."
                     onClicked: addPopup.beginCapture()
                 }
 
@@ -760,6 +958,7 @@ Column {
                     compact: true
                     visible: hotkeysBridge.capturing && root.addCapture
                     text: "Cancel"
+                    Accessible.name: "Cancel recording the new binding's chord"
                     onClicked: hotkeysBridge.cancelCapture()
                 }
             }
@@ -773,6 +972,8 @@ Column {
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMicro
                 wrapMode: Text.WordWrap
+                Accessible.role: Accessible.AlertMessage
+                Accessible.name: addPopup.message
             }
 
             RowLayout {

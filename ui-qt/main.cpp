@@ -159,7 +159,11 @@ int main(int argc, char *argv[])
 
     QGuiApplication app(argc, argv);
     QGuiApplication::setApplicationName(QStringLiteral("Ferrous Studio Qt Shell"));
-    QGuiApplication::setApplicationVersion(QStringLiteral("0.2.0"));
+#ifdef FERROUS_APP_VERSION
+    QGuiApplication::setApplicationVersion(QStringLiteral(FERROUS_APP_VERSION));
+#else
+    QGuiApplication::setApplicationVersion(QStringLiteral("dev"));
+#endif
     QGuiApplication::setOrganizationName(QStringLiteral("Ferrous"));
     QGuiApplication::setOrganizationDomain(QStringLiteral("ferrous.studio"));
 

@@ -2,6 +2,17 @@ cmake_minimum_required(VERSION 3.24)
 
 project(ferrous_qt VERSION 0.2.0 LANGUAGES CXX)
 
+# The shell reports the workspace's version, not a stale literal: package-qt.ps1 names the zip and
+# installer from the same Cargo.toml line, and the About dialog reads Qt.application.version. They
+# disagreed (0.2.0 here, 1.1.6 packaged) until this was wired.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml" FERROUS_CARGO_VERSION REGEX "^version = \"")
+if(FERROUS_CARGO_VERSION)
+    string(REGEX REPLACE "^version = \"([^\"]+)\".*" "\\1" FERROUS_APP_VERSION "${FERROUS_CARGO_VERSION}")
+else()
+    set(FERROUS_APP_VERSION "${PROJECT_VERSION}")
+endif()
+message(STATUS "Ferrous shell version: ${FERROUS_APP_VERSION}")
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -166,6 +177,7 @@ set(FERROUS_QML_FILES
     ObsImportDialog.qml
     PreflightDialog.qml
     DiagnosticsDialog.qml
+    AboutDialog.qml
     FirstRunDialog.qml
     SettingsField.qml
     SettingsListField.qml
@@ -177,6 +189,7 @@ set(FERROUS_QML_FILES
     ChannelStrip.qml
     StatusBar.qml
     FerrousButton.qml
+    FerrousIcon.qml
     FerrousSegmented.qml
     FerrousEmptyState.qml
     FerrousField.qml
@@ -272,6 +285,7 @@ target_compile_definitions(ferrous_qt PRIVATE
     WIN32_LEAN_AND_MEAN
     KDDW_QML_IMPORT_DIR="${KDDW_QML_IMPORT_DIR}"
     QT_QML_IMPORT_DIR="${QT_QML_IMPORT_DIR}"
+    FERROUS_APP_VERSION=\"${FERROUS_APP_VERSION}\"
 )
 
 # ---------------------------------------------------------------- a11y lint
