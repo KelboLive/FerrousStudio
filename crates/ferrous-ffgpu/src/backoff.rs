@@ -34,20 +34,11 @@ pub enum Action {
 }
 
 /// Tracks one source's helper-restart state across crashes.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RestartPolicy {
     attempt: usize,
     /// When the most recent helper was judged started/healthy, for the 30 s reset rule.
     started_at: Option<std::time::Instant>,
-}
-
-impl Default for RestartPolicy {
-    fn default() -> Self {
-        Self {
-            attempt: 0,
-            started_at: None,
-        }
-    }
 }
 
 impl RestartPolicy {
