@@ -384,6 +384,9 @@ class StatsBridge final : public QObject
     // True when the loaded ferrous_ffi.dll exports the GPU timestamp toggle
     // (an older DLL leaves the readout n/a and the toggle is skipped).
     Q_PROPERTY(bool gpuTimestampsAvailable READ gpuTimestampsAvailable NOTIFY samplingChanged)
+    // App bar chips. -1 = no data (no sample yet): the bar shows a dash, never a 0.
+    Q_PROPERTY(double engineFps READ engineFps NOTIFY sampleUpdated)
+    Q_PROPERTY(double encoderDroppedFrames READ encoderDroppedFrames NOTIFY sampleUpdated)
     Q_PROPERTY(bool stale READ stale NOTIFY sampleUpdated)
     Q_PROPERTY(QString sampleState READ sampleState NOTIFY sampleUpdated)
     Q_PROPERTY(int pollMs READ pollMs CONSTANT)
@@ -425,6 +428,11 @@ public:
     bool monitorActive() const { return m_monitorApplied; }
     bool gpuTimestamps() const { return m_gpuTimestampsApplied; }
     bool gpuTimestampsAvailable() const;
+    double engineFps() const { return m_haveSample ? m_latest.fps : -1.0; }
+    double encoderDroppedFrames() const
+    {
+        return m_haveSample ? static_cast<double>(m_latest.encoderDrops) : -1.0;
+    }
     bool stale() const { return m_stale; }
     QString sampleState() const { return m_sampleState; }
     int pollMs() const { return kPollMs; }

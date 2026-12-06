@@ -187,6 +187,12 @@ set(FERROUS_QML_FILES
     SceneTransitionDialog.qml
     DockRail.qml
     TabBtn.qml
+    FerrousMenu.qml
+    FerrousMenuItem.qml
+    FerrousMenuRule.qml
+    AppearancePopover.qml
+    CommandPalette.qml
+    ToastHost.qml
     ParamRow.qml
 )
 

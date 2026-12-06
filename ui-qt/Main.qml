@@ -391,8 +391,10 @@ ApplicationWindow {
         root.verifyStep += 1
     }
 
-    property string toastText: ""
-    property bool toastError: false
+    // Mirrors of the toast stack (ToastHost) for the airspace guards and --verify: the latest
+    // toast's text, and whether it is a warning. Written by nobody else.
+    readonly property string toastText: toasts.latestText
+    readonly property bool toastError: toasts.latestWarn
     // Developer chrome is behind this flag (C14/C15): the status-bar run-on,
     // the engine version/detail strings, the fps chip and the review-only
     // fixtures. Off by default; --verify forces it on so the evidence screens
@@ -505,6 +507,8 @@ ApplicationWindow {
         value: root.collectionEvidenceVisible
                || root.toastText !== ""
                || root.viewMenuOpen
+               || toolbar.appearanceOpen
+               || commandPalette.opened
                || previewPanel.overlayItemOpen
                || setupDialog.visible
                || settingsDialog.visible
@@ -524,6 +528,8 @@ ApplicationWindow {
         value: root.collectionEvidenceVisible
                || root.toastText !== ""
                || root.viewMenuOpen
+               || toolbar.appearanceOpen
+               || commandPalette.opened
                || previewPanel.overlayItemOpen
                || setupDialog.visible
                || settingsDialog.visible
@@ -823,37 +829,23 @@ ApplicationWindow {
         }
     }
 
-    // Engine event toast: the bounded log lives in EngineBridge; this is the
-    // visible "last event" acknowledgement. Errors persist until dismissed
-    // (C14); successes auto-dismiss after 4 s.
-    Timer {
-        id: toastTimer
-        interval: 4000
-        repeat: false
-        onTriggered: root.toastText = ""
-    }
-
+    // Engine event toast: the bounded log lives in EngineBridge; this is the visible "last
+    // event" acknowledgement. Errors persist until dismissed (a `warn` toast does not time out);
+    // successes auto-dismiss after 4 s (ToastHost).
     Connections {
         target: engineBridge
         function onEventLogged(kind, message, error) {
-            root.toastText = kind + " · " + message
-            root.toastError = error
-            if (error)
-                toastTimer.stop()
-            else
-                toastTimer.restart()
+            toasts.show(kind + " \u00B7 " + message, error ? "warn" : "ok")
         }
     }
 
     // A Start refused by the cached media check still has to say why, even
     // when the banner was dismissed: the same actionable text goes to the
-    // existing toast and the status bar's last-error line.
+    // toast stack and the status bar's last-error line.
     Connections {
         target: controlsBridge
         function onStartRefused(operation, message) {
-            root.toastText = "Start refused · " + message
-            root.toastError = true
-            toastTimer.stop()
+            toasts.show("Start refused \u00B7 " + message, "warn")
             console.log("[media] start refused:", operation, "|", message)
         }
     }
@@ -868,75 +860,14 @@ ApplicationWindow {
         }
     }
 
-    // Toast (C14): top-centre under the toolbar, 420 px max, 3 px status edge,
-    // icon, two lines max and a close button. Errors persist until dismissed;
-    // successes auto-dismiss. One at a time, replaced in place (no stacking).
-    Rectangle {
-        id: engineToast
-
-        visible: root.toastText !== ""
+    // Toasts: bottom centre, above the status bar, at most three, newest at the bottom
+    // (docs/mockups/ui-chrome.html "Toast"). z keeps them over the docks.
+    ToastHost {
+        id: toasts
         z: 1000
         anchors.horizontalCenter: parent.horizontalCenter
-        anchors.top: parent.top
-        anchors.topMargin: 66
-        width: Math.min(420, root.width - 48)
-        height: Math.max(44, engineToastText.implicitHeight + Theme.space5)
-        radius: Theme.radiusControl
-        color: Theme.popupFill
-        border.width: Theme.borderWidth
-        border.color: root.toastError ? Theme.warn : Theme.border
-
-        Rectangle {
-            anchors.left: parent.left
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            width: 3
-            color: root.toastError ? Theme.warn : Theme.ok
-            radius: Theme.radiusControl
-        }
-
-        Row {
-            anchors.fill: parent
-            anchors.leftMargin: Theme.space4
-            anchors.rightMargin: Theme.space3
-            spacing: Theme.space2
-
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                text: root.toastError ? "\uE7BA" : "\uE73E"
-                color: root.toastError ? Theme.warn : Theme.ok
-                font.family: Theme.iconFont
-                font.pixelSize: Theme.iconMd
-            }
-
-            Text {
-                id: engineToastText
-                anchors.verticalCenter: parent.verticalCenter
-                text: root.toastText
-                color: Theme.text
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
-                lineHeight: 16
-                lineHeightMode: Text.FixedHeight
-                wrapMode: Text.WordWrap
-                maximumLineCount: 2
-                elide: Text.ElideRight
-                width: Math.min(implicitWidth, engineToast.width - 76)
-            }
-
-            FerrousButton {
-                anchors.verticalCenter: parent.verticalCenter
-                iconOnly: true
-                glyph: "\uE711"
-                implicitHeight: 20
-                implicitWidth: 24
-                Accessible.name: qsTr("Dismiss notification")
-                onClicked: {
-                    root.toastText = ""
-                    toastTimer.stop()
-                }
-            }
-        }
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: statusBar.height + Theme.space5
     }
 
     // --verify collection evidence: the exact JSON written to
@@ -1044,6 +975,146 @@ ApplicationWindow {
         sequence: "Ctrl+,"
         context: Qt.ApplicationShortcut
         onActivated: settingsDialog.openDialog()
+    }
+
+    // ------------------------------------------------------------ command palette
+    // Ctrl+K opens the palette from anywhere (the app bar's entry and View -> Command palette
+    // do the same). The palette owns no actions: it is handed live entries and calls back.
+    Shortcut {
+        sequence: "Ctrl+K"
+        context: Qt.ApplicationShortcut
+        onActivated: root.openPalette()
+    }
+
+    function openPalette() {
+        commandPalette.entries = root.paletteEntries()
+        commandPalette.openPalette()
+    }
+
+    function paletteEntries() {
+        const out = []
+        const cmd = function (key, label, glyph, shortcut, enabled, reason) {
+            out.push({ kind: "command", key: key, label: label, glyph: glyph,
+                       shortcut: shortcut || "", detail: "",
+                       enabled: enabled !== false, reason: reason || "" })
+        }
+        const engineUp = controlsBridge.available
+        const noEngine = qsTr("engine not ready")
+        cmd("settings", qsTr("Open Settings"), "\uE713", "Ctrl+,")
+        cmd("appearance", qsTr("Appearance: theme and glass level"), "\uE790", "")
+        cmd("theme:graphite", qsTr("Theme: Graphite"), "\uE790", "1")
+        cmd("theme:glass", qsTr("Theme: Studio Glass"), "\uE790", "2")
+        cmd("theme:broadcast", qsTr("Theme: Broadcast"), "\uE790", "3")
+        cmd("record", controlsBridge.record.state === "running" ? qsTr("Stop recording")
+                                                                  : qsTr("Start recording"),
+            "\uE7C8", "",
+            engineUp && !controlsBridge.record.pending, engineUp ? qsTr("starting") : noEngine)
+        cmd("stream", controlsBridge.stream.state === "running" ? qsTr("End stream")
+                                                                  : qsTr("Start stream"),
+            "\uE702", "",
+            engineUp && !controlsBridge.stream.pending, engineUp ? qsTr("starting") : noEngine)
+        cmd("setup", qsTr("Setup & Benchmark"), "\uE9D9", "")
+        cmd("preflight", qsTr("Pre-flight checks"), "\uE73E", "")
+        cmd("obsimport", qsTr("Import from OBS"), "\uE896", "")
+        cmd("diagnostics", qsTr("Save diagnostics"), "\uE946", "")
+        cmd("overlay", root.diagnosticsMode ? qsTr("Hide diagnostics overlay")
+                                            : qsTr("Show diagnostics overlay"),
+            "\uE946", "Ctrl+Shift+D")
+        cmd("layout:save", qsTr("Save layout"), "\uE74E", "")
+        cmd("layout:restore", qsTr("Restore layout"), "\uE777", "")
+        cmd("layout:reset", qsTr("Reset layout to default"), "\uE7A7", "")
+        const docks = [
+            ["browser", qsTr("Browser dock"), root.browserOpen],
+            ["soundboard", qsTr("Soundboard dock"), root.soundboardOpen],
+            ["tiktok", qsTr("TikTok LIVE dock"), root.tiktokOpen],
+            ["tiktokChat", qsTr("TikTok LIVE Chat dock"), root.tiktokChatOpen],
+            ["vst3", qsTr("VST3 plugin dock"), root.vst3Open],
+            ["filters", qsTr("Filters dock"), root.filtersOpen],
+            ["multiview", qsTr("Multiview / projectors dock"), root.multiviewOpen],
+            ["vertical", qsTr("Vertical canvas dock"), root.verticalOpen],
+            ["link", qsTr("Ferrous Link dock"), root.linkOpen]
+        ]
+        for (let d = 0; d < docks.length; ++d)
+            cmd("dock:" + docks[d][0],
+                (docks[d][2] ? qsTr("Hide ") : qsTr("Show ")) + docks[d][1], "\uE8A1", "")
+
+        const scenes = engineBridge.scenes
+        for (let i = 0; i < scenes.length; ++i) {
+            out.push({ kind: "scene", key: "scene:" + i, label: String(scenes[i].name),
+                       glyph: "\uE8B9", shortcut: "",
+                       detail: i === engineBridge.activeScene ? qsTr("on air") : qsTr("scene"),
+                       enabled: true, reason: "", index: i })
+        }
+        const sources = engineBridge.sources
+        for (let j = 0; j < sources.length; ++j) {
+            out.push({ kind: "source", key: "source:" + sources[j].id,
+                       label: String(sources[j].name), glyph: "\uE91B", shortcut: "",
+                       detail: sources[j].kind !== undefined ? String(sources[j].kind)
+                                                              : qsTr("source"),
+                       enabled: true, reason: "", sourceId: Number(sources[j].id) })
+        }
+        return out
+    }
+
+    function runPaletteEntry(entry) {
+        if (entry.kind === "scene") {
+            engineBridge.setActiveScene(entry.index)
+            root.sceneName = entry.label
+            return
+        }
+        if (entry.kind === "source") {
+            root.selectedSourceId = entry.sourceId
+            dockLayout.activatePanel("sources")
+            return
+        }
+        const key = entry.key
+        if (key.indexOf("dock:") === 0) {
+            const name = key.substring(5)
+            const signalName = name + "ToggleRequested"
+            toolbar[signalName]()
+            return
+        }
+        switch (key) {
+        case "settings": settingsDialog.openDialog(); break
+        case "appearance": appearanceOpenTimer.start(); break
+        case "theme:graphite": Theme.style = Theme.Style.Graphite; break
+        case "theme:glass": Theme.style = Theme.Style.Glass; break
+        case "theme:broadcast": Theme.style = Theme.Style.Broadcast; break
+        case "record":
+            if (controlsBridge.record.state === "running")
+                controlsBridge.stopRecord()
+            else
+                controlsBridge.startRecord()
+            break
+        case "stream":
+            if (controlsBridge.stream.state === "running")
+                controlsBridge.stopStream()
+            else
+                controlsBridge.startStream("{}")
+            break
+        case "setup": setupDialog.openDialog(); break
+        case "preflight": preflightDialog.openDialog(); break
+        case "obsimport": obsImportDialog.openDialog(); break
+        case "diagnostics": diagnosticsDialog.openDialog(); break
+        case "overlay": root.toggleDiagnostics(); break
+        case "layout:save": dockLayout.save(); break
+        case "layout:restore": dockLayout.restore(); break
+        case "layout:reset": dockLayout.resetToDefault(); break
+        }
+    }
+
+    // The palette closes on the same tick it reports a choice; the popover opens one tick later
+    // so the palette's modal scrim is gone and its outside-press handling cannot dismiss it.
+    Timer {
+        id: appearanceOpenTimer
+        interval: 0
+        repeat: false
+        onTriggered: toolbar.openAppearance()
+    }
+
+    CommandPalette {
+        id: commandPalette
+        onChosen: function (entry) { root.runPaletteEntry(entry) }
     }
 
     // ---------------------------------------------------------- dock keyboard
@@ -1356,6 +1427,7 @@ ApplicationWindow {
             onDiagnosticsRequested: diagnosticsDialog.openDialog()
             onCloseDockRequested: root.closeFocusedDock()
             onFloatDockRequested: root.floatFocusedDock()
+            onPaletteRequested: root.openPalette()
         }
 
         // Non-blocking gate strip. One strip, two rows, same geometry and
@@ -5149,9 +5221,14 @@ ApplicationWindow {
                                                 + Screen.desktopAvailableHeight,
                             "| dpr:", Screen.devicePixelRatio)
                 root.requestActivate()
+                // The theme control moved from the app bar to View -> Appearance. It is a
+                // popover, so it is opened here and focused one case later (a Popup's content
+                // takes keyboard focus only once it is open).
+                toolbar.openAppearance()
                 break
             case 217:
                 console.log("[verify] a11y window active after request:", root.active)
+                console.log("[verify] a11y appearance popover open:", toolbar.appearanceOpen)
                 console.log("[verify] a11y toolbar focus graphite:",
                             toolbar.focusThemeButton(0),
                             "| active:", toolbar.themeButtons()[0].activeFocus,
@@ -5161,6 +5238,7 @@ ApplicationWindow {
                 break
             case 218:
                 dockLayout.captureRoot(verifyDir + "/101-a11y-toolbar-focus-graphite.png")
+                toolbar.closeAppearance()
                 settingsDialog.openDialog()
                 break
             case 219:
@@ -5173,6 +5251,7 @@ ApplicationWindow {
                 settingsDialog.closeDialog()
                 Theme.style = Theme.Style.Glass
                 Theme.glassLevel = 2
+                toolbar.openAppearance()
                 break
             case 221:
                 console.log("[verify] a11y toolbar focus glass:",
@@ -5182,6 +5261,7 @@ ApplicationWindow {
                 break
             case 222:
                 dockLayout.captureRoot(verifyDir + "/103-a11y-toolbar-focus-glass.png")
+                toolbar.closeAppearance()
                 settingsDialog.openDialog()
                 break
             case 223:
@@ -5193,6 +5273,7 @@ ApplicationWindow {
                 dockLayout.captureRoot(verifyDir + "/104-a11y-settings-rail-glass.png")
                 settingsDialog.closeDialog()
                 Theme.style = Theme.Style.Broadcast
+                toolbar.openAppearance()
                 break
             case 225:
                 console.log("[verify] a11y toolbar focus broadcast:",
@@ -5202,6 +5283,7 @@ ApplicationWindow {
                 break
             case 226:
                 dockLayout.captureRoot(verifyDir + "/105-a11y-toolbar-focus-broadcast.png")
+                toolbar.closeAppearance()
                 settingsDialog.openDialog()
                 break
             case 227:
@@ -6595,6 +6677,9 @@ ApplicationWindow {
                     }
                     console.log("[verify] a11y tab walk unnamed:", unnamed, "| expected 0")
                 }
+                // Case 333 probes the focus ring of a theme segment, which now lives in the
+                // Appearance popover: open it here so its content can take focus next case.
+                toolbar.openAppearance()
                 break
             case 333:
                 Theme.style = Theme.Style.Graphite
@@ -6603,6 +6688,9 @@ ApplicationWindow {
                 console.log("[verify] a11y focus ring graphite: toolbar ring px:",
                             toolbar.themeButtonRingWidth(0),
                             "| visualFocus:", toolbar.themeButtons()[0].visualFocus)
+                // Close the popover before the list takes focus and the screenshot is taken:
+                // 340 is the Scenes list ring, not the popover.
+                toolbar.closeAppearance()
                 dockLayout.activatePanel("scenes")
                 scenesPanel.focusList(Qt.TabFocusReason)
                 console.log("[verify] a11y focus ring graphite: list focus:",

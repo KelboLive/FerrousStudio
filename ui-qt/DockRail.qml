@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// 28 px panel action rail (docs/UI-REFRESH.md §4 C03).
+// 30 px panel action rail (docs/UI-REFRESH.md §4 C03).
 //
 // KDDW owns the 30 px dock title bar and it cannot be restyled from our QML, so
 // the panel does not repeat its own name. This rail is the one header a dock
@@ -45,8 +45,18 @@ Rectangle {
     signal floatRequested()
     signal closeRequested()
 
-    implicitHeight: Theme.railHeight
+    // The kit's dock header is 30 px (docs/mockups/ui-studio-v4.html ".dockh"): a 1 px rule under
+    // it separates the header from the body, and the top rule is the current-tab marker.
+    implicitHeight: Theme.rowDock
     color: "transparent"
+
+    Rectangle {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: Theme.dividerWidth
+        color: Theme.lineSoft
+    }
 
     Rectangle {
         anchors.left: parent.left
@@ -136,35 +146,23 @@ Rectangle {
         }
     }
 
-    Menu {
+    FerrousMenu {
         id: panelMenu
         parent: moreButton
-        x: 0
+        x: moreButton.width - width
         y: moreButton.height + Theme.space1
-        width: Theme.scaled(180)
+        width: Theme.scaled(220)
 
-        background: Rectangle {
-            color: Theme.popupFill
-            radius: Theme.radiusSm
-            border.width: Theme.borderWidth
-            border.color: Theme.border
-        }
-
-        MenuItem {
+        FerrousMenuItem {
             text: qsTr("Float panel")
+            hint: "Ctrl+Shift+W"
             onTriggered: rail.floatRequested()
         }
 
-        MenuItem {
+        FerrousMenuItem {
             text: qsTr("Close panel")
+            hint: "Ctrl+W"
             onTriggered: rail.closeRequested()
-        }
-
-        MenuSeparator { }
-
-        MenuItem {
-            text: qsTr("Close: Ctrl+W · Float: Ctrl+Shift+W")
-            enabled: false
         }
     }
 }
