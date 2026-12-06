@@ -29,9 +29,11 @@
 #include <kddockwidgets/KDDockWidgets.h>
 #include <kddockwidgets/core/ViewFactory.h>
 #include <kddockwidgets/qtquick/Platform.h>
+#include <kddockwidgets/qtquick/ViewFactory.h>
 
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFont>
 #include <QFontDatabase>
 #include <QGuiApplication>
@@ -165,6 +167,37 @@ void applyDarkCaption(HWND hwnd)
                              << QString::number(static_cast<qulonglong>(hr), 16) << ")";
 }
 
+// Dock chrome: KDDW's Qt Quick title bar and tab strip are SystemPalette-driven QML that the
+// shell cannot restyle from Main.qml. The factory points KDDW at our own files (they derive from
+// KDDW's TitleBarBase / TabBarBase, the documented route for custom title bars). If the module
+// resource is not where QTP0001 puts it, the stock KDDW file is used, so a wrong path degrades
+// to the old look instead of removing the title bar.
+class FerrousViewFactory : public KDDockWidgets::QtQuick::ViewFactory
+{
+public:
+    QUrl titleBarFilename() const override
+    {
+        return pick(QStringLiteral("FerrousTitleBar.qml"),
+                    KDDockWidgets::QtQuick::ViewFactory::titleBarFilename());
+    }
+
+    QUrl tabbarFilename() const override
+    {
+        return pick(QStringLiteral("FerrousTabBar.qml"),
+                    KDDockWidgets::QtQuick::ViewFactory::tabbarFilename());
+    }
+
+private:
+    static QUrl pick(const QString &file, const QUrl &fallback)
+    {
+        const QString path = QStringLiteral(":/qt/qml/FerrousShell/") + file;
+        if (QFile::exists(path))
+            return QUrl(QStringLiteral("qrc") + path);
+        qWarning().noquote() << "dock chrome:" << path << "not found, using KDDW's own";
+        return fallback;
+    }
+};
+
 } // namespace
 
 int main(int argc, char *argv[])
@@ -196,6 +229,8 @@ int main(int argc, char *argv[])
     dockFlags |= KDDockWidgets::Config::Flag_AllowReorderTabs;
     dockFlags |= KDDockWidgets::Config::Flag_TabsHaveCloseButton;
     KDDockWidgets::Config::self().setFlags(dockFlags);
+    // Owned by KDDW from here on (it must not be deleted by us).
+    KDDockWidgets::Config::self().setViewFactory(new FerrousViewFactory());
 
     // The Qt Quick frontend has no segmented drop indicator in 2.5.1; keep the
     // working Classic indicator and log no unsupported-feature warnings.

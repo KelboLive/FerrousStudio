@@ -18,19 +18,21 @@ Written against `ui-qt/` at 69 QML files / ~41 800 lines (2026-12-05).
 
 ## 2 · Docks (17 + preview)
 
-Every dock gets the same frame: 30 px header, 9.5 px tracked kicker, `⋯` overflow, body padding 4–10 px depending on
-row density. The tab strip and splitter handles are KDDW's, restyled through its QML module — that is one change for
-all 17.
+Every dock gets the same frame: 30 px header with a tracked uppercase kicker and named Float/Close
+title keys (`FerrousTitleBar.qml`, loaded through `FerrousViewFactory`), a 1 px rule underneath, and
+body padding 4–10 px depending on row density. The tab strip is the shell's own
+`FerrousTabBar.qml`; only the splitter handles are still KDDW's. The old `⋯` overflow menu is
+retired everywhere except FiltersPanel — its Float/Close commands moved onto the title keys.
 
 | Dock | File | Status | Notes |
 |---|---|---|---|
 | Scenes | `ScenesPanel.qml` 618, `SceneRow.qml` 476 | **DONE** | tile grid + transition card; keyboard reorder (`Ctrl+↑/↓`), lock (`Ctrl+L`), merged arrow navigation, inline refusals. `21-scenes-populated.png`, `groups-01-tree-graphite.png` |
 | Sources | `SourcesPanel.qml` 881, `SourceRow.qml` 401 | **DONE** | group/ungroup tree, visibility/lock, filter summary, row menu with Properties/Filters, double-click Properties. `22-source-selected.png`, `groups-01-tree-graphite.png` |
 | Properties | `PropertiesPanel.qml` 485 (closed), `SourcePropertiesDialog.qml` 357 | **DONE** | the dock is replaced by a dialog from the row menu or a double-click (OBS behaviour); the dock stays registered and closed so saved layouts and verify keep it. `dialog-properties-graphite.png`, `303-source-editor-graphite-2.png` |
-| Preview | `PreviewPanel.qml` 817 | **DONE** | H\|V with the zero-readback vertical pane, PGM/PVW chips, safe area + grid, fallback border. `18b-preview-floating-desktop.png`, `mig-04-preview-graphite.png`, `vertical-preview-live.png` |
+| Preview | `PreviewPanel.qml` 817 | **DONE** | H\|V with the zero-readback vertical pane, PGM/PVW chips, safe area + grid, fallback border; one-row header (parity batch). `18b-preview-floating-desktop.png`, `mig-04-preview-graphite.png`, `vertical-preview-live.png`, `parity-dock-chrome-normal.png` |
 | Controls | `ControlsPanel.qml` 1143 | **DONE** | session block, three tally rows + the vertical key, live sub-lines and blocked reasons. `53-controls-panel.png`, `mig-07-controls-graphite.png` |
-| Mixer | `MixerPanel.qml` 750 | **DONE** | rows, ballistics, blended zones, device meters, solo/mute keys. The band is the mockup's 182 px with two channel columns and a 248 px master; a third row only appears with more than four channels. `54-mixer-panel.png`, `56-mixer-glass.png` |
-| Stats | `StatsPanel.qml` 540 | **DONE** | instrument cluster, choose-stats popup, outputs table. At the approved 186 px column it uses short tracked labels (FPS / RENDER / COMPOSE / DROPPED / GPU) so nothing elides; widen or float it and the full labels return. `69-stats-graphite-2.png`, `70-stats-choose-stats-2.png` |
+| Mixer | `MixerPanel.qml` 750 | **DONE** | rows, ballistics, blended zones, device meters, solo/mute keys; boxed INT/PK loudness readouts (parity batch). The band is the mockup's 182 px with two channel columns and a 248 px master; a third row only appears with more than four channels. `54-mixer-panel.png`, `56-mixer-glass.png`, `parity-dock-chrome-normal.png` |
+| Stats | `StatsPanel.qml` 540 | **DONE** | instrument cluster, choose-stats popup, outputs table; spark strip fed by real `frameMs` history only (parity batch). At the approved 186 px column it uses short tracked labels (FPS / RENDER / COMPOSE / DROPPED / GPU) so nothing elides; widen or float it and the full labels return. `69-stats-graphite-2.png`, `70-stats-choose-stats-2.png`, `parity-dock-chrome-normal.png` |
 | Performance | `PerformancePanel.qml` 957 | **DONE** | 120-sample frame bars against 16.7 ms, p95 hairline, real passes/frame counters (no invented ms), utilisation graphs. `71-performance-graphite-2.png` |
 | Ferrous Link | `LinkPanel.qml` 748 | **DONE** | sender and receiver tables at ≥700 px, wrapped metric grid below; per-mille loss/late, decode p50/p95, reset, health rule in the footer. `271-link-graphite-2.png` |
 | Browser | `BrowserPanel.qml` 173 | **OUT (chrome)** | WebView2 is a native child; only the frame is ours |
@@ -93,11 +95,11 @@ and nobody owns them.
 | Surface | File | Status | Notes |
 |---|---|---|---|
 | Toolbar | `Toolbar.qml` 511 | **DONE** | the app bar: wordmark, context chips, command field, status, tally. In every capture, e.g. `61-settings-graphite.png` |
-| Dock rail | `DockRail.qml` 149 | **DONE** | icon + label, active bar, close/floating keys. `53-controls-panel.png` |
+| Dock rail | `DockRail.qml` 149 | **DONE** | icon + label, active bar; Float/Close moved to the dock title keys and the `⋯` menu is retired (FiltersPanel keeps it). `53-controls-panel.png`, `parity-dock-chrome-normal.png` |
 | Status bar | `StatusBar.qml` 242 | **DONE** | healthy / warning / starting, warnings click through, last action. `279-classic-layout-status-graphite.png` |
-| Window frame | native | **OUT** | native title bar; we do not draw one |
+| Window frame | native | **OUT** | native title bar, forced dark with `DwmSetWindowAttribute` immersive dark mode (attr 20, fallback 19); we do not draw one. `parity-dock-chrome-normal.png` |
 | Toast | `Main.qml` (`toastText`) | **DONE** | success, warning, UNDO, 3-stack above the mixer; errors are banners, never toasts. `21-scenes-populated.png` |
-| Tab strip / splitters | KDDW QML | **DONE** | one restyle for all docks; visible in every dock capture |
+| Tab strip / splitters | `FerrousTabBar.qml`, `FerrousTitleBar.qml` via `FerrousViewFactory` | **DONE** | the shell owns the 28 px tab strip and the 30 px title bar for every dock (KDDW's own load as fallback with a warning); only splitter handles stay KDDW's. Visible in every dock capture, e.g. `parity-dock-chrome-normal.png` |
 
 ## 5 · Components that must be finished first
 

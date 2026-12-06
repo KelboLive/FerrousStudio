@@ -210,6 +210,8 @@ set(FERROUS_QML_FILES
     AppearancePopover.qml
     CommandPalette.qml
     ToastHost.qml
+    FerrousTitleBar.qml
+    FerrousTabBar.qml
     ParamRow.qml
 )
 

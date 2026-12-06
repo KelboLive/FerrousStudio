@@ -785,10 +785,10 @@ whether they were set, never their contents.
 | `Esc` | Close the open dialog |
 
 Global hotkeys are separate and registered with Windows; see §10. Keyboard and screen-reader
-coverage is incomplete: focus rings are missing on most custom controls, dock title buttons are
-mouse-only, the scene/source and device lists have limited arrow-key support, most icon-only
-buttons have no accessible name, and nothing has been tested with NVDA. KNOWN-ISSUES KI-26 is the
-authoritative statement.
+coverage is incomplete: focus rings are missing on most custom controls, the scene/source and
+device lists have limited arrow-key support, most icon-only buttons have no accessible name, and
+nothing has been tested with NVDA. The dock title's Float/Close keys are Tab-focusable named
+buttons. KNOWN-ISSUES KI-26 is the authoritative statement.
 
 ## 10. Global hotkeys and remote control
 

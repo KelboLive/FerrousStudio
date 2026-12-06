@@ -9173,7 +9173,7 @@ ApplicationWindow {
     }
 
     // About — version, licence, the engine log and the honest update state.
-    // Opened from the app-bar overflow menu; its one action opens the
+    // Opened from the app-bar "..." menu; its one action opens the
     // DiagnosticsDialog above, so it needs no bridge of its own.
     AboutDialog {
         id: aboutDialog

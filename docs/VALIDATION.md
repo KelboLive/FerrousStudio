@@ -425,25 +425,38 @@ are the real rendered sizes (`captureRoot` logs `QSize`).
 
 ### B. Focus-order map (measured, Graphite, verify fixture)
 
-Order is Qt's Tab chain: the same order a screen reader and a keyboard user get. "Rail" is the 28 px
-`⋯` menu every dock carries; it is the keyboard path to Float/Close because KDDW's title-bar buttons
-are still mouse-only (KI-26).
+Order is Qt's Tab chain: the same order a screen reader and a keyboard user get. Re-measured on the
+dock-chrome build (cases 330–332: 140 stops, **0 unnamed**). Every dock's header now carries named
+`Float <dock>` / `Close <dock>` title keys (24 px, Tab-focusable, focus ring, Return/Space) — they
+are the keyboard path to Float/Close; the old rail `⋯` "Panel menu" is retired everywhere except
+FiltersPanel (KI-26 resolved by the title keys). Layout/Stream live under "View and more", the theme
+segment inside the Appearance popover.
 
 | # | Stop | Role | Announced as |
 |---|---|---|---|
-| 0-3 | toast close, theme Graphite / Studio Glass / Broadcast | Button, PageTab ×3 | "Dismiss notification", "Graphite theme" … |
-| 4-7 | View, Layout, Record, Stream | Button | "View", "Layout", "● Record", "Stream" |
-| 8-10 | Preview rail ⋯, overlay combo, Popup (verify fixtures) | Button, ComboBox | "Panel menu", "Overlay: take 01" |
-| 11-14 | Scenes rail + − ✎ ⋯, Scenes list | Button ×4, List | "Add scene", "Rename scene", "Panel menu", "Scenes, 1 items" |
-| 15-19 | Sources rail, Sources list | Button ×4, List | "Add source", "Remove source", "Sources, 1 items" |
-| 20-26 | Preview rail, Outputs pane, four output cards | Button, Pane, Button | "Outputs", "Start", "Session" |
-| 27-29 | Properties / VST3 / Filters dock tabs | PageTab | tab titles |
-| 30-33 | Properties rail, Add source, mixer rail, Devices | Button | "Add source", "Audio devices" |
-| 34-47 | per channel: fader, M, S, MON; then master fader | Slider, Button ×3 | "Desktop Audio volume", "Mute Desktop Audio", "Solo …", "Monitor …" |
+| 0 | command palette | Button | "Command palette" |
+| 1-2 | Record, View and more | Button | "Record", "View and more" |
+| 3-4 | Preview title keys | Button ×2 | "Float Preview", "Close Preview" |
+| 5-9 | Preview canvas tabs | PageTab ×5 | "Horizontal canvas", "Vertical canvas", "Studio frame: program and the vertical target", "Program frame only", "Vertical guide over the program" |
+| 10-11 | overlay combo, Popup (verify fixtures) | ComboBox, Button | "Overlay: take 01", "Popup" |
+| 12-13 | overlay toggles | CheckBox ×2 | "Safe area guides", "Rule-of-thirds grid" |
+| 14-15 | Scenes title keys | Button ×2 | "Float Scenes", "Close Scenes" |
+| 16-17 | Add scene, Rename scene | Button | "Add scene", "Rename scene" |
+| 18 | Scenes list | List | "Scenes, 1 items" |
+| 19 | transition control (disabled until Studio Mode; owner decision D1) | Button | "Configure transition?" |
+| 20-21 | Sources title keys | Button ×2 | "Float Sources", "Close Sources" |
+| 22-24 | Add / Remove / Rename source | Button ×3 | "Add source", "Remove source", "Rename source" |
+| 25 | Sources list | List | "Sources, 2 items" |
+| 26-27 | Stats title keys | Button ×2 | "Float Stats", "Close Stats" |
+| 28-29 | Choose statistics, Stats pane | Button, Pane | "Choose statistics", "Stats" |
+| 30-31 | Mixer title keys | Button ×2 | "Float Mixer", "Close Mixer" |
+| 32-33 | Audio devices, Reset | Button | "Audio devices", "Reset" |
+| 34-47 | per channel (Desktop Audio, Mic/Aux, Soundboard): grouping, fader, M, S, MON | Grouping, Slider, Button ×3 | "Desktop Audio volume", "Mute Desktop Audio", "Solo …", "Monitor …" |
 
-Then the Stats/Performance tabs, Link, soundboard pads, filters and the status bar's Diagnostics
-button. Hidden docks are skipped (they are not in the chain), so the order follows the layout, not
-the manifest.
+Then the master fader, Link, soundboard pads, filters and the status bar's Diagnostics button.
+Hidden docks are skipped (they are not in the chain), so the order follows the layout, not the
+manifest; the Stats/Performance and Properties/VST3/Filters dock tabs enter the chain with their
+dock.
 
 ### C. Contrast table (WCAG 2.1, measured from the live tokens)
 

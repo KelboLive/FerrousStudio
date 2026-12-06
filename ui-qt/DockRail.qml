@@ -26,7 +26,10 @@ Rectangle {
     property bool showAdd: false
     property bool showRemove: false
     property bool showEdit: false
-    property bool showMenu: true
+    // The ⋯ menu (Float / Close). Off by default now: the dock title bar (FerrousTitleBar.qml)
+    // carries Float and Close as named, Tab-focusable keys, so a second route on every rail is
+    // a second header row for nothing. A panel can still ask for it.
+    property bool showMenu: false
     property bool addEnabled: true
     property bool removeEnabled: true
     property bool editEnabled: true
@@ -47,7 +50,11 @@ Rectangle {
 
     // The kit's dock header is 30 px (docs/mockups/ui-studio-v4.html ".dockh"): a 1 px rule under
     // it separates the header from the body, and the top rule is the current-tab marker.
-    implicitHeight: Theme.rowDock
+    // A rail with actions is the 30 px header row of the kit. A rail that only states a fact
+    // ("Live  Main Scene") is a 24 px strip, so the title bar above it plus the strip cost one
+    // row and a half, not two.
+    readonly property bool hasActions: showAdd || showRemove || showEdit || showMenu
+    implicitHeight: hasActions ? Theme.rowDock : Theme.scaled(24)
     color: "transparent"
 
     Rectangle {
