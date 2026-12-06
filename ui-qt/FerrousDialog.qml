@@ -4,8 +4,8 @@ import QtQuick.Layouts
 
 // The one modal surface (docs/UI-REFRESH.md §4 C13, level 2 elevation).
 //
-// 56 px header (title 16/600 + subtitle 11/16) with an action slot, a body slot,
-// and a 56 px footer (1 px rule, secondary/status on the left, actions on the
+// 52 px header (title 16/600 + subtitle 11/16) with an action slot and a close key, a body slot,
+// and a 52 px footer (1 px rule, secondary/status on the left, actions on the
 // right). Opaque modalFill, radiusPanel, 1 px border, a stacked-quad shadow and
 // a tinted scrim replace the flat bordered Popup each dialog used to draw.
 //
@@ -26,8 +26,11 @@ Popup {
 
     property string title: ""
     property string subtitle: ""
-    property int headerHeight: 56
-    property int footerHeight: 56
+    property int headerHeight: 52
+    property int footerHeight: 52
+    // The 24 px close key at the header's trailing edge (docs/mockups/ui-chrome.html ".x").
+    // Escape still closes; the key is the pointer route and a named Tab stop.
+    property bool showClose: true
     property bool showFooter: true
     // Optional quiet text at the footer's leading edge (status/summary).
     property string footerText: ""
@@ -165,6 +168,20 @@ Popup {
                         id: headerActionsRow
                         spacing: Theme.space2
                         Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    FerrousButton {
+                        visible: dialog.showClose
+                        iconOnly: true
+                        glyph: "\uE711"
+                        implicitHeight: Theme.controlSm
+                        implicitWidth: Theme.controlSm
+                        Layout.alignment: Qt.AlignVCenter
+                        Accessible.name: qsTr("Close %1").arg(dialog.title)
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("Close (Esc)")
+                        ToolTip.delay: 400
+                        onClicked: dialog.close()
                     }
                 }
             }

@@ -547,6 +547,16 @@ EngineBridge::EngineBridge(QObject *parent)
     probe();
 }
 
+QString EngineBridge::collectionName() const
+{
+    return m_profileStore != nullptr ? m_profileStore->activeCollectionName() : QString();
+}
+
+QString EngineBridge::profileName() const
+{
+    return m_profileStore != nullptr ? m_profileStore->activeProfileName() : QString();
+}
+
 EngineBridge::~EngineBridge()
 {
     // Destroy the engine before the library is released: the DLL must never be

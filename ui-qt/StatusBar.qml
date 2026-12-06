@@ -3,7 +3,11 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 
-// Bottom status bar (docs/UI-REFRESH.md §4 C14).
+// Bottom status bar (docs/UI-REFRESH.md §4 C14, docs/mockups/ui-chrome.html "Status bar").
+//
+// Readings are mono; the engine state is the one semibold word. The last engine action shows
+// at the trailing edge and fades 5 s after it arrives (one-shot timer, started by the event;
+// nothing runs while it is hidden). Errors are not repeated there: they keep the warn line.
 //
 // The product line is short: state dot + "Engine ready"/"No engine", the last
 // error (when there is one), the preview fps and a Diagnostics button. The old
@@ -64,6 +68,27 @@ Rectangle {
     // is a change (engine coming up, or a failure).
     Component.onCompleted: root.lastAnnounced = root.statusLine
 
+    property bool lastActionShown: false
+    property string lastActionText: ""
+
+    Timer {
+        id: lastActionTimer
+        interval: 5000
+        repeat: false
+        onTriggered: root.lastActionShown = false
+    }
+
+    Connections {
+        target: engineBridge
+        function onEventLogged(kind, message, error) {
+            if (error)
+                return
+            root.lastActionText = kind + " \u00B7 " + message
+            root.lastActionShown = true
+            lastActionTimer.restart()
+        }
+    }
+
     implicitHeight: Theme.scaled(26)
     color: Theme.chrome
 
@@ -101,8 +126,16 @@ Rectangle {
             color: engineBridge.ready ? Theme.muted : Theme.faint
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
+            font.weight: Font.DemiBold
             elide: Text.ElideRight
             Layout.maximumWidth: 160
+        }
+
+        Rectangle {
+            visible: !root.diagnostics
+            width: 1
+            height: Theme.space3 + Theme.space1
+            color: Theme.lineSoft
         }
 
         // Last error: one line, warn, click-through to Diagnostics.
@@ -123,6 +156,24 @@ Rectangle {
         }
 
         Item { Layout.fillWidth: true }
+
+        // Last engine action: faint, fades 5 s after it arrives.
+        Text {
+            id: lastAction
+            Layout.maximumWidth: 360
+            visible: opacity > 0 && !root.diagnostics
+            opacity: root.lastActionShown ? 1 : 0
+            text: root.lastActionText
+            color: Theme.faint
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMeta
+            elide: Text.ElideRight
+            Accessible.ignored: true
+
+            Behavior on opacity {
+                NumberAnimation { duration: Theme.reduceMotion ? 0 : 240 }
+            }
+        }
 
         // ------------------------------------------------- diagnostics detail
         // One eliding line with the full text in a tooltip. The old design put
@@ -189,7 +240,7 @@ Rectangle {
                              : text
             color: (root.nativeFallback ? previewBridge.active : sharedPreview.active)
                    ? Theme.muted : Theme.faint
-            font.family: Theme.uiFont
+            font.family: Theme.monoFont
             font.pixelSize: Theme.fontMeta
         }
 

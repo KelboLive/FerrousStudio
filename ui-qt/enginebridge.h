@@ -88,6 +88,9 @@ class EngineBridge final : public QObject
     // `scenes` is the whole list (each entry carries index/id/name/active/
     // sourceCount); `sources` is the active scene's item list in engine order
     // (bottom-most first) with id/name/kind/visible/locked and the transform.
+    // The names the shell opened (ProfileStore): what the app bar chips show. Empty before open.
+    Q_PROPERTY(QString collectionName READ collectionName NOTIFY collectionChanged)
+    Q_PROPERTY(QString profileName READ profileName NOTIFY collectionChanged)
     Q_PROPERTY(QVariantList scenes READ scenes NOTIFY collectionChanged)
     Q_PROPERTY(QVariantList sources READ sources NOTIFY collectionChanged)
     // The Sources tree: `sources` re-ordered so a group is followed by its members (indented by
@@ -163,6 +166,8 @@ public:
     // The shell's own settings/scene store (null before the constructor opens
     // it, never null afterwards). MigrateBridge reaches it through this.
     ProfileStore *profileStore() const { return m_profileStore; }
+    QString collectionName() const;
+    QString profileName() const;
 
     int eventCount() const { return m_eventCount; }
     int droppedEvents() const { return m_droppedEvents; }

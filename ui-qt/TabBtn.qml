@@ -1,12 +1,14 @@
 import QtQuick
 import QtQuick.Controls
 
-// TabBar delegate: transparent when idle, accent underline when current.
+// TabBar delegate (kit "Tabs"): 28 px, transparent when idle, panel-coloured with a 2 px accent
+// underline when current, hover +4.5 % white. Used by our own TabBars (Source editor, Settings);
+// the KDDW dock tab strip is KDDW's and is styled through the palette only.
 TabButton {
     id: control
 
     hoverEnabled: true
-    implicitHeight: Theme.tabHeight - 8
+    implicitHeight: Theme.controlMd
     leftPadding: 10
     rightPadding: 10
 
