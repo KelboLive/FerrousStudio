@@ -1,0 +1,23 @@
+[package]
+name = "ferrous-mf-encode"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Media Foundation hardware-encoder backend (Intel QSV / AMD VCN / other non-NVENC MFTs), for encoding off the compositor's GPU. See src/lib.rs for the adapter/quality trade and docs/wip/mf-encode/PLAN.md for implementation status."
+
+[dependencies]
+log.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Com",
+] }
