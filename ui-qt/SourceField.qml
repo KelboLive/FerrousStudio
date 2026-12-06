@@ -3,10 +3,14 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
 
-// One generated row of the source editor. The widget is chosen by the catalog field's `type` and
-// its values by `source`/`options`; this file knows no source kind. Edits update the editor's draft
-// (no write to the engine); a picker pick hands the whole ready `source` object back instead, so
-// the stable id and the legacy mirror are written together.
+// One generated row of the source editor, drawn to the source-editor mockup
+// (docs/mockups/ui-source-editor.html §1): a 10 px muted label with an
+// "optional"/"address" 9 px mono tag, the control, then the engine's own note.
+// The widget is chosen by the catalog field's `type` and its values by
+// `source`/`options`; this file knows no source kind. Edits update the editor's
+// draft (no write to the engine); a picker pick hands the whole ready `source`
+// object back instead, so the stable id and the legacy mirror are written
+// together.
 ColumnLayout {
     id: root
 
@@ -29,6 +33,9 @@ ColumnLayout {
     readonly property string unit: field.unit !== undefined ? String(field.unit) : ""
     readonly property bool optional: field.optional === true
     readonly property bool secret: field.secret === true
+    // `choice` picks from a named list; `id` (clone.source) is the same pick and stores a
+    // collection item id, so both are the one combo row (DESIGN-SOURCE-EDITOR §3.2).
+    readonly property bool choiceLike: root.fieldType === "choice" || root.fieldType === "id"
 
     Layout.fillWidth: true
 
@@ -51,6 +58,10 @@ ColumnLayout {
         if (bgra === undefined || bgra === null || bgra.length < 4)
             return "transparent"
         return Qt.rgba(bgra[2] / 255, bgra[1] / 255, bgra[0] / 255, bgra[3] / 255)
+    }
+
+    function currentText() {
+        return root.value === undefined || root.value === null ? "" : String(root.value)
     }
 
     function syncFromValue() {
@@ -115,6 +126,54 @@ ColumnLayout {
         picker.open()
     }
 
+    function minValue() {
+        return root.field.min !== undefined ? Number(root.field.min) : -999999
+    }
+
+    function maxValue() {
+        return root.field.max !== undefined ? Number(root.field.max) : 999999
+    }
+
+    // The kit puts the range in the number field's tooltip (ui-kit "Number field").
+    function rangeText() {
+        if (root.field.min === undefined && root.field.max === undefined)
+            return ""
+        return qsTr("Range ") + root.minValue() + "–" + root.maxValue()
+                + (root.unit !== "" ? " " + root.unit : "")
+    }
+
+    function bgraLabel() {
+        if (root.fieldType === "color" && root.value !== undefined && root.value !== null)
+            return "BGRA " + root.value.join(", ")
+        return ""
+    }
+
+    function requiredMissing() {
+        if (root.optional)
+            return false
+        const v = root.value
+        return v === undefined || v === null || (String(v).trim() === "")
+    }
+
+    // The note under the row: the engine's own sentence, else the validation line, else the
+    // path hint the field has no other place to say.
+    function noteText() {
+        if (root.requiredMissing())
+            return qsTr("Required before the source can be created.")
+        if (root.note !== "")
+            return root.note
+        if (root.fieldType === "path")
+            return root.field.url === true ? qsTr("a file or a stream URL") : qsTr("a file")
+        return ""
+    }
+
+    function knownType() {
+        const t = root.fieldType
+        return t === "bool" || t === "int" || t === "float" || t === "string" || t === "path"
+                || t === "text" || root.choiceLike || t === "color" || t === "size"
+                || t === "outline" || t === "json"
+    }
+
     onValueChanged: root.syncFromValue()
     Component.onCompleted: root.syncFromValue()
 
@@ -124,56 +183,77 @@ ColumnLayout {
         function onCollectionChanged() { root.rebuildEntries() }
     }
 
-    RowLayout {
-        Layout.fillWidth: true
-        spacing: Theme.space3
+    component Tag: Rectangle {
+        id: tag
+
+        property string label: ""
+        property string tip: ""
+
+        implicitWidth: tagText.implicitWidth + Theme.space2 * 2
+        implicitHeight: Theme.fontMicro + Theme.space3
+        radius: Theme.radiusBadge
+        color: Theme.surface
+        border.width: Theme.borderWidth
+        border.color: Theme.lineSoft
 
         Text {
+            id: tagText
+            anchors.centerIn: parent
+            text: tag.label
+            color: Theme.faint
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMicro
+        }
+
+        HoverHandler { id: tagHover; enabled: tag.tip !== "" }
+
+        ToolTip.visible: tagHover.hovered
+        ToolTip.text: tag.tip
+    }
+
+    // ---- label row ---------------------------------------------------------------------------
+    RowLayout {
+        Layout.fillWidth: true
+        spacing: Theme.space2
+
+        Text {
+            Layout.fillWidth: true
             text: root.label
             color: Theme.muted
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
-            Layout.fillWidth: true
             elide: Text.ElideRight
         }
 
-        Rectangle {
+        Tag {
+            visible: root.optional
+            label: "optional"
+        }
+
+        Tag {
             visible: root.isAddress
-            implicitWidth: root.isAddress ? addressTag.implicitWidth + 8 : 0
-            height: 14
-            radius: Theme.radiusSm
-            color: Theme.surface
-            border.width: 1
-            border.color: Theme.border
-
-            Text {
-                id: addressTag
-                anchors.centerIn: parent
-                text: "address"
-                color: Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: Theme.scaled(8)
-            }
-
-            ToolTip.visible: addressHover.hovered
-            ToolTip.text: "Changing this re-opens the capture"
-            HoverHandler { id: addressHover }
+            label: "address"
+            tip: root.hasIdentity
+                 ? qsTr("Changing this clears the stored id and re-opens the capture")
+                 : qsTr("Changing this re-opens the capture")
         }
     }
 
-    // ---- bool -------------------------------------------------------------------------------
+    // ---- bool --------------------------------------------------------------------------------
     FerrousCheck {
         Layout.fillWidth: true
         visible: root.fieldType === "bool"
         checked: root.boolValue
         text: root.boolValue ? "On" : "Off"
+        Accessible.name: root.label
+        Accessible.description: root.note
         onToggled: {
             root.boolValue = checked
             root.commit(checked)
         }
     }
 
-    // ---- int / float ------------------------------------------------------------------------
+    // ---- int / float -------------------------------------------------------------------------
     RowLayout {
         Layout.fillWidth: true
         visible: root.fieldType === "int" || root.fieldType === "float"
@@ -182,7 +262,8 @@ ColumnLayout {
         FerrousButton {
             text: "−"
             compact: true
-            Layout.preferredWidth: 24
+            Layout.preferredWidth: Theme.controlSm
+            Accessible.name: qsTr("Decrease") + " " + root.label
             onClicked: {
                 const step = root.field.step !== undefined ? Number(root.field.step)
                                                            : (root.fieldType === "int" ? 1 : 0.5)
@@ -201,6 +282,7 @@ ColumnLayout {
             text: root.fieldType === "int" ? String(Math.round(root.numberValue))
                                            : String(Number(root.numberValue).toFixed(2))
             horizontalAlignment: TextInput.AlignRight
+            Accessible.name: root.label
             validator: DoubleValidator {
                 bottom: root.minValue()
                 top: root.maxValue()
@@ -215,12 +297,18 @@ ColumnLayout {
                     root.syncFromValue()
                 }
             }
+
+            ToolTip.visible: numberHover.hovered && root.rangeText() !== ""
+            ToolTip.text: root.rangeText()
+
+            HoverHandler { id: numberHover }
         }
 
         FerrousButton {
             text: "+"
             compact: true
-            Layout.preferredWidth: 24
+            Layout.preferredWidth: Theme.controlSm
+            Accessible.name: qsTr("Increase") + " " + root.label
             onClicked: {
                 const step = root.field.step !== undefined ? Number(root.field.step)
                                                            : (root.fieldType === "int" ? 1 : 0.5)
@@ -230,6 +318,7 @@ ColumnLayout {
             }
         }
 
+        // The unit is a label beside the box, never part of the value (mockup "numbers").
         Text {
             visible: root.unit !== ""
             text: root.unit
@@ -239,37 +328,46 @@ ColumnLayout {
         }
     }
 
-    function minValue() {
-        return root.field.min !== undefined ? Number(root.field.min) : -999999
-    }
-
-    function maxValue() {
-        return root.field.max !== undefined ? Number(root.field.max) : 999999
-    }
-
-    // ---- string / text / path ---------------------------------------------------------------
-    FerrousField {
+    // ---- string / path -----------------------------------------------------------------------
+    RowLayout {
         Layout.fillWidth: true
-        fill: Theme.panelFill
-        visible: root.fieldType === "string" || root.fieldType === "path" || root.fieldType === "text"
-        text: root.textValue
-        placeholderText: root.optional ? "optional" : "required"
-        echoMode: root.secret ? TextInput.Password : TextInput.Normal
-        onTextEdited: root.textValue = text
-        onActiveFocusChanged: if (!activeFocus && root.textValue !== String(
-                                  root.value === undefined || root.value === null
-                                  ? "" : root.value))
-                                  root.commit(root.textValue)
+        visible: root.fieldType === "string" || root.fieldType === "path"
+        spacing: Theme.space2
+
+        FerrousField {
+            id: textField
+            Layout.fillWidth: true
+            fill: Theme.panelFill
+            font.family: root.fieldType === "path" ? Theme.monoFont : Theme.uiFont
+            font.pixelSize: root.fieldType === "path" ? Theme.fontMono : Theme.fontBody
+            text: root.textValue
+            placeholderText: root.optional ? qsTr("optional") : ""
+            echoMode: root.secret ? TextInput.Password : TextInput.Normal
+            Accessible.name: root.label
+            onTextEdited: root.textValue = text
+            onActiveFocusChanged: if (!activeFocus && root.textValue !== root.currentText())
+                                      root.commit(root.textValue)
+        }
+
+        FerrousButton {
+            visible: root.fieldType === "path"
+            text: qsTr("Browse…")
+            compact: true
+            Accessible.name: qsTr("Browse for") + " " + root.label
+            onClicked: fileDialog.open()
+        }
     }
 
+    // ---- multi-line text ---------------------------------------------------------------------
     FerrousArea {
         Layout.fillWidth: true
         fill: Theme.panelFill
         visible: root.fieldType === "text"
         text: root.textValue
-        placeholderText: root.optional ? "optional" : "required"
+        placeholderText: root.optional ? qsTr("optional") : ""
         wrapMode: TextEdit.Wrap
         implicitHeight: 64
+        Accessible.name: root.label
         onTextChanged: {
             if (text === root.textValue)
                 return
@@ -278,31 +376,10 @@ ColumnLayout {
         }
     }
 
+    // ---- choice / id -------------------------------------------------------------------------
     RowLayout {
         Layout.fillWidth: true
-        visible: root.fieldType === "path"
-        spacing: Theme.space2
-
-        FerrousButton {
-            text: "Browse…"
-            compact: true
-            onClicked: fileDialog.open()
-        }
-
-        Text {
-            Layout.fillWidth: true
-            text: root.field.url === true ? "a file or a stream URL" : "a file"
-            color: Theme.faint
-            font.family: Theme.monoFont
-            font.pixelSize: Theme.scaled(8)
-            elide: Text.ElideRight
-        }
-    }
-
-    // ---- choice -----------------------------------------------------------------------------
-    RowLayout {
-        Layout.fillWidth: true
-        visible: root.fieldType === "choice"
+        visible: root.choiceLike
         spacing: Theme.space2
 
         FerrousCombo {
@@ -311,7 +388,7 @@ ColumnLayout {
             fill: Theme.panelFill
             // The closed box shows the stored choice (or a hint), not whatever
             // currentIndex happens to name.
-            displayText: root.choiceText !== "" ? root.choiceText : "Choose…"
+            displayText: root.choiceText !== "" ? root.choiceText : qsTr("Choose…")
             placeholder: root.choiceText === ""
             model: root.entries
             textRole: "label"
@@ -331,26 +408,30 @@ ColumnLayout {
         }
 
         FerrousButton {
-            text: "Select…"
+            text: qsTr("Select…")
             compact: true
             visible: root.sourceName !== ""
             enabled: root.sourceName !== ""
+            Accessible.name: qsTr("Pick") + " " + root.label
             onClicked: root.openPicker()
         }
 
         FerrousButton {
-            text: "⟳"
-            compact: true
-            Layout.preferredWidth: 24
+            iconOnly: true
+            glyph: "\uE72C"                    // Segoe MDL2 Assets: Refresh
             visible: root.sourceName !== ""
+            Accessible.name: qsTr("Refresh the list")
             onClicked: {
                 engineBridge.refreshChoices(root.sourceName)
                 root.rebuildEntries()
             }
+
+            ToolTip.visible: hovered
+            ToolTip.text: qsTr("Re-read the list; the stored value is kept")
         }
     }
 
-    // ---- color ------------------------------------------------------------------------------
+    // ---- color -------------------------------------------------------------------------------
     RowLayout {
         Layout.fillWidth: true
         visible: root.fieldType === "color"
@@ -358,14 +439,17 @@ ColumnLayout {
 
         Rectangle {
             implicitWidth: 44
-            height: 22
-            radius: Theme.radiusSm
+            implicitHeight: Theme.rowTable
+            radius: Theme.radiusXs
             color: root.colourValue
-            border.width: 1
-            border.color: Theme.border
+            border.width: Theme.borderWidth
+            border.color: Theme.fieldEdge
+
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
+                Accessible.role: Accessible.Button
+                Accessible.name: qsTr("Choose") + " " + root.label
                 onClicked: {
                     colourDialog.selectedColor = root.colourValue
                     colourDialog.open()
@@ -378,11 +462,12 @@ ColumnLayout {
             text: root.bgraLabel()
             color: Theme.faint
             font.family: Theme.monoFont
-            font.pixelSize: Theme.fontMicro
+            font.pixelSize: Theme.fontTable
+            elide: Text.ElideRight
         }
 
         FerrousButton {
-            text: "Choose…"
+            text: qsTr("Choose…")
             compact: true
             onClicked: {
                 colourDialog.selectedColor = root.colourValue
@@ -391,21 +476,16 @@ ColumnLayout {
         }
     }
 
-    function bgraLabel() {
-        if (root.fieldType === "color" && root.value !== undefined && root.value !== null)
-            return "BGRA " + root.value.join(", ")
-        return ""
-    }
-
-    // ---- size -------------------------------------------------------------------------------
+    // ---- size --------------------------------------------------------------------------------
     RowLayout {
         Layout.fillWidth: true
         visible: root.fieldType === "size"
-        spacing: Theme.space3
+        spacing: Theme.space2
 
         FerrousCheck {
-            text: "Auto"
+            text: qsTr("Auto")
             checked: root.sizeAuto
+            Accessible.name: root.label + " " + qsTr("automatic")
             onToggled: {
                 root.sizeAuto = checked
                 root.commit(checked ? null : [root.sizeWidth > 0 ? root.sizeWidth : 1280,
@@ -421,6 +501,7 @@ ColumnLayout {
             enabled: !root.sizeAuto
             text: String(root.sizeWidth)
             horizontalAlignment: TextInput.AlignRight
+            Accessible.name: root.label + " " + qsTr("width")
             validator: IntValidator { bottom: 1; top: 16384 }
             onEditingFinished: {
                 root.sizeWidth = Number(text)
@@ -428,7 +509,12 @@ ColumnLayout {
             }
         }
 
-        Text { text: "×"; color: Theme.faint; font.pixelSize: Theme.scaled(10) }
+        Text {
+            text: "×"
+            color: Theme.faint
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMicro
+        }
 
         FerrousField {
             Layout.preferredWidth: 64
@@ -438,15 +524,18 @@ ColumnLayout {
             enabled: !root.sizeAuto
             text: String(root.sizeHeight)
             horizontalAlignment: TextInput.AlignRight
+            Accessible.name: root.label + " " + qsTr("height")
             validator: IntValidator { bottom: 1; top: 16384 }
             onEditingFinished: {
                 root.sizeHeight = Number(text)
                 root.commit([root.sizeWidth, root.sizeHeight])
             }
         }
+
+        Item { Layout.fillWidth: true }
     }
 
-    // ---- outline ----------------------------------------------------------------------------
+    // ---- outline -----------------------------------------------------------------------------
     RowLayout {
         Layout.fillWidth: true
         visible: root.fieldType === "outline"
@@ -454,14 +543,17 @@ ColumnLayout {
 
         Rectangle {
             implicitWidth: 44
-            height: 22
-            radius: Theme.radiusSm
+            implicitHeight: Theme.rowTable
+            radius: Theme.radiusXs
             color: root.colourValue
-            border.width: 1
-            border.color: Theme.border
+            border.width: Theme.borderWidth
+            border.color: Theme.fieldEdge
+
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
+                Accessible.role: Accessible.Button
+                Accessible.name: qsTr("Choose the outline colour")
                 onClicked: {
                     colourDialog.selectedColor = root.colourValue
                     colourDialog.open()
@@ -476,6 +568,7 @@ ColumnLayout {
             fill: Theme.panelFill
             text: String(Math.round(root.outlineWidth))
             horizontalAlignment: TextInput.AlignRight
+            Accessible.name: qsTr("Outline width")
             validator: IntValidator { bottom: 0; top: 64 }
             onEditingFinished: {
                 root.outlineWidth = Number(text)
@@ -483,11 +576,17 @@ ColumnLayout {
             }
         }
 
-        Text { text: "px"; color: Theme.faint; font.family: Theme.monoFont; font.pixelSize: Theme.scaled(9) }
+        Text {
+            text: "px"
+            color: Theme.faint
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMicro
+        }
+
         Item { Layout.fillWidth: true }
     }
 
-    // ---- json -------------------------------------------------------------------------------
+    // ---- json --------------------------------------------------------------------------------
     FerrousArea {
         Layout.fillWidth: true
         font.family: Theme.monoFont
@@ -497,6 +596,7 @@ ColumnLayout {
         text: root.jsonValue
         wrapMode: TextEdit.Wrap
         implicitHeight: 72
+        Accessible.name: root.label
         onTextChanged: {
             if (text === root.jsonValue)
                 return
@@ -505,23 +605,30 @@ ColumnLayout {
         }
     }
 
-    // ---- note / local validation ------------------------------------------------------------
+    // ---- a type this build has no widget for: show the stored value, never hide it -----------
     Text {
         Layout.fillWidth: true
-        visible: root.note !== "" || root.requiredMissing()
-        text: root.requiredMissing() ? "Required before the source can be created."
-                                     : root.note
-        color: root.requiredMissing() ? Theme.warn : Theme.faint
-        font.family: Theme.uiFont
+        visible: !root.knownType()
+        text: root.currentText()
+        color: Theme.muted
+        font.family: Theme.monoFont
         font.pixelSize: Theme.fontMicro
         wrapMode: Text.WordWrap
+        maximumLineCount: 3
+        elide: Text.ElideRight
     }
 
-    function requiredMissing() {
-        if (root.optional)
-            return false
-        const v = root.value
-        return v === undefined || v === null || (String(v).trim() === "")
+    // ---- note / local validation -------------------------------------------------------------
+    Text {
+        Layout.fillWidth: true
+        visible: root.noteText() !== ""
+        text: root.noteText()
+        color: root.requiredMissing() ? Theme.warn : Theme.faint
+        font.family: Theme.uiFont
+        font.pixelSize: Theme.fontMeta
+        lineHeight: Theme.fontMeta + Theme.space1
+        lineHeightMode: Text.FixedHeight
+        wrapMode: Text.WordWrap
     }
 
     FileDialog {

@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Layouts
 import QtQuick.Dialogs
 
 // Import from OBS — detect an install, preview one scene collection, review the
@@ -13,7 +12,14 @@ import QtQuick.Dialogs
 // profile reader never reads the OBS stream key.
 //
 // A Popup in the window's overlay layer: no KDDW dock, no schema bump, no
-// native child HWND. Integer font.pixelSize only (Qt 6.8.3 qml.exe).
+// native child HWND. Layout follows docs/mockups/ui-recovery.html §2 with the
+// part the bridge really has: detection, the collection/profile lists, the
+// report's own counts, the per-item mapping (unsupported rows keep the
+// importer's sentence) and the skipped/warning list. Selection and per-conflict
+// answers are not in ObsImportBridge yet, so this dialog does not draw controls
+// for them - it previews the whole collection, which is what the bridge does.
+//
+// Integer font.pixelSize only (Qt 6.8.3 qml.exe).
 FerrousDialog {
     id: obsDialog
 
@@ -65,17 +71,35 @@ FerrousDialog {
         return Theme.faint
     }
 
+    // What happened to one item, in the report's own words: mapped items name
+    // their Ferrous kind, an unsupported item says whether it still runs through
+    // the OBS bridge or is not imported at all.
+    function sourceResultText(row) {
+        if (row.mapped === true)
+            return "→ " + row.label
+        if (row.bridged === true)
+            return "unsupported · runs in OBS"
+        return "unsupported · not imported"
+    }
+
+    function sourceResultInk(row) {
+        if (row.mapped === true)
+            return Theme.ok
+        return row.bridged === true ? Theme.warn : Theme.faint
+    }
+
     component Chip: Rectangle {
         id: chip
         property string label: ""
-        property color fill: Theme.panelFill
         property color ink: Theme.muted
-        implicitWidth: chipText.implicitWidth + 16
-        implicitHeight: 22
-        radius: Theme.radiusSm
-        color: chip.fill
-        border.width: 1
-        border.color: Theme.border
+        implicitWidth: chipText.implicitWidth + 14
+        implicitHeight: 20
+        width: implicitWidth
+        height: implicitHeight
+        radius: Theme.pill(height)
+        color: Qt.rgba(chip.ink.r, chip.ink.g, chip.ink.b, 0.10)
+        border.width: Theme.borderWidth
+        border.color: Qt.rgba(chip.ink.r, chip.ink.g, chip.ink.b, 0.42)
 
         Text {
             id: chipText
@@ -84,14 +108,16 @@ FerrousDialog {
             color: chip.ink
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMicro
+            font.weight: Font.DemiBold
         }
     }
 
     component SectionLabel: Text {
         color: Theme.faint
-        font.family: Theme.uiFont
+        font.family: Theme.monoFont
         font.pixelSize: Theme.fontMicro
         font.letterSpacing: 1
+        font.weight: Font.DemiBold
     }
 
     // Detection fills the list asynchronously; select the first profile so the
@@ -153,325 +179,349 @@ FerrousDialog {
         anchors.fill: parent
         spacing: 0
 
+        Rectangle {
+            width: parent.width
+            height: Theme.dividerWidth
+            color: Theme.lineSoft
+        }
+
+        // ------------------------------------------------------- detection
+        Item {
+            id: detectStrip
+            width: parent.width
+            height: 56
+
             Rectangle {
-                width: parent.width
-                height: 1
-                color: Theme.lineSoft
+                width: 8
+                height: 8
+                radius: 4
+                x: Theme.space6
+                y: Theme.space4 + Theme.space1
+                color: obsImportBridge.available
+                       ? (obsImportBridge.installFound ? Theme.ok : Theme.warn)
+                       : Theme.warn
             }
 
-            // ------------------------------------------------------- detection
-            Item {
-                width: parent.width
-                height: 52
+            Column {
+                anchors.left: parent.left
+                anchors.leftMargin: Theme.space6 + 8 + Theme.space3
+                anchors.right: scanButton.left
+                anchors.rightMargin: Theme.space3
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.space1
 
-                Row {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 20
-                    anchors.right: parent.right
-                    anchors.rightMargin: 20
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space3
+                Text {
+                    width: parent.width
+                    text: !obsImportBridge.available
+                          ? "OBS import bridge unavailable - " + obsImportBridge.detail
+                          : obsImportBridge.detectText !== ""
+                            ? obsImportBridge.detectText
+                            : obsImportBridge.hasReport
+                              ? "Previewing " + obsImportBridge.previewPath
+                              : "Choose an OBS collection or browse a scene "
+                                + "collection file."
+                    color: obsImportBridge.available ? Theme.text : Theme.warn
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontTable
+                    elide: Text.ElideRight
+                }
 
-                    Rectangle {
-                        width: 8
-                        height: 8
-                        radius: 4
-                        color: obsImportBridge.available
-                               ? (obsImportBridge.installFound ? Theme.ok : Theme.warn)
-                               : Theme.rec
+                Text {
+                    width: parent.width
+                    text: qsTr("No file is written to the OBS folders. The imported "
+                               + "collection is kept in memory until you confirm.")
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMicro
+                    elide: Text.ElideRight
+                }
+            }
+
+            FerrousButton {
+                id: scanButton
+                text: obsImportBridge.busy ? "Scanning..." : "Scan folder..."
+                compact: true
+                anchors.right: browseButton.left
+                anchors.rightMargin: Theme.space3
+                anchors.verticalCenter: parent.verticalCenter
+                enabled: obsImportBridge.available && !obsImportBridge.busy
+                onClicked: portableDialog.open()
+            }
+
+            FerrousButton {
+                id: browseButton
+                text: "Browse file..."
+                compact: true
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.space6
+                anchors.verticalCenter: parent.verticalCenter
+                enabled: obsImportBridge.available && !obsImportBridge.busy
+                onClicked: collectionDialog.open()
+            }
+        }
+
+        Rectangle {
+            width: parent.width
+            height: Theme.dividerWidth
+            color: Theme.lineSoft
+        }
+
+        // ----------------------------------------------------------- body
+        Row {
+            width: parent.width
+            height: Math.max(0, parent.height - detectStrip.height - Theme.dividerWidth * 2)
+
+            // ---- left: collections + profiles
+            Column {
+                width: 280
+                height: parent.height
+                spacing: 0
+
+                Item {
+                    width: parent.width
+                    height: 30
+
+                    SectionLabel {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.space6
                         anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("OBS COLLECTIONS (%1)").arg(
+                                  obsImportBridge.collections.length)
                     }
+                }
 
-                    Column {
-                        width: parent.width - 330
-                        spacing: Theme.space1
+                ListView {
+                    id: collectionList
+                    width: parent.width - 12
+                    height: Math.max(0, parent.height - 30 - 30 - 62 - 100)
+                    x: 6
+                    clip: true
+                    model: obsImportBridge.collections
+                    currentIndex: obsImportBridge.collectionIndex
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    // Keyboard path: Tab reaches the list, arrows move the
+                    // row, Enter previews it (the same call the rows use).
+                    activeFocusOnTab: true
+                    keyNavigationEnabled: true
+                    Accessible.role: Accessible.List
+                    Accessible.name: qsTr("OBS scene collections")
+                    Keys.onReturnPressed: obsImportBridge.selectCollection(currentIndex)
+                    Keys.onEnterPressed: obsImportBridge.selectCollection(currentIndex)
+
+                    delegate: Rectangle {
+                        width: collectionList.width
+                        height: 44
+                        radius: Theme.radiusSm
+                        color: ListView.isCurrentItem ? Theme.accentSoft
+                                                      : (collectionHover.hovered
+                                                         ? Theme.hover : "transparent")
+                        border.width: ListView.isCurrentItem
+                                      ? (collectionList.activeFocus ? 2 : 1) : 0
+                        border.color: ListView.isCurrentItem ? Theme.accent
+                                                             : "transparent"
+
+                        HoverHandler { id: collectionHover }
+
+                        Column {
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.space3
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.space3
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: Theme.space1
+
+                            Text {
+                                width: parent.width
+                                text: modelData.name
+                                color: Theme.text
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontBody
+                                font.weight: ListView.isCurrentItem ? Font.DemiBold
+                                                                    : Font.Normal
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                width: parent.width
+                                text: modelData.path
+                                color: ListView.isCurrentItem || collectionHover.hovered
+                                       ? Theme.muted : Theme.faint
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                                elide: Text.ElideMiddle
+                            }
+                        }
+
+                        TapHandler {
+                            onTapped: {
+                                collectionList.currentIndex = index
+                                collectionList.forceActiveFocus()
+                                obsImportBridge.selectCollection(index)
+                            }
+                        }
+                    }
+                }
+
+                Item {
+                    width: parent.width
+                    height: 30
+
+                    SectionLabel {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.space6
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("PROFILE (SEPARATE CHOICE)")
+                    }
+                }
+
+                ListView {
+                    id: profileList
+                    width: parent.width - 12
+                    height: 62
+                    x: 6
+                    clip: true
+                    model: obsImportBridge.profiles
+                    currentIndex: obsDialog.selectedProfile
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    // Keyboard path: arrows choose, Enter re-applies the
+                    // same choice the mouse makes (cheap property write).
+                    activeFocusOnTab: true
+                    keyNavigationEnabled: true
+                    Accessible.role: Accessible.List
+                    Accessible.name: qsTr("OBS profile")
+                    onCurrentIndexChanged: {
+                        if (currentIndex >= 0)
+                            obsDialog.selectedProfile = currentIndex
+                    }
+                    Keys.onReturnPressed: obsDialog.selectedProfile = currentIndex
+                    Keys.onEnterPressed: obsDialog.selectedProfile = currentIndex
+
+                    delegate: Rectangle {
+                        width: profileList.width
+                        height: 28
+                        radius: Theme.radiusSm
+                        color: ListView.isCurrentItem ? Theme.accentSoft : "transparent"
+                        border.width: ListView.isCurrentItem && profileList.activeFocus ? 2 : 0
+                        border.color: Theme.text
 
                         Text {
-                            width: parent.width
-                            text: !obsImportBridge.available
-                                  ? "OBS import bridge unavailable - " + obsImportBridge.detail
-                                  : obsImportBridge.detectText !== ""
-                                    ? obsImportBridge.detectText
-                                    : obsImportBridge.hasReport
-                                      ? "Previewing " + obsImportBridge.previewPath
-                                      : "Choose an OBS collection or browse a scene "
-                                        + "collection file."
-                            color: obsImportBridge.available ? Theme.muted : Theme.warn
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.space3
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.space2
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: modelData.name
+                            color: ListView.isCurrentItem ? Theme.text : Theme.muted
                             font.family: Theme.uiFont
                             font.pixelSize: Theme.fontMeta
                             elide: Text.ElideRight
                         }
 
-                        Text {
-                            width: parent.width
-                            text: "No file is written to the OBS folders. The imported "
-                                  + "collection is kept in memory until you confirm."
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                            elide: Text.ElideRight
+                        TapHandler {
+                            onTapped: {
+                                profileList.currentIndex = index
+                                profileList.forceActiveFocus()
+                                obsDialog.selectedProfile = index
+                            }
                         }
                     }
 
-                    FerrousButton {
-                        text: obsImportBridge.busy ? "Scanning..." : "Scan folder..."
-                        compact: true
-                        enabled: obsImportBridge.available && !obsImportBridge.busy
-                        onClicked: portableDialog.open()
+                    Text {
+                        anchors.centerIn: parent
+                        visible: profileList.count === 0
+                        text: "No OBS profile found"
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
                     }
+                }
 
-                    FerrousButton {
-                        text: "Browse file..."
-                        compact: true
-                        enabled: obsImportBridge.available && !obsImportBridge.busy
-                        onClicked: collectionDialog.open()
+                Item {
+                    width: parent.width
+                    height: 100
+
+                    Column {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: Theme.space3
+                        anchors.rightMargin: Theme.space3
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Theme.space2
+
+                        FerrousButton {
+                            width: parent.width
+                            text: obsImportBridge.profileState === "applying"
+                                  ? "Reading profile..."
+                                  : "Apply profile (separate)"
+                            compact: true
+                            enabled: obsImportBridge.available
+                                     && obsImportBridge.profileState !== "applying"
+                                     && obsDialog.selectedProfile >= 0
+                                     && engineBridge.ready
+                            onClicked: obsImportBridge.applyProfile(
+                                           obsDialog.selectedProfile)
+                        }
+
+                        Text {
+                            width: parent.width
+                            text: obsImportBridge.profileText !== ""
+                                  ? obsImportBridge.profileText
+                                  : "Optional. Merges the profile's canvas, frame rate, "
+                                    + "bitrate and service onto your current Settings. "
+                                    + "Your stream key is not read from OBS."
+                            color: obsImportBridge.profileState === "failed" ? Theme.warn
+                                                                             : Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMicro
+                            lineHeight: 13
+                            lineHeightMode: Text.FixedHeight
+                            wrapMode: Text.WordWrap
+                            maximumLineCount: 4
+                            elide: Text.ElideRight
+                        }
                     }
                 }
             }
 
             Rectangle {
-                width: parent.width
-                height: 1
+                width: Theme.dividerWidth
+                height: parent.height
                 color: Theme.lineSoft
             }
 
-            // ----------------------------------------------------------- body
-            Row {
-                width: parent.width
-                height: parent.height - 58 - 1 - 52 - 1 - 66
+            // ---- right: report
+            Column {
+                width: parent.width - 280 - Theme.dividerWidth
+                height: parent.height
+                spacing: 0
 
-                // ---- left: collections + profiles
-                Column {
-                    width: 280
-                    height: parent.height
-                    spacing: 0
+                // counts / summary
+                Item {
+                    width: parent.width
+                    height: 68
 
-                    Item {
-                        width: parent.width
-                        height: 34
-                        SectionLabel {
-                            anchors.left: parent.left
-                            anchors.leftMargin: 20
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "OBS COLLECTIONS (" + obsImportBridge.collections.length + ")"
-                        }
-                    }
-
-                    ListView {
-                        id: collectionList
-                        width: parent.width - 12
-                        height: parent.height - 34 - 190
-                        x: 6
-                        clip: true
-                        model: obsImportBridge.collections
-                        currentIndex: obsImportBridge.collectionIndex
-                        boundsBehavior: Flickable.StopAtBounds
-
-                        // Keyboard path: Tab reaches the list, arrows move the
-                        // row, Enter previews it (the same call the rows use).
-                        activeFocusOnTab: true
-                        keyNavigationEnabled: true
-                        Accessible.role: Accessible.List
-                        Accessible.name: qsTr("OBS scene collections")
-                        Keys.onReturnPressed: obsImportBridge.selectCollection(currentIndex)
-                        Keys.onEnterPressed: obsImportBridge.selectCollection(currentIndex)
-
-                        delegate: Rectangle {
-                            width: collectionList.width
-                            height: 44
-                            radius: Theme.radiusSm
-                            color: ListView.isCurrentItem ? Theme.accentSoft
-                                                          : (collectionHover.hovered
-                                                             ? Theme.hover : "transparent")
-                            border.width: ListView.isCurrentItem
-                                          ? (collectionList.activeFocus ? 2 : 1) : 0
-                            border.color: ListView.isCurrentItem ? Theme.accent
-                                                                 : "transparent"
-
-                            HoverHandler { id: collectionHover }
-
-                            Column {
-                                anchors.left: parent.left
-                                anchors.leftMargin: 10
-                                anchors.right: parent.right
-                                anchors.rightMargin: 10
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: Theme.space1
-
-                                Text {
-                                    width: parent.width
-                                    text: modelData.name
-                                    color: Theme.text
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontTable
-                                    font.bold: ListView.isCurrentItem
-                                    elide: Text.ElideRight
-                                }
-
-                                Text {
-                                    width: parent.width
-                                    text: modelData.path
-                                    color: ListView.isCurrentItem || collectionHover.hovered
-                                           ? Theme.text : Theme.faint
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: Theme.fontMicro
-                                    elide: Text.ElideMiddle
-                                }
-                            }
-
-                            TapHandler {
-                                onTapped: {
-                                    collectionList.currentIndex = index
-                                    collectionList.forceActiveFocus()
-                                    obsImportBridge.selectCollection(index)
-                                }
-                            }
-                        }
-                    }
-
-                    Item {
-                        width: parent.width
-                        height: 34
-                        SectionLabel {
-                            anchors.left: parent.left
-                            anchors.leftMargin: 20
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "PROFILE (SEPARATE CHOICE)"
-                        }
-                    }
-
-                    ListView {
-                        id: profileList
-                        width: parent.width - 12
-                        height: 62
-                        x: 6
-                        clip: true
-                        model: obsImportBridge.profiles
-                        currentIndex: obsDialog.selectedProfile
-                        boundsBehavior: Flickable.StopAtBounds
-
-                        // Keyboard path: arrows choose, Enter re-applies the
-                        // same choice the mouse makes (cheap property write).
-                        activeFocusOnTab: true
-                        keyNavigationEnabled: true
-                        Accessible.role: Accessible.List
-                        Accessible.name: qsTr("OBS profile")
-                        onCurrentIndexChanged: {
-                            if (currentIndex >= 0)
-                                obsDialog.selectedProfile = currentIndex
-                        }
-                        Keys.onReturnPressed: obsDialog.selectedProfile = currentIndex
-                        Keys.onEnterPressed: obsDialog.selectedProfile = currentIndex
-
-                        delegate: Rectangle {
-                            width: profileList.width
-                            height: 28
-                            radius: Theme.radiusSm
-                            color: ListView.isCurrentItem ? Theme.accentSoft : "transparent"
-                            border.width: ListView.isCurrentItem
-                                          && profileList.activeFocus ? 2 : 0
-                            border.color: Theme.text
-
-                            Text {
-                                anchors.left: parent.left
-                                anchors.leftMargin: 10
-                                anchors.right: parent.right
-                                anchors.rightMargin: 8
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: modelData.name
-                                color: ListView.isCurrentItem ? Theme.text : Theme.muted
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontMeta
-                                elide: Text.ElideRight
-                            }
-
-                            TapHandler {
-                                onTapped: {
-                                    profileList.currentIndex = index
-                                    profileList.forceActiveFocus()
-                                    obsDialog.selectedProfile = index
-                                }
-                            }
-                        }
-
-                        Text {
-                            anchors.centerIn: parent
-                            visible: profileList.count === 0
-                            text: "No OBS profile found"
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                        }
-                    }
-
-                    Item {
-                        width: parent.width
-                        height: 94
+                    Rectangle {
+                        x: 12
+                        y: Theme.space3
+                        width: parent.width - 24
+                        height: 52
+                        radius: Theme.radiusSm
+                        color: Theme.panelFill
+                        border.width: Theme.borderWidth
+                        border.color: obsImportBridge.reportError !== ""
+                                      ? Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b,
+                                                0.42)
+                                      : Theme.border
 
                         Column {
                             anchors.left: parent.left
-                            anchors.leftMargin: 12
                             anchors.right: parent.right
-                            anchors.rightMargin: 12
-                            spacing: Theme.space2
-
-                            FerrousButton {
-                                width: parent.width
-                                text: obsImportBridge.profileState === "applying"
-                                      ? "Reading profile..."
-                                      : "Apply profile (separate)"
-                                compact: true
-                                enabled: obsImportBridge.available
-                                         && obsImportBridge.profileState !== "applying"
-                                         && obsDialog.selectedProfile >= 0
-                                         && engineBridge.ready
-                                onClicked: obsImportBridge.applyProfile(
-                                               obsDialog.selectedProfile)
-                            }
-
-                            Text {
-                                width: parent.width
-                                text: obsImportBridge.profileText !== ""
-                                      ? obsImportBridge.profileText
-                                      : "Optional. Merges the profile's canvas, frame rate, "
-                                        + "bitrate and service onto your current Settings. "
-                                        + "Your stream key is not read from OBS."
-                                color: obsImportBridge.profileState === "failed" ? Theme.warn
-                                                                                 : Theme.faint
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontMicro
-                                wrapMode: Text.WordWrap
-                                maximumLineCount: 4
-                                elide: Text.ElideRight
-                            }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    width: 1
-                    height: parent.height
-                    color: Theme.lineSoft
-                }
-
-                // ---- right: report
-                Column {
-                    width: parent.width - 281
-                    height: parent.height
-                    spacing: 0
-
-                    // counts / summary
-                    Item {
-                        width: parent.width
-                        height: 64
-
-                        Column {
-                            anchors.left: parent.left
-                            anchors.leftMargin: 18
-                            anchors.right: parent.right
-                            anchors.rightMargin: 18
+                            anchors.leftMargin: Theme.space3
+                            anchors.rightMargin: Theme.space3
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: Theme.space3
+                            spacing: Theme.space1
 
                             Text {
                                 width: parent.width
@@ -491,23 +541,24 @@ FerrousDialog {
                             }
 
                             Row {
-                                spacing: Theme.space3
+                                spacing: Theme.space2
 
                                 Chip {
-                                    label: count("scenes") + " scenes"
+                                    label: obsDialog.count("scenes") + " scenes"
                                     ink: Theme.muted
                                 }
                                 Chip {
-                                    label: count("items") + " items"
+                                    label: obsDialog.count("items") + " items"
                                     ink: Theme.muted
                                 }
                                 Chip {
-                                    label: count("mapped") + " mapped"
+                                    label: obsDialog.count("mapped") + " mapped"
                                     ink: Theme.ok
                                 }
                                 Chip {
-                                    label: count("unsupported") + " unsupported"
-                                    ink: count("unsupported") > 0 ? Theme.warn : Theme.muted
+                                    label: obsDialog.count("unsupported") + " unsupported"
+                                    ink: obsDialog.count("unsupported") > 0 ? Theme.warn
+                                                                            : Theme.muted
                                 }
                                 Chip {
                                     label: obsImportBridge.skipped.length + " skipped"
@@ -516,242 +567,249 @@ FerrousDialog {
                                 Chip {
                                     label: obsImportBridge.warnings.length + " warnings"
                                     ink: obsImportBridge.warnings.length > 0 ? Theme.warn
-                                                                              : Theme.muted
+                                                                             : Theme.muted
                                 }
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        width: parent.width
-                        height: 1
-                        color: Theme.lineSoft
-                    }
-
-                    // sources table
-                    Item {
-                        width: parent.width
-                        height: 30
-                        SectionLabel {
-                            anchors.left: parent.left
-                            anchors.leftMargin: 18
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "PER-SOURCE MAPPING"
-                        }
-                        SectionLabel {
-                            anchors.right: parent.right
-                            anchors.rightMargin: 18
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: obsImportBridge.hasReport
-                                  ? obsImportBridge.sources.length + " ROW(S)" : ""
-                        }
-                    }
-
-                    ListView {
-                        id: sourceList
-                        width: parent.width - 24
-                        height: parent.height - 64 - 1 - 30 - 132
-                        x: 12
-                        clip: true
-                        model: obsImportBridge.sources
-                        boundsBehavior: Flickable.StopAtBounds
-
-                        delegate: Rectangle {
-                            width: sourceList.width
-                            height: modelData.reason !== "" && modelData.reason !== undefined
-                                    ? 46 : 32
-                            radius: Theme.radiusSm
-                            color: index % 2 === 0 ? Theme.panelFill : "transparent"
-
-                            Row {
-                                anchors.left: parent.left
-                                anchors.leftMargin: 8
-                                anchors.right: parent.right
-                                anchors.rightMargin: 8
-                                anchors.top: parent.top
-                                anchors.topMargin: 6
-                                spacing: Theme.space3
-
-                                Text {
-                                    width: 150
-                                    text: modelData.scene + " / " + modelData.item
-                                    color: Theme.text
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMeta
-                                    elide: Text.ElideRight
-                                }
-
-                                Text {
-                                    width: 150
-                                    text: modelData.obsKind
-                                    color: Theme.faint
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: Theme.fontMicro
-                                    elide: Text.ElideRight
-                                }
-
-                                Text {
-                                    width: 150
-                                    text: modelData.mapped
-                                          ? "-> " + modelData.label
-                                          : "unsupported" + (modelData.bridged
-                                                             ? " (runs in OBS)" : " (not imported)")
-                                    color: obsDialog.rowColor(modelData.status)
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMicro
-                                    elide: Text.ElideRight
-                                }
-
-                                Text {
-                                    width: parent.width - 468
-                                    text: modelData.reason !== undefined ? modelData.reason : ""
-                                    color: Theme.muted
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMicro
-                                    elide: Text.ElideRight
-                                    visible: modelData.reason !== undefined
-                                             && modelData.reason !== ""
-                                }
-                            }
-
-                            Rectangle {
-                                visible: modelData.notes !== undefined
-                                         && modelData.notes.length > 0
-                                anchors.left: parent.left
-                                anchors.leftMargin: 8
-                                anchors.right: parent.right
-                                anchors.rightMargin: 8
-                                anchors.top: parent.top
-                                anchors.topMargin: 28
-                                height: 1
-                                color: Theme.lineSoft
-                            }
-                        }
-
-                        Text {
-                            anchors.centerIn: parent
-                            visible: sourceList.count === 0
-                            text: obsImportBridge.hasReport
-                                  ? "This collection has no items."
-                                  : "No preview yet."
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMeta
-                        }
-                    }
-
-                    // skipped / warnings
-                    Rectangle {
-                        width: parent.width
-                        height: 1
-                        color: Theme.lineSoft
-                    }
-
-                    Item {
-                        width: parent.width
-                        height: 30
-                        SectionLabel {
-                            anchors.left: parent.left
-                            anchors.leftMargin: 18
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "SKIPPED (" + obsImportBridge.skipped.length
-                                  + ")  -  WARNINGS (" + obsImportBridge.warnings.length + ")"
-                        }
-                        FerrousButton {
-                            anchors.right: parent.right
-                            anchors.rightMargin: 18
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: obsDialog.showSkipped ? "Hide skipped" : "Show skipped"
-                            compact: true
-                            onClicked: obsDialog.showSkipped = !obsDialog.showSkipped
-                        }
-                    }
-
-                    ScrollView {
-                        // Page Up/Down and Home/End belong to the scroll area, not to a
-                        // focused child: the pane is its own Tab stop and moves its own flickable
-                        // (measured: with the flickable focused, Page Down left contentY at 0).
-                        activeFocusOnTab: true
-                        Accessible.role: Accessible.Pane
-                        Accessible.name: qsTr("Import summary")
-                        Keys.onPressed: function (event) {
-                            if (!contentItem)
-                                return
-                            const page = Math.max(40, height * 0.9)
-                            const maxY = Math.max(0, contentItem.contentHeight - contentItem.height)
-                            if (event.key === Qt.Key_PageDown) {
-                                contentItem.contentY = Math.min(maxY, contentItem.contentY + page)
-                                event.accepted = true
-                            } else if (event.key === Qt.Key_PageUp) {
-                                contentItem.contentY = Math.max(0, contentItem.contentY - page)
-                                event.accepted = true
-                            } else if (event.key === Qt.Key_Home) {
-                                contentItem.contentY = 0
-                                event.accepted = true
-                            } else if (event.key === Qt.Key_End) {
-                                contentItem.contentY = maxY
-                                event.accepted = true
-                            }
-                        }
-                        width: parent.width
-                        height: 100
-                        clip: true
-                        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                        contentWidth: availableWidth
-
-                        Column {
-                            width: parent.width
-                            spacing: Theme.space1
-
-                            Repeater {
-                                model: obsDialog.showSkipped
-                                       ? obsImportBridge.skipped : []
-
-                                delegate: Text {
-                                    width: parent.width - 36
-                                    x: 18
-                                    text: "- " + modelData.kind + ": "
-                                          + (modelData.item !== "" ? modelData.item + " - " : "")
-                                          + (modelData.reason !== ""
-                                             ? modelData.reason : modelData.message)
-                                    color: Theme.muted
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMicro
-                                    wrapMode: Text.WordWrap
-                                }
-                            }
-
-                            Repeater {
-                                model: obsImportBridge.warnings
-
-                                delegate: Text {
-                                    width: parent.width - 36
-                                    x: 18
-                                    text: "! " + modelData
-                                    color: Theme.warn
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMicro
-                                    wrapMode: Text.WordWrap
-                                }
-                            }
-
-                            Text {
-                                x: 18
-                                width: parent.width - 36
-                                visible: obsImportBridge.hasReport
-                                         && obsImportBridge.warnings.length === 0
-                                         && obsImportBridge.skipped.length === 0
-                                text: "Nothing skipped; no warnings."
-                                color: Theme.faint
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontMicro
                             }
                         }
                     }
                 }
-            }
 
+                Rectangle {
+                    width: parent.width
+                    height: Theme.dividerWidth
+                    color: Theme.lineSoft
+                }
+
+                // sources table
+                Item {
+                    width: parent.width
+                    height: 26
+
+                    SectionLabel {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.space5
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("PER-SOURCE MAPPING")
+                    }
+
+                    SectionLabel {
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.space5
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: obsImportBridge.hasReport
+                              ? obsImportBridge.sources.length + " ROW(S)" : ""
+                    }
+                }
+
+                ListView {
+                    id: sourceList
+                    width: parent.width - Theme.space5 * 2
+                    height: Math.max(0, parent.height - 68 - Theme.dividerWidth - 26
+                                     - Theme.dividerWidth - 26 - 96)
+                    x: Theme.space5
+                    clip: true
+                    model: obsImportBridge.sources
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    delegate: Rectangle {
+                        width: sourceList.width
+                        height: modelData.reason !== "" && modelData.reason !== undefined
+                                ? 46 : 32
+                        radius: Theme.radiusSm
+                        color: index % 2 === 0 ? Theme.panelFill : "transparent"
+
+                        Row {
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.space2
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.space2
+                            anchors.top: parent.top
+                            anchors.topMargin: 6
+                            spacing: Theme.space3
+
+                            Text {
+                                width: 150
+                                text: modelData.scene + " / " + modelData.item
+                                color: Theme.text
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontTable
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                width: 132
+                                text: modelData.obsKind
+                                color: Theme.faint
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                width: 150
+                                text: obsDialog.sourceResultText(modelData)
+                                color: obsDialog.sourceResultInk(modelData)
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMicro
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                width: parent.width - 456
+                                text: modelData.reason !== undefined ? modelData.reason : ""
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMicro
+                                elide: Text.ElideRight
+                                visible: modelData.reason !== undefined
+                                         && modelData.reason !== ""
+                            }
+                        }
+
+                        Rectangle {
+                            visible: modelData.notes !== undefined
+                                     && modelData.notes.length > 0
+                            anchors.left: parent.left
+                            anchors.leftMargin: Theme.space2
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.space2
+                            anchors.top: parent.top
+                            anchors.topMargin: 28
+                            height: Theme.dividerWidth
+                            color: Theme.lineSoft
+                        }
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        visible: sourceList.count === 0
+                        text: obsImportBridge.hasReport
+                              ? "This collection has no items."
+                              : "No preview yet."
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontTable
+                    }
+                }
+
+                // skipped / warnings
+                Rectangle {
+                    width: parent.width
+                    height: Theme.dividerWidth
+                    color: Theme.lineSoft
+                }
+
+                Item {
+                    width: parent.width
+                    height: 26
+
+                    SectionLabel {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.space5
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("SKIPPED (%1)  -  WARNINGS (%2)")
+                              .arg(obsImportBridge.skipped.length)
+                              .arg(obsImportBridge.warnings.length)
+                    }
+
+                    FerrousButton {
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.space5
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: obsDialog.showSkipped ? "Hide skipped" : "Show skipped"
+                        compact: true
+                        onClicked: obsDialog.showSkipped = !obsDialog.showSkipped
+                    }
+                }
+
+                ScrollView {
+                    // Page Up/Down and Home/End belong to the scroll area, not to a
+                    // focused child: the pane is its own Tab stop and moves its own flickable
+                    // (measured: with the flickable focused, Page Down left contentY at 0).
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Pane
+                    Accessible.name: qsTr("Import summary")
+                    Keys.onPressed: function (event) {
+                        if (!contentItem)
+                            return
+                        const page = Math.max(40, height * 0.9)
+                        const maxY = Math.max(0, contentItem.contentHeight - contentItem.height)
+                        if (event.key === Qt.Key_PageDown) {
+                            contentItem.contentY = Math.min(maxY, contentItem.contentY + page)
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_PageUp) {
+                            contentItem.contentY = Math.max(0, contentItem.contentY - page)
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_Home) {
+                            contentItem.contentY = 0
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_End) {
+                            contentItem.contentY = maxY
+                            event.accepted = true
+                        }
+                    }
+                    width: parent.width
+                    height: 96
+                    clip: true
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    contentWidth: availableWidth
+
+                    Column {
+                        width: parent.width
+                        spacing: Theme.space1
+
+                        Repeater {
+                            model: obsDialog.showSkipped
+                                   ? obsImportBridge.skipped : []
+
+                            delegate: Text {
+                                width: parent.width - 24
+                                x: Theme.space5
+                                text: "· " + modelData.kind + ": "
+                                      + (modelData.item !== "" ? modelData.item + " - " : "")
+                                      + (modelData.reason !== ""
+                                         ? modelData.reason : modelData.message)
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMicro
+                                lineHeight: 13
+                                lineHeightMode: Text.FixedHeight
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+
+                        Repeater {
+                            model: obsImportBridge.warnings
+
+                            delegate: Text {
+                                width: parent.width - 24
+                                x: Theme.space5
+                                text: "! " + modelData
+                                color: Theme.warn
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMicro
+                                lineHeight: 13
+                                lineHeightMode: Text.FixedHeight
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+
+                        Text {
+                            x: Theme.space5
+                            width: parent.width - 24
+                            visible: obsImportBridge.hasReport
+                                     && obsImportBridge.warnings.length === 0
+                                     && obsImportBridge.skipped.length === 0
+                            text: "Nothing skipped; no warnings."
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMicro
+                        }
+                    }
+                }
+            }
         }
+    }
 
     FileDialog {
         id: collectionDialog

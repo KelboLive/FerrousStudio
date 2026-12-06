@@ -7,7 +7,13 @@ import QtQuick.Layouts
 // group already removed by the bridge, so selection and keyboard navigation can only land on a row
 // that is on screen. Each row still carries its engine list position as `index` (what moveSource
 // takes). Every interaction maps to a source FFI call: addSourceJson, rename/update, set_visible,
-// move, remove and set_parent (drop on a group).
+// set_locked, move, remove and set_parent (drop on a group).
+//
+// The body is the v4 dock (docs/mockups/ui-studio-v4.html): 30 px rows on one column grid, no gap
+// between them, and the selected source's filter chain under the list as 26 px rows behind a
+// "Filters" kicker with the count. The row owns its 12 px leading inset and 8 px trailing gap, so
+// the list is not inset a second time here; the filter section pads itself with the same 12/8 so
+// the two blocks line up.
 Rectangle {
     id: root
 
@@ -83,6 +89,9 @@ Rectangle {
     signal sourceSelected(real sourceId)
     // A catalog kind whose default cannot start: the shell opens the editor in create mode.
     signal createSourceRequested(string kind)
+    // The row menu and double-click open the source dialogs; Main.qml owns the dialog instances.
+    signal sourcePropertiesRequested(real sourceId)
+    signal sourceFiltersRequested(real sourceId)
 
     // Up/Down are handled here (and accepted) for the same reason as the Scenes
     // list: a collection rebuild resets ListView.currentIndex, so selection is
@@ -190,6 +199,8 @@ Rectangle {
         return ok
     }
 
+    // Arrow keys select (Up/Down, Home/End) unless Ctrl is held, where they reorder; Ctrl+L
+    // toggles the lock. Both paths are accepted here; keyNavigationEnabled covers the rest.
     function handleListKey(event) {
         const ctrlOnly = (event.modifiers & Qt.ControlModifier) !== 0
                 && (event.modifiers & (Qt.AltModifier | Qt.ShiftModifier)) === 0
@@ -405,7 +416,8 @@ Rectangle {
         addMenu.open()
     }
 
-    // The per-row state chip: the engine's own error text wins, then the size.
+    // The per-row state fact: the engine's own error text wins, then the size. The row paints it
+    // in its 46 px meta column.
     function stateFor(id) {
         const states = engineBridge.sourceStates
         for (let i = 0; i < states.length; ++i) {
@@ -543,11 +555,12 @@ Rectangle {
             onCloseRequested: root.dockCommand("close")
         }
 
+        // The list, then the filter section. No left/right margin here: the row owns its 12 px
+        // leading inset and 8 px trailing gap (C05), and the filter section pads itself the same
+        // way, so a source name and a filter name start on the same pixel column.
         ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: Theme.space4
-            Layout.rightMargin: Theme.space3
             Layout.bottomMargin: Theme.space3
             Layout.topMargin: Theme.space2
             spacing: Theme.space2
@@ -558,7 +571,9 @@ Rectangle {
                 Layout.fillHeight: true
                 visible: engineBridge.sources.length > 0
                 clip: true
-                spacing: Theme.space1
+                // 30 px rows stacked with no gap: the mockup's list has no gutter, and the row
+                // drag counts whole rowHeight steps.
+                spacing: 0
                 model: root.rows
                 boundsBehavior: Flickable.StopAtBounds
 
@@ -603,7 +618,7 @@ Rectangle {
                     }
                     onDoubleClicked: {
                         root.selectIndex(index)
-                        root.beginRenameSelected()
+                        root.sourcePropertiesRequested(Number(modelData.id))
                     }
                     onLockToggled: engineBridge.setSourceLocked(Number(modelData.id), !(modelData.locked === true))
                     onVisibilityToggled: engineBridge.setSourceVisible(Number(modelData.id),
@@ -627,44 +642,75 @@ Rectangle {
                 }
             }
 
-            // Filters for the selected source: the chain, not a button to another dock.
+            // The selected source's filter chain, under the list as the mockup draws it: a
+            // "Filters" kicker with the count, 26 px rows, the name left and on/off right, no
+            // chevrons (a chain is a flat run). Read-only: this is the engine's own config; the
+            // chain editor is the Filters dialog.
             Column {
+                id: filterSection
                 Layout.fillWidth: true
                 visible: root.filterRows.length > 0
                 spacing: 0
 
-                Rectangle { width: parent.width; height: 1; color: Theme.lineSoft }
+                Rectangle {
+                    width: parent.width
+                    height: Theme.dividerWidth
+                    color: Theme.lineSoft
+                }
 
                 Item {
                     width: parent.width
                     height: 26
+
+                    // The chain belongs to the selected source; the header names it on hover
+                    // rather than spending a line on it, and the count is the right-hand fact.
+                    ToolTip.visible: filtersHover.hovered && root.selectedLabel !== ""
+                    ToolTip.delay: 400
+                    ToolTip.text: qsTr("Filters on %1").arg(root.selectedLabel)
+                    HoverHandler { id: filtersHover }
+
                     Text {
                         anchors.left: parent.left
+                        anchors.leftMargin: Theme.space4
                         anchors.verticalCenter: parent.verticalCenter
-                        text: qsTr("Filters — %1").arg(root.selectedLabel)
+                        text: qsTr("Filters")
                         color: Theme.faint
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontMicro
                         font.letterSpacing: 0.8
                     }
+
+                    Text {
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.space3
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.filterRows.length
+                        color: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                    }
                 }
 
                 Repeater {
                     model: root.filterRows
-                    delegate: Item {
+
+                    delegate: RowLayout {
                         width: parent.width
-                        height: 24
+                        height: 26
+                        spacing: Theme.space3
+
                         Text {
-                            anchors.left: parent.left
-                            anchors.verticalCenter: parent.verticalCenter
+                            Layout.fillWidth: true
+                            Layout.leftMargin: Theme.space4
                             text: modelData.name
+                            elide: Text.ElideRight
                             color: modelData.on ? Theme.text : Theme.faint
                             font.family: Theme.uiFont
                             font.pixelSize: Theme.fontTable
                         }
+
                         Text {
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
+                            Layout.rightMargin: Theme.space3
                             text: modelData.on ? qsTr("on") : qsTr("off")
                             color: modelData.on ? Theme.muted : Theme.faint
                             font.family: Theme.monoFont
@@ -673,6 +719,7 @@ Rectangle {
                     }
                 }
             }
+
             // Empty / engine-off state (C07).
             FerrousEmptyState {
                 Layout.fillWidth: true
@@ -697,6 +744,8 @@ Rectangle {
             // A refused group action or drop: the engine's own text, inline, until the next action.
             Text {
                 Layout.fillWidth: true
+                Layout.leftMargin: Theme.space4
+                Layout.rightMargin: Theme.space3
                 visible: root.actionError !== ""
                 text: root.actionError
                 color: Theme.warn
@@ -712,6 +761,8 @@ Rectangle {
             // One error line, and only when there is one (C15: no status run-on).
             Text {
                 Layout.fillWidth: true
+                Layout.leftMargin: Theme.space4
+                Layout.rightMargin: Theme.space3
                 visible: engineBridge.lastError !== "" && root.actionError === ""
                 text: engineBridge.lastError
                 color: Theme.warn
@@ -782,6 +833,26 @@ Rectangle {
                 onClicked: {
                     rowMenu.close()
                     root.newEmptyGroup()
+                }
+            }
+            FerrousButton {
+                Layout.fillWidth: true
+                text: qsTr("Properties…")
+                compact: true
+                enabled: rowMenu.current !== null
+                onClicked: {
+                    rowMenu.close()
+                    root.sourcePropertiesRequested(Number(rowMenu.current.id))
+                }
+            }
+            FerrousButton {
+                Layout.fillWidth: true
+                text: qsTr("Filters…")
+                compact: true
+                enabled: rowMenu.current !== null
+                onClicked: {
+                    rowMenu.close()
+                    root.sourceFiltersRequested(Number(rowMenu.current.id))
                 }
             }
             FerrousButton {

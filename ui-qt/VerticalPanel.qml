@@ -17,6 +17,14 @@ import QtQuick.Layouts
 // target is unavailable the same boxes are the schematic preview, with the
 // reason in the notice below the header. The engine renders from the same
 // placements once they are applied.
+//
+// Layering is deliberate and is the rule the design asks for
+// (docs/mockups/ui-editing-docks.html, "Vertical canvas"):
+//   frame -> live texture -> thirds -> trim bands -> safe window -> boxes.
+// The texture stays at the bottom of that stack, so a band or a box is always
+// readable over the picture. Selection (the 8 handles) is local UI state only:
+// it never touches the placement model, and the bridge remains the source of
+// truth for every number on this page.
 Rectangle {
     id: root
 
@@ -26,14 +34,26 @@ Rectangle {
         (previewArea.width - previewPad * 2) / Math.max(1, verticalBridge.canvasWidth),
         (previewArea.height - previewPad * 2) / Math.max(1, verticalBridge.canvasHeight)))
 
-    function presetIndex() {
-        const list = verticalBridge.canvasPresets
-        for (let i = 0; i < list.length; ++i) {
-            if (list[i].id === verticalBridge.presetId)
-                return i
+    // The placement the canvas draws the 8 handles around. UI-only: set by a
+    // tap on a box or on a row's name, never written back to the engine.
+    property real selectedId: 0
+
+    // The selected placement, or the first one that has a faithful box, so the
+    // editor always shows the design's selected state after a re-plan.
+    function activePlacementId() {
+        const rows = verticalBridge.placements
+        for (let i = 0; i < rows.length; ++i) {
+            if (rows[i].itemId === selectedId && rows[i].hasSize)
+                return selectedId
+        }
+        for (let i = 0; i < rows.length; ++i) {
+            if (rows[i].hasSize && rows[i].visible)
+                return rows[i].itemId
         }
         return -1
     }
+
+    readonly property real activeId: activePlacementId()
 
     function modeIndex() {
         const index = ["fit", "fill", "stretch", "centre"].indexOf(verticalBridge.mode)
@@ -65,40 +85,97 @@ Rectangle {
     border.width: 1
     border.color: Theme.lineSoft
 
+    // ---------------------------------------------------------------- pieces
     component SectionLabel: Text {
         Layout.fillWidth: true
         color: Theme.faint
-        font.family: Theme.uiFont
+        font.family: Theme.monoFont
         font.pixelSize: Theme.fontMicro
         font.bold: true
         font.letterSpacing: 1
     }
 
+    // Status chip from the kit (radius 3, 9 px tracked mono). A `strong` chip
+    // is a state that needs attention and carries its tone; a plain one is a
+    // quiet fact and stays on the hairline.
     component MiniChip: Rectangle {
         property string label: ""
         property color highlight: Theme.border
+        property bool strong: false
 
-        implicitWidth: chipLabel.implicitWidth + 14
-        height: 18
-        radius: Theme.radiusSm
-        color: Theme.surface
-        border.width: 1
-        border.color: highlight
+        implicitWidth: chipLabel.implicitWidth + Theme.space3 * 2
+        implicitHeight: Theme.scaled(18)
+        radius: Theme.radiusXs
+        color: strong ? Qt.rgba(highlight.r, highlight.g, highlight.b, 0.14)
+                      : "transparent"
+        border.width: Theme.borderWidth
+        border.color: strong ? Qt.rgba(highlight.r, highlight.g, highlight.b, 0.55)
+                             : Theme.lineSoft
 
         Text {
             id: chipLabel
             anchors.centerIn: parent
             text: parent.label
-            color: Theme.muted
+            color: parent.strong ? parent.highlight : Theme.muted
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMicro
+            font.letterSpacing: 0.5
+            Accessible.role: Accessible.StaticText
+            Accessible.name: parent.label
         }
     }
 
     component FieldLabel: Text {
-        color: Theme.faint
+        color: Theme.muted
         font.family: Theme.uiFont
-        font.pixelSize: Theme.fontMicro
+        font.pixelSize: Theme.fontMeta
+    }
+
+    // 6 px selection grip, as in the mockup: white, a dark 1 px edge so it
+    // reads on a bright capture, centred on its edge of the box.
+    component Handle: Rectangle {
+        id: grip
+
+        property real fx: 0
+        property real fy: 0
+
+        width: 6
+        height: 6
+        radius: Theme.radiusXs
+        color: Theme.text
+        border.width: Theme.borderWidth
+        border.color: Theme.scrim
+        x: Math.round(grip.fx * parent.width - grip.width / 2)
+        y: Math.round(grip.fy * parent.height - grip.height / 2)
+    }
+
+    // A platform trim band is a fill with an edge and the pixel count printed
+    // inside (a number from the crate, not a guess at a percentage). Amber,
+    // never red: it is advisory, not a failure.
+    component TrimBand: Rectangle {
+        id: band
+
+        property string name: ""
+        property int pixels: 0
+        property bool fromBottom: false
+
+        color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.10)
+        border.width: Theme.borderWidth
+        border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.40)
+
+        Text {
+            x: Theme.space1
+            y: band.fromBottom ? band.height - height - Theme.space1 : Theme.space1
+            width: band.width - Theme.space2
+            text: band.name + " · " + band.pixels + " px"
+            color: Theme.warn
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMicro
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
+            Accessible.role: Accessible.StaticText
+            Accessible.name: band.name + ", " + band.pixels + " pixels, advisory"
+        }
     }
 
     ColumnLayout {
@@ -107,28 +184,21 @@ Rectangle {
         spacing: Theme.space3
 
         // ---------------------------------------------------------------- header
+        // One 30 px header: name, the two states, the canvas fact. The dock's
+        // KDDW title bar owns the tab; this is the editing header underneath it.
         RowLayout {
             Layout.fillWidth: true
-            spacing: Theme.space3
+            Layout.preferredHeight: Theme.rowDock
+            spacing: Theme.space2
 
             Text {
-                text: "VERTICAL CANVAS"
-                color: Theme.faint
+                text: "Vertical canvas"
+                color: Theme.text
                 font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
-                font.bold: true
-                font.letterSpacing: 1.2
-            }
-
-            MiniChip {
-                label: verticalBridge.available ? "FFI ready" : "FFI unavailable"
-                highlight: verticalBridge.available ? Theme.border : Theme.warn
-            }
-
-            MiniChip {
-                label: verticalBridge.dirty ? "dirty" : (verticalBridge.valid ? "saved" : "invalid")
-                highlight: verticalBridge.dirty ? Theme.accent2
-                                                : (verticalBridge.valid ? Theme.ok : Theme.warn)
+                font.pixelSize: Theme.fontTitle
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+                Layout.maximumWidth: Math.max(120, root.width * 0.42)
             }
 
             MiniChip {
@@ -140,37 +210,63 @@ Rectangle {
                                             : "")
                        : "SCHEMATIC PREVIEW"
                 highlight: verticalPreview.live ? Theme.ok : Theme.warn
+                strong: true
+            }
+
+            MiniChip {
+                label: verticalBridge.dirty ? "dirty" : (verticalBridge.valid ? "saved" : "invalid")
+                highlight: verticalBridge.dirty ? Theme.accent2
+                                                : (verticalBridge.valid ? Theme.ok : Theme.warn)
+                strong: verticalBridge.dirty || !verticalBridge.valid
+            }
+
+            MiniChip {
+                label: verticalBridge.available ? "FFI ready" : "FFI unavailable"
+                highlight: verticalBridge.available ? Theme.faint : Theme.warn
+                strong: !verticalBridge.available
             }
 
             Item { Layout.fillWidth: true }
 
-            Text {
-                text: verticalBridge.sceneName === "" ? "no scene planned"
-                                                      : verticalBridge.sceneName
-                                                      + " · " + verticalBridge.placementCount
-                                                      + " placement(s)"
-                color: Theme.muted
-                font.family: Theme.monoFont
-                font.pixelSize: Theme.fontMicro
-                elide: Text.ElideRight
+            MiniChip {
+                label: verticalBridge.aspectText + " · " + verticalBridge.canvasWidth
+                       + " × " + verticalBridge.canvasHeight
+                       + (verticalBridge.presetId === "custom" ? " · custom" : "")
             }
         }
 
-        Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }
-
-        // ---------------------------------------------------------------- notice
         Rectangle {
             Layout.fillWidth: true
-            implicitHeight: noticeText.implicitHeight + 10
-            radius: Theme.radiusSm
-            color: Theme.surface
-            border.width: 1
-            border.color: verticalPreview.live ? Theme.ok : Theme.warn
+            Layout.preferredHeight: Theme.dividerWidth
+            color: Theme.lineSoft
+        }
+
+        // ---------------------------------------------------------------- notice
+        // The honesty line: schematic is written down here as well as in the
+        // header chip, and the fallback's own reason is carried verbatim.
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: noticeText.implicitHeight + Theme.space2 * 2
+            radius: Theme.radiusXs
+            color: Qt.rgba(tone.r, tone.g, tone.b, 0.07)
+            border.width: Theme.borderWidth
+            border.color: Qt.rgba(tone.r, tone.g, tone.b, 0.30)
+
+            readonly property color tone: verticalPreview.live ? Theme.ok : Theme.warn
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                width: Theme.focusWidth
+                color: parent.tone
+            }
 
             Text {
                 id: noticeText
                 anchors.fill: parent
-                anchors.margins: 5
+                anchors.margins: Theme.space2
+                anchors.leftMargin: Theme.space3
                 text: verticalPreview.live
                       ? "Live vertical canvas. The picture is the engine's already-composed vertical "
                         + "frame, imported as a shared BGRA8 texture; the boxes and safe-area bands "
@@ -182,9 +278,9 @@ Rectangle {
                         + "These are the scene's vertical placement boxes and the advisory "
                         + "safe-area bands, not a live vertical frame. The engine renders the same "
                         + "placements; Apply stores them in the scene."
-                color: verticalPreview.live ? Theme.ok : Theme.warn
+                color: Theme.muted
                 font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMicro
+                font.pixelSize: Theme.fontMeta
                 wrapMode: Text.WordWrap
             }
         }
@@ -202,10 +298,10 @@ Rectangle {
                 Layout.fillHeight: true
                 Layout.minimumWidth: 260
                 Layout.minimumHeight: 320
-                radius: Theme.radiusSm
+                radius: Theme.radiusXs
                 color: Theme.bg
-                border.width: 1
-                border.color: Theme.border
+                border.width: Theme.borderWidth
+                border.color: Theme.lineSoft
                 clip: true
 
                 Text {
@@ -228,10 +324,10 @@ Rectangle {
                 Text {
                     anchors.top: parent.top
                     anchors.left: parent.left
+                    anchors.right: parent.right
                     anchors.margins: 6
                     text: verticalBridge.canvasWidth + " × " + verticalBridge.canvasHeight
                           + " · " + verticalBridge.aspectText
-                          + (verticalBridge.presetId === "custom" ? " · custom" : "")
                           + " · editor canvas (output size: Settings → Video)"
                           + (verticalPreview.live
                              ? " · live texture " + verticalPreview.width + "×"
@@ -240,6 +336,7 @@ Rectangle {
                     color: Theme.faint
                     font.family: Theme.monoFont
                     font.pixelSize: Theme.fontMicro
+                    elide: Text.ElideRight
                 }
 
                 Item {
@@ -253,235 +350,410 @@ Rectangle {
                     anchors.leftMargin: Theme.space1
                     anchors.rightMargin: Theme.space1
 
-                // The canvas frame is the vertical canvas, aspect-correct.
-                Item {
-                    id: canvasFrame
-                    width: verticalBridge.canvasWidth * root.fitScale
-                    height: verticalBridge.canvasHeight * root.fitScale
-                    anchors.centerIn: parent
-                    clip: true
+                    // The canvas frame is the vertical canvas, aspect-correct.
+                    Item {
+                        id: canvasFrame
+                        width: verticalBridge.canvasWidth * root.fitScale
+                        height: verticalBridge.canvasHeight * root.fitScale
+                        anchors.centerIn: parent
+                        clip: true
 
-                    Rectangle {
-                        anchors.fill: parent
-                        color: Theme.panel
-                        border.width: 1
-                        border.color: Theme.border
-                    }
-
-                    // Live vertical picture: the engine's shared BGRA8 ring for the
-                    // "vertical" target, imported as a scene-graph texture (the same
-                    // protocol as the horizontal Preview pane: shared fence waited
-                    // before sampling, free_value signalled after submission, no CPU
-                    // read-back and no second render of the scene). The item is
-                    // aspect-correct by construction — the frame is the canvas — so
-                    // it fills the frame exactly. It stays visible so it keeps
-                    // acquiring; it draws nothing while the ring is not delivering,
-                    // which reveals the schematic beneath.
-                    VerticalTextureItem {
-                        id: verticalTexture
-                        anchors.fill: parent
-                        controller: verticalPreview
-                    }
-
-                    // Top / bottom platform chrome (advisory; from the crate).
-                    Rectangle {
-                        x: 0
-                        y: 0
-                        width: parent.width
-                        height: verticalBridge.safeTop * root.fitScale
-                        visible: verticalBridge.safeAreaVisible && verticalBridge.safeTop > 0
-                        color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.16)
-
-                        Text {
-                            anchors.centerIn: parent
-                            visible: parent.height > 16
-                            text: "platform chrome · " + verticalBridge.safeTop + " px (advisory)"
-                            color: Theme.warn
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMicro
+                        Rectangle {
+                            anchors.fill: parent
+                            color: Theme.bg
+                            border.width: Theme.borderWidth
+                            border.color: Theme.border
                         }
-                    }
 
-                    Rectangle {
-                        x: 0
-                        y: parent.height - verticalBridge.safeBottom * root.fitScale
-                        width: parent.width
-                        height: verticalBridge.safeBottom * root.fitScale
-                        visible: verticalBridge.safeAreaVisible && verticalBridge.safeBottom > 0
-                        color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.16)
-
-                        Text {
-                            anchors.centerIn: parent
-                            visible: parent.height > 16
-                            text: "platform chrome · " + verticalBridge.safeBottom + " px (advisory)"
-                            color: Theme.warn
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMicro
+                        // Live vertical picture: the engine's shared BGRA8 ring for the
+                        // "vertical" target, imported as a scene-graph texture (the same
+                        // protocol as the horizontal Preview pane: shared fence waited
+                        // before sampling, free_value signalled after submission, no CPU
+                        // read-back and no second render of the scene). The item is
+                        // aspect-correct by construction — the frame is the canvas — so
+                        // it fills the frame exactly. It stays visible so it keeps
+                        // acquiring; it draws nothing while the ring is not delivering,
+                        // which reveals the schematic beneath.
+                        VerticalTextureItem {
+                            id: verticalTexture
+                            anchors.fill: parent
+                            controller: verticalPreview
                         }
-                    }
 
-                    // The safe rows a face should stay inside.
-                    Rectangle {
-                        x: 0
-                        y: verticalBridge.safeTop * root.fitScale
-                        width: parent.width
-                        height: Math.max(0, parent.height
-                                            - (verticalBridge.safeTop + verticalBridge.safeBottom)
-                                              * root.fitScale)
-                        visible: verticalBridge.safeAreaVisible && verticalBridge.safeTop
-                                 + verticalBridge.safeBottom > 0
-                        color: "transparent"
-                        border.width: 1
-                        border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.65)
-                    }
-
-                    Repeater {
-                        model: verticalBridge.placements
-
-                        Item {
-                            id: placementItem
-
-                            property real dragX: 0
-                            property real dragY: 0
-                            readonly property real scale: root.fitScale
-                            readonly property color boxColor: index % 2 === 0 ? Theme.accent
-                                                                              : Theme.accent2
-
-                            x: modelData.x * scale
-                            y: modelData.y * scale
-                            width: Math.max(2, modelData.width * scale)
-                            height: Math.max(2, modelData.height * scale)
-                            visible: modelData.visible
-                            opacity: modelData.visible ? 1 : 0.45
-                            transform: [
-                                Rotation {
-                                    origin.x: placementItem.width / 2
-                                    origin.y: placementItem.height / 2
-                                    angle: modelData.rotation
-                                },
-                                Translate {
-                                    x: placementItem.dragX
-                                    y: placementItem.dragY
-                                }
-                            ]
-
-                            // Sources without a known native size have no faithful box:
-                            // a dot marks their placement point instead.
-                            Rectangle {
-                                anchors.centerIn: parent
-                                visible: !modelData.hasSize
-                                width: 8
-                                height: 8
-                                radius: 4
-                                color: modelData.dirty ? Theme.accent2 : Theme.accent
-                                border.width: 1
-                                border.color: Theme.text
-                            }
+                        // Thirds, painted on the frame (not on the texture): a rule of
+                        // thirds is a framing aid, and it never becomes a second pass.
+                        Repeater {
+                            model: 2
 
                             Rectangle {
-                                anchors.fill: parent
-                                visible: modelData.hasSize
-                                color: Qt.rgba(placementItem.boxColor.r,
-                                               placementItem.boxColor.g,
-                                               placementItem.boxColor.b,
-                                               modelData.offCanvas ? 0.08 : 0.18)
-                                border.width: modelData.dirty ? 2 : 1
-                                border.color: modelData.offCanvas
-                                              ? Theme.warn
-                                              : (modelData.dirty ? Theme.accent2
-                                                                 : placementItem.boxColor)
-                                radius: 2
+                                required property int index
+                                x: Math.round((index + 1) * parent.width / 3)
+                                width: Theme.dividerWidth
+                                height: parent.height
+                                color: Qt.rgba(Theme.text.r, Theme.text.g, Theme.text.b, 0.05)
                             }
+                        }
+
+                        Repeater {
+                            model: 2
+
+                            Rectangle {
+                                required property int index
+                                y: Math.round((index + 1) * parent.height / 3)
+                                width: parent.width
+                                height: Theme.dividerWidth
+                                color: Qt.rgba(Theme.text.r, Theme.text.g, Theme.text.b, 0.05)
+                            }
+                        }
+
+                        // Top / bottom platform chrome (advisory; from the crate).
+                        // Above the texture so the covered rows stay visible, below
+                        // the boxes so a placement is never hidden by a band.
+                        TrimBand {
+                            id: topTrim
+                            x: 0
+                            y: 0
+                            width: parent.width
+                            height: verticalBridge.safeTop * root.fitScale
+                            visible: verticalBridge.safeAreaVisible && verticalBridge.safeTop > 0
+                            name: "top trim"
+                            pixels: verticalBridge.safeTop
+                        }
+
+                        TrimBand {
+                            id: bottomTrim
+                            x: 0
+                            y: parent.height - height
+                            width: parent.width
+                            height: verticalBridge.safeBottom * root.fitScale
+                            visible: verticalBridge.safeAreaVisible && verticalBridge.safeBottom > 0
+                            name: "bottom trim"
+                            pixels: verticalBridge.safeBottom
+                            fromBottom: true
+                        }
+
+                        // The safe rows a face should stay inside.
+                        Rectangle {
+                            x: 0
+                            y: verticalBridge.safeTop * root.fitScale
+                            width: parent.width
+                            height: Math.max(0, parent.height
+                                                - (verticalBridge.safeTop + verticalBridge.safeBottom)
+                                                  * root.fitScale)
+                            visible: verticalBridge.safeAreaVisible && verticalBridge.safeTop
+                                     + verticalBridge.safeBottom > 0
+                            color: "transparent"
+                            border.width: Theme.borderWidth
+                            border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.35)
+                        }
+
+                        // Canvas facts inside the frame: dimensions in the corner,
+                        // the aspect as a chip. A scrim keeps 9 px legible over a
+                        // bright capture; they step out of the trim labels' way on
+                        // a small frame.
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.top: parent.top
+                            anchors.margins: Theme.space1
+                            visible: parent.width > 260
+                            width: canvasDim.implicitWidth + Theme.space3
+                            height: canvasDim.implicitHeight + Theme.space1
+                            radius: Theme.radiusXs
+                            color: Theme.scrim
 
                             Text {
-                                anchors.left: parent.left
-                                anchors.top: parent.top
-                                anchors.margins: Theme.space1
-                                width: Math.max(0, parent.width - 4)
-                                text: modelData.name + (modelData.offCanvas ? " · off canvas" : "")
-                                color: Theme.text
-                                font.family: Theme.uiFont
+                                id: canvasDim
+                                anchors.centerIn: parent
+                                text: verticalBridge.canvasWidth + " × " + verticalBridge.canvasHeight
+                                color: Qt.rgba(Theme.text.r, Theme.text.g, Theme.text.b, 0.80)
+                                font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontMicro
-                                elide: Text.ElideRight
-                                visible: parent.height > 12
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: verticalBridge.canvasWidth + " by "
+                                                 + verticalBridge.canvasHeight + " canvas pixels"
                             }
+                        }
 
-                            HoverHandler {
-                                cursorShape: modelData.hasSize ? Qt.SizeAllCursor
-                                                               : Qt.ArrowCursor
+                        Rectangle {
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: Theme.space1
+                            width: aspectLabel.implicitWidth + Theme.space3
+                            height: aspectLabel.implicitHeight + Theme.space1
+                            radius: Theme.radiusXs
+                            color: Theme.scrim
+                            border.width: Theme.borderWidth
+                            border.color: Theme.lineSoft
+
+                            Text {
+                                id: aspectLabel
+                                anchors.centerIn: parent
+                                text: verticalBridge.aspectText
+                                color: Theme.text
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                                font.bold: true
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: "Aspect " + verticalBridge.aspectText
                             }
+                        }
 
-                            DragHandler {
-                                id: mover
-                                target: null
-                                enabled: modelData.hasSize
-                                onActiveChanged: {
-                                    if (active)
-                                        return
-                                    const nextX = modelData.x + mover.translation.x / root.fitScale
-                                    const nextY = modelData.y + mover.translation.y / root.fitScale
-                                    placementItem.dragX = 0
-                                    placementItem.dragY = 0
-                                    if (Math.abs(mover.translation.x) > 1
-                                        || Math.abs(mover.translation.y) > 1) {
-                                        verticalBridge.setPlacementPosition(modelData.itemId,
-                                                                            nextX, nextY)
+                        Repeater {
+                            model: verticalBridge.placements
+
+                            Item {
+                                id: placementItem
+
+                                required property int index
+                                required property var modelData
+
+                                property real dragX: 0
+                                property real dragY: 0
+                                readonly property real scale: root.fitScale
+                                readonly property bool active: root.activeId === modelData.itemId
+                                readonly property bool showHandles: active && modelData.hasSize
+                                                                   && width > 10 && height > 10
+                                readonly property color boxColor: modelData.offCanvas ? Theme.warn
+                                                                                       : Theme.accent
+
+                                x: modelData.x * scale
+                                y: modelData.y * scale
+                                width: Math.max(2, modelData.width * scale)
+                                height: Math.max(2, modelData.height * scale)
+                                visible: modelData.visible
+                                opacity: modelData.visible ? 1 : 0.45
+                                transform: [
+                                    Rotation {
+                                        origin.x: placementItem.width / 2
+                                        origin.y: placementItem.height / 2
+                                        angle: modelData.rotation
+                                    },
+                                    Translate {
+                                        x: placementItem.dragX
+                                        y: placementItem.dragY
+                                    }
+                                ]
+
+                                // Sources without a known native size have no faithful box:
+                                // a dot marks their placement point instead.
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    visible: !modelData.hasSize
+                                    width: 8
+                                    height: 8
+                                    radius: 4
+                                    color: placementItem.active ? Theme.accent : Theme.muted
+                                    border.width: Theme.borderWidth
+                                    border.color: Theme.text
+                                }
+
+                                // Selected: accent edge + 18 % wash. Quiet: a faint
+                                // outline so the layer stack stays legible. Dirty keeps
+                                // its accent2 edge (the bridge's state, not the design's).
+                                Rectangle {
+                                    anchors.fill: parent
+                                    visible: modelData.hasSize
+                                    color: Qt.rgba(placementItem.boxColor.r,
+                                                   placementItem.boxColor.g,
+                                                   placementItem.boxColor.b,
+                                                   placementItem.active ? 0.18
+                                                                        : (modelData.offCanvas ? 0.10
+                                                                                               : 0.06))
+                                    border.width: modelData.dirty ? Theme.focusWidth : Theme.borderWidth
+                                    border.color: placementItem.active
+                                                  ? placementItem.boxColor
+                                                  : (modelData.offCanvas
+                                                     ? Qt.rgba(Theme.warn.r, Theme.warn.g,
+                                                               Theme.warn.b, 0.70)
+                                                     : (modelData.dirty
+                                                        ? Theme.accent2
+                                                        : Qt.rgba(Theme.muted.r, Theme.muted.g,
+                                                                  Theme.muted.b, 0.35)))
+                                    radius: Theme.radiusXs
+                                }
+
+                                Column {
+                                    x: Theme.space3
+                                    y: Theme.space3
+                                    width: Math.max(0, parent.width - Theme.space3 * 2)
+                                    spacing: 0
+                                    visible: parent.height > 14
+
+                                    Text {
+                                        width: parent.width
+                                        text: modelData.name
+                                              + (modelData.offCanvas ? " · off canvas" : "")
+                                        color: placementItem.active ? Theme.text : Theme.muted
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMicro
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        width: parent.width
+                                        visible: placementItem.height > 34
+                                        text: modelData.role + " · " + modelData.behaviour
+                                        color: Theme.faint
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMicro
+                                        elide: Text.ElideRight
                                     }
                                 }
-                                onTranslationChanged: {
-                                    if (!active)
-                                        return
-                                    placementItem.dragX = translation.x
-                                    placementItem.dragY = translation.y
+
+                                // The 8 handles of the selected placement. They mark the
+                                // box (and the drag target); resizing stays in the numeric
+                                // fields so no edit path bypasses the bridge's validation.
+                                Handle {
+                                    visible: placementItem.showHandles
+                                    fx: 0
+                                    fy: 0
+                                }
+
+                                Handle {
+                                    visible: placementItem.showHandles
+                                    fx: 0.5
+                                    fy: 0
+                                }
+
+                                Handle {
+                                    visible: placementItem.showHandles
+                                    fx: 1
+                                    fy: 0
+                                }
+
+                                Handle {
+                                    visible: placementItem.showHandles
+                                    fx: 0
+                                    fy: 0.5
+                                }
+
+                                Handle {
+                                    visible: placementItem.showHandles
+                                    fx: 1
+                                    fy: 0.5
+                                }
+
+                                Handle {
+                                    visible: placementItem.showHandles
+                                    fx: 0
+                                    fy: 1
+                                }
+
+                                Handle {
+                                    visible: placementItem.showHandles
+                                    fx: 0.5
+                                    fy: 1
+                                }
+
+                                Handle {
+                                    visible: placementItem.showHandles
+                                    fx: 1
+                                    fy: 1
+                                }
+
+                                HoverHandler {
+                                    cursorShape: modelData.hasSize ? Qt.SizeAllCursor
+                                                                   : Qt.ArrowCursor
+                                }
+
+                                // Selection only. A tap is not a drag, so the drag
+                                // below still owns every move.
+                                TapHandler {
+                                    onTapped: root.selectedId = modelData.itemId
+                                }
+
+                                DragHandler {
+                                    id: mover
+                                    target: null
+                                    enabled: modelData.hasSize
+                                    onActiveChanged: {
+                                        if (active)
+                                            return
+                                        const nextX = modelData.x + mover.translation.x / root.fitScale
+                                        const nextY = modelData.y + mover.translation.y / root.fitScale
+                                        placementItem.dragX = 0
+                                        placementItem.dragY = 0
+                                        if (Math.abs(mover.translation.x) > 1
+                                            || Math.abs(mover.translation.y) > 1) {
+                                            verticalBridge.setPlacementPosition(modelData.itemId,
+                                                                                nextX, nextY)
+                                        }
+                                    }
+                                    onTranslationChanged: {
+                                        if (!active)
+                                            return
+                                        placementItem.dragX = translation.x
+                                        placementItem.dragY = translation.y
+                                    }
                                 }
                             }
                         }
                     }
-                }
                 } // previewArea
             }
 
             // ---------------------------------------------------------- controls
+            // The editor column is the mockup's second column: targets, the
+            // mapping, then the placement rows. No card around it, so the
+            // canvas is the only framed surface (as in the mockup).
             Rectangle {
                 Layout.preferredWidth: 340
                 Layout.fillHeight: true
-                radius: Theme.radiusSm
-                color: Theme.panel
-                border.width: 1
-                border.color: Theme.border
+                color: "transparent"
 
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: Theme.space3
+                    anchors.leftMargin: Theme.space3
+                    anchors.rightMargin: Theme.space1
                     spacing: Theme.space3
 
-                    SectionLabel { text: "CANVAS" }
+                    SectionLabel { text: "TARGETS" }
+
+                    // The crate's canvas presets are the platform targets: a
+                    // switch re-plans the placements and stages a diff like any
+                    // other edit. The numbers are the preset's own.
+                    Flow {
+                        id: targetFlow
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: implicitHeight
+                        spacing: Theme.space2
+
+                        Repeater {
+                            model: verticalBridge.canvasPresets
+
+                            FerrousButton {
+                                required property var modelData
+
+                                compact: true
+                                radius: Theme.radiusXs
+                                font.pixelSize: Theme.fontTable
+                                text: modelData.aspect + " · " + modelData.width
+                                      + "×" + modelData.height
+                                selected: modelData.id === verticalBridge.presetId
+                                enabled: verticalBridge.available
+                                onClicked: verticalBridge.setPreset(modelData.id)
+
+                                Accessible.name: modelData.label + " canvas, safe area "
+                                                 + modelData.safeTop + " top, "
+                                                 + modelData.safeBottom + " bottom"
+                                ToolTip.visible: hovered && !verifyMode
+                                ToolTip.text: modelData.note + " · safe "
+                                              + modelData.safeTop + " / " + modelData.safeBottom
+                                              + " px (advisory)"
+                            }
+                        }
+                    }
 
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: Theme.space2
 
-                        FerrousCombo {
-                            id: presetBox
-                            Layout.fillWidth: true
-                            compact: true
-                            model: verticalBridge.canvasPresets
-                            textRole: "label"
-                            currentIndex: root.presetIndex()
-                            enabled: verticalBridge.available
-                            onActivated: function (index) {
-                                const preset = verticalBridge.canvasPresets[index]
-                                if (preset)
-                                    verticalBridge.setPreset(preset.id)
-                            }
-
-                            ToolTip.visible: hovered && !verifyMode
-                            ToolTip.text: "Canvas size from ferrous_vertical_presets_json()"
-                        }
+                        FieldLabel { text: "mode" }
 
                         FerrousCombo {
                             id: modeBox
-                            Layout.preferredWidth: 96
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 140
                             compact: true
                             model: ["fit", "fill", "stretch", "centre"]
                             enabled: verticalBridge.available
@@ -500,23 +772,6 @@ Rectangle {
                         Layout.fillWidth: true
                         spacing: Theme.space2
 
-                        Text {
-                            text: verticalBridge.canvasWidth + "×" + verticalBridge.canvasHeight
-                                  + " · " + verticalBridge.aspectText
-                                  + " · main " + verticalBridge.mainWidth + "×"
-                                  + verticalBridge.mainHeight
-                            color: Theme.muted
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMicro
-                        }
-
-                        Item { Layout.fillWidth: true }
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Theme.space2
-
                         FerrousButton {
                             text: "Safe-area guides"
                             compact: true
@@ -529,9 +784,46 @@ Rectangle {
                         }
 
                         Item { Layout.fillWidth: true }
+
+                        Text {
+                            text: verticalBridge.safeTop + " / " + verticalBridge.safeBottom
+                                  + " px · advisory"
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                            elide: Text.ElideRight
+                        }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }
+                    Text {
+                        Layout.fillWidth: true
+                        text: verticalBridge.sceneName === "" ? "no scene planned"
+                                                              : verticalBridge.sceneName
+                                                                + " · " + verticalBridge.placementCount
+                                                                + " placement(s)"
+                        color: Theme.muted
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                        elide: Text.ElideRight
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: verticalBridge.canvasWidth + "×" + verticalBridge.canvasHeight
+                              + " · " + verticalBridge.aspectText
+                              + " · main " + verticalBridge.mainWidth + "×"
+                              + verticalBridge.mainHeight
+                        color: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                        elide: Text.ElideRight
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Theme.dividerWidth
+                        color: Theme.lineSoft
+                    }
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -574,20 +866,43 @@ Rectangle {
                                 Rectangle {
                                     id: sourceRow
 
+                                    required property var modelData
+
+                                    readonly property bool rowActive: root.activeId === modelData.itemId
+
                                     Layout.fillWidth: true
-                                    implicitHeight: sourceColumn.implicitHeight + 10
-                                    radius: Theme.radiusSm
-                                    color: Theme.panelFill
-                                    border.width: 1
-                                    border.color: modelData.dirty ? Theme.accent2 : Theme.border
+                                    implicitHeight: sourceColumn.implicitHeight + Theme.space3
+                                    radius: Theme.radiusXs
+                                    color: rowActive ? Qt.rgba(Theme.accent.r, Theme.accent.g,
+                                                               Theme.accent.b, 0.10)
+                                                     : Theme.panelFill
+                                    border.width: Theme.borderWidth
+                                    border.color: rowActive ? Theme.selectedEdge
+                                                            : (modelData.dirty ? Theme.accent2
+                                                                               : Theme.lineSoft)
+
+                                    // The list and the rectangle are the same data:
+                                    // a 2 px accent bar marks the row whose box
+                                    // carries the handles.
+                                    Rectangle {
+                                        anchors.left: parent.left
+                                        anchors.top: parent.top
+                                        anchors.bottom: parent.bottom
+                                        anchors.topMargin: Theme.space2
+                                        anchors.bottomMargin: Theme.space2
+                                        width: Theme.focusWidth
+                                        radius: Theme.radiusXs
+                                        color: Theme.accent
+                                        visible: sourceRow.rowActive
+                                    }
 
                                     ColumnLayout {
                                         id: sourceColumn
                                         anchors.left: parent.left
                                         anchors.right: parent.right
                                         anchors.verticalCenter: parent.verticalCenter
-                                        anchors.leftMargin: 6
-                                        anchors.rightMargin: 6
+                                        anchors.leftMargin: Theme.space3
+                                        anchors.rightMargin: Theme.space2
                                         spacing: Theme.space2
 
                                         RowLayout {
@@ -597,17 +912,30 @@ Rectangle {
                                             Text {
                                                 Layout.fillWidth: true
                                                 text: modelData.name
-                                                color: Theme.text
+                                                color: sourceRow.rowActive ? Theme.text : Theme.muted
                                                 font.family: Theme.uiFont
-                                                font.pixelSize: Theme.fontMeta
+                                                font.pixelSize: Theme.fontTable
                                                 font.bold: true
                                                 elide: Text.ElideRight
+
+                                                TapHandler {
+                                                    onTapped: root.selectedId = modelData.itemId
+                                                }
+
+                                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+
+                                                ToolTip.visible: hoverHandler.hovered
+                                                                 && !verifyMode
+                                                ToolTip.text: "Select this placement in the canvas"
+
+                                                HoverHandler { id: hoverHandler }
                                             }
 
                                             MiniChip {
                                                 label: modelData.role
                                                 highlight: modelData.hasSize ? Theme.border
                                                                              : Theme.warn
+                                                strong: !modelData.hasSize
                                             }
 
                                             FerrousButton {
@@ -639,13 +967,14 @@ Rectangle {
                                             SettingsDragSpin {
                                                 Layout.fillWidth: true
                                                 Layout.preferredWidth: 58
-                                                implicitHeight: 22
+                                                implicitHeight: Theme.controlSm
                                                 from: -16384
                                                 to: 16384
                                                 step: 1
                                                 decimals: 1
                                                 value: modelData.x
                                                 commitOnRelease: true
+                                                accessibleName: "x position, canvas pixels"
                                                 onCommitted: function (v) {
                                                     verticalBridge.setPlacementPosition(
                                                                 modelData.itemId, v, modelData.y)
@@ -656,13 +985,14 @@ Rectangle {
                                             SettingsDragSpin {
                                                 Layout.fillWidth: true
                                                 Layout.preferredWidth: 58
-                                                implicitHeight: 22
+                                                implicitHeight: Theme.controlSm
                                                 from: -16384
                                                 to: 16384
                                                 step: 1
                                                 decimals: 1
                                                 value: modelData.y
                                                 commitOnRelease: true
+                                                accessibleName: "y position, canvas pixels"
                                                 onCommitted: function (v) {
                                                     verticalBridge.setPlacementPosition(
                                                                 modelData.itemId, modelData.x, v)
@@ -673,13 +1003,14 @@ Rectangle {
                                             SettingsDragSpin {
                                                 Layout.fillWidth: true
                                                 Layout.preferredWidth: 58
-                                                implicitHeight: 22
+                                                implicitHeight: Theme.controlSm
                                                 from: 0.01
                                                 to: 16
                                                 step: 0.01
                                                 decimals: 2
                                                 value: modelData.scaleX
                                                 commitOnRelease: true
+                                                accessibleName: "scale, times"
                                                 onCommitted: function (v) {
                                                     verticalBridge.setPlacementScale(
                                                                 modelData.itemId, v, v)
@@ -695,7 +1026,7 @@ Rectangle {
                                             SettingsDragSpin {
                                                 Layout.fillWidth: true
                                                 Layout.preferredWidth: 62
-                                                implicitHeight: 22
+                                                implicitHeight: Theme.controlSm
                                                 from: -180
                                                 to: 180
                                                 step: 1
@@ -703,6 +1034,7 @@ Rectangle {
                                                 unit: "°"
                                                 value: modelData.rotation
                                                 commitOnRelease: true
+                                                accessibleName: "rotation, degrees"
                                                 onCommitted: function (v) {
                                                     verticalBridge.setPlacementRotation(
                                                                 modelData.itemId, v)
@@ -713,12 +1045,13 @@ Rectangle {
                                             SettingsDragSpin {
                                                 Layout.fillWidth: true
                                                 Layout.preferredWidth: 42
-                                                implicitHeight: 22
+                                                implicitHeight: Theme.controlSm
                                                 from: 0
                                                 to: 16384
                                                 step: 1
                                                 value: modelData.cropLeft
                                                 commitOnRelease: true
+                                                accessibleName: "crop left, canvas pixels"
                                                 onCommitted: function (v) {
                                                     verticalBridge.setPlacementCrop(
                                                                 modelData.itemId, v,
@@ -730,12 +1063,13 @@ Rectangle {
                                             SettingsDragSpin {
                                                 Layout.fillWidth: true
                                                 Layout.preferredWidth: 42
-                                                implicitHeight: 22
+                                                implicitHeight: Theme.controlSm
                                                 from: 0
                                                 to: 16384
                                                 step: 1
                                                 value: modelData.cropTop
                                                 commitOnRelease: true
+                                                accessibleName: "crop top, canvas pixels"
                                                 onCommitted: function (v) {
                                                     verticalBridge.setPlacementCrop(
                                                                 modelData.itemId,
@@ -747,12 +1081,13 @@ Rectangle {
                                             SettingsDragSpin {
                                                 Layout.fillWidth: true
                                                 Layout.preferredWidth: 42
-                                                implicitHeight: 22
+                                                implicitHeight: Theme.controlSm
                                                 from: 0
                                                 to: 16384
                                                 step: 1
                                                 value: modelData.cropRight
                                                 commitOnRelease: true
+                                                accessibleName: "crop right, canvas pixels"
                                                 onCommitted: function (v) {
                                                     verticalBridge.setPlacementCrop(
                                                                 modelData.itemId,
@@ -764,12 +1099,13 @@ Rectangle {
                                             SettingsDragSpin {
                                                 Layout.fillWidth: true
                                                 Layout.preferredWidth: 42
-                                                implicitHeight: 22
+                                                implicitHeight: Theme.controlSm
                                                 from: 0
                                                 to: 16384
                                                 step: 1
                                                 value: modelData.cropBottom
                                                 commitOnRelease: true
+                                                accessibleName: "crop bottom, canvas pixels"
                                                 onCommitted: function (v) {
                                                     verticalBridge.setPlacementCrop(
                                                                 modelData.itemId,
@@ -839,19 +1175,21 @@ Rectangle {
         }
 
         // ------------------------------------------------------------- results
+        // Invalid is amber, never red (docs/mockups/README.md "Invalid is
+        // amber"); red is reserved for on air and destructive actions.
         Rectangle {
             Layout.fillWidth: true
-            implicitHeight: Math.min(92, resultsColumn.implicitHeight + 10)
+            implicitHeight: Math.min(92, resultsColumn.implicitHeight + Theme.space2 * 2)
             visible: verticalBridge.errorCount + verticalBridge.warningCount > 0
-            radius: Theme.radiusSm
-            color: Theme.surface
-            border.width: 1
-            border.color: verticalBridge.errorCount > 0 ? Theme.rec : Theme.warn
+            radius: Theme.radiusXs
+            color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.07)
+            border.width: Theme.borderWidth
+            border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.40)
             clip: true
 
             ScrollView {
                 anchors.fill: parent
-                anchors.margins: 5
+                anchors.margins: Theme.space2
                 clip: true
 
                 ColumnLayout {
@@ -866,7 +1204,7 @@ Rectangle {
                             Layout.fillWidth: true
                             text: modelData.path + " · " + modelData.code + " · "
                                   + modelData.message
-                            color: Theme.rec
+                            color: Theme.warn
                             font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
@@ -882,7 +1220,7 @@ Rectangle {
                                   + modelData.message
                                   + (modelData.source !== "" ? " [" + modelData.source + "]"
                                                              : "")
-                            color: Theme.warn
+                            color: Theme.muted
                             font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMicro
                             wrapMode: Text.WordWrap
@@ -903,7 +1241,7 @@ Rectangle {
                       ? verticalBridge.applyStatus
                       : (verticalBridge.lastError !== "" ? verticalBridge.lastError
                                                          : verticalBridge.status)
-                color: verticalBridge.errorCount > 0 ? Theme.rec
+                color: verticalBridge.errorCount > 0 ? Theme.warn
                                                      : (verticalBridge.applyStatus !== ""
                                                         ? Theme.ok : Theme.muted)
                 font.family: Theme.uiFont

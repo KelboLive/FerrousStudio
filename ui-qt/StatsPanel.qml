@@ -10,9 +10,12 @@ import QtQuick.Layouts
 // are `visible: false`, which Qt Quick Layouts ignore, so the 1-4 column
 // reflow closes the gap automatically.
 //
-// Progress bars appear only where a value has a natural ceiling (frame time as
-// a share of the observed frame interval, CPU/GPU 0-100 %, memory shares);
-// counters without a ceiling are plain readouts.
+// Style: the instrument cluster in docs/mockups/ui-studio-v4.html (tracked mono
+// group labels, one right-aligned number per row, a 3 px ceiling bar where the
+// engine reports one). Progress bars appear only where a value has a natural
+// ceiling (frame time as a share of the observed frame interval, CPU/GPU 0-100 %,
+// memory shares); counters without a ceiling stay plain readouts, and a readout
+// with no sample prints the bridge's own "no data" text, never a zero.
 Rectangle {
     id: root
 
@@ -30,6 +33,13 @@ Rectangle {
     radius: Theme.radius
     border.width: 1
     border.color: Theme.lineSoft
+
+    // The outputs table drops its narrower columns instead of overflowing a
+    // docked (300 px) panel: the values stay the same, the table just stops
+    // pretending it has room for all five.
+    readonly property bool showOutputTime: root.width >= 420
+    readonly property bool showOutputSkipped: root.width >= 500
+    readonly property bool showOutputSpeed: root.width >= 600
 
     function statusColor(status) {
         if (status === "ok")
@@ -64,6 +74,21 @@ Rectangle {
 
     function closeChoosePopup() {
         choosePopup.close()
+    }
+
+    // Mockup .lbl: 9 px tracked mono, uppercase, faint. Nothing below the 9 px
+    // floor carries a value; this is a label only.
+    component SectionLabel: Text {
+        color: Theme.faint
+        font.family: Theme.monoFont
+        font.pixelSize: Theme.fontMicro
+        font.letterSpacing: 1.0
+    }
+
+    component Rule: Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: Theme.dividerWidth
+        color: Theme.lineSoft
     }
 
     ColumnLayout {
@@ -125,13 +150,14 @@ Rectangle {
 
             ColumnLayout {
                 width: scroll.availableWidth
-                spacing: Theme.space3
+                spacing: Theme.space4
 
+                // ------------------------------------------ instrument cluster
                 GridLayout {
                     Layout.fillWidth: true
                     columns: statsBridge.columns
                     columnSpacing: Theme.space5
-                    rowSpacing: Theme.space3
+                    rowSpacing: Theme.space4
 
                     Repeater {
                         model: statsBridge.statRows
@@ -146,15 +172,17 @@ Rectangle {
                             visible: groupShown
                             Layout.fillWidth: true
                             Layout.alignment: Qt.AlignTop
-                            spacing: Theme.space2
+                            spacing: Theme.space1
 
-                            Text {
+                            RowLayout {
                                 Layout.fillWidth: true
-                                text: groupCell.title
-                                color: Theme.muted
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontBody
-                                font.weight: Font.DemiBold
+                                spacing: Theme.space2
+
+                                SectionLabel {
+                                    text: groupCell.title.toUpperCase()
+                                }
+
+                                Rule { Layout.fillWidth: true }
                             }
 
                             Repeater {
@@ -174,7 +202,7 @@ Rectangle {
 
                                     visible: shown
                                     Layout.fillWidth: true
-                                    spacing: Theme.space1
+                                    spacing: 0
 
                                     RowLayout {
                                         Layout.fillWidth: true
@@ -190,10 +218,10 @@ Rectangle {
                                             elide: Text.ElideRight
                                         }
 
-                                        // Fixed 96 px value column so every row
-                                        // shares one right edge (C12).
+                                        // One right edge for every number in
+                                        // every column (C12).
                                         Text {
-                                            Layout.preferredWidth: 96
+                                            Layout.preferredWidth: 82
                                             text: rowCell.value
                                             color: root.statusColor(rowCell.status)
                                             font.family: Theme.monoFont
@@ -209,16 +237,19 @@ Rectangle {
                                             font.family: Theme.monoFont
                                             font.pixelSize: Theme.fontMicro
                                             Layout.preferredWidth: rowCell.unit !== ""
-                                                                  ? 28 : 0
+                                                                  ? 26 : 0
                                         }
                                     }
 
+                                    // The mockup's 3 px ceiling bar: track in
+                                    // the well, fill in the status colour.
                                     Rectangle {
                                         Layout.fillWidth: true
+                                        Layout.topMargin: 1
                                         visible: rowCell.progress >= 0
-                                        height: 4
+                                        Layout.preferredHeight: 3
                                         radius: 2
-                                        color: Qt.rgba(1, 1, 1, 0.12)
+                                        color: Theme.track
 
                                         Rectangle {
                                             width: parent.width * Math.max(0, Math.min(1,
@@ -249,62 +280,70 @@ Rectangle {
                     Layout.fillWidth: true
                     spacing: Theme.space1
 
-                    Text {
+                    RowLayout {
                         Layout.fillWidth: true
-                        text: "OUTPUTS · DESTINATIONS · FERROUS LINK"
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        font.bold: true
-                        font.letterSpacing: 0.8
+                        spacing: Theme.space2
+
+                        SectionLabel {
+                            text: qsTr("OUTPUTS")
+                        }
+
+                        Rule { Layout.fillWidth: true }
                     }
 
                     RowLayout {
                         Layout.fillWidth: true
-                        visible: statsBridge.columns >= 2
+                        spacing: Theme.space2
+
+                        Item { Layout.preferredWidth: 3 }
 
                         Text {
                             Layout.fillWidth: true
-                            text: "Output"
+                            text: qsTr("Output")
                             color: Theme.faint
-                            font.family: Theme.uiFont
+                            font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMicro
                             font.letterSpacing: 0.5
                         }
                         Text {
-                            Layout.preferredWidth: 84
-                            text: "State"
+                            Layout.preferredWidth: 64
+                            text: qsTr("State")
                             color: Theme.faint
-                            font.family: Theme.uiFont
+                            font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMicro
+                            font.letterSpacing: 0.5
                         }
                         Text {
-                            Layout.preferredWidth: 56
-                            text: "Time"
+                            Layout.preferredWidth: 52
+                            text: qsTr("Time")
                             color: Theme.faint
-                            font.family: Theme.uiFont
+                            font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMicro
-                        }
-                        Text {
-                            Layout.preferredWidth: 76
-                            text: "Bitrate"
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
+                            font.letterSpacing: 0.5
                         }
                         Text {
                             Layout.preferredWidth: 72
-                            text: "Skipped"
+                            text: qsTr("Bitrate")
                             color: Theme.faint
-                            font.family: Theme.uiFont
+                            font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMicro
+                            font.letterSpacing: 0.5
+                        }
+                        Text {
+                            Layout.preferredWidth: 60
+                            visible: root.showOutputSkipped
+                            text: qsTr("Skipped")
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                            font.letterSpacing: 0.5
                         }
                     }
 
                     Repeater {
                         model: statsBridge.outputRows
 
-                        delegate: RowLayout {
+                        delegate: ColumnLayout {
                             id: outputRow
 
                             required property string rowId
@@ -319,70 +358,84 @@ Rectangle {
                             required property string errorText
 
                             Layout.fillWidth: true
-                            spacing: Theme.space3
+                            spacing: 0
 
-                            Rectangle {
-                                Layout.preferredWidth: 4
-                                Layout.preferredHeight: 14
-                                radius: 2
-                                color: root.outputColor(outputRow.stateText)
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: Theme.rowTable
+                                spacing: Theme.space2
+
+                                Rectangle {
+                                    Layout.preferredWidth: 3
+                                    Layout.preferredHeight: 12
+                                    radius: 2
+                                    color: root.outputColor(outputRow.stateText)
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: outputRow.label
+                                        + (outputRow.kind === "destination"
+                                           ? qsTr(" · destination")
+                                           : outputRow.kind === "link" ? qsTr(" · link") : "")
+                                    color: outputRow.active ? Theme.text : Theme.muted
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: Theme.fontTable
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    Layout.preferredWidth: 64
+                                    text: outputRow.stateText
+                                    color: root.outputColor(outputRow.stateText)
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    Layout.preferredWidth: 52
+                                    visible: root.showOutputTime
+                                    text: outputRow.timeText
+                                    color: Theme.muted
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    Layout.preferredWidth: 72
+                                    text: outputRow.bitrateText
+                                    color: Theme.muted
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    Layout.preferredWidth: 60
+                                    visible: root.showOutputSkipped
+                                    text: outputRow.skippedText
+                                    color: Theme.muted
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    Layout.preferredWidth: 48
+                                    visible: root.showOutputSpeed
+                                    text: outputRow.speedText
+                                    color: Theme.faint
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                    elide: Text.ElideRight
+                                }
                             }
 
                             Text {
                                 Layout.fillWidth: true
-                                text: outputRow.label
-                                    + (outputRow.kind === "destination" ? "  (destination)"
-                                       : outputRow.kind === "link" ? "  (link)" : "")
-                                color: outputRow.active ? Theme.text : Theme.muted
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontMeta
-                                elide: Text.ElideRight
-                            }
-
-                            Text {
-                                Layout.preferredWidth: 84
-                                text: outputRow.stateText
-                                color: root.outputColor(outputRow.stateText)
-                                font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontMicro
-                            }
-
-                            Text {
-                                Layout.preferredWidth: 56
-                                text: outputRow.timeText
-                                color: Theme.muted
-                                font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontMicro
-                            }
-
-                            Text {
-                                Layout.preferredWidth: 76
-                                text: outputRow.bitrateText
-                                color: Theme.muted
-                                font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontMicro
-                            }
-
-                            Text {
-                                Layout.preferredWidth: 72
-                                text: outputRow.skippedText
-                                color: Theme.muted
-                                font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontMicro
-                            }
-
-                            Text {
-                                Layout.fillWidth: true
-                                visible: root.width >= 520
-                                text: outputRow.speedText
-                                color: Theme.faint
-                                font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontMicro
-                                elide: Text.ElideRight
-                            }
-
-                            Text {
-                                Layout.fillWidth: true
+                                Layout.leftMargin: Theme.space2 + 3
                                 visible: outputRow.errorText !== ""
                                 text: outputRow.errorText
                                 color: Theme.warn
@@ -390,6 +443,8 @@ Rectangle {
                                 font.pixelSize: Theme.fontMicro
                                 elide: Text.ElideRight
                             }
+
+                            Rule { Layout.topMargin: 1 }
                         }
                     }
                 }
@@ -434,19 +489,13 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: Theme.space3
 
-                Text {
-                    text: "CHOOSE STATS"
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
-                    font.bold: true
-                    font.letterSpacing: 1.2
+                SectionLabel {
+                    text: qsTr("CHOOSE STATS")
+                    Layout.fillWidth: true
                 }
 
-                Item { Layout.fillWidth: true }
-
                 FerrousButton {
-                    text: "All"
+                    text: qsTr("All")
                     compact: true
                     implicitHeight: Theme.controlSm
                     Accessible.name: qsTr("Show all stats")
@@ -454,7 +503,7 @@ Rectangle {
                 }
 
                 FerrousButton {
-                    text: "None"
+                    text: qsTr("None")
                     compact: true
                     implicitHeight: Theme.controlSm
                     Accessible.name: qsTr("Hide all stats")
@@ -462,9 +511,15 @@ Rectangle {
                 }
             }
 
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: Theme.dividerWidth
+                color: Theme.lineSoft
+            }
+
             Text {
                 Layout.fillWidth: true
-                text: "Saved in QSettings · hidden rows collapse out of the grid."
+                text: qsTr("Saved in QSettings · hidden rows collapse out of the grid.")
                 color: Theme.faint
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMicro
@@ -523,12 +578,12 @@ Rectangle {
                             Text {
                                 Layout.fillWidth: true
                                 text: chooseGroup.title.toUpperCase()
-                                color: Theme.muted
-                                font.family: Theme.uiFont
+                                color: Theme.faint
+                                font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontMicro
-                                font.bold: true
-                                topPadding: 6
-                                bottomPadding: 2
+                                font.letterSpacing: 1.0
+                                topPadding: Theme.space2
+                                bottomPadding: Theme.space1
                             }
 
                             Repeater {
@@ -546,9 +601,6 @@ Rectangle {
                                     text: check.label
                                     Component.onCompleted: check.checked = check.shown
                                     onToggled: statsBridge.setVisible(check.statId, checked)
-
-                                    // Basic's default indicator is a white system
-                                    // square; paint a theme-tinted one instead.
 
                                     Connections {
                                         target: statsBridge

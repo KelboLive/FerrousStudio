@@ -11,7 +11,12 @@ import QtQuick.Layouts
 // preview. Nothing is uploaded; "Show in folder" is Explorer /select.
 //
 // A Popup in the overlay layer: no dock, no native child HWND. Chrome is the
-// shared FerrousDialog surface (C13).
+// shared FerrousDialog surface (C13). The body uses the recovery mockup's
+// language (docs/mockups/ui-recovery.html §1): a quiet read-only banner, a
+// bordered contents block listed like the log tail, and the redaction facts as
+// their own block - severity tints only, never the on-air red. There is no
+// Copy report here: this dialog's one job is the consent preview and the local
+// bundle, so nothing claims to send anything.
 FerrousDialog {
     id: diagnosticsDialog
 
@@ -70,9 +75,34 @@ FerrousDialog {
 
     component SectionLabel: Text {
         color: Theme.faint
-        font.family: Theme.uiFont
-        font.pixelSize: Theme.fontMeta
+        font.family: Theme.monoFont
+        font.pixelSize: Theme.fontMicro
+        font.letterSpacing: 1
         font.weight: Font.DemiBold
+    }
+
+    component Chip: Rectangle {
+        id: chip
+        property string label: ""
+        property color ink: Theme.muted
+        implicitWidth: chipText.implicitWidth + 14
+        implicitHeight: 20
+        width: implicitWidth
+        height: implicitHeight
+        radius: Theme.pill(height)
+        color: Qt.rgba(chip.ink.r, chip.ink.g, chip.ink.b, 0.10)
+        border.width: Theme.borderWidth
+        border.color: Qt.rgba(chip.ink.r, chip.ink.g, chip.ink.b, 0.42)
+
+        Text {
+            id: chipText
+            anchors.centerIn: parent
+            text: chip.label
+            color: chip.ink
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMicro
+            font.weight: Font.DemiBold
+        }
     }
 
     headerActions: [
@@ -112,40 +142,35 @@ FerrousDialog {
         anchors.fill: parent
         spacing: 0
 
-        // ------------------------------------------------------ privacy banner
-        Rectangle {
+        // ------------------------------------------------------ privacy band
+        Item {
             Layout.fillWidth: true
             Layout.preferredHeight: 48
-            color: Theme.panelFill
 
-            Row {
+            Rectangle {
+                width: 8
+                height: 8
+                radius: 4
+                x: Theme.space6
+                anchors.verticalCenter: parent.verticalCenter
+                color: diagnosticsBridge.state === "error" ? Theme.warn : Theme.ok
+            }
+
+            Text {
                 anchors.left: parent.left
-                anchors.leftMargin: Theme.space6
+                anchors.leftMargin: Theme.space6 + 8 + Theme.space3
                 anchors.right: parent.right
                 anchors.rightMargin: Theme.space6
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: Theme.space3
-
-                Rectangle {
-                    width: 8
-                    height: 8
-                    radius: 4
-                    color: diagnosticsBridge.state === "error" ? Theme.rec : Theme.ok
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-
-                Text {
-                    width: parent.width - 30
-                    text: qsTr("Saved on this computer only. Nothing is sent. You attach it "
-                               + "yourself. Open the .zip before sharing - paths and log lines "
-                               + "can contain your Windows user name.")
-                    color: Theme.text
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontTable
-                    lineHeight: 15
-                    lineHeightMode: Text.FixedHeight
-                    wrapMode: Text.WordWrap
-                }
+                text: qsTr("Saved on this computer only. Nothing is sent. You attach it "
+                           + "yourself. Open the .zip before sharing - paths and log lines "
+                           + "can contain your Windows user name.")
+                color: Theme.text
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontTable
+                lineHeight: 16
+                lineHeightMode: Text.FixedHeight
+                wrapMode: Text.WordWrap
             }
         }
 
@@ -161,7 +186,7 @@ FerrousDialog {
             Layout.fillHeight: true
             spacing: 0
 
-            // ---- files
+            // ---- bundle contents
             Column {
                 Layout.preferredWidth: 560
                 Layout.fillHeight: true
@@ -169,14 +194,16 @@ FerrousDialog {
 
                 Item {
                     width: parent.width
-                    height: 32
+                    height: 30
+
                     SectionLabel {
                         anchors.left: parent.left
                         anchors.leftMargin: Theme.space6
                         anchors.verticalCenter: parent.verticalCenter
-                        text: qsTr("WHAT WILL BE INCLUDED (%1 FILE(S))")
+                        text: qsTr("BUNDLE CONTENTS (%1 FILE(S))")
                               .arg(diagnosticsBridge.fileCount)
                     }
+
                     SectionLabel {
                         anchors.right: parent.right
                         anchors.rightMargin: Theme.space6
@@ -185,76 +212,131 @@ FerrousDialog {
                     }
                 }
 
-                ListView {
-                    id: fileList
-                    width: parent.width - Theme.space6 * 2
-                    height: parent.height - 32 - 40
+                Rectangle {
+                    id: fileCard
                     x: Theme.space6
-                    clip: true
-                    model: diagnosticsBridge.files
-                    boundsBehavior: Flickable.StopAtBounds
+                    width: parent.width - Theme.space6 * 2
+                    height: Math.max(0, parent.height - 30 - 34)
+                    radius: Theme.radiusSm
+                    color: Theme.bg
+                    border.width: Theme.borderWidth
+                    border.color: Theme.border
 
-                    delegate: Item {
-                        width: fileList.width
-                        height: 26
+                    Column {
+                        anchors.fill: parent
+                        spacing: 0
 
-                        Row {
-                            anchors.fill: parent
-                            spacing: Theme.space3
+                        Item {
+                            width: parent.width
+                            height: 22
 
-                            Text {
-                                width: parent.width - 180
-                                text: modelData.path
-                                color: Theme.text
-                                font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontTable
-                                elide: Text.ElideMiddle
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
+                            Row {
+                                anchors.fill: parent
+                                anchors.leftMargin: Theme.space3
+                                anchors.rightMargin: Theme.space3
+                                spacing: Theme.space3
 
-                            Text {
-                                width: 90
-                                text: modelData.kind
-                                color: Theme.faint
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontMeta
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
+                                SectionLabel {
+                                    width: parent.width - 176
+                                    text: qsTr("FILE")
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
 
-                            Text {
-                                width: 70
-                                horizontalAlignment: Text.AlignRight
-                                text: modelData.sizeText
-                                color: Theme.muted
-                                font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontMeta
-                                anchors.verticalCenter: parent.verticalCenter
+                                SectionLabel {
+                                    width: 90
+                                    text: qsTr("KIND")
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+
+                                SectionLabel {
+                                    width: 70
+                                    horizontalAlignment: Text.AlignRight
+                                    text: qsTr("SIZE")
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
                             }
                         }
 
                         Rectangle {
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.bottom: parent.bottom
+                            width: parent.width
                             height: Theme.dividerWidth
-                            color: index < fileList.count - 1 ? Theme.lineSoft : "transparent"
+                            color: Theme.lineSoft
                         }
-                    }
 
-                    Text {
-                        anchors.centerIn: parent
-                        visible: fileList.count === 0
-                        text: diagnosticsBridge.previewing ? qsTr("Building preview…")
-                                                           : qsTr("No preview.")
-                        color: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
+                        ListView {
+                            id: fileList
+                            width: parent.width
+                            height: Math.max(0, parent.height - 22 - Theme.dividerWidth)
+                            clip: true
+                            model: diagnosticsBridge.files
+                            boundsBehavior: Flickable.StopAtBounds
+
+                            delegate: Item {
+                                width: fileList.width
+                                height: 22
+
+                                Row {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: Theme.space3
+                                    anchors.rightMargin: Theme.space3
+                                    spacing: Theme.space3
+
+                                    Text {
+                                        width: parent.width - 176
+                                        text: modelData.path
+                                        color: Theme.text
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontTable
+                                        elide: Text.ElideMiddle
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    Text {
+                                        width: 90
+                                        text: modelData.kind
+                                        color: Theme.faint
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.fontMeta
+                                        elide: Text.ElideRight
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    Text {
+                                        width: 70
+                                        horizontalAlignment: Text.AlignRight
+                                        text: modelData.sizeText
+                                        color: Theme.muted
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMeta
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: parent.width
+                                    height: Theme.dividerWidth
+                                    y: parent.height - height
+                                    color: Theme.lineSoft
+                                    visible: index < fileList.count - 1
+                                }
+                            }
+
+                            Text {
+                                anchors.centerIn: parent
+                                visible: fileList.count === 0
+                                text: diagnosticsBridge.previewing ? qsTr("Building preview…")
+                                                                  : qsTr("No preview.")
+                                color: Theme.faint
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontTable
+                            }
+                        }
                     }
                 }
 
                 Item {
                     width: parent.width
-                    height: 40
+                    height: 34
 
                     Text {
                         anchors.left: parent.left
@@ -267,7 +349,7 @@ FerrousDialog {
                                  ? diagnosticsBridge.outputPath : "-")
                         color: Theme.faint
                         font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMeta
+                        font.pixelSize: Theme.fontMicro
                         elide: Text.ElideMiddle
                     }
                 }
@@ -279,7 +361,7 @@ FerrousDialog {
                 color: Theme.lineSoft
             }
 
-            // ---- hidden + warnings + notes
+            // ---- hidden fields + warnings + notes
             Column {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -287,13 +369,24 @@ FerrousDialog {
 
                 Item {
                     width: parent.width
-                    height: 32
+                    height: 30
+
                     SectionLabel {
                         anchors.left: parent.left
                         anchors.leftMargin: Theme.space5
                         anchors.verticalCenter: parent.verticalCenter
                         text: qsTr("HIDDEN BEFORE WRITING (%1)")
                               .arg(diagnosticsBridge.redacted.length)
+                    }
+
+                    Chip {
+                        anchors.right: parent.right
+                        anchors.rightMargin: Theme.space5
+                        anchors.verticalCenter: parent.verticalCenter
+                        label: diagnosticsBridge.redacted.length === 0
+                               ? "nothing found" : "redacted"
+                        ink: diagnosticsBridge.redacted.length === 0
+                             ? Theme.faint : Theme.ok
                     }
                 }
 
@@ -338,7 +431,7 @@ FerrousDialog {
                             model: diagnosticsBridge.redacted
                             delegate: Text {
                                 width: parent.width
-                                text: "- " + modelData
+                                text: "· " + modelData
                                 color: Theme.muted
                                 font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontMeta
@@ -360,11 +453,14 @@ FerrousDialog {
                 Item {
                     width: parent.width
                     height: 30
+
                     SectionLabel {
                         anchors.left: parent.left
                         anchors.leftMargin: Theme.space5
                         anchors.verticalCenter: parent.verticalCenter
                         text: qsTr("HEADS UP (%1)").arg(diagnosticsBridge.warnings.length)
+                        color: diagnosticsBridge.warnings.length > 0 ? Theme.warn
+                                                                     : Theme.faint
                     }
                 }
 
@@ -433,6 +529,7 @@ FerrousDialog {
                 Item {
                     width: parent.width
                     height: 30
+
                     SectionLabel {
                         anchors.left: parent.left
                         anchors.leftMargin: Theme.space5
@@ -443,12 +540,13 @@ FerrousDialog {
 
                 Rectangle {
                     width: parent.width - Theme.space5 * 2
-                    height: parent.height - 32 - 120 - 30 - 84 - 30 - Theme.space4
+                    height: Math.max(0, parent.height - 30 - 120 - 30 - 84 - 30
+                                     - Theme.space4)
                     x: Theme.space5
                     radius: Theme.radiusControl
                     color: Theme.surface
                     border.width: notesArea.activeFocus ? Theme.focusWidth : Theme.borderWidth
-                    border.color: notesArea.activeFocus ? Theme.accent : Theme.border
+                    border.color: notesArea.activeFocus ? Theme.accent : Theme.fieldEdge
 
                     FerrousArea {
                         id: notesArea

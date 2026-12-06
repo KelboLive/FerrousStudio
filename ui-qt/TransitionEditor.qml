@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtQuick.Dialogs
 import QtQuick.Layouts
 
-// Scene-transition editor (docs/UI-REFRESH.md Phase 2, Task A).
+// Scene-transition editor (docs/UI-REFRESH.md Phase 2, Task A; wave 4 layout).
 //
 // The engine's SceneCollection carries one transition (Fade / 300 ms by default)
 // and each Scene may override it (`Scene.transition`: Option<Transition>). The
@@ -18,6 +18,12 @@ import QtQuick.Layouts
 // so edits go through `engineBridge.setCollectionJson()` — the same collection
 // apply path Scenes/Sources use, and ProfileStore persists it through
 // `noteCollectionChanged` (2 s debounce). No crates/ or C++ change is involved.
+//
+// Layout follows docs/mockups/ui-recovery.html §3: the eight kinds are cards
+// (no ninth), the stinger's fields are path / cut point / duration, and the two
+// things the model cannot do are drawn as statements, not as fake controls —
+// there is no stinger audio track (`{ path, cut_point_ms }` only), and no ABI
+// call plays a transition on demand.
 Item {
     id: root
 
@@ -29,6 +35,11 @@ Item {
     property bool allowDefault: false
     property bool useDefault: false
     property string statusText: ""
+    // The engine's own `stinger: …` warning, verbatim, when the caller knows the
+    // media could not be opened. The shell cannot stat a path from QML and there
+    // is no media-probe ABI, so this stays empty unless a host feeds it a log
+    // line; empty means "nothing known", never "the file is fine".
+    property string mediaError: ""
 
     signal edited(var value)
 
@@ -56,6 +67,7 @@ Item {
     property bool loading: false
     property string kindId: "fade"
     property var kindObject: ({ "kind": "fade" })
+    property int kindIndex: 1
     property int directionIndex: 0
     property int matteLayoutIndex: 0
     property int wipeIndex: 0
@@ -65,6 +77,24 @@ Item {
     property string lumaImage: ""
     property real softness: 0.08
     property real cutPointMs: 500
+
+    // True while "Use collection default" is ticked: the kind cards and every
+    // parameter row are not shown at all, because the scene writes no
+    // `transition` key (ui-recovery.html §3, "collection default" dock).
+    readonly property bool usingDefault: root.allowDefault && useDefaultCheck.checked
+    readonly property bool showDetails: !root.usingDefault
+    readonly property int kindGridWidth: Math.min(root.width, 620)
+    readonly property int kindCardWidth: Math.max(96,
+                                                Math.floor((root.kindGridWidth
+                                                            - Theme.space3 * 3) / 4))
+    // The scrub and the axis are scaled to the transition window, which is the
+    // only length the model has; the clip's own length needs a media probe.
+    readonly property real cutFraction: {
+        var window = Math.round(durationSpin.value)
+        if (window <= 0)
+            return 0
+        return Math.max(0, Math.min(1, root.cutPointMs / window))
+    }
 
     implicitHeight: content.implicitHeight
 
@@ -90,6 +120,46 @@ Item {
                 return kinds[i].label
         }
         return id
+    }
+
+    // One short, factual line per kind. The wording is the renderer's own
+    // behaviour, not a description of the picture it paints.
+    function kindHint(id) {
+        if (id === "cut")
+            return qsTr("instant · no duration")
+        if (id === "fade")
+            return qsTr("lerp 0 → 1")
+        if (id === "fade_to_color")
+            return qsTr("bgra fill")
+        if (id === "swipe")
+            return qsTr("incoming moves")
+        if (id === "slide")
+            return qsTr("both move")
+        if (id === "stinger")
+            return qsTr("video · cut point")
+        if (id === "matte")
+            return qsTr("mask from video")
+        return qsTr("wipe map")
+    }
+
+    // Segoe MDL2 Assets. Each kind keeps one glyph; none of them carries a
+    // meaning on its own (the label is always next to it).
+    function kindGlyph(id) {
+        if (id === "cut")
+            return "\uE8C6"                       // Cut
+        if (id === "fade")
+            return "\uE706"                       // Brightness
+        if (id === "fade_to_color")
+            return "\uE790"                       // Color
+        if (id === "swipe")
+            return "\uE72A"                       // Forward
+        if (id === "slide")
+            return "\uE7C2"                       // Move
+        if (id === "stinger")
+            return "\uE768"                       // Play
+        if (id === "matte")
+            return "\uE81E"                       // Layers
+        return "\uE7A1"                           // Contrast
     }
 
     function summary(value) {
@@ -129,7 +199,7 @@ Item {
         var kind = t.kind !== undefined && t.kind !== null ? t.kind : ({ "kind": "fade" })
         kindObject = kind
         kindId = kind.kind !== undefined ? kind.kind : "fade"
-        kindCombo.currentIndex = indexForKind(kindId)
+        kindIndex = indexForKind(kindId)
         durationSpin.value = t.duration_ms !== undefined ? Number(t.duration_ms) : 300
         useDefaultCheck.checked = root.allowDefault && root.useDefault
 
@@ -155,8 +225,7 @@ Item {
     }
 
     function buildKind() {
-        var id = kindCombo.currentIndex >= 0 && kindCombo.currentIndex < kinds.length
-                ? kinds[kindCombo.currentIndex].id : "fade"
+        var id = currentKind()
         if (id === "cut")
             return ({ "kind": "cut" })
         if (id === "fade")
@@ -181,8 +250,7 @@ Item {
     }
 
     function currentKind() {
-        return kinds[kindCombo.currentIndex >= 0 && kindCombo.currentIndex < kinds.length
-                     ? kindCombo.currentIndex : 1].id
+        return kinds[kindIndex >= 0 && kindIndex < kinds.length ? kindIndex : 1].id
     }
 
     function commit() {
@@ -196,6 +264,146 @@ Item {
                       "duration_ms": root.kindId === "cut" ? 0
                                                           : Math.round(durationSpin.value) }
         root.edited(value)
+    }
+
+    // Picking a card is a click on an already-loaded value, so an unchanged
+    // pick must not mark the dialog dirty.
+    function selectKind(index) {
+        if (loading || index < 0 || index >= kinds.length || index === root.kindIndex)
+            return
+        root.kindIndex = index
+        root.commit()
+    }
+
+    // The scrub edits the cut point, which is a point: 10 ms per step, not the
+    // duration's 50 (ui-recovery.html, Decisions "duration").
+    function setCutFromFraction(fraction) {
+        var window = Math.round(durationSpin.value)
+        if (window <= 0)
+            return
+        var ms = Math.round(Math.max(0, Math.min(1, fraction)) * window / 10) * 10
+        if (ms === Math.round(root.cutPointMs))
+            return
+        root.cutPointMs = ms
+        cutSpin.value = ms
+        root.commit()
+    }
+
+    function nudgeCut(delta) {
+        var ms = Math.max(0, Math.min(5000, Math.round(root.cutPointMs) + delta))
+        if (ms === Math.round(root.cutPointMs))
+            return
+        root.cutPointMs = ms
+        cutSpin.value = ms
+        root.commit()
+    }
+
+    function timeText(ms) {
+        var value = Math.round(ms)
+        return value >= 1000 ? (value / 1000).toFixed(2) + " s" : value + " ms"
+    }
+
+    function axisLabel(slot) {
+        var window = Math.round(durationSpin.value)
+        if (slot === 0)
+            return "0"
+        if (slot === 4)
+            return root.timeText(window)
+        return "" + Math.round(window * slot / 4)
+    }
+
+    function cutStatusText() {
+        var window = Math.round(durationSpin.value)
+        if (window <= 0)
+            return qsTr("A 0 ms duration cuts instantly.")
+        if (Math.round(root.cutPointMs) > window)
+            return qsTr("Past the %1 transition: the outgoing scene holds.").arg(
+                        root.timeText(window))
+        return qsTr("within the %1 transition").arg(root.timeText(window))
+    }
+
+    // The direction is the travel direction (ferrous-render/src/transitions.rs:
+    // 30-38), so a Swipe "Left" moves the picture left, i.e. the incoming scene
+    // enters from the right, and a Slide "Left" pushes the outgoing one left.
+    function entryPhrase(direction) {
+        if (direction === "Left")
+            return qsTr("from the right")
+        if (direction === "Right")
+            return qsTr("from the left")
+        if (direction === "Up")
+            return qsTr("from below")
+        return qsTr("from above")
+    }
+
+    function exitPhrase(direction) {
+        if (direction === "Left")
+            return qsTr("to the left")
+        if (direction === "Right")
+            return qsTr("to the right")
+        if (direction === "Up")
+            return qsTr("to the top")
+        return qsTr("to the bottom")
+    }
+
+    // A sentence about the saved value, not a preview: the ABI has no call that
+    // plays a transition on demand (ui-recovery.html, Decisions "preview").
+    function previewText() {
+        var id = currentKind()
+        var window = Math.round(durationSpin.value)
+        var cut = Math.round(root.cutPointMs)
+        if (id === "cut")
+            return qsTr("On the next Program switch: a hard cut to the incoming scene. "
+                        + "Nothing eases and nothing plays.")
+        if (id === "fade")
+            return qsTr("On the next Program switch: the incoming scene fades in over the "
+                        + "outgoing one for %1 ms.").arg(window)
+        if (id === "fade_to_color")
+            return qsTr("On the next Program switch: the picture fades to %1, then the "
+                        + "incoming scene fades in; %2 ms in total.").arg(root.hexColor).arg(window)
+        if (id === "swipe")
+            return qsTr("On the next Program switch: the incoming scene slides in over the "
+                        + "outgoing one %1 for %2 ms.")
+                    .arg(entryPhrase(directions[directionIndex])).arg(window)
+        if (id === "slide")
+            return qsTr("On the next Program switch: the incoming scene pushes the outgoing "
+                        + "one %1 for %2 ms.")
+                    .arg(exitPhrase(directions[directionIndex])).arg(window)
+        if (id === "stinger") {
+            if (window <= 0)
+                return qsTr("A 0 ms duration is a hard cut: the stinger never plays.")
+            if (cut > window)
+                return qsTr("The cut at %1 ms is past the %2 ms duration: the outgoing scene "
+                            + "holds and the video's tail is dropped.").arg(cut).arg(window)
+            return qsTr("On the next Program switch: 0–%1 ms the outgoing scene sits under the "
+                        + "stinger video, then a hard cut to the incoming scene, then the video "
+                        + "over it until %2 ms. Audio is not part of it.").arg(cut).arg(window)
+        }
+        if (id === "matte")
+            return qsTr("On the next Program switch: the matte video's brightness reveals the "
+                        + "incoming scene for %1 ms (white = incoming, black = outgoing).").arg(window)
+        return qsTr("On the next Program switch: the %1 wipe reveals the incoming scene, dark "
+                    + "pixels first, over %2 ms.").arg(wipes[wipeIndex]).arg(window)
+    }
+
+    function hasMediaError() {
+        return root.mediaError !== ""
+                && (root.currentKind() === "stinger" || root.currentKind() === "matte")
+    }
+
+    // What the engine actually does with no video: a stinger's picture is a cut
+    // underneath the overlay, so the outgoing scene holds until the cut point
+    // and the incoming one shows after it; a matte holds the outgoing scene for
+    // the whole transition (ferrous-engine/src/lib.rs:4634-4706). Neither
+    // draws a video and neither aborts the switch.
+    function missingMediaBehaviourText() {
+        var window = Math.round(durationSpin.value)
+        if (root.currentKind() === "matte" || Math.round(root.cutPointMs) >= window)
+            return qsTr("The switch still runs: the outgoing scene is held for the whole %1. "
+                        + "No video plays, and the log carries one stinger: line.")
+                    .arg(root.timeText(window))
+        return qsTr("The switch still runs: the outgoing scene is held until %1 ms, then the "
+                    + "incoming scene is shown. No video plays, and the log carries one "
+                    + "stinger: line.").arg(Math.round(root.cutPointMs))
     }
 
     // ------------------------------------------------------------- document
@@ -240,12 +448,15 @@ Item {
     onTransitionChanged: load()
     Component.onCompleted: load()
 
+    // ------------------------------------------------------------------ view
     Column {
         id: content
         width: parent.width
         spacing: Theme.space3
 
-        // ------------------------------------------------ use-default switch
+        // -------------------------------------------- use collection default
+        // Ticked, the scene writes no `transition` key and follows the
+        // collection — the collection's live value is printed beside it.
         RowLayout {
             width: parent.width
             spacing: Theme.space3
@@ -264,94 +475,470 @@ Item {
 
             Text {
                 Layout.fillWidth: true
+                horizontalAlignment: Text.AlignRight
                 text: qsTr("Collection: %1").arg(root.summary(root.fallback))
                 color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
         }
 
-        // ------------------------------------------------------ type + time
-        RowLayout {
+        // Ticked, the scene writes no `transition` key at all. The collection's
+        // value above is the live one, so a later change there reaches this
+        // scene too; the kind cards and every parameter row stay hidden.
+        Text {
+            width: parent.width
+            visible: root.usingDefault
+            text: qsTr("This scene writes no transition key, so it follows the collection — "
+                       + "including the next change made there.")
+            color: Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontMeta
+            lineHeight: 14
+            lineHeightMode: Text.FixedHeight
+            wrapMode: Text.WordWrap
+        }
+
+        // ------------------------------------------------------ kind cards
+        // Exactly the eight TransitionKind variants; there is no ninth.
+        Column {
             width: parent.width
             spacing: Theme.space3
-            visible: !(root.allowDefault && useDefaultCheck.checked)
+            visible: root.showDetails
 
-            Text {
-                Layout.preferredWidth: 120
-                text: qsTr("Type")
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
+            RowLayout {
+                width: parent.width
+                spacing: Theme.space3
+
+                SectionLabel {
+                    text: Theme.uppercaseHeaders ? qsTr("KIND") : qsTr("Kind")
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Text {
+                    text: qsTr("every one is a TransitionKind in the renderer")
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMicro
+                    elide: Text.ElideRight
+                }
             }
 
-            FerrousCombo {
-                id: kindCombo
-                Layout.fillWidth: true
-                model: {
-                    var names = []
-                    for (var i = 0; i < root.kinds.length; ++i)
-                        names.push(root.kinds[i].label)
-                    return names
+            Grid {
+                id: kindGrid
+                columns: 4
+                spacing: Theme.space3
+                width: root.kindCardWidth * 4 + Theme.space3 * 3
+
+                Repeater {
+                    model: root.kinds
+
+                    KindCard {
+                        required property int index
+                        required property var modelData
+                        width: root.kindCardWidth
+                        height: 56
+                        kindIndex: index
+                        label: modelData.label
+                        hint: root.kindHint(modelData.id)
+                        glyph: root.kindGlyph(modelData.id)
+                        current: root.kindIndex === index
+                        onActivated: root.selectKind(index)
+                    }
                 }
-                onActivated: root.commit()
             }
         }
 
+        // ------------------------------------- video path (stinger / matte)
+        Column {
+            width: parent.width
+            spacing: Theme.space2
+            visible: root.showDetails
+                     && (root.currentKind() === "stinger" || root.currentKind() === "matte")
+
+            RowLayout {
+                width: parent.width
+                spacing: Theme.space3
+
+                FieldLabel { text: qsTr("Video") }
+
+                FerrousField {
+                    id: mediaField
+                    Layout.fillWidth: true
+                    text: root.mediaPath
+                    invalid: root.hasMediaError()
+                    placeholderText: qsTr("Path to a WebM with alpha (or any video)")
+                    onEditingFinished: {
+                        root.mediaPath = text
+                        root.commit()
+                    }
+                }
+
+                FerrousButton {
+                    text: qsTr("Browse…")
+                    compact: true
+                    onClicked: mediaDialog.open()
+                }
+            }
+
+            // The engine's own wording, verbatim. The shell has no file check
+            // and no media probe, so this block only exists once a host has
+            // handed the editor the `stinger: …` line it saw.
+            Rectangle {
+                width: parent.width
+                height: mediaErrorColumn.implicitHeight + Theme.space3 * 2
+                radius: Theme.radiusControl
+                color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.08)
+                border.width: Theme.borderWidth
+                border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.34)
+                visible: root.hasMediaError()
+
+                Row {
+                    anchors.fill: parent
+                    anchors.margins: Theme.space3
+                    spacing: Theme.space2
+
+                    Text {
+                        text: "\uE7BA"              // Warning
+                        color: Theme.warn
+                        font.family: Theme.iconFont
+                        font.pixelSize: Theme.iconSm
+                    }
+
+                    Column {
+                        id: mediaErrorColumn
+                        width: parent.width - Theme.iconSm - Theme.space2
+                        spacing: Theme.space1
+
+                        Text {
+                            width: parent.width
+                            text: root.currentKind() === "matte"
+                                  ? qsTr("The matte video is not there. The path is kept, so "
+                                         + "nothing else is lost.")
+                                  : qsTr("The stinger video is not there. The path is kept, so "
+                                         + "nothing else is lost.")
+                            color: Theme.text
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMeta
+                            lineHeight: 14
+                            lineHeightMode: Text.FixedHeight
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Text {
+                            width: parent.width
+                            text: root.mediaError
+                            color: Theme.muted
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                            lineHeight: 12
+                            lineHeightMode: Text.FixedHeight
+                            wrapMode: Text.WrapAnywhere
+                        }
+                    }
+                }
+            }
+
+            Text {
+                width: parent.width
+                visible: root.hasMediaError()
+                text: root.missingMediaBehaviourText()
+                color: Theme.muted
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
+                lineHeight: 14
+                lineHeightMode: Text.FixedHeight
+                wrapMode: Text.WordWrap
+            }
+
+            RowLayout {
+                width: parent.width
+                spacing: Theme.space3
+                visible: root.hasMediaError()
+
+                FieldLabel { text: qsTr("Fix") }
+
+                FerrousButton {
+                    text: qsTr("Use Cut instead")
+                    compact: true
+                    onClicked: root.selectKind(root.indexForKind("cut"))
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    text: qsTr("The cut point and the duration stay in the editor.")
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMicro
+                    elide: Text.ElideRight
+                }
+            }
+        }
+
+        // ------------------------------------------------ stinger audio row
+        // TransitionKind::Stinger is { path, cut_point_ms }: there is no track
+        // and no volume to bind. Drawn disabled so the gap is visible, not
+        // hidden — no dB number is invented for it.
         RowLayout {
             width: parent.width
             spacing: Theme.space3
-            visible: !(root.allowDefault && useDefaultCheck.checked) && root.currentKind() !== "cut"
+            visible: root.showDetails && root.currentKind() === "stinger"
 
-            Text {
-                Layout.preferredWidth: 120
-                text: qsTr("Duration")
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
+            FieldLabel { text: qsTr("Audio") }
+
+            Column {
+                Layout.fillWidth: true
+                spacing: Theme.space2
+
+                Rectangle {
+                    width: parent.width
+                    height: Theme.controlMd
+                    radius: Theme.radiusControl
+                    color: Theme.surface
+                    border.width: Theme.borderWidth
+                    border.color: Theme.border
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: Theme.space3
+                        anchors.rightMargin: Theme.space2
+                        spacing: Theme.space2
+
+                        Text {
+                            text: "\uE72E"                  // Lock
+                            color: Theme.disabledText
+                            font.family: Theme.iconFont
+                            font.pixelSize: Theme.iconSm
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 3
+                            radius: 1
+                            color: Theme.track
+                        }
+
+                        Text {
+                            text: qsTr("— dB")
+                            color: Theme.disabledText
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMeta
+                        }
+
+                        Chip {
+                            label: qsTr("no field")
+                            tint: Theme.faint
+                        }
+                    }
+                }
+
+                Text {
+                    width: parent.width
+                    textFormat: Text.StyledText
+                    text: qsTr("%1 is %2: no track and no volume. Drawn disabled so the gap is "
+                               + "visible, not hidden.")
+                          .arg(root.monospace("TransitionKind::Stinger"))
+                          .arg(root.monospace("{ path, cut_point_ms }"))
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMeta
+                    lineHeight: 14
+                    lineHeightMode: Text.FixedHeight
+                    wrapMode: Text.WordWrap
+                }
             }
+        }
+
+        // --------------------------------------------------- cut point scrub
+        // The video does not cut; the picture under it does. The marker is a
+        // point, so it is silent about a duration.
+        Column {
+            width: parent.width
+            spacing: Theme.space2
+            visible: root.showDetails && root.currentKind() === "stinger"
+
+            RowLayout {
+                width: parent.width
+                spacing: Theme.space3
+
+                FieldLabel { text: qsTr("Cut at") }
+
+                SettingsDragSpin {
+                    id: cutSpin
+                    Layout.preferredWidth: 110
+                    from: 0
+                    to: 5000
+                    step: 10
+                    unit: "ms"
+                    accessibleName: qsTr("Cut point")
+                    onCommitted: function (v) {
+                        root.cutPointMs = v
+                        root.commit()
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Text {
+                    text: root.cutStatusText()
+                    color: Math.round(root.cutPointMs) > Math.round(durationSpin.value)
+                           ? Theme.warn : Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMicro
+                    elide: Text.ElideRight
+                }
+            }
+
+            Item {
+                id: scrub
+                width: parent.width
+                height: strip.height + Theme.space1 * 2
+                activeFocusOnTab: true
+                Accessible.role: Accessible.Slider
+                Accessible.name: qsTr("Cut point")
+                Accessible.description: qsTr("%1 milliseconds").arg(Math.round(root.cutPointMs))
+
+                Keys.onLeftPressed: root.nudgeCut(-10)
+                Keys.onRightPressed: root.nudgeCut(10)
+
+                Rectangle {
+                    id: strip
+                    y: Theme.space1
+                    width: parent.width
+                    height: 22
+                    radius: Theme.radiusXs
+                    color: Theme.bg
+                    border.width: Theme.borderWidth
+                    border.color: Theme.lineSoft
+                    clip: true
+
+                    Repeater {
+                        model: [ 0.25, 0.5, 0.75 ]
+
+                        Rectangle {
+                            x: Math.round(parent.width * modelData)
+                            width: Theme.dividerWidth
+                            height: parent.height
+                            color: Theme.lineSoft
+                        }
+                    }
+
+                    Rectangle {
+                        width: Math.round(strip.width * root.cutFraction)
+                        height: strip.height
+                        color: Theme.accentSoft
+                    }
+
+                    Rectangle {
+                        x: Math.round(strip.width * root.cutFraction) - 1
+                        width: 2
+                        height: strip.height
+                        color: Theme.warn
+                    }
+
+                    Text {
+                        x: Math.min(Math.round(strip.width * root.cutFraction) + Theme.space3,
+                                    strip.width - width)
+                        y: Theme.space1
+                        text: qsTr("switch here")
+                        color: Theme.warn
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.SizeHorCursor
+                        onPressed: function (mouse) {
+                            scrub.forceActiveFocus()
+                            root.setCutFromFraction(mouse.x / strip.width)
+                        }
+                        onPositionChanged: function (mouse) {
+                            if (pressed)
+                                root.setCutFromFraction(mouse.x / strip.width)
+                        }
+                    }
+                }
+
+                Rectangle {
+                    anchors.fill: strip
+                    anchors.margins: -Theme.space1
+                    radius: strip.radius + Theme.space1
+                    color: "transparent"
+                    border.width: Theme.focusWidth
+                    border.color: Theme.text
+                    visible: scrub.activeFocus
+                }
+            }
+
+            Row {
+                width: parent.width
+
+                Repeater {
+                    model: 5
+
+                    Text {
+                        required property int index
+
+                        width: Math.floor(parent.width / 5)
+                        horizontalAlignment: index === 0 ? Text.AlignLeft
+                                         : index === 4 ? Text.AlignRight
+                                                       : Text.AlignHCenter
+                        text: root.axisLabel(index)
+                        color: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------- duration
+        RowLayout {
+            width: parent.width
+            spacing: Theme.space3
+            visible: root.showDetails && root.currentKind() !== "cut"
+
+            FieldLabel { text: qsTr("Duration") }
 
             SettingsDragSpin {
                 id: durationSpin
-                Layout.preferredWidth: 160
+                Layout.preferredWidth: 120
                 from: 0
                 to: 5000
                 step: 50
                 unit: "ms"
+                accessibleName: qsTr("Transition duration")
                 onCommitted: root.commit()
             }
 
             Text {
                 Layout.fillWidth: true
-                text: qsTr("0 ms cuts instantly; the engine eases the rest.")
+                text: qsTr("0 ms cuts instantly; 0–5000, step 50.")
                 color: Theme.faint
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
-                elide: Text.ElideRight
+                lineHeight: 14
+                lineHeightMode: Text.FixedHeight
+                wrapMode: Text.WordWrap
             }
         }
 
-        // --------------------------------------------- fade to colour
+        // ------------------------------------------------- fade to colour
         RowLayout {
             width: parent.width
             spacing: Theme.space3
-            visible: root.currentKind() === "fade_to_color"
-                     && !(root.allowDefault && useDefaultCheck.checked)
+            visible: root.showDetails && root.currentKind() === "fade_to_color"
 
-            Text {
-                Layout.preferredWidth: 120
-                text: qsTr("Colour")
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
-            }
+            FieldLabel { text: qsTr("Colour") }
 
             Rectangle {
-                width: 42
-                height: Theme.controlMd
+                Layout.preferredWidth: 42
+                Layout.preferredHeight: Theme.controlMd
                 radius: Theme.radiusControl
-                color: hexColor
+                color: root.hexColor
                 border.width: Theme.borderWidth
                 border.color: Theme.border
 
@@ -378,24 +965,18 @@ Item {
             }
         }
 
-        // -------------------------------------------------- direction
+        // ------------------------------------------------------- direction
         RowLayout {
             width: parent.width
             spacing: Theme.space3
-            visible: (root.currentKind() === "swipe" || root.currentKind() === "slide")
-                     && !(root.allowDefault && useDefaultCheck.checked)
+            visible: root.showDetails
+                     && (root.currentKind() === "swipe" || root.currentKind() === "slide")
 
-            Text {
-                Layout.preferredWidth: 120
-                text: qsTr("Direction")
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
-            }
+            FieldLabel { text: qsTr("Direction") }
 
             FerrousCombo {
                 id: directionCombo
-                Layout.preferredWidth: 180
+                Layout.preferredWidth: 160
                 model: root.directions
                 onActivated: {
                     root.directionIndex = currentIndex
@@ -404,95 +985,17 @@ Item {
             }
         }
 
-        // --------------------------------------------------- media path
+        // ---------------------------------------------------- matte extras
         RowLayout {
             width: parent.width
             spacing: Theme.space3
-            visible: (root.currentKind() === "stinger" || root.currentKind() === "matte")
-                     && !(root.allowDefault && useDefaultCheck.checked)
+            visible: root.showDetails && root.currentKind() === "matte"
 
-            Text {
-                Layout.preferredWidth: 120
-                text: qsTr("Video")
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
-            }
-
-            FerrousField {
-                id: mediaField
-                Layout.fillWidth: true
-                text: root.mediaPath
-                placeholderText: qsTr("Path to a WebM with alpha (or any video)")
-                onEditingFinished: {
-                    root.mediaPath = text
-                    root.commit()
-                }
-            }
-
-            FerrousButton {
-                text: qsTr("Browse…")
-                compact: true
-                onClicked: mediaDialog.open()
-            }
-        }
-
-        // --------------------------------------------- stinger cut point
-        RowLayout {
-            width: parent.width
-            spacing: Theme.space3
-            visible: root.currentKind() === "stinger"
-                     && !(root.allowDefault && useDefaultCheck.checked)
-
-            Text {
-                Layout.preferredWidth: 120
-                text: qsTr("Cut at")
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
-            }
-
-            SettingsDragSpin {
-                id: cutSpin
-                Layout.preferredWidth: 160
-                from: 0
-                to: 5000
-                step: 10
-                unit: "ms"
-                onCommitted: function (v) {
-                    root.cutPointMs = v
-                    root.commit()
-                }
-            }
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("The moment the stinger video hides the switch.")
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
-                elide: Text.ElideRight
-            }
-        }
-
-        // ------------------------------------------------- matte extras
-        RowLayout {
-            width: parent.width
-            spacing: Theme.space3
-            visible: root.currentKind() === "matte"
-                     && !(root.allowDefault && useDefaultCheck.checked)
-
-            Text {
-                Layout.preferredWidth: 120
-                text: qsTr("Layout")
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
-            }
+            FieldLabel { text: qsTr("Layout") }
 
             FerrousCombo {
                 id: matteCombo
-                Layout.preferredWidth: 180
+                Layout.preferredWidth: 160
                 model: root.matteLayouts
                 onActivated: {
                     root.matteLayoutIndex = currentIndex
@@ -510,46 +1013,40 @@ Item {
             }
         }
 
-        // --------------------------------------------------- luma extras
+        // ----------------------------------------------------- luma extras
         RowLayout {
             width: parent.width
             spacing: Theme.space3
-            visible: root.currentKind() === "luma"
-                     && !(root.allowDefault && useDefaultCheck.checked)
+            visible: root.showDetails && root.currentKind() === "luma"
 
-            Text {
-                Layout.preferredWidth: 120
-                text: qsTr("Wipe")
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
-            }
+            FieldLabel { text: qsTr("Wipe") }
 
             FerrousCombo {
                 id: wipeCombo
-                Layout.preferredWidth: 200
+                Layout.fillWidth: true
                 model: root.wipes
                 onActivated: {
                     root.wipeIndex = currentIndex
                     root.commit()
                 }
             }
+        }
 
-            Text {
-                Layout.preferredWidth: 64
-                text: qsTr("Softness")
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
-            }
+        RowLayout {
+            width: parent.width
+            spacing: Theme.space3
+            visible: root.showDetails && root.currentKind() === "luma"
+
+            FieldLabel { text: qsTr("Softness") }
 
             SettingsDragSpin {
                 id: softnessSpin
-                Layout.preferredWidth: 120
+                Layout.preferredWidth: 110
                 from: 0
                 to: 1
                 step: 0.01
                 decimals: 2
+                accessibleName: qsTr("Wipe softness")
                 onCommitted: function (v) {
                     root.softness = v
                     root.commit()
@@ -564,21 +1061,16 @@ Item {
                     root.commit()
                 }
             }
+
+            Item { Layout.fillWidth: true }
         }
 
         RowLayout {
             width: parent.width
             spacing: Theme.space3
-            visible: root.currentKind() === "luma"
-                     && !(root.allowDefault && useDefaultCheck.checked)
+            visible: root.showDetails && root.currentKind() === "luma"
 
-            Text {
-                Layout.preferredWidth: 120
-                text: qsTr("Map image")
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
-            }
+            FieldLabel { text: qsTr("Map image") }
 
             FerrousField {
                 id: lumaImageField
@@ -597,6 +1089,65 @@ Item {
             }
         }
 
+        // -------------------------------------------------------- preview
+        // A sentence, not a play button: no ABI plays a transition on demand.
+        Rectangle {
+            width: parent.width
+            height: previewColumn.implicitHeight + Theme.space3 * 2
+            radius: Theme.radiusSm
+            color: Theme.surface
+            border.width: Theme.borderWidth
+            border.color: Theme.lineSoft
+            visible: root.showDetails
+
+            Column {
+                id: previewColumn
+                x: Theme.space3
+                y: Theme.space3
+                width: parent.width - Theme.space3 * 2
+                spacing: Theme.space2
+
+                RowLayout {
+                    width: parent.width
+                    spacing: Theme.space2
+
+                    SectionLabel { text: qsTr("Preview") }
+
+                    Chip {
+                        label: qsTr("next switch")
+                        tint: Theme.accent
+                    }
+
+                    Item { Layout.fillWidth: true }
+                }
+
+                Text {
+                    width: parent.width
+                    text: root.previewText()
+                    color: Theme.text
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMeta
+                    lineHeight: 15
+                    lineHeightMode: Text.FixedHeight
+                    wrapMode: Text.WordWrap
+                }
+
+                Text {
+                    width: parent.width
+                    textFormat: Text.StyledText
+                    text: qsTr("Nothing plays on demand: the ABI has no transition preview call, so "
+                               + "this is a statement of the saved value, not a button that "
+                               + "pretends.")
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMicro
+                    lineHeight: 13
+                    lineHeightMode: Text.FixedHeight
+                    wrapMode: Text.WordWrap
+                }
+            }
+        }
+
         Text {
             width: parent.width
             visible: text !== ""
@@ -607,6 +1158,146 @@ Item {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
+        }
+    }
+
+    // --------------------------------------------------------------- helpers
+    // Wraps a fragment in the mono face without a second Text (the notes are
+    // one sentence, not a table).
+    function monospace(fragment) {
+        return "<font family=\"" + Theme.monoFont + "\">" + fragment + "</font>"
+    }
+
+    // ------------------------------------------------------------ components
+    component FieldLabel: Text {
+        Layout.preferredWidth: 120        // label column, as in the form rows it sits in
+        color: Theme.muted
+        font.family: Theme.uiFont
+        font.pixelSize: Theme.fontBody
+        elide: Text.ElideRight
+        verticalAlignment: Text.AlignVCenter
+    }
+
+    component SectionLabel: Text {
+        color: Theme.faint
+        font.family: Theme.monoFont
+        font.pixelSize: Theme.fontMicro
+        font.letterSpacing: 1
+    }
+
+    // A 16 px pill. States of the app, never a control: it has no hover and no
+    // press, because it is not clickable.
+    component Chip: Rectangle {
+        property string label: ""
+        property color tint: Theme.faint
+
+        implicitWidth: chipText.implicitWidth + Theme.space3 * 2
+        implicitHeight: 16
+        radius: Theme.pill(implicitHeight)
+        color: Qt.rgba(tint.r, tint.g, tint.b, 0.12)
+        border.width: Theme.borderWidth
+        border.color: Qt.rgba(tint.r, tint.g, tint.b, 0.40)
+
+        Text {
+            id: chipText
+            anchors.centerIn: parent
+            text: parent.label
+            color: parent.tint
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMicro
+            font.letterSpacing: 0.4
+        }
+    }
+
+    // One kind card. `current` is the saved/pending kind, not a hover state.
+    component KindCard: Button {
+        id: card
+
+        property int kindIndex: -1
+        property string label: ""
+        property string hint: ""
+        property string glyph: ""
+        property bool current: false
+
+        signal activated()
+
+        padding: 0
+        leftPadding: Theme.space3
+        rightPadding: Theme.space3
+        topPadding: 0
+        bottomPadding: 0
+        hoverEnabled: true
+        focusPolicy: Qt.StrongFocus
+        Accessible.role: Accessible.RadioButton
+        Accessible.name: card.label
+        Accessible.description: card.hint
+        Accessible.checked: card.current
+
+        onClicked: card.activated()
+
+        HoverHandler { id: cardHover }
+
+        contentItem: Item {
+            Column {
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width
+                spacing: Theme.space1
+
+                Row {
+                    width: parent.width
+                    spacing: Theme.space2
+
+                    Text {
+                        text: card.glyph
+                        color: card.current ? Theme.accent : Theme.muted
+                        font.family: Theme.iconFont
+                        font.pixelSize: Theme.iconSm
+                    }
+
+                    Text {
+                        width: parent.width - Theme.iconSm - Theme.space2
+                        text: card.label
+                        color: Theme.text
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontTable
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+                }
+
+                Text {
+                    width: parent.width
+                    text: card.hint
+                    color: card.current ? Theme.muted : Theme.faint
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMicro
+                    elide: Text.ElideRight
+                }
+            }
+        }
+
+        background: Rectangle {
+            radius: Theme.radiusControl
+            color: card.current ? Theme.accentSoft
+                                : cardHover.hovered ? Theme.hover : Theme.surface
+            border.width: Theme.borderWidth
+            border.color: card.current ? Theme.accent
+                                       : cardHover.hovered ? Theme.hoverBorder
+                                                           : Theme.border
+
+            // 2 px keyboard ring outside the card, so nothing moves.
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: -Theme.space1
+                radius: parent.radius + Theme.space1
+                color: "transparent"
+                border.width: Theme.focusWidth
+                border.color: Theme.text
+                visible: card.visualFocus
+            }
+
+            Behavior on color { ColorAnimation { duration: Theme.animMs } }
+            Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
         }
     }
 

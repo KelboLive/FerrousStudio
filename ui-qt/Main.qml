@@ -516,6 +516,8 @@ ApplicationWindow {
                || preflightDialog.visible
                || diagnosticsDialog.visible
                || firstRunDialog.visible
+               || sourcePropertiesDialog.visible
+               || filtersDialog.visible
     }
 
     // The VST3 editor is a native child HWND over `vst3Panel.editorItem`, so it
@@ -537,6 +539,8 @@ ApplicationWindow {
                || preflightDialog.visible
                || diagnosticsDialog.visible
                || firstRunDialog.visible
+               || sourcePropertiesDialog.visible
+               || filtersDialog.visible
     }
 
     // GPU budget: the engine composes and publishes a preview only while a window shows it. KDDW
@@ -553,7 +557,8 @@ ApplicationWindow {
         // hidden, while the guest panel inside it reports false for both a closed dock and a
         // non-current tab (the same signal Stats/Mixer sample on). Binding the dock is why the ring
         // stayed requested with the pane closed and the GPU sat at ~80 %.
-        value: previewPanel.visible && root.visible && root.visibility !== Window.Minimized
+        value: previewPanel.visible && !previewPanel.verticalCanvas
+               && root.visible && root.visibility !== Window.Minimized
     }
 
     // Vertical dock: same demand signal as the Preview pane, for the same reason. The vertical
@@ -634,15 +639,21 @@ ApplicationWindow {
                                Qt.size(250, 300));
         dockArea.addDockWidget(controlsDw, KDDW.KDDockWidgets.Location_OnRight, previewDw,
                                Qt.size(340, 0));
-        dockArea.addDockWidget(propertiesDw, KDDW.KDDockWidgets.Location_OnBottom, controlsDw,
-                               Qt.size(340, 300));
-        // VST3 lives as a second tab in the Properties group (the egui
-        // Properties panel has no VST3 surface). Keep Properties current.
-        propertiesDw.addDockWidgetAsTab(vst3Dw);
-        // Filters is the third tab: the schema-generated chain editor for the
-        // selected source. It is opened from Properties' "Filters…" or View.
-        propertiesDw.addDockWidgetAsTab(filtersDw);
-        propertiesDw.setAsCurrentTab();
+        // Properties and Filters are dialogs, not docks (UI-REFRESH §12.2): each
+        // edits one selected source, so a permanent column was a cost for a
+        // sometimes action. The column they held goes to the preview. Both docks
+        // stay registered as closed tabs in the Controls group so View → Filters
+        // dock, saved layouts and the --verify cases keep a real place to
+        // reopen them; the dialogs are the user path (openSourceProperties /
+        // openSourceFilters).
+        controlsDw.addDockWidgetAsTab(propertiesDw);
+        propertiesDw.close();
+        controlsDw.addDockWidgetAsTab(filtersDw);
+        filtersDw.close();
+        // VST3 was the Properties group's second tab. With Properties closed it
+        // joins the same closed-tab row and opens from View → VST3 plugin dock.
+        controlsDw.addDockWidgetAsTab(vst3Dw);
+        vst3Dw.close();
         // Browser lives as a closed tab in the Controls group: out of the
         // default layout, but reopening from View restores it in place.
         controlsDw.addDockWidgetAsTab(browserDw);
@@ -679,10 +690,62 @@ ApplicationWindow {
         verticalDw.close();
     }
 
+    // ------------------------------------------------- Properties / Filters dialogs
+    // Properties and Filters are dialogs, not docks (UI-REFRESH §12.2). Each edits
+    // one selected source, so a permanent column was a cost for a sometimes action;
+    // the freed column belongs to the preview. Every engine read and write still
+    // goes through the panels/bridges the docks use, so there is one source of
+    // truth per feature.
+    //
+    // `sourceId` defaults to the current selection. `createKind` (optional) opens
+    // the Properties dialog in SourceEditor's Add Source mode: the Add Source menu
+    // stages a pick-first kind here instead of in the (now closed) Properties dock.
+    function openSourceProperties(sourceId, createKind) {
+        const id = Number(sourceId)
+        if (id > 0)
+            root.selectedSourceId = id
+        // Open first: SourceEditor.beginCreate can raise its own SourcePicker, and
+        // a picker opened before the dialog would end up underneath it.
+        sourcePropertiesDialog.open()
+        if (createKind !== undefined && createKind !== null && String(createKind) !== "") {
+            // A previous draft never leaks into the next Add Source.
+            propsEditor.createKind = ""
+            propsEditor.beginCreate(String(createKind))
+        }
+        return true
+    }
+
+    // FiltersDialog gets FiltersBridge::rows/kindGroups verbatim; every edit is an
+    // intent back into the bridge (whose local chain is already staged). The dialog
+    // shows one chain, so the media stays the bridge's current choice.
+    function openSourceFilters(sourceId) {
+        const id = Number(sourceId)
+        if (!(id > 0))
+            return false
+        root.selectedSourceId = id
+        if (Number(filtersBridge.sourceId) !== id)
+            filtersBridge.setSourceId(id)
+        filtersDialog.open()
+        return true
+    }
+
+    // The dialog's Reset has no bridge verb: reset each staged param to its schema
+    // default through setParam, the same call a manual edit uses.
+    function resetFilterParams(index) {
+        const list = filtersBridge.rows
+        if (index < 0 || index >= list.length)
+            return
+        const params = list[index].params
+        if (params === undefined || params === null)
+            return
+        for (let i = 0; i < params.length; ++i)
+            filtersBridge.setParam(index, String(params[i].id), params[i].default)
+    }
+
     // KDDW's nested bottom split can collapse the left/right column to the
     // guest's minimum width. Measure after the first layout and nudge the
-    // centre preview so the default 250 px Scenes/Sources and 340 px
-    // Controls/Properties columns match the manifest.
+    // centre preview so the default 250 px Scenes/Sources and 340 px Controls
+    // columns match the manifest.
     function fitDefaultColumns() {
         const left = dockLayout.panelWidth("scenes")
         if (left > 0 && left < 250)
@@ -1646,11 +1709,14 @@ ApplicationWindow {
                     }
                     selectedSourceId: root.selectedSourceId
                     onSourceSelected: function (sourceId) { root.selectedSourceId = sourceId }
+                    onSourcePropertiesRequested: function (sourceId) {
+                        root.openSourceProperties(sourceId)
+                    }
+                    onSourceFiltersRequested: function (sourceId) {
+                        root.openSourceFilters(sourceId)
+                    }
                     onCreateSourceRequested: function (kind) {
-                        if (!propertiesDw.isOpen)
-                            propertiesDw.open()
-                        dockLayout.activatePanel("properties")
-                        propertiesPanel.beginCreate(kind)
+                        root.openSourceProperties(root.selectedSourceId, kind)
                     }
                 }
             }
@@ -1712,9 +1778,7 @@ ApplicationWindow {
                             sourcesPanel.selectId(engineBridge.sources[engineBridge.sources.length - 1].id)
                     }
                     onFiltersRequested: {
-                        if (!filtersDw.isOpen)
-                            filtersDw.open()
-                        dockLayout.activatePanel("filters")
+                        root.openSourceFilters(root.selectedSourceId)
                     }
                 }
             }
@@ -2008,8 +2072,12 @@ ApplicationWindow {
         interval: typeof screenshotDelayMs !== "undefined" ? screenshotDelayMs : 4000
         repeat: false
         onTriggered: {
-            if (typeof screenshotPath !== "undefined" && screenshotPath !== "")
-                dockLayout.captureRoot(screenshotPath)
+            if (typeof screenshotPath !== "undefined" && screenshotPath !== "") {
+                if (typeof floatPanelName !== "undefined" && floatPanelName !== "")
+                    dockLayout.captureFloating(screenshotPath)
+                else
+                    dockLayout.captureRoot(screenshotPath)
+            }
         }
     }
     // by closing the preview mid-stream (a lease in flight) can be measured.
@@ -2039,6 +2107,10 @@ ApplicationWindow {
                     dockLayout.resetToDefault()
             }
             root.layoutReady = true
+            if (typeof floatPanelName !== "undefined" && floatPanelName !== "") {
+                if (!dockLayout.floatPanel(floatPanelName, floatPanelW, floatPanelH))
+                    console.warn("[float-panel] failed:", dockLayout.lastError)
+            }
             if (typeof screenshotPath !== "undefined" && screenshotPath !== "")
                 screenshotTimer.start()
             if (showPanelName !== "") {
@@ -8984,6 +9056,73 @@ ApplicationWindow {
     // View → Settings… → "Migrate from the classic app…" re-runs it.
     FirstRunDialog {
         id: firstRunDialog
+    }
+
+    // Properties — the dialog that replaced the Properties dock. The body is the
+    // same generated SourceEditor (staged until OK), so nothing the dock could do
+    // is lost. `sourceId` is gated on visibility so a closed dialog never polls the
+    // engine; create mode uses -1 so a picked device is staged for the new source
+    // instead of rewriting the current selection.
+    SourcePropertiesDialog {
+        id: sourcePropertiesDialog
+        title: propsEditor && propsEditor.createMode ? qsTr("Add source") : qsTr("Properties")
+        subtitle: root.selectedSourceId > 0
+                  ? qsTr("id %1").arg(Number(root.selectedSourceId)) : ""
+        sourceName: propertiesPanel.sourceData.valid ? String(propertiesPanel.sourceData.name) : ""
+        kindLabel: propertiesPanel.sourceData.valid ? String(propertiesPanel.sourceData.kindLabel) : ""
+        footerNote: propsEditor && propsEditor.createMode
+                    ? (propsEditor.canCreate()
+                       ? qsTr("Create adds the source · Return")
+                       : qsTr("Pick the device to create · Cancel discards"))
+                    : qsTr("Changes stage until OK · Cancel leaves the source as it was")
+        editor: propsEditor
+        onClosed: propsEditor.createKind = ""
+        onApplyRequested: {
+            if (root.selectedSourceId > 0)
+                sourcesPanel.selectId(root.selectedSourceId)
+        }
+
+        SourceEditor {
+            id: propsEditor
+            anchors.fill: parent
+            sourceId: propsEditor.createMode || !sourcePropertiesDialog.visible
+                      ? -1 : root.selectedSourceId
+            onCreated: {
+                const list = engineBridge.sources
+                if (list.length > 0)
+                    sourcesPanel.selectId(list[list.length - 1].id)
+            }
+        }
+    }
+
+    // Filters — the dialog that replaced the Filters dock. Rows, kind groups and
+    // state come from FiltersBridge verbatim; every edit is an intent back into it.
+    FiltersDialog {
+        id: filtersDialog
+        sourceName: filtersBridge.sourceName
+        rows: filtersBridge.rows
+        kindGroups: filtersBridge.kindGroups
+        maxChain: filtersBridge.maxChain
+        dirty: filtersBridge.dirty
+        valid: filtersBridge.valid
+        statusText: filtersBridge.lastError !== "" ? filtersBridge.lastError
+                                                  : filtersBridge.status
+        statusWarn: filtersBridge.lastError !== "" || !filtersBridge.valid
+        onAddRequested: function (kindId) { filtersBridge.add(kindId) }
+        onRemoveRequested: function (index) { filtersBridge.remove(index) }
+        onMoveRequested: function (from, to) { filtersBridge.move(from, to) }
+        onEnabledRequested: function (index, enabled) {
+            filtersBridge.setEnabled(index, enabled)
+        }
+        onParamEdited: function (index, paramId, value) {
+            filtersBridge.setParam(index, paramId, value)
+        }
+        onResetRequested: function (index) { root.resetFilterParams(index) }
+        onAdvancedRequested: function (index, open) {
+            filtersBridge.setAdvanced(index, open)
+        }
+        onApplyRequested: filtersBridge.apply()
+        onCloseRequested: filtersBridge.revert()
     }
 
     Connections {

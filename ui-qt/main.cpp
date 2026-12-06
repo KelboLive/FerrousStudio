@@ -404,6 +404,22 @@ int main(int argc, char *argv[])
     const int screenshotAfterIndex = arguments.indexOf(QStringLiteral("--screenshot-after"));
     if (screenshotAfterIndex >= 0 && screenshotAfterIndex + 1 < arguments.size())
         screenshotDelayMs = arguments.at(screenshotAfterIndex + 1).toInt();
+    // Evidence flag: float one panel at a known size, so a layout can be inspected at the width the
+    // mockup uses instead of only in its 340 px dock. `--float-panel-size 640x800`.
+    QString floatPanelName;
+    const int floatPanelIndex = arguments.indexOf(QStringLiteral("--float-panel"));
+    if (floatPanelIndex >= 0 && floatPanelIndex + 1 < arguments.size())
+        floatPanelName = arguments.at(floatPanelIndex + 1);
+    int floatPanelW = 640;
+    int floatPanelH = 800;
+    const int floatSizeIndex = arguments.indexOf(QStringLiteral("--float-panel-size"));
+    if (floatSizeIndex >= 0 && floatSizeIndex + 1 < arguments.size()) {
+        const QStringList parts = arguments.at(floatSizeIndex + 1).split(QLatin1Char('x'));
+        if (parts.size() == 2) {
+            floatPanelW = parts.at(0).toInt();
+            floatPanelH = parts.at(1).toInt();
+        }
+    }
 
     // Evidence/test override for the TikTok settings document. Given, the
     // bridge also uses an in-memory token store, so a packaged smoke test never
@@ -793,6 +809,9 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("showPanelName"), showPanelName);
     qml.rootContext()->setContextProperty(QStringLiteral("screenshotPath"), screenshotPath);
     qml.rootContext()->setContextProperty(QStringLiteral("screenshotDelayMs"), screenshotDelayMs);
+    qml.rootContext()->setContextProperty(QStringLiteral("floatPanelName"), floatPanelName);
+    qml.rootContext()->setContextProperty(QStringLiteral("floatPanelW"), floatPanelW);
+    qml.rootContext()->setContextProperty(QStringLiteral("floatPanelH"), floatPanelH);
     // Accessibility pass: Windows' animation switch, read once and consumed by
     // Theme.reduceMotion (a 0 ms transition still applies its final value).
     const bool animationsEnabled = osAnimationsEnabled();

@@ -14,6 +14,13 @@ import FerrousShell
 //
 // The window is deliberately 900x600: a real Soundboard float is 640 px wide,
 // and the extra height leaves the inline PadEditor fully visible.
+//
+// The verify run seeds all three pad states at once (green playing, amber
+// held, grey idle) so 01-grid.png is the three-state evidence, not just an idle
+// grid; the interactive demo leaves the board in the green state plus the open
+// editor. Each state change gets its own tick before the capture: grabToImage
+// renders after the tick returns, so a capture in the same tick as a change
+// would photograph the previous frame.
 ApplicationWindow {
     id: root
 
@@ -46,6 +53,9 @@ ApplicationWindow {
         return (i >= 0 && i + 1 < args.length) ? args[i + 1] : "";
     }
 
+    // Interactive demo: Air Horn sounding (green) and the Applause editor open.
+    // The amber state needs a real gate, so the verify run presses one at step 0
+    // instead of leaving a pad stuck "held" in the interactive preview.
     function initDemo() {
         board.setPadPlaying("pad-1", true);
         board.openEditor("pad-2");
@@ -66,29 +76,49 @@ ApplicationWindow {
         root.verifyStep = 0;
         root.lastEvent = "Verifying → " + root.verifyDir;
         board.stopAll();
+        board.releasePad("pad-7");
         board.closeEditor();
         board.editMode = false;
         verifyTimer.start();
     }
 
+    // One step to change state, the next to capture it: grabToImage renders after
+    // the tick returns, so mutating again in the same step (and an animated
+    // border) would photograph the wrong frame.
     function verifyTick() {
         switch (root.verifyStep) {
         case 0:
-            root.capture("01-grid.png");
+            // Three states in one frame: Air Horn sounding (green, through the
+            // documented setPadPlaying path), Victory gated down (amber), the
+            // rest idle (grey).
+            board.setPadPlaying("pad-1", true);
+            board.pressPad("pad-7");
             root.verifyStep = 1;
             break;
         case 1:
-            board.pressPad("pad-1");
-            root.capture("02-pressed-pad.png");
+            root.capture("01-grid.png");
             root.verifyStep = 2;
             break;
         case 2:
-            board.releasePad("pad-1");
-            board.openEditor("pad-2");
-            root.capture("03-editor-open.png");
+            board.setPadPlaying("pad-1", false);
+            board.releasePad("pad-7");
+            board.pressPad("pad-1");
             root.verifyStep = 3;
             break;
         case 3:
+            root.capture("02-pressed-pad.png");
+            root.verifyStep = 4;
+            break;
+        case 4:
+            board.releasePad("pad-1");
+            board.openEditor("pad-2");
+            root.verifyStep = 5;
+            break;
+        case 5:
+            root.capture("03-editor-open.png");
+            root.verifyStep = 6;
+            break;
+        case 6:
             board.applyPatch({
                 padId: "pad-2",
                 label: "Applause (Big)",
@@ -101,19 +131,22 @@ ApplicationWindow {
                 volume: 1.25
             });
             root.editorWasOpen = board.editorOpen;
-            root.verifyStep = 4;
+            root.verifyStep = 7;
             break;
-        case 4:
+        case 7:
             root.capture("04-editor-applied.png");
-            root.verifyStep = 5;
+            root.verifyStep = 8;
             break;
-        case 5:
+        case 8:
             board.stopAll();
             root.stopAllClean = board.playingCount === 0;
-            root.capture("05-stopped.png");
-            root.verifyStep = 6;
+            root.verifyStep = 9;
             break;
-        case 6:
+        case 9:
+            root.capture("05-stopped.png");
+            root.verifyStep = 10;
+            break;
+        case 10:
             verifyTimer.stop();
             root.finishVerification();
             break;
@@ -190,18 +223,18 @@ ApplicationWindow {
         ColumnLayout {
             id: mainLayout
             anchors.fill: parent
-            anchors.margins: 18
+            anchors.margins: Theme.space5
             spacing: Theme.space3
 
             RowLayout {
                 Layout.fillWidth: true
-                height: 24
+                Layout.preferredHeight: Theme.controlSm
                 spacing: Theme.space3
 
                 Rectangle {
-                    width: 7
-                    height: 7
-                    radius: 3.5
+                    implicitWidth: 6
+                    implicitHeight: 6
+                    radius: 3
                     color: Theme.accent
                     Layout.alignment: Qt.AlignVCenter
                 }
@@ -269,6 +302,7 @@ ApplicationWindow {
 
                     RowLayout {
                         Layout.fillWidth: true
+                        spacing: Theme.space2
 
                         Text {
                             text: "SOUNDBOARD DOCK · 640 FLOAT WIDTH (DEFAULT FLOAT 640×380)"
@@ -276,9 +310,7 @@ ApplicationWindow {
                             font.family: Theme.uiFont
                             font.pixelSize: Theme.fontMicro
                             font.letterSpacing: 0.8
-                        }
-
-                        Item {
+                            elide: Text.ElideRight
                             Layout.fillWidth: true
                         }
 
@@ -313,13 +345,92 @@ ApplicationWindow {
                     Layout.fillHeight: true
                     radius: Theme.radius
                     color: Theme.panelFill
-                    border.width: 1
+                    border.width: Theme.borderWidth
                     border.color: Theme.lineSoft
 
                     ColumnLayout {
                         anchors.fill: parent
-                        anchors.margins: 12
+                        anchors.margins: Theme.space4
                         spacing: Theme.space3
+
+                        Text {
+                            text: "PAD STATES"
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMicro
+                            font.bold: true
+                            font.letterSpacing: 1.1
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.space2
+
+                            Rectangle {
+                                implicitWidth: 6
+                                implicitHeight: 6
+                                radius: 3
+                                color: Theme.ok
+                                Layout.alignment: Qt.AlignVCenter
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "playing — ring, lit waveform, activity line"
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMeta
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.space2
+
+                            Rectangle {
+                                implicitWidth: 6
+                                implicitHeight: 6
+                                radius: 3
+                                color: Theme.warn
+                                Layout.alignment: Qt.AlignVCenter
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "held — amber ring while a momentary pad is down"
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMeta
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.space2
+
+                            Rectangle {
+                                implicitWidth: 6
+                                implicitHeight: 6
+                                radius: 3
+                                color: Theme.faint
+                                opacity: 0.6
+                                Layout.alignment: Qt.AlignVCenter
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "idle — hairline ring, faint waveform"
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMeta
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 1
+                            color: Theme.lineSoft
+                        }
 
                         Text {
                             text: "DEMO CONTROLS"
@@ -335,7 +446,7 @@ ApplicationWindow {
                             text: "Exercise the same public pad API the audio bridge will call."
                             color: Theme.muted
                             font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
+                            font.pixelSize: Theme.fontMeta
                             wrapMode: Text.WordWrap
                         }
 
@@ -344,8 +455,8 @@ ApplicationWindow {
                             text: "Press momentary pad"
                             compact: true
                             onClicked: {
-                                board.pressPad("pad-1");
-                                root.lastEvent = "Air Horn held (momentary)";
+                                board.pressPad("pad-7");
+                                root.lastEvent = "Victory held (momentary)";
                                 demoRelease.restart();
                             }
                         }
@@ -387,7 +498,7 @@ ApplicationWindow {
 
                         FerrousButton {
                             Layout.fillWidth: true
-                            text: "■ Stop all"
+                            text: "Stop all"
                             compact: true
                             enabled: board.playingCount > 0
                             onClicked: {
@@ -410,7 +521,7 @@ ApplicationWindow {
 
                         Rectangle {
                             Layout.fillWidth: true
-                            height: 1
+                            Layout.preferredHeight: 1
                             color: Theme.lineSoft
                         }
 
@@ -454,7 +565,7 @@ ApplicationWindow {
 
                         Rectangle {
                             Layout.fillWidth: true
-                            height: 1
+                            Layout.preferredHeight: 1
                             color: Theme.lineSoft
                         }
 
@@ -500,7 +611,7 @@ ApplicationWindow {
         id: demoRelease
         interval: 750
         repeat: false
-        onTriggered: board.releasePad("pad-1")
+        onTriggered: board.releasePad("pad-7")
     }
 
     Timer {

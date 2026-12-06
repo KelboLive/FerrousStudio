@@ -3,19 +3,30 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Shapes
 
-// One row in the Sources list: visibility toggle, kind badge, name, lock and a
-// drag grip. The eye calls ferrous_source_set_visible; the grip reorders with
-// ferrous_source_move. Clicking selects the source for the Properties panel.
+// One row in the Sources list, on the dock's single column grid
+// (docs/mockups/ui-studio-v4.html and ui-vertical-studio.html):
 //
-// Scene groups: the row indents by `depth` (one space5 step per level) and a group draws a
-// chevron that collapses it; a member that is only invisible because an ancestor is hidden is
-// dimmed rather than shown as individually hidden. The same row serves every depth: it is not
-// forked per level.
+//   indent 12 | glyph / group chevron 12 | name (fill, elided)
+//   | meta 46 tabular, right | lock slot 12 | eye 12
 //
-// The eye is a 16 px Segoe MDL2 glyph in muted/faint, never the accent: in
-// Broadcast six saturated red eyes drowned the tally light (§3.9). The kind
-// badge only prints when it differs from the name, so "Test Pattern  Test
-// Pattern" cannot happen again.
+// 30 px rows with no gap between them, one 12 px step of indent per group level
+// (the row, not the panel, owns the leading inset). The eye calls
+// ferrous_source_set_visible, the lock calls ferrous_source_set_locked, and a
+// drag on the row body reorders it with ferrous_source_move; a locked row does
+// not reorder but stays selectable, so it can be unlocked, and its filters and
+// Properties still open. Clicking selects, double-click renames, Ctrl+click
+// builds the multi-selection Group selected acts on, right-click asks the panel
+// for the row menu.
+//
+// The eye is the MDL2 eye in muted/faint, never the accent: in Broadcast six
+// saturated red eyes drowned the tally light (docs/UI-REFRESH.md §3.9), and the
+// icon sheet says icons never carry a colour of their own (ui-chrome.html §05).
+// The lock is the sheet's stroked key, not an MDL2 character, and it shares the
+// 24 viewBox / 1.7 stroke / round caps of every other glyph in that set.
+//
+// A row that is hidden - itself, or through a group - fades as a block, the
+// mockup's `.row.dim > *`; the selection fill behind it keeps its strength so
+// the selected row can still be found.
 Item {
     id: row
 
@@ -30,8 +41,9 @@ Item {
     property int rowIndex: 0
     property int rowCount: 0
     property real dragOffset: 0
-    property int rowHeight: 30
-    // Row state chip: "" (nothing), "TEST" for a synthetic kind, "opening", or the engine error.
+    property int rowHeight: Theme.rowDock
+    // Row state fact: "" (nothing), "TEST" for a synthetic kind, "opening", or the engine error.
+    // The row paints it in the 46 px meta column (see metaText/metaColor).
     property string stateText: ""
     property string stateTone: ""
     property string stateDetail: ""
@@ -47,11 +59,73 @@ Item {
     property string dropHint: ""
     // Part of a multi-selection (Ctrl+click) without being the current row.
     property bool multiSelected: false
-    readonly property real indent: row.depth * Theme.space5
-    // Width of everything left of the label; the click area starts after it.
-    readonly property real leadWidth: Theme.space4 + row.indent + Theme.iconMd + Theme.space2
-                                       + Theme.iconMd + Theme.space2 + Theme.iconSm + Theme.space2
+
+    // --------------------------------------------------------------- the grid
+    // One 12 px step per group level (docs/mockups/*: `.row.child` indents once).
+    readonly property real indent: row.depth * Theme.space4
+    // Width of everything left of the name: the row's leading inset, the indent and the glyph.
+    readonly property real leadWidth: Theme.space4 + row.indent + Theme.iconSm + Theme.space3
+    // Width of the lock slot and the eye, with their gaps; the click target stops before the lock.
+    readonly property real tailWidth: Theme.iconSm + Theme.space3 + Theme.iconSm + Theme.space3
+    // Where the row body (name + meta) starts. A group's leading slot is the chevron and is its
+    // own target; a member's is a decorative glyph, so a click on it selects the row.
+    readonly property real bodyInset: row.isGroup ? row.leadWidth : (Theme.space4 + row.indent)
+    // The fixed meta column: 46 px, the mockup's tabular column.
+    readonly property int metaWidth: 46
     readonly property bool dimmed: row.sourceVisible && !row.effectiveVisible
+    readonly property bool faded: !row.sourceVisible || row.dimmed
+
+    // Kind mark for the leading slot (MDL2, the shell's one icon face). Capture kinds share the
+    // monitor, a camera the camera, audio the microphone, a browser the globe, Ferrous Link the
+    // link; anything else gets the generic source glyph the panel's empty state also uses. The
+    // full kind label stays in the accessible name and in the meta column.
+    function kindGlyphFor(kind) {
+        const text = String(kind).toLowerCase()
+        if (text.indexOf("video") >= 0 || text.indexOf("camera") >= 0)
+            return "\uE722"                 // MDL2: Camera
+        if (text.indexOf("audio") >= 0 || text.indexOf("microphone") >= 0)
+            return "\uE720"                 // MDL2: Microphone
+        if (text.indexOf("browser") >= 0)
+            return "\uE774"                 // MDL2: Globe
+        if (text.indexOf("link") >= 0)
+            return "\uE71B"                 // MDL2: Link
+        if (text.indexOf("display") >= 0 || text.indexOf("window") >= 0
+                || text.indexOf("game") >= 0 || text.indexOf("scene") >= 0
+                || text.indexOf("clone") >= 0 || text.indexOf("capture") >= 0)
+            return "\uE7F4"                 // MDL2: TVMonitor
+        return "\uE8B7"                     // the generic source glyph
+    }
+    readonly property string kindGlyph: row.kindGlyphFor(row.kindLabel)
+    // The 46 px column holds one short fact, so a kind is its first word
+    // ("Display Capture" -> "Display", "Video Capture Device" -> "Video").
+    readonly property string kindShort: {
+        const text = String(row.kindLabel)
+        return text === "" ? "" : text.split(" ")[0]
+    }
+
+    // The meta column: the engine's own state wins, then the row's own visibility (the mockup's
+    // "hidden"), then a group's member count (the mockup's "3"), then the kind. There is no
+    // resolution or level in the bridge, so this never invents one.
+    readonly property string metaText: {
+        if (row.stateText !== "")
+            return row.stateText
+        if (!row.sourceVisible)
+            return qsTr("hidden")
+        if (row.isGroup)
+            return row.childCount > 0 ? String(row.childCount) : qsTr("group")
+        return row.kindShort
+    }
+    // The state tone paints the meta (the same rule the old chip used); a plain fact stays faint
+    // at rest and lifts to muted on the lighter selected/hover fill.
+    readonly property color metaColor: {
+        if (row.stateText === "")
+            return (row.selected || hover.hovered) ? Theme.muted : Theme.faint
+        if (row.stateTone === "synthetic")
+            return Theme.accent
+        if (row.stateTone === "error")
+            return Theme.warn
+        return Theme.muted
+    }
 
     implicitHeight: Theme.rowDock
     z: dragOffset !== 0 ? 100 : 0
@@ -120,14 +194,22 @@ Item {
     }
 
     RowLayout {
+        id: content
         anchors.fill: parent
-        anchors.leftMargin: Theme.space4 + row.indent
+        anchors.leftMargin: row.leadWidth
         anchors.rightMargin: Theme.space3
-        spacing: Theme.space2
+        spacing: Theme.space3
+        // The mockup's `.row.dim > *`: one fade for the whole content block, not a colour per
+        // part. Background, focus ring and insertion line are outside this item, so a faded row
+        // still shows its selection and its drop target.
+        opacity: row.faded ? Theme.disabledOpacity : 1
 
-        // Group chevron (an empty slot of the same width on every other row, so names align).
+        // Leading slot: the group chevron (its own click target) or the kind glyph.
         Item {
-            Layout.preferredWidth: Theme.iconMd
+            id: glyphSlot
+            Layout.preferredWidth: Theme.iconSm
+            Layout.minimumWidth: Theme.iconSm
+            Layout.maximumWidth: Theme.iconSm
             Layout.fillHeight: true
 
             Text {
@@ -141,48 +223,103 @@ Item {
                 Accessible.ignored: true
             }
 
+            Text {
+                anchors.centerIn: parent
+                visible: !row.isGroup
+                text: row.kindGlyph
+                color: Theme.muted
+                font.family: Theme.iconFont
+                font.pixelSize: Theme.iconSm
+                Accessible.ignored: true
+            }
+
             MouseArea {
                 anchors.fill: parent
                 enabled: row.isGroup
                 cursorShape: Qt.PointingHandCursor
-                // The click target carries the name, not the glyph Text above
-                // (a decorative character a screen reader would read as a
-                // symbol). docs/A11Y-GAPS.md §1.
                 Accessible.role: Accessible.Button
+                Accessible.ignored: !row.isGroup
                 Accessible.name: row.collapsed ? qsTr("Expand %1").arg(row.label)
                                                : qsTr("Collapse %1").arg(row.label)
-                // Every non-group row keeps an empty slot of this width, so the
-                // disabled target is not a control the reader should see.
-                Accessible.ignored: !row.isGroup
                 onClicked: row.collapseToggled()
             }
         }
 
-        // Lock key: the redesigned glyph, not an MDL2 character. Muted when the source is free,
-        // accent when locked. 14 px with a 1.4 stroke is the kit's 24 px / 1.7 scaled down.
+        Text {
+            id: nameLabel
+            Layout.fillWidth: true
+            text: row.label
+            elide: Text.ElideRight
+            color: (row.selected || hover.hovered) ? Theme.text : Theme.muted
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontBody
+            font.weight: row.selected ? Font.DemiBold : Font.Normal
+            Behavior on color { ColorAnimation { duration: Theme.animMs } }
+        }
+
+        // The fixed meta column. Monospace is the mockup's tabular figure: digits cannot move.
+        Text {
+            id: stateLabel
+            Layout.preferredWidth: row.metaWidth
+            Layout.minimumWidth: row.metaWidth
+            Layout.maximumWidth: row.metaWidth
+            Layout.alignment: Qt.AlignVCenter
+            horizontalAlignment: Text.AlignRight
+            text: row.metaText
+            elide: Text.ElideRight
+            color: row.metaColor
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMeta
+            // The engine's own refusal/error text, when there is one.
+            ToolTip.visible: stateHover.hovered && row.stateDetail !== ""
+            ToolTip.text: row.stateDetail
+            HoverHandler { id: stateHover }
+        }
+
+        // Lock slot: the kit's key, drawn as a stroke (ui-chrome.html §05: 24 viewBox, 1.7,
+        // round cap and join, fill none) so it matches the rest of the icon vocabulary instead of
+        // being an MDL2 character. The slot is always there; the key itself is only painted when
+        // the row is locked, or while the pointer is over the slot, so a free row keeps the
+        // mockup's empty 12 px column.
         Item {
             id: lockKey
-            Layout.preferredWidth: Theme.iconMd
+            Layout.preferredWidth: Theme.iconSm
+            Layout.minimumWidth: Theme.iconSm
+            Layout.maximumWidth: Theme.iconSm
             Layout.fillHeight: true
 
             Shape {
                 anchors.centerIn: parent
-                width: 14
-                height: 14
-                // The glyph is drawn in a 14-unit box; follow the text-size slider by scaling it
-                // about its centre (identity at 100 %), stroke included.
-                scale: Theme.scaled(14) / 14
+                // The sheet's 24 x 24 viewBox, drawn at 12 px. The path keeps the sheet's 1.7
+                // stroke, so the key lands on a 0.85 px stroke (the sheet: the stroke does not get
+                // thicker at 12 px to fake weight).
+                width: 24
+                height: 24
+                // Drawn at iconSm (12 px at 100 %): Theme.iconSm / 24 keeps the sheet's
+                // 24-unit geometry while following the text-size slider.
+                scale: Theme.iconSm / 24
+                opacity: row.locked || lockHover.hovered ? 1 : 0
+
                 ShapePath {
                     fillColor: "transparent"
-                    strokeColor: row.locked ? Theme.accent : (lockHover.hovered ? Theme.muted : Theme.faint)
-                    strokeWidth: 1.4
+                    strokeColor: row.locked ? Theme.accent : Theme.muted
+                    strokeWidth: 1.7
                     capStyle: ShapePath.RoundCap
                     joinStyle: ShapePath.RoundJoin
-                    PathSvg { path: "M4.2 6.4V4.8a2.8 2.8 0 015.6 0v1.6 M2.6 6.4h8.8v6.2H2.6z" }
+                    PathSvg {
+                        // Shackle + body of the sheet's `lock`, in its own coordinates.
+                        path: "M8.5 10.5V8a3.5 3.5 0 017 0v2.5 "
+                              + "M7 10.5h10a2 2 0 012 2v5.5a2 2 0 01-2 2H7a2 2 0 01-2-2v-5.5a2 2 0 012-2z"
+                    }
                 }
             }
 
             HoverHandler { id: lockHover }
+
+            ToolTip.visible: lockHover.hovered
+            ToolTip.delay: 400
+            ToolTip.text: row.locked ? qsTr("Unlock %1").arg(row.label)
+                                     : qsTr("Lock %1").arg(row.label)
 
             MouseArea {
                 anchors.fill: parent
@@ -193,18 +330,23 @@ Item {
                 onClicked: row.lockToggled()
             }
         }
-        // Eye / visibility toggle, in its own click target.
+
+        // Eye / visibility toggle, in its own click target. MDL2 View/Hide at the same 12 px as
+        // the lock slot; muted when visible, faint when hidden.
         Item {
-            Layout.preferredWidth: Theme.iconMd
+            id: eyeSlot
+            Layout.preferredWidth: Theme.iconSm
+            Layout.minimumWidth: Theme.iconSm
+            Layout.maximumWidth: Theme.iconSm
             Layout.fillHeight: true
 
             Text {
                 anchors.centerIn: parent
                 // E7B3 "View" / E7B4 "Hide" from Segoe MDL2 Assets.
                 text: row.sourceVisible ? "\uE7B3" : "\uE7B4"
-                color: row.sourceVisible ? (row.dimmed ? Theme.faint : Theme.muted) : Theme.faint
+                color: row.sourceVisible ? Theme.muted : Theme.faint
                 font.family: Theme.iconFont
-                font.pixelSize: Theme.iconMd
+                font.pixelSize: Theme.iconSm
                 // Decorative: the name lives on the click target below.
                 Accessible.ignored: true
             }
@@ -218,153 +360,21 @@ Item {
                 onClicked: row.visibilityToggled()
             }
         }
-
-        // Drag grip.
-        Item {
-            id: grip
-            Layout.preferredWidth: Theme.iconSm
-            Layout.fillHeight: true
-            opacity: row.locked ? 0.25 : (hover.hovered || row.selected ? 1 : 0.4)
-
-            Column {
-                anchors.centerIn: parent
-                spacing: Theme.space1
-                Repeater {
-                    model: 3
-                    Rectangle {
-                        width: 7
-                        height: 1
-                        color: Theme.faint
-                    }
-                }
-            }
-
-            DragHandler {
-                id: drag
-                // A locked source does not reorder. The row stays selectable so it can be
-                // unlocked, and so its filters and Properties still open.
-                enabled: !row.locked
-                xAxis.enabled: false
-                yAxis.enabled: true
-                onTranslationChanged: {
-                    if (active) {
-                        row.dragOffset = translation.y
-                        const delta = Math.round(row.dragOffset / row.rowHeight)
-                        row.dragPreview(row.rowIndex,
-                                        Math.max(0, Math.min(row.rowCount - 1, row.rowIndex + delta)))
-                    }
-                }
-                onActiveChanged: {
-                    if (active) {
-                        row.dragOffset = 0
-                        return
-                    }
-                    const delta = Math.round(row.dragOffset / row.rowHeight)
-                    row.dragOffset = 0
-                    row.dragPreview(row.rowIndex, row.rowIndex)
-                    if (delta === 0)
-                        return
-                    const to = Math.max(0, Math.min(row.rowCount - 1, row.rowIndex + delta))
-                    if (to !== row.rowIndex)
-                        row.dragCommitted(row.rowIndex, to)
-                }
-            }
-        }
-
-        Text {
-            Layout.fillWidth: true
-            text: row.label
-            elide: Text.ElideRight
-            color: (row.sourceVisible && !row.dimmed)
-                   ? ((row.selected || hover.hovered) ? Theme.text : Theme.muted)
-                   : ((row.selected || hover.hovered) ? Theme.muted : Theme.faint)
-            font.family: Theme.uiFont
-            font.pixelSize: Theme.fontBody
-            font.weight: row.selected ? Font.DemiBold : Font.Normal
-            Behavior on color { ColorAnimation { duration: Theme.animMs } }
-        }
-
-        // Kind badge only when it adds information (the name is not the kind).
-        Rectangle {
-            visible: row.kindLabel !== "" && row.kindLabel !== row.label
-            implicitWidth: kindText.implicitWidth + Theme.space3
-            implicitHeight: Theme.scaled(18)
-            radius: Theme.radiusBadge
-            color: Theme.surface
-            border.width: Theme.borderWidth
-            border.color: Theme.border
-
-            Text {
-                id: kindText
-                anchors.centerIn: parent
-                text: row.kindLabel
-                // Was 8 px faint: below the 9 px floor and 4.59:1 on surface.
-                // fontMicro at `muted` is 5.83:1.
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMicro
-                elide: Text.ElideRight
-                width: Math.min(implicitWidth, 76)
-            }
-        }
-
-        Rectangle {
-            visible: row.stateText !== ""
-            implicitWidth: stateLabel.implicitWidth + 8
-            height: Theme.scaled(16)
-            radius: Theme.radiusSm
-            color: Theme.surface
-            border.width: 1
-            border.color: row.stateTone === "synthetic" ? Theme.accentDim
-                          : (row.stateTone === "error" ? Theme.warn : Theme.border)
-
-            Text {
-                id: stateLabel
-                anchors.centerIn: parent
-                text: row.stateText
-                color: row.stateTone === "synthetic" ? Theme.accent
-                       : (row.stateTone === "error" ? Theme.warn : Theme.muted)
-                font.family: Theme.monoFont
-                font.pixelSize: Theme.fontMicro
-            }
-
-            ToolTip.visible: stateHover.hovered && row.stateDetail !== ""
-            ToolTip.text: row.stateDetail
-            HoverHandler { id: stateHover }
-        }
-
-        // A collapsed group says how many items it hides, as a right-aligned number.
-        Text {
-            visible: row.isGroup
-            text: row.childCount
-            // faint on the hover/selected fill is 3.64:1 (9 px text); muted is 4.62:1.
-            color: (row.selected || hover.hovered) ? Theme.muted : Theme.faint
-            font.family: Theme.monoFont
-            font.pixelSize: Theme.fontMicro
-            horizontalAlignment: Text.AlignRight
-            Layout.minimumWidth: Theme.space5
-            Accessible.ignored: true
-        }
-
-        Text {
-            text: row.locked ? "\uE72E" : ""
-            visible: text !== ""
-            font.family: Theme.iconFont
-            font.pixelSize: Theme.iconSm
-            color: Theme.faint
-            // Decorative: the row's own description already ends ", locked".
-            Accessible.ignored: true
-        }
     }
 
+    // Click target: the name and meta columns. The group chevron and the lock/eye slots are their
+    // own targets, so a click there never fights the row's select. `bodyInset` and `tailWidth` are
+    // the grid's own numbers, so the target cannot drift from the layout.
     MouseArea {
+        id: body
         anchors.fill: parent
-        anchors.leftMargin: row.leadWidth
-        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        anchors.leftMargin: row.bodyInset
+        anchors.rightMargin: row.tailWidth
         cursorShape: Qt.PointingHandCursor
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
         onClicked: function (mouse) {
             if (mouse.button === Qt.RightButton)
-                row.contextRequested(mouse.x + row.leadWidth, mouse.y)
+                row.contextRequested(mouse.x + row.bodyInset, mouse.y)
             else if (mouse.modifiers & Qt.ControlModifier)
                 row.toggleSelected()
             else
@@ -374,5 +384,50 @@ Item {
             if (mouse.button === Qt.LeftButton)
                 row.doubleClicked()
         }
+    }
+
+    // Drag: the row body is the handle (the mockup has no grip column). The handler stays on the
+    // row so it also spans the name and the meta; it takes the exclusive grab from the click
+    // MouseArea once the pointer passes the drag threshold, and the MouseArea's click is then
+    // cancelled rather than fired. `target` is a throwaway anchor: without it the handler would
+    // also move the delegate, which the list owns.
+    DragHandler {
+        id: drag
+        // A locked source does not reorder (ferrous_source_set_locked). The row stays selectable
+        // so it can be unlocked, and so its filters and Properties still open.
+        enabled: !row.locked
+        target: dragAnchor
+        acceptedButtons: Qt.LeftButton
+        xAxis.enabled: false
+        yAxis.enabled: true
+        onTranslationChanged: {
+            if (active) {
+                row.dragOffset = translation.y
+                const delta = Math.round(row.dragOffset / row.rowHeight)
+                row.dragPreview(row.rowIndex,
+                                Math.max(0, Math.min(row.rowCount - 1, row.rowIndex + delta)))
+            }
+        }
+        onActiveChanged: {
+            if (active) {
+                row.dragOffset = 0
+                return
+            }
+            const delta = Math.round(row.dragOffset / row.rowHeight)
+            row.dragOffset = 0
+            row.dragPreview(row.rowIndex, row.rowIndex)
+            if (delta === 0)
+                return
+            const to = Math.max(0, Math.min(row.rowCount - 1, row.rowIndex + delta))
+            if (to !== row.rowIndex)
+                row.dragCommitted(row.rowIndex, to)
+        }
+    }
+
+    Item {
+        id: dragAnchor
+        visible: false
+        width: 0
+        height: 0
     }
 }

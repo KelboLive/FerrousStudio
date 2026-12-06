@@ -2,16 +2,22 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Engine-backed Scenes dock. The list is EngineBridge.scenes, parsed from
+// Engine-backed Scenes dock. The grid is EngineBridge.scenes, parsed from
 // ferrous_engine_collection_json(); selection makes the scene live through
 // ferrous_scene_set_current. Add/remove/rename/drag-reorder call the matching
 // ferrous_scene_* entry points. Scene indices are the engine's list positions.
+//
+// Wave 3 (docs/mockups/ui-studio-v4.html, ui-vertical-studio.html): scenes are
+// 2-column tiles with a 40 px thumb area, an 11 px name and the active scene's
+// accent border, glow and live dot; the transition card sits under the grid.
+// The list view still exists — SceneRow keeps its row shape, and the grid is the
+// same component with `tile: true`.
 Rectangle {
     id: root
 
     property int selectedIndex: 0
     property string selectedScene: ""
-    // Row that opened the scene context menu.
+    // Tile that opened the scene context menu.
     property int contextIndex: -1
 
     // Dock chrome (C03): the KDDW title bar already names the panel, so the
@@ -20,7 +26,7 @@ Rectangle {
     property bool dockActive: false
     signal dockCommand(string command)
 
-    // Keyboard surface: the ListView owns focus and arrow navigation (see
+    // Keyboard surface: the GridView owns focus and arrow navigation (see
     // keyNavigationEnabled below). The alias is also read by the --verify a11y
     // cases, which check visualFocus/currentIndex through the same object.
     property alias listView: scenes
@@ -30,9 +36,30 @@ Rectangle {
 
     signal sceneActivated(string name)
 
+    // ------------------------------------------------------- tile grid geometry
+    // Two columns (mockup), with the gutter inside each cell so an odd panel
+    // width can never overflow. The cell height is the tile (40 thumb + 1 rule +
+    // 22 name) plus that gutter; SceneRow is handed the same two numbers.
+    readonly property int gridColumns: 2
+    readonly property int tileGutter: Theme.space3
+    readonly property int tileThumbHeight: 40
+    readonly property int tileNameHeight: 22
+    readonly property int tileCellHeight: root.tileThumbHeight + Theme.dividerWidth
+                                        + root.tileNameHeight + root.tileGutter
+
+    // Reorder feedback for the drop bar: the tile the drag started on and the
+    // tile it would land on (-1 when no drag is running).
+    property int dragFrom: -1
+    property int dropIndex: -1
+
+    // Per-scene facts read once per collection change, so no tile binding parses
+    // the collection JSON: { summary, override, vertical }.
+    property var sceneFacts: []
+    property string collectionTransition: ""
+
     // Up/Down are handled here (and accepted) rather than by
     // keyNavigationEnabled alone: selecting a scene makes the engine rebuild
-    // the collection, which resets ListView.currentIndex, and a plain
+    // the collection, which resets the view's currentIndex, and a plain
     // onCurrentIndexChanged would then re-select row 0 (a feedback loop).
     // keyNavigationEnabled stays on for any key this handler does not consume.
     function moveSelection(delta) {
@@ -71,9 +98,15 @@ Rectangle {
             root.moveSelectedBy(event.key === Qt.Key_Down ? 1 : -1)
             event.accepted = true
         } else if (event.key === Qt.Key_Down) {
-            root.moveSelection(1)
+            root.moveSelection(root.gridColumns)
             event.accepted = true
         } else if (event.key === Qt.Key_Up) {
+            root.moveSelection(-root.gridColumns)
+            event.accepted = true
+        } else if (event.key === Qt.Key_Right) {
+            root.moveSelection(1)
+            event.accepted = true
+        } else if (event.key === Qt.Key_Left) {
             root.moveSelection(-1)
             event.accepted = true
         } else if (event.key === Qt.Key_Home) {
@@ -94,7 +127,7 @@ Rectangle {
         }
     }
 
-    // --verify helper: move the current row exactly as an arrow key does.
+    // --verify helper: move the current tile exactly as an arrow key does.
     function stepSelection(delta) {
         root.moveSelection(delta)
         return scenes.currentIndex
@@ -112,6 +145,9 @@ Rectangle {
         root.selectedIndex = index
         root.selectedScene = scene.name
         engineBridge.setActiveScene(index)
+        // Keep the live tile in view (added scenes land past the fold).
+        if (scenes.count > 0)
+            scenes.positionViewAtIndex(index, GridView.Contain)
         root.sceneActivated(scene.name)
     }
 
@@ -169,6 +205,104 @@ Rectangle {
             return null
         var value = doc.scenes[index].transition
         return value === undefined || value === null ? null : value
+    }
+
+    // The eight kinds ferrous-render implements, labelled as TransitionEditor
+    // labels them (that editor owns the picker; the card only reads the value).
+    readonly property var transitionKinds: [
+        { id: "cut", label: "Cut" },
+        { id: "fade", label: "Fade" },
+        { id: "fade_to_color", label: "Fade to Color" },
+        { id: "swipe", label: "Swipe" },
+        { id: "slide", label: "Slide" },
+        { id: "stinger", label: "Stinger" },
+        { id: "matte", label: "Track Matte" },
+        { id: "luma", label: "Luma Wipe" }
+    ]
+
+    function transitionKindLabel(id) {
+        for (var i = 0; i < root.transitionKinds.length; ++i) {
+            if (root.transitionKinds[i].id === id)
+                return root.transitionKinds[i].label
+        }
+        return id
+    }
+
+    // "Fade · 300 ms", the editor's own summary form; a cut carries no duration.
+    function transitionSummary(value) {
+        var t = (value !== undefined && value !== null)
+                ? value
+                : ({ "kind": { "kind": "fade" }, "duration_ms": 300 })
+        var kind = (t.kind !== undefined && t.kind !== null)
+                   ? t.kind : ({ "kind": "fade" })
+        var id = kind.kind !== undefined ? kind.kind : "fade"
+        var ms = t.duration_ms !== undefined ? t.duration_ms : 300
+        return root.transitionKindLabel(id) + (id === "cut" ? "" : " · " + ms + " ms")
+    }
+
+    // One parse per collection change: the card's summary, the per-scene
+    // override flag and the vertical-plan tag all come from the same document.
+    function refreshSceneFacts() {
+        var doc = root.collectionDocument()
+        var docScenes = (doc !== null && doc.scenes !== undefined) ? doc.scenes : []
+        var fallback = (doc !== null && doc.transition !== undefined
+                        && doc.transition !== null)
+                       ? doc.transition : ({ "kind": { "kind": "fade" },
+                                            "duration_ms": 300 })
+        var list = []
+        var count = engineBridge.scenes.length
+        for (var i = 0; i < count; ++i) {
+            var scene = docScenes[i]
+            var override = scene !== undefined && scene !== null
+                           && scene.transition !== undefined
+                           && scene.transition !== null
+            var vertical = scene !== undefined && scene !== null
+                           && scene.vertical !== undefined
+                           && scene.vertical !== null
+                           && scene.vertical.length > 0
+            list.push({ summary: root.transitionSummary(override ? scene.transition
+                                                                : fallback),
+                        override: override,
+                        vertical: vertical })
+        }
+        root.sceneFacts = list
+        root.collectionTransition = root.transitionSummary(fallback)
+    }
+
+    function sceneFactsAt(index) {
+        return (index >= 0 && index < root.sceneFacts.length)
+               ? root.sceneFacts[index] : null
+    }
+
+    // The card's value: what the next switch of the selected scene will use.
+    readonly property var selectedFacts: root.sceneFactsAt(root.selectedIndex)
+    readonly property string transitionText: root.selectedFacts === null
+                                             ? ""
+                                             : ("" + root.selectedFacts.summary
+                                                + (root.selectedFacts.override
+                                                   ? qsTr(" · scene") : ""))
+    readonly property string transitionTooltip: root.selectedFacts === null
+                                                ? ""
+                                                : qsTr("%1\nCollection default: %2")
+                                                  .arg(root.selectedFacts.override
+                                                       ? qsTr("This scene overrides the collection default.")
+                                                       : qsTr("This scene follows the collection default."))
+                                                  .arg(root.collectionTransition)
+
+    // "V" when the scene has a vertical plan in the collection, "" otherwise.
+    // BOTH has no data behind it: the collection records per-item vertical
+    // placements, not a scene-level canvas membership.
+    function canvasTagFor(index) {
+        var facts = root.sceneFactsAt(index)
+        return facts !== null && facts.vertical ? "V" : ""
+    }
+
+    // 0 = no drop here, -1 = insert before this tile, 1 = insert after it.
+    function dropEdgeFor(index) {
+        if (root.dragFrom < 0 || root.dropIndex < 0
+                || root.dragFrom === root.dropIndex || index !== root.dropIndex)
+            return 0
+        return root.dragFrom < root.dropIndex ? 1 : -1
     }
 
     function openSceneTransition(index) {
@@ -242,26 +376,32 @@ Rectangle {
         ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: Theme.space4
+            // The mockup's 8 px grid padding (`.tiles{padding:8px}`): the tiles'
+            // gutters live inside their cells, so this margin is the only inset.
+            Layout.leftMargin: Theme.space3
             Layout.rightMargin: Theme.space3
-            Layout.bottomMargin: Theme.space3
             Layout.topMargin: Theme.space2
-            spacing: Theme.space2
+            Layout.bottomMargin: Theme.space3
+            spacing: Theme.space3
 
-            ListView {
+            GridView {
                 id: scenes
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 visible: engineBridge.scenes.length > 0
                 clip: true
-                spacing: Theme.space1
+                // GridView has no `spacing`: the gutter lives inside each cell,
+                // so the grid can never be one gutter wider than its viewport.
+                cellWidth: Math.floor(width / root.gridColumns)
+                cellHeight: root.tileCellHeight
                 model: engineBridge.scenes
                 boundsBehavior: Flickable.StopAtBounds
 
-                // Keyboard: the list is the Tab stop and the selection surface.
-                // Up/Down/Home/End are handled in root.handleListKey (they select),
-                // keyNavigationEnabled covers anything else. The list does not grab
-                // focus at construction (the audit's "four docks claim focus" bug).
+                // Keyboard: the grid is the Tab stop and the selection surface.
+                // Arrows are handled in root.handleListKey (they select),
+                // keyNavigationEnabled covers anything else. The grid does not
+                // grab focus at construction (the audit's "four docks claim
+                // focus" bug).
                 activeFocusOnTab: true
                 keyNavigationEnabled: true
                 Keys.onPressed: function (event) { root.handleListKey(event) }
@@ -269,17 +409,32 @@ Rectangle {
                 Accessible.name: qsTr("Scenes, %1 items").arg(engineBridge.scenes.length)
 
                 delegate: SceneRow {
-                    width: scenes.width
+                    tile: true
+                    // The view sizes delegates to the cell; binding it as well
+                    // keeps the tile correct if a future view only honours
+                    // implicit sizes.
+                    width: scenes.cellWidth
+                    height: scenes.cellHeight
                     label: modelData.name !== undefined ? modelData.name : ""
                     meta: modelData.active ? "LIVE"
                                           : ((modelData.sourceCount || 0) + " src")
+                    sourceCount: modelData.sourceCount || 0
+                    canvasTag: root.canvasTagFor(index)
                     live: modelData.active === true
                     selected: index === root.selectedIndex
                     // 2 px ring only for keyboard focus: a mouse selection keeps
-                    // the fill + left accent bar.
-                    keyboardCurrent: ListView.isCurrentItem && scenes.activeFocus
+                    // the accent border and the wash.
+                    keyboardCurrent: scenes.currentIndex === index
+                                     && scenes.activeFocus
                     rowIndex: index
                     rowCount: engineBridge.scenes.length
+                    columnCount: root.gridColumns
+                    cellWidth: scenes.cellWidth
+                    cellHeight: scenes.cellHeight
+                    gutter: root.tileGutter
+                    thumbHeight: root.tileThumbHeight
+                    nameHeight: root.tileNameHeight
+                    dropEdge: root.dropEdgeFor(index)
                     onClicked: {
                         scenes.forceActiveFocus()
                         root.selectScene(index)
@@ -292,10 +447,55 @@ Rectangle {
                         sceneMenu.y = Math.max(0, Math.min(p.y, root.height - sceneMenu.height))
                         sceneMenu.open()
                     }
+                    onDragMoved: function (from, to) {
+                        root.dragFrom = from
+                        root.dropIndex = to
+                    }
                     onDragCommitted: function (from, to) {
+                        root.dragFrom = -1
+                        root.dropIndex = -1
                         engineBridge.moveScene(from, to)
                         root.selectedIndex = engineBridge.activeScene
                         root.selectedScene = engineBridge.activeSceneName
+                    }
+                }
+
+                // The mockup's "+" tile: one more cell after the last scene.
+                // Sized from the cell, not from the footer's width, because a
+                // vertical view may stretch its footer to the view width.
+                footer: Item {
+                    width: scenes.cellWidth
+                    height: scenes.cellHeight
+
+                    Rectangle {
+                        id: addTile
+                        x: 0
+                        y: 0
+                        width: Math.max(0, scenes.cellWidth - root.tileGutter)
+                        height: Math.max(0, scenes.cellHeight - root.tileGutter)
+                        radius: Theme.radiusSm
+                        color: addHover.hovered ? Theme.hover : "transparent"
+                        border.width: Theme.borderWidth
+                        border.color: addHover.hovered ? Theme.hoverBorder : Theme.lineSoft
+
+                        HoverHandler { id: addHover }
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "\uE710"          // Segoe MDL2 add
+                            color: addHover.hovered ? Theme.text : Theme.faint
+                            font.family: Theme.iconFont
+                            font.pixelSize: Theme.iconMd
+                        }
+
+                        Accessible.role: Accessible.Button
+                        Accessible.name: qsTr("Add scene")
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.addSceneNow()
+                        }
                     }
                 }
             }
@@ -320,6 +520,70 @@ Rectangle {
                         engineBridge.probe()
                 }
                 onSecondaryClicked: root.dockCommand("diagnostics")
+            }
+
+            // Transition card: the mockup's `.trans` block, under the grid, in
+            // the same 8 px inset. It reads the engine's collection document and
+            // its one action opens the per-scene transition editor, the same
+            // entry point the context menu uses. The mockup's primary
+            // "Transition" button (switch now) has no ABI — there is no
+            // set_program-with-transition — so it is not drawn as a dead control.
+            Rectangle {
+                id: transitionCard
+                Layout.fillWidth: true
+                implicitHeight: cardColumn.implicitHeight + 2 * Theme.space3
+                visible: engineBridge.scenes.length > 0
+                radius: Theme.radiusSm
+                color: Theme.surface
+                border.width: Theme.borderWidth
+                border.color: Theme.lineSoft
+
+                ColumnLayout {
+                    id: cardColumn
+                    anchors.fill: parent
+                    anchors.margins: Theme.space3
+                    spacing: Theme.space2
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.space2
+
+                        Text {
+                            text: qsTr("TRANSITION")
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: 1
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            horizontalAlignment: Text.AlignRight
+                            text: root.transitionText
+                            elide: Text.ElideRight
+                            color: Theme.muted
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMeta
+
+                            HoverHandler { id: valueHover }
+
+                            ToolTip.visible: valueHover.hovered
+                                            && root.transitionTooltip !== ""
+                            ToolTip.text: root.transitionTooltip
+                            ToolTip.delay: 400
+                        }
+                    }
+
+                    FerrousButton {
+                        Layout.fillWidth: true
+                        text: qsTr("Configure transition…")
+                        compact: true
+                        enabled: root.selectedIndex >= 0
+                                 && root.selectedIndex < engineBridge.scenes.length
+                        onClicked: root.openSceneTransition(root.selectedIndex)
+                    }
+                }
             }
         }
     }
@@ -390,9 +654,9 @@ Rectangle {
         onSubmitted: function (name) { root.applyRename(name) }
     }
 
-    // Keyboard selection is mirrored into the list when it changes from
+    // Keyboard selection is mirrored into the grid when it changes from
     // outside (add/remove, engine collection refresh). The equality guard keeps
-    // the arrow-key path (list -> root) from looping.
+    // the arrow-key path (grid -> root) from looping.
     onSelectedIndexChanged: {
         if (scenes.currentIndex !== root.selectedIndex)
             scenes.currentIndex = root.selectedIndex
@@ -401,6 +665,7 @@ Rectangle {
     Component.onCompleted: {
         root.selectedIndex = engineBridge.activeScene
         root.selectedScene = engineBridge.activeSceneName
+        root.refreshSceneFacts()
     }
 
     Connections {
@@ -412,10 +677,13 @@ Rectangle {
                     && engineBridge.activeScene < engineBridge.scenes.length) {
                 root.selectedScene = engineBridge.scenes[engineBridge.activeScene].name
             }
-            // A collection rebuild resets ListView.currentIndex; put the cursor
-            // back on the selected row (never re-select from here).
+            // A collection rebuild resets the view's currentIndex; put the
+            // cursor back on the selected tile (never re-select from here).
             if (scenes.currentIndex !== root.selectedIndex)
                 scenes.currentIndex = root.selectedIndex
+            root.dragFrom = -1
+            root.dropIndex = -1
+            root.refreshSceneFacts()
         }
     }
 }

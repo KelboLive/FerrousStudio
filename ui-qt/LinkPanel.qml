@@ -16,15 +16,14 @@ import QtQuick.Layouts
 //   * window_ms is the real span the 300-frame window covers, and decode times
 //     are "no data" when `decodes == 0`.
 // Health is good/warn/poor from loss, late and decode p95, and the live state
-// overrides it: an errored receiver is "Error" (amber) and one with no session
-// is "Disconnected", whatever its last window scored. The bands are printed at
-// the bottom and documented in ui-qt/README.md.
+// overrides it: an errored receiver is "Error" and one with no session is
+// "Disconnected", whatever its last window scored.
 //
-// The window above survives a disconnect, so it cannot answer "is this link up":
-// each receiver entry also carries the live state (`connected`, `error`, `fps`,
-// `kbps`, `rtt_ms`, `latency_ms`, dropped counters). The card says
-// "Connected" / "Disconnected" / "Error" first and dims the window when the
-// link is down. An error is amber (warn); red stays on-air/destructive.
+// Style: docs/mockups/ui-data-docks.html §2. A wide dock gets the sender and
+// receiver tables with per-mille columns; a narrow (300 px default) dock gets
+// the same numbers as a wrapped metric grid, because a nine-column table in a
+// 300 px tab would only clip. Health is the worst of loss, late and decode p95,
+// so a non-healthy row tints its numbers amber; red stays on air/destructive.
 Rectangle {
     id: root
 
@@ -44,6 +43,12 @@ Rectangle {
     border.width: 1
     border.color: Theme.lineSoft
 
+    // The table needs ~700 px before its columns stop eliding every cell. The
+    // default dock is 300 px; the float in the verify run is 720. The threshold
+    // reads the panel width, not the scroll area's: a scrollbar appearing must
+    // not flip the layout back and forth.
+    readonly property bool wide: root.width >= 700
+
     function healthColor(health) {
         if (health === "ok")
             return Theme.ok
@@ -51,8 +56,10 @@ Rectangle {
             return Theme.warn
         if (health === "error")
             return Theme.warn
+        // A failing link needs a decision, not a red alarm: red is reserved for
+        // on-air and destructive actions (docs/mockups/README.md, "Colour").
         if (health === "bad")
-            return Theme.live
+            return Theme.warn
         return Theme.faint
     }
 
@@ -75,6 +82,54 @@ Rectangle {
 
     Component.onCompleted: statsBridge.refreshLinkSettings()
 
+    component SectionLabel: Text {
+        color: Theme.faint
+        font.family: Theme.monoFont
+        font.pixelSize: Theme.fontMicro
+        font.letterSpacing: 1.0
+    }
+
+    component Rule: Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: Theme.dividerWidth
+        color: Theme.lineSoft
+    }
+
+    component StatusChip: Rectangle {
+        id: chip
+        property string text: ""
+        property color tone: Theme.faint
+
+        implicitWidth: chipText.implicitWidth + Theme.space3
+        implicitHeight: Theme.scaled(16)
+        radius: Theme.pill(height)
+        color: Qt.rgba(chip.tone.r, chip.tone.g, chip.tone.b, 0.12)
+        border.width: 1
+        border.color: Qt.rgba(chip.tone.r, chip.tone.g, chip.tone.b, 0.38)
+
+        Text {
+            id: chipText
+            anchors.centerIn: parent
+            text: chip.text
+            color: chip.tone
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMicro
+            font.weight: Font.DemiBold
+        }
+    }
+
+    // Table header cell: micro tracked mono, right-aligned numbers.
+    component HeadCell: Text {
+        property bool rightAlign: true
+
+        horizontalAlignment: rightAlign ? Text.AlignRight : Text.AlignLeft
+        color: Theme.faint
+        font.family: Theme.monoFont
+        font.pixelSize: Theme.fontMicro
+        font.letterSpacing: 0.5
+        elide: Text.ElideRight
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -94,7 +149,7 @@ Rectangle {
             // (measured: with the flickable focused, Page Down left contentY at 0).
             activeFocusOnTab: true
             Accessible.role: Accessible.Pane
-            Accessible.name: qsTr("Link senders")
+            Accessible.name: qsTr("Link senders and receivers")
             Keys.onPressed: function (event) {
                 if (!contentItem)
                     return
@@ -130,230 +185,456 @@ Rectangle {
                 spacing: Theme.space4
 
                 // ---------------------------------------------------- senders
-                RowLayout {
+                ColumnLayout {
                     Layout.fillWidth: true
+                    spacing: Theme.space1
                     visible: statsBridge.linkSenderCount > 0
                              || statsBridge.linkReceiverCount > 0
-                    spacing: Theme.space3
 
-                    Text {
+                    RowLayout {
                         Layout.fillWidth: true
-                        text: qsTr("Senders")
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontBody
-                        font.weight: Font.DemiBold
+                        spacing: Theme.space2
+
+                        SectionLabel {
+                            text: qsTr("SENDING")
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Text {
+                            text: root.senderCountText()
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                        }
                     }
 
-                    Text {
-                        text: root.senderCountText()
-                        color: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
-                    }
-                }
-
-                Repeater {
-                    model: statsBridge.linkSenders
-
-                    delegate: Rectangle {
-                        id: senderCard
-
-                        required property string senderId
-                        required property string senderName
-                        required property string endpoint
-                        required property string target
-                        required property string codec
-                        required property string fps
-                        required property string bitrate
-                        required property string clients
-                        required property string dropped
-                        required property string skipped
-                        required property string senderState
-                        required property bool senderActive
-
+                    // Wide: the mockup's sender table.
+                    RowLayout {
                         Layout.fillWidth: true
-                        implicitHeight: senderBody.implicitHeight + Theme.space3 * 2
-                        color: Theme.surface
-                        radius: Theme.radiusControl
-                        border.width: Theme.borderWidth
-                        border.color: senderActive ? Theme.accentDim : Theme.lineSoft
+                        Layout.topMargin: Theme.space1
+                        visible: root.wide && statsBridge.linkSenderCount > 0
+                        spacing: Theme.space2
 
-                        ColumnLayout {
-                            id: senderBody
-                            anchors.fill: parent
-                            anchors.margins: Theme.space3
-                            spacing: Theme.space1
+                        Item { Layout.preferredWidth: 10 }
+                        HeadCell {
+                            Layout.fillWidth: true
+                            rightAlign: false
+                            text: qsTr("SENDER")
+                        }
+                        HeadCell {
+                            Layout.preferredWidth: 96
+                            rightAlign: false
+                            text: qsTr("TARGET")
+                        }
+                        HeadCell {
+                            Layout.preferredWidth: 104
+                            rightAlign: false
+                            text: qsTr("CODEC")
+                        }
+                        HeadCell {
+                            Layout.preferredWidth: 84
+                            text: qsTr("BITRATE")
+                        }
+                        HeadCell {
+                            Layout.preferredWidth: 52
+                            text: qsTr("CLIENTS")
+                        }
+                        HeadCell {
+                            Layout.preferredWidth: 60
+                            text: qsTr("DROPPED")
+                        }
+                    }
+
+                    Repeater {
+                        model: statsBridge.linkSenders
+
+                        delegate: ColumnLayout {
+                            id: senderRow
+
+                            required property string senderId
+                            required property string senderName
+                            required property string endpoint
+                            required property string target
+                            required property string codec
+                            required property string fps
+                            required property string bitrate
+                            required property string clients
+                            required property string dropped
+                            required property string skipped
+                            required property string senderState
+                            required property bool senderActive
+
+                            Layout.fillWidth: true
+                            spacing: 0
 
                             RowLayout {
                                 Layout.fillWidth: true
+                                Layout.preferredHeight: Theme.rowTable
                                 spacing: Theme.space2
 
                                 Rectangle {
                                     Layout.preferredWidth: 6
                                     Layout.preferredHeight: 6
                                     radius: 3
-                                    color: senderCard.senderActive ? Theme.ok : Theme.faint
+                                    color: senderRow.senderActive ? Theme.ok : Theme.faint
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: Theme.space2
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: senderRow.senderName
+                                        color: Theme.text
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.fontTable
+                                        font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                    }
+
+                                    StatusChip {
+                                        text: senderRow.senderState
+                                        tone: senderRow.senderActive ? Theme.ok : Theme.faint
+                                    }
                                 }
 
                                 Text {
-                                    Layout.fillWidth: true
-                                    text: senderCard.senderName
-                                    color: Theme.text
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontBody
-                                    font.weight: Font.DemiBold
+                                    Layout.preferredWidth: 96
+                                    visible: root.wide
+                                    text: senderRow.target
+                                    color: Theme.muted
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
                                     elide: Text.ElideRight
                                 }
 
                                 Text {
-                                    text: senderCard.senderState
-                                    color: senderCard.senderActive ? Theme.ok : Theme.faint
-                                    font.family: Theme.uiFont
+                                    Layout.preferredWidth: 104
+                                    visible: root.wide
+                                    text: senderRow.codec
+                                    color: Theme.muted
+                                    font.family: Theme.monoFont
                                     font.pixelSize: Theme.fontMicro
-                                    font.weight: Font.DemiBold
-                                    font.letterSpacing: 0.8
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    Layout.preferredWidth: 84
+                                    horizontalAlignment: Text.AlignRight
+                                    visible: root.wide
+                                    text: senderRow.bitrate
+                                    color: Theme.text
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    Layout.preferredWidth: 52
+                                    horizontalAlignment: Text.AlignRight
+                                    visible: root.wide
+                                    text: senderRow.clients
+                                    color: Theme.muted
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                }
+
+                                Text {
+                                    Layout.preferredWidth: 60
+                                    horizontalAlignment: Text.AlignRight
+                                    visible: root.wide
+                                    text: senderRow.dropped
+                                    color: Theme.muted
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
                                 }
                             }
 
+                            // Narrow: the same fields as one wrapped mono line.
                             Text {
                                 Layout.fillWidth: true
-                                text: senderCard.target + " · " + senderCard.codec
-                                      + " · " + senderCard.fps + " · " + senderCard.bitrate
+                                Layout.leftMargin: Theme.space2 + 6
+                                visible: !root.wide
+                                text: senderRow.target + " · " + senderRow.codec
+                                      + " · " + senderRow.fps + " · " + senderRow.bitrate
                                 color: Theme.muted
                                 font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontMeta
+                                font.pixelSize: Theme.fontMicro
                                 elide: Text.ElideRight
                             }
 
                             Text {
                                 Layout.fillWidth: true
-                                text: senderCard.clients + " · " + senderCard.dropped
-                                      + " · " + senderCard.skipped + " · "
-                                      + senderCard.endpoint
+                                Layout.leftMargin: Theme.space2 + 6
+                                text: (root.wide
+                                       ? senderRow.endpoint
+                                       : senderRow.clients + " · " + senderRow.dropped
+                                         + " · " + senderRow.skipped + " · "
+                                         + senderRow.endpoint)
                                 color: Theme.faint
                                 font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontMicro
                                 elide: Text.ElideRight
                             }
+
+                            Rule { Layout.topMargin: 2 }
                         }
                     }
-                }
-
-                Text {
-                    Layout.fillWidth: true
-                    visible: statsBridge.linkSenderCount === 0
-                             && statsBridge.linkReceiverCount > 0
-                    text: qsTr("No senders are running. Receivers can still be listed below.")
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
-                    wrapMode: Text.WordWrap
-                }
-
-                // -------------------------------------------------- receivers
-                RowLayout {
-                    Layout.fillWidth: true
-                    visible: statsBridge.linkSenderCount > 0
-                             || statsBridge.linkReceiverCount > 0
-                    spacing: Theme.space3
 
                     Text {
                         Layout.fillWidth: true
-                        text: qsTr("Receivers")
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontBody
-                        font.weight: Font.DemiBold
-                    }
-
-                    Text {
-                        text: root.receiverCountText()
+                        visible: statsBridge.linkSenderCount === 0
+                                 && statsBridge.linkReceiverCount > 0
+                        text: qsTr("No senders are running. Receivers can still be listed below.")
                         color: Theme.faint
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontMeta
+                        wrapMode: Text.WordWrap
                     }
                 }
 
-                Repeater {
-                    model: statsBridge.linkReceivers
+                // -------------------------------------------------- receivers
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.space1
+                    visible: statsBridge.linkSenderCount > 0
+                             || statsBridge.linkReceiverCount > 0
 
-                    delegate: Rectangle {
-                        id: receiverCard
-
-                        required property string receiverId
-                        required property string receiverName
-                        required property string sender
-                        required property string health
-                        required property string healthText
-                        required property bool hasData
-                        required property string jitterText
-                        required property string ratesText
-                        required property string decodeText
-                        required property string windowText
-                        required property string receiverState
-                        required property string stateText
-                        required property string errorText
-                        required property string rateText
-
+                    RowLayout {
                         Layout.fillWidth: true
-                        implicitHeight: receiverBody.implicitHeight + Theme.space3 * 2
-                        color: Theme.surface
-                        radius: Theme.radiusControl
-                        border.width: Theme.borderWidth
-                        border.color: receiverCard.hasData
-                                      || receiverCard.receiverState !== "live"
-                                      ? root.healthColor(receiverCard.health)
-                                      : Theme.lineSoft
+                        spacing: Theme.space2
 
-                        ColumnLayout {
-                            id: receiverBody
-                            anchors.fill: parent
-                            anchors.margins: Theme.space3
-                            spacing: Theme.space2
+                        SectionLabel {
+                            text: qsTr("RECEIVING")
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Text {
+                            text: root.receiverCountText()
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                        }
+                    }
+
+                    // Wide: the per-mille table header. Columns line up with the
+                    // rows because every fixed width below is the same one.
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: Theme.space1
+                        visible: root.wide && statsBridge.linkReceiverCount > 0
+                        spacing: Theme.space2
+
+                        Item { Layout.preferredWidth: 6 }
+                        HeadCell {
+                            Layout.preferredWidth: 170
+                            rightAlign: false
+                            text: qsTr("RECEIVER")
+                        }
+                        HeadCell {
+                            Layout.preferredWidth: 56
+                            text: qsTr("DECODE p50")
+                        }
+                        HeadCell {
+                            Layout.preferredWidth: 56
+                            text: qsTr("DECODE p95")
+                        }
+                        HeadCell {
+                            Layout.preferredWidth: 48
+                            text: qsTr("LOST ‰")
+                        }
+                        HeadCell {
+                            Layout.preferredWidth: 48
+                            text: qsTr("LATE ‰")
+                        }
+                        HeadCell {
+                            Layout.preferredWidth: 52
+                            text: qsTr("REORDER")
+                        }
+                        Item { Layout.fillWidth: true }
+                        HeadCell {
+                            Layout.preferredWidth: 56
+                            text: qsTr("SAMPLES")
+                        }
+                        Item { Layout.preferredWidth: 56 }
+                    }
+
+                    Repeater {
+                        model: statsBridge.linkReceivers
+
+                        delegate: ColumnLayout {
+                            id: receiverRow
+
+                            required property string receiverId
+                            required property string receiverName
+                            required property string sender
+                            required property string health
+                            required property string healthText
+                            required property bool hasData
+                            required property int samples
+                            required property int lossPermille
+                            required property int latePermille
+                            required property real decodeP50
+                            required property real decodeP95
+                            required property int reordered
+                            required property real windowMs
+                            required property real jitterP95
+                            required property string stateText
+                            required property string receiverState
+                            required property string errorText
+                            required property string rateText
+
+                            Layout.fillWidth: true
+                            spacing: 0
+
+                            // Numbers are the health rule's own inputs: tint the
+                            // group when the worst of them is not healthy.
+                            readonly property color metricColor: receiverRow.hasData
+                                && receiverRow.health !== "ok" ? Theme.warn : Theme.text
+
+                            property var metrics: [
+                                { label: qsTr("DECODE p50"), value: receiverRow.decodeP50.toFixed(2) + " ms" },
+                                { label: qsTr("DECODE p95"), value: receiverRow.decodeP95.toFixed(2) + " ms" },
+                                { label: qsTr("JITTER p95"), value: receiverRow.jitterP95.toFixed(1) + " ms" },
+                                { label: qsTr("LOST"), value: receiverRow.lossPermille + " ‰" },
+                                { label: qsTr("LATE"), value: receiverRow.latePermille + " ‰" },
+                                { label: qsTr("REORDER"), value: "" + receiverRow.reordered },
+                                { label: qsTr("WINDOW"), value: (receiverRow.windowMs / 1000).toFixed(2) + " s" },
+                                { label: qsTr("SAMPLES"), value: "" + receiverRow.samples }
+                            ]
 
                             RowLayout {
                                 Layout.fillWidth: true
+                                Layout.preferredHeight: Theme.rowTable
                                 spacing: Theme.space2
 
                                 Rectangle {
                                     Layout.preferredWidth: 6
                                     Layout.preferredHeight: 6
                                     radius: 3
-                                    color: root.healthColor(receiverCard.health)
+                                    color: root.healthColor(receiverRow.health)
+                                }
+
+                                ColumnLayout {
+                                    Layout.preferredWidth: root.wide ? 170 : -1
+                                    Layout.fillWidth: !root.wide
+                                    spacing: 0
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: Theme.space2
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: receiverRow.receiverName
+                                            color: Theme.text
+                                            font.family: Theme.uiFont
+                                            font.pixelSize: Theme.fontTable
+                                            font.weight: Font.DemiBold
+                                            elide: Text.ElideRight
+                                        }
+
+                                        StatusChip {
+                                            text: receiverRow.healthText
+                                            tone: root.healthColor(receiverRow.health)
+                                        }
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: receiverRow.stateText
+                                              + (receiverRow.stateText !== ""
+                                                 && receiverRow.sender !== ""
+                                                 ? " · " + receiverRow.sender : "")
+                                              + (receiverRow.receiverState === "live"
+                                                 && receiverRow.rateText !== "—"
+                                                 ? " · " + receiverRow.rateText : "")
+                                        color: receiverRow.receiverState === "live"
+                                               ? Theme.ok
+                                               : receiverRow.receiverState === "error"
+                                                 ? Theme.warn : Theme.muted
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMicro
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                // Wide numeric cells.
+                                Text {
+                                    Layout.preferredWidth: 56
+                                    horizontalAlignment: Text.AlignRight
+                                    visible: root.wide && receiverRow.hasData
+                                    text: receiverRow.decodeP50.toFixed(2)
+                                    color: receiverRow.metricColor
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontTable
+                                }
+                                Text {
+                                    Layout.preferredWidth: 56
+                                    horizontalAlignment: Text.AlignRight
+                                    visible: root.wide && receiverRow.hasData
+                                    text: receiverRow.decodeP95.toFixed(1)
+                                    color: receiverRow.metricColor
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontTable
+                                }
+                                Text {
+                                    Layout.preferredWidth: 48
+                                    horizontalAlignment: Text.AlignRight
+                                    visible: root.wide && receiverRow.hasData
+                                    text: "" + receiverRow.lossPermille
+                                    color: receiverRow.metricColor
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontTable
+                                }
+                                Text {
+                                    Layout.preferredWidth: 48
+                                    horizontalAlignment: Text.AlignRight
+                                    visible: root.wide && receiverRow.hasData
+                                    text: "" + receiverRow.latePermille
+                                    color: receiverRow.metricColor
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontTable
+                                }
+                                Text {
+                                    Layout.preferredWidth: 52
+                                    horizontalAlignment: Text.AlignRight
+                                    visible: root.wide && receiverRow.hasData
+                                    text: "" + receiverRow.reordered
+                                    color: Theme.muted
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontTable
                                 }
 
                                 Text {
                                     Layout.fillWidth: true
-                                    text: receiverCard.receiverName
-                                    color: Theme.text
+                                    visible: root.wide && !receiverRow.hasData
+                                    text: receiverRow.receiverState === "live"
+                                          ? qsTr("no data — connected, waiting for frames")
+                                          : qsTr("no data — last window unavailable")
+                                    color: Theme.faint
                                     font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontBody
-                                    font.weight: Font.DemiBold
+                                    font.pixelSize: Theme.fontMicro
+                                    font.italic: true
                                     elide: Text.ElideRight
                                 }
 
-                                // A pill, not a saturated fill: health is a
-                                // status, the Reset button is the action.
-                                Rectangle {
-                                    implicitWidth: healthLabel.implicitWidth
-                                                  + Theme.space3
-                                    implicitHeight: 18
-                                    radius: Theme.pill(height)
-                                    color: Qt.rgba(root.healthColor(receiverCard.health).r,
-                                                   root.healthColor(receiverCard.health).g,
-                                                   root.healthColor(receiverCard.health).b,
-                                                   receiverCard.hasData ? 0.16 : 0.08)
+                                Item {
+                                    Layout.fillWidth: true
+                                    visible: root.wide && receiverRow.hasData
+                                }
 
-                                    Text {
-                                        id: healthLabel
-                                        anchors.centerIn: parent
-                                        text: receiverCard.healthText
-                                        color: root.healthColor(receiverCard.health)
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMicro
-                                        font.weight: Font.DemiBold
-                                    }
+                                Text {
+                                    Layout.preferredWidth: 56
+                                    horizontalAlignment: Text.AlignRight
+                                    visible: root.wide
+                                    text: "" + receiverRow.samples
+                                    color: receiverRow.hasData ? Theme.muted : Theme.faint
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontTable
                                 }
 
                                 FerrousButton {
@@ -361,54 +642,66 @@ Rectangle {
                                     compact: true
                                     implicitHeight: Theme.controlSm
                                     Accessible.name: qsTr("Reset the quality window for %1")
-                                                    .arg(receiverCard.receiverName)
+                                                    .arg(receiverRow.receiverName)
                                     ToolTip.visible: hovered
                                     ToolTip.text: qsTr("Clear this receiver's measurement window; "
                                                        + "the receiver keeps running")
                                     ToolTip.delay: 400
                                     onClicked: statsBridge.resetLinkQuality(
-                                                   receiverCard.receiverId,
-                                                   receiverCard.receiverName)
+                                                   receiverRow.receiverId,
+                                                   receiverRow.receiverName)
                                 }
                             }
 
-                            Text {
+                            // Narrow: the same numbers as wrapped metric cells.
+                            GridLayout {
                                 Layout.fillWidth: true
-                                text: qsTr("source %1 · sender %2")
-                                      .arg(receiverCard.receiverId)
-                                      .arg(receiverCard.sender)
-                                color: Theme.faint
-                                font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontMeta
-                                elide: Text.ElideRight
-                            }
+                                Layout.leftMargin: Theme.space2 + 6
+                                Layout.topMargin: Theme.space1
+                                columns: root.width >= 420 ? 4 : 2
+                                columnSpacing: Theme.space3
+                                rowSpacing: Theme.space2
+                                visible: !root.wide && receiverRow.hasData
+                                opacity: receiverRow.receiverState === "live" ? 1 : 0.55
 
-                            // Live state first, rates next: the quality rows below can
-                            // be the last window of a link that dropped ten minutes ago.
-                            Text {
-                                Layout.fillWidth: true
-                                text: receiverCard.receiverState === "live"
-                                      && receiverCard.rateText !== "—"
-                                      ? receiverCard.stateText + " · " + receiverCard.rateText
-                                      : receiverCard.stateText
-                                color: receiverCard.receiverState === "live"
-                                       ? Theme.ok
-                                       : receiverCard.receiverState === "error"
-                                         ? Theme.warn
-                                         : Theme.muted
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontBody
-                                font.weight: Font.DemiBold
-                                elide: Text.ElideRight
+                                Repeater {
+                                    model: receiverRow.metrics
+
+                                    delegate: ColumnLayout {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        spacing: 0
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: modelData.label
+                                            color: Theme.faint
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: Theme.fontMicro
+                                            font.letterSpacing: 0.4
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: modelData.value
+                                            color: receiverRow.metricColor
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: Theme.fontTable
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+                                }
                             }
 
                             // The receiver's own error text, amber (never red: red is
                             // on-air/destructive).
                             Text {
                                 Layout.fillWidth: true
-                                visible: receiverCard.receiverState === "error"
-                                         && receiverCard.errorText !== ""
-                                text: receiverCard.errorText
+                                Layout.leftMargin: Theme.space2 + 6
+                                visible: receiverRow.receiverState === "error"
+                                         && receiverRow.errorText !== ""
+                                text: receiverRow.errorText
                                 color: Theme.warn
                                 font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontTable
@@ -417,9 +710,10 @@ Rectangle {
 
                             Text {
                                 Layout.fillWidth: true
-                                visible: receiverCard.receiverState === "offline"
+                                Layout.leftMargin: Theme.space2 + 6
+                                visible: receiverRow.receiverState === "offline"
                                 text: qsTr("No connection to the sender. The receiver retries "
-                                           + "every 2 s; the numbers below are its last window.")
+                                           + "every 2 s; the numbers above are its last window.")
                                 color: Theme.muted
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontTable
@@ -429,8 +723,10 @@ Rectangle {
                             // No samples is a state, not a zero row.
                             Text {
                                 Layout.fillWidth: true
-                                visible: !receiverCard.hasData
-                                         && receiverCard.receiverState === "live"
+                                Layout.leftMargin: Theme.space2 + 6
+                                visible: !receiverRow.hasData
+                                         && receiverRow.receiverState === "live"
+                                         && !root.wide
                                 text: qsTr("No data — waiting for frames (0 samples in "
                                            + "the measurement window).")
                                 color: Theme.muted
@@ -439,99 +735,22 @@ Rectangle {
                                 wrapMode: Text.WordWrap
                             }
 
-                            GridLayout {
-                                Layout.fillWidth: true
-                                visible: receiverCard.hasData
-                                // Stale numbers must look stale: a dead link keeps its
-                                // last window until it reconnects.
-                                opacity: receiverCard.receiverState === "live" ? 1 : 0.55
-                                columns: 2
-                                columnSpacing: Theme.space4
-                                rowSpacing: Theme.space1
-
-                                Text {
-                                    Layout.preferredWidth: 76
-                                    text: qsTr("Jitter")
-                                    color: Theme.faint
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMeta
-                                }
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: receiverCard.jitterText
-                                    color: Theme.muted
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: Theme.fontTable
-                                    elide: Text.ElideRight
-                                }
-
-                                Text {
-                                    Layout.preferredWidth: 76
-                                    text: qsTr("Loss / late")
-                                    color: Theme.faint
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMeta
-                                }
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: receiverCard.ratesText
-                                    color: Theme.muted
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: Theme.fontTable
-                                    elide: Text.ElideRight
-                                }
-
-                                Text {
-                                    Layout.preferredWidth: 76
-                                    text: qsTr("Decode")
-                                    color: Theme.faint
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMeta
-                                }
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: receiverCard.decodeText
-                                    color: Theme.muted
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: Theme.fontTable
-                                    elide: Text.ElideRight
-                                }
-
-                                Text {
-                                    Layout.preferredWidth: 76
-                                    text: qsTr("Window")
-                                    color: Theme.faint
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMeta
-                                }
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: receiverCard.windowText
-                                    color: Theme.muted
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: Theme.fontTable
-                                    elide: Text.ElideRight
-                                }
-                            }
+                            Rule { Layout.topMargin: 2 }
                         }
                     }
-                }
 
-                Text {
-                    Layout.fillWidth: true
-                    visible: statsBridge.linkReceiverCount === 0
-                             && statsBridge.linkSenderCount > 0
-                    text: qsTr("No running receivers. A receiver row appears while its "
-                               + "Link source is running; a disconnected receiver stays "
-                               + "listed and says so.")
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
-                    wrapMode: Text.WordWrap
+                    Text {
+                        Layout.fillWidth: true
+                        visible: statsBridge.linkReceiverCount === 0
+                                 && statsBridge.linkSenderCount > 0
+                        text: qsTr("No running receivers. A receiver row appears while its "
+                                   + "Link source is running; a disconnected receiver stays "
+                                   + "listed and says so.")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMeta
+                        wrapMode: Text.WordWrap
+                    }
                 }
 
                 // ------------------------------------------------- empty state
@@ -555,37 +774,38 @@ Rectangle {
                     Layout.fillWidth: true
                     visible: statsBridge.linkSenderCount > 0
                              || statsBridge.linkReceiverCount > 0
-                    spacing: Theme.space2
+                    spacing: Theme.space1
+
+                    Rule {}
+
+                    Text {
+                        Layout.fillWidth: true
+                        Layout.topMargin: Theme.space1
+                        text: statsBridge.linkHealthThresholdsText
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
 
                     Text {
                         Layout.fillWidth: true
                         text: qsTr("Rates are per mille (‰) of frames in the measured "
-                                   + "window, not percentages. Samples 0 means no data: "
-                                   + "the link has not measured a window yet, which is "
-                                   + "not the same as a perfect link.")
+                                   + "window, not percentages. Samples 0 means no data, "
+                                   + "which is not the same as a perfect link.")
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
 
                     Text {
                         Layout.fillWidth: true
-                        text: qsTr("Reset clears the quality window only. The receiver "
-                                   + "keeps running and its lifetime frame counters are "
-                                   + "untouched.")
+                        text: qsTr("Reset clears the quality window only; the receiver keeps "
+                                   + "running and its lifetime frame counters are untouched.")
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
-                        wrapMode: Text.WordWrap
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: statsBridge.linkHealthThresholdsText
-                        color: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
 
@@ -595,34 +815,21 @@ Rectangle {
                         text: statsBridge.lastLinkResetText
                         color: Theme.muted
                         font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
 
                     Text {
                         Layout.fillWidth: true
-                        text: qsTr("A receiver's live state (connected, error, fps, kbps, "
-                                   + "RTT, latency) comes from the running receiver. Its last "
-                                   + "quality window survives a disconnect, so the card dims "
-                                   + "those numbers while the link is down.")
+                        text: qsTr("Sender codec and fps come from the saved Link settings; "
+                                   + "the runtime snapshot carries counters, the receiver's "
+                                   + "live state and its quality window. A window that "
+                                   + "survives a disconnect is dimmed while the link is down.")
                         color: Theme.faint
                         font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
+                        font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
                     }
-                }
-
-                Text {
-                    Layout.fillWidth: true
-                    visible: statsBridge.linkSenderCount > 0
-                             || statsBridge.linkReceiverCount > 0
-                    text: qsTr("Sender codec and fps come from the saved Link settings; "
-                               + "the runtime snapshot carries counters, the receiver's "
-                               + "live state and its quality window.")
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
-                    wrapMode: Text.WordWrap
                 }
             }
         }

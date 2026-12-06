@@ -2,11 +2,22 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// TikTok LIVE dock: Streamlabs sign-in, the room title/category/mature settings
-// and Go Live / Cancel / End Live. The headless service lives behind
-// `tiktokBridge` (ferrous_tiktok_ffi.dll); this panel never touches the RTMP
-// key. When the DLL is absent the dock says so and the rest of the shell keeps
-// working.
+// TikTok LIVE dock: Streamlabs sign-in, the room (title, game/topic, mature)
+// and Go LIVE / Cancel / End LIVE.
+//
+// Refreshed against docs/mockups/ui-tiktok.html (§1): three real states instead
+// of one long form — signed out explains the sign-in, ready shows the account
+// and the room being built, on air replaces the form with the six numbers a
+// TikTok streamer watches plus one destructive action. A failure is an inline
+// note that names the bridge's own reason (docs/mockups/README.md "Honesty").
+//
+// The headless service lives behind `tiktokBridge` (ferrous_tiktok_ffi.dll);
+// this panel never touches the RTMP key. `tiktokBridge.goLive()` asks the
+// service to create the room, the bridge's `take_start_result()` hands the
+// server/key straight to the engine output and wipes its own copy — the key is
+// never a property, a field, a log line or a settings entry here (see the
+// marked hand-off in the room form). When the DLL is absent the dock says so
+// and the rest of the shell keeps working.
 //
 // Closed by default in the KDDW layout; open it from View → TikTok LIVE dock.
 Rectangle {
@@ -19,564 +30,944 @@ Rectangle {
     readonly property bool canGoLive: ready && !tiktokBridge.live
                                       && !tiktokBridge.startPending
 
+    function openLogin() {
+        if (tiktokBridge.loginUrl.length > 0)
+            Qt.openUrlExternally(tiktokBridge.loginUrl)
+    }
+
+    // ------------------------------------------------------------ live state
+    // Panel-local reading of the bridge, so the body below is a state machine
+    // instead of nested ternaries. Deliberately not part of the public surface:
+    // the dock keeps exactly the members Main.qml and the verify cases know.
+    QtObject {
+        id: phase
+
+        readonly property bool onAir: tiktokBridge.live
+        readonly property bool starting: tiktokBridge.startPending
+        readonly property bool ending: tiktokBridge.liveStatus === 3
+        readonly property bool failed: tiktokBridge.liveStatus === 4
+        readonly property bool signedIn: tiktokBridge.signedIn
+        readonly property bool signingIn: tiktokBridge.signingIn
+        readonly property bool checking: tiktokBridge.accountState === 2
+        readonly property bool expired: tiktokBridge.accountState === 5
+        readonly property bool accountFailed: tiktokBridge.accountState === 4
+
+        readonly property string handle: tiktokBridge.username.length > 0
+                                         ? "@" + tiktokBridge.username : ""
+
+        // The mockup's header chip, named from the bridge's own states.
+        readonly property string chip: onAir ? qsTr("\u25CF ON AIR")
+                                      : ending ? qsTr("ending")
+                                      : starting ? qsTr("creating room")
+                                      : signedIn ? (tiktokBridge.canBeLive ? qsTr("ready")
+                                                                          : qsTr("LIVE not enabled"))
+                                      : expired ? qsTr("sign-in expired")
+                                      : accountFailed ? qsTr("account check failed")
+                                      : signingIn ? qsTr("signing in")
+                                      : checking ? qsTr("checking the sign-in")
+                                      : qsTr("not connected")
+
+        readonly property color chipTone:
+            onAir ? Theme.live
+            : starting || expired || accountFailed ? Theme.warn
+            : signedIn ? (tiktokBridge.canBeLive ? Theme.ok : Theme.warn)
+            : signingIn || checking ? Theme.accent
+            : Theme.muted
+
+        // A filled chip is reserved for on air, exactly like the tally.
+        readonly property bool chipFilled: onAir
+
+        readonly property string accountName:
+            signedIn ? (handle.length > 0 ? handle : qsTr("Signed in"))
+            : signingIn ? qsTr("Signing in\u2026")
+            : checking ? qsTr("Checking account\u2026")
+            : expired ? qsTr("Sign-in expired")
+            : accountFailed ? qsTr("Account check failed")
+            : qsTr("No account")
+
+        readonly property string accountDetail:
+            signedIn ? (tiktokBridge.canBeLive ? qsTr("can create a LIVE room")
+                                               : qsTr("this account cannot create a LIVE room"))
+            : signingIn ? qsTr("finish in your browser")
+            : checking ? qsTr("reading the stored Streamlabs sign-in")
+            : qsTr("sign in to start a LIVE")
+
+        readonly property string signInText:
+            signingIn ? qsTr("Finish the sign-in in your browser; this dock updates itself.")
+            : checking ? qsTr("Checking the stored Streamlabs sign-in\u2026")
+            : expired ? qsTr("The stored sign-in was rejected. Sign in again.")
+            : accountFailed ? qsTr("The account check failed. Sign in again to replace the stored token.")
+            : qsTr("Sign in with Streamlabs to create the TikTok LIVE room.")
+
+        // Never a live-looking button that cannot work (README "Honesty").
+        readonly property string goLiveReason:
+            signedIn ? (tiktokBridge.canBeLive ? "" : qsTr("Unavailable: this account cannot create a LIVE room."))
+            : qsTr("Unavailable until you sign in.")
+
+        readonly property string roomLine: tiktokBridge.roomId.length > 0
+                                           ? qsTr("Room %1").arg(tiktokBridge.roomId)
+                                           : qsTr("Room pending")
+
+        readonly property string railLabel:
+            !root.available ? qsTr("Bridge unavailable")
+            : onAir ? qsTr("On air")
+            : starting ? qsTr("Creating room")
+            : signedIn ? (tiktokBridge.canBeLive ? qsTr("Ready") : qsTr("Signed in"))
+            : qsTr("Not connected")
+
+        readonly property string railDetail:
+            onAir ? (handle.length > 0 ? handle : roomLine)
+            : signedIn ? handle
+            : ""
+
+        // -------------------------------------------------------- formatting
+        function pad2(v) {
+            return v < 10 ? "0" + v : "" + v
+        }
+
+        // 01:12:44 — the mockup's timer, from the bridge's liveElapsedMs.
+        function elapsed(ms) {
+            let total = Math.floor(Number(ms) / 1000)
+            if (!(total > 0))
+                total = 0
+            return pad2(Math.floor(total / 3600)) + ":"
+                    + pad2(Math.floor((total % 3600) / 60)) + ":" + pad2(total % 60)
+        }
+
+        // One decimal only where it carries information: 742, 1.2k, 18.4k.
+        function compact(value) {
+            const n = Number(value)
+            if (!(n > 0))
+                return "0"
+            if (n >= 1000000)
+                return trimOne(n / 1000000) + "m"
+            if (n >= 1000)
+                return trimOne(n / 1000) + "k"
+            return "" + Math.round(n)
+        }
+
+        function trimOne(x) {
+            const s = x.toFixed(1)
+            return s.substring(s.length - 2) === ".0" ? s.substring(0, s.length - 2) : s
+        }
+
+        // "—" is "no data", not zero (docs/mockups/README.md "Honesty"): the
+        // folded numbers belong to a room, and there is no room until on air.
+        function stat(value) {
+            return onAir ? compact(value) : "\u2014"
+        }
+
+        function initials(name) {
+            const s = ("" + name).replace(/^@/, "").trim()
+            if (s.length === 0)
+                return "?"
+            const parts = s.split(/[._\-\s]+/).filter(function (part) { return part.length > 0 })
+            if (parts.length >= 2)
+                return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase()
+            return s.substring(0, 2).toUpperCase()
+        }
+    }
+
+    // ---------------------------------------------------------------- pieces
     color: Theme.panelFill
     radius: Theme.radius
     border.width: 1
     border.color: Theme.lineSoft
+
+    // 20 px pill for every state label (chip radius = h / 2).
+    component Pill: Rectangle {
+        id: pill
+        property string label: ""
+        property color tone: Theme.muted
+        property bool filled: false
+
+        implicitWidth: pillText.implicitWidth + Theme.space3 * 2
+        implicitHeight: 20
+        radius: Theme.pill(implicitHeight)
+        color: pill.filled ? pill.tone : Qt.rgba(pill.tone.r, pill.tone.g, pill.tone.b, 0.10)
+        border.width: pill.filled ? 0 : Theme.borderWidth
+        border.color: Qt.rgba(pill.tone.r, pill.tone.g, pill.tone.b, 0.45)
+
+        Text {
+            id: pillText
+            anchors.centerIn: parent
+            text: pill.label
+            color: pill.filled ? Theme.accentInk : pill.tone
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMeta
+            font.weight: Font.DemiBold
+            font.letterSpacing: 0.5
+        }
+    }
 
     component Field: FerrousField {
         Layout.fillWidth: true
         fill: Theme.panel
     }
 
-    component Toggle: FerrousButton {
-        checkable: true
-        compact: true
-        implicitWidth: 46
-        text: checked ? "On" : "Off"
-    }
+    // One number of an on-air room: 9 px tracked label under a mono value.
+    component Metric: Rectangle {
+        id: metric
+        property string label: ""
+        property string value: "\u2014"
 
-    function openLogin() {
-        if (tiktokBridge.loginUrl.length > 0)
-            Qt.openUrlExternally(tiktokBridge.loginUrl)
-    }
+        Layout.fillWidth: true
+        implicitHeight: 40
+        radius: Theme.radiusSm
+        color: Theme.bg
+        border.width: Theme.borderWidth
+        border.color: Theme.border
 
-    // ------------------------------------------------------------ unavailable
-    ColumnLayout {
-        anchors.fill: parent
-        anchors.margins: Theme.space4
-        spacing: Theme.space3
-        visible: !root.available
+        Column {
+            anchors.centerIn: parent
+            spacing: Theme.space1
 
-        Text {
-            text: "TIKTOK LIVE"
-            color: Theme.faint
-            font.family: Theme.uiFont
-            font.pixelSize: Theme.fontMeta
-            font.bold: true
-            font.letterSpacing: 1.2
-        }
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: metric.value
+                color: Theme.text
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontTitle
+                font.weight: Font.DemiBold
+            }
 
-        Rectangle {
-            Layout.fillWidth: true
-            implicitHeight: unavailableColumn.implicitHeight + 24
-            radius: Theme.radiusSm
-            color: Theme.surface
-            border.width: 1
-            border.color: Theme.border
-
-            ColumnLayout {
-                id: unavailableColumn
-                anchors.fill: parent
-                anchors.margins: Theme.space4
-                spacing: Theme.space3
-
-                Text {
-                    Layout.fillWidth: true
-                    text: "TikTok bridge unavailable"
-                    color: Theme.warn
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontTitle
-                    font.bold: true
-                }
-
-                Text {
-                    Layout.fillWidth: true
-                    text: "The dock is disabled; the rest of the shell works as usual."
-                    color: Theme.muted
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontTable
-                    wrapMode: Text.WordWrap
-                }
-
-                Text {
-                    Layout.fillWidth: true
-                    text: tiktokBridge.detail.length > 0
-                          ? tiktokBridge.detail
-                          : "ferrous_tiktok_ffi.dll could not be loaded."
-                    color: Theme.faint
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMeta
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                    maximumLineCount: 12
-                    elide: Text.ElideRight
-                }
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: metric.label
+                color: Theme.faint
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontMicro
+                font.letterSpacing: 0.7
             }
         }
-
-        Item { Layout.fillHeight: true }
     }
 
-    // --------------------------------------------------------------- available
-    ColumnLayout {
-        anchors.fill: parent
-        anchors.margins: Theme.space4
-        spacing: Theme.space3
-        visible: root.available
+    // Inline failure: the bridge's own sentence plus one meaningful action.
+    component Note: Rectangle {
+        id: note
+        property string message: ""
+        property string actionText: ""
+
+        signal actionClicked()
+
+        Layout.fillWidth: true
+        implicitHeight: noteLayout.implicitHeight + Theme.space3 * 2
+        radius: Theme.radiusSm
+        color: Qt.rgba(Theme.live.r, Theme.live.g, Theme.live.b, 0.10)
+        border.width: Theme.borderWidth
+        border.color: Qt.rgba(Theme.live.r, Theme.live.g, Theme.live.b, 0.40)
 
         RowLayout {
-            Layout.fillWidth: true
+            id: noteLayout
+            anchors.fill: parent
+            anchors.margins: Theme.space3
             spacing: Theme.space3
 
             Text {
-                text: "TIKTOK LIVE"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
-                font.bold: true
-                font.letterSpacing: 1.2
+                Layout.alignment: Qt.AlignTop
+                text: "\uE7BA"                      // Segoe MDL2 Assets: warning
+                color: Theme.live
+                font.family: Theme.iconFont
+                font.pixelSize: Theme.iconSm
             }
 
-            Item { Layout.fillWidth: true }
+            Text {
+                Layout.fillWidth: true
+                text: note.message
+                color: Theme.text
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontTable
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+            }
 
-            Rectangle {
-                implicitWidth: accountChip.implicitWidth + 14
-                height: 20
-                radius: 10
-                color: Theme.surface
-                border.width: 1
-                border.color: tiktokBridge.live ? Theme.live
-                              : tiktokBridge.signedIn ? Theme.ok : Theme.border
-
-                Row {
-                    id: accountChip
-                    anchors.centerIn: parent
-                    spacing: Theme.space2
-
-                    Rectangle {
-                        width: 6
-                        height: 6
-                        radius: 3
-                        color: tiktokBridge.live ? Theme.live
-                               : tiktokBridge.signedIn ? Theme.ok
-                               : tiktokBridge.signingIn ? Theme.warn : Theme.faint
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
-
-                    Text {
-                        text: tiktokBridge.signedIn
-                              ? "@" + (tiktokBridge.username.length > 0
-                                       ? tiktokBridge.username : "signed-in")
-                              : tiktokBridge.accountStateText
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
-                        elide: Text.ElideRight
-                        width: Math.min(implicitWidth, 200)
-                    }
-                }
+            FerrousButton {
+                visible: note.actionText !== ""
+                text: note.actionText
+                compact: true
+                onClicked: note.actionClicked()
             }
         }
+    }
 
-        // ---------------------------------------------------------- sign-in card
-        Rectangle {
+    // ------------------------------------------------------------------ frame
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        // KDDW owns the 30 px title bar; this is the one header a dock guest has.
+        // No ⋯ menu: Main.qml has no dockCommand wiring for "tiktok" yet, and a
+        // menu that cannot float or close this dock would be a dead action.
+        DockRail {
             Layout.fillWidth: true
-            implicitHeight: signInColumn.implicitHeight + 20
-            radius: Theme.radiusSm
-            color: Theme.surface
-            border.width: 1
-            border.color: tiktokBridge.needsSignIn ? Theme.border : Theme.lineSoft
+            label: phase.railLabel
+            detail: phase.railDetail
+            showMenu: false
+        }
+
+        // A dock can be squeezed; the body scrolls instead of clipping the
+        // Go LIVE row off the bottom (docs/mockups/README.md: no clipped
+        // container).
+        Flickable {
+            id: scroller
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            contentWidth: width
+            contentHeight: body.y + body.implicitHeight + Theme.space4
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { }
 
             ColumnLayout {
-                id: signInColumn
-                anchors.fill: parent
-                anchors.margins: 10
+                id: body
+                x: Theme.space4
+                y: Theme.space3
+                width: scroller.width - Theme.space4 * 2
                 spacing: Theme.space3
 
+                // ------------------------------------------------ state header
                 RowLayout {
                     Layout.fillWidth: true
+                    visible: root.available
+                    spacing: Theme.space3
+
+                    Pill {
+                        Layout.alignment: Qt.AlignVCenter
+                        label: phase.chip
+                        tone: phase.chipTone
+                        filled: phase.chipFilled
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    Text {
+                        Layout.alignment: Qt.AlignVCenter
+                        visible: phase.handle.length > 0 && !phase.onAir
+                        text: phase.handle
+                        color: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                        elide: Text.ElideRight
+                    }
+                }
+
+                // ------------------------------------------------- unavailable
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: !root.available
                     spacing: Theme.space3
 
                     Text {
                         Layout.fillWidth: true
-                        text: tiktokBridge.signedIn
-                              ? (tiktokBridge.canBeLive
-                                 ? "Signed in to Streamlabs. The room and its key are created on Go Live."
-                                 : "Signed in, but this TikCode cannot create a LIVE room.")
-                              : tiktokBridge.signingIn
-                                ? "Finish the sign-in in your browser; this dock updates itself."
-                                : tiktokBridge.accountState === 2
-                                  ? "Checking the stored Streamlabs sign-in…"
-                                  : "Sign in with Streamlabs to create the TikTok LIVE room."
+                        text: qsTr("TikTok bridge unavailable")
+                        color: Theme.text
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontTitle
+                        font.weight: Font.DemiBold
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: qsTr("The dock is disabled; the rest of the shell works as usual.")
+                        color: Theme.muted
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontBody
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: tiktokBridge.detail.length > 0
+                              ? tiktokBridge.detail
+                              : qsTr("ferrous_tiktok_ffi.dll could not be loaded.")
+                        color: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMeta
+                        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                        textFormat: Text.PlainText
+                    }
+                }
+
+                // ------------------------------------------------------ account
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: 46
+                    visible: root.available && !phase.onAir
+                    radius: Theme.radiusSm
+                    color: Theme.surface
+                    border.width: 1
+                    border.color: Theme.line
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: Theme.space3
+                        anchors.rightMargin: Theme.space3
+                        spacing: Theme.space3
+
+                        Rectangle {
+                            implicitWidth: 26
+                            implicitHeight: 26
+                            radius: Theme.pill(implicitHeight)
+                            color: Theme.accentSoft
+                            border.width: 1
+                            border.color: Theme.accentDim
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: phase.initials(tiktokBridge.username)
+                                color: Theme.text
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMeta
+                                font.weight: Font.DemiBold
+                            }
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 0
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: phase.accountName
+                                color: Theme.text
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontBody
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                                textFormat: Text.PlainText
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: phase.accountDetail
+                                color: Theme.faint
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        FerrousButton {
+                            visible: phase.signedIn
+                            text: qsTr("Check")
+                            compact: true
+                            onClicked: tiktokBridge.checkAccount()
+                        }
+
+                        FerrousButton {
+                            visible: phase.signedIn
+                            text: qsTr("Sign out")
+                            compact: true
+                            onClicked: tiktokBridge.signOut()
+                        }
+                    }
+                }
+
+                // ------------------------------------------------------- sign-in
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: root.available && !phase.signedIn
+                    spacing: Theme.space3
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: phase.signInText
                         color: Theme.muted
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable
                         wrapMode: Text.WordWrap
                     }
 
-                    FerrousButton {
-                        visible: tiktokBridge.signedIn
-                        text: "Check"
-                        compact: true
-                        onClicked: tiktokBridge.checkAccount()
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: tiktokBridge.signingIn && tiktokBridge.loginUrl.length > 0
+                        spacing: Theme.space3
+
+                        Field {
+                            id: loginField
+                            readOnly: true
+                            text: tiktokBridge.loginUrl
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMeta
+                            onActiveFocusChanged: cursorPosition = 0
+                        }
+
+                        FerrousButton {
+                            text: qsTr("Open page")
+                            compact: true
+                            onClicked: root.openLogin()
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: !tiktokBridge.signingIn && tiktokBridge.loginUrl.length === 0
+                        text: qsTr("Opens the Streamlabs sign-in page in your browser.")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
                     }
 
                     FerrousButton {
-                        visible: tiktokBridge.signedIn
-                        text: "Sign out"
-                        compact: true
-                        onClicked: tiktokBridge.signOut()
-                    }
-
-                    FerrousButton {
-                        visible: !tiktokBridge.signedIn && !tiktokBridge.signingIn
-                                 && tiktokBridge.accountState !== 2
-                        text: "Sign in"
-                        compact: true
+                        Layout.fillWidth: true
+                        visible: !tiktokBridge.signingIn && tiktokBridge.accountState !== 2
+                        text: qsTr("Sign in to TikTok")
                         accent: true
                         onClicked: tiktokBridge.signIn()
                     }
                 }
 
-                RowLayout {
+                // ---------------------------------------------------------- room
+                ColumnLayout {
                     Layout.fillWidth: true
-                    visible: tiktokBridge.signingIn && tiktokBridge.loginUrl.length > 0
+                    visible: root.available && !phase.onAir
                     spacing: Theme.space3
 
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.space3
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: qsTr("LIVE title")
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMeta
+                        }
+
+                        Text {
+                            text: qsTr("%1 / 120 characters").arg(titleField.text.length)
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                        }
+                    }
+
                     Field {
-                        id: loginField
-                        readOnly: true
-                        text: tiktokBridge.loginUrl
-                        color: Theme.faint
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMeta
-                        onActiveFocusChanged: cursorPosition = 0
+                        id: titleField
+                        text: tiktokBridge.title
+                        placeholderText: qsTr("What's your LIVE about?")
+                        maximumLength: 120
+
+                        onEditingFinished: tiktokBridge.setTitle(text)
                     }
 
-                    FerrousButton {
-                        text: "Open page"
-                        compact: true
-                        onClicked: root.openLogin()
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.space3
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: qsTr("Game or topic")
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMeta
+                        }
+
+                        Text {
+                            Layout.maximumWidth: 160
+                            visible: tiktokBridge.categoryId.length > 0
+                            text: tiktokBridge.categoryName
+                            color: Theme.accent
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                            elide: Text.ElideRight
+                        }
                     }
-                }
 
-                Text {
-                    Layout.fillWidth: true
-                    visible: tiktokBridge.accountError.length > 0
-                    text: tiktokBridge.accountError
-                    color: Theme.warn
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
-                    wrapMode: Text.WordWrap
-                }
+                    Field {
+                        id: categoryField
+                        text: tiktokBridge.categoryQuery
+                        placeholderText: qsTr("Search games and topics\u2026")
 
-                Text {
-                    Layout.fillWidth: true
-                    visible: tiktokBridge.accountState === 5 /* expired */
-                    text: "The stored sign-in was rejected. Sign in again."
-                    color: Theme.warn
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
-                    wrapMode: Text.WordWrap
-                }
-            }
-        }
-
-        // ----------------------------------------------------------- room setup
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: Theme.space3
-
-            Text {
-                Layout.fillWidth: true
-                text: "Use TikTok for the next stream"
-                color: Theme.text
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
-            }
-
-            Text {
-                text: "creates the room and fills the key"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMicro
-            }
-
-            Toggle {
-                id: enabledToggle
-                checked: tiktokBridge.enabled
-                onClicked: tiktokBridge.setEnabled(checked)
-            }
-        }
-
-        Connections {
-            target: tiktokBridge
-            function onSettingsChanged() {
-                enabledToggle.checked = tiktokBridge.enabled
-                matureToggle.checked = tiktokBridge.mature
-                if (!titleField.activeFocus)
-                    titleField.text = tiktokBridge.title
-                if (!categoryField.activeFocus)
-                    categoryField.text = tiktokBridge.categoryQuery
-            }
-            function onSnapshotChanged() {
-                if (!titleField.activeFocus)
-                    titleField.text = tiktokBridge.title
-                if (!categoryField.activeFocus)
-                    categoryField.text = tiktokBridge.categoryQuery
-            }
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: Theme.space2
-
-            Text {
-                text: "Title"
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
-                Layout.preferredWidth: 52
-            }
-
-            Field {
-                id: titleField
-                text: tiktokBridge.title
-                placeholderText: "What's your LIVE about?"
-                maximumLength: 120
-
-                onEditingFinished: tiktokBridge.setTitle(text)
-
-                Text {
-                    id: titleCount
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.rightMargin: 7
-                    text: titleField.text.length + " / 120"
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMicro
-                }
-            }
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: Theme.space2
-
-            Text {
-                text: "Category"
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
-                Layout.preferredWidth: 52
-            }
-
-            Field {
-                id: categoryField
-                text: tiktokBridge.categoryQuery
-                placeholderText: "Search games and topics…"
-
-                onTextEdited: {
-                    categorySearchTimer.restart()
-                }
-                onAccepted: {
-                    tiktokBridge.setCategoryQuery(text)
-                    categorySearchTimer.restart()
-                }
-            }
-        }
-
-        Timer {
-            id: categorySearchTimer
-            interval: 450
-            repeat: false
-            onTriggered: {
-                tiktokBridge.setCategoryQuery(categoryField.text)
-                tiktokBridge.searchCategories(categoryField.text)
-            }
-        }
-
-        Text {
-            Layout.fillWidth: true
-            visible: tiktokBridge.categoryId.length === 0
-                   && tiktokBridge.categoryQuery.trim().length === 0
-            text: "No category picked: TikTok will use \u201cOther\u201d."
-            color: Theme.faint
-            font.family: Theme.uiFont
-            font.pixelSize: Theme.fontMicro
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            implicitHeight: Math.min(categoryList.contentHeight + 8, 136)
-            visible: tiktokBridge.categoryCount > 0
-            radius: Theme.radiusSm
-            color: Theme.panel
-            border.width: 1
-            border.color: Theme.border
-            clip: true
-
-            ListView {
-                id: categoryList
-                anchors.fill: parent
-                anchors.margins: Theme.space2
-                model: tiktokBridge.categories
-                boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar { }
-
-                delegate: Rectangle {
-                    required property var modelData
-                    required property int index
-
-                    width: categoryList.width
-                    height: 24
-                    radius: 5
-                    color: categoryMouse.containsMouse ? Theme.hover : "transparent"
+                        onTextEdited: categorySearchTimer.restart()
+                        onAccepted: {
+                            tiktokBridge.setCategoryQuery(text)
+                            categorySearchTimer.restart()
+                        }
+                    }
 
                     Text {
-                        anchors.left: parent.left
-                        anchors.leftMargin: 7
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "\uD83C\uDFAE  " + modelData.name
-                        color: tiktokBridge.categoryId === modelData.id && modelData.id !== ""
-                               ? Theme.accent : Theme.muted
+                        Layout.fillWidth: true
+                        visible: tiktokBridge.categoryId.length === 0
+                                 && tiktokBridge.categoryQuery.trim().length === 0
+                        text: qsTr("No category picked: TikTok will use \u201cOther\u201d.")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
+
+                    // Results sit on their own 24 px rows (README: table rows are
+                    // 22-24 px, nothing below 9 px carries a value).
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: Math.min(categoryList.contentHeight + Theme.space2 * 2, 144)
+                        visible: tiktokBridge.categoryCount > 0
+                        radius: Theme.radiusSm
+                        color: Theme.bg
+                        border.width: 1
+                        border.color: Theme.line
+                        clip: true
+
+                        ListView {
+                            id: categoryList
+                            anchors.fill: parent
+                            anchors.margins: Theme.space2
+                            model: tiktokBridge.categories
+                            boundsBehavior: Flickable.StopAtBounds
+                            spacing: 0
+                            ScrollBar.vertical: ScrollBar { }
+
+                            delegate: Rectangle {
+                                required property var modelData
+                                required property int index
+
+                                width: categoryList.width
+                                height: 24
+                                radius: Theme.radiusXs
+                                color: categoryMouse.containsMouse ? Theme.hover : "transparent"
+
+                                Text {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: Theme.space2
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.name
+                                    color: tiktokBridge.categoryId === modelData.id
+                                           && modelData.id !== "" ? Theme.accent : Theme.text
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: Theme.fontTable
+                                    elide: Text.ElideRight
+                                    textFormat: Text.PlainText
+                                }
+
+                                MouseArea {
+                                    id: categoryMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    onClicked: {
+                                        tiktokBridge.setCategory(modelData.name, modelData.id)
+                                        categoryField.text = modelData.name
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Timer {
+                        id: categorySearchTimer
+                        interval: 450
+                        repeat: false
+                        onTriggered: {
+                            tiktokBridge.setCategoryQuery(categoryField.text)
+                            tiktokBridge.searchCategories(categoryField.text)
+                        }
+                    }
+
+                    FerrousCheck {
+                        id: matureCheck
+                        Layout.fillWidth: true
+                        checked: tiktokBridge.mature
+                        text: qsTr("Mature content \u00b7 18+ viewers only")
+                        onClicked: tiktokBridge.setMature(checked)
+                    }
+
+                    FerrousCheck {
+                        id: enabledCheck
+                        Layout.fillWidth: true
+                        checked: tiktokBridge.enabled
+                        text: qsTr("Use TikTok for the next stream")
+                        onClicked: tiktokBridge.setEnabled(checked)
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.space6
+                        text: qsTr("creates the room and fills the key when you go live")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: Theme.dividerWidth
+                        color: Theme.lineSoft
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.space3
+
+                        // SECURE HAND-OFF (preserved from ui-qt/TikTokDock.qml:485):
+                        // the dock asks the service for a room and never sees the
+                        // RTMP key. goLive() creates it; the bridge's
+                        // take_start_result() hands server + key straight to the
+                        // engine output and wipes its own copy. This call passes no
+                        // credential, and the key is not a property, a field, a log
+                        // line or a tiktok.json entry in this file.
+                        FerrousButton {
+                            Layout.fillWidth: true
+                            text: phase.starting ? qsTr("Creating room\u2026")
+                                                 : qsTr("Go LIVE on TikTok")
+                            accent: true
+                            enabled: root.canGoLive
+                            onClicked: tiktokBridge.goLive()
+                        }
+
+                        FerrousButton {
+                            visible: phase.starting
+                            text: qsTr("Cancel")
+                            onClicked: tiktokBridge.cancelStart()
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: qsTr("The room and its key are created on Go Live. The key goes straight to the encoder and never appears here.")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: phase.goLiveReason !== ""
+                        text: phase.goLiveReason
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
+                // --------------------------------------------------------- on air
+                Rectangle {
+                    Layout.fillWidth: true
+                    visible: root.available && phase.onAir
+                    implicitHeight: liveColumn.implicitHeight + Theme.space3 * 2
+                    radius: Theme.radiusSm
+                    color: Qt.rgba(Theme.live.r, Theme.live.g, Theme.live.b, 0.06)
+                    border.width: 1
+                    border.color: Qt.rgba(Theme.live.r, Theme.live.g, Theme.live.b, 0.35)
+
+                    ColumnLayout {
+                        id: liveColumn
+                        anchors.fill: parent
+                        anchors.margins: Theme.space3
+                        spacing: Theme.space3
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.space2
+
+                            Rectangle {
+                                implicitWidth: 6
+                                implicitHeight: 6
+                                radius: Theme.pill(implicitHeight)
+                                color: Theme.live
+                                Layout.alignment: Qt.AlignVCenter
+                            }
+
+                            Text {
+                                text: phase.elapsed(tiktokBridge.liveElapsedMs)
+                                color: Theme.text
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontHeading
+                                font.weight: Font.DemiBold
+                            }
+
+                            Item { Layout.fillWidth: true }
+
+                            Pill {
+                                Layout.alignment: Qt.AlignVCenter
+                                label: phase.handle.length > 0 ? phase.handle : phase.chip
+                                tone: Theme.live
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.space2
+
+                            Metric { label: qsTr("WATCHING"); value: phase.stat(tiktokBridge.viewers) }
+                            Metric { label: qsTr("PEAK"); value: phase.stat(tiktokBridge.peakViewers) }
+                            Metric { label: qsTr("LIKES"); value: phase.stat(tiktokBridge.likes) }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.space2
+
+                            Metric { label: qsTr("DIAMONDS"); value: phase.stat(tiktokBridge.diamonds) }
+                            Metric { label: qsTr("FOLLOWS"); value: phase.stat(tiktokBridge.follows) }
+                            Metric { label: qsTr("GIFTS"); value: phase.stat(tiktokBridge.gifts) }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.space3
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: phase.roomLine
+                                color: Theme.faint
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                visible: phase.ending
+                                text: qsTr("ending\u2026")
+                                color: Theme.warn
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                            }
+                        }
+                    }
+                }
+
+                FerrousButton {
+                    Layout.fillWidth: true
+                    visible: root.available && phase.onAir
+                    text: phase.ending ? qsTr("Ending\u2026") : qsTr("End LIVE")
+                    danger: true
+                    enabled: !phase.ending
+                    onClicked: tiktokBridge.endLive()
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: root.available && phase.onAir
+                    spacing: Theme.space2
+
+                    Text {
+                        text: qsTr("Title")
+                        color: Theme.faint
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontMeta
                     }
 
-                    MouseArea {
-                        id: categoryMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        onClicked: {
-                            tiktokBridge.setCategory(modelData.name, modelData.id)
-                            categoryField.text = modelData.name
-                        }
+                    Field {
+                        readOnly: true
+                        text: tiktokBridge.title
+                        color: Theme.muted
                     }
+                }
+
+                // ------------------------------------------------------ failures
+                Note {
+                    visible: root.available && tiktokBridge.accountError.length > 0
+                    message: tiktokBridge.accountError
+                    actionText: qsTr("Retry")
+                    onActionClicked: tiktokBridge.retry()
+                }
+
+                Note {
+                    visible: root.available && (phase.failed || tiktokBridge.liveError.length > 0)
+                    message: tiktokBridge.liveError.length > 0 ? tiktokBridge.liveError
+                                                               : tiktokBridge.liveStatusText
+                    actionText: root.canGoLive ? qsTr("Try again") : ""
+                    onActionClicked: tiktokBridge.goLive()
+                }
+
+                // -------------------------------------------------- status rows
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: root.available && tiktokBridge.liveStatus !== 0
+                    spacing: Theme.space2
+
+                    Rectangle {
+                        implicitWidth: 6
+                        implicitHeight: 6
+                        radius: Theme.pill(implicitHeight)
+                        color: phase.failed ? Theme.live
+                               : phase.onAir ? Theme.live
+                               : phase.ending ? Theme.warn : Theme.faint
+                        Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: tiktokBridge.liveStatusText
+                        color: phase.failed ? Theme.warn : phase.onAir ? Theme.live : Theme.muted
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontTable
+                        font.weight: phase.onAir ? Font.DemiBold : Font.Normal
+                        elide: Text.ElideRight
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: root.available
+                    spacing: Theme.space2
+
+                    Rectangle {
+                        implicitWidth: 6
+                        implicitHeight: 6
+                        radius: Theme.pill(implicitHeight)
+                        color: !tiktokBridge.outputWired ? Theme.warn
+                               : tiktokBridge.outputActive ? Theme.ok : Theme.faint
+                        Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: tiktokBridge.outputStatus
+                        color: tiktokBridge.outputWired ? Theme.faint : Theme.warn
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    visible: tiktokBridge.lastError.length > 0
+                    text: tiktokBridge.lastError
+                    color: Theme.warn
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMicro
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 3
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    visible: root.available
+                    text: qsTr("Streamlabs sign-in \u00b7 session token in Windows Credential Manager")
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMicro
+                    elide: Text.ElideRight
                 }
             }
         }
+    }
 
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: Theme.space3
-
-            Text {
-                Layout.fillWidth: true
-                text: "Mature content  ·  18+ viewers only"
-                color: Theme.text
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontTable
-            }
-
-            Toggle {
-                id: matureToggle
-                checked: tiktokBridge.mature
-                onClicked: tiktokBridge.setMature(checked)
-            }
+    Connections {
+        target: tiktokBridge
+        function onSettingsChanged() {
+            matureCheck.checked = tiktokBridge.mature
+            enabledCheck.checked = tiktokBridge.enabled
+            if (!titleField.activeFocus)
+                titleField.text = tiktokBridge.title
+            if (!categoryField.activeFocus)
+                categoryField.text = tiktokBridge.categoryQuery
         }
-
-        Rectangle {
-            Layout.fillWidth: true
-            height: 1
-            color: Theme.lineSoft
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: Theme.space3
-
-            FerrousButton {
-                text: tiktokBridge.startPending ? "Creating room…" : "Go Live"
-                accent: true
-                enabled: root.canGoLive
-                Layout.fillWidth: true
-                onClicked: tiktokBridge.goLive()
-            }
-
-            FerrousButton {
-                visible: tiktokBridge.startPending
-                text: "Cancel"
-                Layout.fillWidth: true
-                onClicked: tiktokBridge.cancelStart()
-            }
-
-            FerrousButton {
-                visible: tiktokBridge.live
-                text: "End Live"
-                danger: true
-                Layout.fillWidth: true
-                onClicked: tiktokBridge.endLive()
-            }
-        }
-
-        // --------------------------------------------------------------- status
-        Text {
-            Layout.fillWidth: true
-            text: tiktokBridge.liveStatusText
-            color: tiktokBridge.liveStatus === 4 ? Theme.warn
-                   : tiktokBridge.live ? Theme.live : Theme.muted
-            font.family: Theme.uiFont
-            font.pixelSize: Theme.fontTable
-            font.bold: tiktokBridge.live
-        }
-
-        Text {
-            Layout.fillWidth: true
-            visible: tiktokBridge.roomId.length > 0
-            text: "Room " + tiktokBridge.roomId
-                  + (tiktokBridge.liveElapsedMs > 0
-                     ? "  ·  " + Math.floor(tiktokBridge.liveElapsedMs / 60000) + " min"
-                     : "")
-            color: Theme.faint
-            font.family: Theme.monoFont
-            font.pixelSize: Theme.fontMeta
-        }
-
-        Text {
-            Layout.fillWidth: true
-            visible: tiktokBridge.liveError.length > 0
-            text: tiktokBridge.liveError
-            color: Theme.warn
-            font.family: Theme.uiFont
-            font.pixelSize: Theme.fontMeta
-            wrapMode: Text.WordWrap
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: Theme.space3
-
-            Rectangle {
-                width: 6
-                height: 6
-                radius: 3
-                color: !tiktokBridge.outputWired ? Theme.warn
-                       : tiktokBridge.outputActive ? Theme.ok : Theme.faint
-            }
-
-            Text {
-                Layout.fillWidth: true
-                text: tiktokBridge.outputStatus
-                color: tiktokBridge.outputWired ? Theme.faint : Theme.warn
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMicro
-                wrapMode: Text.WordWrap
-            }
-        }
-
-        Text {
-            Layout.fillWidth: true
-            text: tiktokBridge.lastError
-            visible: tiktokBridge.lastError.length > 0
-            color: Theme.warn
-            font.family: Theme.uiFont
-            font.pixelSize: Theme.fontMicro
-            wrapMode: Text.WordWrap
-            maximumLineCount: 3
-            elide: Text.ElideRight
-        }
-
-        Item { Layout.fillHeight: true }
-
-        Text {
-            Layout.fillWidth: true
-            text: "Streamlabs sign-in · session token in Windows Credential Manager"
-            color: Theme.faint
-            font.family: Theme.uiFont
-            font.pixelSize: Theme.fontMicro
-            elide: Text.ElideRight
+        function onSnapshotChanged() {
+            if (!titleField.activeFocus)
+                titleField.text = tiktokBridge.title
+            if (!categoryField.activeFocus)
+                categoryField.text = tiktokBridge.categoryQuery
         }
     }
 }

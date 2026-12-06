@@ -142,17 +142,20 @@ set(FERROUS_QML_FILES
     SourcePicker.qml
     ObsPropertyForm.qml
     PropertiesPanel.qml
+    SourcePropertiesDialog.qml
     TransformRow.qml
     RenameDialog.qml
     PreviewPanel.qml
     BrowserPanel.qml
     SoundboardPad.qml
     SoundboardPanel.qml
+    SoundboardPreview.qml
     PadEditor.qml
     TikTokDock.qml
     TikTokChatDock.qml
     Vst3Panel.qml
     FiltersPanel.qml
+    FiltersDialog.qml
     FilterParamRow.qml
     ControlsPanel.qml
     MixerPanel.qml

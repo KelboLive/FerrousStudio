@@ -1,10 +1,17 @@
 import QtQuick
-import QtQuick.Controls
-import QtQuick.Layouts
 
-// Per-scene transition override (Task A): opened from a scene's context menu.
+// Per-scene transition override (Task A; wave 4 layout): opened from a scene's
+// context menu and from the Scenes dock's transition card.
+//
 // Leaving "Use collection default" checked writes no `transition` key, which is
 // exactly how the engine models the override (Option<Transition> is None).
+//
+// Layout follows docs/mockups/ui-recovery.html §3: the scene's own name is the
+// subtitle, the override state is one header chip, and the body is the editor —
+// eight kind cards, the stinger's path / cut point / duration, and the two
+// honest non-controls (no stinger audio track, no on-demand preview call).
+// The dialog's height is its content's; the body scrolls when the window is
+// shorter than that (no scrollbar is drawn: the kit has no Ferrous one).
 FerrousDialog {
     id: dialog
 
@@ -14,9 +21,14 @@ FerrousDialog {
     property var collectionTransition: ({ "kind": { "kind": "fade" }, "duration_ms": 300 })
     property var pendingValue: null
     property bool dirty: false
+    // The engine's own `stinger: …` line, when a host knows the media could not
+    // be opened. Empty means nothing is known: the shell has no file check.
+    property string mediaError: ""
 
     implicitWidth: 560
-    implicitHeight: 320
+    implicitHeight: dialog.headerHeight + dialog.footerHeight
+                    + Theme.dividerWidth * 2
+                    + editor.implicitHeight + Theme.space4 * 2
     title: qsTr("Scene transition")
     subtitle: qsTr("%1 · overrides the collection default while this scene is live.")
               .arg(dialog.sceneName)
@@ -28,8 +40,13 @@ FerrousDialog {
     function openFor(index, name, transition, fallback) {
         sceneIndex = index
         sceneName = name
-        sceneTransition = transition
         collectionTransition = fallback
+        // Set the mode before the transition, so the editor's load() reads the
+        // right "use collection default" state for this scene. (The property
+        // used to keep the value of the previously opened scene: toggling once
+        // broke its binding and the next open inherited the toggle.)
+        editor.useDefault = transition === null
+        sceneTransition = transition
         pendingValue = transition
         dirty = false
         editor.statusText = ""
@@ -40,6 +57,9 @@ FerrousDialog {
     function save() {
         if (sceneIndex < 0)
             return
+        // A field still being edited (a path typed, then Return) has not
+        // committed yet; commit the editor so Apply never writes a stale value.
+        editor.commit()
         var ok = editor.applyScene(sceneIndex, editor.useDefault, pendingValue)
         if (ok) {
             dirty = false
@@ -58,6 +78,26 @@ FerrousDialog {
     }
 
     headerActions: [
+        Rectangle {
+            // State of the thing being edited, not a control: no hover, no press.
+            width: headerChip.implicitWidth + Theme.space3 * 2
+            height: Theme.controlSm
+            radius: Theme.pill(height)
+            color: dialog.sceneTransition === null ? "transparent" : Theme.accentSoft
+            border.width: Theme.borderWidth
+            border.color: dialog.sceneTransition === null ? Theme.lineSoft : Theme.accentDim
+
+            Text {
+                id: headerChip
+                anchors.centerIn: parent
+                text: dialog.sceneTransition === null ? qsTr("collection default")
+                                                      : qsTr("scene override")
+                color: dialog.sceneTransition === null ? Theme.faint : Theme.accent
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontMicro
+                font.letterSpacing: 0.4
+            }
+        },
         FerrousButton {
             text: qsTr("Close")
             compact: true
@@ -86,57 +126,34 @@ FerrousDialog {
             dialog.close()
     }
 
-    Column {
+    Flickable {
+        id: body
         anchors.fill: parent
-        anchors.leftMargin: Theme.space6
-        anchors.rightMargin: Theme.space6
-        anchors.topMargin: Theme.space4
-        anchors.bottomMargin: Theme.space4
-        spacing: Theme.space3
+        contentWidth: width
+        contentHeight: bodyColumn.implicitHeight + Theme.space4 * 2
+        boundsBehavior: Flickable.StopAtBounds
+        clip: true
 
-        RowLayout {
-            width: parent.width
+        Column {
+            id: bodyColumn
+            x: Theme.space6
+            y: Theme.space4
+            width: body.width - Theme.space6 * 2
             spacing: Theme.space3
 
-            Text {
-                Layout.fillWidth: true
-                text: dialog.sceneName
-                color: Theme.text
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontBody
-                font.weight: Font.DemiBold
-                elide: Text.ElideRight
-            }
-
-            Text {
-                text: dialog.sceneTransition === null
-                      ? qsTr("Using collection default")
-                      : qsTr("Scene override")
-                color: dialog.sceneTransition === null ? Theme.faint : Theme.accent
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
+            TransitionEditor {
+                id: editor
+                width: parent.width
+                transition: dialog.sceneTransition
+                fallback: dialog.collectionTransition
+                allowDefault: true
+                useDefault: dialog.sceneTransition === null
+                mediaError: dialog.mediaError
+                onEdited: function (value) {
+                    dialog.pendingValue = value
+                    dialog.dirty = true
+                }
             }
         }
-
-        Rectangle {
-            width: parent.width
-            height: 1
-            color: Theme.lineSoft
-        }
-
-        TransitionEditor {
-            id: editor
-            width: parent.width
-            transition: dialog.sceneTransition
-            fallback: dialog.collectionTransition
-            allowDefault: true
-            useDefault: dialog.sceneTransition === null
-            onEdited: function (value) {
-                dialog.pendingValue = value
-                dialog.dirty = true
-            }
-        }
-
-        Item { width: 1; height: 1 }
     }
 }

@@ -10,7 +10,11 @@ import QtQuick.Layouts
 // the recording folder. Nothing here deletes, moves or creates anything.
 //
 // A Popup in the overlay layer: no dock, no native child HWND. Chrome is the
-// shared FerrousDialog surface (C13): scrim, 56 px header/footer, modalFill.
+// shared FerrousDialog surface (C13): scrim, 52 px header/footer, modalFill.
+// The body follows docs/mockups/ui-firstrun.html §3: a verdict pill in the
+// header (never a colour on the title), the summary counts + the config the run
+// used, then one row per check with the engine's own detail and exactly one
+// action. Row order is the crate's: ffmpeg, encoders, ingest, disk, OBS host.
 FerrousDialog {
     id: preflightDialog
 
@@ -59,6 +63,12 @@ FerrousDialog {
         return Theme.faint
     }
 
+    // pending | ok | warn | fail, printed under the name (mockup `.prow .stt`).
+    function statusText(status) {
+        return status === undefined || status === null || status === ""
+               ? "PENDING" : ("" + status).toUpperCase()
+    }
+
     function verdictText() {
         if (preflightBridge.state === "running")
             return "CHECKING"
@@ -96,19 +106,35 @@ FerrousDialog {
         id: pill
         property string label: ""
         property color ink: Theme.muted
-        implicitWidth: pillText.implicitWidth + 18
+        implicitWidth: pillRow.implicitWidth + 16
         implicitHeight: 20
         radius: Theme.pill(height)
-        color: Qt.rgba(pill.ink.r, pill.ink.g, pill.ink.b, 0.14)
+        color: Qt.rgba(pill.ink.r, pill.ink.g, pill.ink.b, 0.12)
+        border.width: Theme.borderWidth
+        border.color: Qt.rgba(pill.ink.r, pill.ink.g, pill.ink.b, 0.42)
 
-        Text {
-            id: pillText
+        Row {
+            id: pillRow
             anchors.centerIn: parent
-            text: pill.label
-            color: pill.ink
-            font.family: Theme.uiFont
-            font.pixelSize: Theme.fontMicro
-            font.weight: Font.DemiBold
+            spacing: Theme.space1
+
+            Rectangle {
+                width: 5
+                height: 5
+                radius: Theme.pill(height)
+                color: pill.ink
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+                text: pill.label
+                color: pill.ink
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontMicro
+                font.weight: Font.DemiBold
+                font.letterSpacing: 1
+                anchors.verticalCenter: parent.verticalCenter
+            }
         }
     }
 
@@ -176,7 +202,7 @@ FerrousDialog {
                                               ? preflightBridge.configSummary : "-")
                     color: Theme.faint
                     font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMeta
+                    font.pixelSize: Theme.fontMicro
                     elide: Text.ElideMiddle
                 }
 
@@ -238,106 +264,113 @@ FerrousDialog {
                 Repeater {
                     model: preflightBridge.rows
 
-                    delegate: Rectangle {
+                    delegate: Item {
+                        id: checkRow
+                        required property int index
+                        required property var modelData
                         width: parent.width
                         height: 56
-                        color: index % 2 === 0 ? Theme.panelFill : "transparent"
 
                         Rectangle {
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.bottom: parent.bottom
+                            width: parent.width
                             height: Theme.dividerWidth
+                            y: parent.height - height
                             color: Theme.lineSoft
-                            visible: index < preflightBridge.rows.length - 1
+                            visible: checkRow.index < preflightBridge.rows.length - 1
                         }
 
-                        Row {
-                            anchors.left: parent.left
-                            anchors.leftMargin: Theme.space6
-                            anchors.right: parent.right
-                            anchors.rightMargin: Theme.space6
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: Theme.space4
+                        Rectangle {
+                            width: 8
+                            height: 8
+                            radius: 4
+                            x: Theme.space6
+                            y: Theme.space4 + Theme.space1
+                            color: checkRow.modelData.status === "pending"
+                                   ? Theme.faint
+                                   : preflightDialog.statusColor(checkRow.modelData.status)
+                            opacity: checkRow.modelData.status === "pending"
+                                     ? Theme.disabledOpacity : 1.0
+                        }
 
-                            Rectangle {
-                                width: 8
-                                height: 8
-                                radius: 4
-                                color: modelData.status === "pending"
-                                       ? Theme.faint
-                                       : preflightDialog.statusColor(modelData.status)
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
+                        Column {
+                            x: Theme.space6 + 8 + Theme.space4
+                            width: parent.width - x - actionColumn.width - Theme.space4
+                                   - Theme.space6
+                            y: Theme.space2
+                            spacing: Theme.space1
 
-                            Column {
-                                width: parent.width - 300
-                                spacing: Theme.space1
+                            Row {
+                                width: parent.width
+                                spacing: Theme.space3
 
-                                Row {
-                                    spacing: Theme.space3
-
-                                    Text {
-                                        text: modelData.label
-                                        color: Theme.text
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontBody
-                                        font.weight: Font.DemiBold
-                                    }
-
-                                    Text {
-                                        text: modelData.status.toUpperCase()
-                                        color: modelData.status === "pending"
-                                               ? Theme.faint
-                                               : preflightDialog.statusColor(
-                                                     modelData.status)
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
-                                    }
+                                Text {
+                                    text: checkRow.modelData.label
+                                    color: Theme.text
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: Theme.fontBody
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
                                 }
 
                                 Text {
-                                    width: parent.width
-                                    text: modelData.detail
-                                    color: Theme.muted
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.fontMeta
-                                    elide: Text.ElideRight
+                                    text: preflightDialog.statusText(checkRow.modelData.status)
+                                    color: checkRow.modelData.status === "pending"
+                                           ? Theme.faint
+                                           : preflightDialog.statusColor(
+                                                 checkRow.modelData.status)
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                    font.letterSpacing: 1
+                                    anchors.verticalCenter: parent.verticalCenter
                                 }
                             }
 
-                            Row {
-                                width: 260
-                                spacing: Theme.space3
-                                anchors.verticalCenter: parent.verticalCenter
+                            Text {
+                                width: parent.width
+                                text: checkRow.modelData.detail
+                                color: checkRow.modelData.status === "pending"
+                                       ? Theme.faint : Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMeta
+                                lineHeight: 14
+                                lineHeightMode: Text.FixedHeight
+                                elide: Text.ElideRight
+                            }
+                        }
 
-                                FerrousButton {
-                                    text: modelData.fix !== undefined
-                                          && modelData.fix !== null
-                                          && modelData.fix !== ""
-                                          ? modelData.fix : qsTr("Open Settings")
-                                    compact: true
-                                    visible: modelData.status === "warn"
-                                             || modelData.status === "fail"
-                                             || modelData.id === "disk"
-                                             || modelData.id === "ingest"
-                                    enabled: preflightBridge.available
-                                    onClicked: {
-                                        if (!preflightBridge.applyFix(index))
-                                            preflightDialog.lastAction = "No fix for "
-                                                    + modelData.id
-                                    }
-                                }
+                        Row {
+                            id: actionColumn
+                            anchors.right: parent.right
+                            anchors.rightMargin: Theme.space6
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: Theme.space2
 
-                                FerrousButton {
-                                    text: qsTr("Open folder")
-                                    compact: true
-                                    visible: modelData.id === "disk"
-                                             && modelData.folder !== undefined
-                                             && modelData.folder !== ""
-                                    enabled: preflightBridge.available
-                                    onClicked: preflightBridge.openFolderForRow(index)
+                            FerrousButton {
+                                text: checkRow.modelData.fix !== undefined
+                                      && checkRow.modelData.fix !== null
+                                      && checkRow.modelData.fix !== ""
+                                      ? checkRow.modelData.fix : qsTr("Open Settings")
+                                compact: true
+                                visible: checkRow.modelData.status === "warn"
+                                         || checkRow.modelData.status === "fail"
+                                         || checkRow.modelData.id === "disk"
+                                         || checkRow.modelData.id === "ingest"
+                                enabled: preflightBridge.available
+                                onClicked: {
+                                    if (!preflightBridge.applyFix(checkRow.index))
+                                        preflightDialog.lastAction = "No fix for "
+                                                + checkRow.modelData.id
                                 }
+                            }
+
+                            FerrousButton {
+                                text: qsTr("Open folder")
+                                compact: true
+                                visible: checkRow.modelData.id === "disk"
+                                         && checkRow.modelData.folder !== undefined
+                                         && checkRow.modelData.folder !== ""
+                                enabled: preflightBridge.available
+                                onClicked: preflightBridge.openFolderForRow(checkRow.index)
                             }
                         }
                     }

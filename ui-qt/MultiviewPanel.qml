@@ -12,12 +12,25 @@ import QtQuick.Layouts
 //
 // This panel edits and previews configuration only. The P1-6 renderer that
 // draws real scene textures into these rectangles does not exist yet, and no
-// projector window is opened. See docs/PIPELINE-REBUILD-BRIEF.md P1-6.
+// projector window is opened. See docs/PIPELINE-REBUILD-BRIEF.md P1-6 and
+// docs/mockups/ui-data-docks.html §3.
+//
+// The preview keeps a 16:9 canvas at every dock size (the grid is a projection
+// of the output canvas, not of the panel's shape). A wide dock puts the tile
+// list beside the grid; the default 300 px tab stacks them, because 568 + 286
+// px of mockup columns do not fit a tab.
 Rectangle {
     id: root
 
     readonly property int tileCount: multiviewBridge.tileCount
     readonly property int projectorCount: multiviewBridge.projectorCount
+
+    // The program scene is the only "on air" tile the shell knows: the engine
+    // exposes no preview scene, so a tile is badged PGM only when it is the
+    // active scene. PVW is not invented for a scene the engine does not hold.
+    readonly property string programScene: engineBridge.activeSceneName
+
+    readonly property bool wide: width >= 760
 
     function sceneNames() {
         const names = []
@@ -67,127 +80,162 @@ Rectangle {
     component SectionLabel: Text {
         Layout.fillWidth: true
         color: Theme.faint
-        font.family: Theme.uiFont
+        font.family: Theme.monoFont
         font.pixelSize: Theme.fontMicro
-        font.bold: true
-        font.letterSpacing: 1
+        font.letterSpacing: 1.0
     }
 
-    component MiniChip: Rectangle {
-        property string label: ""
-        property color highlight: Theme.border
+    component FieldLabel: Text {
+        Layout.fillWidth: true
+        color: Theme.faint
+        font.family: Theme.monoFont
+        font.pixelSize: Theme.fontMicro
+        font.letterSpacing: 0.4
+        elide: Text.ElideRight
+    }
 
-        implicitWidth: chipLabel.implicitWidth + 14
-        height: 18
-        radius: Theme.radiusSm
-        color: Theme.surface
+    component Rule: Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: Theme.dividerWidth
+        color: Theme.lineSoft
+    }
+
+    component StatusChip: Rectangle {
+        id: chip
+        property string text: ""
+        property color tone: Theme.faint
+
+        implicitWidth: chipText.implicitWidth + Theme.space3
+        implicitHeight: Theme.scaled(16)
+        radius: Theme.pill(height)
+        color: Qt.rgba(chip.tone.r, chip.tone.g, chip.tone.b, 0.11)
         border.width: 1
-        border.color: highlight
+        border.color: Qt.rgba(chip.tone.r, chip.tone.g, chip.tone.b, 0.38)
 
         Text {
-            id: chipLabel
+            id: chipText
             anchors.centerIn: parent
-            text: parent.label
-            color: Theme.muted
+            text: chip.text
+            color: chip.tone
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMicro
+            font.weight: Font.DemiBold
+        }
+    }
+
+    component SpinField: ColumnLayout {
+        property string label: ""
+        property real from: 0
+        property real to: 100
+        property real step: 1
+        property string unit: ""
+        property real value: 0
+        property bool spinEnabled: true
+        signal committed(real value)
+
+        Layout.fillWidth: true
+        Layout.preferredWidth: 64
+        Layout.minimumWidth: 0
+        spacing: 0
+
+        FieldLabel { text: parent.label }
+
+        SettingsDragSpin {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 0
+            Layout.minimumWidth: 0
+            implicitHeight: Theme.controlSm
+            from: parent.from
+            to: parent.to
+            step: parent.step
+            unit: parent.unit
+            value: parent.value
+            enabled: parent.spinEnabled
+            onCommitted: function (v) { parent.committed(v) }
         }
     }
 
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: Theme.space4
-        spacing: Theme.space3
+        spacing: Theme.space2
 
         // --------------------------------------------------------------- header
         RowLayout {
             Layout.fillWidth: true
-            spacing: Theme.space3
+            spacing: Theme.space2
 
-            Text {
-                text: "MULTIVIEW"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
-                font.bold: true
-                font.letterSpacing: 1.2
+            SectionLabel {
+                text: qsTr("MULTIVIEW")
+                Layout.fillWidth: true
             }
 
-            MiniChip {
-                label: multiviewBridge.available ? "FFI ready" : "FFI unavailable"
-                highlight: multiviewBridge.available ? Theme.border : Theme.warn
+            StatusChip {
+                text: qsTr("preview only")
+                tone: Theme.warn
             }
+        }
 
-            MiniChip {
-                label: multiviewBridge.valid ? "config valid"
-                                           : (multiviewBridge.available ? "config invalid"
-                                                                        : "read-only")
-                highlight: multiviewBridge.valid ? Theme.ok : Theme.warn
-            }
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: Theme.space2
 
-            MiniChip {
-                label: "CONFIG PREVIEW"
-                highlight: Theme.warn
+            StatusChip {
+                text: !multiviewBridge.available
+                      ? qsTr("FFI unavailable")
+                      : multiviewBridge.valid ? qsTr("config valid") : qsTr("config invalid")
+                tone: multiviewBridge.available && multiviewBridge.valid
+                      ? Theme.ok : Theme.warn
             }
 
             Item { Layout.fillWidth: true }
 
             Text {
-                text: multiviewBridge.tileCount + " tile(s) · "
-                      + multiviewBridge.projectorCount + " projector(s)"
+                text: root.tileCount + (root.tileCount === 1 ? qsTr(" tile") : qsTr(" tiles"))
+                      + " · " + root.projectorCount
+                      + (root.projectorCount === 1 ? qsTr(" projector")
+                                                   : qsTr(" projectors"))
                 color: Theme.muted
                 font.family: Theme.monoFont
                 font.pixelSize: Theme.fontMicro
+                elide: Text.ElideRight
             }
         }
 
-        Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }
-
-        // --------------------------------------------------------------- notice
-        Rectangle {
-            Layout.fillWidth: true
-            implicitHeight: noticeText.implicitHeight + 10
-            radius: Theme.radiusSm
-            color: Theme.surface
-            border.width: 1
-            border.color: Theme.warn
-
-            Text {
-                id: noticeText
-                anchors.fill: parent
-                anchors.margins: 5
-                text: "Configuration editor only. The P1-6 auxiliary renderer is not built yet, "
-                      + "so this panel previews the geometry JSON and never opens a projector "
-                      + "window or draws a live scene texture."
-                color: Theme.warn
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMicro
-                wrapMode: Text.WordWrap
-            }
-        }
+        Rule {}
 
         // ------------------------------------------------------------- content
-        RowLayout {
+        GridLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: Theme.space3
+            columns: root.wide ? 2 : 1
+            columnSpacing: Theme.space3
+            rowSpacing: Theme.space3
 
             // ------------------------------------------------------ canvas preview
             Rectangle {
                 Layout.fillWidth: true
-                Layout.fillHeight: true
-                Layout.minimumWidth: 220
-                Layout.minimumHeight: 180
+                Layout.fillHeight: root.wide
+                Layout.preferredHeight: root.wide
+                                       ? -1
+                                       : Math.round((root.width - Theme.space4 * 2) * 9 / 16)
+                Layout.minimumHeight: 150
                 radius: Theme.radiusSm
                 color: multiviewBridge.valid ? multiviewBridge.background : Theme.bg
                 border.width: 1
                 border.color: Theme.border
                 clip: true
 
+                // A 16:9 canvas centred in the card. The geometry is computed
+                // for this item's size, so the preview and the future renderer
+                // both see the output's aspect, not the dock's.
                 Item {
                     id: previewCanvas
-                    anchors.fill: parent
-                    anchors.margins: Theme.space1
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.max(64, Math.min(parent.width - Theme.space2 * 2,
+                                                 (parent.height - Theme.space2 * 2) * 16 / 9))
+                    height: Math.max(36, width * 9 / 16)
 
                     onWidthChanged: root.syncCanvas()
                     onHeightChanged: root.syncCanvas()
@@ -198,9 +246,9 @@ Rectangle {
                         width: Math.min(parent.width - 20, 360)
                         visible: multiviewBridge.tiles.length === 0
                         text: multiviewBridge.available
-                              ? "No tiles yet. Add one on the right; the grid is computed by "
-                                + "ferrous_multiview_geometry_json()."
-                              : "Multiview bridge unavailable:\n" + multiviewBridge.detail
+                              ? qsTr("No tiles yet. Add one in the tile list; the grid is "
+                                     + "computed by ferrous_multiview_geometry_json().")
+                              : qsTr("Multiview bridge unavailable:\n") + multiviewBridge.detail
                         color: Theme.faint
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontMeta
@@ -208,7 +256,7 @@ Rectangle {
                         horizontalAlignment: Text.AlignHCenter
                     }
 
-                    // Canvas title-safe guide (`safe_area.rect` from the geometry).
+                    // Canvas safe-area guide (`safe_area.rect` from the geometry).
                     Rectangle {
                         visible: multiviewBridge.safeArea && multiviewBridge.safeRect.width > 0
                         x: multiviewBridge.safeRect.x || 0
@@ -229,13 +277,14 @@ Rectangle {
                             y: modelData.y
                             width: modelData.width
                             height: modelData.height
-                            color: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.35)
+                            color: Qt.rgba(Theme.surface.r, Theme.surface.g,
+                                           Theme.surface.b, 0.35)
                             border.width: 1
                             border.color: Theme.lineSoft
 
                             Text {
                                 anchors.centerIn: parent
-                                text: "empty " + (modelData.index + 1)
+                                text: qsTr("empty ") + (modelData.index + 1)
                                 color: Theme.faint
                                 font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontMicro
@@ -251,14 +300,21 @@ Rectangle {
                         Rectangle {
                             id: tileCell
 
+                            readonly property bool program: modelData.scene !== ""
+                                                           && modelData.scene === root.programScene
+                                                           && !modelData.muted
+
                             x: modelData.x
                             y: modelData.y
                             width: modelData.width
                             height: modelData.height
                             color: Theme.shade(Theme.surface,
                                                modelData.index % 2 === 0 ? 1.0 : 0.84)
-                            border.width: 1
-                            border.color: Theme.border
+                            border.width: tileCell.program ? 2 : 1
+                            border.color: tileCell.program
+                                          ? Qt.rgba(Theme.live.r, Theme.live.g,
+                                                    Theme.live.b, 0.85)
+                                          : (modelData.muted ? Theme.lineSoft : Theme.border)
                             clip: true
 
                             // The painted picture rect (`dest_rect`). For cover it is the
@@ -275,14 +331,14 @@ Rectangle {
 
                                 Column {
                                     anchors.centerIn: parent
-                                    spacing: Theme.space1
+                                    spacing: 0
 
                                     Text {
                                         text: modelData.scene
                                         color: Theme.text
                                         font.family: Theme.uiFont
                                         font.pixelSize: Theme.fontTable
-                                        font.bold: true
+                                        font.weight: Font.DemiBold
                                         elide: Text.ElideRight
                                         width: Math.max(20, tileCell.width - 16)
                                         horizontalAlignment: Text.AlignHCenter
@@ -309,7 +365,8 @@ Rectangle {
                                 height: modelData.safeHeight
                                 color: "transparent"
                                 border.width: 1
-                                border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.35)
+                                border.color: Qt.rgba(Theme.warn.r, Theme.warn.g,
+                                                      Theme.warn.b, 0.35)
                             }
 
                             // Label box (`label_rect` + `label_text`) exactly where the
@@ -336,9 +393,56 @@ Rectangle {
                                 }
                             }
 
+                            // Badges: PGM is on air (the only red on this
+                            // panel); MUTED is a state, not an alarm.
+                            Rectangle {
+                                visible: tileCell.program
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: 3
+                                implicitWidth: pgmLabel.implicitWidth + 6
+                                implicitHeight: Theme.scaled(14)
+                                radius: 2
+                                color: Theme.live
+
+                                Text {
+                                    id: pgmLabel
+                                    anchors.centerIn: parent
+                                    text: qsTr("PGM")
+                                    color: Theme.inkOn(Theme.live)
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                    font.weight: Font.Bold
+                                    font.letterSpacing: 0.5
+                                }
+                            }
+
+                            Rectangle {
+                                visible: modelData.muted
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: 3
+                                implicitWidth: mutedLabel.implicitWidth + 6
+                                implicitHeight: Theme.scaled(14)
+                                radius: 2
+                                color: Qt.rgba(Theme.bg.r, Theme.bg.g, Theme.bg.b, 0.72)
+                                border.width: 1
+                                border.color: Theme.lineSoft
+
+                                Text {
+                                    id: mutedLabel
+                                    anchors.centerIn: parent
+                                    text: qsTr("MUTED")
+                                    color: Theme.faint
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                }
+                            }
+
                             Text {
                                 x: 4
-                                y: 3
+                                anchors.bottom: parent.bottom
+                                anchors.bottomMargin: 2
                                 text: (modelData.index + 1)
                                 color: Theme.faint
                                 font.family: Theme.monoFont
@@ -353,8 +457,13 @@ Rectangle {
             ScrollView {
                 id: controlsScroll
 
-                Layout.preferredWidth: Math.min(340, Math.max(260, root.width * 0.40))
+                Layout.fillWidth: !root.wide
                 Layout.fillHeight: true
+                Layout.preferredWidth: root.wide ? 320 : 0
+                Layout.minimumWidth: 0
+                Layout.preferredHeight: root.wide
+                                        ? -1
+                                        : Math.round((root.width - Theme.space4 * 2) * 0.62)
                 clip: true
                 contentWidth: availableWidth
                 ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
@@ -362,10 +471,10 @@ Rectangle {
 
                 ColumnLayout {
                     width: controlsScroll.availableWidth
-                    spacing: Theme.space2
+                    spacing: Theme.space3
 
                     // ------------------------------------------------------ grid
-                    SectionLabel { text: "GRID" }
+                    SectionLabel { text: qsTr("GRID") }
 
                     Text {
                         Layout.fillWidth: true
@@ -382,7 +491,7 @@ Rectangle {
 
                         FerrousButton {
                             id: autoGridBox
-                            text: "Auto grid"
+                            text: qsTr("Auto grid")
                             compact: true
                             checkable: true
                             checked: multiviewBridge.autoGrid
@@ -390,64 +499,44 @@ Rectangle {
                         }
 
                         Item { Layout.fillWidth: true }
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Theme.space2
-                        visible: !multiviewBridge.autoGrid
 
                         Text {
-                            text: "Columns"
+                            text: qsTr("safe areas ") + (multiviewBridge.safeArea
+                                                          ? qsTr("on") : qsTr("off"))
                             color: Theme.faint
-                            font.family: Theme.uiFont
+                            font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMicro
                         }
+                    }
 
-                        SettingsDragSpin {
-                            Layout.preferredWidth: 64
-                            implicitHeight: 22
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: 2
+                        columnSpacing: Theme.space3
+                        rowSpacing: Theme.space2
+
+                        SpinField {
+                            label: qsTr("COLUMNS")
                             from: 0
                             to: 6
                             step: 1
                             value: multiviewBridge.columns
+                            spinEnabled: !multiviewBridge.autoGrid
                             onCommitted: function (v) { multiviewBridge.setColumns(v) }
                         }
 
-                        Text {
-                            text: "Rows"
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                        }
-
-                        SettingsDragSpin {
-                            Layout.preferredWidth: 64
-                            implicitHeight: 22
+                        SpinField {
+                            label: qsTr("ROWS")
                             from: 0
                             to: 6
                             step: 1
                             value: multiviewBridge.rows
+                            spinEnabled: !multiviewBridge.autoGrid
                             onCommitted: function (v) { multiviewBridge.setRows(v) }
                         }
 
-                        Item { Layout.fillWidth: true }
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Theme.space2
-
-                        Text {
-                            text: "Gap"
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                        }
-
-                        SettingsDragSpin {
-                            Layout.preferredWidth: 70
-                            implicitHeight: 22
+                        SpinField {
+                            label: qsTr("GAP")
                             from: 0
                             to: 64
                             step: 1
@@ -456,16 +545,8 @@ Rectangle {
                             onCommitted: function (v) { multiviewBridge.setGapPx(v) }
                         }
 
-                        Text {
-                            text: "Margin"
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                        }
-
-                        SettingsDragSpin {
-                            Layout.preferredWidth: 70
-                            implicitHeight: 22
+                        SpinField {
+                            label: qsTr("MARGIN")
                             from: 0
                             to: 256
                             step: 1
@@ -473,14 +554,23 @@ Rectangle {
                             value: multiviewBridge.marginPx
                             onCommitted: function (v) { multiviewBridge.setMarginPx(v) }
                         }
-
-                        Item { Layout.fillWidth: true }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }
+                    Text {
+                        Layout.fillWidth: true
+                        visible: multiviewBridge.autoGrid
+                        text: qsTr("Auto grid derives columns and rows from the tile count; "
+                                   + "the two fields are disabled while it is on.")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Rule {}
 
                     // ---------------------------------------------------- labels
-                    SectionLabel { text: "LABELS & SAFE AREA" }
+                    SectionLabel { text: qsTr("LABELS & SAFE AREA") }
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -488,7 +578,7 @@ Rectangle {
 
                         FerrousButton {
                             id: labelsBox
-                            text: "Labels"
+                            text: qsTr("Labels")
                             compact: true
                             checkable: true
                             checked: multiviewBridge.labelsEnabled
@@ -497,16 +587,14 @@ Rectangle {
 
                         Item { Layout.fillWidth: true }
 
-                        Text {
-                            text: "Max"
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
+                        FieldLabel {
+                            Layout.fillWidth: false
+                            text: qsTr("MAX")
                         }
 
                         SettingsDragSpin {
                             Layout.preferredWidth: 62
-                            implicitHeight: 22
+                            implicitHeight: Theme.controlSm
                             from: 1
                             to: 128
                             step: 1
@@ -526,22 +614,23 @@ Rectangle {
                         onActivated: multiviewBridge.setLabelPosition(currentText)
 
                         ToolTip.visible: hovered && !verifyMode
-                        ToolTip.text: "Label corner inside each tile (or its safe rect)"
+                        ToolTip.text: qsTr("Label corner inside each tile (or its safe rect)")
                     }
 
                     FerrousButton {
                         id: safeAreaBox
-                        text: "Title-safe guides"
+                        text: qsTr("Title-safe guides")
                         compact: true
                         checkable: true
                         checked: multiviewBridge.safeArea
                         onClicked: multiviewBridge.setSafeArea(checked)
 
                         ToolTip.visible: hovered && !verifyMode
-                        ToolTip.text: "Draw the geometry's 5 % safe area and per-tile safe rects"
+                        ToolTip.text: qsTr("Draw the geometry's 5 % safe area and per-tile "
+                                           + "safe rects")
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }
+                    Rule {}
 
                     // ----------------------------------------------------- tiles
                     RowLayout {
@@ -549,8 +638,8 @@ Rectangle {
                         spacing: Theme.space2
 
                         SectionLabel {
-                            text: "TILES"
                             Layout.fillWidth: true
+                            text: qsTr("TILES")
                         }
 
                         Text {
@@ -561,17 +650,17 @@ Rectangle {
                         }
 
                         FerrousButton {
-                            text: "+ Tile"
+                            text: qsTr("+ Tile")
                             compact: true
                             enabled: multiviewBridge.available && multiviewBridge.tileCount < 36
                             onClicked: root.addTile()
 
                             ToolTip.visible: hovered && !verifyMode
-                            ToolTip.text: "Append a tile and re-validate the config"
+                            ToolTip.text: qsTr("Append a tile and re-validate the config")
                         }
 
                         FerrousButton {
-                            text: "− Last"
+                            text: qsTr("− Last")
                             compact: true
                             enabled: multiviewBridge.tileCount > 0
                             onClicked: multiviewBridge.removeTileAt(multiviewBridge.tileCount - 1)
@@ -585,31 +674,42 @@ Rectangle {
                             id: tileRow
 
                             Layout.fillWidth: true
-                            implicitHeight: tileColumn.implicitHeight + 10
-                            radius: Theme.radiusSm
-                            color: Theme.panel
+                            implicitHeight: tileColumn.implicitHeight + Theme.space3 * 2
+                            radius: Theme.radiusXs
+                            color: Theme.surface
                             border.width: 1
-                            border.color: Theme.border
+                            border.color: modelData.muted ? Theme.lineSoft : Theme.border
 
                             ColumnLayout {
                                 id: tileColumn
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.verticalCenter: parent.verticalCenter
-                                anchors.leftMargin: 6
-                                anchors.rightMargin: 6
+                                anchors.leftMargin: Theme.space2
+                                anchors.rightMargin: Theme.space2
                                 spacing: Theme.space2
 
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: Theme.space2
 
-                                    Text {
-                                        text: "TILE " + (modelData.index + 1)
-                                        color: Theme.faint
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
-                                        Layout.preferredWidth: 44
+                                    // The number is the contract: it matches the
+                                    // index drawn in the grid.
+                                    Rectangle {
+                                        Layout.preferredWidth: Theme.scaled(16)
+                                        Layout.preferredHeight: Theme.scaled(16)
+                                        radius: Theme.radiusXs
+                                        color: Theme.panel
+                                        border.width: 1
+                                        border.color: Theme.lineSoft
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: (modelData.index + 1)
+                                            color: Theme.faint
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: Theme.fontMicro
+                                        }
                                     }
 
                                     FerrousCombo {
@@ -628,14 +728,15 @@ Rectangle {
                                         }
 
                                         ToolTip.visible: hovered && !verifyMode
-                                        ToolTip.text: "Scene shown in this tile (type a name or "
-                                                      + "pick one from the collection)"
+                                        ToolTip.text: qsTr("Scene shown in this tile (type a "
+                                                           + "name or pick one from the "
+                                                           + "collection)")
                                     }
 
                                     FerrousCombo {
                                         id: tileFitBox
                                         compact: true
-                                        implicitWidth: 96
+                                        implicitWidth: 88
                                         model: ["contain", "cover", "stretch"]
                                         currentIndex: Math.max(0, model.indexOf(modelData.fit))
                                         onActivated: multiviewBridge.setTileFit(
@@ -643,10 +744,24 @@ Rectangle {
                                     }
 
                                     FerrousButton {
+                                        text: modelData.muted ? qsTr("Muted") : qsTr("Mute")
+                                        compact: true
+                                        selected: modelData.muted
+                                        onClicked: multiviewBridge.setTileMuted(
+                                                       modelData.index, !modelData.muted)
+
+                                        ToolTip.visible: hovered && !verifyMode
+                                        ToolTip.text: qsTr("Pass the mute flag through to the "
+                                                           + "audio side")
+                                    }
+
+                                    FerrousButton {
                                         text: "×"
                                         compact: true
-                                        implicitWidth: 20
-                                        implicitHeight: 18
+                                        implicitWidth: Theme.controlSm
+                                        implicitHeight: Theme.controlSm
+                                        Accessible.name: qsTr("Remove tile %1")
+                                                        .arg(modelData.index + 1)
                                         onClicked: multiviewBridge.removeTileAt(
                                                        modelData.index)
                                     }
@@ -656,11 +771,9 @@ Rectangle {
                                     Layout.fillWidth: true
                                     spacing: Theme.space2
 
-                                    Text {
-                                        text: "Label"
-                                        color: Theme.faint
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMicro
+                                    FieldLabel {
+                                        Layout.fillWidth: false
+                                        text: qsTr("LABEL")
                                     }
 
                                     FerrousField {
@@ -668,27 +781,16 @@ Rectangle {
                                         Layout.fillWidth: true
                                         compact: true
                                         text: modelData.labelOverride
-                                        placeholderText: "scene name"
+                                        placeholderText: qsTr("scene name")
                                         onEditingFinished: multiviewBridge.setTileLabelOverride(
                                                                 modelData.index, text)
-                                    }
-
-                                    FerrousButton {
-                                        text: modelData.muted ? "Muted" : "Mute"
-                                        compact: true
-                                        selected: modelData.muted
-                                        onClicked: multiviewBridge.setTileMuted(
-                                                       modelData.index, !modelData.muted)
-
-                                        ToolTip.visible: hovered && !verifyMode
-                                        ToolTip.text: "Pass the mute flag through to the audio side"
                                     }
                                 }
                             }
                         }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }
+                    Rule {}
 
                     // ------------------------------------------------- projectors
                     RowLayout {
@@ -696,23 +798,63 @@ Rectangle {
                         spacing: Theme.space2
 
                         SectionLabel {
-                            text: "PROJECTOR TARGETS"
                             Layout.fillWidth: true
+                            text: qsTr("PROJECTORS")
                         }
 
                         FerrousButton {
-                            text: "+ Projector"
+                            text: qsTr("+ Projector")
                             compact: true
                             enabled: multiviewBridge.available && multiviewBridge.projectorCount < 16
                             onClicked: multiviewBridge.addProjector()
                         }
                     }
 
+                    // The mockup's honesty banner: the renderer is absent, so
+                    // nothing here opens a window or draws a scene texture.
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: bannerText.implicitHeight + Theme.space3 * 2
+                        radius: Theme.radiusXs
+                        color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.08)
+                        border.width: 1
+                        border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.34)
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.margins: Theme.space3
+                            spacing: Theme.space2
+
+                            Text {
+                                text: "\uE7BA"   // MDL2 warning triangle
+                                color: Theme.warn
+                                font.family: Theme.iconFont
+                                font.pixelSize: Theme.iconSm
+                                Layout.alignment: Qt.AlignTop
+                            }
+
+                            Text {
+                                id: bannerText
+                                Layout.fillWidth: true
+                                text: qsTr("The projector renderer is not in this build. "
+                                           + "Geometry and displays save; Open is disabled "
+                                           + "until it is.")
+                                color: Theme.warn
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMicro
+                                lineHeight: Theme.fontMeta
+                                lineHeightMode: Text.FixedHeight
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+                    }
+
                     Text {
                         Layout.fillWidth: true
                         visible: multiviewBridge.projectorCount === 0
-                        text: "No projector targets. A projector is a window (or full screen) "
-                              + "that shows one target. Configuration only for now."
+                        text: qsTr("No projector targets. A projector is a window (or full "
+                                   + "screen) that shows one target. Configuration only for "
+                                   + "now.")
                         color: Theme.faint
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontMicro
@@ -723,58 +865,100 @@ Rectangle {
                         model: multiviewBridge.projectors
 
                         Rectangle {
-                            id: projectorRow
+                            id: projectorCard
 
                             Layout.fillWidth: true
-                            implicitHeight: projectorColumn.implicitHeight + 10
-                            radius: Theme.radiusSm
-                            color: Theme.panel
+                            implicitHeight: projectorColumn.implicitHeight + Theme.space3 * 2
+                            radius: Theme.radiusXs
+                            color: Theme.surface
                             border.width: 1
-                            border.color: Theme.border
+                            border.color: Theme.lineSoft
 
                             ColumnLayout {
                                 id: projectorColumn
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.verticalCenter: parent.verticalCenter
-                                anchors.leftMargin: 6
-                                anchors.rightMargin: 6
+                                anchors.leftMargin: Theme.space2
+                                anchors.rightMargin: Theme.space2
                                 spacing: Theme.space2
 
+                                // Card head: display glyph, target, window text.
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: Theme.space2
 
-                                    FerrousField {
-                                        id: projectorIdField
-                                        Layout.preferredWidth: 92
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMono
-                                        compact: true
-                                        text: modelData.id
-                                        onEditingFinished: multiviewBridge.setProjectorId(
-                                                                modelData.index, text)
+                                    Rectangle {
+                                        Layout.preferredWidth: Theme.scaled(44)
+                                        Layout.preferredHeight: Theme.scaled(28)
+                                        radius: Theme.radiusXs
+                                        color: Theme.bg
+                                        border.width: 1
+                                        border.color: Theme.fieldEdge
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: modelData.fullscreen ? qsTr("FULL")
+                                                                       : qsTr("WIN")
+                                            color: Theme.faint
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: Theme.fontMicro
+                                        }
                                     }
 
-                                    FerrousCombo {
-                                        id: targetBox
+                                    ColumnLayout {
                                         Layout.fillWidth: true
-                                        compact: true
-                                        model: ["scene", "program", "multiview"]
-                                        currentIndex: Math.max(0,
-                                                               model.indexOf(modelData.target))
-                                        onActivated: multiviewBridge.setProjectorTarget(
-                                                         modelData.index, currentText)
+                                        spacing: 0
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: modelData.id !== "" ? modelData.id
+                                                                      : qsTr("Projector %1")
+                                                                        .arg(modelData.index + 1)
+                                            color: Theme.text
+                                            font.family: Theme.uiFont
+                                            font.pixelSize: Theme.fontTable
+                                            font.weight: Font.DemiBold
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: modelData.targetLabel + " · "
+                                                  + modelData.windowText
+                                                  + (modelData.scene !== ""
+                                                     && modelData.target === "scene"
+                                                     ? " · " + modelData.scene : "")
+                                            color: Theme.faint
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: Theme.fontMicro
+                                            elide: Text.ElideRight
+                                        }
                                     }
 
                                     FerrousButton {
                                         text: "×"
                                         compact: true
-                                        implicitWidth: 20
-                                        implicitHeight: 18
+                                        implicitWidth: Theme.controlSm
+                                        implicitHeight: Theme.controlSm
+                                        Accessible.name: qsTr("Remove projector %1")
+                                                        .arg(modelData.index + 1)
                                         onClicked: multiviewBridge.removeProjector(
                                                        modelData.index)
                                     }
+                                }
+
+                                Rule {}
+
+                                FerrousCombo {
+                                    id: targetBox
+                                    Layout.fillWidth: true
+                                    compact: true
+                                    model: ["scene", "program", "multiview"]
+                                    currentIndex: Math.max(0,
+                                                           model.indexOf(modelData.target))
+                                    onActivated: multiviewBridge.setProjectorTarget(
+                                                     modelData.index, currentText)
                                 }
 
                                 FerrousCombo {
@@ -793,15 +977,23 @@ Rectangle {
                                     }
                                 }
 
+                                FerrousField {
+                                    id: projectorIdField
+                                    Layout.fillWidth: true
+                                    compact: true
+                                    placeholderText: qsTr("projector id")
+                                    text: modelData.id
+                                    onEditingFinished: multiviewBridge.setProjectorId(
+                                                            modelData.index, text)
+                                }
+
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: Theme.space2
 
-                                    Text {
-                                        text: "Display"
-                                        color: Theme.faint
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontMicro
+                                    FieldLabel {
+                                        Layout.fillWidth: false
+                                        text: qsTr("DISPLAY")
                                     }
 
                                     FerrousField {
@@ -809,40 +1001,37 @@ Rectangle {
                                         Layout.fillWidth: true
                                         compact: true
                                         text: modelData.display
-                                        placeholderText: "default display"
+                                        placeholderText: qsTr("default display")
                                         onEditingFinished: multiviewBridge.setProjectorDisplay(
                                                                 modelData.index, text)
                                     }
 
                                     FerrousButton {
-                                        text: modelData.fullscreen ? "Fullscreen" : "Window"
+                                        text: modelData.fullscreen ? qsTr("Fullscreen")
+                                                                   : qsTr("Window")
                                         compact: true
                                         selected: modelData.fullscreen
-                                        Layout.minimumWidth: 78
+                                        Layout.minimumWidth: 74
                                         onClicked: multiviewBridge.setProjectorFullscreen(
                                                        modelData.index, !modelData.fullscreen)
 
                                         ToolTip.visible: hovered && !verifyMode
                                         ToolTip.text: modelData.fullscreen
-                                                      ? "Use the whole display and ignore the window rect"
-                                                      : "Place the projector at the window rect"
+                                                      ? qsTr("Use the whole display and ignore "
+                                                             + "the window rect")
+                                                      : qsTr("Place the projector at the window "
+                                                             + "rect")
                                     }
                                 }
 
-                                RowLayout {
+                                GridLayout {
                                     Layout.fillWidth: true
-                                    spacing: Theme.space2
                                     visible: !modelData.fullscreen && modelData.hasWindow
+                                    columns: root.wide ? 4 : 2
+                                    columnSpacing: Theme.space2
 
-                                    Text {
-                                        text: "x"
-                                        color: Theme.faint
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
-                                    }
-                                    SettingsDragSpin {
-                                        Layout.preferredWidth: 62
-                                        implicitHeight: 22
+                                    SpinField {
+                                        label: "x"
                                         from: -32768
                                         to: 32768
                                         step: 1
@@ -852,15 +1041,8 @@ Rectangle {
                                         }
                                     }
 
-                                    Text {
-                                        text: "y"
-                                        color: Theme.faint
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
-                                    }
-                                    SettingsDragSpin {
-                                        Layout.preferredWidth: 62
-                                        implicitHeight: 22
+                                    SpinField {
+                                        label: "y"
                                         from: -32768
                                         to: 32768
                                         step: 1
@@ -870,15 +1052,8 @@ Rectangle {
                                         }
                                     }
 
-                                    Text {
-                                        text: "w"
-                                        color: Theme.faint
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
-                                    }
-                                    SettingsDragSpin {
-                                        Layout.preferredWidth: 66
-                                        implicitHeight: 22
+                                    SpinField {
+                                        label: "w"
                                         from: 160
                                         to: 16384
                                         step: 1
@@ -888,15 +1063,8 @@ Rectangle {
                                         }
                                     }
 
-                                    Text {
-                                        text: "h"
-                                        color: Theme.faint
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
-                                    }
-                                    SettingsDragSpin {
-                                        Layout.preferredWidth: 66
-                                        implicitHeight: 22
+                                    SpinField {
+                                        label: "h"
                                         from: 90
                                         to: 16384
                                         step: 1
@@ -905,25 +1073,12 @@ Rectangle {
                                             multiviewBridge.setProjectorHeight(modelData.index, v)
                                         }
                                     }
-
-                                    Item { Layout.fillWidth: true }
-                                }
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    text: modelData.targetLabel + " · " + modelData.windowText
-                                          + (modelData.scene !== "" && modelData.target === "scene"
-                                             ? " · " + modelData.scene : "")
-                                    color: Theme.faint
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: Theme.fontMicro
-                                    elide: Text.ElideRight
                                 }
                             }
                         }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }
+                    Rule {}
 
                     // -------------------------------------------------- warnings
                     Repeater {
@@ -959,7 +1114,7 @@ Rectangle {
 
                         Text {
                             Layout.fillWidth: true
-                            text: "rejected · "
+                            text: qsTr("rejected · ")
                                   + (modelData.path !== "" ? modelData.path + " — " : "")
                                   + modelData.message
                             color: Theme.warn
@@ -974,13 +1129,13 @@ Rectangle {
                         spacing: Theme.space2
 
                         FerrousButton {
-                            text: "Defaults"
+                            text: qsTr("Defaults")
                             compact: true
                             enabled: multiviewBridge.available
                             onClicked: multiviewBridge.reloadDefaults()
 
                             ToolTip.visible: hovered && !verifyMode
-                            ToolTip.text: "Reload ferrous_multiview_config_json()"
+                            ToolTip.text: qsTr("Reload ferrous_multiview_config_json()")
                         }
 
                         Item { Layout.fillWidth: true }

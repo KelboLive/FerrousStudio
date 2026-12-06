@@ -3,13 +3,25 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import FerrousShell
 
-// Self-contained Soundboard dock panel.
+// Self-contained Soundboard dock panel (docs/mockups/ui-editing-docks.html §3).
 //
-// Layout follows the egui Soundboard (app.rs:4456-4793): a responsive pad grid
-// that scrolls, a header toolbar (add / edit mode / stop-all) and the selected
-// pad's inline editor. It has no engine dependency: the shell binds the
-// `padTriggered` / `padReleased` / `stopAllRequested` signals to the audio
-// backend and keeps `playing` in sync with `setPadPlaying()`.
+// Layout follows the egui Soundboard (app.rs:4456-4793) and the wave-3 dock
+// convention: a 28 px action row (state chip, master meter well, add / edit
+// mode), a responsive pad grid that scrolls with the inline editor under it,
+// and a master row at the bottom (Stop all + the facts a user needs).
+//
+// It has no engine dependency: the shell binds the `padTriggered` /
+// `padReleased` / `stopAllRequested` signals to the audio backend, persists
+// padAdded/padRemoved/padPatched through soundboardStore, and keeps `playing`
+// in sync with `setPadPlaying()`.
+//
+// Honesty notes (docs/mockups/README.md):
+//   * the meter well is drawn with its scale and marks, and stays unlit with a
+//     "—" readout: there is no level source yet, so no number is invented;
+//   * there is no master fader here — the board is the Mixer's SNDBRD channel,
+//     so its level is that strip's fader (the mockup's own note), and a second
+//     unpersisted volume would be a dead control;
+//   * pads draw a documented placeholder waveform (SoundboardPad.barFactor).
 Rectangle {
     id: root
 
@@ -65,11 +77,16 @@ Rectangle {
             to = count - 1;
         if (to < 0 || to >= count || to === from)
             return;
-        root.rovingIndex = to;
         const pad = padRepeater.itemAt(to);
         if (pad === null)
             return;
+        // Focus first, then move the Tab stop. Qt refuses to clear activeFocusOnTab on the item
+        // that currently holds the focus ("Cannot set activeFocusOnTab to false once item is the
+        // active focus item"), so naming the new pad before moving focus would leave every pad the
+        // keys had visited as an extra Tab stop — measured on 6.8.3: 2 stops after Right, 3 after
+        // Down, 5 after End. With this order the grid keeps exactly one stop.
         pad.forceActiveFocus(Qt.TabFocusReason);
+        root.rovingIndex = to;
         // Keep the focused pad on screen inside the scrolling grid.
         const at = pad.mapToItem(scroll.contentItem, 0, 0);
         if (at.y < scroll.contentY)
@@ -435,52 +452,135 @@ Rectangle {
 
     color: Theme.panelFill
     radius: Theme.radius
-    border.width: 1
+    border.width: Theme.borderWidth
     border.color: Theme.lineSoft
     focus: true
 
-    Rectangle {
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        height: 1
-        radius: parent.radius
-        color: Qt.rgba(1, 1, 1, 0.05)
-    }
+    Accessible.role: Accessible.Grouping
+    Accessible.name: qsTr("Soundboard")
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.space4
+        anchors.margins: Theme.space3
         spacing: Theme.space3
 
+        // ---------------------------------------------------------- action row
+        // KDDW owns the dock title bar, so the guest does not repeat the panel
+        // name: the row carries state, the board level and the two actions.
         RowLayout {
             Layout.fillWidth: true
-            Layout.preferredHeight: 22
+            Layout.preferredHeight: Theme.railHeight
             spacing: Theme.space2
 
-            Text {
-                text: "SOUNDBOARD"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMeta
-                font.bold: true
-                font.letterSpacing: 1.2
+            Rectangle {
+                id: stateChip
+                readonly property bool live: root.playingCount > 0
+
+                Layout.alignment: Qt.AlignVCenter
+                implicitHeight: 18
+                implicitWidth: chipText.implicitWidth + Theme.space3 * 2
+                radius: Theme.pill(height)
+                color: stateChip.live
+                       ? Qt.rgba(Theme.ok.r, Theme.ok.g, Theme.ok.b, 0.20)
+                       : Theme.surface
+                border.width: Theme.borderWidth
+                border.color: stateChip.live
+                              ? Qt.rgba(Theme.ok.r, Theme.ok.g, Theme.ok.b, 0.40)
+                              : Theme.lineSoft
+
+                Text {
+                    id: chipText
+                    anchors.centerIn: parent
+                    text: stateChip.live ? qsTr("%1 playing").arg(root.playingCount)
+                                         : qsTr("idle")
+                    color: stateChip.live ? Theme.ok : Theme.faint
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMicro
+                }
+            }
+
+            // Master meter well. The scale is painted once (kit meter rule) and
+            // nothing is lit: there is no level source in this panel, so the
+            // readout stays at "—" rather than a made-up dBFS.
+            Item {
+                id: meterWell
+                readonly property int innerWidth: Math.max(1, width - Theme.borderWidth * 2)
+                readonly property int zone1: Math.round(innerWidth * 0.58)
+                readonly property int zone2: Math.round(innerWidth * 0.24)
+
+                visible: root.width >= 360
+                Layout.alignment: Qt.AlignVCenter
+                Layout.preferredWidth: 56
+                Layout.preferredHeight: 6
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: Theme.pill(height)
+                    color: Theme.bg
+                    border.width: Theme.borderWidth
+                    border.color: Theme.lineSoft
+                }
+
+                Rectangle {
+                    x: Theme.borderWidth
+                    y: Theme.borderWidth
+                    width: meterWell.zone1
+                    height: meterWell.height - Theme.borderWidth * 2
+                    radius: 1
+                    color: Qt.rgba(Theme.ok.r, Theme.ok.g, Theme.ok.b, 0.22)
+                }
+
+                Rectangle {
+                    x: Theme.borderWidth + meterWell.zone1
+                    y: Theme.borderWidth
+                    width: meterWell.zone2
+                    height: meterWell.height - Theme.borderWidth * 2
+                    color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.22)
+                }
+
+                Rectangle {
+                    x: Theme.borderWidth + meterWell.zone1 + meterWell.zone2
+                    y: Theme.borderWidth
+                    width: Math.max(0, meterWell.innerWidth - meterWell.zone1 - meterWell.zone2)
+                    height: meterWell.height - Theme.borderWidth * 2
+                    radius: 1
+                    color: Qt.rgba(Theme.live.r, Theme.live.g, Theme.live.b, 0.22)
+                }
+
+                // −18 dB and −6 dB marks.
+                Rectangle {
+                    x: Theme.borderWidth + meterWell.zone1
+                    y: Theme.borderWidth
+                    width: 1
+                    height: meterWell.height - Theme.borderWidth * 2
+                    color: Qt.rgba(Theme.bg.r, Theme.bg.g, Theme.bg.b, 0.65)
+                }
+
+                Rectangle {
+                    x: Theme.borderWidth + meterWell.zone1 + meterWell.zone2
+                    y: Theme.borderWidth
+                    width: 1
+                    height: meterWell.height - Theme.borderWidth * 2
+                    color: Qt.rgba(Theme.bg.r, Theme.bg.g, Theme.bg.b, 0.65)
+                }
             }
 
             Text {
-                text: root.padCount
-                color: Theme.faint
+                visible: meterWell.visible
+                Layout.alignment: Qt.AlignVCenter
+                text: "—"
+                color: Theme.muted
                 font.family: Theme.monoFont
                 font.pixelSize: Theme.fontMicro
-                Layout.leftMargin: 2
-            }
+                Accessible.name: qsTr("Board level: no data")
 
-            Text {
-                text: root.effectiveColumns + " × " + (root.rows > 0 ? root.rows : "auto")
-                color: Theme.faint
-                font.family: Theme.monoFont
-                font.pixelSize: Theme.fontMicro
-                Layout.leftMargin: 2
+                HoverHandler {
+                    id: levelHover
+                }
+
+                ToolTip.visible: levelHover.hovered
+                ToolTip.delay: 400
+                ToolTip.text: qsTr("No audio engine yet, so the board level is not measured.\nThe pads' own level is the Mixer's SNDBRD strip.")
             }
 
             Item {
@@ -488,35 +588,32 @@ Rectangle {
             }
 
             FerrousButton {
-                Layout.preferredWidth: 24
-                text: "+"
-                compact: true
+                iconOnly: true
+                glyph: "\uE710"                        // MDL2: Add
                 onClicked: root.addPad()
+                Accessible.name: qsTr("Add a pad")
                 ToolTip.visible: hovered
-                ToolTip.text: "Add a pad"
+                ToolTip.text: qsTr("Add a pad")
+                ToolTip.delay: 400
             }
 
             FerrousButton {
-                Layout.preferredWidth: 24
-                text: "✎"
-                compact: true
+                iconOnly: true
+                glyph: "\uE70F"                        // MDL2: Edit
                 selected: root.editMode
                 onClicked: root.editMode = !root.editMode
+                Accessible.name: qsTr("Edit pads")
+                Accessible.description: root.editMode
+                                        ? qsTr("On: click a pad to edit it")
+                                        : qsTr("Off: click a pad to play it")
                 ToolTip.visible: hovered
-                ToolTip.text: root.editMode ? "Edit mode: click a pad to edit" : "Editing is off: click a pad to play"
-            }
-
-            FerrousButton {
-                Layout.preferredWidth: 24
-                text: "■"
-                compact: true
-                enabled: root.playingCount > 0
-                onClicked: root.stopAll()
-                ToolTip.visible: hovered
-                ToolTip.text: "Stop all sounds"
+                ToolTip.text: root.editMode ? qsTr("Edit mode: click a pad to edit")
+                                            : qsTr("Editing is off: click a pad to play")
+                ToolTip.delay: 400
             }
         }
 
+        // ------------------------------------------------------------- pad grid
         Flickable {
             id: scroll
             Layout.fillWidth: true
@@ -593,36 +690,15 @@ Rectangle {
                     }
                 }
 
-                Rectangle {
-                    visible: root.padCount === 0
+                FerrousEmptyState {
                     width: parent.width
-                    height: 86
-                    radius: Theme.radiusSm
-                    color: Theme.panel
-                    border.width: 1
-                    border.color: Theme.lineSoft
-
-                    Column {
-                        anchors.centerIn: parent
-                        spacing: Theme.space2
-
-                        Text {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            text: "No sounds yet"
-                            color: Theme.text
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontBody
-                            font.weight: Font.DemiBold
-                        }
-
-                        Text {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            text: "Use + above to add a pad."
-                            color: Theme.faint
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMeta
-                        }
-                    }
+                    height: 150
+                    visible: root.padCount === 0
+                    glyph: "\uE8D6"                        // MDL2: Audio
+                    title: qsTr("No pads yet")
+                    body: qsTr("Add a pad to play a sound from the board.")
+                    primaryText: qsTr("Add pad")
+                    onPrimaryClicked: root.addPad()
                 }
 
                 PadEditor {
@@ -646,13 +722,26 @@ Rectangle {
             }
         }
 
+        // ----------------------------------------------------------- master row
         RowLayout {
             Layout.fillWidth: true
-            Layout.preferredHeight: 12
-            spacing: Theme.space2
+            Layout.preferredHeight: Theme.controlSm
+            spacing: Theme.space3
+
+            FerrousButton {
+                text: qsTr("Stop all")
+                compact: true
+                enabled: root.playingCount > 0
+                onClicked: root.stopAll()
+                Accessible.description: qsTr("Silence every playing pad")
+                ToolTip.visible: hovered
+                ToolTip.text: qsTr("Stop every playing pad")
+                ToolTip.delay: 400
+            }
 
             Text {
-                text: root.padCount + " pads · " + root.playingCount + " playing"
+                Layout.alignment: Qt.AlignVCenter
+                text: qsTr("%1 pads").arg(root.padCount)
                 color: Theme.faint
                 font.family: Theme.monoFont
                 font.pixelSize: Theme.fontMicro
@@ -663,10 +752,16 @@ Rectangle {
             }
 
             Text {
-                text: root.editMode ? "Edit mode · click a pad to edit" : "Click to play · right-click to edit"
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignVCenter
+                horizontalAlignment: Text.AlignRight
+                text: root.editMode ? qsTr("Edit mode · click a pad to edit")
+                                    : root.selectedPadId !== ""
+                                      ? qsTr("Space plays the selected pad · right-click to edit")
+                                      : qsTr("Click to play · right-click to edit")
                 color: Theme.faint
                 font.family: Theme.uiFont
-                font.pixelSize: Theme.fontMicro
+                font.pixelSize: Theme.fontMeta
                 elide: Text.ElideRight
             }
         }
@@ -680,17 +775,24 @@ Rectangle {
             popup(x, y);
         }
 
+        background: Rectangle {
+            color: Theme.popupFill
+            radius: Theme.radiusSm
+            border.width: Theme.borderWidth
+            border.color: Theme.border
+        }
+
         MenuItem {
-            text: "✏  Edit"
+            text: qsTr("Edit pad")
             onTriggered: root.openEditor(padContext.padId)
         }
         MenuItem {
-            text: "▶  Preview"
+            text: qsTr("Preview")
             onTriggered: root.previewPad(padContext.padId)
         }
         MenuSeparator {}
         MenuItem {
-            text: "🗑  Remove"
+            text: qsTr("Remove pad")
             onTriggered: root.removePad(padContext.padId)
         }
     }
@@ -718,9 +820,9 @@ Rectangle {
         if (event.key === Qt.Key_Left || event.key === Qt.Key_Right
                 || event.key === Qt.Key_Up || event.key === Qt.Key_Down
                 || event.key === Qt.Key_Home || event.key === Qt.Key_End) {
-            root.movePadFocus(root.rovingIndex, event.key)
-            event.accepted = true
-            return
+            root.movePadFocus(root.rovingIndex, event.key);
+            event.accepted = true;
+            return;
         }
         if (event.key === Qt.Key_Escape && root.editorOpen) {
             root.closeEditor();

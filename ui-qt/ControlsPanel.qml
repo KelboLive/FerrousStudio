@@ -734,6 +734,7 @@ Rectangle {
         }
 
         ScrollView {
+            id: controlsScroll
             // Page Up/Down and Home/End belong to the scroll area, not to a
             // focused child: the pane is its own Tab stop and moves its own flickable
             // (measured: with the flickable focused, Page Down left contentY at 0).
@@ -769,7 +770,10 @@ Rectangle {
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
             ColumnLayout {
-                width: parent.width
+                // The viewport width, not `parent.width`: inside a ScrollView the parent is the
+                // flickable's contentItem, whose width is the content's implicit width at first,
+                // so binding to it collapses every fillWidth row (names elide to nothing).
+                width: controlsScroll.availableWidth
                 spacing: Theme.space3
 
                 // -------------------------------------------------- go live

@@ -20,6 +20,9 @@ Item {
     property string path: ""
     property int depth: 0
     property bool highlighted: false
+    // The owning card draws the closing rule; the last row in a group passes
+    // false so the card border is the only bottom edge.
+    property bool showDivider: true
     readonly property bool isSettingsField: true
 
     // Suppresses the control's own change signals while a value is loaded.
@@ -386,7 +389,7 @@ Item {
                 visible: !root.wideKind
                 Layout.alignment: Qt.AlignVCenter
                 text: root.field.label !== undefined ? root.field.label : root.field.path
-                color: Theme.muted
+                color: Theme.text
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontBody
                 wrapMode: Text.WordWrap
@@ -399,14 +402,16 @@ Item {
                 Layout.preferredWidth: 54
                 Layout.preferredHeight: 18
                 radius: Theme.radiusBadge
-                color: Theme.accentSoft
+                // Amber = a decision, not a report: applying this row restarts
+                // the encoder. The kit's chip tint at 12 %.
+                color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.12)
 
                 Text {
                     anchors.centerIn: parent
                     text: qsTr("RESTART")
-                    // Accent on accentSoft is 4.95 (Glass panel) / 4.17
-                    // (Broadcast); text is 11.3+. The fill still marks it.
-                    color: Theme.text
+                    // The kit's warn chip: an amber label on the 12 % amber
+                    // tint the fill above computes.
+                    color: Theme.warn
                     font.family: Theme.monoFont
                     font.pixelSize: Theme.fontMicro
                     font.letterSpacing: 0.5
@@ -659,12 +664,12 @@ Item {
                     Layout.preferredWidth: 54
                     Layout.preferredHeight: 18
                     radius: Theme.radiusBadge
-                    color: Theme.accentSoft
+                    color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.12)
 
                     Text {
                         anchors.centerIn: parent
                         text: "RESTART"
-                        color: Theme.text
+                        color: Theme.warn
                         font.family: Theme.monoFont
                         font.pixelSize: Theme.fontMicro
                         font.letterSpacing: 0.5
@@ -789,6 +794,7 @@ Item {
             width: parent.width
             height: Theme.dividerWidth
             color: Theme.lineSoft
+            visible: root.showDivider
         }
     }
 

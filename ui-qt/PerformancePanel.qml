@@ -6,13 +6,17 @@ import QtQuick.Layouts
 //
 // Graphs read StatsBridge.graphSeries (five 120-point series: system CPU,
 // process CPU, GPU, frame time, GPU time). They are `Canvas` items painted only
-// when the series change / the item resizes, never per frame. Stage costs are
-// per-frame work counters (passes / frame), not milliseconds: the ABI reports
-// counters, so the bars are labelled honestly.
+// when the series change / the item resizes, never per frame.
 //
-// Per-source cost: ferrous_engine_stats_json has no per-source array. The
-// engine's per-source timings stay inside the shipping egui shell, so this
-// section says so instead of inventing cards. See ui-qt/README.md.
+// The frame-time chart is the mockup's one idea that the ABI can already feed:
+// bars against one deadline (16.7 ms), a dashed deadline rule, a dotted p95
+// hairline, and only the part above the line emphasised. Fewer than 10 measured
+// frames draws "no data", not a flat line at zero
+// (docs/mockups/ui-data-docks.html §1).
+//
+// Stage costs are per-frame work counters (passes / frame), not milliseconds:
+// the ABI reports counters, so the bars and the counter strip are labelled
+// honestly and no per-stage millisecond is invented.
 Rectangle {
     id: root
 
@@ -29,6 +33,11 @@ Rectangle {
     radius: Theme.radius
     border.width: 1
     border.color: Theme.lineSoft
+
+    // 16.7 ms is one frame at 60 Hz: the engine's own output cadence, and the
+    // only deadline the budget brief states.
+    readonly property real frameDeadline: 16.7
+    readonly property int frameMinimumSamples: 10
 
     readonly property var percentSeries: {
         const all = statsBridge.graphSeries
@@ -59,6 +68,70 @@ Rectangle {
         return peak
     }
 
+    // The frame-time series is `frameMs` in StatsBridge::rebuildSeries.
+    readonly property var frameSeries: {
+        const all = statsBridge.graphSeries
+        for (let i = 0; i < all.length; ++i) {
+            if (all[i].id === "frameMs")
+                return all[i]
+        }
+        return null
+    }
+
+    readonly property var frameValues: frameSeries !== null
+                                          && frameSeries.values !== undefined
+                                          ? frameSeries.values : []
+
+    readonly property int frameSampleCount: {
+        let count = 0
+        for (let i = 0; i < frameValues.length; ++i) {
+            if (frameValues[i] >= 0)
+                ++count
+        }
+        return count
+    }
+
+    readonly property real framePeak: {
+        let peak = 0
+        for (let i = 0; i < frameValues.length; ++i) {
+            if (frameValues[i] > peak)
+                peak = frameValues[i]
+        }
+        return peak
+    }
+
+    readonly property real frameP95: root.percentile(frameValues, 0.95)
+
+    readonly property int framesOverBudget: {
+        let count = 0
+        for (let i = 0; i < frameValues.length; ++i) {
+            if (frameValues[i] > root.frameDeadline)
+                ++count
+        }
+        return count
+    }
+
+    readonly property int framesWithinBudget: {
+        let count = 0
+        for (let i = 0; i < frameValues.length; ++i) {
+            if (frameValues[i] >= 0 && frameValues[i] <= root.frameDeadline)
+                ++count
+        }
+        return count
+    }
+
+    // Fewer than ten measured frames is "no data", never a flat line at zero.
+    readonly property bool frameHasData: frameSampleCount >= frameMinimumSamples
+
+    // Round the top up to a 5 ms step (24 -> 25 -> 30) so the bars keep a
+    // readable headroom above the deadline instead of a rescaled chart.
+    readonly property real frameAxisMax: {
+        const wanted = Math.max(root.frameDeadline * 1.5, root.framePeak * 1.15)
+        return Math.max(25, Math.ceil(wanted / 5) * 5)
+    }
+
+    readonly property var counterIds: ["compose", "copies", "readbacks", "skips"]
+
     readonly property var encoderFields: [
         { key: "sessionsText", label: "SESSIONS" },
         { key: "groupsText", label: "GROUPS" },
@@ -79,6 +152,146 @@ Rectangle {
         if (key === "muted")
             return Theme.muted
         return Theme.text
+    }
+
+    // Nearest-rank 95th percentile of the measured (non-negative) samples.
+    function percentile(values, fraction) {
+        const measured = []
+        for (let i = 0; i < values.length; ++i) {
+            if (values[i] >= 0)
+                measured.push(values[i])
+        }
+        if (measured.length === 0)
+            return -1
+        measured.sort(function (a, b) { return a - b })
+        const index = Math.min(measured.length - 1,
+                               Math.max(0, Math.ceil(measured.length * fraction) - 1))
+        return measured[index]
+    }
+
+    function counterName(id) {
+        if (id === "compose")
+            return qsTr("COMPOSE PASSES")
+        if (id === "copies")
+            return qsTr("CANVAS COPIES")
+        if (id === "readbacks")
+            return qsTr("READ-BACKS")
+        if (id === "skips")
+            return qsTr("SKIPPED FRAMES")
+        return id.toUpperCase()
+    }
+
+    // One horizontal rule, dashed, drawn by hand: Canvas 2D in Qt 6.8 has no
+    // portable setLineDash, and a fake has to survive every device pixel ratio.
+    function dashedLine(ctx, x0, x1, y, dash, gap) {
+        let x = x0
+        while (x < x1) {
+            const end = Math.min(x1, x + dash)
+            ctx.beginPath()
+            ctx.moveTo(x, y)
+            ctx.lineTo(end, y)
+            ctx.stroke()
+            x = end + gap
+        }
+    }
+
+    function paintFrameChart(canvas) {
+        const ctx = canvas.getContext("2d")
+        if (!ctx)
+            return
+        const w = canvas.width
+        const h = canvas.height
+        ctx.clearRect(0, 0, w, h)
+        if (w < 80 || h < 48)
+            return
+
+        const left = 30
+        const right = w - Theme.space3
+        const top = Theme.space3
+        const bottom = h - 16
+        const plotW = right - left
+        const plotH = bottom - top
+
+        // Grid: 0, half, max, with the value at the left of each line.
+        const mono = Theme.fontMicro + "px '" + Theme.monoFont + "'"
+        ctx.font = mono
+        ctx.lineWidth = 1
+        ctx.textBaseline = "middle"
+        for (let i = 0; i <= 2; ++i) {
+            const y = top + plotH * i / 2
+            ctx.strokeStyle = String(Theme.lineSoft)
+            ctx.beginPath()
+            ctx.moveTo(left, y)
+            ctx.lineTo(right, y)
+            ctx.stroke()
+            ctx.fillStyle = String(Theme.faint)
+            ctx.textAlign = "right"
+            const value = root.frameAxisMax * (1 - i / 2)
+            ctx.fillText((value >= 10 ? Math.round(value) : value.toFixed(1)),
+                         left - Theme.space2, y)
+        }
+
+        const values = root.frameValues
+        const count = values.length
+        const barW = plotW / Math.max(1, count)
+        for (let i = 0; i < count; ++i) {
+            const value = values[i]
+            if (!(value >= 0))
+                continue
+            const barH = Math.max(0, Math.min(1, value / root.frameAxisMax)) * plotH
+            const x = left + i * barW
+            const width = Math.max(1, barW - Math.max(1, barW * 0.2))
+            ctx.fillStyle = String(Theme.accent)
+            ctx.fillRect(x, bottom - barH, width, barH)
+            if (value > root.frameDeadline) {
+                const deadlineY = bottom
+                                   - (root.frameDeadline / root.frameAxisMax) * plotH
+                ctx.fillStyle = String(Theme.warn)
+                ctx.fillRect(x, bottom - barH, width, deadlineY - (bottom - barH))
+            }
+        }
+
+        // p95: a dotted hairline, quieter than the deadline rule.
+        if (root.frameHasData) {
+            const p95Y = bottom - (root.frameP95 / root.frameAxisMax) * plotH
+            ctx.strokeStyle = String(Theme.faint)
+            root.dashedLine(ctx, left, right, p95Y, 1, 3)
+            ctx.fillStyle = String(Theme.faint)
+            ctx.textAlign = "right"
+            ctx.fillText(qsTr("p95 %1").arg(root.frameP95.toFixed(1)),
+                         right - 2, p95Y - Theme.space3)
+        }
+
+        // Deadline: the one dashed amber line in the app.
+        const deadlineY = bottom - (root.frameDeadline / root.frameAxisMax) * plotH
+        ctx.strokeStyle = String(Theme.warn)
+        root.dashedLine(ctx, left, right, deadlineY, 3, 3)
+        ctx.fillStyle = String(Theme.warn)
+        ctx.textAlign = "right"
+        ctx.textBaseline = "bottom"
+        ctx.fillText(qsTr("%1 ms").arg(root.frameDeadline.toFixed(1)),
+                     right - 2, deadlineY - 1)
+
+        // The empty state is drawn, not animated: fewer than 10 frames measured.
+        if (!root.frameHasData) {
+            ctx.fillStyle = String(Theme.muted)
+            ctx.font = Theme.fontTable + "px '" + Theme.uiFont + "'"
+            ctx.textAlign = "center"
+            ctx.textBaseline = "middle"
+            ctx.fillText(root.frameSampleCount === 0
+                         ? qsTr("No data — no frame has been measured yet")
+                         : qsTr("No data — %1 of %2 frames measured")
+                           .arg(root.frameSampleCount).arg(root.frameMinimumSamples),
+                         left + plotW / 2, top + plotH / 2)
+        }
+
+        ctx.fillStyle = String(Theme.faint)
+        ctx.font = mono
+        ctx.textBaseline = "alphabetic"
+        ctx.textAlign = "left"
+        ctx.fillText(qsTr("−30 s"), left, h - 3)
+        ctx.textAlign = "right"
+        ctx.fillText(qsTr("now"), right, h - 3)
     }
 
     function paintGraph(canvas, series, axisMax, unit) {
@@ -174,6 +387,42 @@ Rectangle {
 
     Component.onCompleted: statsBridge.setPanelWidth(width)
 
+    component SectionLabel: Text {
+        color: Theme.faint
+        font.family: Theme.monoFont
+        font.pixelSize: Theme.fontMicro
+        font.letterSpacing: 1.0
+    }
+
+    component Rule: Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: Theme.dividerWidth
+        color: Theme.lineSoft
+    }
+
+    component StatusChip: Rectangle {
+        id: chip
+        property string text: ""
+        property color tone: Theme.faint
+
+        implicitWidth: chipText.implicitWidth + Theme.space4
+        implicitHeight: Theme.scaled(18)
+        radius: Theme.pill(height)
+        color: Qt.rgba(chip.tone.r, chip.tone.g, chip.tone.b, 0.10)
+        border.width: 1
+        border.color: Qt.rgba(chip.tone.r, chip.tone.g, chip.tone.b, 0.40)
+
+        Text {
+            id: chipText
+            anchors.centerIn: parent
+            text: chip.text
+            color: chip.tone
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMicro
+            font.weight: Font.DemiBold
+        }
+    }
+
     component LoadGraph: Item {
         id: graph
 
@@ -193,6 +442,25 @@ Rectangle {
                 target: statsBridge
                 function onGraphSeriesChanged() {
                     canvas.requestPaint()
+                }
+            }
+        }
+    }
+
+    component FrameChart: Item {
+        implicitHeight: 152
+
+        Canvas {
+            id: frameCanvas
+            anchors.fill: parent
+            onWidthChanged: frameCanvas.requestPaint()
+            onHeightChanged: frameCanvas.requestPaint()
+            onPaint: root.paintFrameChart(frameCanvas)
+
+            Connections {
+                target: statsBridge
+                function onGraphSeriesChanged() {
+                    frameCanvas.requestPaint()
                 }
             }
         }
@@ -255,19 +523,50 @@ Rectangle {
                 width: perfScroll.availableWidth
                 spacing: Theme.space4
 
-                // --------------------------------------------------- graphs
+                // ------------------------------------------------ frame budget
                 ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: Theme.space1
+                    spacing: Theme.space2
 
-                    Text {
+                    RowLayout {
                         Layout.fillWidth: true
-                        text: "UTILISATION · LAST 30 S"
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        font.bold: true
-                        font.letterSpacing: 0.8
+                        spacing: Theme.space2
+
+                        SectionLabel {
+                            text: qsTr("FRAME TIME · LAST 30 S")
+                            Layout.fillWidth: true
+                        }
+
+                        StatusChip {
+                            text: !root.frameHasData
+                                  ? qsTr("no data")
+                                  : root.framesOverBudget === 0
+                                    ? qsTr("within budget")
+                                    : qsTr("%1 over budget").arg(root.framesOverBudget)
+                            tone: !root.frameHasData
+                                  ? Theme.faint
+                                  : root.framesOverBudget === 0 ? Theme.ok : Theme.warn
+                        }
+
+                        StatusChip {
+                            visible: statsBridge.stale
+                            text: qsTr("stale")
+                            tone: Theme.warn
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 152
+                        radius: Theme.radiusXs
+                        color: Theme.bg
+                        border.width: 1
+                        border.color: Theme.lineSoft
+
+                        FrameChart {
+                            anchors.fill: parent
+                            anchors.margins: 1
+                        }
                     }
 
                     RowLayout {
@@ -275,20 +574,266 @@ Rectangle {
                         spacing: Theme.space3
 
                         Repeater {
+                            model: [
+                                { label: qsTr("frame"), color: Theme.accent, line: false },
+                                { label: qsTr("over deadline"), color: Theme.warn, line: false },
+                                { label: qsTr("p95"), color: Theme.faint, line: true }
+                            ]
+
+                            delegate: RowLayout {
+                                required property var modelData
+                                spacing: Theme.space1
+
+                                Rectangle {
+                                    implicitWidth: modelData.line ? 11 : 8
+                                    implicitHeight: modelData.line ? 1 : 8
+                                    radius: 2
+                                    color: modelData.color
+                                }
+
+                                Text {
+                                    text: modelData.label
+                                    color: Theme.faint
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Text {
+                            visible: root.frameHasData
+                            text: qsTr("%1 of %2 within %3 ms")
+                                  .arg(root.framesWithinBudget)
+                                  .arg(root.framesWithinBudget + root.framesOverBudget)
+                                  .arg(root.frameDeadline.toFixed(1))
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                            elide: Text.ElideRight
+                        }
+                    }
+                }
+
+                Rule {}
+
+                // ------------------------------------------------ stage split
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.space2
+
+                    SectionLabel {
+                        Layout.fillWidth: true
+                        text: qsTr("STAGE COST · PASSES / FRAME")
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.space2
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: qsTr("stage")
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                            font.letterSpacing: 0.5
+                        }
+                        Text {
+                            Layout.preferredWidth: 56
+                            horizontalAlignment: Text.AlignHCenter
+                            text: qsTr("share")
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                            font.letterSpacing: 0.5
+                        }
+                        Text {
+                            Layout.preferredWidth: 72
+                            horizontalAlignment: Text.AlignRight
+                            text: qsTr("passes")
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                            font.letterSpacing: 0.5
+                        }
+                    }
+
+                    Repeater {
+                        model: statsBridge.stageCosts
+
+                        delegate: RowLayout {
+                            id: stageRow
+
+                            required property string stageId
+                            required property string label
+                            required property real perFrame
+                            required property real share
+                            required property string text
+
+                            visible: statsBridge.stageWork
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Theme.rowTable
+                            spacing: Theme.space2
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: stageRow.label
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontTable
+                                elide: Text.ElideRight
+                            }
+
+                            Rectangle {
+                                Layout.preferredWidth: 56
+                                Layout.preferredHeight: 4
+                                radius: 2
+                                color: Theme.track
+
+                                Rectangle {
+                                    width: parent.width * Math.max(0, Math.min(1,
+                                                                          stageRow.share))
+                                    height: parent.height
+                                    radius: parent.radius
+                                    color: Theme.accent
+                                }
+                            }
+
+                            Text {
+                                Layout.preferredWidth: 72
+                                horizontalAlignment: Text.AlignRight
+                                text: stageRow.text
+                                color: stageRow.perFrame > 0 ? Theme.text : Theme.faint
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontTable
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: !statsBridge.stageWork
+                        text: qsTr("No per-frame work recorded yet: the engine's pipeline frame "
+                                   + "counter did not advance between samples (idle compositor), "
+                                   + "so there is no stage cost to show. Nothing is drawn as 0.")
+                        color: Theme.muted
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMeta
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
+                // ------------------------------------------- pipeline counters
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.space2
+
+                    SectionLabel {
+                        Layout.fillWidth: true
+                        text: qsTr("PIPELINE COUNTERS · PER FRAME")
+                    }
+
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: root.width >= 420 ? 4 : 2
+                        columnSpacing: 1
+                        rowSpacing: 1
+
+                        Repeater {
+                            model: statsBridge.stageCosts
+
+                            delegate: Rectangle {
+                                id: counterCell
+
+                                required property string stageId
+                                required property string text
+
+                                visible: root.counterIds.indexOf(counterCell.stageId) >= 0
+                                Layout.fillWidth: true
+                                implicitHeight: counterBody.implicitHeight + Theme.space2 * 2
+                                color: Theme.surface
+                                radius: Theme.radiusXs
+
+                                ColumnLayout {
+                                    id: counterBody
+                                    anchors.fill: parent
+                                    anchors.margins: Theme.space2
+                                    spacing: 0
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: root.counterName(counterCell.stageId)
+                                        color: Theme.faint
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMicro
+                                        font.letterSpacing: 0.5
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: statsBridge.stageWork ? counterCell.text
+                                                                    : qsTr("no data")
+                                        color: statsBridge.stageWork ? Theme.text : Theme.faint
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: statsBridge.stageWork
+                                                         ? Theme.fontTitle : Theme.fontMicro
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: qsTr("One composition feeds every output; read back only what the "
+                                   + "frame needs. These counters move before frame time does.")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
+                Rule {}
+
+                // ------------------------------------------------- utilisation
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.space2
+
+                    SectionLabel {
+                        Layout.fillWidth: true
+                        text: qsTr("UTILISATION · LAST 30 S")
+                    }
+
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: root.width >= 480 ? 3 : 2
+                        columnSpacing: Theme.space4
+                        rowSpacing: Theme.space1
+
+                        Repeater {
                             model: root.percentSeries
 
                             delegate: RowLayout {
                                 required property var modelData
-                                spacing: Theme.space2
+                                Layout.fillWidth: true
+                                spacing: Theme.space1
 
                                 Rectangle {
-                                    width: 6
-                                    height: 6
+                                    implicitWidth: 6
+                                    implicitHeight: 6
                                     radius: 3
                                     color: root.seriesColor(modelData.colorKey)
                                 }
 
                                 Text {
+                                    Layout.fillWidth: true
                                     text: modelData.label + " "
                                         + (modelData.valid
                                            ? modelData.last.toFixed(1) + modelData.unit
@@ -296,6 +841,7 @@ Rectangle {
                                     color: Theme.muted
                                     font.family: Theme.monoFont
                                     font.pixelSize: Theme.fontMicro
+                                    elide: Text.ElideRight
                                 }
                             }
                         }
@@ -308,25 +854,29 @@ Rectangle {
                         unit: "%"
                     }
 
-                    RowLayout {
+                    GridLayout {
                         Layout.fillWidth: true
-                        spacing: Theme.space3
+                        columns: root.width >= 480 ? 3 : 2
+                        columnSpacing: Theme.space4
+                        rowSpacing: Theme.space1
 
                         Repeater {
                             model: root.msSeries
 
                             delegate: RowLayout {
                                 required property var modelData
-                                spacing: Theme.space2
+                                Layout.fillWidth: true
+                                spacing: Theme.space1
 
                                 Rectangle {
-                                    width: 6
-                                    height: 6
+                                    implicitWidth: 6
+                                    implicitHeight: 6
                                     radius: 3
                                     color: root.seriesColor(modelData.colorKey)
                                 }
 
                                 Text {
+                                    Layout.fillWidth: true
                                     text: modelData.label + " "
                                         + (modelData.valid
                                            ? modelData.last.toFixed(2) + modelData.unit
@@ -334,6 +884,7 @@ Rectangle {
                                     color: Theme.muted
                                     font.family: Theme.monoFont
                                     font.pixelSize: Theme.fontMicro
+                                    elide: Text.ElideRight
                                 }
                             }
                         }
@@ -360,7 +911,7 @@ Rectangle {
                 // -------------------------------------------------- encoder
                 Rectangle {
                     Layout.fillWidth: true
-                    implicitHeight: encoderColumn.implicitHeight + 16
+                    implicitHeight: encoderColumn.implicitHeight + Theme.space4 * 2
                     color: Theme.surface
                     radius: Theme.radiusSm
                     border.width: 1
@@ -369,26 +920,21 @@ Rectangle {
                     ColumnLayout {
                         id: encoderColumn
                         anchors.fill: parent
-                        anchors.margins: 8
+                        anchors.margins: Theme.space4
                         spacing: Theme.space2
 
                         RowLayout {
                             Layout.fillWidth: true
+                            spacing: Theme.space2
 
-                            Text {
-                                text: "ENCODER"
-                                color: Theme.faint
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontMicro
-                                font.bold: true
-                                font.letterSpacing: 0.8
+                            SectionLabel {
+                                Layout.fillWidth: true
+                                text: qsTr("ENCODER")
                             }
-
-                            Item { Layout.fillWidth: true }
 
                             Text {
                                 text: statsBridge.encoderInfo.summary !== undefined
-                                      ? statsBridge.encoderInfo.summary : "no sample"
+                                      ? statsBridge.encoderInfo.summary : qsTr("no sample")
                                 color: Theme.muted
                                 font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontMicro
@@ -396,103 +942,42 @@ Rectangle {
                             }
                         }
 
-                        RowLayout {
+                        Rule {}
+
+                        GridLayout {
                             Layout.fillWidth: true
-                            spacing: Theme.space5
+                            columns: root.width >= 520 ? 5 : 3
+                            columnSpacing: Theme.space4
+                            rowSpacing: Theme.space2
 
                             Repeater {
                                 model: root.encoderFields
 
                                 delegate: ColumnLayout {
                                     required property var modelData
-                                    spacing: Theme.space1
+                                    Layout.fillWidth: true
+                                    spacing: 0
 
                                     Text {
+                                        Layout.fillWidth: true
                                         text: modelData.label
                                         color: Theme.faint
-                                        font.family: Theme.uiFont
+                                        font.family: Theme.monoFont
                                         font.pixelSize: Theme.fontMicro
                                         font.letterSpacing: 0.5
+                                        elide: Text.ElideRight
                                     }
 
                                     Text {
+                                        Layout.fillWidth: true
                                         text: statsBridge.encoderInfo[modelData.key] !== undefined
-                                              ? statsBridge.encoderInfo[modelData.key] : "—"
+                                              ? statsBridge.encoderInfo[modelData.key]
+                                              : qsTr("no data")
                                         color: Theme.text
                                         font.family: Theme.monoFont
                                         font.pixelSize: Theme.fontMeta
+                                        elide: Text.ElideRight
                                     }
-                                }
-                            }
-
-                            Item { Layout.fillWidth: true }
-                        }
-                    }
-                }
-
-                // ----------------------------------------------- stage costs
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: Theme.space2
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: "STAGE COST · PER FRAME"
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        font.bold: true
-                        font.letterSpacing: 0.8
-                    }
-
-                    Repeater {
-                        model: statsBridge.stageCosts
-
-                        delegate: RowLayout {
-                            id: stageRow
-
-                            required property string label
-                            required property real perFrame
-                            required property real share
-                            required property string text
-
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: Theme.rowTable
-                            spacing: Theme.space3
-
-                            Text {
-                                Layout.fillWidth: true
-                                text: stageRow.label
-                                color: Theme.muted
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontTable
-                                elide: Text.ElideRight
-                            }
-
-                            Text {
-                                Layout.preferredWidth: 96
-                                horizontalAlignment: Text.AlignRight
-                                text: stageRow.text + " / frame"
-                                color: stageRow.perFrame > 0 ? Theme.text : Theme.faint
-                                font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontTable
-                                elide: Text.ElideRight
-                            }
-
-                            // The share is a value after the number, not a
-                            // full-width underline on the row.
-                            Rectangle {
-                                Layout.preferredWidth: 48
-                                Layout.preferredHeight: 4
-                                radius: 2
-                                color: Theme.track
-
-                                Rectangle {
-                                    width: parent.width * Math.max(0, Math.min(1,
-                                                                          stageRow.share))
-                                    height: parent.height
-                                    radius: parent.radius
-                                    color: Theme.accent
                                 }
                             }
                         }
@@ -504,14 +989,15 @@ Rectangle {
                     Layout.fillWidth: true
                     spacing: Theme.space1
 
-                    Text {
+                    RowLayout {
                         Layout.fillWidth: true
-                        text: "TOP STAGES BY PER-FRAME COST"
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        font.bold: true
-                        font.letterSpacing: 0.8
+                        spacing: Theme.space2
+
+                        SectionLabel {
+                            text: qsTr("HOTTEST STAGES · PASSES / FRAME")
+                        }
+
+                        Rule { Layout.fillWidth: true }
                     }
 
                     Repeater {
@@ -528,7 +1014,7 @@ Rectangle {
                             visible: topRow.rank <= 5 && topRow.perFrame > 0
                             Layout.fillWidth: true
                             Layout.preferredHeight: Theme.rowTable
-                            spacing: Theme.space3
+                            spacing: Theme.space2
 
                             Text {
                                 Layout.preferredWidth: 16
@@ -548,9 +1034,9 @@ Rectangle {
                             }
 
                             Text {
-                                Layout.preferredWidth: 96
+                                Layout.preferredWidth: 72
                                 horizontalAlignment: Text.AlignRight
-                                text: topRow.text + " / frame"
+                                text: topRow.text
                                 color: Theme.muted
                                 font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontTable
@@ -562,8 +1048,8 @@ Rectangle {
                     Text {
                         Layout.fillWidth: true
                         text: qsTr("No per-frame work recorded yet: the engine's pipeline frame "
-                                   + "counter did not advance between samples (idle compositor), so "
-                                   + "the deltas are 0.")
+                                   + "counter did not advance between samples (idle compositor), "
+                                   + "so the deltas are 0.")
                         visible: !statsBridge.stageWork
                         color: Theme.muted
                         font.family: Theme.uiFont

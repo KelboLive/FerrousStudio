@@ -128,6 +128,34 @@ Item {
         engineError = info.error !== undefined ? String(info.error) : ""
     }
 
+    // One line under the engine's error saying what the one action does (mockup §1, "One error
+    // block, three fixes"). The catalog is the only thing consulted: no kind is named here.
+    function engineErrorHint() {
+        if (root.pluginSettings)
+            return qsTr("the plugin form owns this source's settings")
+        if (root.firstPickField() !== null)
+            return qsTr("writes a new value on this item; nothing is deleted and re-added")
+        return qsTr("no pick field on this kind — set the value in the form")
+    }
+
+    // Footer words: the editor's own status first, then the bridge's (a mutation failure must
+    // never be swallowed), then the mockup's quiet line for a clean/edited form.
+    function footerStatus() {
+        if (root.statusText !== "")
+            return root.statusText
+        if (engineBridge.collectionStatus !== "")
+            return engineBridge.collectionStatus
+        return root.dirty ? qsTr("edited · Apply writes the whole source once")
+                          : qsTr("No edit to apply")
+    }
+
+    function footerFailed() {
+        const text = root.statusText !== "" ? root.statusText : engineBridge.collectionStatus
+        return text.toLowerCase().indexOf("fail") >= 0
+                || text.toLowerCase().indexOf("error") >= 0
+                || text.toLowerCase().indexOf("unavailable") >= 0
+    }
+
     function setField(name, value) {
         draftText = engineBridge.editSourceField(draftText, kindName, name, value)
         parseDraft(draftText)
@@ -211,12 +239,15 @@ Item {
     function firstPickField() {
         for (let i = 0; i < fields.length; ++i) {
             const f = fields[i]
-            if (f.source !== undefined && String(f.source) !== "" && f.address === true)
+            if (f.source !== undefined && String(f.source) !== "" && String(f.source) !== "files"
+                    && f.address === true)
                 return f
         }
         for (let i = 0; i < fields.length; ++i) {
             const f = fields[i]
-            if (f.source !== undefined && String(f.source) !== "")
+            // `files` is the Qt file dialog (Browse…), not the SourcePicker: a kind whose only
+            // source is `files` has no re-pick, which is the mockup's image/media/browser/text case.
+            if (f.source !== undefined && String(f.source) !== "" && String(f.source) !== "files")
                 return f
         }
         return null
@@ -314,12 +345,12 @@ Item {
             wrapMode: Text.WordWrap
         }
 
+        // Identity line: what is being edited, the TEST chip and the native size. The dialog
+        // header names the source too; the dock has no header, so the line stays here for both.
         RowLayout {
             Layout.fillWidth: true
             visible: root.kindName !== ""
-                     && (root.createMode || root.nativeWidth > 0
-                         || root.kindData.synthetic === true)
-            spacing: Theme.space3
+            spacing: Theme.space2
 
             Text {
                 Layout.fillWidth: true
@@ -337,14 +368,15 @@ Item {
 
             Rectangle {
                 visible: root.kindData.synthetic === true
-                implicitWidth: 34
-                height: 16
-                radius: Theme.radiusSm
+                implicitWidth: syntheticText.implicitWidth + Theme.space3
+                implicitHeight: Theme.fontMicro + Theme.space3
+                radius: Theme.radiusBadge
                 color: Theme.surface
-                border.width: 1
+                border.width: Theme.borderWidth
                 border.color: Theme.accentDim
 
                 Text {
+                    id: syntheticText
                     anchors.centerIn: parent
                     text: "TEST"
                     color: Theme.accent
@@ -356,12 +388,12 @@ Item {
 
             Rectangle {
                 visible: root.nativeWidth > 0 && root.nativeHeight > 0
-                implicitWidth: nativeText.implicitWidth + 10
-                height: 16
-                radius: Theme.radiusSm
+                implicitWidth: nativeText.implicitWidth + Theme.space3
+                implicitHeight: Theme.fontMicro + Theme.space3
+                radius: Theme.radiusBadge
                 color: Theme.surface
-                border.width: 1
-                border.color: Theme.border
+                border.width: Theme.borderWidth
+                border.color: Theme.lineSoft
 
                 Text {
                     id: nativeText
@@ -369,7 +401,7 @@ Item {
                     text: root.nativeWidth + " × " + root.nativeHeight
                     color: Theme.faint
                     font.family: Theme.monoFont
-                    font.pixelSize: Theme.scaled(8)
+                    font.pixelSize: Theme.fontMicro
                 }
             }
         }
@@ -384,35 +416,52 @@ Item {
             wrapMode: Text.WordWrap
         }
 
-        FerrousField {
+        // Create mode opens with a name field above the generated rows (mockup rail: create mode
+        // is Cancel · Create, with the name the item will carry).
+        ColumnLayout {
             Layout.fillWidth: true
-            fill: Theme.panelFill
             visible: root.createMode
-            text: root.createName
-            placeholderText: "Source name"
-            onTextEdited: root.createName = text
+            spacing: Theme.space2
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("Source name")
+                color: Theme.muted
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
+                elide: Text.ElideRight
+            }
+
+            FerrousField {
+                Layout.fillWidth: true
+                fill: Theme.panelFill
+                text: root.createName
+                placeholderText: qsTr("Source name")
+                Accessible.name: qsTr("Source name")
+                onTextEdited: root.createName = text
+            }
         }
 
-        // The engine's error, verbatim. The stored config is never cleared or substituted.
+        // The engine's error, verbatim. The stored config is never cleared or substituted; the
+        // action is Re-pick only where a pick field exists, and the line under it says why.
         Rectangle {
             Layout.fillWidth: true
-            Layout.maximumHeight: 68
             visible: root.engineError !== ""
-            implicitHeight: Math.min(68, errorColumn.implicitHeight + 12)
+            implicitHeight: errorColumn.implicitHeight + Theme.space5
             radius: Theme.radiusSm
             color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.12)
-            border.width: 1
+            border.width: Theme.borderWidth
             border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.5)
 
             ColumnLayout {
                 id: errorColumn
                 anchors.fill: parent
-                anchors.margins: 6
-                spacing: Theme.space1
+                anchors.margins: Theme.space3
+                spacing: Theme.space2
 
                 Text {
                     Layout.fillWidth: true
-                    text: "The engine reports:"
+                    text: qsTr("The engine reports:")
                     color: Theme.warn
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.fontMicro
@@ -425,23 +474,32 @@ Item {
                     color: Theme.text
                     font.family: Theme.monoFont
                     font.pixelSize: Theme.fontMicro
-                    wrapMode: Text.WordWrap
+                    wrapMode: Text.WrapAnywhere
                     maximumLineCount: 2
                     elide: Text.ElideRight
                 }
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: Theme.space2
+                    spacing: Theme.space3
 
                     FerrousButton {
-                        visible: !root.pluginSettings
-                        text: "Re-pick…"
+                        visible: !root.pluginSettings && root.firstPickField() !== null
+                        text: qsTr("Re-pick…")
                         compact: true
                         onClicked: root.openPicker()
                     }
 
-                    Item { Layout.fillWidth: true }
+                    Text {
+                        Layout.fillWidth: true
+                        text: root.engineErrorHint()
+                        color: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                        elide: Text.ElideRight
+                        maximumLineCount: 2
+                    }
                 }
             }
         }
@@ -586,7 +644,7 @@ Item {
             FerrousButton {
                 Layout.fillWidth: true
                 visible: root.createMode
-                text: "Cancel"
+                text: qsTr("Cancel")
                 compact: true
                 onClicked: root.cancelCreate()
             }
@@ -594,26 +652,34 @@ Item {
             FerrousButton {
                 Layout.fillWidth: true
                 visible: !root.createMode
-                text: "Revert"
+                text: qsTr("Revert")
                 compact: true
                 enabled: root.dirty
                 onClicked: root.revert()
+
+                ToolTip.visible: hovered
+                ToolTip.text: qsTr("Drops the draft and re-reads the stored source")
             }
 
             FerrousButton {
                 Layout.fillWidth: true
                 visible: root.createMode
-                text: "Create"
+                text: qsTr("Create")
                 compact: true
                 accent: true
                 enabled: root.canCreate()
                 onClicked: root.create()
+
+                ToolTip.visible: hovered
+                ToolTip.text: root.canCreate()
+                               ? qsTr("Adds the source to the active scene")
+                               : qsTr("Fill in: ") + root.missingRequired().join(", ")
             }
 
             FerrousButton {
                 Layout.fillWidth: true
                 visible: !root.createMode
-                text: root.dirty ? "Apply" : "Applied"
+                text: qsTr("Apply")
                 compact: true
                 accent: true
                 enabled: root.canApply()
@@ -621,17 +687,18 @@ Item {
 
                 ToolTip.visible: hovered
                 ToolTip.text: root.dirty
-                               ? "Writes the whole source once. Changing an address re-opens the capture."
-                               : "No edit to apply"
+                               ? qsTr("Writes the whole source once. Changing an address re-opens the capture.")
+                               : qsTr("No edit to apply")
             }
         }
 
+        // The one status line under the footer, in the engine's words when it has any.
         Text {
             Layout.fillWidth: true
-            text: root.statusText !== "" ? root.statusText : engineBridge.collectionStatus
-            color: Theme.faint
+            text: root.footerStatus()
+            color: root.footerFailed() ? Theme.warn : Theme.faint
             font.family: Theme.monoFont
-            font.pixelSize: Theme.scaled(8)
+            font.pixelSize: Theme.fontMicro
             elide: Text.ElideRight
         }
     }
