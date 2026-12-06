@@ -14,6 +14,10 @@ Rectangle {
     property real measuredFps: 0
     property bool nativeFallback: false
     property alias previewItem: previewArea
+    // The approved vertical studio: the same program shown as a 9:16 canvas, fed by the engine's
+    // "vertical" shared ring (published only while this pane asks for it). First use enables the
+    // vertical canvas in Settings if it is off, so switching does not land on a blank pane.
+    property bool verticalCanvas: false
 
     readonly property bool textureLive: !nativeFallback && sharedPreview.active
     // True only for in-scene Item popups; native Popup.Window menus/dialogs can
@@ -26,6 +30,29 @@ Rectangle {
     function closeOverlayPopup() { overlayProof.close() }
     function openOverlayCombo() { overlayCombo.popup.open() }
     function closeOverlayCombo() { overlayCombo.popup.close() }
+
+    function setCanvasMode(vertical) {
+        if (root.verticalCanvas === vertical)
+            return
+        root.verticalCanvas = vertical
+        if (!vertical)
+            return
+        // Switching to the vertical canvas is a request for it to exist: apply a 1080x1920 canvas
+        // to the engine when Settings has none. An existing size is never overwritten.
+        try {
+            const s = JSON.parse(engineBridge.settingsJson())
+            if (!s.video)
+                s.video = {}
+            const v = s.video.vertical
+            if (!v || v.length !== 2 || v[0] <= 0 || v[1] <= 0) {
+                s.video.vertical = [1080, 1920]
+                engineBridge.applySettingsAsync(JSON.stringify(s))
+                console.log("[preview] enabled the 1080x1920 vertical canvas for the V pane")
+            }
+        } catch (e) {
+            console.warn("[preview] could not enable the vertical canvas:", e)
+        }
+    }
 
     // --verify a11y case: the placeholder's font size must be an integer
     // (Qt 6.8.3 drops fractional sizes silently).
@@ -75,6 +102,32 @@ Rectangle {
             Layout.bottomMargin: Theme.space4
             spacing: Theme.space3
 
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: Theme.space2
+
+            FerrousSegmented {
+                id: canvasSwitch
+                model: [
+                    { label: qsTr("Horizontal"), width: 96,
+                      accessibleName: qsTr("Horizontal canvas") },
+                    { label: qsTr("Vertical"), width: 84,
+                      accessibleName: qsTr("Vertical canvas") }
+                ]
+                currentIndex: root.verticalCanvas ? 1 : 0
+                onActivated: function (index) { root.setCanvasMode(index === 1) }
+            }
+
+            Item { Layout.fillWidth: true }
+
+            Text {
+                text: root.verticalCanvas ? "9:16" : "16:9"
+                color: Theme.faint
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontMeta
+            }
+        }
+
         Item {
             id: stage
             Layout.fillWidth: true
@@ -84,8 +137,10 @@ Rectangle {
                 id: previewArea
                 objectName: "previewArea"
                 anchors.centerIn: parent
-                width: Math.max(0, Math.min(parent.width, parent.height * 16 / 9))
-                height: width * 9 / 16
+                width: Math.max(0, Math.min(parent.width,
+                                            root.verticalCanvas ? parent.height * 9 / 16
+                                                                : parent.height * 16 / 9))
+                height: root.verticalCanvas ? width * 16 / 9 : width * 9 / 16
                 color: "#05070a"
                 radius: Theme.radiusSm
                 border.width: 1
@@ -108,7 +163,7 @@ Rectangle {
                 Item {
                     id: textureLayer
                     anchors.fill: parent
-                    visible: !root.nativeFallback
+                    visible: !root.nativeFallback && !root.verticalCanvas
                     layer.enabled: visible
                     layer.smooth: true
                     layer.effect: MultiEffect {
@@ -125,6 +180,28 @@ Rectangle {
                         producer: sharedPreview.localProducer
                         engineProducer: sharedPreview.engineProducer
                     }
+                }
+
+                // The vertical program ring: the engine's "vertical" shared target, imported with
+                // the same zero-copy protocol as the horizontal one. It draws nothing until the
+                // ring delivers, which reveals the notice beneath instead of a black pane.
+                VerticalTextureItem {
+                    anchors.fill: parent
+                    visible: root.verticalCanvas && !root.nativeFallback
+                    controller: verticalPreview
+                }
+                Text {
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width - 24, 280)
+                    visible: root.verticalCanvas && !root.nativeFallback && !verticalPreview.live
+                    text: verticalPreview.reasonText !== ""
+                          ? verticalPreview.reasonText
+                          : qsTr("Starting the vertical canvas…")
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMeta
+                    wrapMode: Text.WordWrap
+                    horizontalAlignment: Text.AlignHCenter
                 }
 
                 Rectangle {

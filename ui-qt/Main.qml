@@ -558,7 +558,8 @@ ApplicationWindow {
         target: verticalPreview
         property: "paneVisible"
         when: root.layoutReady
-        value: verticalPanel.visible && root.visible && root.visibility !== Window.Minimized
+        value: (verticalPanel.visible || (previewPanel.visible && previewPanel.verticalCanvas))
+               && root.visible && root.visibility !== Window.Minimized
     }
 
     onNativeFallbackChanged: {
@@ -8143,9 +8144,28 @@ ApplicationWindow {
                                       + worst.toFixed(2) + " " + worstLabel + ")", worst >= 4.5)
                     Theme.setStyleByName("graphite")
                     console.log("[verify] a11y round-2 cases done | failures:", root.verifyFailures)
-                    // The single exit of the run (it was case 415's).
-                    root.finishVerify("end")
                 }
+                break
+            case 438:
+                // The approved vertical studio: the same program canvas as 9:16, fed by the
+                // engine's "vertical" ring, with the canvas enabled on first switch.
+                previewPanel.setCanvasMode(true)
+                console.log("[verify] vertical canvas: switched on, waiting for the ring")
+                break
+            case 439:
+                break // one tick for the settings apply / compositor rebuild
+            case 440:
+                break // one tick for the first vertical frame
+            case 441:
+                root.verifyAssert("vertical preview: the ring is live (" + verticalPreview.statusText + ")",
+                                  verticalPreview.live)
+                dockLayout.captureRoot(verifyDir + "/vertical-preview-live.png")
+                previewPanel.setCanvasMode(false)
+                break
+            case 442:
+                root.verifyAssert("vertical preview: switching back restores 16:9 and withdraws the ring",
+                                  !previewPanel.verticalCanvas)
+                root.finishVerify("end")
                 break
             case 349:
                 // Component migration 1/8: Hotkeys (Settings -> Hotkeys tab). This opener was lost in
