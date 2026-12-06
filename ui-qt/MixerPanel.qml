@@ -2,13 +2,30 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Bottom Mixer dock: real engine channels from ferrous_audio_snapshot.
+// Bottom Mixer dock: real engine channels from ferrous_audio_snapshot, drawn as
+// the approved rows (docs/mockups/ui-mixer-obs.html).
+//
+//   rail  · channels / solo, devices popup, float/close
+//   head  · integrated loudness chip · clip latches · loudness reset
+//   body  · one or two columns of 34 px rows, then the master block
 //
 // One consumer: MixerBridge owns the single meter timer (30 Hz focused, 10 Hz
 // unfocused) and is the only caller of the destructive snapshot. Loudness runs
 // on its own 4 Hz timer (ferrous_audio_loudness / _master_loudness are
 // non-destructive), and the slow state JSON is read at 2 Hz for solo,
-// master_volume and selected_devices. Nothing in this file calls the FFI.
+// master_volume and selected_devices. Nothing in this file calls the FFI and
+// nothing polls: every number below is already in the model.
+//
+// Row count vs width: the rows wrap into the column count this width can hold
+// (two columns when a column can still be `minRowWidth` wide, one otherwise — a
+// narrow floating mixer), so six channels use the dock's width instead of its
+// height. The rows are 34 px whatever happens; see ChannelStrip.qml for the row
+// itself and for the meter/ballistics notes.
+//
+// Hidden dock: `live` is false, so every ChannelStrip disables its Behaviors
+// and lands on the current sample. The bridge keeps its snapshot timer (that
+// policy is unchanged and belongs to MixerBridge), but a hidden mixer runs no
+// QML animation and paints nothing.
 //
 // Solo is the engine's global, per-channel solo; mute and the fader are
 // untouched by it. The master fader is the ABI's post-mix gain. Devices switch
@@ -23,12 +40,68 @@ Rectangle {
 
     color: Theme.panelFill
     radius: Theme.radius
-    border.width: 1
+    border.width: Theme.borderWidth
     border.color: Theme.lineSoft
+    // A dock dragged very small must not spill its rows over the frame; the
+    // rows scroll (Flickable) and the master block clips.
+    clip: true
 
-    // A short dock drops the master loudness block (I / TP / LRA / bar) rather
-    // than clipping it: 150 % on a 1366x768 panel leaves the mixer ~170 px.
+    Accessible.role: Accessible.Grouping
+    Accessible.name: qsTr("Audio mixer")
+    Accessible.description: qsTr("Channels, meters, faders, mute and solo")
+
+    // The mockup's row; Theme.rowForm (36) and Theme.rowDock (30) are the other
+    // two heights in the shell and neither is a mixer row.
+    readonly property int rowHeight: 34
+    // A row keeps every control down to this width: kind mark, 48 px of name,
+    // 48 px of meter, a 64 px fader, the gain and the M/S/MON keys.
+    readonly property int minRowWidth: 360
+    // Two columns only when the second one is still a full row.
+    readonly property int meterColumns: (listArea.width >= root.minRowWidth * 2
+                                         + Theme.space1) ? 2 : 1
+
+    // A short dock drops the loudness readout lines rather than clipping them:
+    // 150 % on a 1366x768 panel leaves the mixer ~170 px, which is a rail, the
+    // head, the master row and two rows of channel.
     readonly property bool shortPanel: height < 240
+
+    // The dock's own visibility. Same gate Stats/Performance/Link use for their
+    // sampling; KDDW hides the content widget when the dock is closed, and a
+    // hidden panel must not animate a single meter.
+    readonly property bool live: visible
+
+    // ------------------------------------------------------------------ clips
+    // Latches live here, not in the row delegate: a row is created and destroyed
+    // with the channel list (a column-count or dock-size change), and a clip
+    // that cleared itself on recycle would be a lie. Only a click clears one.
+    property var clipIds: []
+    readonly property int clipCount: root.clipIds.length
+
+    function isClipped(id) {
+        return root.clipIds.indexOf(id) >= 0
+    }
+
+    function latchClip(id) {
+        if (root.clipIds.indexOf(id) >= 0)
+            return
+        const next = root.clipIds.slice()
+        next.push(id)
+        root.clipIds = next
+    }
+
+    function clearClip(id) {
+        const at = root.clipIds.indexOf(id)
+        if (at < 0)
+            return
+        const next = root.clipIds.slice()
+        next.splice(at, 1)
+        root.clipIds = next
+    }
+
+    function clearAllClips() {
+        if (root.clipIds.length > 0)
+            root.clipIds = []
+    }
 
     // Index of `selected` in a QStringList-backed model (or -1).
     function deviceIndex(list, selected) {
@@ -83,6 +156,8 @@ Rectangle {
     readonly property alias outputDeviceListRef: outputDeviceList
     readonly property alias inputDeviceListRef: inputDeviceList
 
+    // -60..0 dB -> 0..1. Kept public: the master block and the verify cases
+    // both use it (and app/src/mixer.rs uses the same mapping).
     function meterFraction(linear) {
         if (linear <= 0.000001)
             return 0
@@ -90,11 +165,37 @@ Rectangle {
         return Math.max(0, Math.min(1, (db + 60) / 60))
     }
 
-    // -70..0 LUFS maps to the master loudness bar; invalid/stale keeps a dim nub.
+    // -70..0 LUFS maps to the loudness bar; invalid/stale keeps a dim nub.
+    // No longer drawn (the head chip and the master line carry the number) but
+    // kept because it is part of the panel's published surface.
     function loudnessFraction(lufs, valid) {
         if (!valid)
             return 0.04
         return Math.max(0.04, Math.min(1, (lufs + 70) / 70))
+    }
+
+    // A tinted chip (docs/mockups/README.md radius 999, 9-10 px mono). Passive
+    // information only: anything you can act on is a FerrousButton.
+    component Chip: Rectangle {
+        id: chip
+        property string text: ""
+        property color tone: Theme.accent
+        implicitWidth: chipLabel.implicitWidth + Theme.space3 * 2
+        implicitHeight: 20
+        radius: Theme.pill(height)
+        color: Qt.rgba(chip.tone.r, chip.tone.g, chip.tone.b, 0.14)
+        border.width: Theme.borderWidth
+        border.color: Qt.rgba(chip.tone.r, chip.tone.g, chip.tone.b, 0.45)
+
+        Text {
+            id: chipLabel
+            anchors.centerIn: parent
+            text: chip.text
+            color: chip.tone
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMeta
+            font.weight: Font.DemiBold
+        }
     }
 
     ColumnLayout {
@@ -124,376 +225,344 @@ Rectangle {
             onCloseRequested: root.dockCommand("close")
         }
 
-        ColumnLayout {
+        // ---------------------------------------------------------------- head
+        // The mockup's dock head: the loudness reading at a glance, the clip
+        // latches, and the one action that resets a measurement window.
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: Theme.controlSm + Theme.space3
+            color: "transparent"
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: Theme.space4
+                anchors.rightMargin: Theme.space3
+                anchors.topMargin: Theme.space2
+                anchors.bottomMargin: Theme.space2
+                spacing: Theme.space2
+
+                Chip {
+                    Layout.alignment: Qt.AlignVCenter
+                    // An unset valid bit (silence) or a stale reading shows the
+                    // -70.0 floor dimmed, exactly as the master line does.
+                    visible: mixerBridge.loudnessAvailable
+                    text: "I " + mixerBridge.masterIntegratedText
+                    tone: Theme.accent
+                    opacity: mixerBridge.masterIntegratedValid
+                             && !mixerBridge.loudnessStale ? 1.0 : 0.55
+
+                    ToolTip.visible: loudnessChipHover.hovered
+                    ToolTip.text: mixerBridge.loudnessStatus
+                                  + "\n" + mixerBridge.loudnessAgeText
+                                  + "\nA silent or stale reading stays at the -70.0 "
+                                  + "floor, never -inf."
+                    ToolTip.delay: 300
+                    HoverHandler { id: loudnessChipHover }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                FerrousButton {
+                    Layout.alignment: Qt.AlignVCenter
+                    visible: root.clipCount > 0
+                    text: root.clipCount === 1
+                          ? qsTr("1 clip")
+                          : qsTr("%1 clips").arg(root.clipCount)
+                    compact: true
+                    implicitHeight: Theme.controlSm
+                    Accessible.name: qsTr("Clear %1 latched clip")
+                                     .arg(root.clipCount)
+                    Accessible.description: qsTr("Clips stay latched until they are cleared")
+                    onClicked: root.clearAllClips()
+                    ToolTip.visible: clipChipHover.hovered
+                    ToolTip.text: qsTr("Clip latched on %1 channel")
+                                  .arg(root.clipCount)
+                                  + "\nClick to clear every latch. A meter's own lamp "
+                                  + "clears just that channel."
+                    ToolTip.delay: 300
+                    HoverHandler { id: clipChipHover }
+                }
+
+                FerrousButton {
+                    Layout.alignment: Qt.AlignVCenter
+                    text: qsTr("Reset")
+                    compact: true
+                    implicitHeight: Theme.controlSm
+                    implicitWidth: 52
+                    enabled: mixerBridge.loudnessAvailable
+                    onClicked: mixerBridge.resetLoudness()
+                    ToolTip.visible: resetHover.hovered
+                    ToolTip.text: "Reset every loudness window (integrated, short-term, "
+                                  + "true peak, LRA)"
+                    ToolTip.delay: 400
+                    HoverHandler { id: resetHover }
+                }
+            }
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.leftMargin: Theme.space3
+                anchors.rightMargin: Theme.space3
+                height: Theme.dividerWidth
+                color: Theme.lineSoft
+            }
+        }
+
+        // ---------------------------------------------------------------- body
+        RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: Theme.space4
+            Layout.leftMargin: Theme.space3
             Layout.rightMargin: Theme.space3
-            Layout.topMargin: Theme.space2
             Layout.bottomMargin: Theme.space3
             spacing: Theme.space3
 
-            RowLayout {
+            // ------------------------------------------------------------ rows
+            // A Flickable + Flow rather than a ListView: the approved form is
+            // rows in a band, and the band is wide, so the rows wrap into the
+            // number of columns this width can hold. Every channel keeps a
+            // delegate alive (a meter must exist even off-screen), which a
+            // GridView would not promise.
+            Item {
+                id: listArea
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                spacing: Theme.space3
+                Layout.minimumWidth: 160
 
-                Item {
+                Flickable {
+                    id: channelFlick
+                    anchors.fill: parent
+                    visible: mixerBridge.channelCount > 0
+                    contentWidth: width
+                    contentHeight: rowFlow.height
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                    Flow {
+                        id: rowFlow
+                        width: channelFlick.width
+                        spacing: Theme.space1
+                        height: childrenRect.height
+
+                        Repeater {
+                            model: mixerBridge
+
+                            delegate: ChannelStrip {
+                                width: Math.max(1, Math.floor((rowFlow.width
+                                                              - (root.meterColumns - 1)
+                                                                * Theme.space1)
+                                                             / root.meterColumns))
+                                height: root.rowHeight
+
+                                channelId: model.channelId
+                                // Engine casing, single line, elided; the full
+                                // name is in the tooltip. Uppercasing at 10 px
+                                // with tracking is what produced
+                                // "DESKTOP AUD…" (C09).
+                                label: model.name !== "" ? model.name : model.channelId
+                                kindLabel: model.kindLabel
+                                volumeDb: model.volumeDb
+                                muted: model.muted
+                                solo: model.solo
+                                silencedBySolo: model.silencedBySolo
+                                active: model.active
+                                monitor: model.monitor
+                                monitorLabel: model.monitorLabel
+                                tracks: model.tracks
+                                tracksLabel: model.tracksLabel
+                                delayMs: model.delayMs
+                                bufferedMs: model.bufferedMs
+                                peak: model.peak
+                                rms: model.rms
+                                held: model.held
+                                integrated: model.integrated
+                                integratedValid: model.integratedValid
+                                integratedText: model.integratedText
+
+                                clipped: root.isClipped(model.channelId)
+                                live: root.live
+
+                                onVolumeEdited: function (db) {
+                                    mixerBridge.setVolumeDb(channelId, db)
+                                }
+                                onVolumeCommitted: mixerBridge.commitVolume(channelId)
+                                onMuteToggled: mixerBridge.setMuted(channelId, !muted)
+                                onSoloToggled: function (value) {
+                                    mixerBridge.setSolo(channelId, value)
+                                }
+                                onMonitorCycled: mixerBridge.setMonitor(channelId,
+                                                                        (monitor + 1) % 3)
+                                onTrackMaskEdited: function (mask) {
+                                    mixerBridge.setTracks(channelId, mask)
+                                }
+                                onDelayChanged: function (ms) {
+                                    mixerBridge.setDelayMs(channelId, ms)
+                                }
+                                onClipLatched: root.latchClip(channelId)
+                                onClipCleared: root.clearClip(channelId)
+                            }
+                        }
+                    }
+                }
+
+                FerrousEmptyState {
+                    anchors.fill: parent
+                    visible: mixerBridge.channelCount === 0
+                    glyph: "\uE8D6"
+                    title: mixerBridge.available ? qsTr("No mixer channels yet")
+                                                 : qsTr("Audio mixer unavailable")
+                    body: mixerBridge.available
+                          ? qsTr("The engine has not published its audio mixer.")
+                          : qsTr("ferrous_ffi.dll has no audio snapshot entry points.")
+                    primaryText: qsTr("Retry")
+                    secondaryText: qsTr("Diagnostics")
+                    onPrimaryClicked: mixerBridge.refreshDevices()
+                    onSecondaryClicked: root.dockCommand("diagnostics")
+                }
+            }
+
+            Rectangle {
+                Layout.fillHeight: true
+                Layout.preferredWidth: Theme.dividerWidth
+                color: Theme.lineSoft
+            }
+
+            // ---------------------------------------------------------- master
+            // The master is the same ChannelStrip row (`master: true`): same
+            // meter, same fader, no M/S/MON. The loudness readouts sit under
+            // it, which is the vertical mockup's master strip reflowed for the
+            // bottom band.
+            ColumnLayout {
+                id: masterColumn
+                Layout.fillHeight: true
+                Layout.preferredWidth: 288
+                Layout.minimumWidth: 272
+                Layout.maximumWidth: 300
+                spacing: Theme.space2
+
+                ChannelStrip {
+                    id: masterRow
                     Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    Layout.minimumWidth: 140
+                    Layout.preferredHeight: root.rowHeight
+                    master: true
+                    channelId: "master"
+                    label: qsTr("Master")
+                    kindLabel: "MASTER"
+                    volumeDb: mixerBridge.masterVolumeDb
+                    volumeEnabled: mixerBridge.masterVolumeFfiAvailable
+                    volumeTooltip: mixerBridge.masterVolumeFfiAvailable
+                                   ? qsTr("Master gain (post-mix) %1")
+                                     .arg(mixerBridge.masterGainText)
+                                     + "\nApplies to every track and the monitor mix."
+                                   : qsTr("ferrous_audio_set_master_volume is missing")
+                    active: true
+                    peak: mixerBridge.masterPeak
+                    rms: mixerBridge.masterRms
+                    held: mixerBridge.masterHeld
+                    integrated: mixerBridge.masterIntegrated
+                    integratedValid: mixerBridge.masterIntegratedValid
+                    integratedText: mixerBridge.masterIntegratedText
+                    clipped: root.isClipped("master")
+                    live: root.live
 
-                    ListView {
-                        id: channelList
-                        anchors.fill: parent
-                        orientation: ListView.Horizontal
-                        spacing: Theme.space3
-                        clip: true
-                        boundsBehavior: Flickable.StopAtBounds
-                        model: mixerBridge
-
-                        delegate: ChannelStrip {
-                            width: 92
-                            height: channelList.height
-                            channelId: model.channelId
-                            // Engine casing, single line, elided; the full name
-                            // is in the tooltip. Uppercasing at 10 px with
-                            // tracking is what produced "DESKTOP AUD…" (C09).
-                            label: model.name !== "" ? model.name : model.channelId
-                            kindLabel: model.kindLabel
-                            volumeDb: model.volumeDb
-                            muted: model.muted
-                            solo: model.solo
-                            silencedBySolo: model.silencedBySolo
-                            active: model.active
-                            monitor: model.monitor
-                            monitorLabel: model.monitorLabel
-                            tracks: model.tracks
-                            tracksLabel: model.tracksLabel
-                            delayMs: model.delayMs
-                            bufferedMs: model.bufferedMs
-                            peak: model.peak
-                            rms: model.rms
-                            held: model.held
-                            integrated: model.integrated
-                            integratedValid: model.integratedValid
-                            integratedText: model.integratedText
-
-                            onVolumeEdited: function (db) {
-                                mixerBridge.setVolumeDb(channelId, db)
-                            }
-                            onVolumeCommitted: mixerBridge.commitVolume(channelId)
-                            onMuteToggled: mixerBridge.setMuted(channelId, !muted)
-                            onSoloToggled: function (value) {
-                                mixerBridge.setSolo(channelId, value)
-                            }
-                            onMonitorCycled: mixerBridge.setMonitor(channelId, (monitor + 1) % 3)
-                            onTrackMaskEdited: function (mask) {
-                                mixerBridge.setTracks(channelId, mask)
-                            }
-                            onDelayChanged: function (ms) {
-                                mixerBridge.setDelayMs(channelId, ms)
-                            }
-                        }
+                    onVolumeEdited: function (db) {
+                        mixerBridge.setMasterVolumeDb(db)
                     }
-
-                    FerrousEmptyState {
-                        anchors.fill: parent
-                        visible: mixerBridge.channelCount === 0
-                        glyph: "\uE8D6"
-                        title: mixerBridge.available ? qsTr("No mixer channels yet")
-                                                     : qsTr("Audio mixer unavailable")
-                        body: mixerBridge.available
-                              ? qsTr("The engine has not published its audio mixer.")
-                              : qsTr("ferrous_ffi.dll has no audio snapshot entry points.")
-                        primaryText: qsTr("Retry")
-                        secondaryText: qsTr("Diagnostics")
-                        onPrimaryClicked: mixerBridge.refreshDevices()
-                        onSecondaryClicked: root.dockCommand("diagnostics")
-                    }
+                    onVolumeCommitted: mixerBridge.commitMasterVolume()
+                    onClipLatched: root.latchClip("master")
+                    onClipCleared: root.clearClip("master")
                 }
-
-                Rectangle {
-                    Layout.fillHeight: true
-                    width: 1
-                    color: Theme.lineSoft
-                }
-
-                // ------------------------------------------------------- master
-                ColumnLayout {
-                    id: masterColumn
-                    Layout.preferredWidth: 176
-                    Layout.maximumWidth: 200
-                    Layout.minimumWidth: 176
-                    Layout.fillHeight: true
-                    spacing: Theme.space2
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Theme.space2
-
-                        Text {
-                            text: qsTr("Master")
-                            color: Theme.text
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontBody
-                            font.weight: Font.DemiBold
-                        }
-
-                        Item { Layout.fillWidth: true }
-
-                        FerrousButton {
-                            text: qsTr("Reset")
-                            compact: true
-                            implicitHeight: Theme.controlSm
-                            implicitWidth: 46
-                            enabled: mixerBridge.loudnessAvailable
-                            onClicked: mixerBridge.resetLoudness()
-                            ToolTip.visible: resetHover.hovered
-                            ToolTip.text: "Reset every loudness window (integrated, short-term, "
-                                          + "true peak, LRA)"
-                            ToolTip.delay: 400
-                            HoverHandler { id: resetHover }
-                        }
-                    }
 
                 RowLayout {
                     Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    spacing: Theme.space3
+                    spacing: Theme.space2
 
-                    // Master fader: ferrous_audio_set_master_volume, the post-mix
-                    // gain for every track and the monitor mix.
-                    FerrousSlider {
-                        id: masterFader
-                        Layout.fillHeight: true
-                        Layout.minimumHeight: 0
-                        Layout.preferredHeight: 32
-                        Layout.preferredWidth: 26
-                        dimmed: !masterFader.enabled
-                        orientation: Qt.Vertical
-                        hoverEnabled: true
-                        enabled: mixerBridge.masterVolumeFfiAvailable
-                        from: -60
-                        to: 6
-                        value: mixerBridge.masterVolumeDb
-                        Accessible.role: Accessible.Slider
-                        Accessible.name: qsTr("Master volume")
-                        Accessible.description: mixerBridge.masterVolumeDb.toFixed(1)
-                                                + " dB, minus 60 to plus 6"
-                        onMoved: mixerBridge.setMasterVolumeDb(value)
-                        onPressedChanged: {
-                            if (!pressed)
-                                mixerBridge.commitMasterVolume()
-                        }
-
-
-
-                        ToolTip.visible: faderHover.hovered
-                        ToolTip.text: mixerBridge.masterVolumeFfiAvailable
-                                      ? "Master gain (post-mix) " + mixerBridge.masterGainText
-                                        + "\nApplies to every track and the monitor mix."
-                                      : "ferrous_audio_set_master_volume is missing"
-                        ToolTip.delay: 400
-                        HoverHandler { id: faderHover }
+                    Text {
+                        Layout.alignment: Qt.AlignBottom
+                        text: "PK"
+                        color: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                        font.letterSpacing: 0.6
                     }
 
-                    Item {
-                        Layout.fillHeight: true
-                        Layout.preferredWidth: 12
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.bottom: parent.bottom
-                            width: 10
-                            height: parent.height
-                            radius: 3
-                            color: Qt.rgba(0, 0, 0, 0.45)
-                            border.width: 1
-                            border.color: Theme.border
-                        }
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.bottom: parent.bottom
-                            width: 10
-                            height: parent.height * root.meterFraction(mixerBridge.masterPeak)
-                            radius: 3
-                            color: mixerBridge.masterPeak > 0.92 ? Theme.meterPeak
-                                   : mixerBridge.masterPeak > 0.75 ? Theme.meterHot
-                                                                   : Theme.meter
-                        }
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.bottom: parent.bottom
-                            width: 10
-                            height: parent.height * root.meterFraction(mixerBridge.masterRms)
-                            radius: 3
-                            color: Qt.rgba(0, 0, 0, 0.28)
-                        }
-
-                        Rectangle {
-                            x: 0
-                            width: 10
-                            height: 2
-                            radius: 1
-                            visible: mixerBridge.masterHeld > 0.000001
-                            y: Math.max(0, parent.height
-                                           * (1 - root.meterFraction(mixerBridge.masterHeld)) - 2)
-                            color: Theme.text
-                        }
+                    // The one hero number in the master (C09).
+                    Text {
+                        text: mixerBridge.masterPeakText
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: qsTr("Master peak %1").arg(text)
+                        color: Theme.text
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontHeading
+                        font.weight: Font.DemiBold
                     }
 
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        spacing: Theme.space1
+                    Item { Layout.fillWidth: true }
 
-                        Item { Layout.fillHeight: true }
-
-                        // The one hero number in the master (C09).
-                        Text {
-                            text: mixerBridge.masterPeakText
-                            Accessible.role: Accessible.StaticText
-                            Accessible.name: qsTr("Master peak %1").arg(text)
-                            color: Theme.text
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontHeading
-                            font.weight: Font.DemiBold
-                        }
-
-                        Text {
-                            text: "rms " + mixerBridge.masterRmsText
-                            Accessible.role: Accessible.StaticText
-                            Accessible.name: qsTr("Master RMS %1").arg(mixerBridge.masterRmsText)
-                            color: Theme.faint
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMeta
-                        }
-
-                        Text {
-                            text: "gain " + mixerBridge.masterGainText
-                            Accessible.role: Accessible.StaticText
-                            Accessible.name: qsTr("Master gain %1").arg(mixerBridge.masterGainText)
-                            color: mixerBridge.masterVolumeFfiAvailable ? Theme.muted
-                                                                       : Theme.faint
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMeta
-                        }
-
-                        Rectangle {
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 96
-                            Layout.maximumWidth: 112
-                            height: 1
-                            color: Theme.lineSoft
-                        }
-
-                        // EBU R128 master loudness. An unset valid bit or a
-                        // reading older than 5 s is the dim -70 floor.
-                        Text {
-                            Layout.fillWidth: true
-                            visible: !root.shortPanel
-                            text: "I    " + mixerBridge.masterIntegratedText
-                            Accessible.role: Accessible.StaticText
-                            Accessible.name: qsTr("Master integrated loudness %1")
-                                            .arg(mixerBridge.masterIntegratedText)
-                            color: mixerBridge.masterIntegratedValid
-                                   && !mixerBridge.loudnessStale ? Theme.text : Theme.faint
-                            opacity: mixerBridge.masterIntegratedValid
-                                     && !mixerBridge.loudnessStale ? 1.0 : 0.55
-                            elide: Text.ElideRight
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMeta
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            visible: !root.shortPanel
-                            text: "TP  " + mixerBridge.masterTruePeakText
-                            Accessible.role: Accessible.StaticText
-                            Accessible.name: qsTr("Master true peak %1")
-                                            .arg(mixerBridge.masterTruePeakText)
-                            color: mixerBridge.masterTruePeakValid
-                                   && !mixerBridge.loudnessStale ? Theme.muted : Theme.faint
-                            opacity: mixerBridge.masterTruePeakValid
-                                     && !mixerBridge.loudnessStale ? 1.0 : 0.55
-                            elide: Text.ElideRight
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMeta
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            visible: !root.shortPanel
-                            text: "LRA " + mixerBridge.masterLraText
-                            Accessible.role: Accessible.StaticText
-                            Accessible.name: qsTr("Master loudness range %1")
-                                            .arg(mixerBridge.masterLraText)
-                            color: mixerBridge.masterLraValid
-                                   && !mixerBridge.loudnessStale ? Theme.muted : Theme.faint
-                            opacity: mixerBridge.masterLraValid
-                                     && !mixerBridge.loudnessStale ? 1.0 : 0.55
-                            elide: Text.ElideRight
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMeta
-
-                            ToolTip.visible: loudnessHover.hovered
-                            ToolTip.text: mixerBridge.loudnessStatus
-                                          + "\n" + mixerBridge.loudnessAgeText
-                                          + "\nA silent or stale reading stays at the -70.0 "
-                                          + "floor, never -inf."
-                            ToolTip.delay: 300
-                            HoverHandler { id: loudnessHover }
-                        }
-
-                        Rectangle {
-                            Layout.fillWidth: true
-                            visible: !root.shortPanel
-                            Layout.preferredWidth: 112
-                            Layout.maximumWidth: 120
-                            Layout.preferredHeight: 4
-                            radius: 2
-                            color: Theme.track
-                            Accessible.role: Accessible.ProgressBar
-                            Accessible.name: qsTr("Master loudness meter")
-
-                            Rectangle {
-                                width: parent.width * root.loudnessFraction(
-                                           mixerBridge.masterIntegrated,
-                                           mixerBridge.masterIntegratedValid
-                                           && !mixerBridge.loudnessStale)
-                                height: parent.height
-                                radius: 2
-                                color: mixerBridge.masterIntegratedValid
-                                       && !mixerBridge.loudnessStale ? Theme.accent : Theme.faint
-                                opacity: mixerBridge.masterIntegratedValid
-                                         && !mixerBridge.loudnessStale ? 0.85 : 0.5
-                            }
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            text: mixerBridge.selectedDevicesText
-                            color: Theme.muted
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMeta
-                            elide: Text.ElideRight
-                            ToolTip.visible: masterHover.hovered
-                            ToolTip.text: mixerBridge.selectedDevicesText
-                                          + "\nSwitch devices from the Devices popup; a failed "
-                                          + "switch keeps the previous device."
-                            ToolTip.delay: 400
-
-                            HoverHandler { id: masterHover }
-                        }
-
-                        Item { Layout.fillHeight: true }
+                    Text {
+                        Layout.alignment: Qt.AlignBottom
+                        Layout.maximumWidth: 132
+                        text: "RMS " + mixerBridge.masterRmsText
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: qsTr("Master RMS %1").arg(mixerBridge.masterRmsText)
+                        color: Theme.faint
+                        elide: Text.ElideRight
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
                     }
                 }
+
+                // EBU R128 master loudness. An unset valid bit or a reading
+                // older than 5 s is the dim -70 floor, never -inf.
+                Text {
+                    Layout.fillWidth: true
+                    visible: !root.shortPanel
+                    text: "I " + mixerBridge.masterIntegratedText
+                          + "  ·  TP " + mixerBridge.masterTruePeakText
+                          + "  ·  LRA " + mixerBridge.masterLraText
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: qsTr("Master integrated %1, true peak %2, loudness range %3")
+                                     .arg(mixerBridge.masterIntegratedText)
+                                     .arg(mixerBridge.masterTruePeakText)
+                                     .arg(mixerBridge.masterLraText)
+                    color: (mixerBridge.masterIntegratedValid
+                            || mixerBridge.masterTruePeakValid)
+                           && !mixerBridge.loudnessStale ? Theme.muted : Theme.faint
+                    opacity: mixerBridge.loudnessStale ? 0.55 : 1.0
+                    elide: Text.ElideRight
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMicro
+
+                    ToolTip.visible: loudnessHover.hovered
+                    ToolTip.text: mixerBridge.loudnessStatus
+                                  + "\n" + mixerBridge.loudnessAgeText
+                                  + "\nA silent or stale reading stays at the -70.0 "
+                                  + "floor, never -inf."
+                    ToolTip.delay: 300
+                    HoverHandler { id: loudnessHover }
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    text: mixerBridge.selectedDevicesText
+                    color: Theme.muted
+                    elide: Text.ElideRight
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMeta
+
+                    ToolTip.visible: devicesHover.hovered
+                    ToolTip.text: mixerBridge.selectedDevicesText
+                                  + "\nSwitch devices from the Devices popup; a failed "
+                                  + "switch keeps the previous device."
+                    ToolTip.delay: 400
+                    HoverHandler { id: devicesHover }
+                }
+
+                Item { Layout.fillHeight: true }
             }
-        }
         }
     }
 
@@ -508,7 +577,7 @@ Rectangle {
         width: 440
         height: 400
         modal: false
-        padding: 10
+        padding: Theme.space3
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
         // Keyboard entry: opening the device list puts focus on the output
@@ -520,9 +589,9 @@ Rectangle {
         }
 
         background: Rectangle {
-            color: Theme.panelFill
+            color: Theme.popupFill
             radius: Theme.radius
-            border.width: 1
+            border.width: Theme.borderWidth
             border.color: Theme.border
         }
 
@@ -562,17 +631,17 @@ Rectangle {
             // Switching can take seconds (the driver may block up to 5 s).
             Rectangle {
                 Layout.fillWidth: true
-                height: 20
+                Layout.preferredHeight: 20
                 visible: mixerBridge.devicePending
                 radius: Theme.radiusSm
                 color: Theme.accentSoft
-                border.width: 1
+                border.width: Theme.borderWidth
                 border.color: Theme.accent
 
                 Text {
                     anchors.fill: parent
-                    anchors.leftMargin: 6
-                    anchors.rightMargin: 6
+                    anchors.leftMargin: Theme.space2
+                    anchors.rightMargin: Theme.space2
                     verticalAlignment: Text.AlignVCenter
                     text: mixerBridge.devicePendingText
                     color: Theme.text
@@ -638,11 +707,11 @@ Rectangle {
                 delegate: Rectangle {
                     required property string modelData
                     width: ListView.view.width
-                    height: 20
-                    radius: Theme.radiusSm
-                    color: tap.hovered ? Theme.hover : "transparent"
+                    height: Theme.rowTable
+                    radius: Theme.radiusXs
+                    color: tapOut.hovered ? Theme.hover : "transparent"
                     border.width: ListView.isCurrentItem && outputDeviceList.activeFocus
-                                  ? 2 : 0
+                                  ? Theme.focusWidth : 0
                     border.color: Theme.text
 
                     Text {
@@ -652,13 +721,13 @@ Rectangle {
                         verticalAlignment: Text.AlignVCenter
                         text: modelData
                         color: modelData === mixerBridge.selectedDesktopDevice ? Theme.accent
-                                                                              : Theme.text
+                                                                               : Theme.text
                         elide: Text.ElideRight
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontMeta
                     }
 
-                    HoverHandler { id: tap }
+                    HoverHandler { id: tapOut }
 
                     TapHandler {
                         enabled: mixerBridge.deviceFfiAvailable && !mixerBridge.devicePending
@@ -713,11 +782,11 @@ Rectangle {
                 delegate: Rectangle {
                     required property string modelData
                     width: ListView.view.width
-                    height: 20
-                    radius: Theme.radiusSm
-                    color: tap.hovered ? Theme.hover : "transparent"
+                    height: Theme.rowTable
+                    radius: Theme.radiusXs
+                    color: tapIn.hovered ? Theme.hover : "transparent"
                     border.width: ListView.isCurrentItem && inputDeviceList.activeFocus
-                                  ? 2 : 0
+                                  ? Theme.focusWidth : 0
                     border.color: Theme.text
 
                     Text {
@@ -733,7 +802,7 @@ Rectangle {
                         font.pixelSize: Theme.fontMeta
                     }
 
-                    HoverHandler { id: tap }
+                    HoverHandler { id: tapIn }
 
                     TapHandler {
                         enabled: mixerBridge.deviceFfiAvailable && !mixerBridge.devicePending
