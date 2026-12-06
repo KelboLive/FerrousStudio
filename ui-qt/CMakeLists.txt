@@ -615,11 +615,12 @@ else()
         "-p ferrous-remote-dispatch-ffi.")
 endif()
 
-# Development-only VST3 bundle: the workspace's test effect is built by
+# VST3 test bundle: the workspace's test effect is built by
 # `cargo build -p vst3-test-gain` (debug). Stage it as a real bundle under
-# <exe>/vst3-plugins so the dock's default search paths find it offline. It is
-# a test payload, never part of the packaged app (package-qt.ps1 copies files
-# explicitly and does not ship this folder).
+# <exe>/vst3-plugins so the dock's default search paths find it offline. The
+# packaged app ships this folder too (installer/payload.manifest.json lists
+# vst3-plugins/FerrousTestGain.vst3 and package-qt.ps1 requires the debug build
+# before staging); if the DLL is missing the folder is simply not staged.
 set(FERROUS_VST3_TEST_DLL_DEBUG
     "${CMAKE_CURRENT_SOURCE_DIR}/../target/debug/vst3_test_gain.dll")
 set(FERROUS_VST3_TEST_DLL_RELEASE

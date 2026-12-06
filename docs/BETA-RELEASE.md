@@ -663,7 +663,6 @@ the two disagree, fix both in the same commit. A report that matches a fixed row
 4. **FFmpeg — decided; one open sub-choice.** The owner accepted option A on 2026-12-04: bundle
    the pinned `ffmpeg.exe` from [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md). Packaging, the installer
    guard, the licence staging and the parity check implement it; the binary is 165.0 MiB, the zip
-   guard, the licence staging and the parity check implement it; the binary is 165.0 MiB, the zip
    98.5 to 161.5 MB and the installer 61.2 to 114.2 MB (actual). The separate discovery gap is
    **fixed** (`2ff262c`): pre-flight runs at launch and Start is refused with the message, so a
    missing or quarantined binary never reaches `STARTING` (`FFMPEG-STRATEGY.md` 4). The binary

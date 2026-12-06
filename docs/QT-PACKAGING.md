@@ -275,16 +275,23 @@ The payload ships both; setup is where the virtual camera becomes usable.
   (`ferrous_vcam::win::install` → `ShellExecuteW("runas", "regsvr32")`).
 - The **Register the virtual camera** task (default on, skipped when the CLSID
   already points at this copy) runs
-  `regsvr32 /s "<app>\ferrous_vcam.dll"` after the files are copied. An
+  `regsvr32 /s "<app>\ferrous_vcam.dll"` after the files are copied. It is hidden
+  on Windows 10: `MFCreateVirtualCamera` needs build 22000 (Windows 11), and the
+  Ready page says so instead of writing a registration nothing can load. An
   `/ALLUSERS` setup is already elevated and registers without a prompt; a
   per-user setup raises one `ShellExecute("runas")` prompt, and declining it
   leaves the install complete with a note. A silent per-user setup does not
-  elevate: pass `/TASKS=vcam` to an elevated (or `/ALLUSERS`) run, or run the
+  elevate unless it is already running elevated (an admin console counts):
+  otherwise pass `/TASKS=vcam` to an elevated (or `/ALLUSERS`) run, or run the
   command above as administrator later.
 - The uninstaller unregisters at `usUninstall` (before the DLL is removed), and
-  only when the CLSID points at **this** install's copy, so removing the preview
-  does not disable a classic-app install. A silent per-user uninstall cannot
-  elevate and logs instead of prompting.
+  only when the CLSID points at **this** install's copy. There is one
+  machine-wide CLSID, so installing the preview over a classic install repoints
+  it at the preview's DLL, and uninstalling the preview then removes it (the
+  installer does not record the previous value). The Ready page warns when a
+  different Ferrous copy owns the CLSID, and the classic app's **Tools → Install
+  Virtual Camera** restores it.
+- A silent per-user uninstall cannot elevate and logs instead of prompting.
 - `ferrous-obs-host.exe` needs no registration: it is spawned per `obs_plugin`
   source and only requires OBS Studio 30-32 installed (it loads their `libobs`).
   The Qt Add Source dialog has no `obs_plugin` entry yet (`docs/KNOWN-ISSUES.md`
@@ -306,11 +313,11 @@ caches, logs and temp scratch.
 
 | Checkbox | Default | Exact paths removed when ticked |
 |---|---|---|
-| Settings, profiles and dock layout | off | `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\dock-layout.json`; `HKCU\Software\Ferrous\Ferrous Studio Qt Shell` (QSettings readouts) |
+| Settings, profiles and dock layout | off | `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\dock-layout.json`, `active.json`, `profile-state.json`, `profiles\*.json`, `collections\*.json`, `qt-shell.lock`; `HKCU\Software\Ferrous\Ferrous Studio Qt Shell` (QSettings readouts) |
 | Sign-in state | off | `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\tiktok.json`; `…\tiktok.session`; `…\vst3-state.json` |
 | Presets and templates | off | `%APPDATA%\Ferrous Studio\settings-presets.json`; `…\filter-presets.json`; their `.tmp` half-writes |
 | Caches | **on** | `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\webview2-profile\`; `%LOCALAPPDATA%\Ferrous\Ferrous Studio Qt Shell\`; `%APPDATA%\Ferrous Studio\vst3-cache.json` |
-| Logs and crash reports | **on** | `%APPDATA%\Ferrous Studio\ferrous-studio.log`; `…\ferrous-studio.previous.log`; `…\native-crash.txt`; `…\crash-*.txt` |
+| Logs and crash reports | **on** | `%APPDATA%\Ferrous Studio\ferrous-studio.log`; `…\ferrous-studio.previous.log`; `…\native-crash.txt`; `…\crash-*.txt`; the engine log `%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log` and its `.1`–`.3` rotations |
 | Temporary scratch | **on** | `%TEMP%\ferrous-qt-*` (includes `ferrous-qt-shell-settings.json`, `ferrous-qt-soundboard.json`); `%TEMP%\ferrous-autotune-*` |
 
 After the selected files are gone, the uninstaller removes

@@ -19,7 +19,8 @@ Build/stage the Qt payload first (see `docs/QT-PACKAGING.md`):
 pwsh -File tools/package-qt.ps1 -SkipBuild
 ```
 
-Then compile from the repository root with Inno Setup 6.3 or newer:
+Then compile from the repository root with Inno Setup 6.6 or newer (the custom
+uninstall form uses the 4-argument `CreateCustomForm` introduced in 6.6):
 
 ```powershell
 ISCC /DAppVersion=1.1.6 installer/FerrousQt.iss
@@ -108,7 +109,10 @@ and `%LOCALAPPDATA%\Ferrous Studio`.
 The Qt uninstaller therefore deletes **only**
 `%APPDATA%\Ferrous\Ferrous Studio Qt Shell` and
 `%LOCALAPPDATA%\Ferrous\Ferrous Studio Qt Shell`, never the shared
-`%APPDATA%\Ferrous` parent.
+`%APPDATA%\Ferrous` parent while the classic app still has data in it. The
+script does remove `%APPDATA%\Ferrous` and `%LOCALAPPDATA%\Ferrous` **when they
+are empty** after the ticked files are gone (`RemoveDir` leaves non-empty
+folders alone).
 
 Known interaction, not changed here: the shipping egui uninstaller removes the
 whole `%APPDATA%\Ferrous` folder as legacy cleanup. Uninstalling **egui** and
@@ -123,18 +127,19 @@ The uninstaller shows a **six-choice data dialog**; the authoritative path table
 
 | Choice | Default | Removes |
 |---|---|---|
-| Settings, profiles and dock layout | keep | Qt shell layout/settings key |
+| Settings, profiles and dock layout | keep | Qt shell layout, `active.json`, `profile-state.json`, `profiles\` and `collections\`, lock, and the settings key |
 | Sign-in state | keep | TikTok session and VST3 state files |
 | Presets and templates | keep | settings/filter preset files |
 | Caches | remove | WebView2 profile, Qt local data, VST3 cache |
-| Logs and crash reports | remove | engine log, native crash dumps |
+| Logs and crash reports | remove | classic logs/crash dumps and the engine log (`%LOCALAPPDATA%\Ferrous\logs\ferrous-studio*.log`) |
 | Temporary scratch | remove | `%TEMP%\ferrous-qt-*`, autotune temp |
 
 `Cancel uninstall` aborts before anything is removed. Silent uninstall keeps data by default
 (`/VERYSILENT`); `/CLEAN=1` removes the enumerated paths.
 
 **Never deleted:** any recording folder, `record.folder`, replay clips, or anything under the
-user's Videos folder; the classic app's data, or the shared %APPDATA%\\Ferrous parent.
+user's Videos folder; the classic app's data; or a `%APPDATA%\Ferrous` /
+`%LOCALAPPDATA%\Ferrous` parent that is still non-empty.
 
 ## Visual C++ runtime
 

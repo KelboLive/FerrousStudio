@@ -2107,6 +2107,16 @@ ApplicationWindow {
                     dockLayout.resetToDefault()
             }
             root.layoutReady = true
+            if (typeof openDialogName !== "undefined" && openDialogName !== "") {
+                const openList = engineBridge.sources
+                const openId = openList.length > 0 ? Number(openList[0].id) : -1
+                if (openId > 0) {
+                    if (openDialogName === "properties")
+                        root.openSourceProperties(openId)
+                    else if (openDialogName === "filters")
+                        root.openSourceFilters(openId)
+                }
+            }
             if (typeof floatPanelName !== "undefined" && floatPanelName !== "") {
                 if (!dockLayout.floatPanel(floatPanelName, floatPanelW, floatPanelH))
                     console.warn("[float-panel] failed:", dockLayout.lastError)

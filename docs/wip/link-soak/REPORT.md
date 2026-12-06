@@ -1,11 +1,11 @@
 # Ferrous Link loopback soak — report
 
-**Status: NOT RUN.** This file is the template for the run. No `cargo`, `cmake`, `ferrous_qt` or
-`git` was executed while building the harness (the lane's instructions forbade it), so the harness
-binary has never been compiled and the loopback has never been run. Nothing below is a measurement.
+**Status: loopback RUN — 2-minute JPEG soak PASS on 2026-12-05** (see §5a). The two-PC run in
+`CHECKLIST.md` is still **NOT RUN**: it needs both machines and a real NIC. Nothing in §5a is a
+two-machine measurement.
 
-Branch `ui/modern-shell` @ `158cc96`. Fill the block in §5 from the `report.txt` the script writes;
-do not paste numbers that did not come from it.
+Branch `ui/modern-shell` @ `8063965` (the harness commit). Fill the §5 template from the `report.txt`
+the script writes; do not paste numbers that did not come from it.
 
 ## 1. What was added, and why
 
@@ -83,6 +83,47 @@ Exit codes: `0` pass, `1` setup/launch, `2` connection criteria, `3` cost criter
 enforced criterion passed; read the unmeasured lines separately.
 
 ## 5. Result (paste this block)
+
+### 5a. Loopback run — 2026-12-05 (2 min, JPEG 85, 1080p60)
+
+```text
+RESULT=PASS
+connect                              PASS  connected after 1.00 s
+decoded picture                      PASS  mean BGRA 133.8
+disconnect clears                    PASS  cleared after 0.01 s (limit 5.00 s)
+reconnect                            PASS  reconnected after 1.89 s (limit 3.00 s)
+picture after reconnect              PASS  first new picture 3.00 s after the restart
+stale frame after disconnect         PASS  0 poll(s) returned a picture while disconnected
+static encode rate                   PASS  mean 2.00/s, max 2.00/s, p95 2.00/s over 22 windows (limit 2.00/s)
+animated encode rate                 PASS  mean 60.00/s (floor 30.00/s)
+sender static skips                  N/A   JPEG/Lossless use REPEAT; receiver decode rate is the metric
+picture latency bounded              PASS  p50 25 ms, p95 31 ms, max 35 ms (limits p95 250, max 500)
+no unexpected disconnect             PASS  0 unexpected drop(s)
+receiver memory                      UNMEASURED  run too short (needs >= 2 min of 1 s samples)
+audio reached the sink               PASS  0.96 x nominal PCM over 122.47 s (need >= 0.3)
+A/V offset (p95, +/-40 ms)           UNMEASURED  proxy only; sink has no timestamp
+send-queue depth (bytes)             UNMEASURED  no SenderStats gauge; enforced via latency bound
+
+run: 120.00 s 1920x1080@60 codec jpeg85 open link; kill at t=48.0 s; receiver samples 127
+last state: frames recv 3609 dec 3609 disp 3597 drop 11 late 2927 | recv->decode p50 11.02 ms /
+  p95 12.15 ms | recv->display p50 34.26 ms / p95 34.75 ms | jitter p95 0.99 ms | loss 0%
+  late 523 permille reorder 0 | decode p50 11.04 / p95 12.35 / p99 13.72 ms | window 4978 ms
+script exit code: 0
+```
+
+| field | value |
+|---|---|
+| commit | `8063965` (harness) + the working-tree build on 2026-12-05 |
+| codec / size / fps | JPEG 85 / 1920x1080 / 60 |
+| CPU, GPU + driver | 9950X3D, RTX 4070 Ti SUPER, 32.0.16.2101 |
+| run length, kill time, `-SuspendSec` | 120 s, forced sender exit at t=48.0 s, none |
+| artifacts | `%TEMP%\ferrous-link-soak-20261205-210227` (state files removed on pass) |
+
+`late 523‰` is the harness pushing 60 fps through the loopback while the sender encodes and the
+receiver decodes on the same box; the enforced latency and stale-frame bounds are the criteria, not
+that counter. `receiver memory` needs a ≥ 2-minute sample count and was UNMEASURED on this run.
+
+### 5b. Template for a longer run
 
 ```text
 <paste report.txt here, or at least:>

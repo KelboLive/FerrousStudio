@@ -4,12 +4,13 @@
 exists, what has been designed, what inherits the system without needing its own mockup, and what is genuinely
 out of reach because it belongs to the OS or to a third-party widget set.
 
-Written against `ui-qt/` at 61 QML files / ~22 000 lines.
+Written against `ui-qt/` at 69 QML files / ~41 800 lines (2026-12-05).
 
 ## 1 · Status legend
 
 | Mark | Meaning |
 |---|---|
+| **DONE** | Integrated into the shell and captured from the built `ferrous_qt.exe`; the capture is named in the row. Keep it that way |
 | **SYS** | Inherits the design system — no per-surface mockup needed, but it must be re-checked in screenshots |
 | **PASS** | Mocked or designed, needs an implementation pass |
 | **NONE** | Not designed at all yet |
@@ -23,23 +24,23 @@ all 17.
 
 | Dock | File | Status | Notes |
 |---|---|---|---|
-| Scenes | `ScenesPanel.qml` 334 | **PASS** | tiles + transition card mocked (v4). Row view still exists for long lists? decide |
-| Sources | `SourcesPanel.qml` 633 | **PASS** | tree mockup exists; needs drag ghost + drop states |
-| Properties | `PropertiesPanel.qml` 485 | **PASS** | **dock removed**: Properties is a dialog from the source menu or a double-click (OBS behaviour); the freed column goes to the preview. Field states still need the 100 % pass |
-| Preview | `PreviewPanel.qml` 346 | **PASS** | PGM/PVW mocked; needs the fallback path styled the same |
-| Controls | `ControlsPanel.qml` 360 | **PASS** | mocked this pass: idle + live |
-| Mixer | `MixerPanel.qml` 685 | **PASS** | rows, ballistics, blended zones mocked |
-| Stats | `StatsPanel.qml` 497 | **PASS** | instrument cluster mocked |
-| Performance | `PerformancePanel.qml` 532 | **PASS** | frame-time bars against a 16.7 ms deadline, p95 hairline, stage split with p95 ticks, counter strip, budget-gate table with provenance |
-| Ferrous Link | `LinkPanel.qml` 495 | **PASS** | sender and receiver tables, per-mille loss, health rule printed in the footer, zero-sample row says “no data” |
+| Scenes | `ScenesPanel.qml` 618, `SceneRow.qml` 476 | **DONE** | tile grid + transition card; keyboard reorder (`Ctrl+↑/↓`), lock (`Ctrl+L`), merged arrow navigation, inline refusals. `21-scenes-populated.png`, `groups-01-tree-graphite.png` |
+| Sources | `SourcesPanel.qml` 881, `SourceRow.qml` 401 | **DONE** | group/ungroup tree, visibility/lock, filter summary, row menu with Properties/Filters, double-click Properties. `22-source-selected.png`, `groups-01-tree-graphite.png` |
+| Properties | `PropertiesPanel.qml` 485 (closed), `SourcePropertiesDialog.qml` 357 | **DONE** | the dock is replaced by a dialog from the row menu or a double-click (OBS behaviour); the dock stays registered and closed so saved layouts and verify keep it. `dialog-properties-graphite.png`, `303-source-editor-graphite-2.png` |
+| Preview | `PreviewPanel.qml` 817 | **DONE** | H\|V with the zero-readback vertical pane, PGM/PVW chips, safe area + grid, fallback border. `18b-preview-floating-desktop.png`, `mig-04-preview-graphite.png`, `vertical-preview-live.png` |
+| Controls | `ControlsPanel.qml` 1143 | **DONE** | session block, three tally rows + the vertical key, live sub-lines and blocked reasons. `53-controls-panel.png`, `mig-07-controls-graphite.png` |
+| Mixer | `MixerPanel.qml` 750 | **DONE** | rows, ballistics, blended zones, device meters, solo/mute keys. `54-mixer-panel.png`, `56-mixer-glass.png` |
+| Stats | `StatsPanel.qml` 540 | **DONE** | instrument cluster, choose-stats popup, outputs table. `69-stats-graphite-2.png`, `70-stats-choose-stats-2.png` |
+| Performance | `PerformancePanel.qml` 957 | **DONE** | 120-sample frame bars against 16.7 ms, p95 hairline, real passes/frame counters (no invented ms), utilisation graphs. `71-performance-graphite-2.png` |
+| Ferrous Link | `LinkPanel.qml` 748 | **DONE** | sender and receiver tables at ≥700 px, wrapped metric grid below; per-mille loss/late, decode p50/p95, reset, health rule in the footer. `271-link-graphite-2.png` |
 | Browser | `BrowserPanel.qml` 173 | **OUT (chrome)** | WebView2 is a native child; only the frame is ours |
-| Soundboard | `SoundboardPanel.qml` 636, `SoundboardPad.qml` 278 | **PASS** | 8 pads × 3 states, trim + retrigger editor, its own mixer strip, blended meter scale |
-| TikTok LIVE | `TikTokDock.qml` 509 | **PASS** | three states mocked: signed out, ready, on air; six metrics replace a generic viewer count |
-| TikTok chat | `TikTokChatDock.qml` 326 | **PASS** | event stream by kind, gem pills, 13 px text at 14.5:1, moderation on the row |
+| Soundboard | `SoundboardPanel.qml` 787, `SoundboardPad.qml` 385, `PadEditor.qml` 538 | **DONE** | pads × 3 states, roving focus, trim/retrigger editor, its own mixer strip. `35-soundboard-dock.png`, `37-soundboard-editor.png` |
+| TikTok LIVE | `TikTokDock.qml` 849 | **DONE** | three states: signed out, ready, on air; six metrics replace a generic viewer count. `40-tiktok-dock.png` |
+| TikTok chat | `TikTokChatDock.qml` 662 | **DONE** | event stream by kind, gem pills, 13 px text at 14.5:1, moderation on the row. `41-tiktok-chat-dock.png` |
 | VST3 | `Vst3Panel.qml` 464 | **OUT (editor)** | plugin editor is third-party; frame + parameter list are ours |
-| Filters | `FiltersPanel.qml` 622, `FilterParamRow.qml` 380 | **PASS** | **dock removed**: Filters is a dialog from the source menu (OBS behaviour), with the ordered chain, enable keys, one expanded block, A/B preview, picker and frame cost. The column goes to the preview |
-| Multiview | `MultiviewPanel.qml` 870 | **PASS** | 3×2 preview with PGM/PVW and safe areas, numbered tile list, projector card that states the renderer is absent |
-| Vertical | `VerticalPanel.qml` 796 | **PASS** | 9:16 canvas with 8 handles, named trim bands and an overlap warning, platform targets, schematic labelled twice |
+| Filters | `FiltersPanel.qml` 622 (closed), `FiltersDialog.qml` 1106 | **DONE** | dialog from the row menu (OBS behaviour): ordered chain, enable keys, one expanded block, A/B preview, picker, frame cost; the dock stays registered and closed. `dialog-filters-graphite.png`, `85-filters-graphite-2.png` |
+| Multiview | `MultiviewPanel.qml` 1010 | **DONE** | 16:9 canvas with PGM/MUTED tiles, numbered tile list, projector cards that state the renderer is absent. `88-multiview-graphite-2.png` |
+| Vertical | `VerticalPanel.qml` 1137 | **DONE** | live shared-texture canvas, named trim bands, 8 handles, target chips, placement rows; schematic fallback labelled. `91-vertical-graphite-2.png`, `vertical-preview-live.png` |
 
 ## 3 · Dialogs and popups
 
@@ -48,58 +49,58 @@ the *content* language inside them.
 
 | Surface | File | Status | Notes |
 |---|---|---|---|
-| Settings | `SettingsDialog.qml` 1624, `SettingsField.qml` 686, `SettingsDragSpin.qml` 208, `SettingsListField.qml` 196 | **PASS** | mocked: rail + cards + staged diff |
-| First run | `FirstRunDialog.qml` 776 | **PASS** | migration consent with the real `importState` sequence, counts per category, an explicit “if you skip”, and the engine-failed state with the bridge's own wording |
-| Setup / auto-tune | `SetupDialog.qml` 736 | **PASS** | five real phases, candidate progress (never a fake percentage), measured results table with `no data` rows, staged diff of the recommendation |
-| Pre-flight | `PreflightDialog.qml` 334 | **PASS** | blocked / all-green / checking; every fail and warn names the fix and owns exactly one action |
-| Diagnostics | `DiagnosticsDialog.qml` 427 | **PASS** | mono tail with severity, follow/pause, environment block, the four evidence switches as read-once keys (not toggles), empty and engine-stopped states |
-| OBS import | `ObsImportDialog.qml` 689 | **PASS** | tri-state tree, three conflict answers, unsupported rows with the importer's own sentences, and a per-item report that adds up |
-| Rename | `RenameDialog.qml` 91 | **SYS** | inherits; one screenshot to confirm |
-| Scene transition | `SceneTransitionDialog.qml` 126, `TransitionEditor.qml` 589 | **PASS** | all eight kinds, stinger scrubber with the cut marker, missing-file state; audio is shown disabled because the engine has no stinger track |
-| Add source | `AddSourceMenu.qml` 326 | **PASS** | grouped, pick-first; needs the icon set |
-| Source picker | `SourcePicker.qml` 401 | **PASS** | list, sections, filter; needs empty/loading |
-| Pad editor | `PadEditor.qml` 447 | **PASS** | drawn inside the soundboard page: trim handles, waveform, retrigger words, colour swatches with the chosen ring |
-| OBS properties | `ObsPropertyForm.qml` 651 | **PASS** | generated tree with a revealed conditional row, modified dots, staged footer, and a host-down state with the real backoff text |
+| Settings | `SettingsDialog.qml` 1740, `SettingsField.qml` 740, `SettingsDragSpin.qml` 208, `SettingsListField.qml` 196 | **DONE** | rail + cards, search jump, staged document with Apply/Revert, encoder + preset resolvers intact. `61-settings-graphite.png`, `261-settings-video-graphite.png` |
+| First run | `FirstRunDialog.qml` 1276 | **DONE** | five-step strip from `importState`, consent cards, the “if you skip” card, engine-failed state with the bridge's wording. `97-migration-graphite.png` |
+| Setup / auto-tune | `SetupDialog.qml` 968 | **DONE** | five real phases, determinate/indeterminate progress, measured results table with `no data`, one Apply. `57-setup-autotune-graphite.png` |
+| Pre-flight | `PreflightDialog.qml` 365 | **DONE** | blocked / all-green / checking; every fail and warn names the fix and owns one action. `79-preflight-graphite.png` |
+| Diagnostics | `DiagnosticsDialog.qml` 510 | **DONE** | consent bundle: contents table, hidden values, warnings, notes, save/reveal. `82-diagnostics-graphite.png` |
+| OBS import | `ObsImportDialog.qml` 740 | **DONE** | detection strip, summary card, per-item mapping rows, skipped/warnings, import. `76-obs-import-graphite.png` |
+| Rename | `RenameDialog.qml` 91 | **SYS** | inherits the dialog frame; captured in `23-rename-dialog.png` |
+| Scene transition | `SceneTransitionDialog.qml` 146, `TransitionEditor.qml` 1192 | **DONE** | all eight kinds, collection default, stinger scrubber with the cut marker, missing-file state. `264-scene-transition-graphite.png` |
+| Add source | `AddSourceMenu.qml` 326 | **DONE** | grouped kinds, pick-first, search. `300-add-source-graphite.png` |
+| Source picker | `SourcePicker.qml` 401 | **DONE** | display and window pickers, sections, filters. `309-display-picker-graphite.png`, `312-window-picker-graphite.png` |
+| Pad editor | `PadEditor.qml` 538 | **DONE** | trim handles, waveform, retrigger words, colour swatches. `37-soundboard-editor.png` |
+| OBS properties | `ObsPropertyForm.qml` 651 | **DONE** | generated tree, conditional rows, modified dots, staged footer, host-down state. `obs-07-property-form-graphite-2.png` |
 
 ## 3b · Files and surfaces the tables above never named
 
-Found by diffing this map against the 61 QML files. Each is a real surface with no row, so nothing has been designed for
-it and nobody owns it.
+Found by diffing this map against the 69 QML files. Each is a real surface; the ones still **NONE** have no design
+and nobody owns them.
 
 | Surface | File | Status | Notes |
 |---|---|---|---|
-| Source editor | `SourceEditor.qml` 632, `SourceField.qml` 570 | **PASS** | the per-kind form behind Properties: Source/Transform tabs, the engine-error panel, 12 source kinds. "Properties PASS" covers the dock, not this |
-| Soundboard preview | `SoundboardPreview.qml` 532 | **NONE** | what the board shows while a pad plays |
-| Dialog frame | `FerrousDialog.qml` 217 | **PASS** | the 52 px header/footer every dialog inherits; never drawn |
-| Glass backdrop | `GlassBackdrop.qml` 71 | **NONE** | Studio Glass is a blur, i.e. a GPU pass. Needs a measured decision, not only a look |
-| Command palette | — | **PASS** | the app bar has a command *field*; there is no overlay (grouped results, recents, keyboard model) |
+| Source editor | `SourceEditor.qml` 640, `SourceField.qml` 605 | **DONE** | the per-kind form behind the Properties dialog: Source/Transform tabs, engine-error panel, 12 source kinds. `303-source-editor-graphite-2.png`, `dialog-properties-graphite.png` |
+| Soundboard preview | `SoundboardPreview.qml` 582 | **NONE** | a standalone harness (its header documents `qml` invocation); the dock does not embed it, so it is not a shipped surface |
+| Dialog frame | `FerrousDialog.qml` 219 | **DONE** | the 52 px header/footer every dialog inherits; `dialog-filters-graphite.png`, `79-preflight-graphite.png` |
+| Glass backdrop | `GlassBackdrop.qml` 58 | **NONE** | Studio Glass is a blur, i.e. a GPU pass. Needs a measured decision, not only a look |
+| Command palette | `CommandPalette.qml` 432 | **PASS** | the overlay exists (Ctrl+K, grouped results, keyboard model); no dedicated capture yet |
 | Icon set | — | **PASS** | icons are drawn ad hoc per mockup; there is no sheet, size rule or vocabulary to implement from |
 | About / update / crash | — | **NONE** | no surface in QML and none in the mockups |
-| Uninstaller page | `installer/FerrousQt.iss` | **NONE** | the owner asked for "remove old profiles/settings/temp, keep recordings"; that page is undrawn |
+| Uninstaller page | `installer/FerrousQt.iss` | **NONE** | the data dialog is implemented and audited (`docs/QT-PACKAGING.md`); it needs a real uninstall run to capture, so no screenshot exists |
 | Projector window | native child | **OUT (chrome)** | the dock is designed; the window is a native child (airspace) |
 
 ## 4 · Chrome
 
 | Surface | File | Status | Notes |
 |---|---|---|---|
-| Toolbar | `Toolbar.qml` 439 | **PASS** | becomes the app bar: wordmark, context chips, command field, status, tally |
-| Dock rail | `DockRail.qml` 149 | **PASS** | icon + label, active bar |
-| Status bar | `StatusBar.qml` 165 | **PASS** | healthy / warning / starting, warnings click through to the owning dock, last action fades |
+| Toolbar | `Toolbar.qml` 511 | **DONE** | the app bar: wordmark, context chips, command field, status, tally. In every capture, e.g. `61-settings-graphite.png` |
+| Dock rail | `DockRail.qml` 149 | **DONE** | icon + label, active bar, close/floating keys. `53-controls-panel.png` |
+| Status bar | `StatusBar.qml` 242 | **DONE** | healthy / warning / starting, warnings click through, last action. `279-classic-layout-status-graphite.png` |
 | Window frame | native | **OUT** | native title bar; we do not draw one |
-| Toast | `Main.qml` (`toastText`) | **PASS** | success, warning, UNDO, 3-stack above the mixer; errors are banners, never toasts |
-| Tab strip / splitters | KDDW QML | **PASS** | restyle once for all docks |
+| Toast | `Main.qml` (`toastText`) | **DONE** | success, warning, UNDO, 3-stack above the mixer; errors are banners, never toasts. `21-scenes-populated.png` |
+| Tab strip / splitters | KDDW QML | **DONE** | one restyle for all docks; visible in every dock capture |
 
 ## 5 · Components that must be finished first
 
 | Component | File | Status |
 |---|---|---|
-| Buttons, fields, combos, checks, sliders, segmented | `Ferrous*.qml` (7 files) | SYS — but need the new palette + icon set |
-| Meter, fader, channel row | `ChannelStrip.qml` 395 | **PASS** — mocked; the row variant does not exist yet |
+| Buttons, fields, combos, checks, sliders, segmented | `Ferrous*.qml` (7 files) | SYS — restyled from the tokens; checked across the captures above |
+| Meter, fader, channel row | `ChannelStrip.qml` 761 | **PASS** — the mixer rows are shipped; the standalone channel-row variant does not exist |
 | Empty state | `FerrousEmptyState.qml` 115 | SYS — needs icon + action variants |
 | Hotkey capture field | `HotkeyListField.qml` 717 | **NONE** — the "press a chord" state is a nook worth designing |
-| Filter param row | `FilterParamRow.qml` 380, `ParamRow.qml` 54 | **NONE** |
-| Transform row | `TransformRow.qml` 122 | **PASS** — slider + numeric + linked scale |
-| Source/scene rows | `SourceRow.qml` 295, `SceneRow.qml` 179 | **PASS** — tree states mocked |
+| Filter param row | `FiltersDialog.qml` 1106 | **DONE** — the dialog draws its own draggable chain rows and parameter blocks (`dialog-filters-graphite.png`); `FilterParamRow.qml` remains for the closed dock |
+| Transform row | `TransformRow.qml` 122 | **DONE** — slider + numeric + linked scale in the source editor (`303-source-editor-graphite-2.png`) |
+| Source/scene rows | `SourceRow.qml` 401, `SceneRow.qml` 476 | **DONE** — tree/tile states, lock, visibility, rename. `22-source-selected.png`, `21-scenes-populated.png` |
 
 ## 6 · The nooks — the parts everyone forgets
 
@@ -158,3 +159,14 @@ engine's own text and a Retry where retrying is meaningful.
 | 5 | OBS property form, transitions, and the First run / Setup / Pre-flight / Diagnostics / OBS import dialogs | long tail, all inherit wave 1 |
 
 Waves 1–3 are the beta-visible set. Waves 4–5 can land after a beta if the scope has to shrink.
+
+## 10 · Status log
+
+- **2026-12-05 — waves 1–3 integrated and captured.** Every dock and dialog above marked **DONE** was restyled from
+  `docs/mockups/*` and captured from the built `ui-qt/build/ferrous_qt.exe` (the capture is named in its row; all live
+  under `ui-qt/build/verify/`). Full evidence run: `--verify`, 673 ticks, 0 failures, 830.4 s. Wave 4 (Settings,
+  transitions) landed in the same integration. Theme coverage is the same for Graphite, Studio Glass and Broadcast —
+  each dock/dialog capture set carries all three.
+- **Still open (not beta blockers, disclosed in `BETA-NOTES.md`):** command-palette capture, the glass blur decision,
+  the Hotkey "press a chord" state, About/update/crash, and an uninstaller screenshot from a real uninstall run.
+- **Out of reach:** native title bar and OS pickers, WebView2 content, VST3 editors, KDDW limits (unchanged).

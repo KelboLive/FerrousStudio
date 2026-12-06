@@ -264,9 +264,12 @@ Rectangle {
 
             Text {
                 id: noticeText
-                anchors.fill: parent
-                anchors.margins: Theme.space2
-                anchors.leftMargin: Theme.space3
+                // Not anchors.fill: the strip's height comes from this text's implicit height,
+                // and filling the parent as well makes Qt break the loop by dropping the width,
+                // so the sentence ran past the right edge and was clipped by the dock.
+                x: Theme.space3
+                y: Theme.space2
+                width: Math.max(0, parent.width - Theme.space3 - Theme.space2)
                 text: verticalPreview.live
                       ? "Live vertical canvas. The picture is the engine's already-composed vertical "
                         + "frame, imported as a shared BGRA8 texture; the boxes and safe-area bands "

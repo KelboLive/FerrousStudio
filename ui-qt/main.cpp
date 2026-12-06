@@ -809,6 +809,13 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("showPanelName"), showPanelName);
     qml.rootContext()->setContextProperty(QStringLiteral("screenshotPath"), screenshotPath);
     qml.rootContext()->setContextProperty(QStringLiteral("screenshotDelayMs"), screenshotDelayMs);
+    // Evidence flag: open a source dialog before the screenshot, since --verify captures the
+    // dock hosts and not the dialogs that replaced them. `--open-dialog properties|filters`.
+    QString openDialogName;
+    const int openDialogIndex = arguments.indexOf(QStringLiteral("--open-dialog"));
+    if (openDialogIndex >= 0 && openDialogIndex + 1 < arguments.size())
+        openDialogName = arguments.at(openDialogIndex + 1);
+    qml.rootContext()->setContextProperty(QStringLiteral("openDialogName"), openDialogName);
     qml.rootContext()->setContextProperty(QStringLiteral("floatPanelName"), floatPanelName);
     qml.rootContext()->setContextProperty(QStringLiteral("floatPanelW"), floatPanelW);
     qml.rootContext()->setContextProperty(QStringLiteral("floatPanelH"), floatPanelH);
