@@ -1,4 +1,9 @@
-; Ferrous Studio Qt preview installer (Inno Setup 6).
+; Ferrous Studio Qt preview installer (Inno Setup 6.6 or newer).
+;
+; 6.6 is the floor because the uninstall data dialog uses the 6.6
+; CreateCustomForm(ClientWidth, ClientHeight, KeepSizeX, KeepSizeY) signature
+; (whose width and height are unscaled and must not be wrapped in ScaleX/ScaleY)
+; and the virtual-camera code uses the IsAdmin support function.
 ;
 ; This is the TEST/PREVIEW installer for the Qt Quick shell staged by
 ; tools/package-qt.ps1. It is deliberately separate from the shipping egui
@@ -13,7 +18,9 @@
 ;   ISCC /DAppVersion=1.1.6 installer/FerrousQt.iss
 ;
 ; The output is written to target\qt-package (never to the shipping release\).
-; Nothing here installs or signs anything by itself.
+; Nothing here installs or signs anything by itself: the preview ships unsigned
+; by decision (docs/BETA-RELEASE.md section 4). Publish the Setup's SHA-256 next
+; to the download instead of adding a certificate or a signing step.
 ;
 ; Install defaults to the current user (no UAC):
 ;   %LOCALAPPDATA%\Programs\Ferrous Studio Qt Preview
@@ -102,15 +109,22 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; (HKLM\Software\Classes\CLSID\{93AC3189-...}): the Windows Frame Server runs as a
 ; service and loads the DLL, so HKCU does not work. That is the same command the
 ; classic app's Tools -> Install Virtual Camera runs (regsvr32 /s, elevated).
-; An /ALLUSERS setup is already elevated and registers without a prompt; a per-user
-; setup asks for administrator approval once. Silent installs register only when
-; elevated or when /TASKS=vcam is passed to an elevated setup.
-Name: "vcam"; Description: "Register the virtual camera (asks for administrator approval; without it the Virtual Camera stays inactive)"; GroupDescription: "Integration:"; Check: VcamNeedsRegistration
+; An /ALLUSERS setup (or a setup started from an elevated console) is already
+; elevated and registers without a prompt; any other per-user setup asks for
+; administrator approval once. Silent installs register only when elevated, so
+; `/VERYSILENT /ALLUSERS /TASKS=vcam` or an elevated `/VERYSILENT /TASKS=vcam`
+; are the unattended forms; a non-elevated silent per-user install logs the skip.
+; The camera source registers for MFCreateVirtualCamera, which exists only on
+; Windows 11, so the task is not offered on Windows 10 (a registration there
+; could never be loaded). One CLSID means one owner: installing the preview
+; replaces a classic-app registration of the same camera (the Ready page says so).
+Name: "vcam"; Description: "Register the virtual camera (asks for administrator approval; without it the Virtual Camera stays inactive)"; GroupDescription: "Integration:"; Check: VcamNeedsRegistration and IsWindows11OrLater
 #ifdef HAVE_VCREDIST
 ; Shown only in an interactive, all-users install and only when the x64 VC++
 ; 2015-2022 runtime is missing. A per-user install cannot run the redistributable
 ; (it needs elevation); it keeps a copy in {app}\redist instead and says so on
-; the Ready page. Silent installs never run vc_redist.
+; the Ready page. Silent installs never run vc_redist; a silent all-users install
+; also keeps the {app}\redist copy, because nothing can answer a task.
 Name: "vcredist"; Description: "Install the Microsoft Visual C++ 2015-2022 Redistributable (missing on this PC; required by the Qt shell)"; GroupDescription: "Runtime:"; Check: NeedsVcRuntime and IsAdminInstallMode and not WizardSilent
 #endif
 
@@ -119,13 +133,13 @@ Name: "vcredist"; Description: "Install the Microsoft Visual C++ 2015-2022 Redis
 ; FFI DLLs, ferrous_vcam.dll, ferrous-obs-host.exe, licences and all QML) stays
 ; app-local under {app} so it remains replaceable (LGPLv3). The payload list is
 ; installer/payload.manifest.json; this wildcard copies that staged folder. The
-; redist is staged to {tmp} for the all-users task and deleted after Setup. In
-; per-user mode a missing runtime gets a copy in {app}\redist for the operator
-; to run.
+; redist is staged to {tmp} for the all-users task and deleted after Setup. A
+; per-user install - and any silent install, where the Runtime task cannot be
+; answered - keeps a copy in {app}\redist for the operator to run.
 Source: "{#QtPayload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "vc_redist.x64.exe,*.pdb,*.lib,*.exp,*.ilk"
 #ifdef HAVE_VCREDIST
 Source: "{#QtPayload}\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
-Source: "{#QtPayload}\vc_redist.x64.exe"; DestDir: "{app}\redist"; Flags: ignoreversion; Check: NeedsVcRuntime and not IsAdminInstallMode
+Source: "{#QtPayload}\vc_redist.x64.exe"; DestDir: "{app}\redist"; Flags: ignoreversion; Check: NeedsVcRuntime and (not IsAdminInstallMode or WizardSilent)
 #endif
 
 [Icons]
@@ -142,7 +156,8 @@ Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; S
 #endif
 ; Do not offer to launch when the VC++ runtime is still missing: the Qt shell
 ; cannot start, and a per-user setup cannot install the redistributable itself
-; (the Ready page points at {app}\redist\vc_redist.x64.exe instead).
+; (the Ready page points at {app}\redist\vc_redist.x64.exe instead; a silent
+; install finds the same copy there).
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Check: not NeedsVcRuntime; Flags: nowait postinstall skipifsilent
 
 [Code]
@@ -155,15 +170,22 @@ const
   //   crates/ferrous-core/src/paths.rs          (APP_DIR = 'Ferrous Studio')
   // Keep this list in sync when the manifest changes.
   //
-  // Qt-preview-owned (QStandardPaths::AppDataLocation, ui-qt/main.cpp):
+  // Qt-preview-owned (QStandardPaths::AppDataLocation, ui-qt/main.cpp and
+  // ui-qt/profilestore.cpp):
   //   %APPDATA%\Ferrous\Ferrous Studio Qt Shell\
   //     dock-layout.json      dock layout + window state   ('settings')
+  //     active.json           active profile/collection     ('settings')
+  //     profile-state.json    profile store manifest        ('settings')
+  //     profiles\             saved profiles (scenes+settings) ('settings')
+  //     collections\          saved scene collections      ('settings')
+  //     qt-shell.lock         store lock (stale after a crash) ('settings')
   //     tiktok.json           TikTok settings/state          ('accounts')
   //     tiktok.session        TikTok login session           ('accounts')
   //     vst3-state.json       VST3 plug-in state            ('accounts')
   //     webview2-profile\     browser cache/cookies        ('caches')
   //   HKCU\Software\Ferrous\Ferrous Studio Qt Shell         (QSettings readouts)
   //   %LOCALAPPDATA%\Ferrous\Ferrous Studio Qt Shell         ('caches')
+  //   %LOCALAPPDATA%\Ferrous\logs\ferrous-studio*.log       ('logs', engine log)
   //
   // Shared with the classic egui app; only the listed files are touched:
   //   %APPDATA%\Ferrous Studio\settings-presets.json         (manifest: presets)
@@ -176,6 +198,10 @@ const
   //   %TEMP%\ferrous-qt-*                                    (manifest: temp)
   //   %TEMP%\ferrous-autotune-*                              (manifest: temp)
   //
+  // The engine log is not shared: the classic app logs through env_logger to
+  // %APPDATA%\Ferrous Studio (app/src/main.rs), while the FFI engine logger
+  // writes %LOCALAPPDATA%\Ferrous\logs (crates/ferrous-engine/src/logging.rs).
+  //
   // Never listed (classic egui app data, manifest categories that are not
   // ours): %APPDATA%\Ferrous Studio\profiles, active.json, settings*.json,
   // scenes*.json, collections, screenshots, sounds, plugins, webview,
@@ -185,6 +211,8 @@ const
   // NEVER listed here: recordings or any output path. cleanup.rs keeps
   // 'recordings', 'screenshots', 'sounds' and 'plugins' protected; there is
   // no path below the user's Videos folder in this script. Do not add one.
+  // The Qt shell's own profiles/collections are JSON scene/settings stores,
+  // not recordings; they still sit behind the (default off) settings choice.
   QtShellFolder = 'Ferrous\Ferrous Studio Qt Shell';
   SharedConfigFolder = 'Ferrous Studio';
   QtSettingsKey = 'Software\Ferrous\Ferrous Studio Qt Shell';
@@ -210,12 +238,19 @@ var
 begin
   // tasklist + find avoids parsing localized output and needs no temp file.
   // find returns 0 when the image name appears, 1 when it does not. Use
-  // absolute tool paths so a restricted PATH cannot skip the guard. The
-  // /s /c ""..."" form is required: cmd strips the first quote otherwise.
+  // absolute tool paths so a restricted PATH cannot skip the guard.
+  //
+  // cmd /s /c receives one outer-quoted command line: the leading `""` opens
+  // cmd's own quote and the tasklist path's quote; the closing quote after the
+  // redirects closes cmd's. Without that trailing quote cmd strips the last
+  // quote it finds (the one after the image name), `find` gets
+  // `name >NUL 2>NUL` as a literal pattern and fails with exit code 2, so the
+  // guard silently never matched (measured: "FIND: Parameter format not
+  // correct"). Keep the final `"` when editing this string.
   Result := False;
   Command := '/s /c ""' + ExpandConstant('{sys}\tasklist.exe') + '" /FI "IMAGENAME eq ' +
     ExeName + '" /NH | "' + ExpandConstant('{sys}\find.exe') + '" /I "' +
-    ExeName + '" >NUL 2>NUL';
+    ExeName + '" >NUL 2>NUL"';
   if Exec(ExpandConstant('{cmd}'), Command, '', SW_HIDE, ewWaitUntilTerminated,
     ResultCode) then
     Result := ResultCode = 0;
@@ -237,15 +272,19 @@ function NeedsVcRuntime: Boolean;
 var
   Installed: Cardinal;
 begin
-  // Prefer the redist's own registration; fall back to the three DLLs the
-  // Qt 6 MSVC build needs in System32.
-  Result := True;
-  if RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) and (Installed = 1) then
-    Result := False
-  else if FileExists(ExpandConstant('{sys}\vcruntime140.dll')) and
-          FileExists(ExpandConstant('{sys}\vcruntime140_1.dll')) and
-          FileExists(ExpandConstant('{sys}\msvcp140.dll')) then
-    Result := False;
+  // The x64 2015-2022 redistributable writes this DWORD, and HKLM64 reads the
+  // 64-bit view from this 32-bit setup. That registration is the only reliable
+  // signal here: a FileExists check under {sys} is redirected to SysWOW64 when
+  // the install runs in 32-bit mode (every per-user install), so it tests the
+  // 32-bit runtime and would report an x86-only machine as complete - the Qt
+  // shell would then fail to start with a missing VCRUNTIME140_1.dll.
+  // When the registration is absent the answer is "needs it": installing
+  // vc_redist over an existing runtime is a harmless repair, while a false
+  // "present" leaves the app unusable. That also keeps the {app}\redist copy
+  // and the Ready-page note for the per-user case.
+  Result := not (RegQueryDWordValue(HKLM64,
+    'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed)
+    and (Installed = 1));
 end;
 
 function NeedsWebView2Runtime: Boolean;
@@ -265,12 +304,23 @@ end;
 { ferrous_vcam.dll is a Media Foundation camera source (a COM in-proc  }
 { server), not a DirectShow filter: DllRegisterServer writes           }
 { HKLM\Software\Classes\CLSID\93AC3189-7309-4939-A983-6883CEE48652\     }
-{ InprocServer32, because the Windows Frame Server service loads it.    }
-{ the Windows Frame Server service loads it. The classic app does the   }
-{ same thing from Tools -> Install Virtual Camera                       }
+{ InprocServer32 (plus ThreadingModel=Both and the friendly name),      }
+{ because the Windows Frame Server service loads it. The classic app    }
+{ does the same thing from Tools -> Install Virtual Camera              }
 { (ferrous_vcam::win::install -> ShellExecuteW("runas", "regsvr32")).   }
 { A per-user setup therefore needs one elevation; there is no HKCU      }
-{ equivalent.                                                          }
+{ equivalent.                                                           }
+{                                                                       }
+{ The camera is created with MFCreateVirtualCamera, which exists only   }
+{ on Windows 11 (build 22000+). On Windows 10 a registration would be   }
+{ written but never load, so it is skipped there.                       }
+{                                                                       }
+{ One CLSID means one owner. Installing this preview over a classic     }
+{ install points the CLSID at the preview's DLL; uninstalling the       }
+{ preview then removes that registration. It cannot be restored to the  }
+{ classic copy here (this install never recorded it), so the Ready page }
+{ warns and docs/BETA-RUNBOOK.md tells the operator to re-run the       }
+{ classic app's Tools -> Install Virtual Camera once.                   }
 { --------------------------------------------------------------------- }
 
 function VcamDllPath: String;
@@ -278,7 +328,14 @@ begin
   Result := ExpandConstant('{app}\ferrous_vcam.dll');
 end;
 
-function VcamRegisteredHere: Boolean;
+function IsWindows11OrLater: Boolean;
+begin
+  // GetWindowsVersion packs major<<24 | minor<<16 | build; Windows 11 reports
+  // 10.0 with a build of 22000 or more.
+  Result := (GetWindowsVersion and $FFFF) >= 22000;
+end;
+
+function VcamRegisteredTo(const Dll: String): Boolean;
 var
   Server: String;
 begin
@@ -286,7 +343,24 @@ begin
   // bitness of this setup process.
   Result := RegQueryStringValue(HKLM64,
     'Software\Classes\CLSID\' + VcamClsid + '\InprocServer32', '', Server) and
-    (CompareText(Server, VcamDllPath) = 0);
+    (CompareText(Server, Dll) = 0);
+end;
+
+function VcamRegisteredHere: Boolean;
+begin
+  Result := VcamRegisteredTo(VcamDllPath);
+end;
+
+function VcamRegisteredElsewhere: Boolean;
+var
+  Server: String;
+begin
+  // A registration exists, but it belongs to another Ferrous install (for
+  // example the classic app). The task is still offered: registering this
+  // copy is deliberate, and the Ready page says whose registration is taken.
+  Result := RegQueryStringValue(HKLM64,
+    'Software\Classes\CLSID\' + VcamClsid + '\InprocServer32', '', Server) and
+    (Server <> '') and (CompareText(Server, VcamDllPath) <> 0);
 end;
 
 function VcamNeedsRegistration: Boolean;
@@ -299,27 +373,48 @@ function RunRegsvr32(const Dll: String; Unregister: Boolean): Boolean;
 var
   Params: String;
   ExitCode: Integer;
+  Launched: Boolean;
 begin
   Params := '/s ';
   if Unregister then
     Params := Params + '/u ';
   Params := Params + '"' + Dll + '"';
-  ExitCode := -1;
+  ExitCode := 0;
 
-  if IsAdminInstallMode then
-    // Already elevated (an /ALLUSERS setup, or an elevated uninstaller):
-    // no second prompt, exactly the command the classic app runs.
-    Result := Exec(ExpandConstant('{sysnative}\regsvr32.exe'), Params, '',
-      SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0)
+  if IsAdminInstallMode or IsAdmin then
+  begin
+    // Already elevated (an /ALLUSERS setup, an elevated uninstaller, or a
+    // setup started from an administrator console): no second prompt,
+    // exactly the command the classic app runs. Exec reports the exit code.
+    Launched := Exec(ExpandConstant('{sysnative}\regsvr32.exe'), Params, '',
+      SW_HIDE, ewWaitUntilTerminated, ExitCode);
+    if Launched and (ExitCode <> 0) then
+      Launched := False;
+  end
   else
     // Per-user setup: one ShellExecute("runas") prompt, the same as
-    // ferrous_vcam::win::install. Declining returns a shell error, and the
-    // install still succeeds.
-    Result := ShellExec('runas', ExpandConstant('{sysnative}\regsvr32.exe'), Params,
-      '', SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
+    // ferrous_vcam::win::install. ShellExec reports only whether the launch
+    // succeeded - its ErrorCode is set on failure, not to the child's exit
+    // code - so success is proven by reading the CLSID back instead.
+    // Declining the prompt fails the launch and the install still succeeds.
+    Launched := ShellExec('runas', ExpandConstant('{sysnative}\regsvr32.exe'), Params,
+      '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
+
+  if not Launched then
+  begin
+    Log('regsvr32 ' + Params + ' could not be launched (code ' + IntToStr(ExitCode) + ')');
+    Result := False;
+    Exit;
+  end;
+
+  if Unregister then
+    Result := not VcamRegisteredTo(Dll)
+  else
+    Result := VcamRegisteredTo(Dll);
 
   if not Result then
-    Log('regsvr32 ' + Params + ' did not complete (code ' + IntToStr(ExitCode) + ')');
+    Log('regsvr32 ' + Params + ' ran but the CLSID still points at ' +
+      'another path; registration unchanged.');
 end;
 
 procedure RegisterVcam;
@@ -329,9 +424,17 @@ begin
     Log('Virtual camera registration not selected; the camera stays inactive.');
     Exit;
   end;
-  // A silent, per-user setup cannot elevate without a prompt nobody asked
-  // for; the Ready-page note and docs/QT-PACKAGING.md carry the command.
-  if WizardSilent and (not IsAdminInstallMode) then
+  if not IsWindows11OrLater then
+  begin
+    // MFCreateVirtualCamera exists only on Windows 11; registering on Windows
+    // 10 would write a CLSID nothing can load. The Ready page says so.
+    Log('Skipping virtual camera registration: the camera API needs Windows 11.');
+    Exit;
+  end;
+  // A silent per-user setup cannot elevate without a prompt nobody asked for.
+  // An already-elevated silent setup (/ALLUSERS, or an administrator console)
+  // does register; docs/QT-PACKAGING.md carries the manual command.
+  if WizardSilent and not (IsAdminInstallMode or IsAdmin) then
   begin
     Log('Skipping virtual camera registration: a per-user silent install cannot elevate.');
     Exit;
@@ -358,7 +461,7 @@ begin
     Log('Virtual camera is not registered to this install; leaving the CLSID alone.');
     Exit;
   end;
-  if UninstallSilent and (not IsAdminInstallMode) then
+  if UninstallSilent and not (IsAdminInstallMode or IsAdmin) then
   begin
     Log('Skipping virtual camera unregistration: a per-user silent uninstall cannot elevate.');
     Exit;
@@ -429,14 +532,23 @@ begin
       'Microsoft Edge WebView2 Runtime was not found. The Browser dock needs it; install it from Microsoft. The rest of the shell starts without it.';
   if VcamNeedsRegistration then
   begin
-    if IsAdminInstallMode then
+    if not IsWindows11OrLater then
       Note := Note + #13#10#13#10 +
-        'The virtual camera will be registered for all users (the Windows Frame Server loads ferrous_vcam.dll from the install folder).'
+        'The virtual camera needs Windows 11 (it is a Media Foundation camera source); registration is not offered on this PC. The rest of the shell is unaffected.'
     else
-      Note := Note + #13#10#13#10 +
-        'The virtual camera must be registered machine-wide (the Windows Frame Server loads it), so setup will ask for administrator approval once. ' +
-        'Untick "Register the virtual camera" to skip it; you can register later from an elevated Command Prompt with: regsvr32 /s "' +
-        ExpandConstant('{app}') + '\ferrous_vcam.dll"';
+    begin
+      if VcamRegisteredElsewhere then
+        Note := Note + #13#10#13#10 +
+          'The virtual camera is currently registered to another Ferrous install (for example the classic app). Registering it here points the one machine-wide registration at this copy; if that succeeds, removing this preview removes it, so re-run the classic app''s Tools - Install Virtual Camera afterwards.';
+      if IsAdminInstallMode then
+        Note := Note + #13#10#13#10 +
+          'The virtual camera will be registered for all users (the Windows Frame Server loads ferrous_vcam.dll from the install folder).'
+      else
+        Note := Note + #13#10#13#10 +
+          'The virtual camera must be registered machine-wide (the Windows Frame Server loads it), so setup will ask for administrator approval once. ' +
+          'Untick "Register the virtual camera" to skip it; you can register later from an elevated Command Prompt with: regsvr32 /s "' +
+          ExpandConstant('{app}') + '\ferrous_vcam.dll"';
+    end;
   end;
   if Note <> '' then
     WizardForm.ReadyMemo.Text := WizardForm.ReadyMemo.Text + Note;
@@ -481,8 +593,11 @@ begin
   // The uninstaller has no wizard pages, so the data-offer page is a modal
   // form shown from InitializeUninstall. Cancel aborts the whole uninstall;
   // nothing has been removed yet.
+  // CreateCustomForm (Inno 6.6+) takes the client size in unscaled pixels and
+  // scales it itself; wrapping these in ScaleX/ScaleY double-scaled the form
+  // on a high-DPI display and pushed its right edge off a 1366-wide screen.
   Result := False;
-  Form := CreateCustomForm(ScaleX(660), ScaleY(500), True, True);
+  Form := CreateCustomForm(660, 500, True, True);
   try
     Form.Caption := 'Uninstall {#AppName}';
 
@@ -498,7 +613,7 @@ begin
     // and temp scratch (all rebuildable) as the task requires. Keep each
     // caption on one line; TNewCheckBox has no WordWrap.
     ChkLayout := AddCheckBox(Form, Y,
-      'Settings, profiles and dock layout (dock-layout.json, window state)',
+      'Settings, profiles, scenes and dock layout (Qt shell profile store)',
       False);
     Y := Y + ScaleY(30);
     ChkAccounts := AddCheckBox(Form, Y,
@@ -522,9 +637,10 @@ begin
       True);
     Y := Y + ScaleY(38);
 
-    AddText(Form, Y, ScaleY(34),
-      'Presets are settings-presets.json and filter-presets.json. Logs include native-crash.txt.');
-    Y := Y + ScaleY(42);
+    AddText(Form, Y, ScaleY(50),
+      'Settings is the Qt shell store (profiles, collections, active.json); presets are the two shared ' +
+      'preset files. Logs include the engine log and native-crash.txt.');
+    Y := Y + ScaleY(58);
 
     AddText(Form, Y, ScaleY(50),
       'Recordings and every output folder are left untouched: this uninstaller never deletes a video, ' +
@@ -629,8 +745,19 @@ begin
 
   if RemoveLayout then
   begin
-    Log('Removing Qt preview layout/settings');
+    // The Qt shell's own profile store: dock layout plus the profile manifest,
+    // active pointer and the profiles/collections JSON documents (scenes and
+    // engine settings). Nothing here is a recording; recordings live wherever
+    // Settings -> Record points and are never touched below.
+    Log('Removing Qt preview settings, profiles, scenes and layout');
     DeleteFile(QtData + '\dock-layout.json');
+    DeleteFile(QtData + '\active.json');
+    DeleteFile(QtData + '\active.json.bad');
+    DeleteFile(QtData + '\profile-state.json');
+    DeleteFile(QtData + '\profile-state.json.bad');
+    DeleteFile(QtData + '\qt-shell.lock');
+    DelTree(QtData + '\profiles', True, True, True);
+    DelTree(QtData + '\collections', True, True, True);
     RegDeleteKeyIncludingSubkeys(HKCU, QtSettingsKey);
   end;
 
@@ -664,10 +791,16 @@ begin
   if RemoveLogs then
   begin
     Log('Removing log and crash files');
+    // Classic-app locations (env_logger writes next to the settings).
     DeleteFile(Shared + '\ferrous-studio.log');
     DeleteFile(Shared + '\ferrous-studio.previous.log');
     DeleteFile(Shared + '\native-crash.txt');
     DeleteTempPattern(Shared + '\crash-*.txt');
+    // The FFI engine logger writes the Qt shell's log under %LOCALAPPDATA%
+    // (crates/ferrous-engine/src/logging.rs), not beside the classic settings:
+    // ferrous-studio.log plus ferrous-studio.1.log .. .3.log.
+    DeleteTempPattern(ExpandConstant('{localappdata}\Ferrous\logs') + '\ferrous-studio*.log');
+    RemoveDir(ExpandConstant('{localappdata}\Ferrous\logs'));
   end;
 
   if RemoveTemp then

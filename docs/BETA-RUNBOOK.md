@@ -71,6 +71,14 @@ Companion to [BETA-RELEASE.md](BETA-RELEASE.md) §3/§5, run from the repo root.
    from the **staged** folder, `kddw_qmldir=staging` (dev may say `compile-time fallback`; a clean
    machine must not). Fail: the audit names the missing file or undeclared DLL; no
    `.pdb/.lib/.exp/.ilk` may exist.
+
+   One prerequisite is implicit: the manifest ships the workspace VST3 test bundle
+   (`vst3-plugins\FerrousTestGain.vst3\...`), which `ui-qt/CMakeLists.txt` copies into the build
+   tree only when `target\debug\vst3_test_gain.dll` (or the release copy) exists. Step 1's workspace
+   sweep builds it; if step 8 fails with
+   `vst3-plugins/FerrousTestGain.vst3/... <- …` in the unresolved list, run
+   `cargo build -p vst3-test-gain` and re-run step 6 before packaging. Do not delete the manifest
+   entry to get past it.
 9. **FFmpeg pin.**
    ```powershell
    & target\qt-package\FerrousStudio-Qt\ffmpeg.exe -version | Select-Object -First 1; Get-FileHash target\qt-package\FerrousStudio-Qt\ffmpeg.exe -Algorithm SHA256; Test-Path target\qt-package\FerrousStudio-Qt\licenses\ffmpeg-LICENSE.txt
@@ -87,8 +95,75 @@ Companion to [BETA-RELEASE.md](BETA-RELEASE.md) §3/§5, run from the repo root.
     ```
     Pass: `Successful compile (… sec)` and
     `target\qt-package\FerrousStudio-Qt-1.1.6-Setup.exe` (~115 MB). Exit 2 naming a file = stale
-    payload; rerun step 8. Unsigned: SmartScreen warns,
-    “Unknown publisher”; publish the SHA-256.
+    payload; rerun step 8. Needs Inno Setup **6.6 or newer** (the uninstall data dialog and the
+    `IsAdmin` elevation checks use the 6.6 API). Unsigned: SmartScreen warns, “Unknown publisher”;
+    publish the SHA-256 (10a and step 12). No signing step exists and none is added
+    (`BETA-RELEASE.md` §4); do not add a certificate for this release.
+
+### 10a. Installer first run: clean-machine tester steps
+
+Run on a clean Windows 11 VM (or Windows Sandbox), then repeat the install/uninstall half on a
+clean Windows 10 image. This is the short form of `QT-PACKAGING.md`'s acceptance script; that file
+stays authoritative for every uninstall path. Record pass/fail per line, with the Setup's hash.
+
+1. **Hash before running anything.**
+   ```powershell
+   Get-FileHash .\FerrousStudio-Qt-<version>-Setup.exe -Algorithm SHA256
+   Get-FileHash .\FerrousStudio-Qt-<version>-win64.zip -Algorithm SHA256
+   ```
+   Compare case-insensitively with `SHA256SUMS` and the published values (step 12/13). Mismatch:
+   stop, do not run it.
+2. **SmartScreen.** The Setup is unsigned on purpose (`BETA-RELEASE.md` §4, `KNOWN-ISSUES.md`
+   KI-25), so Windows shows “Windows protected your PC” / “Unknown publisher”. Choose
+   **More info → Run anyway** only after the hash matches. Never disable SmartScreen or add a folder
+   exclusion. Files Setup writes into `{app}` do not carry the download mark, so the installed exe
+   normally starts without a warning; an exe extracted from the zip does keep it and may warn once.
+3. **Install with the defaults** (per user, no elevation). Expect exactly one UAC prompt from
+   `regsvr32.exe` if **Register the virtual camera** is left ticked **and this is Windows 11**; on
+   Windows 10 the task is not offered (the camera API does not exist there). Declining that prompt,
+   or a silent per-user install, still completes with the camera inactive (KI-29). When upgrading an
+   earlier preview, close any app that is using the camera first: the Windows Frame Server can keep
+   `ferrous_vcam.dll` open and Setup cannot replace a file in use.
+4. **The installed folder is complete.**
+   ```powershell
+   $app = "$env:LOCALAPPDATA\Programs\Ferrous Studio Qt Preview"
+   (Get-ChildItem $app -Filter 'ferrous*_ffi.dll').Count   # 15
+   Test-Path "$app\ferrous_vcam.dll", "$app\ferrous-obs-host.exe", "$app\ffmpeg.exe",
+             "$app\WebView2Loader.dll", "$app\kddockwidgets-qt62.dll",
+             "$app\platforms\qwindows.dll", "$app\com\kdab\dockwidgets\qmldir",
+             "$app\licenses\ffmpeg-LICENSE.txt", "$app\THIRD-PARTY-NOTICES.md"
+   ```
+   All True. `ffmpeg.exe -version` names `N-129398-gbfce5ca571` and its SHA-256 matches step 9.
+5. **Start menu and Add/Remove.** `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Ferrous Studio
+   Qt Preview` holds the app, **Third-Party Notices** (opens in Notepad) and the uninstaller; a
+   desktop icon exists only if the task was left ticked. Add/Remove Programs lists
+   `Ferrous Studio Qt Preview … (Preview Build)`.
+6. **Launch from the shortcut** (not from `target\qt-package`). First run offers the classic-profile
+   import; **Skip** must be remembered. `View → Pre-flight checks` shows the bundled `ffmpeg.exe`
+   path and version; `View → Save diagnostics…` writes one zip. A missing or quarantined
+   `ffmpeg.exe` leaves Record/Stream refused with that message (KI-15): check the file's hash before
+   calling it a packaging bug. Move a dock, close the shell, then check
+   `%APPDATA%\Ferrous\Ferrous Studio Qt Shell` holds `dock-layout.json`, `profile-state.json`,
+   `active.json`, `profiles\`, `collections\`, and that `%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log`
+   exists.
+7. **Virtual camera (Windows 11 only).** Approve the install prompt, start **VIRTUAL CAMERA** in
+   Controls, then open the Windows Camera app and pick `Ferrous Studio Virtual Camera`. Registration:
+   ```powershell
+   Get-ItemProperty 'HKLM:\Software\Classes\CLSID\{93AC3189-7309-4939-A983-6883CEE48652}\InprocServer32'
+   ```
+   `(default)` is `<install folder>\ferrous_vcam.dll`, `ThreadingModel` is `Both`. Absent or pointing
+   elsewhere: the install log says why (approval declined / not elevated / not Windows 11).
+8. **Running guard.** With the shell open, run the Setup again and then `unins000.exe`: both must
+   refuse with “Ferrous Studio is running…”. Close the shell and confirm the uninstaller proceeds.
+   This exercises the `tasklist` guard; it previously had a quoting bug that made it never match.
+9. **Uninstall, keep everything** (untick all six boxes): layout, `profiles\`, `collections\`,
+   presets and the classic app's `%APPDATA%\Ferrous Studio\settings.json` survive; a sentinel file in
+   `D:\ferrous-uninstall-test\recordings` survives. Then reinstall and run
+   `unins000.exe /VERYSILENT /CLEAN=1`: those user paths go, `%LOCALAPPDATA%\Ferrous\logs` goes,
+   recordings still survive. The full path table and steps 4–9 of the acceptance script are in
+   `QT-PACKAGING.md`.
+10. **On failure**, rerun Setup with `/LOG="%TEMP%\ferrous-qt-install.log"` and attach the log; it
+    records the regsvr32 result and every skipped registration reason.
 
 ## 5. Soak
 
@@ -109,7 +184,10 @@ Companion to [BETA-RELEASE.md](BETA-RELEASE.md) §3/§5, run from the repo root.
     ```powershell
     Get-ChildItem target\qt-package -File | Where-Object { $_.Extension -in '.zip','.exe' } | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } | Set-Content target\qt-package\SHA256SUMS; Get-FileHash target\qt-package\FerrousStudio-Qt\ferrous_qt.exe -Algorithm SHA256
     ```
-    Pass: two lowercase-hex lines (zip, Setup) plus the exe hash.
+    Pass: two lowercase-hex lines (zip, Setup) plus the exe hash. `SHA256SUMS` is what testers
+    compare (10a step 1); publish it next to the download with the exact file names. Nothing here
+    signs: the Setup, the exe and `ffmpeg.exe` all ship unsigned, and the hash is the substitute
+    (`BETA-RELEASE.md` §4.1).
 13. **Hand over:** zip, Setup, `SHA256SUMS`, exe and `ffmpeg.exe` hashes,
     `target\qt-package\verify\` (`launch-summary.txt`, `launch-stderr.log`), `ui-qt\build\verify\`
     (`gate-*.log`, `size-*.png`), soak report + recording.
@@ -124,10 +202,15 @@ Companion to [BETA-RELEASE.md](BETA-RELEASE.md) §3/§5, run from the repo root.
     Setup; portable users replace the folder, never merge. Refused layout: rename
     `%APPDATA%\Ferrous\Ferrous Studio Qt Shell\dock-layout.json`, press **Reset**. **Never re-tag or
     reuse the same version** for rebuilt bytes — bump and rerun.
+15. **Virtual camera after an uninstall.** The camera has one machine-wide CLSID, so the preview's
+    registration replaces a classic-app one while it is installed, and uninstalling the preview
+    removes it rather than restoring the classic path. After removing the preview on a machine that
+    also runs the classic app, open the classic app's **Tools → Install Virtual Camera** once (or run
+    `regsvr32 /s "<classic install>\ferrous_vcam.dll"` elevated). Windows 11 only; see KI-29.
 
 ## 8. Owner-only
 
-15. **Publish:** no Qt publish path exists (host, folder, uploader, hashes: owner).
+16. **Publish:** no Qt publish path exists (host, folder, uploader, hashes: owner).
     **Sign:** blocked, no certificate; ships unsigned. **Tag:** a `v*` tag publishes the egui build.
     **Hardware day:** validation blocks 1–8, clean-VM install/uninstall, coexistence. Record in
     BETA-RELEASE §5.2.

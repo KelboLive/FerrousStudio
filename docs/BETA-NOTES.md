@@ -11,21 +11,42 @@ profile and collection; the dock layout, TikTok/VST3/browser state and presets p
 ## 2. Install and first run
 
 Install with **`FerrousStudio-Qt-<version>-Setup.exe`**: per user, no elevation, into
-`%LOCALAPPDATA%\Programs\Ferrous Studio Qt Preview`, with a Start menu folder. Or extract
-**`FerrousStudio-Qt-<version>-win64.zip`** and run `ferrous_qt.exe`; it registers nothing, so for the
-camera run `regsvr32 /s "<folder>\ferrous_vcam.dll"`, elevated.
+`%LOCALAPPDATA%\Programs\Ferrous Studio Qt Preview`, with a Start menu folder (the app, **Third-Party
+Notices**, and the uninstaller) and an optional desktop icon. `/ALLUSERS` installs for everyone under
+`Program Files`. Or extract **`FerrousStudio-Qt-<version>-win64.zip`** and run `ferrous_qt.exe`; the
+zip installs nothing and registers nothing, so on Windows 11 the virtual camera needs
+`regsvr32 /s "<folder>\ferrous_vcam.dll"` once, elevated.
 
-**The build is unsigned, on purpose.** SmartScreen will warn and the file will read "Unknown
-publisher": compare the SHA-256 with the published hash, then choose **More info → Run anyway**, and
-never disable SmartScreen or add an exclusion — the published hash stands in for a signature. The
-installer's virtual-camera task needs an administrator prompt; decline it and the camera card
-reports `failed`.
+**The build is unsigned, on purpose.** SmartScreen will warn on the Setup you downloaded (and on a
+`ferrous_qt.exe` extracted from the zip) and the file will read "Unknown publisher": compare its
+SHA-256 with the hash published next to the download (`Get-FileHash <file> -Algorithm SHA256`), then
+choose **More info → Run anyway**. Never disable SmartScreen or add an exclusion, and if the hash does
+not match, do not run the file. The copy Setup writes into the install folder does not carry the
+download mark, so the installed app normally starts without a warning.
+
+A clean Windows 10/11 machine may be missing two runtimes. When the **Visual C++ 2015-2022 x64
+runtime** is missing, an all-users install offers it as a task; a per-user install cannot elevate, so
+it keeps `redist\vc_redist.x64.exe` beside the app and says so on the Ready page - run that once as
+administrator if the shell does not start. The **WebView2 runtime** is needed only by the Browser
+dock, and the Ready page names it when it is absent. The **virtual camera** task needs one
+administrator approval because Windows loads the camera source from a machine-wide registration;
+decline it, or install silently per user, and the rest of the install completes but the VIRTUAL CAMERA
+card reports `failed`. The camera API exists only on Windows 11, so the task is not offered on Windows
+10. Only one Ferrous install can own that registration at a time: approving the prompt takes it over
+from the classic app, and uninstalling the preview removes it - re-run the classic app's **Tools -
+Install Virtual Camera** once afterwards if you use it there.
 
 First run offers to import settings and the scene collection from the classic app; nothing changes
 until **Import**, and **Skip** is remembered. State lives in
-`%APPDATA%\Ferrous\Ferrous Studio Qt Shell\` (shell settings, dock layout, TikTok sign-in, VST3 state)
-and presets in `%APPDATA%\Ferrous Studio\`. Engine settings and scenes are not written there, so save
-a Settings preset if one matters.
+`%APPDATA%\Ferrous\Ferrous Studio Qt Shell\`: the dock layout, the profile store (settings and scenes
+in `profiles\` and `collections\` with `active.json`), TikTok sign-in, VST3 state and the browser
+profile; presets are shared with the classic app in `%APPDATA%\Ferrous Studio\`, and the engine log is
+`%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log` with `.1`-`.3` rotations.
+
+Uninstalling asks what user data to remove: settings/profiles/scenes/layout, sign-in state, presets
+(shared with the classic app), caches, logs and temp scratch. Settings, sign-in and presets are kept
+unless you tick them. **Recordings, screenshots, sounds and every output folder are never removed** -
+the uninstaller has no path under your Videos folder and no path to a recording you set in Settings.
 
 ## 3. What works
 
@@ -73,6 +94,11 @@ a Settings preset if one matters.
 - Global hotkeys cannot see key-up, so a Soundboard Hold pad fires once; pads play no audio.
 - `ffmpeg.exe` ships (pinned GPL build, no `ffprobe`). If it is missing or quarantined, Record and
   Stream are refused before starting; see View → Pre-flight checks.
+- The virtual camera needs Windows 11 (it is a Media Foundation camera source registered machine-wide),
+  so on Windows 10 the VIRTUAL CAMERA card reports `failed` and setup offers no registration.
+  DirectShow-only apps never see it, at any bitness, and only one Ferrous install owns the
+  registration at a time (uninstall the preview, then re-run the classic app's Tools - Install
+  Virtual Camera).
 
 ## 5. How to report a bug
 

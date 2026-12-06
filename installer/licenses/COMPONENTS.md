@@ -15,6 +15,7 @@ fails the package when a component is present without its licence file.
 | FFmpeg | `ffmpeg.exe` (pinned win64-gpl build) | GPL-3.0-only | `licenses/ffmpeg-LICENSE.txt` |
 | FFmpeg corresponding source | source offer | GPLv3 §6 | `licenses/FFmpeg-SOURCE.txt` |
 | Microsoft WebView2 SDK | `WebView2Loader.dll` | BSD-3-Clause (Microsoft SDK terms) | `licenses/WebView2-LICENSE.txt`, `licenses/WebView2-NOTICE.txt` |
+| Microsoft Visual C++ 2015-2022 x64 Redistributable | `redist/vc_redist.x64.exe` (per-user and silent installs only; an all-users install runs it from `{tmp}` and deletes it) | Microsoft Visual C++ Redistributable terms (redistributable package) | none shipped as a text; the package carries Microsoft's own terms and is installed or offered unchanged |
 | vst3-test-gain (workspace test effect) | `vst3-plugins/FerrousTestGain.vst3` | MIT OR Apache-2.0 | `licenses/MIT.txt`, `licenses/Apache-2.0.txt` |
 
 ## Notes
@@ -32,5 +33,9 @@ fails the package when a component is present without its licence file.
 - The OBS plugin host (`ferrous-obs-host.exe`) bundles no OBS binaries. It loads
   a locally installed OBS Studio's `libobs` at runtime; OBS and its plugins
   remain under their own licences, which the user accepts by installing OBS.
+- The VC++ redistributable is Microsoft's own package, staged by `windeployqt`
+  and never modified. Setup runs it (all users) or leaves it in `redist/` for
+  the operator (per user, silent). It is not a library the application links
+  against at build time.
 - The general project notice is `THIRD-PARTY-NOTICES.md`. This index is
   authoritative for the packaged files.
