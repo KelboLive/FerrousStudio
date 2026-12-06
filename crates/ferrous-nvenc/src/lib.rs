@@ -287,7 +287,8 @@ impl Config {
             .min(31u32.saturating_sub(self.effective_bframes()))
     }
 
-    /// Number of NV12 textures NVENC needs for this configuration: B-frames + look-ahead + 2.
+    /// Number of NV12 textures an output's ring holds: B-frames + look-ahead + 2, floored at
+    /// [`MIN_INPUT_POOL`] (3).
     ///
     /// The two constants are not slack: one texture is the picture being submitted (mapped for
     /// `nvEncEncodePicture`) and one is the oldest picture whose bitstream is still being collected
@@ -462,9 +463,25 @@ impl fmt::Display for LatencySettings {
     }
 }
 
+/// The smallest NV12 input ring this module opens (F2).
+///
+/// Depth 2 has no recovery path for a single publication no session acquires: one slot is pinned by
+/// the session's last picture (its cursor stays there for repeats) and the other by the orphan
+/// (`value` ahead of the cursor is never claimable), leaving the converter nothing to write into.
+/// The cost is one extra 1080p NV12 texture (~3.1 MB). This is defence in depth: the root fix is
+/// that a frame no live session accepted is discarded before conversion, never published (see
+/// [`crate::fabric::Conversions::discard`]).
+pub(crate) const MIN_INPUT_POOL: usize = 3;
+
 /// The input pool formula, separable from [`Config`] so it can be tested without an environment.
 pub(crate) const fn input_pool_size_for(lookahead: u32, bframes: u32) -> usize {
-    bframes as usize + lookahead as usize + 2
+    let pool = bframes as usize + lookahead as usize + 2;
+    // The Balanced/live profiles (`live_defaults`, AV1) would otherwise be 2; see MIN_INPUT_POOL.
+    if pool < MIN_INPUT_POOL {
+        MIN_INPUT_POOL
+    } else {
+        pool
+    }
 }
 
 /// Counters the engine shows and logs.
@@ -721,8 +738,10 @@ mod tests {
     }
 
     #[test]
-    fn pool_is_bframes_plus_lookahead_plus_two() {
-        assert_eq!(input_pool_size_for(0, 0), 2);
+    fn pool_is_bframes_plus_lookahead_plus_two_floored_at_three() {
+        // F2: the bare formula's 2 is floored to 3 (a two-slot ring cannot recover from one
+        // orphaned publication; see `MIN_INPUT_POOL`).
+        assert_eq!(input_pool_size_for(0, 0), 3);
         assert_eq!(input_pool_size_for(0, 3), 5);
         assert_eq!(input_pool_size_for(8, 3), 13);
         // The old formula, kept here as the thing the change removes.
@@ -840,7 +859,8 @@ mod tests {
         // AV1 ignores B-frames, so the pool is only look-ahead + 2.
         let av1 = config(Codec::Av1, false, 3);
         assert_eq!(pool_for(&av1.clone().recording_defaults()), 10);
-        assert_eq!(pool_for(&av1.live_defaults()), 2);
+        // Live AV1 is 0 look-ahead + 2 = 2, floored to 3 by F2.
+        assert_eq!(pool_for(&av1.live_defaults()), 3);
     }
 
     #[test]

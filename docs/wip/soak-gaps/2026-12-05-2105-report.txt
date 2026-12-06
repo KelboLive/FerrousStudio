@@ -1,0 +1,40 @@
+Ferrous A/V soak
+started:   2026-12-05T21:05:08.5951281-05:00
+shell:     qt
+exe:       D:\Kelbo AI Dashboard Projects\FerrousStudio\target\qt-package\FerrousStudio-Qt\ferrous_qt.exe | 11,621,888 bytes |  | SHA-256 646E4DB718F84BC902CCB0B175CB44512DFD31597C6A016B30907BCCAF8E9597
+ffprobe:   C:\Users\Administrator\AppData\Local\Microsoft\WinGet\Links\ffprobe.exe
+config:    C:\Users\Administrator\AppData\Local\Temp\ferrous-soak-config-20261205-210508 (isolated preset store + engine log; no profile is read)
+scene:     engine default (Scene / Display Capture, desktop + mic audio)
+encoding:  engine default (libx264 quality 20), 1280x720@30, MKV
+record dir: C:\Users\Administrator\Videos
+expected:  30 min (engine defaults)
+output:    C:\Users\Administrator\AppData\Local\Temp\ferrous-soak-20261205-210508.mkv
+hotkey:    Ctrl+Alt+Shift+F12
+
+recording: C:\Users\Administrator\Videos\2026-12-05 21-05-17.mkv
+
+--- ffprobe ---
+file:                 C:\Users\Administrator\AppData\Local\Temp\ferrous-soak-20261205-210508.mkv
+size:                 488,307,507 bytes (465.69 MiB)
+container duration:   1800.283 s
+video duration:       1800.283 s
+video fps:            60.000
+video frames:         100390
+expected frames:      108017
+missing frames:       7627 (7.061% of expected)
+PTS gaps > 1.5 frame: 793
+largest PTS gap:      0.317 s
+video start / end:    0.000 s / 1800.283 s
+audio duration:       1676.601 s
+audio start / end:    0.000 s / 1676.565 s
+A/V duration delta:   123.682 s
+A/V start offset:     0.000 s
+measured wall clock:  1800.073 s
+
+RESULT: FAIL
+reason: A/V duration delta 123.682 s exceeds 0.500 s
+reason: missing frames 7.061% exceeds the 0.100% budget
+
+elapsed: 1817.8 s
+recording: C:\Users\Administrator\AppData\Local\Temp\ferrous-soak-20261205-210508.mkv
+config:    C:\Users\Administrator\AppData\Local\Temp\ferrous-soak-config-20261205-210508

@@ -771,6 +771,17 @@ fn mix_loop(
     }
     let period = Duration::from_millis(10);
     let mut next = Instant::now() + period;
+    // A stall (a GPU-bound game can starve this thread) must not shorten the recording. The
+    // video clock keeps wall time by advancing `frame_no` by the missed frames
+    // (ferrous-engine `lib.rs`, "Advance the video clock too"); the audio timeline is just the
+    // number of 10 ms chunks, so the equivalent is to *emit* the missed periods as silence.
+    // The previous code deleted them (`next = now + period`), which made the track short by the
+    // stall and desynchronised it from the video with no warning.
+    let silence: Chunk = Arc::new(vec![0.0; CHUNK_FRAMES * CHANNELS]);
+    let mut resync_ticks: u64 = 0;
+    let mut resync_over_cap: u64 = 0;
+    let mut dropped_full: u64 = 0;
+    let mut last_report = Instant::now();
     // This thread lives for the whole session, so the per-tick mix buffers are reused instead of
     // allocated fresh every 10 ms (that was up to 6 track buffers plus the monitor buffer, 7
     // mallocs + memsets 100 times a second). `Arc::make_mut` hands back the same `Vec` when no
@@ -783,9 +794,31 @@ fn mix_loop(
             thread::sleep(next - now);
         }
         next += period;
-        // If we fell far behind (system sleep), resync instead of bursting.
-        if Instant::now() > next + period * 10 {
-            next = Instant::now() + period;
+        // If we fell far behind (a stalled thread or system sleep), resync instead of bursting,
+        // but keep the wall clock: the periods the old reset discarded are sent as silence, one
+        // chunk per 10 ms. A long sleep cannot be replayed into the 2 s subscriber queue, so pad
+        // at most that much and log the remainder (a resume is a real discontinuity anyway).
+        let after = Instant::now();
+        if after > next + period * 10 {
+            let lost = after + period - next;
+            let ticks = (lost.as_secs_f64() / period.as_secs_f64()).round() as u64;
+            let padded = ticks.min(200);
+            if padded > 0 {
+                let mut guard = subs.lock();
+                for _ in 0..padded {
+                    guard.retain(|sub| match sub.tx.try_send(silence.clone()) {
+                        Ok(()) => true,
+                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            dropped_full += 1;
+                            true
+                        }
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+                    });
+                }
+            }
+            resync_ticks += padded;
+            resync_over_cap += ticks - padded;
+            next = after + period;
         }
 
         // Drop source channels whose source is gone.
@@ -821,6 +854,23 @@ fn mix_loop(
                     *m = None;
                 }
             }
+        }
+
+        // Surface audio-timeline damage in the engine log: padded silence keeps the clock, a
+        // full subscriber queue loses audio. Rate-limited to one line per 10 s when it happens.
+        if last_report.elapsed() >= Duration::from_secs(10)
+            && (resync_ticks > 0 || resync_over_cap > 0 || dropped_full > 0)
+        {
+            log::warn!(
+                "audio mixer: {} tick(s) padded as silence, {} tick(s) beyond the 2 s catch-up cap, {} chunk(s) dropped on a full queue",
+                resync_ticks,
+                resync_over_cap,
+                dropped_full
+            );
+            resync_ticks = 0;
+            resync_over_cap = 0;
+            dropped_full = 0;
+            last_report = Instant::now();
         }
     }
 }

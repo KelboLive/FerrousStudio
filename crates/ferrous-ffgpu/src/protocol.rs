@@ -99,7 +99,10 @@ mod tests {
             epoch: 7,
         };
         let line = serde_json::to_string(&cmd).unwrap();
-        assert_eq!(line, r#"{"cmd":"open","path":"C:\\clips\\4k60.mp4","looping":true,"fps":60,"epoch":7}"#);
+        assert_eq!(
+            line,
+            r#"{"cmd":"open","path":"C:\\clips\\4k60.mp4","looping":true,"fps":60,"epoch":7}"#
+        );
         let back: Command_ = serde_json::from_str(&line).unwrap();
         assert_eq!(back, cmd);
     }

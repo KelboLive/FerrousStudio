@@ -1496,7 +1496,7 @@ impl GpuCompositor {
                     for s in &g.sessions {
                         let st = &s.stats;
                         log::info!(
-                            "GPU encoder session {:#x} ({} consumer(s)): {}x{} -> {}x{}: {} frames encoded, {} repeated, {} held, {} skipped, {} KB out ({} NV12 inputs, {} conversions so far)",
+                            "GPU encoder session {:#x} ({} consumer(s)): {}x{} -> {}x{}: {} frames encoded, {} repeated, {} held, {} skipped, {} KB out ({} NV12 inputs, {} conversions so far, {} refused by a full session queue)",
                             s.session.config_hash().raw(),
                             s.session.consumer_count(),
                             g.conversion.input.0,
@@ -1509,7 +1509,8 @@ impl GpuCompositor {
                             st.skipped.load(Relaxed),
                             st.bytes.load(Relaxed) / 1024,
                             s.nv12_pool,
-                            g.ring.conversions()
+                            g.ring.conversions(),
+                            g.ring.feed_refused()
                         );
                     }
                 }
@@ -1549,13 +1550,14 @@ impl GpuCompositor {
             let live = !g.sessions.is_empty();
             if !live {
                 log::info!(
-                    "GPU encoder conversion group ({}x{} -> {}x{}) closed after {} conversion(s), {} dropped",
+                    "GPU encoder conversion group ({}x{} -> {}x{}) closed after {} conversion(s), {} dropped, {} refused",
                     g.conversion.input.0,
                     g.conversion.input.1,
                     g.conversion.output.0,
                     g.conversion.output.1,
                     g.ring.conversions(),
-                    g.ring.dropped()
+                    g.ring.dropped(),
+                    g.ring.feed_refused()
                 );
             }
             live
@@ -5073,14 +5075,30 @@ impl GpuCompositor {
         #[cfg(windows)]
         for (k, p, pts) in fed {
             if let Some(g) = self.encoders.get(k) {
-                // One conversion for the group, then the same frame value to every session. A
-                // session that is behind skips it (its cursor jumps with the next frame), and the
-                // ring keeps the slot until each session has moved past it.
-                g.ring.convert(p, pts);
+                // F1: deliver the frame **before** converting it. A session that refuses it (its
+                // 8-deep job queue is full) will never acquire that value, and a value no live
+                // session acquires must not be published: it sits *ahead* of every cursor, so
+                // `claim` (which needs `value < min_cursor`) could never reuse its NV12 slot and
+                // the ring would stop converting for the life of the group. Discarding instead
+                // resolves the value without a picture and releases the BGRA slot; `tick` then
+                // repeats the last picture, so the timeline stays one frame per tick.
+                let mut live = 0usize;
+                let mut accepted = 0usize;
                 for s in &g.sessions {
                     if s.session.is_alive() && s.session.consumer_count() > 0 {
-                        s.session.feed(p.value, pts);
+                        live += 1;
+                        if s.session.feed(p.value, pts) {
+                            accepted += 1;
+                        }
                     }
+                }
+                if live > 0 && accepted == live {
+                    // One conversion for the group; every session already has the same value
+                    // queued and encodes it from the shared NV12 slot.
+                    g.ring.convert(p, pts);
+                } else {
+                    // No session took it (all refused, or none is live): never publish it.
+                    g.ring.discard(p);
                 }
             }
         }
@@ -8942,8 +8960,9 @@ mod tests {
         assert!(!b.shared, "a different encoding identity is a new session");
         assert_eq!(g.encoder_count(), 1, "one conversion group");
         assert_eq!(g.encoders[0].sessions.len(), 2, "two sessions");
-        // The stream's pool is 2 NV12 inputs; the record's look-ahead profile grows the shared ring
-        // to its own pool (8 look-ahead + 2), and both sessions then read those slots.
+        // The stream's pool is 3 NV12 inputs (the formula's 2 is floored; F2), and the record's
+        // look-ahead profile grows the shared ring to its own pool (8 look-ahead + 2), and both
+        // sessions then read those slots.
         assert!(
             g.encoders[0].ring.depth() >= record_pool,
             "the ring grew to the deepest session pool ({} slots)",

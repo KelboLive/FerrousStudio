@@ -107,9 +107,7 @@ impl Report {
     /// software — the caller (PLAN.md step 2) must then report "no hardware MFT, falling back"
     /// rather than silently picking NVENC's own adapter.
     pub fn preferred_adapter(&self) -> Option<&Adapter> {
-        self.adapters
-            .iter()
-            .find(|a| !a.software && !a.is_nvidia())
+        self.adapters.iter().find(|a| !a.software && !a.is_nvidia())
     }
 }
 
@@ -134,12 +132,14 @@ pub fn probe() -> Result<Report> {
 /// <https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-createdxgifactory1>.
 #[cfg(windows)]
 pub fn list_adapters() -> Result<Vec<Adapter>> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    };
 
     // SAFETY: CreateDXGIFactory1 has no preconditions beyond COM being initialised, which the
     // `windows` crate's apartment-free call wrapper handles for a plain factory creation.
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
-        .map_err(|e| Error::windows("CreateDXGIFactory1", e))?;
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.map_err(|e| Error::windows("CreateDXGIFactory1", e))?;
 
     let mut out = Vec::new();
     for i in 0.. {
@@ -172,7 +172,9 @@ pub fn list_adapters() -> Result<Vec<Adapter>> {
 
 #[cfg(not(windows))]
 pub fn list_adapters() -> Result<Vec<Adapter>> {
-    Err(Error::Unsupported("DXGI adapter enumeration needs Windows".into()))
+    Err(Error::Unsupported(
+        "DXGI adapter enumeration needs Windows".into(),
+    ))
 }
 
 /// Lists hardware video-encoder MFTs for `codec` via `MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
@@ -186,10 +188,10 @@ pub fn list_adapters() -> Result<Vec<Adapter>> {
 #[cfg(windows)]
 pub fn list_hardware_encoders(codec: Codec) -> Result<Vec<EncoderMft>> {
     use windows::Win32::Media::MediaFoundation::{
-        IMFActivate, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264,
-        MFVideoFormat_HEVC, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_REGISTER_TYPE_INFO,
-        MF_SA_D3D11_AWARE, MFSTARTUP_FULL,
+        IMFActivate, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
+        MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC, MFSTARTUP_FULL,
+        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_REGISTER_TYPE_INFO, MF_SA_D3D11_AWARE,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -204,8 +206,13 @@ pub fn list_hardware_encoders(codec: Codec) -> Result<Vec<EncoderMft>> {
 
     // SAFETY: MFStartup/MFShutdown bracket every MF call in this process; ref-counted by MF itself,
     // safe to call repeatedly. MFSTARTUP_FULL loads the full MF platform (needed for MFTEnumEx).
-    unsafe { MFStartup(windows::Win32::Media::MediaFoundation::MF_VERSION, MFSTARTUP_FULL) }
-        .map_err(|e| Error::windows("MFStartup", e))?;
+    unsafe {
+        MFStartup(
+            windows::Win32::Media::MediaFoundation::MF_VERSION,
+            MFSTARTUP_FULL,
+        )
+    }
+    .map_err(|e| Error::windows("MFStartup", e))?;
 
     let result: Result<Vec<EncoderMft>> = (|| {
         let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
@@ -252,7 +259,9 @@ pub fn list_hardware_encoders(codec: Codec) -> Result<Vec<EncoderMft>> {
                     _ => "(unnamed)".to_string(),
                 };
                 let clsid = unsafe {
-                    activate.GetGUID(&windows::Win32::Media::MediaFoundation::MFT_TRANSFORM_CLSID_Attribute)
+                    activate.GetGUID(
+                        &windows::Win32::Media::MediaFoundation::MFT_TRANSFORM_CLSID_Attribute,
+                    )
                 }
                 .unwrap_or_default();
                 let d3d11_aware =

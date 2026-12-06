@@ -13,8 +13,13 @@
 //!
 //! Two shared fences keep the devices in step without the CPU waiting on the render thread: "ready"
 //! (D3D12 signals once a copy has landed, D3D11's conversion thread waits for it) and "free"
-//! (D3D11 signals once the video processor has read a slot; the render thread only reuses a slot
-//! that is free). A third, "resolved", tells the sessions which frame the ring holds.
+//! (D3D11 signals once the canvas slot may be reused: the video processor has read it, or the frame
+//! was discarded). A third, "resolved", tells the sessions which frame the ring holds.
+//!
+//! A frame is delivered to every live session **before** the group converts it. If any live
+//! session's bounded job queue refuses it, the frame is discarded: the value is resolved without a
+//! picture and its BGRA slot is released. Publishing a value no session acquires would strand an
+//! NV12 slot that is ahead of every cursor, and no later conversion could ever claim it.
 //!
 //! The encoder runs on its own thread and hands each compressed frame to a sink, which in Ferrous is
 //! an FFmpeg process that only muxes (`-c:v copy`). This is the path OBS takes: the picture never
@@ -84,8 +89,8 @@
 //! - `Worker::encode` / `Worker::collect_one` — pass `completionEvent`, keep the map until the
 //!   event, then unmap (steps 2–3).
 //! - `Worker::flush` / `Worker::drop` — wait for in-flight events, unregister (step 5).
-//! - `GpuEncoder::begin` / `feed` — no change: they only hand out BGRA slots/values. Keeping them
-//!   non-blocking is what keeps the render thread clean.
+//! - `GpuEncoder::begin` / `feed` — no change for async: they only hand out BGRA slots/values.
+//!   Keeping them non-blocking is what keeps the render thread clean.
 //! - `ferrous-render`: no change for async; the group boundary is the same.
 
 use std::ffi::c_void;
@@ -368,19 +373,34 @@ impl GpuEncoder {
         pending
     }
 
-    /// The copy for `p` has been submitted (with the ready fence signalled after it): queue the
-    /// group's one conversion and tell this session to encode the converted frame.
-    pub fn submitted(&mut self, p: Pending, pts: u64) {
-        self.ring.convert(p, pts);
-        self.send(Job::Frame {
+    /// The copy for `p` has been submitted (with the ready fence signalled after it): tell this
+    /// session to encode the converted frame, and only queue the group's conversion once it has
+    /// accepted the job.
+    ///
+    /// Returns whether the frame was accepted. A refused frame (the job queue was full, or the
+    /// encoder is stopping) is **not** converted: publishing a value no session will acquire pins
+    /// its NV12 slot for the life of the ring (see [`Conversions::discard`]).
+    pub fn submitted(&mut self, p: Pending, pts: u64) -> bool {
+        let accepted = self.send(Job::Frame {
             value: p.value,
             pts,
         });
+        if accepted {
+            self.ring.convert(p, pts);
+        } else {
+            self.ring.discard(p);
+        }
+        accepted
     }
 
-    /// Feed a frame another session of the group already queued the conversion for.
-    pub fn feed(&mut self, value: u64, pts: u64) {
-        self.send(Job::Frame { value, pts });
+    /// Feed a frame the group's conversion was queued for (the render thread gives every session
+    /// the same value, then converts once if all of them accepted it).
+    ///
+    /// Returns whether this session accepted it. The render thread converts only when every live
+    /// session of the group returned `true`; otherwise it discards the frame (see
+    /// [`Conversions::discard`]).
+    pub fn feed(&mut self, value: u64, pts: u64) -> bool {
+        self.send(Job::Frame { value, pts })
     }
 
     /// Called once per output frame after the program picture was produced: if no new frame was
@@ -391,11 +411,13 @@ impl GpuEncoder {
     /// picture and the GPU does nothing.
     pub fn tick(&mut self, pts: u64) {
         if self.sent_pts.is_some_and(|s| s < pts) {
-            if self.hold_static {
-                self.send(Job::Idle { pts });
+            // A refused repeat is not lost: `sent_pts` stays put, so the next tick retries with a
+            // later `pts` and the worker's catch-up fills the gap (one packet per tick either way).
+            let _ = if self.hold_static {
+                self.send(Job::Idle { pts })
             } else {
-                self.send(Job::Repeat { pts });
-            }
+                self.send(Job::Repeat { pts })
+            };
         }
     }
 
@@ -429,18 +451,25 @@ impl GpuEncoder {
         self.hold_static
     }
 
-    fn send(&mut self, job: Job) {
+    /// Queues `job` without blocking. Returns whether the encoder thread took it: `false` when the
+    /// bounded queue is full or the encoder has stopped.
+    fn send(&mut self, job: Job) -> bool {
         let pts = match &job {
             Job::Frame { pts, .. } | Job::Repeat { pts } | Job::Idle { pts } => *pts,
         };
-        let Some(tx) = &self.tx else { return };
+        let Some(tx) = &self.tx else { return false };
         match tx.try_send(job) {
-            Ok(()) => self.sent_pts = Some(pts),
+            Ok(()) => {
+                self.sent_pts = Some(pts);
+                true
+            }
             // Shouldn't happen (slots gate the frames), but a full queue must not block rendering.
+            // The caller learns about it so a refused *frame* is never converted (F1).
             Err(TrySendError::Full(_)) => {
                 self.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                false
             }
-            Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 }

@@ -207,13 +207,20 @@ impl SessionGroup {
     }
 
     /// The render-thread half of [`GpuEncoder::submitted`], for the whole group.
-    pub fn submitted(&self, pending: Pending, pts: u64) {
-        self.control.with(|e| e.submitted(pending, pts));
+    ///
+    /// Returns whether the session accepted the frame. The render thread converts only when every
+    /// live session of the group accepted it, and discards it otherwise.
+    pub fn submitted(&self, pending: Pending, pts: u64) -> bool {
+        self.control
+            .with(|e| e.submitted(pending, pts))
+            .unwrap_or(false)
     }
 
-    /// Feed a frame whose conversion another session of this ring already queued.
-    pub fn feed(&self, value: u64, pts: u64) {
-        self.control.with(|e| e.feed(value, pts));
+    /// Feed a frame the group's conversion was queued for.
+    ///
+    /// Returns whether this session accepted it (`false` on a full queue or a stopped encoder).
+    pub fn feed(&self, value: u64, pts: u64) -> bool {
+        self.control.with(|e| e.feed(value, pts)).unwrap_or(false)
     }
 
     /// Repeats/holds the last picture and closes an idle group whose grace has expired.

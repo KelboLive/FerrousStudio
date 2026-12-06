@@ -53,7 +53,11 @@ const CONTAINERS: &[(&str, ContainerSupport, &str)] = &[
     ("wmv", ContainerSupport::MfCapable, "named by mfmedia.rs"),
     ("asf", ContainerSupport::MfCapable, "named by mfmedia.rs"),
     ("avi", ContainerSupport::MfCapable, "named by mfmedia.rs"),
-    ("ts", ContainerSupport::MfCapable, "MPEG-TS, named by mfmedia.rs"),
+    (
+        "ts",
+        ContainerSupport::MfCapable,
+        "MPEG-TS, named by mfmedia.rs",
+    ),
     (
         "mkv",
         ContainerSupport::FfmpegOnly,

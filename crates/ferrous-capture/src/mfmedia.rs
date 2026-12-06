@@ -1368,7 +1368,8 @@ mod ffmpeg_gpu_gap_probe {
     fn probe_real_media_reports_which_path_is_chosen() {
         let dir = std::env::var("FERROUS_TEST_MEDIA_DIR")
             .expect("set FERROUS_TEST_MEDIA_DIR to a folder of sample media files");
-        let entries = std::fs::read_dir(&dir).expect("FERROUS_TEST_MEDIA_DIR must be a real folder");
+        let entries =
+            std::fs::read_dir(&dir).expect("FERROUS_TEST_MEDIA_DIR must be a real folder");
 
         println!("{:<40} {:<6} {:<5} path_chosen", "file", "ext", "opens");
         let mut any = false;
@@ -1391,7 +1392,11 @@ mod ffmpeg_gpu_gap_probe {
                 Ok(_) => ("yes", String::new()),
                 Err(e) => ("no", format!("{e:#}")),
             };
-            let chosen = if opens == "yes" { "mfmedia (GPU)" } else { "ffsource (CPU)" };
+            let chosen = if opens == "yes" {
+                "mfmedia (GPU)"
+            } else {
+                "ffsource (CPU)"
+            };
             println!(
                 "{:<40} {:<6} {:<5} {chosen}  {detail}",
                 path.file_name().unwrap().to_string_lossy(),

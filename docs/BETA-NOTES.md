@@ -66,6 +66,11 @@ the uninstaller has no path under your Videos folder and no path to a recording 
 - **TikTok LIVE:** sign in, create the room, hand its key to the stream; chat appears in its dock.
 - **OBS import:** one collection per pass; unsupported items are kept as OBS plugin sources.
 - **Layout:** 16 docks, save/restore/reset, three themes.
+- **Interface:** the redesigned shell in Graphite, Studio Glass or Broadcast: app bar with the
+  command field, Scenes tiles, Sources tree, an H|V preview whose Vertical pane is the engine's
+  zero-copy 9:16 frame, tally-key Controls (record/replay/camera are keys, not switches), the data
+  docks, and the recovery dialogs. Source **Properties** and **Filters** open from the Sources row
+  menu (`⋯`) or by double-clicking the source, not from a permanent column.
 - **Remote control:** obs-websocket v5 on `ws://`, 36 request types.
 
 ## 4. Known limits

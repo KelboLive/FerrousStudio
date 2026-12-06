@@ -97,7 +97,11 @@ mod tests {
         for (i, d) in expect.iter().enumerate() {
             assert_eq!(p.on_crash(t0), Action::RestartAfter(*d), "attempt {i}");
         }
-        assert_eq!(p.on_crash(t0), Action::FallBackToCpu, "the 6th crash exhausts the budget");
+        assert_eq!(
+            p.on_crash(t0),
+            Action::FallBackToCpu,
+            "the 6th crash exhausts the budget"
+        );
         assert_eq!(p.attempt(), 5);
     }
 
@@ -105,22 +109,36 @@ mod tests {
     fn a_crash_right_after_a_restart_does_not_reset_the_budget() {
         let mut p = RestartPolicy::new();
         let t0 = Instant::now();
-        assert_eq!(p.on_crash(t0), Action::RestartAfter(Duration::from_millis(500)));
+        assert_eq!(
+            p.on_crash(t0),
+            Action::RestartAfter(Duration::from_millis(500))
+        );
         p.note_started(t0);
         // Crashes again 5 s later: well under the 30 s healthy-reset window.
         let t1 = t0 + Duration::from_secs(5);
-        assert_eq!(p.on_crash(t1), Action::RestartAfter(Duration::from_secs(1)), "no reset: too soon");
+        assert_eq!(
+            p.on_crash(t1),
+            Action::RestartAfter(Duration::from_secs(1)),
+            "no reset: too soon"
+        );
     }
 
     #[test]
     fn thirty_seconds_healthy_resets_the_attempt_counter() {
         let mut p = RestartPolicy::new();
         let t0 = Instant::now();
-        assert_eq!(p.on_crash(t0), Action::RestartAfter(Duration::from_millis(500)));
+        assert_eq!(
+            p.on_crash(t0),
+            Action::RestartAfter(Duration::from_millis(500))
+        );
         p.note_started(t0);
         let t1 = t0 + Duration::from_secs(31);
         // Healthy for over 30 s: the next crash starts the ladder over at attempt 0's delay.
-        assert_eq!(p.on_crash(t1), Action::RestartAfter(Duration::from_millis(500)), "reset after healthy run");
+        assert_eq!(
+            p.on_crash(t1),
+            Action::RestartAfter(Duration::from_millis(500)),
+            "reset after healthy run"
+        );
         assert_eq!(p.attempt(), 1);
     }
 

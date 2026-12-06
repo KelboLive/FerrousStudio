@@ -79,11 +79,10 @@ impl RingState {
 
     /// The most recently committed slot and its sequence number, if any frame has been published yet.
     pub fn current(&self) -> Option<(usize, u64)> {
-        self.current
-            .map(|slot| match self.slots[slot] {
-                SlotState::Held { seq } => (slot, seq),
-                SlotState::Free => unreachable!("current always names a held slot"),
-            })
+        self.current.map(|slot| match self.slots[slot] {
+            SlotState::Held { seq } => (slot, seq),
+            SlotState::Free => unreachable!("current always names a held slot"),
+        })
     }
 
     /// A consumer is done with `slot` (its fence wait completed and nothing references the texture
@@ -123,7 +122,10 @@ mod tests {
         assert_eq!(r.commit_write(s0), 1);
         r.release(s0); // still `current`, so this is a no-op; writing again picks a different slot
         let s1 = r.acquire_for_write().unwrap();
-        assert_ne!(s1, s0, "the current slot must not be handed out for writing again");
+        assert_ne!(
+            s1, s0,
+            "the current slot must not be handed out for writing again"
+        );
         assert_eq!(r.commit_write(s1), 2);
         assert_eq!(r.current(), Some((s1, 2)));
     }
@@ -137,7 +139,11 @@ mod tests {
         r.commit_write(s1); // s1 is now current; s0 is held but no longer current
         assert_eq!(r.current(), Some((s1, 2)));
         r.release(s0);
-        assert_eq!(r.acquire_for_write(), Some(s0), "s0 is free again once released");
+        assert_eq!(
+            r.acquire_for_write(),
+            Some(s0),
+            "s0 is free again once released"
+        );
     }
 
     #[test]
@@ -147,7 +153,11 @@ mod tests {
         r.commit_write(s0);
         r.release(s0); // s0 is current: this must be a no-op
         assert_eq!(r.current(), Some((s0, 1)));
-        assert_eq!(r.acquire_for_write(), Some(1), "s0 must not be handed out again while current");
+        assert_eq!(
+            r.acquire_for_write(),
+            Some(1),
+            "s0 must not be handed out again while current"
+        );
     }
 
     #[test]
@@ -158,7 +168,10 @@ mod tests {
             assert_eq!(s, i, "slots fill in order when nothing is released yet");
             r.commit_write(s);
         }
-        assert!(r.is_full(), "every slot held: a new frame must be dropped, not written");
+        assert!(
+            r.is_full(),
+            "every slot held: a new frame must be dropped, not written"
+        );
         assert_eq!(r.acquire_for_write(), None);
     }
 

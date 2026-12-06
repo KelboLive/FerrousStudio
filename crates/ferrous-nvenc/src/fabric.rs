@@ -33,9 +33,10 @@
 //!   into one, then signals [`Conversions::ready_fence`] with the frame's [`Pending::value`]. The
 //!   conversion thread waits for that value on its D3D11 context, blits, then signals
 //!   [`Conversions::free_fence`] so the render thread can reuse the slot.
-//! * **NV12 slots** (`depth`, at least the largest session's `input_pool_size()`): each holds one
-//!   converted picture (`value`) and a reader count (`refs`). The conversion thread writes one,
-//!   then signals [`Conversions::resolved_fence`] at the frame value.
+//! * **NV12 slots** (`depth`, at least the largest session's `input_pool_size()`, never fewer than
+//!   [`MIN_INPUT_POOL`](crate::MIN_INPUT_POOL)): each holds one converted picture (`value`) and a
+//!   reader count (`refs`). The conversion thread writes one, then signals
+//!   [`Conversions::resolved_fence`] at the frame value.
 //! * **Cursors**: one per session, the *oldest frame it may still read*. It stays on the last
 //!   picture the session acquired (repeats re-read it) and advances when a newer picture is
 //!   acquired. A slot may be rewritten only when `refs == 0` *and* every live session's cursor is
@@ -80,6 +81,12 @@
 //! free NV12 slot, then resolves the frame with no picture; sessions then repeat. Waiting forever
 //! would deadlock with a session that is itself waiting for that conversion, so the wait is bounded
 //! by design. A session also bounds its own wait for `resolved` (see the encoder's crate docs).
+//!
+//! A frame **no live session accepted** (every job queue was full) is [`Conversions::discard`]ed
+//! instead of converted. Publishing a value nobody will acquire is the one publication the ring
+//! cannot recover from: the value is ahead of every cursor, so it is never claimable, and with a
+//! shallow ring it pins the last remaining slot (see the `Roster` tests). Such refusals are counted
+//! as `feed_refused`, apart from `stalled`.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -351,7 +358,16 @@ struct BgRing {
 }
 
 enum Job {
-    Convert { bgra: usize, value: u64, pts: u64 },
+    Convert {
+        bgra: usize,
+        value: u64,
+        pts: u64,
+    },
+    /// The frame was refused by every live session (full job queues) before it was converted:
+    /// resolve it without a picture and release its BGRA slot. See [`Conversions::discard`].
+    Discard {
+        value: u64,
+    },
     Stop,
 }
 
@@ -367,8 +383,8 @@ pub struct Conversions {
     ready: ID3D12Fence,
     /// D3D11→D3D12: the converter has read the BGRA slot for `value`; the render thread may reuse it.
     free: ID3D12Fence,
-    /// D3D11→sessions: frame `value` has been resolved (converted, or dropped); sessions look up
-    /// the slot and encode, or repeat if there is none.
+    /// D3D11→sessions: frame `value` has been resolved (converted, dropped, or discarded); sessions
+    /// look up the slot and encode, or repeat if there is none.
     resolved: ID3D12Fence,
     bg: Mutex<BgRing>,
     slots: Mutex<Ring>,
@@ -380,6 +396,9 @@ pub struct Conversions {
     dropped: AtomicU64,
     /// Frames [Self::begin] refused because the renderer had filled every BGRA slot.
     stalled: AtomicU64,
+    /// Frames [Self::discard] released because no live session accepted them (their job queues
+    /// were full). Kept apart from `stalled` so a full session queue is visible without a wedge.
+    feed_refused: AtomicU64,
     jobs: Sender<Job>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -487,8 +506,10 @@ impl Conversions {
         }
 
         // The NV12 ring. Depth comes from the largest session pool in the group; it can grow when a
-        // session with a deeper pipeline joins (see `ensure_depth`).
-        let slots = create_slots(&device, key, depth.max(2))?;
+        // session with a deeper pipeline joins (see `ensure_depth`). Floored at `MIN_INPUT_POOL`
+        // (F2) so no profile can open a two-slot ring, where one orphaned picture would leave no
+        // slot the converter could ever claim again.
+        let slots = create_slots(&device, key, depth.max(crate::MIN_INPUT_POOL))?;
 
         // Unbounded because the BGRA ring is the real bound: at most BGRA_SLOTS frames can be
         // in flight, so at most that many conversion jobs exist. An unbounded channel also means
@@ -517,6 +538,7 @@ impl Conversions {
             conversions: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             stalled: AtomicU64::new(0),
+            feed_refused: AtomicU64::new(0),
             jobs: tx,
             thread: Mutex::new(None),
         });
@@ -624,7 +646,23 @@ impl Conversions {
     ///
     /// Must run after the queue submit that signals [`Self::ready_fence`]: the converter waits on
     /// that fence, but the job is only created once the copy is in the queue.
+    ///
+    /// Must only be called when **every live session accepted** the frame (see
+    /// [`crate::encoder::GpuEncoder::feed`]). A value no session will ever acquire has to be
+    /// [`Self::discard`]ed instead: it is ahead of every cursor, so its slot could never be claimed
+    /// again and the ring would stop converting for good.
     pub fn convert(&self, p: Pending, pts: u64) {
+        debug_assert!(
+            {
+                let min = self.min_cursor();
+                // `u64::MAX` means no live session: `claim` then accepts any slot, so publishing
+                // cannot pin the ring.
+                min == u64::MAX || min <= p.value
+            },
+            "frame {} is past every live session's cursor: no session can acquire it, so its NV12 \
+             slot would stay pinned (publish only a value a session accepted)",
+            p.value
+        );
         {
             let mut bg = self.bg.lock();
             bg.last_use[p.slot] = p.value;
@@ -640,6 +678,38 @@ impl Conversions {
         {
             log::error!(
                 "GPU conversion ring: converter stopped; frame {} will not be encoded",
+                p.value
+            );
+        }
+    }
+
+    /// Releases a frame no live session accepted instead of converting it (F1).
+    ///
+    /// [`Self::begin`] hands out a value and the renderer copies the canvas into its BGRA slot. If
+    /// no session takes that frame (its job queue was full), nothing will ever `acquire` the NV12
+    /// slot the converter would write: the value is *ahead* of every cursor, so `Roster::claim`
+    /// refuses its slot forever (`refs == 0` but `value >= min_cursor`) and the
+    /// ring stops converting — the 2026-12 1080p60 wedge. Discarding keeps the frame out of the
+    /// ring entirely.
+    ///
+    /// Queued on the conversion thread like [`Self::convert`] so the shared fence values stay in
+    /// value order. The converter waits for this frame's canvas copy (the BGRA slot may only be
+    /// reused once the copy that writes it has landed) and signals `resolved`/`free` without
+    /// publishing a picture. Sessions that did accept the frame see no slot and repeat.
+    pub fn discard(&self, p: Pending) {
+        debug_assert!(
+            self.slots.lock().roster.find(p.value).is_none(),
+            "frame {} was published before it was discarded",
+            p.value
+        );
+        {
+            let mut bg = self.bg.lock();
+            bg.last_use[p.slot] = p.value;
+        }
+        self.feed_refused.fetch_add(1, Ordering::Relaxed);
+        if self.jobs.send(Job::Discard { value: p.value }).is_err() {
+            log::error!(
+                "GPU conversion ring: converter stopped; frame {} discarded but its BGRA slot will not be reused",
                 p.value
             );
         }
@@ -697,6 +767,12 @@ impl Conversions {
     /// Frames the render thread left out because every BGRA slot was still being converted (work).
     pub fn stalled(&self) -> u64 {
         self.stalled.load(Ordering::Relaxed)
+    }
+
+    /// Frames discarded because no live session accepted them: their job queues were full (or the
+    /// encoder had stopped). A refused frame is *not* converted, so it cannot pin its NV12 slot.
+    pub fn feed_refused(&self) -> u64 {
+        self.feed_refused.load(Ordering::Relaxed)
     }
 
     fn min_cursor(&self) -> u64 {
@@ -770,6 +846,7 @@ impl Converter {
                         self.resolve(value);
                     }
                 }
+                Job::Discard { value } => self.discard(value),
                 Job::Stop => break,
             }
         }
@@ -846,6 +923,23 @@ impl Converter {
         }
         ring.conversions.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Releases a frame no session accepted, without publishing a picture.
+    ///
+    /// Waits for the frame's canvas copy on the same fence a conversion would: `free` tells the
+    /// render thread the BGRA slot may be overwritten, so it must not be signalled before the copy
+    /// that writes the slot has landed. The `resolved` signal unblocks any session that did accept
+    /// the frame; it then finds no slot and repeats its last picture.
+    fn discard(&mut self, value: u64) {
+        // SAFETY: the fence is live and belongs to this device; this is a GPU-side wait queued on
+        // this thread's own context, exactly like `convert`'s.
+        if let Err(e) = unsafe { self.context4.Wait(&self.ready11, value) } {
+            log::error!(
+                "GPU conversion ring: discard of frame {value} could not wait for its copy: {e:#}"
+            );
+        }
+        self.resolve(value);
     }
 
     /// Unblocks every session waiting on `value` without a picture.
@@ -1160,5 +1254,63 @@ mod ring_tests {
         assert_eq!(r.len(), 5);
         assert_eq!(r.find(7), Some(0));
         assert_eq!(r.slots[4].value, 0);
+    }
+
+    /// The F1 wedge in bookkeeping form. Depth 2, one session that acquired frame 1 (so its cursor
+    /// stays on it for repeats, by design). Frame 3 was converted and published even though the
+    /// session's full job queue refused it, so no session ever acquires it: its value is *ahead* of
+    /// the cursor, and `claim` needs `value < min_cursor`. Both slots are then unclaimable forever.
+    #[test]
+    fn a_picture_no_session_ever_acquires_pins_a_two_slot_ring() {
+        let mut r = Roster::new(2);
+        let a = join(&mut r, 1);
+        r.publish(0, 1);
+        r.acquire(0);
+        a.reach(1);
+        r.release(0);
+        // The orphan: slot 1 holds frame 3, which the session never accepted.
+        r.publish(1, 3);
+        for _ in 0..8 {
+            // The cursor never moves (nothing newer was fed to it), so the failure is permanent.
+            assert_eq!(
+                r.claim(r.min_cursor()),
+                None,
+                "frame 1 is held by the cursor and frame 3 is past it: nothing is claimable"
+            );
+        }
+    }
+
+    /// The same pressure with F1's sequence: the refused frame is discarded, so its value never
+    /// enters the ring and the unused slot stays claimable. The next accepted frame converts.
+    #[test]
+    fn a_refused_frame_is_never_published_and_the_ring_keeps_converting() {
+        let mut r = Roster::new(2);
+        let a = join(&mut r, 1);
+        r.publish(0, 1);
+        r.acquire(0);
+        a.reach(1);
+        r.release(0);
+        // `discard(frame 3)` only releases the BGRA slot: it does not publish an NV12 value here.
+        assert_eq!(
+            r.claim(r.min_cursor()),
+            Some(1),
+            "the slot the refused frame would have used is still free"
+        );
+        // The next frame a session accepts converts into it.
+        r.publish(1, 4);
+        assert_eq!(r.find(4), Some(1));
+        assert_eq!(
+            r.claim(r.min_cursor()),
+            None,
+            "both slots now hold pictures"
+        );
+        r.acquire(1);
+        a.reach(4);
+        r.release(1);
+        assert_eq!(
+            r.claim(r.min_cursor()),
+            Some(0),
+            "the session moved on: the ring can reuse frame 1's slot"
+        );
     }
 }

@@ -4,14 +4,24 @@
 # deterministic test scene for N minutes (default 30), stops it the same way a
 # user would (the app's own global hotkey), then uses ffprobe to report:
 #
-#   - container duration
-#   - video stream duration, fps, frame count
-#   - audio stream duration
-#   - start/end PTS for video and audio
-#   - A/V duration delta
-#   - file size
-#   - missing frames: packet count vs the duration x fps expectation, plus the
-#     largest PTS gap (a gap is a hole, not just a short tail)
+#   - container duration and file size
+#   - the measured video stream (codec/profile, size, r_frame_rate and
+#     avg_frame_rate, duration) and audio stream (codec, sample rate, channels,
+#     duration), as ffprobe reports them; the requested settings are never used
+#     as evidence
+#   - media start and last PTS for video and audio
+#   - expected frames = measured video duration x measured avg_frame_rate
+#   - three separate checks: the A/V stream-duration mismatch (the gate), the
+#     timestamp discontinuity (PTS gaps > 1.5 frame: count, largest gap, the
+#     frame slots the gaps represent), and the frame-count shortfall (the drop
+#     metric: measured packets vs avg_fps x duration)
+#   - host quiet: GPU utilisation sampled every 3 s with nvidia-smi (3D, memory
+#     and encoder) and written to <output>.gpu.csv. A sustained stretch above
+#     60% for more than 60 s means another application was using the GPU, so the
+#     run is INVALID (exit 6) - neither PASS nor FAIL - and the report says the
+#     media numbers are listed but are not a valid gate. A legitimately heavy
+#     scene can also trip it; re-run on a quiet host. Without nvidia-smi the
+#     guard is reported as unavailable and does not fail the run.
 #
 # Two shells are supported:
 #
@@ -21,14 +31,17 @@
 #
 #   -Shell qt (the Qt shell): the shell reads its own profile store, so the soak
 #   points FERROUS_QT_PROFILE_DIR at a fresh temp store (empty first run) and
-#   measures the compiled Settings::default() + a --settings seed for the encoder
-#   when one is requested: the default "Scene" with a Display Capture source,
-#   desktop/mic audio, 1920x1080@60, libx264 quality 20, MKV in the engine's
-#   default recording folder (the Videos known folder), named with the default
-#   "%Y-%m-%d %H-%M-%S" pattern. The script polls that folder for a new .mkv/.mp4
-#   and moves the finished file to -Output. FERROUS_CONFIG_DIR (preset store),
-#   FERROUS_LOG_DIR (engine log) and the Qt profile are all inside the temp work
-#   folder; %APPDATA%\Ferrous\Ferrous Studio Qt Shell is not touched by the soak.
+#   seeds settings through a --settings file only when an encoder is requested.
+#   Nothing at launch is asserted as the run's settings: the shell applies the
+#   engine's compiled Settings::default() and, on a fresh profile, may auto-select
+#   NVENC, so the report prints the measured stream from ffprobe instead. The
+#   scene is the default "Scene" with a Display Capture source, desktop/mic audio,
+#   MKV in the engine's default recording folder (the Videos known folder), named
+#   with the default "%Y-%m-%d %H-%M-%S" pattern. The script polls that folder for
+#   a new .mkv/.mp4 and moves the finished file to -Output. FERROUS_CONFIG_DIR
+#   (preset store), FERROUS_LOG_DIR (engine log) and the Qt profile are all inside
+#   the temp work folder; %APPDATA%\Ferrous\Ferrous Studio Qt Shell is not touched
+#   by the soak.
 #
 # -Shell auto (default) picks qt when the -Exe is/contains ferrous_qt, otherwise
 # egui. The live profile is never modified: -ConfigDir is only a source that is
@@ -69,11 +82,16 @@
 #   0  pass
 #   1  setup/launch error (bad exe/config/output, another Ferrous, no window)
 #   2  recording is shorter than the requested duration
-#   3  A/V duration delta is above -AvDeltaSec
-#   4  missing frames above -MaxMissingPct, or -FailOnGaps found a PTS hole
+#   3  a stream integrity gate failed: the A/V stream duration delta is above
+#      -AvDeltaSec, or the frame-count shortfall is above -MaxMissingPct. The
+#      report names the gate, its measured basis and its threshold.
+#   4  -FailOnGaps found a PTS discontinuity (no discontinuity gate by default)
 #   5  recording never started, stayed at 0 bytes, did not stop cleanly, or has
 #      no audio stream
-#   6  ffprobe could not read the recording
+#   6  the host was not quiet: GPU utilisation stayed above 60% for more than
+#      60 s (RESULT: INVALID; the media numbers are printed but not gated), or
+#      ffprobe could not read the recording. Without nvidia-smi the host guard is
+#      unavailable and this code only means the ffprobe failure.
 #   7  device-loss verification failed (hook never fired, a segment is missing
 #      or unreadable, the segment sum is short, a failed segment was rewritten,
 #      an ffmpeg.exe orphan remains, or the app did not exit 0)
@@ -1148,6 +1166,7 @@ function Get-PacketSpan([string]$Path, [string]$Selector, [double]$NominalStep) 
     $times.Sort()
 
     $gapCount = 0
+    $gapFrames = 0
     $maxGap = 0.0
     if ($NominalStep -gt 0) {
         $limit = $NominalStep * 1.5
@@ -1156,15 +1175,19 @@ function Get-PacketSpan([string]$Path, [string]$Selector, [double]$NominalStep) 
             if ($delta -gt $limit) {
                 $gapCount++
                 if ($delta -gt $maxGap) { $maxGap = $delta }
+                # Frame slots the hole skipped: a 3.0-frame delta is 2 missing frames.
+                $missed = [int][Math]::Round($delta / $NominalStep) - 1
+                if ($missed -gt 0) { $gapFrames += $missed }
             }
         }
     }
     return [pscustomobject]@{
-        Count   = $times.Count
-        Start   = $times[0]
-        LastPts = $times[$times.Count - 1]
-        GapCount = $gapCount
-        MaxGap  = $maxGap
+        Count     = $times.Count
+        Start     = $times[0]
+        LastPts   = $times[$times.Count - 1]
+        GapCount  = $gapCount
+        GapFrames = $gapFrames
+        MaxGap    = $maxGap
     }
 }
 
@@ -1182,22 +1205,72 @@ function Get-ProbeReport([string]$Path) {
     $a = if ($audio.Count -gt 0) { $audio[0] } else { $null }
 
     $containerDuration = Convert-DurationText ([string]$probe.format.duration)
+    $formatEncoder = $null
+    if ($probe.format.PSObject.Properties["tags"] -and $probe.format.tags) {
+        foreach ($name in @("encoder", "ENCODER")) {
+            if ($probe.format.tags.PSObject.Properties[$name] -and $probe.format.tags.$name) {
+                $formatEncoder = [string]$probe.format.tags.$name
+                break
+            }
+        }
+    }
 
-    $videoDuration = $null
+    $videoCodec = $null
+    $videoProfile = $null
+    $videoWidth = $null
+    $videoHeight = $null
+    $videoRateRaw = $null
+    $videoAvgRateRaw = $null
+    $videoRFps = $null
+    $videoAvgFps = $null
+    $videoCodecTag = $null
+    $videoEncoderTag = $null
     $videoFps = $null
+    $videoFpsSource = $null
+    $videoDuration = $null
+    $videoDurationBasis = $null
     $videoStart = $null
     $videoEnd = $null
+    $videoLastPts = $null
     $videoPackets = $null
     $missingFrames = $null
     $gapCount = $null
+    $gapFrames = $null
     $maxGap = $null
     $expectedFrames = $null
     $nbFrames = $null
 
     if ($v) {
-        $videoFps = Convert-Rate ([string]$v.avg_frame_rate)
-        if ($null -eq $videoFps) { $videoFps = Convert-Rate ([string]$v.r_frame_rate) }
+        $videoCodec = [string]$v.codec_name
+        if ($v.PSObject.Properties["profile"] -and $v.profile) { $videoProfile = [string]$v.profile }
+        if ($v.PSObject.Properties["width"] -and "$($v.width)" -match '^\d+$') { $videoWidth = [int]$v.width }
+        if ($v.PSObject.Properties["height"] -and "$($v.height)" -match '^\d+$') { $videoHeight = [int]$v.height }
+        $videoRateRaw = [string]$v.r_frame_rate
+        $videoAvgRateRaw = [string]$v.avg_frame_rate
+        $videoCodecTag = [string]$v.codec_tag_string
+        if ($v.PSObject.Properties["tags"] -and $v.tags) {
+            foreach ($name in @("encoder", "ENCODER")) {
+                if ($v.tags.PSObject.Properties[$name] -and $v.tags.$name) {
+                    $videoEncoderTag = [string]$v.tags.$name
+                    break
+                }
+            }
+        }
+
+        # The measured average rate drives the expectation; r_frame_rate is only a
+        # fallback for a file with no average (a hardcoded 30/60 is never used).
+        $videoAvgFps = Convert-Rate $videoAvgRateRaw
+        $videoRFps = Convert-Rate $videoRateRaw
+        if ($null -ne $videoAvgFps -and $videoAvgFps -gt 0) {
+            $videoFps = $videoAvgFps
+            $videoFpsSource = "avg_frame_rate"
+        } elseif ($null -ne $videoRFps -and $videoRFps -gt 0) {
+            $videoFps = $videoRFps
+            $videoFpsSource = "r_frame_rate (avg_frame_rate missing)"
+        }
+
         $videoDuration = Get-StreamDuration $v
+        if ($null -ne $videoDuration) { $videoDurationBasis = "ffprobe stream duration" }
         $videoStart = Convert-DurationText ([string]$v.start_time)
 
         if ($videoFps -and $videoFps -gt 0) {
@@ -1205,9 +1278,14 @@ function Get-ProbeReport([string]$Path) {
             if ($span) {
                 $videoPackets = $span.Count
                 if ($null -eq $videoStart) { $videoStart = $span.Start }
+                $videoLastPts = $span.LastPts
                 $videoEnd = $span.LastPts + (1.0 / $videoFps)
-                if ($null -eq $videoDuration) { $videoDuration = $videoEnd - $span.Start }
+                if ($null -eq $videoDuration) {
+                    $videoDuration = $videoEnd - $span.Start
+                    $videoDurationBasis = "packet span (last PTS - first PTS + one frame)"
+                }
                 $gapCount = $span.GapCount
+                $gapFrames = $span.GapFrames
                 $maxGap = $span.MaxGap
             }
         }
@@ -1221,29 +1299,48 @@ function Get-ProbeReport([string]$Path) {
 
         if ($null -eq $videoDuration -and $null -ne $nbFrames -and $videoFps -and $videoFps -gt 0) {
             $videoDuration = $nbFrames / $videoFps
+            $videoDurationBasis = "nb_frames / fps"
         }
         if ($null -ne $videoDuration -and $videoFps -and $videoFps -gt 0) {
+            # expected = measured duration x measured average rate.
             $expectedFrames = [int64][Math]::Round($videoDuration * $videoFps)
             if ($null -ne $videoPackets) {
                 $missingFrames = [Math]::Max(0, $expectedFrames - [int64]$videoPackets)
             }
+        }
+        if ($null -eq $videoLastPts -and $null -ne $videoStart -and $null -ne $videoDuration -and
+            $videoFps -and $videoFps -gt 0) {
+            $videoLastPts = $videoStart + $videoDuration - (1.0 / $videoFps)
         }
         if ($null -ne $videoStart -and $null -ne $videoDuration) {
             $videoEnd = $videoStart + $videoDuration
         }
     }
 
+    $audioCodec = $null
+    $audioSampleRate = $null
+    $audioChannels = $null
     $audioDuration = $null
+    $audioDurationBasis = $null
     $audioStart = $null
     $audioEnd = $null
+    $audioLastPts = $null
     if ($a) {
+        $audioCodec = [string]$a.codec_name
+        if ("$($a.sample_rate)" -match '^\d+$') { $audioSampleRate = [int]$a.sample_rate }
+        if ("$($a.channels)" -match '^\d+$') { $audioChannels = [int]$a.channels }
         $audioDuration = Get-StreamDuration $a
+        if ($null -ne $audioDuration) { $audioDurationBasis = "ffprobe stream duration" }
         $audioStart = Convert-DurationText ([string]$a.start_time)
         $span = Get-PacketSpan $Path "a:0" 0
         if ($span) {
             if ($null -eq $audioStart) { $audioStart = $span.Start }
-            if ($null -eq $audioDuration) { $audioDuration = $span.LastPts - $span.Start }
+            if ($null -eq $audioDuration) {
+                $audioDuration = $span.LastPts - $span.Start
+                $audioDurationBasis = "packet span (last PTS - first PTS)"
+            }
             $audioEnd = $span.LastPts
+            $audioLastPts = $span.LastPts
         }
         if ($null -eq $audioEnd -and $null -ne $audioStart -and $null -ne $audioDuration) {
             $audioEnd = $audioStart + $audioDuration
@@ -1260,21 +1357,223 @@ function Get-ProbeReport([string]$Path) {
     }
 
     return [pscustomobject]@{
-        ContainerDuration = $containerDuration
-        VideoDuration     = $videoDuration
-        VideoFps          = $videoFps
-        VideoFrames       = $videoPackets
-        VideoExpected     = $expectedFrames
-        VideoStart        = $videoStart
-        VideoEnd          = $videoEnd
-        AudioDuration     = $audioDuration
-        AudioStart        = $audioStart
-        AudioEnd          = $audioEnd
-        AvDelta           = $avDelta
-        StartDelta        = $startDelta
-        MissingFrames     = $missingFrames
-        GapCount          = $gapCount
-        MaxGap            = $maxGap
+        ContainerDuration  = $containerDuration
+        FormatEncoder      = $formatEncoder
+        VideoCodec         = $videoCodec
+        VideoProfile       = $videoProfile
+        VideoWidth         = $videoWidth
+        VideoHeight        = $videoHeight
+        VideoRFrameRate    = $videoRateRaw
+        VideoAvgFrameRate  = $videoAvgRateRaw
+        VideoRFps          = $videoRFps
+        VideoAvgFps        = $videoAvgFps
+        VideoCodecTag      = $videoCodecTag
+        VideoEncoderTag    = $videoEncoderTag
+        VideoDuration      = $videoDuration
+        VideoDurationBasis = $videoDurationBasis
+        VideoFps           = $videoFps
+        VideoFpsSource     = $videoFpsSource
+        VideoFrames        = $videoPackets
+        VideoExpected      = $expectedFrames
+        VideoStart         = $videoStart
+        VideoLastPts       = $videoLastPts
+        VideoEnd           = $videoEnd
+        AudioCodec         = $audioCodec
+        AudioSampleRate    = $audioSampleRate
+        AudioChannels      = $audioChannels
+        AudioDuration      = $audioDuration
+        AudioDurationBasis = $audioDurationBasis
+        AudioStart         = $audioStart
+        AudioLastPts       = $audioLastPts
+        AudioEnd           = $audioEnd
+        AvDelta            = $avDelta
+        StartDelta         = $startDelta
+        MissingFrames      = $missingFrames
+        GapCount           = $gapCount
+        GapFrames          = $gapFrames
+        MaxGap             = $maxGap
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Host-quiet guard (nvidia-smi).
+#
+# A media PASS only means something if the machine was not otherwise busy. On
+# 2026-12-05 a 30-minute soak ran while a game held the GPU at 85-100% and the
+# encoder input froze; the media numbers alone could not say whether the pipeline
+# or the host was at fault. This guard samples the GPU once every 3 s and calls
+# the run INVALID when another application sustained the GPU above 60% for more
+# than 60 s. It is deliberately about 3D utilisation, not encoder utilisation: the
+# app's own encode legitimately raises the encoder counter, so that column is
+# recorded as context only and never gates. A genuinely heavy scene can also hold
+# 3D above 60% for a minute; the fix is to re-run on a quiet host.
+#
+# Degradation is explicit and never fails the run: no nvidia-smi, or a query that
+# times out, is reported as "unavailable" and the media gates stand alone.
+# ---------------------------------------------------------------------------
+$script:GpuProbe = $null
+$script:GpuIdentity = $null
+$script:GpuSamples = $null
+$script:GpuCsvWork = $null
+$script:GpuSampleWatch = $null
+$script:GpuNextSampleAt = 0.0
+$script:GpuSamplerActive = $false
+$script:GpuSampleIntervalSec = 3.0
+$script:GpuSampleTimeoutMs = 5000
+$script:GpuBusyPct = 60.0
+$script:GpuBusyLimitSec = 60.0
+
+# A hard timeout matters: a wedged driver or nvidia-smi must not hang the soak.
+function Invoke-GpuQuery([string]$Arguments, [int]$TimeoutMs = 5000) {
+    if (-not $script:GpuProbe) { return $null }
+    $process = $null
+    try {
+        $info = [System.Diagnostics.ProcessStartInfo]::new()
+        $info.FileName = $script:GpuProbe
+        $info.Arguments = $Arguments
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $process = [System.Diagnostics.Process]::new()
+        $process.StartInfo = $info
+        if (-not $process.Start()) { return $null }
+        if (-not $process.WaitForExit($TimeoutMs)) {
+            try { $process.Kill($true) } catch { }
+            return $null
+        }
+        if ($process.ExitCode -ne 0) { return $null }
+        $text = $process.StandardOutput.ReadToEnd()
+        return @($text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    } catch {
+        return $null
+    } finally {
+        if ($process) { $process.Dispose() }
+    }
+}
+
+# Name and driver version for the report header (one line per adapter).
+function Get-GpuIdentityText {
+    if (-not $script:GpuProbe) {
+        return "nvidia-smi not found (host-quiet guard unavailable; media gates stand alone)"
+    }
+    $lines = Invoke-GpuQuery "--query-gpu=name,driver_version --format=csv,noheader" $script:GpuSampleTimeoutMs
+    if (-not $lines -or $lines.Count -eq 0) {
+        return "nvidia-smi present but the identity query failed (host-quiet guard unavailable)"
+    }
+    return ($lines -join "; ")
+}
+
+# Starts the series and takes sample zero for the recorded window.
+function Start-GpuSeries {
+    $script:GpuSamples = [System.Collections.Generic.List[object]]::new()
+    if (-not $script:GpuProbe) { return }
+    $script:GpuCsvWork = Join-Path $WorkDir "gpu-samples.csv"
+    $script:GpuSampleWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $script:GpuSamplerActive = $true
+    $header = "timestamp,elapsed_sec,gpu_util_pct,memory_used_mib,encoder_util_pct"
+    try {
+        [System.IO.File]::WriteAllText($script:GpuCsvWork, $header + "`r`n", $Utf8NoBom)
+    } catch {
+        # A guard that cannot write its series must not fail the soak: keep the
+        # samples in memory for the summary and report the series as not written.
+        $script:GpuCsvWork = $null
+    }
+    Add-GpuSample
+}
+
+# One sample: utilisation.gpu,memory.used,utilization.encoder. A failed query is
+# still written (empty columns) so a hole in the series is visible.
+function Add-GpuSample {
+    if (-not $script:GpuSamplerActive) { return }
+    $elapsed = $script:GpuSampleWatch.Elapsed.TotalSeconds
+    $lines = Invoke-GpuQuery "--query-gpu=utilization.gpu,memory.used,utilization.encoder --format=csv,noheader,nounits" $script:GpuSampleTimeoutMs
+    $gpu = $null
+    $memory = $null
+    $encoder = $null
+    if ($lines -and $lines.Count -gt 0) {
+        $fields = @(([string]$lines[0]) -split ',' | ForEach-Object { $_.Trim() })
+        $value = 0.0
+        if ($fields.Count -ge 1 -and
+            [double]::TryParse($fields[0], [Globalization.NumberStyles]::Float, $inv, [ref]$value)) { $gpu = $value }
+        if ($fields.Count -ge 2 -and
+            [double]::TryParse($fields[1], [Globalization.NumberStyles]::Float, $inv, [ref]$value)) { $memory = $value }
+        if ($fields.Count -ge 3 -and
+            [double]::TryParse($fields[2], [Globalization.NumberStyles]::Float, $inv, [ref]$value)) { $encoder = $value }
+    }
+    $sample = [pscustomobject]@{
+        Timestamp = (Get-Date).ToString("o")
+        Elapsed   = $elapsed
+        Gpu       = $gpu
+        Memory    = $memory
+        Encoder   = $encoder
+    }
+    $script:GpuSamples.Add($sample)
+    $row = ("{0},{1:F1},{2},{3},{4}" -f
+        $sample.Timestamp, $elapsed,
+        $(if ($null -ne $gpu) { "{0:F0}" -f $gpu } else { "" }),
+        $(if ($null -ne $memory) { "{0:F0}" -f $memory } else { "" }),
+        $(if ($null -ne $encoder) { "{0:F0}" -f $encoder } else { "" }))
+    try { [System.IO.File]::AppendAllText($script:GpuCsvWork, $row + "`r`n", $Utf8NoBom) } catch { }
+    $script:GpuNextSampleAt = $elapsed + $script:GpuSampleIntervalSec
+}
+
+# Mean/max of 3D utilisation, samples above the threshold, and the longest
+# continuous stretch above it. A missed sample breaks a stretch (unknown is not
+# "busy"). The tail is extended by one interval because a sample stands for the
+# interval that follows it.
+function Get-GpuSeriesSummary {
+    $samples = @()
+    if ($null -ne $script:GpuSamples) { $samples = @($script:GpuSamples) }
+    $gpuValues = @($samples | Where-Object { $null -ne $_.Gpu })
+    $encValues = @($samples | Where-Object { $null -ne $_.Encoder })
+    $mean = $null
+    $max = $null
+    if ($gpuValues.Count -gt 0) {
+        $mean = ($gpuValues | Measure-Object -Property Gpu -Average).Average
+        $max = ($gpuValues | Measure-Object -Property Gpu -Maximum).Maximum
+    }
+    $encMax = $null
+    if ($encValues.Count -gt 0) { $encMax = ($encValues | Measure-Object -Property Encoder -Maximum).Maximum }
+    $overCount = @($gpuValues | Where-Object { $_.Gpu -gt $script:GpuBusyPct }).Count
+    # Real spacing between samples (sleep + nvidia-smi latency), not just the
+    # nominal 3 s: a stretch's tail is worth one interval because a sample stands
+    # for the interval that follows it.
+    $step = $script:GpuSampleIntervalSec
+    if ($samples.Count -ge 2) {
+        $spacing = $samples[$samples.Count - 1].Elapsed - $samples[0].Elapsed
+        if ($spacing -gt 0) { $step = $spacing / ($samples.Count - 1) }
+    }
+    $longest = 0.0
+    $runStart = $null
+    $runLast = $null
+    foreach ($sample in $samples) {
+        $high = ($null -ne $sample.Gpu) -and ($sample.Gpu -gt $script:GpuBusyPct)
+        if ($high) {
+            if ($null -eq $runStart) { $runStart = $sample.Elapsed }
+            $runLast = $sample.Elapsed
+        } elseif ($null -ne $runStart) {
+            $length = $runLast - $runStart + $step
+            if ($length -gt $longest) { $longest = $length }
+            $runStart = $null
+            $runLast = $null
+        }
+    }
+    if ($null -ne $runStart) {
+        $length = $runLast - $runStart + $step
+        if ($length -gt $longest) { $longest = $length }
+    }
+    return [pscustomobject]@{
+        Available   = [bool]$script:GpuProbe
+        Samples     = $samples.Count
+        Valid       = $gpuValues.Count
+        Missed      = $samples.Count - $gpuValues.Count
+        Mean        = $mean
+        Max         = $max
+        EncoderMax  = $encMax
+        OverCount   = $overCount
+        Longest     = $longest
+        InvalidHost = ($null -ne $script:GpuProbe -and $longest -gt $script:GpuBusyLimitSec)
     }
 }
 
@@ -1299,6 +1598,10 @@ if ($script:DeviceLossActive -and -not $PSBoundParameters.ContainsKey('Exe')) {
 $ExePath = Get-FullPath $Exe $RepoRoot
 $script:Ffprobe = Find-Tool "ffprobe" (Join-Path $RepoRoot "dist\ffprobe.exe")
 $Ffmpeg = Find-Tool "ffmpeg" (Join-Path $RepoRoot "dist\ffmpeg.exe")
+# Host-quiet guard. Optional by design: without nvidia-smi the run still measures
+# media, and the report says the guard was unavailable.
+$script:GpuProbe = Find-Tool "nvidia-smi" ""
+$script:GpuIdentity = Get-GpuIdentityText
 
 # Which shell is being soaked. Done before the self-test so both paths agree.
 $shellLeaf = [System.IO.Path]::GetFileNameWithoutExtension($ExePath)
@@ -1344,6 +1647,12 @@ if ($SelfTest) {
     } else {
         $warns.Add("ffmpeg not found; the egui scene falls back to a silent audio track")
         Write-Host "[warn] ffmpeg not found (egui falls back to a silent audio track)" -ForegroundColor Yellow
+    }
+    if ($script:GpuProbe) {
+        Write-Host ("[ok]   nvidia-smi: {0} ({1}; host-quiet guard on)" -f $script:GpuProbe, $script:GpuIdentity)
+    } else {
+        $warns.Add("nvidia-smi not found; the host-quiet guard is unavailable, so a busy host cannot be told apart from a pipeline fault")
+        Write-Host "[warn] nvidia-smi not found (host-quiet guard unavailable)" -ForegroundColor Yellow
     }
 
     if ($HotkeySpec) {
@@ -1736,24 +2045,27 @@ Add-Report ("started:   {0:o}" -f (Get-Date))
 Add-Report ("shell:     {0}" -f $ShellMode)
 Add-Report ("exe:       {0}" -f (Get-FileInfoLine $ExePath))
 Add-Report ("ffprobe:   {0}" -f $script:Ffprobe)
+Add-Report ("host gpu:  {0}" -f $script:GpuIdentity)
 if ($ShellMode -eq "egui") {
     Add-Report ("config:    {0} (copied from {1})" -f $WorkDir, $ConfigDir)
     Add-Report ("scene:     {0}" -f $scenePath)
-    Add-Report ("expected:  {0} min at {1}x{2}, {3} fps, {4}" -f $Minutes, $Width, $Height, $Fps, $Encoder)
+    Add-Report ("requested: {0} min at {1}x{2}, {3} fps, {4} (written to the isolated profile; NOT authoritative - the ffprobe section reports the measured stream)" -f
+        $Minutes, $Width, $Height, $Fps, $Encoder)
 } else {
     Add-Report ("config:    {0} (isolated preset store + engine log; no profile is read)" -f $WorkDir)
     Add-Report ("scene:     engine default (Scene / Display Capture, desktop + mic audio)")
-    # The Qt shell ignores the profile but DOES apply the --settings seed, so the banner must name the
-    # encoder that will actually run, not the engine default.
+    # The Qt shell ignores the profile but DOES apply the --settings seed, so the banner may name the
+    # seed. Without one nothing at launch is asserted: on a fresh profile the shell auto-selects the
+    # encoder (NVENC on this machine), so the report takes the encoder from ffprobe, not from here.
     $seeded = $PSBoundParameters.ContainsKey("Encoder")
-    $encLine = if ($seeded) {
-        "seeded {0} preset {1} quality {2}" -f $Encoder, $Preset, $Quality
+    if ($seeded) {
+        Add-Report ("requested: {0} min, seeded {1} preset {2} quality {3}, canvas {4}x{5}@{6} (the shell may adjust; NOT authoritative)" -f
+            $Minutes, $Encoder, $Preset, $Quality, $Width, $Height, $Fps)
     } else {
-        "engine default (libx264 quality 20)"
+        Add-Report ("requested: {0} min; no encoder, size or rate is asserted (the shell applies its compiled defaults and may auto-select NVENC on a fresh profile; NOT authoritative)" -f $Minutes)
     }
-    Add-Report ("encoding:  {0}, {1}x{2}@{3}, MKV" -f $encLine, $Width, $Height, $Fps)
     Add-Report ("record dir: {0}" -f $recordDir)
-    Add-Report ("expected:  {0} min ({1})" -f $Minutes, $(if ($seeded) { "seeded settings" } else { "engine defaults" }))
+    Add-Report ("expected:  {0} min of wall clock only; frames are counted from the measured stream, never from these settings" -f $Minutes)
 }
 if ($script:DeviceLossActive) {
     $totalFrames = [double]$Minutes * 60.0 * $Fps
@@ -1976,6 +2288,9 @@ try {
     }
     Add-Report ("recording: {0}" -f $script:ActualRecording.FullName)
     Write-Step ("recording for {0} min (file detected at {1:HH:mm:ss})" -f $Minutes, $recordingStart)
+    # Host-quiet series covers exactly the recorded window: sample zero now, then
+    # every 3 s from the countdown loop, and one last sample before the stop key.
+    Start-GpuSeries
     if ($script:DeviceLossActive) {
         $script:SegmentFolder = $outDir
         $script:SegmentStem = [System.IO.Path]::GetFileNameWithoutExtension($script:ActualRecording.FullName)
@@ -1988,18 +2303,24 @@ try {
 
     # Count down in short steps so Ctrl+C and an unexpected app exit are noticed.
     # Device-loss runs also poll once a second to hash a segment as soon as it is
-    # retired (a later loss must not be able to change those bytes).
+    # retired (a later loss must not be able to change those bytes). The 3 s slice
+    # is the host-quiet sampling cadence (2-5 s allowed); device-loss keeps 1 s
+    # slices and samples when the next 3 s boundary is due.
     $duration = [TimeSpan]::FromMinutes($Minutes)
     $remaining = $duration
     while ($remaining.TotalSeconds -gt 0) {
         $slice = if ($script:DeviceLossActive) {
             [Math]::Min(1.0, $remaining.TotalSeconds)
         } else {
-            [Math]::Min(10, $remaining.TotalSeconds)
+            [Math]::Min(3.0, $remaining.TotalSeconds)
         }
         Start-Sleep -Seconds $slice
         $remaining = $remaining.Subtract([TimeSpan]::FromSeconds($slice))
         if ($script:DeviceLossActive) { Update-DeviceLossHashes }
+        if ($script:GpuSamplerActive -and
+            $script:GpuSampleWatch.Elapsed.TotalSeconds -ge $script:GpuNextSampleAt) {
+            Add-GpuSample
+        }
         $script:AppProcess.Refresh()
         if ($script:AppProcess.HasExited) {
             throw ("Ferrous exited while recording (code {0}); see {1}" -f
@@ -2007,6 +2328,9 @@ try {
         }
     }
 
+    # Cover the tail up to the stop hotkey, then stop querying during finalise.
+    Add-GpuSample
+    $script:GpuSamplerActive = $false
     Write-Step ("sending {0} to stop recording" -f $HotkeySpec.Chord)
     $ok = [FerrousSoakNative]::SendHotkey($HotkeySpec.Vk, $HotkeySpec.Ctrl, $HotkeySpec.Alt, $HotkeySpec.Shift)
     $recordingStop = Get-Date
@@ -2143,6 +2467,13 @@ $missingPct = 0.0
 if ($null -ne $probe.MissingFrames -and $expectedFrames -and $expectedFrames -gt 0) {
     $missingPct = 100.0 * [double]$probe.MissingFrames / [double]$expectedFrames
 }
+# The discontinuity threshold in time: 1.5 frame intervals at the measured rate.
+$frameStepSec = $null
+$gapLimitSec = $null
+if ($probe.VideoFps -and $probe.VideoFps -gt 0) {
+    $frameStepSec = 1.0 / [double]$probe.VideoFps
+    $gapLimitSec = $frameStepSec * 1.5
+}
 
 function Fmt-Sec($Value) {
     if ($null -eq $Value) { return "n/a" }
@@ -2152,33 +2483,93 @@ function Fmt-Num($Value, [string]$Format) {
     if ($null -eq $Value) { return "n/a" }
     return ($Format -f [double]$Value)
 }
+# "60/1 (60.000 fps)" for a rate ffprobe reported as a rational.
+function Fmt-Rate([string]$Raw, $Value) {
+    if (-not $Raw -or $Raw -eq "N/A") { return "n/a" }
+    if ($null -eq $Value) { return $Raw }
+    return ("{0} ({1:F3} fps)" -f $Raw, [double]$Value)
+}
+function Fmt-Pct($Value) {
+    if ($null -eq $Value) { return "n/a" }
+    return ("{0:F1}%" -f [double]$Value)
+}
+# What ffprobe says the encoder was. Never inferred from the requested settings:
+# a fresh Qt profile auto-selects the encoder, so a settings string is not evidence.
+function Format-EncoderEvidence($Probe) {
+    $parts = [System.Collections.Generic.List[string]]::new()
+    if ($Probe.VideoEncoderTag) { $parts.Add(("stream tags.encoder '{0}'" -f $Probe.VideoEncoderTag)) }
+    if ($Probe.FormatEncoder) { $parts.Add(("format tags.encoder '{0}'" -f $Probe.FormatEncoder)) }
+    if ($Probe.VideoCodecTag -and $Probe.VideoCodecTag -ne "[0][0][0][0]") {
+        $parts.Add(("codec_tag_string '{0}'" -f $Probe.VideoCodecTag))
+    }
+    if ($parts.Count -eq 0) {
+        return "unknown (ffprobe exposed no encoder tag; the requested encoder is NOT evidence)"
+    }
+    return ($parts -join "; ")
+}
+
+$videoCodecText = if ($probe.VideoCodec) {
+    if ($probe.VideoProfile) { "{0} (profile {1})" -f $probe.VideoCodec, $probe.VideoProfile } else { $probe.VideoCodec }
+} else { "no video stream" }
+$videoSizeText = if ($null -ne $probe.VideoWidth -and $null -ne $probe.VideoHeight) {
+    "{0}x{1}" -f $probe.VideoWidth, $probe.VideoHeight
+} else { "size n/a" }
+$videoStreamLine = ("{0}, {1}, r_frame_rate {2}, avg_frame_rate {3}, duration {4} ({5})" -f
+    $videoCodecText, $videoSizeText,
+    (Fmt-Rate $probe.VideoRFrameRate $probe.VideoRFps),
+    (Fmt-Rate $probe.VideoAvgFrameRate $probe.VideoAvgFps),
+    (Fmt-Sec $probe.VideoDuration),
+    $(if ($probe.VideoDurationBasis) { $probe.VideoDurationBasis } else { "duration basis n/a" }))
+$audioStreamLine = if ($probe.AudioCodec) {
+    ("{0}, {1}, {2}, duration {3} ({4})" -f $probe.AudioCodec,
+        $(if ($null -ne $probe.AudioSampleRate) { "{0} Hz" -f $probe.AudioSampleRate } else { "sample rate n/a" }),
+        $(if ($null -ne $probe.AudioChannels) { "{0} ch" -f $probe.AudioChannels } else { "channels n/a" }),
+        (Fmt-Sec $probe.AudioDuration),
+        $(if ($probe.AudioDurationBasis) { $probe.AudioDurationBasis } else { "duration basis n/a" }))
+} else { "none (the file has no audio stream)" }
+$expectedLine = if ($null -ne $expectedFrames -and $probe.VideoFps -and $probe.VideoDuration) {
+    "{0} = {1} (video duration, {2}) x {3} fps ({4})" -f
+        $expectedFrames, (Fmt-Sec $probe.VideoDuration),
+        $(if ($probe.VideoDurationBasis) { $probe.VideoDurationBasis } else { "basis n/a" }),
+        (Fmt-Num $probe.VideoFps "{0:F3}"),
+        $(if ($probe.VideoFpsSource) { $probe.VideoFpsSource } else { "measured" })
+} else {
+    "n/a (no measured video duration x average frame rate)"
+}
 
 Add-Report ""
-Add-Report "--- ffprobe ---"
-Add-Report ("file:                 {0}" -f $Output)
-Add-Report ("size:                 {0:N0} bytes ({1:N2} MiB)" -f $fileInfo.Length, ($fileInfo.Length / 1MB))
-Add-Report ("container duration:   {0}" -f (Fmt-Sec $probe.ContainerDuration))
-Add-Report ("video duration:       {0}" -f (Fmt-Sec $probe.VideoDuration))
-Add-Report ("video fps:            {0}" -f (Fmt-Num $probe.VideoFps "{0:F3}"))
-Add-Report ("video frames:         {0}" -f $(if ($null -ne $probe.VideoFrames) { $probe.VideoFrames } else { "n/a" }))
-Add-Report ("expected frames:      {0}" -f $(if ($null -ne $expectedFrames) { $expectedFrames } else { "n/a" }))
-Add-Report ("missing frames:       {0} ({1:F3}% of expected)" -f
-    $(if ($null -ne $probe.MissingFrames) { $probe.MissingFrames } else { "n/a" }), $missingPct)
-Add-Report ("PTS gaps > 1.5 frame: {0}" -f $(if ($null -ne $probe.GapCount) { $probe.GapCount } else { "n/a" }))
-Add-Report ("largest PTS gap:      {0}" -f (Fmt-Sec $probe.MaxGap))
-Add-Report ("video start / end:    {0} / {1}" -f (Fmt-Sec $probe.VideoStart), (Fmt-Sec $probe.VideoEnd))
-Add-Report ("audio duration:       {0}" -f (Fmt-Sec $probe.AudioDuration))
-Add-Report ("audio start / end:    {0} / {1}" -f (Fmt-Sec $probe.AudioStart), (Fmt-Sec $probe.AudioEnd))
-Add-Report ("A/V duration delta:   {0}" -f (Fmt-Sec $probe.AvDelta))
-Add-Report ("A/V start offset:     {0}" -f (Fmt-Sec $probe.StartDelta))
-Add-Report ("measured wall clock:  {0}" -f (Fmt-Sec $measuredSeconds))
-Add-Report ""
+Add-Report "--- ffprobe (measured) ---"
+Add-Report ("file:                  {0}" -f $Output)
+Add-Report ("size:                  {0:N0} bytes ({1:N2} MiB)" -f $fileInfo.Length, ($fileInfo.Length / 1MB))
+Add-Report ("container duration:    {0}" -f (Fmt-Sec $probe.ContainerDuration))
+Add-Report ("video stream:          {0}" -f $videoStreamLine)
+Add-Report ("video encoder:         {0}" -f (Format-EncoderEvidence $probe))
+Add-Report ("audio stream:          {0}" -f $audioStreamLine)
+Add-Report ("media start:           video {0}, audio {1}" -f (Fmt-Sec $probe.VideoStart), (Fmt-Sec $probe.AudioStart))
+Add-Report ("last PTS:              video {0}, audio {1}" -f (Fmt-Sec $probe.VideoLastPts), (Fmt-Sec $probe.AudioLastPts))
+Add-Report ("video frames:          {0} (packets with a PTS)" -f
+    $(if ($null -ne $probe.VideoFrames) { $probe.VideoFrames } else { "n/a" }))
+Add-Report ("expected frames:       {0}" -f $expectedLine)
+Add-Report ("frame-count shortfall: {0} ({1:F3}% of expected; gate {2:F3}%) - measured packets vs average rate x duration" -f
+    $(if ($null -ne $probe.MissingFrames) { $probe.MissingFrames } else { "n/a" }), $missingPct, $MaxMissingPct)
+Add-Report ("PTS gaps > 1.5 frame:   {0} (largest {1}; the gaps represent {2} frame slots)" -f
+    $(if ($null -ne $probe.GapCount) { $probe.GapCount } else { "n/a" }),
+    (Fmt-Sec $probe.MaxGap),
+    $(if ($null -ne $probe.GapFrames) { $probe.GapFrames } else { "n/a" }))
+Add-Report ("A/V duration delta:    {0} (video {1} - audio {2})" -f
+    (Fmt-Sec $probe.AvDelta), (Fmt-Sec $probe.VideoDuration), (Fmt-Sec $probe.AudioDuration))
+Add-Report ("A/V start offset:      {0} (audio - video)" -f (Fmt-Sec $probe.StartDelta))
+Add-Report ("measured wall clock:   {0}" -f (Fmt-Sec $measuredSeconds))
 
 # ---------------------------------------------------------------------------
-# Verdict.
+# Verdict: three separate checks, each printed with its basis and threshold.
+#   (a) stream duration mismatch (video vs audio) - the A/V gate
+#   (b) timestamp discontinuity (PTS gaps) - reported, gated only by -FailOnGaps
+#   (c) frame-count shortfall (measured vs avg_fps x duration) - the drop metric
 # ---------------------------------------------------------------------------
 $failures = [System.Collections.Generic.List[string]]::new()
 $warnings = [System.Collections.Generic.List[string]]::new()
+$gateLines = [System.Collections.Generic.List[string]]::new()
 
 $primaryDuration = $probe.VideoDuration
 if ($null -eq $primaryDuration) { $primaryDuration = $probe.ContainerDuration }
@@ -2186,7 +2577,7 @@ $shortBy = $null
 if ($null -ne $primaryDuration) {
     $shortBy = $measuredSeconds - $primaryDuration
     if ($shortBy -gt $DurationToleranceSec) {
-        $failures.Add(("recording is {0:F1} s short of the {1:F1} s measurement window (tolerance {2:F1} s)" -f
+        $failures.Add(("[window] recording is {0:F1} s short of the {1:F1} s measurement window (tolerance {2:F1} s)" -f
             $shortBy, $measuredSeconds, $DurationToleranceSec))
     }
 }
@@ -2197,40 +2588,141 @@ if ($null -ne $probe.ContainerDuration -and $null -ne $probe.VideoDuration) {
     }
 }
 
+# (a) A/V gate: the two streams must last about the same time.
 if ($null -eq $probe.AudioDuration) {
     if (-not $AllowVideoOnly) {
-        $failures.Add("no audio stream/duration; pass -AllowVideoOnly to accept a video-only file")
+        $failures.Add("no audio stream/duration; pass -AllowVideoOnly to accept a video-only file (basis: ffprobe found no audio stream)")
     }
+    $gateLines.Add(("A/V gate (limit {0:F3} s):        n/a   no audio stream" -f $AvDeltaSec))
 } elseif ($null -ne $probe.AvDelta) {
-    if ([Math]::Abs($probe.AvDelta) -gt $AvDeltaSec) {
-        $failures.Add(("A/V duration delta {0:F3} s exceeds {1:F3} s" -f $probe.AvDelta, $AvDeltaSec))
+    $avPass = [Math]::Abs([double]$probe.AvDelta) -le $AvDeltaSec
+    $avDetail = ("delta {0:F3} s = video {1} ({2}) - audio {3} ({4})" -f
+        [Math]::Abs([double]$probe.AvDelta), (Fmt-Sec $probe.VideoDuration),
+        $(if ($probe.VideoDurationBasis) { $probe.VideoDurationBasis } else { "basis n/a" }),
+        (Fmt-Sec $probe.AudioDuration),
+        $(if ($probe.AudioDurationBasis) { $probe.AudioDurationBasis } else { "basis n/a" }))
+    $gateLines.Add(("A/V gate (limit {0:F3} s):        {1}  {2}" -f
+        $AvDeltaSec, $(if ($avPass) { "PASS" } else { "FAIL" }), $avDetail))
+    if (-not $avPass) {
+        $failures.Add(("[A/V gate] stream duration mismatch: {0}; the limit is {1:F3} s" -f $avDetail, $AvDeltaSec))
     }
 }
 
-if ($MaxMissingPct -gt 0 -and $null -ne $probe.MissingFrames) {
-    if ($missingPct -gt $MaxMissingPct) {
-        $failures.Add(("missing frames {0:F3}% exceeds the {1:F3}% budget" -f $missingPct, $MaxMissingPct))
-    }
+# (b) Timestamp discontinuity: gaps are holes in the timeline, not dropped encoder
+# frames (the app repeats a frame across a hole). Reported always, gated optionally.
+$gapFrames = if ($null -ne $probe.GapFrames) { [int64]$probe.GapFrames } else { 0 }
+if ($null -eq $probe.GapCount) {
+    $gapSummary = "n/a (no packet PTS)"
+} elseif ($probe.GapCount -eq 0) {
+    $gapSummary = "none"
+} else {
+    $gapSummary = ("{0} gap(s) > {1:F1} ms (1.5 x {2:F1} ms frame), largest {3}, representing {4} frame slots" -f
+        $probe.GapCount, ($gapLimitSec * 1000.0), ($frameStepSec * 1000.0), (Fmt-Sec $probe.MaxGap), $gapFrames)
 }
+$gateLines.Add(("timestamp discontinuity:          {0}{1}" -f $gapSummary,
+    $(if ($FailOnGaps) { " [gated by -FailOnGaps]" } else { " [report only; -FailOnGaps gates it]" })))
 if ($FailOnGaps -and $probe.GapCount -and $probe.GapCount -gt 0) {
-    $failures.Add(("found {0} PTS gap(s); largest {1:F3} s" -f $probe.GapCount, $probe.MaxGap))
+    $failures.Add(("[timestamp discontinuity] {0} PTS gap(s) exceed 1.5 frame ({1:F1} ms at {2:F3} fps); largest {3}; the gaps represent {4} frame slots" -f
+        $probe.GapCount, ($gapLimitSec * 1000.0), [double]$probe.VideoFps, (Fmt-Sec $probe.MaxGap), $gapFrames))
 }
+
+# (c) Frame-count shortfall: the drop metric.
+$frameState = "n/a"
+if ($null -eq $probe.MissingFrames -or $null -eq $expectedFrames) {
+    $frameState = "n/a"
+} elseif ($MaxMissingPct -le 0) {
+    $frameState = "off"
+} elseif ($missingPct -gt $MaxMissingPct) {
+    $frameState = "FAIL"
+} else {
+    $frameState = "PASS"
+}
+$frameBasis = ("shortfall {0} of {1} expected = {2:F3}% (measured {3} packets; expected = {4} x {5} fps)" -f
+    $(if ($null -ne $probe.MissingFrames) { $probe.MissingFrames } else { "n/a" }),
+    $(if ($null -ne $expectedFrames) { $expectedFrames } else { "n/a" }),
+    $missingPct,
+    $(if ($null -ne $probe.VideoFrames) { $probe.VideoFrames } else { "n/a" }),
+    (Fmt-Sec $probe.VideoDuration),
+    (Fmt-Num $probe.VideoFps "{0:F3}"))
+$gateLines.Add(("frame-count gate (limit {0:F3}%): {1}  {2}" -f $MaxMissingPct, $frameState, $frameBasis))
+if ($frameState -eq "FAIL") {
+    $failures.Add(("[frame-count gate] {0}; the budget is {1:F3}%" -f $frameBasis, $MaxMissingPct))
+}
+
 if ($null -ne $shortBy -and $shortBy -gt 0 -and $shortBy -le $DurationToleranceSec) {
     $warnings.Add(("recording ended {0:F2} s before the wall clock (within tolerance)" -f $shortBy))
 }
 
+Add-Report ""
+Add-Report "--- host GPU (nvidia-smi) ---"
+Add-Report ("device:               {0}" -f $script:GpuIdentity)
+Add-Report "rule:                 >60% 3D utilisation for >60 s invalidates the run (the app's own encode is not counted); a legitimately heavy scene can trip it, so re-run on a quiet host"
+$gpuSummary = Get-GpuSeriesSummary
+if (-not $gpuSummary.Available) {
+    Add-Report "series:               n/a (nvidia-smi unavailable)"
+    Add-Report "host quiet:           unavailable (the host-quiet guard is off; the media gates stand alone and the run is not failed for it)"
+} else {
+    $gpuCsvPath = $null
+    if ($script:GpuCsvWork -and (Test-Path -LiteralPath $script:GpuCsvWork)) {
+        $gpuCsvPath = $Output + ".gpu.csv"
+        try {
+            Copy-Item -LiteralPath $script:GpuCsvWork -Destination $gpuCsvPath -Force
+        } catch {
+            $gpuCsvPath = $null
+            $warnings.Add(("could not write the GPU series next to the recording: {0}" -f $_.Exception.Message))
+        }
+    }
+    Add-Report ("series:               {0}" -f $(if ($gpuCsvPath) { $gpuCsvPath } else { "not written" }))
+    Add-Report ("sampling:             {0:F0} s, nvidia-smi utilization.gpu,memory.used,utilization.encoder" -f $script:GpuSampleIntervalSec)
+    Add-Report ("samples:              {0} ({1} usable, {2} failed)" -f $gpuSummary.Samples, $gpuSummary.Valid, $gpuSummary.Missed)
+    if ($gpuSummary.Valid -eq 0) {
+        # nvidia-smi exists but never answered: unknown is not "quiet".
+        Add-Report "host quiet:           unavailable (nvidia-smi produced no usable sample; the guard is off and the run is not failed for it)"
+    } else {
+        Add-Report ("gpu utilisation:      mean {0}, max {1}, samples > {2:F0}%: {3}, longest continuous > {2:F0}%: {4:F1} s" -f
+            (Fmt-Pct $gpuSummary.Mean), (Fmt-Pct $gpuSummary.Max), $script:GpuBusyPct,
+            $gpuSummary.OverCount, $gpuSummary.Longest)
+        Add-Report ("encoder utilisation:  max {0} (context only; the app's own encode raises this, so it never gates)" -f
+            (Fmt-Pct $gpuSummary.EncoderMax))
+        if ($gpuSummary.InvalidHost) {
+            Add-Report ("host quiet:           NO - {0:F1} s above {1:F0}% exceeds the {2:F0} s sustained limit" -f
+                $gpuSummary.Longest, $script:GpuBusyPct, $script:GpuBusyLimitSec)
+        } else {
+            Add-Report ("host quiet:           yes - longest stretch above {0:F0}% is {1:F1} s (limit {2:F0} s)" -f
+                $script:GpuBusyPct, $gpuSummary.Longest, $script:GpuBusyLimitSec)
+        }
+    }
+}
+Add-Report ""
+Add-Report "--- checks ---"
+foreach ($line in $gateLines) { Add-Report $line }
+Add-Report ""
 foreach ($w in $warnings) { Add-Report ("WARN: {0}" -f $w) }
 
-if ($failures.Count -eq 0) {
+if ($gpuSummary.InvalidHost) {
+    # The host was busy: neither PASS nor FAIL. The media numbers above stay as
+    # evidence, but they cannot attribute anything to the recording pipeline.
+    Add-Report "RESULT: INVALID"
+    Add-Report "reason: host GPU busy: the recording was captured while another application used the GPU"
+    Add-Report ("note: the host held the GPU above {0:F0}% for {1:F1} s (limit {2:F0} s); the app's own encode cannot explain a sustained 3D load, so the media numbers are listed but are not a valid gate" -f
+        $script:GpuBusyPct, $gpuSummary.Longest, $script:GpuBusyLimitSec)
+    if ($failures.Count -gt 0) {
+        foreach ($f in $failures) { Add-Report ("note: media check would have failed: {0}" -f $f) }
+    } else {
+        Add-Report "note: the media checks would have passed, but that result is not usable from this run"
+    }
+    Add-Report "note: a legitimately heavy scene can also hold the GPU above 60% for over 60 s; re-run on a quiet host for a valid gate"
+    $script:Status = 6
+} elseif ($failures.Count -eq 0) {
     Add-Report "RESULT: PASS"
     $script:Status = 0
 } else {
     Add-Report "RESULT: FAIL"
     foreach ($f in $failures) { Add-Report ("reason: {0}" -f $f) }
-    if ($failures[0] -match 'short of the') { $script:Status = 2 }
-    elseif ($failures[0] -match 'A/V duration delta') { $script:Status = 3 }
-    elseif ($failures[0] -match 'missing frames|PTS gap') { $script:Status = 4 }
-    elseif ($failures[0] -match 'no audio') { $script:Status = 5 }
+    $first = $failures[0]
+    if ($first -match 'no audio stream') { $script:Status = 5 }
+    elseif ($first -match '^\[timestamp discontinuity\]') { $script:Status = 4 }
+    elseif ($first -match '^\[A/V gate\]|^\[frame-count gate\]') { $script:Status = 3 }
     else { $script:Status = 2 }
 }
 Add-Report ""
