@@ -198,6 +198,48 @@ Rectangle {
         }
     }
 
+    // The mockup's `.lufs .m` box: a tracked mono kicker over a tabular value,
+    // in a bordered well. `dim` is the bridge's own valid/stale state — the
+    // box keeps showing the -70 floor text, just fainter.
+    component LoudnessBox: Rectangle {
+        id: box
+        property string label
+        property string value
+        property string accessibleName
+        property bool dim: false
+
+        Layout.preferredHeight: 36
+        radius: Theme.radiusSm
+        color: Theme.track
+        border.width: Theme.borderWidth
+        border.color: Theme.lineSoft
+        opacity: box.dim ? 0.55 : 1.0
+
+        Column {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 1
+
+            Text {
+                text: box.label
+                color: Theme.faint
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontMicro
+                font.letterSpacing: 1
+            }
+            Text {
+                text: box.value
+                Accessible.role: Accessible.StaticText
+                Accessible.name: box.accessibleName
+                color: Theme.text
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontTable
+                font.weight: Font.DemiBold
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -517,34 +559,50 @@ Rectangle {
                     }
                 }
 
-                // EBU R128 master loudness. An unset valid bit or a reading
-                // older than 5 s is the dim -70 floor, never -inf.
-                Text {
+                // EBU R128 master loudness, the mockup's three boxed readouts
+                // (INT / TP / LRA). An unset valid bit or a reading older than
+                // 5 s dims that box, never drops it: the -70 floor text stays,
+                // never -inf.
+                RowLayout {
                     Layout.fillWidth: true
                     visible: !root.shortPanel
-                    text: "I " + mixerBridge.masterIntegratedText
-                          + "  ·  TP " + mixerBridge.masterTruePeakText
-                          + "  ·  LRA " + mixerBridge.masterLraText
-                    Accessible.role: Accessible.StaticText
-                    Accessible.name: qsTr("Master integrated %1, true peak %2, loudness range %3")
-                                     .arg(mixerBridge.masterIntegratedText)
-                                     .arg(mixerBridge.masterTruePeakText)
-                                     .arg(mixerBridge.masterLraText)
-                    color: (mixerBridge.masterIntegratedValid
-                            || mixerBridge.masterTruePeakValid)
-                           && !mixerBridge.loudnessStale ? Theme.muted : Theme.faint
-                    opacity: mixerBridge.loudnessStale ? 0.55 : 1.0
-                    elide: Text.ElideRight
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMicro
+                    spacing: Theme.space2
 
+                    HoverHandler { id: loudnessHover }
                     ToolTip.visible: loudnessHover.hovered
                     ToolTip.text: mixerBridge.loudnessStatus
                                   + "\n" + mixerBridge.loudnessAgeText
                                   + "\nA silent or stale reading stays at the -70.0 "
                                   + "floor, never -inf."
                     ToolTip.delay: 300
-                    HoverHandler { id: loudnessHover }
+
+                    LoudnessBox {
+                        Layout.fillWidth: true
+                        label: qsTr("INT")
+                        value: mixerBridge.masterIntegratedText
+                        accessibleName: qsTr("Master integrated loudness %1 LUFS")
+                                        .arg(mixerBridge.masterIntegratedText)
+                        dim: !mixerBridge.masterIntegratedValid
+                             || mixerBridge.loudnessStale
+                    }
+                    LoudnessBox {
+                        Layout.fillWidth: true
+                        label: qsTr("TP")
+                        value: mixerBridge.masterTruePeakText
+                        accessibleName: qsTr("Master true peak %1 dBTP")
+                                        .arg(mixerBridge.masterTruePeakText)
+                        dim: !mixerBridge.masterTruePeakValid
+                             || mixerBridge.loudnessStale
+                    }
+                    LoudnessBox {
+                        Layout.fillWidth: true
+                        label: qsTr("LRA")
+                        value: mixerBridge.masterLraText
+                        accessibleName: qsTr("Master loudness range %1 LU")
+                                        .arg(mixerBridge.masterLraText)
+                        dim: !mixerBridge.masterLraValid
+                             || mixerBridge.loudnessStale
+                    }
                 }
 
                 Text {

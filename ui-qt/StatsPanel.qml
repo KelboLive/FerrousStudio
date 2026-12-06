@@ -10,9 +10,10 @@ import QtQuick.Layouts
 // are `visible: false`, which Qt Quick Layouts ignore, so the 1-4 column
 // reflow closes the gap automatically.
 //
-// Style: the instrument cluster in docs/mockups/ui-studio-v4.html (tracked mono
-// group labels, one right-aligned number per row, a 3 px ceiling bar where the
-// engine reports one). Progress bars appear only where a value has a natural
+// Style: the instrument cluster in docs/mockups/ui-studio-v4.html (a spark
+// strip of the last frame-time samples, tracked mono group labels, one
+// right-aligned number per row, a 3 px ceiling bar where the engine reports
+// one). Progress bars appear only where a value has a natural
 // ceiling (frame time as a share of the observed frame interval, CPU/GPU 0-100 %,
 // memory shares); counters without a ceiling stay plain readouts, and a readout
 // with no sample prints the bridge's own "no data" text, never a zero.
@@ -93,6 +94,32 @@ Rectangle {
         if (status === "idle")
             return Theme.muted
         return Theme.text
+    }
+
+    // The mockup's `.spark` strip: the last eight frame-time samples as bars,
+    // real history from the bridge's graph series — no new sampling, and empty
+    // (hidden) until the sampler has at least two samples. Never fabricated.
+    function sparkHeights(series) {
+        for (var i = 0; i < series.length; ++i) {
+            if (series[i].id !== "frameMs" || series[i].valid !== true)
+                continue
+            const values = series[i].values
+            const start = Math.max(0, values.length - 8)
+            if (values.length - start < 2)
+                return []
+            let peak = 0
+            for (let j = start; j < values.length; ++j)
+                peak = Math.max(peak, Number(values[j]))
+            if (peak <= 0)
+                return []
+            const bars = []
+            for (let k = start; k < values.length; ++k) {
+                const v = Number(values[k])
+                bars.push(v >= 0 ? Math.max(0.08, Math.min(1, v / peak)) : 0.08)
+            }
+            return bars
+        }
+        return []
     }
 
     function outputColor(stateText) {
@@ -195,6 +222,32 @@ Rectangle {
                 spacing: Theme.space4
 
                 // ------------------------------------------ instrument cluster
+                // The mockup's spark strip sits above the readouts: the last
+                // eight frame-time samples, tallest = worst of the window.
+                RowLayout {
+                    id: sparkRow
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 18
+                    visible: sparkRow.heights.length > 0
+                    spacing: 2
+
+                    property var heights: root.sparkHeights(statsBridge.graphSeries)
+
+                    Repeater {
+                        model: sparkRow.heights
+
+                        delegate: Rectangle {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignBottom
+                            Layout.preferredHeight: 18 * Math.max(0.08,
+                                                               Math.min(1, Number(modelData)))
+                            radius: 2
+                            color: Theme.accent2
+                        }
+                    }
+                }
+
                 GridLayout {
                     Layout.fillWidth: true
                     columns: statsBridge.columns

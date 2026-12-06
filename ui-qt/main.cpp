@@ -55,6 +55,7 @@
 
 #include <objbase.h>
 #include <windows.h>
+#include <dwmapi.h>
 #include <psapi.h>
 
 #pragma comment(lib, "psapi.lib")
@@ -142,6 +143,26 @@ bool osAnimationsEnabled()
     if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0))
         return enabled != FALSE;
     return true;
+}
+
+// Dark native caption. The title bar and resize frame follow the Windows
+// theme, so on a light desktop the graphite shell wears a white caption and
+// frame band (sampled #f3f3f3 in the verify capture). DWMWA_USE_IMMERSIVE_
+// DARK_MODE flips it per window; attribute 20 is Win10 2004+, 19 the 1809/
+// 1903 spelling. Failure is cosmetic only (the caption stays light), so it
+// is logged and ignored.
+void applyDarkCaption(HWND hwnd)
+{
+    if (hwnd == nullptr)
+        return;
+    const BOOL dark = TRUE;
+    HRESULT hr = DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */,
+                                       &dark, sizeof(dark));
+    if (FAILED(hr))
+        hr = DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+    if (FAILED(hr))
+        qWarning().noquote() << "[caption] immersive dark mode unavailable (hr=0x"
+                             << QString::number(static_cast<qulonglong>(hr), 16) << ")";
 }
 
 } // namespace
@@ -853,6 +874,10 @@ int main(int argc, char *argv[])
             startupSize.setHeight(qMin(startupSize.height(), qMax(480, available.height() - 80)));
         }
         window->resize(startupSize);
+        // Dark caption before first paint: winId() forces the native window
+        // into existence now, so the attribute lands before the light caption
+        // is ever shown.
+        applyDarkCaption(reinterpret_cast<HWND>(window->winId()));
         // RegisterHotKey targets the main window; WM_HOTKEY is then delivered
         // to it and consumed by HotkeysBridge's native event filter.
         hotkeys.setWindow(window);

@@ -153,15 +153,19 @@ Rectangle {
             spacing: Theme.space3
 
             // ---------------------------------------------------------- header
-            // Two different switches, in two rows so neither is cryptic:
+            // One row, as in the mockup's dock header: a switch on the left,
+            // the frame switch and the resolution chip on the right. Two
+            // different switches, kept apart by the spacer so neither reads as
+            // cryptic:
             //   * Horizontal | Vertical picks the SOURCE canvas — which engine
             //     ring this pane demands (16:9 program, or the 9:16 vertical
             //     canvas). It is the only switch here that changes the picture.
-            //   * Studio | Program | Vertical (below) only changes the guides
-            //     drawn around that one picture.
-            // The mockup puts the frame switch and the resolution chip in the
-            // dock header; KDDW owns the 30 px title bar and DockRail is the
-            // one header a dock guest has, so the strip lives in the body.
+            //   * Studio | Program | Vertical only changes the guides drawn
+            //     around that one picture.
+            // The chip carries the aspect ("1080p · 9:16" in vertical mode),
+            // so the old standalone 16:9/9:16 text is gone. KDDW owns the 30 px
+            // title bar and DockRail is the one header a dock guest has, so
+            // the strip lives in the body.
             RowLayout {
                 Layout.fillWidth: true
                 spacing: Theme.space3
@@ -189,22 +193,6 @@ Rectangle {
 
                 Item { Layout.fillWidth: true }
 
-                Text {
-                    text: root.verticalCanvas ? "9:16" : "16:9"
-                    color: Theme.faint
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMeta
-                    Accessible.role: Accessible.StaticText
-                    Accessible.name: root.verticalCanvas
-                                     ? qsTr("Vertical canvas, 9 by 16")
-                                     : qsTr("Horizontal canvas, 16 by 9")
-                }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Theme.space3
-
                 FerrousSegmented {
                     id: frameSwitch
                     segmentHeight: Theme.controlSm
@@ -229,8 +217,6 @@ Rectangle {
                     ToolTip.visible: frameHover.hovered && !verifyMode
                     ToolTip.text: qsTr("Frame only: the program picture is the same in all three")
                 }
-
-                Item { Layout.fillWidth: true }
 
                 // Header fact, as in the mockup (the app bar's profile string).
                 Rectangle {
