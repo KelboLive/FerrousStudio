@@ -187,7 +187,7 @@ pub fn list_adapters() -> Result<Vec<Adapter>> {
 pub fn list_hardware_encoders(codec: Codec) -> Result<Vec<EncoderMft>> {
     use windows::Win32::Media::MediaFoundation::{
         IMFActivate, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264,
-        MFVideoFormat_HEVC, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+        MFVideoFormat_HEVC, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
         MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_REGISTER_TYPE_INFO,
         MF_SA_D3D11_AWARE, MFSTARTUP_FULL,
     };
@@ -215,9 +215,9 @@ pub fn list_hardware_encoders(codec: Codec) -> Result<Vec<EncoderMft>> {
         unsafe {
             MFTEnumEx(
                 MFT_CATEGORY_VIDEO_ENCODER,
-                (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32,
+                MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
                 None,
-                Some(&output_type),
+                Some(&output_type as *const _),
                 &mut activates,
                 &mut count,
             )
@@ -231,18 +231,26 @@ pub fn list_hardware_encoders(codec: Codec) -> Result<Vec<EncoderMft>> {
             for entry in slice {
                 let Some(activate) = entry else { continue };
                 // SAFETY: `activate` is a live IMFActivate from the array above.
-                let name = unsafe { activate.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute) }
-                    .map(|(ptr, _len)| {
-                        // SAFETY: GetAllocatedString CoTaskMemAlloc's a NUL-terminated wide string
-                        // that the caller owns; read it, then free it (TODO(verify): confirm
-                        // GetAllocatedString does not already wrap this in windows-rs 0.62 — if it
-                        // returns an owned `PWSTR` type with its own Drop, this explicit free would
-                        // double-free).
-                        let s = unsafe { ptr.to_string() }.unwrap_or_default();
-                        unsafe { CoTaskMemFree(Some(ptr.0 as *const _)) };
+                // windows-rs 0.62's GetAllocatedString fills a PWSTR + length and returns (); the
+                // string is CoTaskMemAlloc'd and is ours to free after copying it.
+                let mut name_ptr = windows::core::PWSTR::null();
+                let mut name_len = 0u32;
+                let name = match unsafe {
+                    activate.GetAllocatedString(
+                        &MFT_FRIENDLY_NAME_Attribute,
+                        &mut name_ptr,
+                        &mut name_len,
+                    )
+                } {
+                    Ok(()) if !name_ptr.is_null() => {
+                        // SAFETY: NUL-terminated wide string owned by this call site.
+                        let s = unsafe { name_ptr.to_string() }.unwrap_or_default();
+                        // SAFETY: CoTaskMemAlloc'd above; freed once here.
+                        unsafe { CoTaskMemFree(Some(name_ptr.0 as *const _)) };
                         s
-                    })
-                    .unwrap_or_else(|_| "(unnamed)".to_string());
+                    }
+                    _ => "(unnamed)".to_string(),
+                };
                 let clsid = unsafe {
                     activate.GetGUID(&windows::Win32::Media::MediaFoundation::MFT_TRANSFORM_CLSID_Attribute)
                 }

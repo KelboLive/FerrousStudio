@@ -2034,6 +2034,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrous-ffgpu"
+version = "1.1.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ferrous-ffi"
 version = "1.1.6"
 dependencies = [
@@ -2117,6 +2126,18 @@ dependencies = [
  "anyhow",
  "image",
  "tract-onnx",
+]
+
+[[package]]
+name = "ferrous-mf-encode"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossbeam-channel",
+ "log",
+ "parking_lot",
+ "thiserror 2.0.21",
+ "windows",
 ]
 
 [[package]]
