@@ -1215,6 +1215,58 @@ FerrousCode ferrous_engine_log_path(struct FerrousEngine *handle, char **out);
 FerrousCode ferrous_engine_renderer(struct FerrousEngine *handle, char **out);
 
 /**
+ * Composes one scene item on its own for a source projector (or screenshot).
+ *
+ * `source_id` is a scene item id from the collection (`ferrous_scene_*`/`ferrous_source_*`
+ * report them); `0` clears the watch. The engine renders that one item alone, at its own size
+ * shrunk to fit the canvas, about 30 times a second, into the cache read by
+ * [`ferrous_engine_source_view`]. **Only one item is watched at a time**: watching another
+ * replaces the previous one and drops its last picture, which is the documented limit of the
+ * egui path this mirrors (`Engine::watch_source`).
+ *
+ * The item is composed through the same renderer as the program canvas, so a source that is
+ * already live is never captured twice. Nothing extra runs while no item is watched.
+ *
+ * Returns `FERROUS_E_INVALID` for a null handle, `FERROUS_E_NOT_RUNNING` when no engine is
+ * running, `FERROUS_E_AGAIN`/`FERROUS_E_BUSY` while it is starting or a synchronous command
+ * holds it (retry on the next tick).
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_engine_watch_source(struct FerrousEngine *handle, uint64_t source_id);
+
+/**
+ * Copies the watched item's newest RGBA8 picture into a caller-supplied buffer.
+ *
+ * The picture is the one [`ferrous_engine_watch_source`] composes: `width x height` pixels,
+ * four bytes per pixel, RGBA (not BGRA), every alpha 255, rows top-down, tightly packed.
+ *
+ * **Ownership.** The caller supplies `out`/`capacity`; this ABI never returns a pointer into
+ * the engine and never holds one across calls, so the buffer may live anywhere the caller
+ * likes and may be reused for every frame. `written` is the byte count copied. A caller with no
+ * buffer yet asks for the size first: `out = NULL`, `capacity = 0`, which reports `width` and
+ * `height` (and `serial`) without copying. `capacity` must then be at least
+ * `width * height * 4` for a copy; a smaller buffer is refused with `FERROUS_E_INVALID` and the
+ * size that is needed, so the caller can grow once and retry.
+ *
+ * `serial` is both an input and an output: pass the serial the caller already has in `out`
+ * (0 for none). When the newest frame is that same serial the call answers `FERROUS_E_AGAIN`
+ * and copies nothing - the common case for a window that ticks faster than the 30 fps compose.
+ * On `FERROUS_OK` it holds the copied frame's serial, on `FERROUS_E_INVALID` the current one.
+ *
+ * Other results: `FERROUS_E_AGAIN` when no picture has been composed yet (nothing watched, the
+ * item is not live, or the first frame has not arrived); `FERROUS_E_INVALID` for a null
+ * `width`/`height`/`serial`/`written`, `out` null with a non-zero `capacity`, or a buffer that
+ * is too small; `FERROUS_E_NOT_RUNNING` when no engine is running.
+ *
+ * # Safety
+ * `handle` must be live; `width`/`height`/`serial`/`written` must be writable; `out` must be
+ * writable for `capacity` bytes and may be null only when `capacity` is 0.
+ */
+FerrousCode ferrous_engine_source_view(struct FerrousEngine *handle, uint32_t *width, uint32_t *height, uint64_t *serial, uint8_t *out, uint32_t capacity, uint32_t *written);
+
+/**
  * Polls at most one event into `out`.
  *
  * Returns 1 when an event was written, 0 when the queue is empty, and `FERROUS_E_INVALID` (-1)

@@ -1240,6 +1240,170 @@ pub unsafe extern "C" fn ferrous_engine_renderer(
     })
 }
 
+/// Composes one scene item on its own for a source projector (or screenshot).
+///
+/// `source_id` is a scene item id from the collection (`ferrous_scene_*`/`ferrous_source_*`
+/// report them); `0` clears the watch. The engine renders that one item alone, at its own size
+/// shrunk to fit the canvas, about 30 times a second, into the cache read by
+/// [`ferrous_engine_source_view`]. **Only one item is watched at a time**: watching another
+/// replaces the previous one and drops its last picture, which is the documented limit of the
+/// egui path this mirrors (`Engine::watch_source`).
+///
+/// The item is composed through the same renderer as the program canvas, so a source that is
+/// already live is never captured twice. Nothing extra runs while no item is watched.
+///
+/// Returns `FERROUS_E_INVALID` for a null handle, `FERROUS_E_NOT_RUNNING` when no engine is
+/// running, `FERROUS_E_AGAIN`/`FERROUS_E_BUSY` while it is starting or a synchronous command
+/// holds it (retry on the next tick).
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_engine_watch_source(
+    handle: *mut FerrousEngine,
+    source_id: u64,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // 0 is "watch nothing", not item 0 (item ids start at 1).
+        let watched = (source_id != 0).then_some(source_id);
+        match handle
+            .inner
+            .try_with_running(|engine| engine.watch_source(watched))
+        {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Copies the watched item's newest RGBA8 picture into a caller-supplied buffer.
+///
+/// The picture is the one [`ferrous_engine_watch_source`] composes: `width x height` pixels,
+/// four bytes per pixel, RGBA (not BGRA), every alpha 255, rows top-down, tightly packed.
+///
+/// **Ownership.** The caller supplies `out`/`capacity`; this ABI never returns a pointer into
+/// the engine and never holds one across calls, so the buffer may live anywhere the caller
+/// likes and may be reused for every frame. `written` is the byte count copied. A caller with no
+/// buffer yet asks for the size first: `out = NULL`, `capacity = 0`, which reports `width` and
+/// `height` (and `serial`) without copying. `capacity` must then be at least
+/// `width * height * 4` for a copy; a smaller buffer is refused with `FERROUS_E_INVALID` and the
+/// size that is needed, so the caller can grow once and retry.
+///
+/// `serial` is both an input and an output: pass the serial the caller already has in `out`
+/// (0 for none). When the newest frame is that same serial the call answers `FERROUS_E_AGAIN`
+/// and copies nothing - the common case for a window that ticks faster than the 30 fps compose.
+/// On `FERROUS_OK` it holds the copied frame's serial, on `FERROUS_E_INVALID` the current one.
+///
+/// Other results: `FERROUS_E_AGAIN` when no picture has been composed yet (nothing watched, the
+/// item is not live, or the first frame has not arrived); `FERROUS_E_INVALID` for a null
+/// `width`/`height`/`serial`/`written`, `out` null with a non-zero `capacity`, or a buffer that
+/// is too small; `FERROUS_E_NOT_RUNNING` when no engine is running.
+///
+/// # Safety
+/// `handle` must be live; `width`/`height`/`serial`/`written` must be writable; `out` must be
+/// writable for `capacity` bytes and may be null only when `capacity` is 0.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_engine_source_view(
+    handle: *mut FerrousEngine,
+    width: *mut u32,
+    height: *mut u32,
+    serial: *mut u64,
+    out: *mut u8,
+    capacity: u32,
+    written: *mut u32,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if width.is_null() || height.is_null() || serial.is_null() || written.is_null() {
+            return FERROUS_E_INVALID;
+        }
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // SAFETY: writable per the contract; the caller's last serial is the input value.
+        let (last_serial, has_buffer) = unsafe { (*serial, !out.is_null()) };
+        if !has_buffer && capacity != 0 {
+            // A capacity without a buffer is a contract error, not "size please".
+            return FERROUS_E_INVALID;
+        }
+        // Argument validation is done: from here the outputs are always written.
+        // SAFETY: writable per the contract.
+        unsafe {
+            *written = 0;
+            *width = 0;
+            *height = 0;
+        }
+        // The Arc clone is a refcount bump, not a copy: the picture itself was allocated by the
+        // render thread and is shared with the egui shell. The engine lock is held only for the
+        // clone; the copy into `out` happens outside it.
+        let frame = match handle.inner.try_with_running(|engine| engine.source_view()) {
+            Ok(frame) => frame,
+            Err(code) => return code,
+        };
+        let Some(frame) = frame else {
+            return FERROUS_E_AGAIN;
+        };
+        let (w, h) = (frame.width, frame.height);
+        let needed = u64::from(w) * u64::from(h) * 4;
+        // SAFETY: writable per the contract.
+        unsafe {
+            *width = w;
+            *height = h;
+        }
+        if needed == 0 || needed > u64::from(u32::MAX) {
+            return FERROUS_E_AGAIN;
+        }
+        if !has_buffer {
+            // Size query (out = NULL, capacity = 0).
+            // SAFETY: writable per the contract.
+            unsafe { *serial = frame.serial };
+            return FERROUS_OK;
+        }
+        if needed > u64::from(capacity) {
+            remember_error(
+                handle,
+                format!(
+                    "source view is {w}x{h} ({needed} bytes) but the buffer holds {capacity}; \
+                     ask for the size with out=NULL and capacity 0"
+                ),
+            );
+            // SAFETY: writable per the contract.
+            unsafe { *serial = frame.serial };
+            return FERROUS_E_INVALID;
+        }
+        if frame.serial == last_serial {
+            // The caller already holds this frame; nothing to copy.
+            return FERROUS_E_AGAIN;
+        }
+        if frame.rgba.len() < needed as usize {
+            remember_error(
+                handle,
+                format!(
+                    "source view is {w}x{h} but its buffer holds {} bytes",
+                    frame.rgba.len()
+                ),
+            );
+            return FERROUS_E_ENGINE;
+        }
+        // SAFETY: `out` is writable for `capacity >= needed` bytes and `rgba` holds `needed`
+        // bytes; the regions cannot overlap because `out` is the caller's own buffer.
+        unsafe {
+            ptr::copy_nonoverlapping(frame.rgba.as_ptr(), out, needed as usize);
+            *serial = frame.serial;
+            *written = needed as u32;
+        }
+        FERROUS_OK
+    })
+}
+
 /// # Safety
 /// `handle` must be null or a pointer returned by [`ferrous_engine_create`] /
 /// [`ferrous_engine_start_async`] that has not been destroyed yet.
@@ -1383,5 +1547,375 @@ mod tests {
         assert_eq!(gpu["reason"], "DXGI_ERROR_DEVICE_REMOVED");
         assert!(gpu["epoch"].is_u64());
         assert!(gpu["resets"].is_u64());
+    }
+
+    // ---- source projector (watch_source + source_view) --------------------
+
+    /// Every pointer of the view call is mandatory, a capacity without a buffer is a contract
+    /// error (not a size query), and a null handle is refused before anything is read - all
+    /// without starting an engine, so this is the cheap argument contract.
+    #[test]
+    fn source_view_and_watch_reject_bad_arguments() {
+        let mut width = 7u32;
+        let mut height = 7u32;
+        let mut serial = 7u64;
+        let mut written = 7u32;
+        let mut buffer = [0u8; 16];
+        // SAFETY: null handles are explicitly allowed by the contract; the output pointers below
+        // point at live locals and `buffer` is 16 writable bytes.
+        unsafe {
+            assert_eq!(
+                ferrous_engine_watch_source(ptr::null_mut(), 1),
+                FERROUS_E_INVALID
+            );
+            assert_eq!(
+                ferrous_engine_source_view(
+                    ptr::null_mut(),
+                    &mut width,
+                    &mut height,
+                    &mut serial,
+                    ptr::null_mut(),
+                    0,
+                    &mut written,
+                ),
+                FERROUS_E_INVALID,
+                "a null handle is refused before the outputs are touched"
+            );
+        }
+
+        let _g = crate::test_engine_lock();
+        // SAFETY: the handle is destroyed exactly once at the end of the test (create itself is
+        // a safe call).
+        let handle = crate::ferrous_engine_create();
+        assert!(!handle.is_null(), "engine failed to start");
+        // SAFETY: live handle; every pointer points at a live local, and the null cases are what
+        // is being asserted.
+        unsafe {
+            assert_eq!(
+                ferrous_engine_source_view(
+                    handle,
+                    ptr::null_mut(),
+                    &mut height,
+                    &mut serial,
+                    ptr::null_mut(),
+                    0,
+                    &mut written
+                ),
+                FERROUS_E_INVALID
+            );
+            assert_eq!(
+                ferrous_engine_source_view(
+                    handle,
+                    &mut width,
+                    ptr::null_mut(),
+                    &mut serial,
+                    ptr::null_mut(),
+                    0,
+                    &mut written
+                ),
+                FERROUS_E_INVALID
+            );
+            assert_eq!(
+                ferrous_engine_source_view(
+                    handle,
+                    &mut width,
+                    &mut height,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    &mut written
+                ),
+                FERROUS_E_INVALID
+            );
+            assert_eq!(
+                ferrous_engine_source_view(
+                    handle,
+                    &mut width,
+                    &mut height,
+                    &mut serial,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut()
+                ),
+                FERROUS_E_INVALID
+            );
+            // A buffer with no capacity is not an error by itself: with no picture composed the
+            // answer is "again", the size check only applies once a frame exists.
+            assert_eq!(
+                ferrous_engine_source_view(
+                    handle,
+                    &mut width,
+                    &mut height,
+                    &mut serial,
+                    buffer.as_mut_ptr(),
+                    0,
+                    &mut written
+                ),
+                FERROUS_E_AGAIN
+            );
+            assert_eq!(
+                ferrous_engine_source_view(
+                    handle,
+                    &mut width,
+                    &mut height,
+                    &mut serial,
+                    ptr::null_mut(),
+                    16,
+                    &mut written
+                ),
+                FERROUS_E_INVALID,
+                "a capacity without a buffer is a contract error"
+            );
+        }
+        // SAFETY: created above, destroyed exactly once.
+        unsafe { crate::ferrous_engine_destroy(handle) };
+    }
+
+    /// Nothing is watched: there is no picture to report, so the call answers "again" with a zero
+    /// size and copies nothing - the state a source projector window is in before it opens.
+    #[test]
+    fn an_unwatched_source_view_has_no_picture() {
+        let _g = crate::test_engine_lock();
+        // SAFETY: the handle is destroyed exactly once at the end of the test (create itself is
+        // a safe call).
+        let handle = crate::ferrous_engine_create();
+        assert!(!handle.is_null(), "engine failed to start");
+        let mut width = u32::MAX;
+        let mut height = u32::MAX;
+        let mut serial = 0u64;
+        let mut written = u32::MAX;
+        let mut buffer = [0u8; 64];
+        // SAFETY: live handle, live outputs, 64 writable bytes.
+        unsafe {
+            assert_eq!(
+                ferrous_engine_source_view(
+                    handle,
+                    &mut width,
+                    &mut height,
+                    &mut serial,
+                    ptr::null_mut(),
+                    0,
+                    &mut written
+                ),
+                FERROUS_E_AGAIN
+            );
+            assert_eq!((width, height), (0, 0));
+            assert_eq!(written, 0);
+            assert_eq!(
+                ferrous_engine_source_view(
+                    handle,
+                    &mut width,
+                    &mut height,
+                    &mut serial,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    &mut written
+                ),
+                FERROUS_E_AGAIN
+            );
+            assert_eq!(written, 0);
+        }
+        // SAFETY: created above, destroyed exactly once.
+        unsafe { crate::ferrous_engine_destroy(handle) };
+    }
+
+    /// The clear path: watching an id then 0 both succeed, and clearing leaves no picture behind
+    /// for the next call. The id need not exist - the engine simply never composes a frame for it.
+    #[test]
+    fn watching_and_clearing_round_trips_through_the_ffi() {
+        let _g = crate::test_engine_lock();
+        // SAFETY: the handle is destroyed exactly once at the end of the test (create itself is
+        // a safe call).
+        let handle = crate::ferrous_engine_create();
+        assert!(!handle.is_null(), "engine failed to start");
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut serial = 0u64;
+        let mut written = 0u32;
+        // SAFETY: live handle, live outputs; item 42 does not exist, which is the point.
+        unsafe {
+            assert_eq!(ferrous_engine_watch_source(handle, 42), FERROUS_OK);
+            assert_eq!(
+                ferrous_engine_source_view(
+                    handle,
+                    &mut width,
+                    &mut height,
+                    &mut serial,
+                    ptr::null_mut(),
+                    0,
+                    &mut written
+                ),
+                FERROUS_E_AGAIN,
+                "an id that does not exist composes nothing"
+            );
+            assert_eq!(ferrous_engine_watch_source(handle, 0), FERROUS_OK);
+            assert_eq!(
+                ferrous_engine_source_view(
+                    handle,
+                    &mut width,
+                    &mut height,
+                    &mut serial,
+                    ptr::null_mut(),
+                    0,
+                    &mut written
+                ),
+                FERROUS_E_AGAIN
+            );
+            assert_eq!((width, height), (0, 0));
+        }
+        // SAFETY: created above, destroyed exactly once.
+        unsafe { crate::ferrous_engine_destroy(handle) };
+    }
+
+    /// The whole path with a picture: a synthetic test-pattern item is composed by the watched
+    /// item alone, `source_view` reports its size and serial, a size query works, an exact-size
+    /// copy round-trips and a second call with that serial copies nothing.
+    ///
+    /// The test pattern is the one source kind that needs no capture permission and no hardware;
+    /// if this build's compositor cannot deliver one within the timeout the test says so and
+    /// skips, because that is a machine property, not an ABI property.
+    #[test]
+    fn a_watched_test_pattern_publishes_a_frame_and_copies_it() {
+        use std::ffi::CString;
+        use std::time::{Duration, Instant};
+
+        let _g = crate::test_engine_lock();
+        // SAFETY: the handle is destroyed exactly once at the end of the test (create itself is
+        // a safe call).
+        let handle = crate::ferrous_engine_create();
+        assert!(!handle.is_null(), "engine failed to start");
+
+        let mut id = 0u64;
+        // SAFETY: live handle; the JSON is NUL-terminated and `id` is writable.
+        unsafe {
+            let item = CString::new(
+                r#"{"name":"Bars","visible":true,"source":{"kind":"test_pattern","width":320,"height":180}}"#,
+            )
+            .expect("no interior NUL");
+            assert_eq!(
+                crate::ferrous_source_add_json(handle, 0, item.as_ptr(), &mut id),
+                FERROUS_OK,
+                "a test pattern is a synthetic source and always creatable"
+            );
+            assert_eq!(ferrous_engine_watch_source(handle, id), FERROUS_OK);
+        }
+
+        // The render thread composes the watched item about 30 times a second; wait for one.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut serial = 0u64;
+        let mut written = 0u32;
+        let mut code = FERROUS_E_AGAIN;
+        while Instant::now() < deadline {
+            // SAFETY: live handle, live outputs, no buffer (size query).
+            code = unsafe {
+                ferrous_engine_source_view(
+                    handle,
+                    &mut width,
+                    &mut height,
+                    &mut serial,
+                    ptr::null_mut(),
+                    0,
+                    &mut written,
+                )
+            };
+            if code == FERROUS_OK && width > 0 && height > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if code != FERROUS_OK || width == 0 || height == 0 {
+            eprintln!("skipped: no watched test-pattern frame within 5 s (code {code})");
+            // SAFETY: created above, destroyed exactly once.
+            unsafe { crate::ferrous_engine_destroy(handle) };
+            return;
+        }
+
+        assert_eq!(width, 320, "the picture is the item's own size");
+        assert_eq!(height, 180);
+        assert!(serial > 0, "a published frame carries the engine serial");
+        assert_eq!(written, 0, "a size query copies nothing");
+
+        let mut buffer = vec![0u8; width as usize * height as usize * 4];
+        let mut copy_serial = 0u64;
+        // SAFETY: live handle; the buffer is exactly the reported size.
+        let copied = unsafe {
+            ferrous_engine_source_view(
+                handle,
+                &mut width,
+                &mut height,
+                &mut copy_serial,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                &mut written,
+            )
+        };
+        // The frame may have advanced since the size query, which only changes the serial.
+        assert!(
+            copied == FERROUS_OK || copied == FERROUS_E_AGAIN,
+            "copy answered {copied}"
+        );
+        if copied == FERROUS_OK {
+            assert_eq!(written as usize, buffer.len());
+            assert!(
+                copy_serial >= serial,
+                "the copy reports the newest serial ({copy_serial}) at least the queried one ({serial})"
+            );
+            // RGBA, opaque: at least one pixel has alpha 255 (the engine writes 255 everywhere).
+            assert!(
+                buffer.chunks_exact(4).any(|px| px[3] == 255),
+                "the picture is RGBA with opaque pixels"
+            );
+
+            // The same serial again is "again": a 30 fps picture and a faster window do not copy
+            // the same frame twice. A new frame can land between two calls, so an OK answer just
+            // advances the serial and the next call must be the "again" one.
+            let mut again = FERROUS_OK;
+            for attempt in 0..5 {
+                let mut again_written = u32::MAX;
+                // SAFETY: live handle, live outputs, the same buffer.
+                again = unsafe {
+                    ferrous_engine_source_view(
+                        handle,
+                        &mut width,
+                        &mut height,
+                        &mut copy_serial,
+                        buffer.as_mut_ptr(),
+                        buffer.len() as u32,
+                        &mut again_written,
+                    )
+                };
+                if again == FERROUS_E_AGAIN {
+                    assert_eq!(again_written, 0, "an unchanged serial copies nothing");
+                    break;
+                }
+                assert_eq!(again, FERROUS_OK, "attempt {attempt} answered {again}");
+            }
+            assert_eq!(
+                again, FERROUS_E_AGAIN,
+                "a frame the caller already holds must not be copied again"
+            );
+        }
+
+        // Clear the watch: the next window (or the same one reopened) starts from nothing.
+        // SAFETY: live handle.
+        unsafe {
+            assert_eq!(ferrous_engine_watch_source(handle, 0), FERROUS_OK);
+            assert_eq!(
+                ferrous_engine_source_view(
+                    handle,
+                    &mut width,
+                    &mut height,
+                    &mut serial,
+                    ptr::null_mut(),
+                    0,
+                    &mut written
+                ),
+                FERROUS_E_AGAIN
+            );
+        }
+        // SAFETY: created above, destroyed exactly once.
+        unsafe { crate::ferrous_engine_destroy(handle) };
     }
 }
