@@ -184,6 +184,25 @@ Rectangle {
         return id.toUpperCase()
     }
 
+    // The budget brief's own targets for the four counters a regression moves
+    // first (docs/PIPELINE-REBUILD-BRIEF.md §6): one composition per frame,
+    // no copies, no read-backs, no skipped frames. Printed beside the value,
+    // never invented per sample.
+    function counterTarget(id) {
+        if (id === "compose")
+            return 1
+        return 0
+    }
+
+    // A counter over its target is the one thing that turns amber; at or under
+    // it stays ink. `text` is the bridge's formatted value ("1.00", "0").
+    function counterOverTarget(id, text) {
+        const value = parseFloat(String(text))
+        if (!isFinite(value))
+            return false
+        return value > root.counterTarget(id) + 1e-9
+    }
+
     // One horizontal rule, dashed, drawn by hand: Canvas 2D in Qt 6.8 has no
     // portable setLineDash, and a fake has to survive every device pixel ratio.
     function dashedLine(ctx, x0, x1, y, dash, gap) {
@@ -215,13 +234,15 @@ Rectangle {
         const plotW = right - left
         const plotH = bottom - top
 
-        // Grid: 0, half, max, with the value at the left of each line.
+        // Grid: five lines (the mockup's 24/18/12/6/0 rungs), with the value
+        // at the left of each. Five was measured as the most a 152 px chart
+        // takes without the labels colliding with the bars.
         const mono = Theme.fontMicro + "px '" + Theme.monoFont + "'"
         ctx.font = mono
         ctx.lineWidth = 1
         ctx.textBaseline = "middle"
-        for (let i = 0; i <= 2; ++i) {
-            const y = top + plotH * i / 2
+        for (let i = 0; i <= 4; ++i) {
+            const y = top + plotH * i / 4
             ctx.strokeStyle = String(Theme.lineSoft)
             ctx.beginPath()
             ctx.moveTo(left, y)
@@ -229,7 +250,7 @@ Rectangle {
             ctx.stroke()
             ctx.fillStyle = String(Theme.faint)
             ctx.textAlign = "right"
-            const value = root.frameAxisMax * (1 - i / 2)
+            const value = root.frameAxisMax * (1 - i / 4)
             ctx.fillText((value >= 10 ? Math.round(value) : value.toFixed(1)),
                          left - Theme.space2, y)
         }
@@ -274,6 +295,38 @@ Rectangle {
         ctx.textBaseline = "bottom"
         ctx.fillText(qsTr("%1 ms").arg(root.frameDeadline.toFixed(1)),
                      right - 2, deadlineY - 1)
+
+        // The peak callout: the mockup's labelled chip over the one bar that
+        // went furthest (`.chart .call`). Only a measured peak gets one; the
+        // empty state below owns the "no data" case.
+        if (root.frameHasData && root.framePeak > 0) {
+            let peakIndex = 0
+            for (let i = 0; i < count; ++i) {
+                if (values[i] > values[peakIndex])
+                    peakIndex = i
+            }
+            const label = qsTr("peak %1 ms").arg(root.framePeak.toFixed(1))
+            ctx.font = Theme.fontMicro + "px '" + Theme.monoFont + "'"
+            const textW = ctx.measureText(label).width
+            const chipW = Math.min(plotW, textW + 10)
+            const chipX = Math.max(left, Math.min(left + peakIndex * barW + barW / 2 - chipW / 2,
+                                                  right - chipW))
+            const chipY = top + 2
+            ctx.fillStyle = "rgba(255, 77, 109, 0.10)"
+            ctx.fillRect(chipX, chipY, chipW, 13)
+            ctx.strokeStyle = "rgba(255, 77, 109, 0.38)"
+            ctx.strokeRect(chipX + 0.5, chipY + 0.5, chipW - 1, 12)
+            ctx.fillStyle = String(Theme.warn)
+            ctx.textAlign = "left"
+            ctx.textBaseline = "middle"
+            ctx.fillText(label, chipX + 5, chipY + 7)
+            // The 13 px leader from the chip down to the plot.
+            ctx.strokeStyle = "rgba(255, 77, 109, 0.45)"
+            ctx.beginPath()
+            ctx.moveTo(chipX + 14, chipY + 13)
+            ctx.lineTo(chipX + 14, chipY + 26)
+            ctx.stroke()
+        }
 
         // The empty state is drawn, not animated: fewer than 10 frames measured.
         if (!root.frameHasData) {
@@ -770,15 +823,38 @@ Rectangle {
                                         elide: Text.ElideRight
                                     }
 
-                                    Text {
+                                    // Value + the target it is measured
+                                    // against, on one baseline (mockup
+                                    // `.counter .v em`).
+                                    RowLayout {
                                         Layout.fillWidth: true
-                                        text: statsBridge.stageWork ? counterCell.text
-                                                                    : qsTr("no data")
-                                        color: statsBridge.stageWork ? Theme.text : Theme.faint
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: statsBridge.stageWork
-                                                         ? Theme.fontTitle : Theme.fontMicro
-                                        elide: Text.ElideRight
+                                        spacing: Theme.space1
+
+                                        Text {
+                                            Layout.minimumWidth: 0
+                                            text: statsBridge.stageWork ? counterCell.text
+                                                                        : qsTr("no data")
+                                            color: !statsBridge.stageWork ? Theme.faint
+                                                   : root.counterOverTarget(counterCell.stageId,
+                                                                            counterCell.text)
+                                                     ? Theme.warn : Theme.text
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: statsBridge.stageWork
+                                                             ? Theme.fontTitle : Theme.fontMicro
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            visible: statsBridge.stageWork
+                                            text: qsTr("target %1")
+                                                  .arg(root.counterTarget(counterCell.stageId))
+                                            color: Theme.faint
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: Theme.fontMicro
+                                            elide: Text.ElideRight
+                                        }
                                     }
                                 }
                             }
@@ -1055,46 +1131,10 @@ Rectangle {
                     }
                 }
 
-                // The engineering note is a tooltip on the section header, not a
-                // shipped paragraph (C15 / C12).
-                Row {
-                    Layout.fillWidth: true
-                    spacing: Theme.space2
-
-                    Text {
-                        text: qsTr("Per-source cost")
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontBody
-                        font.weight: Font.DemiBold
-                    }
-
-                    // The info mark is a sheet icon now. It stays decorative
-                    // (Icon ignores accessibility), so the Item around it keeps
-                    // the name and owns the tooltip.
-                    Item {
-                        implicitWidth: Theme.iconSm
-                        implicitHeight: Theme.iconSm
-                        Accessible.role: Accessible.StaticText
-                        Accessible.name: qsTr("Why there is no per-source cost")
-                        ToolTip.visible: infoHover.hovered
-                        ToolTip.text: qsTr("ferrous_engine_stats_json carries process and "
-                                           + "pipeline totals only; the engine's per-source "
-                                           + "CPU/GPU timings stay inside the shipping egui "
-                                           + "shell. This panel shows what the ABI reports and "
-                                           + "adds no estimated numbers.")
-                        ToolTip.delay: 300
-                        HoverHandler { id: infoHover }
-
-                        Icon {
-                            anchors.centerIn: parent
-                            name: "info"
-                            size: Theme.iconSm
-                            color: Theme.faint
-                            tinted: true
-                        }
-                    }
-                }
+                // The old "Per-source cost" row is gone: the ABI carries process
+                // and pipeline totals only, so the row could never hold a value
+                // (pixel audit #9). The reason lives on the section label's
+                // tooltip instead of a dead heading.
             }
         }
     }

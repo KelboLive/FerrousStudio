@@ -358,6 +358,9 @@ FerrousDialog {
             implicitHeight: 29
             placeholderText: qsTr("Search every tab - label, help, keywords or path")
             Accessible.name: qsTr("Search settings")
+            Accessible.description: qsTr("Filters this dialog to every field whose label, help text, "
+                                         + "keywords or schema path matches. Escape clears the "
+                                         + "dialog.")
             font.pixelSize: Theme.fontBody
             onTextChanged: {
                 if (configBridge.searchQuery !== text)
@@ -416,9 +419,33 @@ FerrousDialog {
                     font.pixelSize: Theme.fontMeta
                     // The row is a key, not a label: hovering underlines it and
                     // the pointer says it navigates.
-                    font.underline: errorPathArea.containsMouse
+                    font.underline: errorPathArea.containsMouse || errorPath.activeFocus
                     elide: Text.ElideRight
                     width: Math.min(implicitWidth, 150)
+
+                    // A mouse-only jump left the error paths as the dialog's only
+                    // unnamed action. It is a real key now: focus ring, Return/Space.
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("Show the setting with the error: %1")
+                                    .arg(modelData.path !== "" ? modelData.path : qsTr("document"))
+                    Accessible.description: modelData.message !== undefined
+                                            && modelData.message !== ""
+                                            ? modelData.message
+                                            : qsTr("Moves to the offending row in its tab.")
+                    Keys.onReturnPressed: settingsDialog.jumpToPath(errorPath.modelData.path)
+                    Keys.onEnterPressed: settingsDialog.jumpToPath(errorPath.modelData.path)
+                    Keys.onSpacePressed: settingsDialog.jumpToPath(errorPath.modelData.path)
+
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: -Theme.space1
+                        radius: Theme.radiusXs
+                        color: "transparent"
+                        border.width: Theme.focusWidth
+                        border.color: Theme.focusRing
+                        visible: errorPath.activeFocus
+                    }
 
                     MouseArea {
                         id: errorPathArea
@@ -437,6 +464,11 @@ FerrousDialog {
             text: qsTr("Restore defaults")
             implicitHeight: Theme.controlMd
             enabled: !configBridge.busy
+            Accessible.name: qsTr("Restore defaults")
+            Accessible.description: configBridge.busy
+                                    ? qsTr("Unavailable while the settings are being applied.")
+                                    : qsTr("Resets every field in this document to the schema default. "
+                                           + "Nothing is saved until Apply.")
             onClicked: {
                 configBridge.resetDefaults()
                 settingsDialog.lastActionText = "document reset to schema defaults"
@@ -446,6 +478,13 @@ FerrousDialog {
             text: qsTr("Revert")
             implicitHeight: Theme.controlMd
             enabled: configBridge.dirty && !configBridge.busy
+            Accessible.name: qsTr("Revert every change")
+            Accessible.description: !configBridge.dirty
+                                    ? qsTr("No staged changes to revert.")
+                                    : configBridge.busy
+                                      ? qsTr("Unavailable while the settings are being applied.")
+                                      : qsTr("%1 staged change(s) will be discarded and the saved "
+                                             + "document restored.").arg(configBridge.changes.length)
             onClicked: {
                 configBridge.revert()
                 settingsDialog.lastActionText = "edits reverted"
@@ -456,6 +495,15 @@ FerrousDialog {
             accent: true
             implicitHeight: Theme.controlMd
             enabled: configBridge.canApply
+            Accessible.name: qsTr("Apply settings")
+            Accessible.description: configBridge.canApply
+                                    ? qsTr("Saves the staged changes and applies them to the engine.")
+                                    : (configBridge.errorCount > 0
+                                       ? qsTr("Nothing to apply: %1 value(s) are invalid.")
+                                         .arg(configBridge.errorCount)
+                                       : configBridge.busy
+                                         ? qsTr("Already applying.")
+                                         : qsTr("Nothing to apply: no staged changes."))
             onClicked: {
                 settingsDialog.lastActionText = ""
                 configBridge.apply()
@@ -731,8 +779,36 @@ FerrousDialog {
                                     // 12 px gutter as the group cards.
                                     x: Theme.space4
                                     width: contentColumn.width - Theme.space4 * 2
-                                    height: 40
-                                    color: resultHover.hovered ? Theme.hover : "transparent"
+                                    // Two text lines (9 px path + 12 px label) follow the
+                                    // type ramp; a fixed 40 px row clipped them at 200 %.
+                                    height: Math.max(40, Theme.scaled(40))
+                                    color: resultRow.activeFocus ? Theme.accentSoft
+                                           : resultHover.hovered ? Theme.hover : "transparent"
+
+                                    // Search results were a pointer-only row. The row is
+                                    // the key that opens the field, so it is one Tab stop
+                                    // with a name and a ring.
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: qsTr("Show %1 in %2")
+                                                     .arg(resultRow.modelData.label)
+                                                     .arg(resultRow.modelData.tabLabel)
+                                    Accessible.description: resultRow.modelData.groupLabel + " / "
+                                                            + resultRow.modelData.path
+                                    Keys.onReturnPressed: settingsDialog.jumpToField(resultRow.modelData)
+                                    Keys.onEnterPressed: settingsDialog.jumpToField(resultRow.modelData)
+                                    Keys.onSpacePressed: settingsDialog.jumpToField(resultRow.modelData)
+
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        anchors.margins: -Theme.focusWidth
+                                        radius: Theme.radiusXs
+                                        color: "transparent"
+                                        border.width: Theme.focusWidth
+                                        border.color: Theme.focusRing
+                                        visible: resultRow.activeFocus
+                                        z: 2
+                                    }
 
                                     Rectangle {
                                         anchors.left: parent.left
@@ -764,6 +840,7 @@ FerrousDialog {
                                             font.family: Theme.monoFont
                                             font.pixelSize: Theme.fontMicro
                                             elide: Text.ElideRight
+                                            Accessible.ignored: true
                                         }
 
                                         Text {
@@ -773,6 +850,7 @@ FerrousDialog {
                                             font.family: Theme.uiFont
                                             font.pixelSize: Theme.fontBody
                                             elide: Text.ElideRight
+                                            Accessible.ignored: true
                                         }
                                     }
                                 }
@@ -1522,6 +1600,11 @@ FerrousDialog {
                                             return names
                                         }
                                         currentIndex: count > 0 ? 0 : -1
+                                        Accessible.name: qsTr("Settings preset")
+                                        Accessible.description: count > 0
+                                                                ? qsTr("Presets of the whole settings "
+                                                                       + "document.")
+                                                                : qsTr("Unavailable: no presets are saved.")
                                     }
 
                                     FerrousButton {
@@ -1838,6 +1921,30 @@ FerrousDialog {
                     }
 
                     ScrollView {
+                        // Keyboard scroll (the same contract as the settings pane):
+                        // the rail is a Tab stop and moves its own flickable.
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.Pane
+                        Accessible.name: qsTr("Staged changes")
+                        Keys.onPressed: function (event) {
+                            if (!contentItem)
+                                return
+                            const page = Math.max(40, height * 0.9)
+                            const maxY = Math.max(0, contentItem.contentHeight - contentItem.height)
+                            if (event.key === Qt.Key_PageDown) {
+                                contentItem.contentY = Math.min(maxY, contentItem.contentY + page)
+                                event.accepted = true
+                            } else if (event.key === Qt.Key_PageUp) {
+                                contentItem.contentY = Math.max(0, contentItem.contentY - page)
+                                event.accepted = true
+                            } else if (event.key === Qt.Key_Home) {
+                                contentItem.contentY = 0
+                                event.accepted = true
+                            } else if (event.key === Qt.Key_End) {
+                                contentItem.contentY = maxY
+                                event.accepted = true
+                            }
+                        }
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
@@ -1878,6 +1985,9 @@ FerrousDialog {
                                                 elide: Text.ElideRight
                                             }
 
+                                            // The diff is "old → new" for the eye and
+                                            // "was X, now Y" for the screen reader, so
+                                            // the arrow is never the only cue.
                                             Text {
                                                 Layout.fillWidth: true
                                                 text: modelData.oldText + "  \u2192  " + modelData.newText
@@ -1885,13 +1995,24 @@ FerrousDialog {
                                                 font.family: Theme.monoFont
                                                 font.pixelSize: Theme.fontMicro
                                                 elide: Text.ElideRight
+                                                Accessible.name: qsTr("Was %1, now %2")
+                                                                  .arg(modelData.oldText)
+                                                                  .arg(modelData.newText)
                                             }
                                         }
 
                                         FerrousButton {
+                                            // One row per change: the name has to carry the
+                                            // field, or every Revert key announces the same
+                                            // word.
                                             text: qsTr("Revert")
                                             compact: true
                                             implicitHeight: Theme.controlSm
+                                            Accessible.name: qsTr("Revert %1").arg(modelData.label)
+                                            Accessible.description: qsTr("Discards this change: %1 "
+                                                                         + "returns to %2.")
+                                                                         .arg(modelData.label)
+                                                                         .arg(modelData.oldText)
                                             onClicked: configBridge.revertPath(modelData.path)
                                         }
                                     }
@@ -1904,6 +2025,11 @@ FerrousDialog {
                         Layout.fillWidth: true
                         text: qsTr("Revert all")
                         enabled: configBridge.dirty
+                        Accessible.name: qsTr("Revert all staged changes")
+                        Accessible.description: configBridge.dirty
+                                                ? qsTr("%1 change(s) will be discarded.")
+                                                  .arg(configBridge.changes.length)
+                                                : qsTr("No staged changes to revert.")
                         onClicked: configBridge.revert()
                     }
                 }

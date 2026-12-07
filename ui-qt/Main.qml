@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 import QtCore
+import QtQml.Models
 import com.kdab.dockwidgets 2.0 as KDDW
 
 // Ferrous Studio Qt shell — connected vertical slice with KDDockWidgets.
@@ -427,6 +428,8 @@ ApplicationWindow {
     property bool verifyReplayStarted: false
     property string verifyMixerId: ""
     property real verifyMixerBefore: 0
+    // --verify projector output: the window slot opened in the multiview case (>= 0 while open).
+    property int verifyProjectorSlot: -1
     property bool verifySoloBefore: false
     property real verifyMasterBefore: 0
     property string verifyDeviceBefore: ""
@@ -582,7 +585,20 @@ ApplicationWindow {
         target: verticalPreview
         property: "paneVisible"
         when: root.layoutReady
-        value: (verticalPanel.visible || (previewPanel.visible && previewPanel.verticalCanvas))
+        value: (verticalPanel.visible
+                || (previewPanel.visible
+                    && (previewPanel.verticalCanvas || previewPanel.pvwRingWanted)))
+               && root.visible && root.visibility !== Window.Minimized
+    }
+
+    // Studio mode's preview pane: same demand rule, for the engine's "preview" shared target. The
+    // pane only exists while studio mode is on (the engine owns that state) and the Preview dock
+    // shows it; nothing requests the ring for a hidden dock.
+    Binding {
+        target: studioBridge
+        property: "paneVisible"
+        when: root.layoutReady
+        value: previewPanel.visible && previewPanel.studioPaneVisible
                && root.visible && root.visibility !== Window.Minimized
     }
 
@@ -1124,6 +1140,14 @@ ApplicationWindow {
         cmd("theme:graphite", qsTr("Theme: Graphite"), "\uE790", "1")
         cmd("theme:glass", qsTr("Theme: Studio Glass"), "\uE790", "2")
         cmd("theme:broadcast", qsTr("Theme: Broadcast"), "\uE790", "3")
+        // Studio mode (the engine's preview/program pair). Checked state is the engine's own
+        // `enabled`; unavailable (CPU fallback) keeps it disabled with the reason.
+        const studioDisabledReason = studioBridge.reason !== "" ? studioBridge.reason
+                                                                : qsTr("studio mode needs the GPU compositor")
+        cmd("studio", studioBridge.enabled ? qsTr("Studio mode: off") : qsTr("Studio mode: on"),
+            "\uE7B3", "",
+            studioBridge.enabled || studioBridge.available,
+            studioBridge.enabled || studioBridge.available ? "" : studioDisabledReason)
         cmd("record", controlsBridge.record.state === "running" ? qsTr("Stop recording")
                                                                   : qsTr("Start recording"),
             "\uE7C8", "",
@@ -1199,6 +1223,17 @@ ApplicationWindow {
         case "theme:graphite": Theme.style = Theme.Style.Graphite; break
         case "theme:glass": Theme.style = Theme.Style.Glass; break
         case "theme:broadcast": Theme.style = Theme.Style.Broadcast; break
+        case "studio": {
+            const wanted = !studioBridge.enabled
+            studioBridge.setEnabled(wanted)
+            if (wanted && !studioBridge.enabled) {
+                toasts.show(studioBridge.reason !== ""
+                                ? studioBridge.reason
+                                : qsTr("Studio mode is unavailable on this engine"),
+                            "warn")
+            }
+            break
+        }
         case "record":
             if (controlsBridge.record.state === "running")
                 controlsBridge.stopRecord()
@@ -1814,9 +1849,19 @@ ApplicationWindow {
                     onDockCommand: function (command) {
                         root.runDockCommand("preview", command)
                     }
+                    onSnapshotFinished: function (ok, path) {
+                        toasts.show(ok ? qsTr("Snapshot saved: %1").arg(path)
+                                       : qsTr("Snapshot failed: %1").arg(path),
+                                   ok ? "ok" : "warn")
+                    }
+                    onStudioUnavailable: function (reason) {
+                        toasts.show(reason, "warn")
+                    }
                     sceneName: root.sceneName
                     measuredFps: root.measuredFps
                     nativeFallback: root.nativeFallback
+                    verticalDockOpen: verticalPanel.visible
+                    studioMode: studioBridge.enabled
                 }
             }
 
@@ -2027,6 +2072,9 @@ ApplicationWindow {
 
                 MultiviewPanel {
                     id: multiviewPanel
+                    // The projector controller lives at the shell root: a projector window is an
+                    // output and must outlive this dock.
+                    projectorController: projectorOutput
                 }
             }
 
@@ -2038,6 +2086,7 @@ ApplicationWindow {
 
                 VerticalPanel {
                     id: verticalPanel
+                    dockFloating: verticalDw.isFloating
 
                     // Plan the first time the dock becomes visible (the engine
                     // starts async). A plan already loaded is kept: reopening
@@ -2116,7 +2165,23 @@ ApplicationWindow {
         }
     }
 
+    // --studio-mode evidence flag: the engine is not available yet at QML
+    // completion, so this retries on the bridge's first ready state.
+    property bool startupStudioApplied: false
+    function maybeStartStudio() {
+        if (typeof startupStudioMode === "undefined" || !startupStudioMode
+                || root.startupStudioApplied || !studioBridge.available)
+            return
+        root.startupStudioApplied = true
+        studioBridge.setEnabled(true)
+    }
+    Connections {
+        target: studioBridge
+        function onStateChanged() { root.maybeStartStudio() }
+    }
+
     Component.onCompleted: {
+        root.maybeStartStudio()
         buildDefaultLayout()
 
         // Attach the optional native fallback once the QML tree (and
@@ -4351,6 +4416,28 @@ ApplicationWindow {
                     console.log("[verify] multiview projectors:", multiviewBridge.projectorCount,
                                 "|", JSON.stringify(multiviewBridge.projectors))
 
+                    // ---- projector output: a real window on the program ring ----------
+                    // The honesty rule first: only the program has an engine target.
+                    root.verifyAssert("scene projector refused with a reason",
+                                      projectorOutput.openRefusal("scene") !== "")
+                    root.verifyAssert("multiview projector refused with a reason",
+                                      projectorOutput.openRefusal("multiview") !== "")
+                    root.verifyAssert("program projector has no refusal",
+                                      projectorOutput.openRefusal("program") === "")
+                    root.verifyAssert("scene projector opened no window",
+                                      projectorOutput.openProjector(
+                                          1, "scene-out", "scene", sceneName, "", false,
+                                          60, 60, 320, 180) < 0)
+                    root.verifyProjectorSlot = projectorOutput.openProjector(
+                        0, "pgm-out", "program", "", "", false, 60, 60, 320, 180)
+                    console.log("[verify] projector open: slot", root.verifyProjectorSlot,
+                                "| windows:", projectorOutput.openCount,
+                                "|", projectorOutput.report())
+                    root.verifyAssert("program projector opened a window",
+                                      root.verifyProjectorSlot >= 0
+                                      && projectorOutput.openCount === 1
+                                      && projectorOutput.isIndexOpen(0))
+
                     // Tile count drives the auto grid: 2 -> 4 must change it.
                     multiviewBridge.setTileCount(2)
                     multiviewBridge.setTileScene(0, sceneName)
@@ -4393,6 +4480,26 @@ ApplicationWindow {
                 console.log("[verify] multiview geometry:",
                             JSON.stringify(root.multiviewGeometryReport()))
                 console.log("[verify] multiview config:", multiviewBridge.configJson)
+
+                // Projector output after a settle tick: the window must still be open, the card
+                // state must have been produced by the controller, and closing it must destroy
+                // the window and give the ring interest back.
+                console.log("[verify] projector settled:", projectorOutput.report())
+                console.log("[verify] projector state:", JSON.stringify(
+                                projectorOutput.stateForIndex(0)))
+                root.verifyAssert("projector still open after a tick",
+                                  projectorOutput.isIndexOpen(0)
+                                  && projectorOutput.openCount === 1)
+                root.verifyAssert("projector state row has a state text",
+                                  String(projectorOutput.stateForIndex(0).state || "") !== "")
+                root.verifyAssert("projector window listens to the program ring",
+                                  engineBridge.programRingOwnerCount() >= 1)
+                projectorOutput.closeProjectorIndex(0)
+                console.log("[verify] projector closed:", projectorOutput.report())
+                root.verifyAssert("projector close removed the window",
+                                  projectorOutput.openCount === 0
+                                  && !projectorOutput.isIndexOpen(0))
+                root.verifyProjectorSlot = -1
                 break
             case 168:
                 // An invalid document is rejected and reports every path; the
@@ -9329,6 +9436,55 @@ ApplicationWindow {
     Connections {
         target: migrateBridge
         function onPromptWanted() { firstRunDialog.openDialog(false) }
+    }
+
+    // ---------------------------------------------------------------- projectors
+    // One controller per shell. A projector window is an *output*, so it must outlive the
+    // Multiview dock: closing the dock leaves an open projector on its display. The controller
+    // owns the program-ring request on behalf of every open projector, and EngineBridge counts
+    // that interest together with the Preview dock's so neither can turn the ring off under the
+    // other (docs/wip/ui-parity/PROJECTOR-OUTPUT.md).
+    ProjectorOutputController {
+        id: projectorOutput
+        engineObject: engineBridge
+    }
+
+    // One window per open projector row. An Instantiator (not a Repeater) because a Window is not
+    // an Item; rows are added and removed by the controller, so the window exists only while the
+    // projector is open.
+    Instantiator {
+        model: projectorOutput.windows
+
+        delegate: ProjectorWindow {
+            controller: projectorOutput
+            slot: model.slot
+            projectorIndex: model.projectorIndex
+            projectorId: model.projectorId
+            targetLabel: model.targetLabel
+            screenName: model.screenName
+            screenFound: model.screenFound
+            wantFullscreen: model.wantFullscreen
+            wantOnTop: model.alwaysOnTop
+            placementX: model.windowX
+            placementY: model.windowY
+            placementWidth: model.windowWidth
+            placementHeight: model.windowHeight
+            stateText: model.stateText
+            reasonText: model.reasonText
+            live: model.live
+            sourceSize: model.sourceSize
+        }
+
+        onObjectAdded: function (index, object) {
+            console.log("[projector] window created | slot", object ? object.slot : -1,
+                        "| projector", object ? object.projectorIndex : -1)
+        }
+
+        onObjectRemoved: function (index, object) {
+            // The Instantiator destroys the window itself; calling destroy() here is an
+            // "indestructible object" error (verified with Qt 6.8's qml.exe).
+            console.log("[projector] window removed | slot", object ? object.slot : -1)
+        }
     }
 
     // Global hotkeys that address the Soundboard. `RegisterHotKey` has no

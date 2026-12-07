@@ -8,8 +8,9 @@ import QtQuick
 //
 // Layout follows docs/mockups/ui-recovery.html §3: the scene's own name is the
 // subtitle, the override state is one header chip, and the body is the editor —
-// eight kind cards, the stinger's path / cut point / duration, and the two
-// honest non-controls (no stinger audio track, no on-demand preview call).
+// eight kind cards, the stinger's path / cut point / duration, and the one honest
+// non-control (no stinger audio track). The Program switch itself is played by
+// the engine (GPU mix for anything but a cut), not by this dialog.
 // The dialog's height is its content's; the body scrolls when the window is
 // shorter than that (no scrollbar is drawn: the kit has no Ferrous one).
 FerrousDialog {
@@ -33,8 +34,12 @@ FerrousDialog {
     subtitle: qsTr("%1 · overrides the collection default while this scene is live.")
               .arg(dialog.sceneName)
     footerText: dialog.dirty ? qsTr("Changes are not saved yet.")
-                             : (editor.statusText !== "" ? editor.statusText
-                                                         : qsTr("Applies on the next scene switch."))
+                             : (editor.statusText !== ""
+                                ? editor.statusText
+                                : qsTr("%1 · plays on the next Program switch.")
+                                      .arg(editor.summary(dialog.pendingValue !== null
+                                                          ? dialog.pendingValue
+                                                          : dialog.collectionTransition)))
     footerTextWarn: dialog.dirty
 
     function openFor(index, name, transition, fallback) {
@@ -115,6 +120,10 @@ FerrousDialog {
             text: qsTr("Apply")
             accent: true
             enabled: dialog.dirty
+            Accessible.name: qsTr("Apply the scene transition")
+            Accessible.description: dialog.dirty
+                                    ? qsTr("Saves this scene's transition override.")
+                                    : qsTr("Nothing to apply: the transition has not changed.")
             onClicked: dialog.save()
         }
     ]
@@ -133,6 +142,30 @@ FerrousDialog {
         contentHeight: bodyColumn.implicitHeight + Theme.space4 * 2
         boundsBehavior: Flickable.StopAtBounds
         clip: true
+
+        // The editor is taller than the dialog at 125/150 % and at 200 % text; the
+        // body scrolls from the keyboard too, and it is a named stop so the
+        // scroll keys have an owner.
+        activeFocusOnTab: true
+        Accessible.role: Accessible.Pane
+        Accessible.name: qsTr("Transition settings")
+        Keys.onPressed: function (event) {
+            const page = Math.max(40, height * 0.9)
+            const maxY = Math.max(0, contentHeight - height)
+            if (event.key === Qt.Key_PageDown) {
+                contentY = Math.min(maxY, contentY + page)
+                event.accepted = true
+            } else if (event.key === Qt.Key_PageUp) {
+                contentY = Math.max(0, contentY - page)
+                event.accepted = true
+            } else if (event.key === Qt.Key_Home) {
+                contentY = 0
+                event.accepted = true
+            } else if (event.key === Qt.Key_End) {
+                contentY = maxY
+                event.accepted = true
+            }
+        }
 
         Column {
             id: bodyColumn

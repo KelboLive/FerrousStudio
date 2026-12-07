@@ -63,6 +63,7 @@ Rectangle {
         id: room
 
         property bool following: true
+        property bool giftsOnly: false
         property var mutedUsers: ({})
 
         readonly property int mutedCount: Object.keys(mutedUsers).length
@@ -238,7 +239,8 @@ Rectangle {
         property bool filled: false
 
         implicitWidth: pillText.implicitWidth + Theme.space3 * 2
-        implicitHeight: 20
+        // 20 px at 100 %; the label is 10 px text, so the pill follows the ramp.
+        implicitHeight: Math.max(20, Theme.scaled(20))
         radius: Theme.pill(implicitHeight)
         color: pill.filled ? pill.tone : Qt.rgba(pill.tone.r, pill.tone.g, pill.tone.b, 0.10)
         border.width: pill.filled ? 0 : Theme.borderWidth
@@ -304,7 +306,8 @@ Rectangle {
         property string value: "0"
 
         implicitWidth: gemRow.implicitWidth + Theme.space3 * 2
-        implicitHeight: 22
+        // 22 px at 100 %; the value is text, so the pill follows the ramp.
+        implicitHeight: Math.max(22, Theme.scaled(22))
         radius: Theme.pill(implicitHeight)
         color: Qt.rgba(Theme.accent2.r, Theme.accent2.g, Theme.accent2.b, 0.16)
         border.width: Theme.borderWidth
@@ -398,9 +401,20 @@ Rectangle {
                     label: qsTr("%1 dropped").arg(tiktokBridge.droppedEvents)
                     tone: Theme.warn
                 }
+
+                // The filter's own state, said out loud next to the live chip.
+                Pill {
+                    Layout.alignment: Qt.AlignVCenter
+                    visible: room.giftsOnly
+                    label: qsTr("gifts only")
+                    tone: Theme.accent2
+                }
             }
 
             // ---------------------------------------------------- connect row
+            // The mockup's searchrow: the handle, then "gifts only". The
+            // toggle filters the local feed and says how many rows it hides;
+            // it never asks the server for a different room.
             RowLayout {
                 Layout.fillWidth: true
                 spacing: Theme.space2
@@ -425,6 +439,23 @@ Rectangle {
                     compact: true
                     visible: tiktokBridge.chatStatus !== 0
                     onClicked: tiktokBridge.disconnectChat()
+                }
+
+                FerrousButton {
+                    id: giftsOnlyButton
+                    text: qsTr("gifts only")
+                    compact: true
+                    checkable: true
+                    checked: room.giftsOnly
+                    selected: room.giftsOnly
+                    Accessible.name: qsTr("Show only gift rows")
+                    Accessible.description: room.giftsOnly
+                                            ? qsTr("On: comments, joins, follows and likes are hidden")
+                                            : qsTr("Off: every row is shown")
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Filter the local feed to gifts; the room is untouched")
+                    ToolTip.delay: 400
+                    onClicked: room.giftsOnly = checked
                 }
             }
 
@@ -476,16 +507,20 @@ Rectangle {
                         // 60 px pitch: a 57 px row plus the mockup's 3 px gap,
                         // built in so a hidden row takes exactly no space. A
                         // ListView lays out by height, so `visible` alone would
-                        // leave a 60 px hole where a muted sender used to be.
-                        height: visible ? 60 : 0
-                        visible: !muted
+                        // leave a 60 px hole where a filtered row used to be.
+                        // The pitch follows the text size: the row holds two text
+                        // lines (13 px each at 100 %), so a fixed 60 px clipped
+                        // them at 200 %.
+                        readonly property int rowPitch: Math.max(60, Theme.scaled(60))
+                        height: visible ? rowPitch : 0
+                        visible: !muted && (!room.giftsOnly || giftRow)
 
                         HoverHandler { id: rowHover }
 
                         Rectangle {
                             id: surface
                             width: parent.width
-                            height: 57
+                            height: row.rowPitch - 3
                             radius: Theme.radiusSm
                             color: (row.giftRow || row.errorRow)
                                    ? Qt.rgba(row.tone.r, row.tone.g, row.tone.b, 0.10)
@@ -505,8 +540,8 @@ Rectangle {
                             // 20 px kind chip, the mockup's C/G/J/F/L.
                             Rectangle {
                                 Layout.alignment: Qt.AlignTop
-                                implicitWidth: 20
-                                implicitHeight: 20
+                                implicitWidth: Math.max(20, Theme.scaled(20))
+                                implicitHeight: Math.max(20, Theme.scaled(20))
                                 radius: Theme.radiusControl
                                 color: Qt.rgba(row.tone.r, row.tone.g, row.tone.b, 0.20)
 
@@ -527,7 +562,7 @@ Rectangle {
 
                                 Text {
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: 18
+                                    Layout.preferredHeight: Math.max(18, Theme.scaled(18))
                                     text: room.rowTitle(row.kind, row.user, row.nickname,
                                                          row.gift, row.count, row.kindLabel)
                                     color: Theme.text
@@ -543,7 +578,7 @@ Rectangle {
                                 // rather than wrapped so the 60 px pitch holds.
                                 Text {
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: 20
+                                    Layout.preferredHeight: Math.max(20, Theme.scaled(20))
                                     text: room.rowText(row.kind, row.text, row.summary, row.count,
                                                         row.total, row.gift, row.diamonds)
                                     color: Theme.text
@@ -558,7 +593,7 @@ Rectangle {
                             Item {
                                 Layout.alignment: Qt.AlignTop
                                 implicitWidth: Math.max(metaText.implicitWidth, gemPill.implicitWidth)
-                                implicitHeight: 22
+                                implicitHeight: Math.max(22, Theme.scaled(22))
 
                                 Text {
                                     id: metaText

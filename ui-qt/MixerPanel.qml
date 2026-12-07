@@ -11,14 +11,16 @@ import QtQuick.Layouts
 //   band    two channel columns and the 248 px master block, split by 1 px
 //           Theme.border hairlines; rows are 34 px ChannelStrips (who | hmeter |
 //           volcol | one 22 px key), the master carries its own 9 px meter,
-//           fader, INT/TP/LRA boxes and loudness chip
+//           fader, INT/TP/LRA boxes, the LIMITER row with its gain-reduction
+//           bar and its M / ◉ keys
 //
 // One consumer: MixerBridge owns the single meter timer (30 Hz focused, 10 Hz
 // unfocused) and is the only caller of the destructive snapshot. Loudness runs
 // on its own 4 Hz timer (ferrous_audio_loudness / _master_loudness are
-// non-destructive), and the slow state JSON is read at 2 Hz for solo,
-// master_volume and selected_devices. Nothing in this file calls the FFI and
-// nothing polls: every number below is already in the model.
+// non-destructive); the master limiter readout is non-destructive too and rides
+// the meter timer, and the slow state JSON is read at 2 Hz for solo,
+// master_volume, master_monitor and selected_devices. Nothing in this file
+// calls the FFI and nothing polls: every number below is already in the model.
 //
 // Row count vs width: the rows fold into the number of columns this width can
 // hold (two when a column can still be `minRowWidth` wide, one otherwise — a
@@ -82,14 +84,16 @@ Rectangle {
     // Two columns only when the second one is still a full row.
     readonly property int meterColumns: band.meters
 
-    // The master block is ~150 px (top row, meter, fader, LUFS boxes, chip
-    // row) under the 30 px header. Below that the LUFS boxes are dropped
-    // rather than clipped: 150 % on a 1366x768 panel leaves a short dock.
-    // The band is 182 px including the 30 px header, so the guest is ~151.
-    // The master column needs 143 px for the meter, INT/TP/LRA boxes and
-    // keys; the old 178 threshold compared the guest height against the
-    // whole dock and hid the boxes at the default layout.
-    readonly property bool shortPanel: height < Theme.scaled(143)
+    // The master block is ~150 px (top row, meter, fader, LUFS boxes, LIMITER
+    // row, key row) under the 30 px header. Below that the LUFS boxes are
+    // dropped rather than clipped: 150 % on a 1366x768 panel leaves a short
+    // dock. The band is 182 px including the 30 px header, so the guest is ~151.
+    // The master column needs 137 px for the meter, the fader, the INT/TP/LRA
+    // boxes, the LIMITER row and the keys; the LIMITER row added 10 px to the
+    // 127 px the other rows already needed, so the boxes now hide below 150
+    // (the old 143 would clip the keys row between 143 and 149, where the
+    // boxes were still drawn). At the default 182 px band they still show.
+    readonly property bool shortPanel: height < Theme.scaled(150)
 
     // The dock's own visibility. Same gate Stats/Performance/Link use for their
     // sampling; KDDW hides the content widget when the dock is closed, and a
@@ -481,11 +485,13 @@ Rectangle {
 
         // ------------------------------------------------------------- master
         // `.master{background:#0d1019;padding:8px 10px;display:grid;gap:7px}`.
-        // No LIMITER row: the ABI has no limiter field (owner decision D3).
-        // No M / ◉ keys either: the audio ABI has no master mute or master
-        // monitor, and a key with nothing behind it is a dead control. The
-        // devices popup (which used to hang off the deleted dock rail) lives in
-        // the keys row, where the mockup draws the mixer's own controls.
+        // The row order is the mockup's: kicker + gain chip, hmeter, the fader (the mockup draws a
+        // readout only; the shipped control is kept), INT/TP/LRA, LIMITER + its reduction bar, and
+        // the M / ◉ / Devices / LUFS keys. Each of the last four is gated on the ABI it needs:
+        // the boxes on loudness, the LIMITER row on ferrous_audio_master_limiter, the ◉ key on
+        // ferrous_audio_set_master_monitor. A DLL without them leaves no dead control.
+        // The devices popup (which used to hang off the deleted dock rail) lives in the keys row,
+        // where the mockup draws the mixer's own controls.
         Rectangle {
             id: masterBlock
 
@@ -500,14 +506,21 @@ Rectangle {
                 anchors.fill: parent
                 anchors.leftMargin: 10
                 anchors.rightMargin: 10
-                anchors.topMargin: 8
-                anchors.bottomMargin: 8
-                spacing: 7
+                // The mockup's `.master{padding:8px 10px;gap:7px}` cannot hold the LIMITER row in
+                // the 152 px band it draws alongside the LUFS boxes, so the vertical padding is
+                // 6 and the gap 5: 22+9+12+34+13+22 = 112 plus 5 gaps of 5 = 137 of the 140
+                // usable px, 3 px of slack. The horizontal 10 px and every element height are
+                // unchanged.
+                anchors.topMargin: 6
+                anchors.bottomMargin: 6
+                spacing: 5
 
                 // `.master .top`: kicker + the post-mix gain readout.
+                // The row follows the text size (the gain chip is Theme.scaled(22), so a
+                // fixed 22 px row overlapped the meter below it at 200 % text).
                 Item {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 22
+                    Layout.preferredHeight: Math.max(22, Theme.scaled(22))
 
                     Text {
                         id: masterKicker
@@ -538,6 +551,11 @@ Rectangle {
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         text: mixerBridge.masterGainText
+                        Accessible.name: qsTr("Master gain %1").arg(mixerBridge.masterGainText)
+                        Accessible.description: mixerBridge.masterVolumeFfiAvailable
+                                                ? qsTr("Post-mix master gain, applied to every track "
+                                                       + "and the monitor mix.")
+                                                : qsTr("This build has no master gain control.")
 
                         HoverHandler { id: masterGainHover }
                         ToolTip.visible: masterGainHover.hovered
@@ -604,7 +622,8 @@ Rectangle {
                 // fabricated floor.
                 RowLayout {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 34
+                    // Theme.scaled so the two text lines still fit at 150/200 % text.
+                    Layout.preferredHeight: Math.max(34, Theme.scaled(34))
                     visible: !root.shortPanel
                     spacing: 5
 
@@ -656,57 +675,155 @@ Rectangle {
                     }
                 }
 
-                // The master's control row: the mute key the mockup draws (M),
-                // the audio-device entry the old dock rail carried, and the
-                // integrated loudness chip. The ABI has no master *monitor*, so
-                // only the mute key is drawn (no dead control).
+                // `.master .stline` + `.bar`: the master brickwall limiter. LIMITER and the
+                // ceiling are the engine's own numbers: the ceiling is fixed at -0.8 dBFS
+                // (ferrous-audio MASTER_LIMITER_THRESHOLD_DB) and the bar is the measured gain
+                // reduction from ferrous_audio_master_limiter, 0..12 dB filling it. Absent on a
+                // DLL that predates the export (no faked readout, no dead row).
                 Item {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 22
+                    // 13 px at 100 % (the mockup's 9 px label over the 4 px bar); the label
+                    // is text, so the row has to follow it or the string overlaps the bar.
+                    Layout.preferredHeight: Math.max(13, Theme.scaled(13))
+                    visible: mixerBridge.limiterAvailable
 
+                    Accessible.role: Accessible.ProgressBar
+                    Accessible.name: qsTr("Master limiter")
+                    // Qt 6.8's Accessible attached type has no value interface, so the
+                    // gain reduction is carried by the description (and the bar's width).
+                    Accessible.description: qsTr("Ceiling %1, gain reduction %2")
+                                            .arg(mixerBridge.limiterThresholdText,
+                                                 mixerBridge.limiterReductionText)
+
+                    HoverHandler { id: limiterHover }
+                    ToolTip.visible: limiterHover.hovered
+                    ToolTip.text: mixerBridge.limiterStatus
+                                  + "\nA brickwall peak limiter holds the program bus after the "
+                                  + "master fader and mute. The bar shows how much it is pulling "
+                                  + "down (0 to 12 dB)."
+                    ToolTip.delay: 300
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.top: parent.top
+                        text: "LIMITER"
+                        color: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                        font.letterSpacing: 0.9
+                        Accessible.ignored: true
+                    }
+
+                    Text {
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        text: mixerBridge.limiterThresholdText
+                        color: Theme.text
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                        font.weight: Font.DemiBold
+                        Accessible.ignored: true
+                    }
+
+                    // `.bar{height:4px;background:#05070d}` with the limiter's own
+                    // `warn -> live` fill; the lit part is the measured reduction.
                     Rectangle {
-                        id: masterMuteKey
+                        id: limiterWell
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: 4
+                        radius: Theme.radius2
+                        color: Theme.mockWell
+
+                        Rectangle {
+                            width: Math.round(parent.width * mixerBridge.limiterReductionFraction)
+                            height: parent.height
+                            radius: Theme.radius2
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0.0; color: Theme.mockWarn }
+                                GradientStop { position: 1.0; color: Theme.mockLive }
+                            }
+                        }
+                    }
+                }
+
+                // The master's control row: the mute key the mockup draws (M), the ◉ master
+                // monitor key (its own post-mix tap, never a channel's mode), the audio-device
+                // entry the old dock rail carried, and the integrated loudness chip.
+                Item {
+                    Layout.fillWidth: true
+                    // The keys are Theme.scaled(22) squares; a fixed 22 px row let them
+                    // overlap the LUFS/LIMITER rows above at 200 % text.
+                    Layout.preferredHeight: Math.max(22, Theme.scaled(22))
+
+                    Row {
+                        id: masterKeys
                         anchors.left: parent.left
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Theme.scaled(22)
-                        height: Theme.scaled(22)
-                        radius: Theme.radius3
-                        color: mixerBridge.masterMuted
-                               ? Qt.rgba(Theme.mockWarn.r, Theme.mockWarn.g, Theme.mockWarn.b, 0.18)
-                               : "transparent"
-                        border.width: Theme.borderWidth
-                        border.color: mixerBridge.masterMuted
-                                      ? Qt.rgba(Theme.mockWarn.r, Theme.mockWarn.g, Theme.mockWarn.b, 0.75)
-                                      : Theme.border
+                        spacing: Theme.space2
 
-                        Text {
-                            anchors.centerIn: parent
-                            text: "M"
-                            color: mixerBridge.masterMuted ? Theme.mockHotInk : Theme.muted
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMicro
-                            font.weight: Font.DemiBold
-                            Accessible.ignored: true
+                        MasterKey {
+                            id: masterMuteKey
+                            glyph: "M"
+                            tone: mixerBridge.masterMuted ? "mute" : "off"
+                            accessibleName: mixerBridge.masterMuted ? qsTr("Unmute master")
+                                                                    : qsTr("Mute master")
+                            description: mixerBridge.masterMuted
+                                         ? qsTr("The post-mix master is muted. Activates to unmute; "
+                                                + "the fader keeps its position.")
+                                         : qsTr("Mutes the post-mix master: every track and the monitor "
+                                                + "go silent, the fader keeps its position.")
+                            tooltipText: mixerBridge.masterMuted
+                                         ? qsTr("Master muted \u2014 click to unmute "
+                                                + "(the fader keeps its position)")
+                                         : qsTr("Mute the post-mix master; every track and the "
+                                                + "monitor go silent, the fader keeps its "
+                                                + "position")
+                            onTriggered: mixerBridge.setMasterMuted(!mixerBridge.masterMuted)
                         }
 
-                        Accessible.role: Accessible.Button
-                        Accessible.name: mixerBridge.masterMuted ? qsTr("Unmute master")
-                                                                 : qsTr("Mute master")
-                        Accessible.onPressAction: mixerBridge.setMasterMuted(!mixerBridge.masterMuted)
-
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: mixerBridge.setMasterMuted(!mixerBridge.masterMuted)
+                        // ◉: the master monitor. Amber for monitor-only (the master is auditioned
+                        // *instead of* the channel sends), cyan for monitor+output (auditioned
+                        // *and* still sent) — the row key's amber/cyan vocabulary. Hidden when
+                        // the DLL has no master monitor, so it never becomes a dead key.
+                        MasterKey {
+                            id: masterMonitorKey
+                            visible: mixerBridge.masterMonitorAvailable
+                            glyph: "\u25C9"
+                            tone: mixerBridge.masterMonitorMode === 2 ? "route"
+                                  : mixerBridge.masterMonitorMode === 1 ? "only" : "off"
+                            accessibleName: qsTr("Master monitoring: %1")
+                                            .arg(mixerBridge.masterMonitorLabel)
+                            // The control's whole contract in one sentence: what the
+                            // three states are, that it is the post-mix bus, and that a
+                            // channel's own monitor key is a different control.
+                            description: qsTr("Post-mix master bus monitor, after the fader and "
+                                              + "the limiter. Activates to cycle off, monitor only, "
+                                              + "monitor and output. A channel's own monitor key is "
+                                              + "not affected.")
+                            tooltipText: mixerBridge.masterMonitorStatus
+                                         + "\nClick to cycle off \u2192 monitor only \u2192 "
+                                         + "monitor + output. This is the post-mix master bus, "
+                                         + "after the fader and the limiter; a channel's own "
+                                         + "monitor key is untouched."
+                            onTriggered: mixerBridge.cycleMasterMonitor()
                         }
                     }
 
                     FerrousChip {
                         id: devicesChip
-                        anchors.left: masterMuteKey.right
+                        anchors.left: masterKeys.right
                         anchors.leftMargin: Theme.space2
                         anchors.verticalCenter: parent.verticalCenter
                         text: qsTr("Devices")
+                        // The chip label is the only word; name it by role and say
+                        // which devices it switches.
+                        Accessible.name: qsTr("Audio devices")
+                        Accessible.description: qsTr("Switch the desktop (loopback) and microphone "
+                                                     + "devices. A failed switch keeps the previous "
+                                                     + "one.")
                         onClicked: {
                             devicesPopup.open()
                             mixerBridge.refreshDevices()
@@ -727,6 +844,8 @@ Rectangle {
                         text: root.integratedChipText
                         tone: "acc"
                         visible: root.integratedValid
+                        Accessible.name: qsTr("Master integrated loudness %1")
+                                         .arg(root.integratedChipText)
 
                         HoverHandler { id: masterLoudnessHover }
                         ToolTip.visible: masterLoudnessHover.hovered
@@ -739,6 +858,100 @@ Rectangle {
         }
     }
 
+    // `.k` (:137-141): 22 x 22, radius 3, the resting key gradient over 1 px --line, mono 9 px
+    // DemiBold. The master block's keys (M and ◉) share this one painter.
+    //
+    // `tone` carries the mockup's on-states: "mute" and "only" are amber (`.k.m.on`), "route" is
+    // cyan (`.k.mon.on`). The master's ◉ uses amber for monitor-only and cyan for monitor+output,
+    // so the two monitor states are distinguishable at a glance and match the row key's colours.
+    component MasterKey: Rectangle {
+        id: masterKey
+
+        property string glyph: "M"
+        // "off" | "mute" | "only" | "route"
+        property string tone: "off"
+        property string accessibleName: ""
+        // Spoken state/next action. A tooltip is mouse-only, so the same sentence
+        // (plus the state) is exposed through Accessible.description.
+        property string description: ""
+        property string tooltipText: ""
+
+        signal triggered()
+
+        readonly property bool lit: tone === "mute" || tone === "only" || tone === "route"
+        readonly property bool cyan: tone === "route"
+
+        width: Theme.scaled(22)
+        height: Theme.scaled(22)
+        radius: Theme.radius3
+        color: "transparent"
+
+        activeFocusOnTab: true
+        Accessible.role: Accessible.Button
+        Accessible.name: masterKey.accessibleName
+        Accessible.description: masterKey.description
+        Accessible.onPressAction: masterKey.triggered()
+
+        Rectangle {
+            anchors.fill: parent
+            radius: Theme.radius3
+            border.width: Theme.borderWidth
+            border.color: Theme.border
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: Theme.mockKeyA }
+                GradientStop { position: 1.0; color: Theme.mockKeyB }
+            }
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            radius: Theme.radius3
+            visible: masterKey.lit
+            color: masterKey.cyan
+                   ? Qt.rgba(Theme.accent2.r, Theme.accent2.g, Theme.accent2.b, 0.16)
+                   : Qt.rgba(Theme.mockWarn.r, Theme.mockWarn.g, Theme.mockWarn.b, 0.18)
+            border.width: Theme.borderWidth
+            border.color: masterKey.cyan
+                          ? Qt.rgba(Theme.accent2.r, Theme.accent2.g, Theme.accent2.b, 0.70)
+                          : Qt.rgba(Theme.mockWarn.r, Theme.mockWarn.g, Theme.mockWarn.b, 0.75)
+        }
+
+        Text {
+            anchors.centerIn: parent
+            text: masterKey.glyph
+            color: !masterKey.lit ? Theme.muted
+                                  : masterKey.cyan ? Theme.mockMonInk : Theme.mockHotInk
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMicro
+            font.weight: Font.DemiBold
+            Accessible.ignored: true
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            radius: Theme.radius3
+            color: "transparent"
+            border.width: Theme.focusWidth
+            border.color: Theme.focusRing
+            visible: masterKey.activeFocus
+        }
+
+        MouseArea {
+            id: masterKeyMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: masterKey.triggered()
+
+            ToolTip.visible: masterKeyMouse.containsMouse && masterKey.tooltipText !== ""
+            ToolTip.text: masterKey.tooltipText
+            ToolTip.delay: 400
+        }
+
+        Keys.onReturnPressed: masterKey.triggered()
+        Keys.onSpacePressed: masterKey.triggered()
+    }
+
     // The mockup's `.master .lufs .m` box: a tracked mono kicker over a tabular
     // value, in a bordered well. `dim` is the bridge's own valid/stale state.
     component LoudnessBox: Rectangle {
@@ -749,7 +962,9 @@ Rectangle {
         property string accessibleName
         property bool dim: false
 
-        implicitHeight: 34
+        // Two text lines (9 px kicker + 11 px value) at 100 %; the box follows the
+        // type ramp so 150/200 % never clip the value.
+        implicitHeight: Math.max(34, Theme.scaled(34))
         radius: Theme.radius6
         color: Theme.mockBox
         border.width: Theme.borderWidth

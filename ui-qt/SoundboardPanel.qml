@@ -512,7 +512,9 @@ Rectangle {
 
                 visible: root.width >= 360
                 Layout.alignment: Qt.AlignVCenter
-                Layout.preferredWidth: 56
+                // 92 px: the mockup's meter width (ui-editing-docks.html
+                // `.meter{width:92px}`), the same track the mixer uses.
+                Layout.preferredWidth: 92
                 Layout.preferredHeight: 6
 
                 Rectangle {
@@ -687,6 +689,60 @@ Rectangle {
                                 padContext.padId = padId;
                                 const p = root.mapFromItem(null, x, y);
                                 padContext.popupAt(p.x, p.y);
+                            }
+                        }
+                    }
+
+                    // The mockup's empty slot: one dashed cell after the last
+                    // pad, "+ drop a sound". It is the affordance the board was
+                    // missing — adding a pad used to need the header's icon.
+                    // The kit has no dashed stroke primitive, so the frame is
+                    // the 1 px hairline the rest of the kit uses.
+                    Rectangle {
+                        id: emptySlot
+
+                        width: root.cellWidth
+                        height: root.cellHeight
+                        visible: root.padCount > 0
+                        radius: Theme.radiusSm
+                        color: emptyHover.hovered
+                               ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.05)
+                               : "transparent"
+                        border.width: Theme.borderWidth
+                        border.color: emptyHover.hovered ? Theme.accentDim : Theme.border
+
+                        Accessible.role: Accessible.Button
+                        Accessible.name: qsTr("Add a pad")
+                        Accessible.description: qsTr("Drop a sound on the board")
+
+                        HoverHandler {
+                            id: emptyHover
+                            cursorShape: Qt.PointingHandCursor
+                        }
+
+                        TapHandler {
+                            onTapped: root.addPad()
+                        }
+
+                        Column {
+                            anchors.centerIn: parent
+                            spacing: Theme.space1
+
+                            Text {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                text: "+"
+                                color: emptyHover.hovered ? Theme.muted : Theme.faint
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontHeading
+                                font.weight: Font.Light
+                            }
+
+                            Text {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                text: qsTr("drop a sound")
+                                color: Theme.faint
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
                             }
                         }
                     }

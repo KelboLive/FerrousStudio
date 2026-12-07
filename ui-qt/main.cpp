@@ -18,6 +18,7 @@
 #include "sharedpreviewcontroller.h"
 #include "soundboardstore.h"
 #include "statsbridge.h"
+#include "studiobridge.h"
 #include "textscalebridge.h"
 #include "tiktokbridge.h"
 #include "verticalbridge.h"
@@ -467,6 +468,16 @@ int main(int argc, char *argv[])
     // publish the target.
     VerticalPreviewController verticalPreview(&bridge);
 
+    // Studio mode (docs/PLAN-STUDIO-RENDER.md): the engine owns the preview/program pair and
+    // already publishes the preview scene on the "preview" shared-ring target. StudioBridge reads
+    // ferrous_studio_state_json at 2 Hz (never per frame), writes the mode/preview/take calls, and
+    // requests the "preview" ring only while the Preview dock shows the studio pane (Main.qml's
+    // `paneVisible` binding, which follows studioBridge.enabled and the dock's visibility).
+    StudioBridge studio(&bridge);
+    qInfo().noquote() << "studio bridge:" << (studio.ffiAvailable() ? "available" : "unavailable")
+                      << "| preview target:"
+                      << (studio.targetResolved() ? "supported" : "missing");
+
     // Persistence goes to the real profile location in normal runs, and into
     // the screenshot directory for --verify / --verify-restore so evidence runs
     // never touch a user profile. --layout-file overrides both.
@@ -522,6 +533,7 @@ int main(int argc, char *argv[])
     const int themeIndex = arguments.indexOf(QStringLiteral("--theme"));
     if (themeIndex >= 0 && themeIndex + 1 < arguments.size())
         startupTheme = arguments.at(themeIndex + 1).trimmed().toLower();
+    const bool startupStudioMode = arguments.contains(QStringLiteral("--studio-mode"));
     int startupWindowWidth = 0;
     int startupWindowHeight = 0;
     const int windowSizeIndex = arguments.indexOf(QStringLiteral("--window-size"));
@@ -908,6 +920,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("previewBridge"), &preview);
     qml.rootContext()->setContextProperty(QStringLiteral("sharedPreview"), &sharedPreview);
     qml.rootContext()->setContextProperty(QStringLiteral("verticalPreview"), &verticalPreview);
+    qml.rootContext()->setContextProperty(QStringLiteral("studioBridge"), &studio);
     qml.rootContext()->setContextProperty(QStringLiteral("dockLayout"), &dockLayout);
     qml.rootContext()->setContextProperty(QStringLiteral("a11yProbe"), &probe);
     qml.rootContext()->setContextProperty(QStringLiteral("textScaleBridge"), &textScale);
@@ -927,6 +940,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("multiviewBridge"), &multiview);
     qml.rootContext()->setContextProperty(QStringLiteral("verticalBridge"), &vertical);
     qml.rootContext()->setContextProperty(QStringLiteral("startupTheme"), startupTheme);
+    qml.rootContext()->setContextProperty(QStringLiteral("startupStudioMode"), startupStudioMode);
     qml.rootContext()->setContextProperty(QStringLiteral("startupWindowWidth"), startupWindowWidth);
     qml.rootContext()->setContextProperty(QStringLiteral("startupWindowHeight"), startupWindowHeight);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);

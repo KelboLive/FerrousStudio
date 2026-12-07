@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QColor>
+#include <QDateTime>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
@@ -618,6 +619,9 @@ void EngineBridge::reset()
         QMutexLocker lock(&m_engineMutex);
         m_engine = nullptr;
         ++m_engineEpoch;
+        // A new handle starts with no ring. The consumers re-request on the epoch change; a
+        // stale owner bit here would tell them the ring was already on.
+        m_programRingOwners = 0;
     }
 
     m_versionString = nullptr;
@@ -668,6 +672,10 @@ void EngineBridge::reset()
     m_previewDisableTarget = nullptr;
     m_previewAcquireTarget = nullptr;
     m_previewSetConfig = nullptr;
+    m_studioStateJson = nullptr;
+    m_studioSetEnabled = nullptr;
+    m_sceneSetPreview = nullptr;
+    m_studioTrigger = nullptr;
     m_streamStart = nullptr;
     m_streamStop = nullptr;
     m_recordStart = nullptr;
@@ -992,6 +1000,15 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_preview_shared_acquire_target"));
     m_previewSetConfig = reinterpret_cast<PreviewSetConfigFn>(
         m_library->resolve("ferrous_preview_set_config"));
+    // Studio mode state (optional, additive; see docs/wip/ui-parity/STUDIO-MODE.md).
+    m_studioStateJson = reinterpret_cast<StudioStateJsonFn>(
+        m_library->resolve("ferrous_studio_state_json"));
+    m_studioSetEnabled = reinterpret_cast<StudioSetEnabledFn>(
+        m_library->resolve("ferrous_studio_set_enabled"));
+    m_sceneSetPreview = reinterpret_cast<SceneSetPreviewFn>(
+        m_library->resolve("ferrous_scene_set_preview"));
+    m_studioTrigger = reinterpret_cast<StudioTriggerFn>(
+        m_library->resolve("ferrous_studio_trigger"));
     m_streamStart = reinterpret_cast<StreamStartFn>(
         m_library->resolve("ferrous_stream_start"));
     m_streamStop = reinterpret_cast<StreamStopFn>(
@@ -4554,6 +4571,16 @@ QString EngineBridge::settingsJson()
     return json;
 }
 
+QString EngineBridge::snapshotPath()
+{
+    const QString pictures = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    const QString dir = QDir(pictures).filePath(QStringLiteral("Ferrous Studio"));
+    QDir().mkpath(dir);
+    return QDir(dir).filePath(
+        QStringLiteral("ferrous-%1.png")
+            .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))));
+}
+
 bool EngineBridge::fileExists(const QString &path) const
 {
     // The engine's media source opens the transition path as given (a relative
@@ -5064,7 +5091,16 @@ int EngineBridge::previewSharedSupported()
 
 int EngineBridge::previewSharedEnable(quint32 width, quint32 height, quint32 format)
 {
-    QMutexLocker lock(&m_engineMutex);
+    return previewSharedEnableFor(PreviewPaneRing, width, height, format);
+}
+
+int EngineBridge::previewSharedDisable()
+{
+    return previewSharedDisableFor(PreviewPaneRing);
+}
+
+int EngineBridge::enableProgramRingLocked(quint32 width, quint32 height, quint32 format)
+{
     if (m_engine == nullptr || m_previewEnable == nullptr)
         return FERROUS_E_UNSUPPORTED;
     FerrousSharedPreviewConfig config{};
@@ -5082,15 +5118,73 @@ int EngineBridge::previewSharedEnable(quint32 width, quint32 height, quint32 for
         return (ok && parsed <= 240) ? quint32(parsed) : quint32(0);
     }();
     config.max_fps = ringFps;
+    // One consumer per generation: see ProgramRingOwner. Every window that draws the program ring
+    // time-shares this single lease.
+    config.consumers = 1;
     return m_previewEnable(m_engine, &config);
 }
 
-int EngineBridge::previewSharedDisable()
+int EngineBridge::previewSharedEnableFor(ProgramRingOwner owner, quint32 width, quint32 height,
+                                         quint32 format)
 {
     QMutexLocker lock(&m_engineMutex);
+    const unsigned bit = 1u << unsigned(owner);
+    // Another shell consumer already wants this ring: it is already on (or being requested by
+    // that owner), so this one joins rather than re-enabling and publishing a new generation.
+    const bool others = (m_programRingOwners & ~bit) != 0;
+    m_programRingOwners |= bit;
+    if (others)
+        return FERROUS_OK;
+    // Idempotent when the shape is unchanged: the engine compares the config and returns without
+    // touching the generation (ferrous-engine `set_shared_target`), so the retry path is free.
+    const int code = enableProgramRingLocked(width, height, format);
+    if (code == FERROUS_E_UNSUPPORTED || code == FERROUS_E_INVALID) {
+        // A definitive refusal must not leave this owner looking satisfied to the next one.
+        m_programRingOwners &= ~bit;
+    }
+    return code;
+}
+
+int EngineBridge::previewSharedDisableFor(ProgramRingOwner owner)
+{
+    QMutexLocker lock(&m_engineMutex);
+    m_programRingOwners &= ~(1u << unsigned(owner));
+    if (m_programRingOwners != 0)
+        return FERROUS_OK; // another shell consumer still draws this ring
     if (m_engine == nullptr || m_previewDisable == nullptr)
         return FERROUS_E_UNSUPPORTED;
     return m_previewDisable(m_engine);
+}
+
+int EngineBridge::previewSharedReRequestFor(ProgramRingOwner owner, quint32 width, quint32 height,
+                                            quint32 format)
+{
+    QMutexLocker lock(&m_engineMutex);
+    m_programRingOwners |= 1u << unsigned(owner);
+    if (m_engine == nullptr || m_previewDisable == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    // A generation a consumer still holds lives until it releases; the render thread builds the
+    // next one on its next frame, and every window re-opens it by generation.
+    const qint32 disabled = m_previewDisable(m_engine);
+    if (disabled != FERROUS_OK && disabled != FERROUS_E_NOT_RUNNING)
+        qInfo().noquote() << "[engine-preview] re-request: disable ->"
+                          << codeName(disabled);
+    return enableProgramRingLocked(width, height, format);
+}
+
+bool EngineBridge::programRingWanted()
+{
+    QMutexLocker lock(&m_engineMutex);
+    return m_programRingOwners != 0;
+}
+
+int EngineBridge::programRingOwnerCount()
+{
+    QMutexLocker lock(&m_engineMutex);
+    int count = 0;
+    for (unsigned bits = m_programRingOwners; bits != 0; bits &= bits - 1u)
+        ++count;
+    return count;
 }
 
 int EngineBridge::previewSetConfig(bool main, bool vertical, quint32 widthPx,
@@ -5192,4 +5286,58 @@ int EngineBridge::previewSharedAcquireTarget(const QString &target, FerrousShare
     std::memset(out, 0, sizeof(*out));
     out->struct_size = sizeof(FerrousSharedPreview);
     return m_previewAcquireTarget(m_engine, name.constData(), out);
+}
+
+// ------------------------------------------------------------------ studio mode
+
+bool EngineBridge::studioFfiAvailable() const
+{
+    return m_library != nullptr && m_stringFree != nullptr && m_studioStateJson != nullptr
+        && m_studioSetEnabled != nullptr && m_sceneSetPreview != nullptr
+        && m_studioTrigger != nullptr;
+}
+
+qint32 EngineBridge::studioStateJson(QString *json)
+{
+    if (json != nullptr)
+        json->clear();
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_studioStateJson == nullptr || m_stringFree == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    char *raw = nullptr;
+    const qint32 code = m_studioStateJson(m_engine, &raw);
+    if (code == FERROUS_OK && raw != nullptr && json != nullptr)
+        *json = QString::fromUtf8(raw);
+    if (raw != nullptr)
+        m_stringFree(raw);
+    return code;
+}
+
+qint32 EngineBridge::studioSetEnabled(bool enabled)
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_studioSetEnabled == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    // The engine refuses `1` with FERROUS_E_UNSUPPORTED while `available` is false (a CPU
+    // compositor); StudioBridge checks `available` first so the refusal is never a UI surprise.
+    return m_studioSetEnabled(m_engine, static_cast<quint8>(enabled ? 1 : 0));
+}
+
+qint32 EngineBridge::sceneSetPreview(const QString &name)
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_sceneSetPreview == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    const QByteArray bytes = name.toUtf8();
+    if (bytes.isEmpty() || bytes.contains('\0'))
+        return FERROUS_E_INVALID;
+    return m_sceneSetPreview(m_engine, bytes.constData());
+}
+
+qint32 EngineBridge::studioTrigger()
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (m_engine == nullptr || m_studioTrigger == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    return m_studioTrigger(m_engine);
 }

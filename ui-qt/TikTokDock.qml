@@ -35,6 +35,16 @@ Rectangle {
             Qt.openUrlExternally(tiktokBridge.loginUrl)
     }
 
+    // Pick a category result by index (the category list's Return/Space path).
+    function pickCategory(index) {
+        const list = tiktokBridge.categories
+        if (index < 0 || index >= list.length)
+            return
+        const entry = list[index]
+        tiktokBridge.setCategory(String(entry.name), String(entry.id))
+        categoryField.text = String(entry.name)
+    }
+
     // ------------------------------------------------------------ live state
     // Panel-local reading of the bridge, so the body below is a state machine
     // instead of nested ternaries. Deliberately not part of the public surface:
@@ -182,7 +192,8 @@ Rectangle {
         property bool filled: false
 
         implicitWidth: pillText.implicitWidth + Theme.space3 * 2
-        implicitHeight: 20
+        // 20 px at 100 %; the label is 10 px text, so the pill follows the ramp.
+        implicitHeight: Math.max(20, Theme.scaled(20))
         radius: Theme.pill(implicitHeight)
         color: pill.filled ? pill.tone : Qt.rgba(pill.tone.r, pill.tone.g, pill.tone.b, 0.10)
         border.width: pill.filled ? 0 : Theme.borderWidth
@@ -212,7 +223,8 @@ Rectangle {
         property string value: "\u2014"
 
         Layout.fillWidth: true
-        implicitHeight: 40
+        // Kicker + value (9 px over 11 px) at 100 %; both scale, so the box does.
+        implicitHeight: Math.max(40, Theme.scaled(40))
         radius: Theme.radiusSm
         color: Theme.bg
         border.width: Theme.borderWidth
@@ -301,7 +313,8 @@ Rectangle {
 
         // A dock can be squeezed; the body scrolls instead of clipping the
         // Go LIVE row off the bottom (docs/mockups/README.md: no clipped
-        // container).
+        // container). The credential footnote is a footer *below* this
+        // Flickable, so it can never be scrolled or clipped away.
         Flickable {
             id: scroller
             Layout.fillWidth: true
@@ -312,6 +325,28 @@ Rectangle {
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar { }
 
+            // The body is taller than the dock at 125/150 % and at 200 % text; the
+            // scroll keys need an owner, so the scroller is a named Tab stop.
+            activeFocusOnTab: true
+            Accessible.role: Accessible.Pane
+            Accessible.name: qsTr("TikTok LIVE settings")
+            Keys.onPressed: function (event) {
+                const page = Math.max(40, height * 0.9)
+                const maxY = Math.max(0, contentHeight - height)
+                if (event.key === Qt.Key_PageDown) {
+                    contentY = Math.min(maxY, contentY + page)
+                    event.accepted = true
+                } else if (event.key === Qt.Key_PageUp) {
+                    contentY = Math.max(0, contentY - page)
+                    event.accepted = true
+                } else if (event.key === Qt.Key_Home) {
+                    contentY = 0
+                    event.accepted = true
+                } else if (event.key === Qt.Key_End) {
+                    contentY = maxY
+                    event.accepted = true
+                }
+            }
             ColumnLayout {
                 id: body
                 x: Theme.space4
@@ -385,7 +420,9 @@ Rectangle {
                 // ------------------------------------------------------ account
                 Rectangle {
                     Layout.fillWidth: true
-                    implicitHeight: 46
+                    // 46 px holds a 12 px name over a 9 px detail; both scale, so
+                    // the card does too (200 % text clipped the detail line).
+                    implicitHeight: Math.max(46, Theme.scaled(46))
                     visible: root.available && !phase.onAir
                     radius: Theme.radiusSm
                     color: Theme.surface
@@ -445,6 +482,8 @@ Rectangle {
                             visible: phase.signedIn
                             text: qsTr("Check")
                             compact: true
+                            Accessible.name: qsTr("Check the TikTok account")
+                            Accessible.description: qsTr("Re-reads the account's live capability from TikTok.")
                             onClicked: tiktokBridge.checkAccount()
                         }
 
@@ -452,6 +491,9 @@ Rectangle {
                             visible: phase.signedIn
                             text: qsTr("Sign out")
                             compact: true
+                            Accessible.name: qsTr("Sign out of TikTok")
+                            Accessible.description: qsTr("Clears the stored TikTok session; the stream "
+                                                         + "output is not touched.")
                             onClicked: tiktokBridge.signOut()
                         }
                     }
@@ -490,6 +532,9 @@ Rectangle {
                         FerrousButton {
                             text: qsTr("Open page")
                             compact: true
+                            Accessible.name: qsTr("Open the sign-in page in the browser")
+                            Accessible.description: qsTr("Opens the TikTok sign-in page; the code is "
+                                                         + "entered on that page, never here.")
                             onClicked: root.openLogin()
                         }
                     }
@@ -614,14 +659,44 @@ Rectangle {
                             spacing: 0
                             ScrollBar.vertical: ScrollBar { }
 
+                            // The results are a picker, so the list itself is the
+                            // keyboard path: arrows move, Return/Space picks. The
+                            // rows were pointer-only before.
+                            activeFocusOnTab: true
+                            Accessible.role: Accessible.List
+                            Accessible.name: qsTr("Category results, %1")
+                                             .arg(tiktokBridge.categoryCount)
+                            Accessible.description: qsTr("Up and Down move, Return or Space picks "
+                                                         + "the highlighted category.")
+                            Keys.onDownPressed: currentIndex = Math.min(count - 1, currentIndex + 1)
+                            Keys.onUpPressed: currentIndex = Math.max(0, currentIndex - 1)
+                            Keys.onPressed: function (event) {
+                                if (event.key === Qt.Key_Home) {
+                                    currentIndex = 0
+                                    event.accepted = true
+                                } else if (event.key === Qt.Key_End) {
+                                    currentIndex = Math.max(0, count - 1)
+                                    event.accepted = true
+                                }
+                            }
+                            Keys.onReturnPressed: root.pickCategory(currentIndex)
+                            Keys.onEnterPressed: root.pickCategory(currentIndex)
+                            Keys.onSpacePressed: root.pickCategory(currentIndex)
+
                             delegate: Rectangle {
                                 required property var modelData
                                 required property int index
 
                                 width: categoryList.width
-                                height: 24
+                                height: Math.max(24, Theme.scaled(24))
                                 radius: Theme.radiusXs
-                                color: categoryMouse.containsMouse ? Theme.hover : "transparent"
+                                color: categoryList.currentIndex === index || categoryMouse.containsMouse
+                                       ? Theme.hover : "transparent"
+
+                                Accessible.role: Accessible.ListItem
+                                Accessible.name: String(modelData.name)
+                                Accessible.selected: tiktokBridge.categoryId === modelData.id
+                                                     && modelData.id !== ""
 
                                 Text {
                                     anchors.left: parent.left
@@ -642,8 +717,8 @@ Rectangle {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     onClicked: {
-                                        tiktokBridge.setCategory(modelData.name, modelData.id)
-                                        categoryField.text = modelData.name
+                                        categoryList.currentIndex = index
+                                        root.pickCategory(index)
                                     }
                                 }
                             }
@@ -709,6 +784,14 @@ Rectangle {
                                                  : qsTr("Go LIVE on TikTok")
                             accent: true
                             enabled: root.canGoLive
+                            Accessible.name: qsTr("Go LIVE on TikTok")
+                            Accessible.description: root.canGoLive
+                                                    ? qsTr("Creates the room and hands its key straight "
+                                                           + "to the encoder.")
+                                                    : (phase.goLiveReason !== ""
+                                                       ? qsTr("Unavailable: %1").arg(phase.goLiveReason)
+                                                       : qsTr("Unavailable until the account is signed in "
+                                                              + "and allowed to go live."))
                             onClicked: tiktokBridge.goLive()
                         }
 
@@ -933,16 +1016,42 @@ Rectangle {
                     elide: Text.ElideRight
                     textFormat: Text.PlainText
                 }
+            }
+        }
 
-                Text {
-                    Layout.fillWidth: true
-                    visible: root.available
-                    text: qsTr("Streamlabs sign-in \u00b7 session token in Windows Credential Manager")
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMicro
-                    elide: Text.ElideRight
-                }
+        // The credential footnote: one 22 px dock footer that the form above
+        // scrolls under. It used to be the last line inside the Flickable,
+        // where a short dock could leave it half-clipped against the edge.
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: Theme.rowTable
+            visible: root.available
+            color: Theme.panelFill
+
+            Rectangle {
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                height: Theme.dividerWidth
+                color: Theme.lineSoft
+            }
+
+            Text {
+                anchors.fill: parent
+                anchors.leftMargin: Theme.space4
+                anchors.rightMargin: Theme.space4
+                verticalAlignment: Text.AlignVCenter
+                text: qsTr("Streamlabs sign-in \u00b7 session token in Windows Credential Manager")
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMicro
+                elide: Text.ElideRight
+
+                HoverHandler { id: footnoteHover }
+
+                ToolTip.visible: footnoteHover.hovered
+                ToolTip.text: text
+                ToolTip.delay: 400
             }
         }
     }

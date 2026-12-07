@@ -214,6 +214,9 @@ public:
     // Current engine settings document (for diagnostics and the generation
     // change verify step). Empty on error.
     Q_INVOKABLE QString settingsJson();
+    // A timestamped PNG path under the user's Pictures folder for the Preview
+    // dock's Snapshot key. Creates the folder; does not write the image.
+    Q_INVOKABLE QString snapshotPath();
     // A path check for editors that name a media file (a stinger/matte
     // transition). QML cannot stat a path; the engine's media source opens the
     // same string, so a missing file is a real "no video will play" condition.
@@ -381,6 +384,32 @@ public:
     int previewSharedDisableTarget(const QString &target);
     int previewSharedAcquireTarget(const QString &target, FerrousSharedPreview *out);
 
+    // ---- Program ring ownership (projector output, docs/wip/ui-parity/PROJECTOR-OUTPUT.md) ----
+    // The engine serves one ring per target, and more than one shell window can draw the program
+    // ring (the Preview dock and every open program projector). The request is therefore owned by
+    // a set of consumers: the first owner enables the ring, the last one disables it, and an owner
+    // that stops drawing withdraws only its own interest. Without this, closing a projector would
+    // turn off the ring the Preview dock is still drawing (and a hidden pane would starve a
+    // projector). `consumers` deliberately stays 1: the engine hands the consumer index out by
+    // the number of leases currently held (ferrous-engine `acquire_shared_target`), so two
+    // per-frame consumers on one target cannot hold stable indices; the second one gets
+    // FERROUS_E_AGAIN and paints again on its next tick. See the projector doc for the exact
+    // condition under which true N consumers becomes safe.
+    enum ProgramRingOwner {
+        PreviewPaneRing = 0,
+        ProjectorRing = 1,
+    };
+    int previewSharedEnableFor(ProgramRingOwner owner, quint32 width, quint32 height,
+                               quint32 format);
+    int previewSharedDisableFor(ProgramRingOwner owner);
+    // Forces a fresh generation (stall recovery): disable then enable, whatever the other owners
+    // hold. Used by the 4 s stall path, which is what the plain calls did before owners existed.
+    int previewSharedReRequestFor(ProgramRingOwner owner, quint32 width, quint32 height,
+                                  quint32 format);
+    // Whether any shell consumer wants the program ring, and how many do (diagnostics/verify).
+    Q_INVOKABLE bool programRingWanted();
+    Q_INVOKABLE int programRingOwnerCount();
+
     // Tells the engine which CPU preview canvases the shell still reads.
     // `ferrous_preview_set_config` runs the 1280-px compose pass, the BGRA
     // read-back and the frame notification for every enabled canvas, every
@@ -391,6 +420,18 @@ public:
     int previewSetConfig(bool main, bool vertical, quint32 widthPx = 1280,
                          quint32 verticalWidthPx = 720, quint32 maxFps = 0);
     bool previewConfigResolved() const { return m_previewSetConfig != nullptr; }
+
+    // ---- Studio mode (docs/PLAN-STUDIO-RENDER.md, docs/wip/ui-parity/STUDIO-MODE.md) --------
+    // Four additive exports the engine already ships; an older ferrous_ffi.dll leaves them
+    // unresolved and StudioBridge keeps studio mode off with a reason instead of failing.
+    // `ferrous_studio_state_json` uses try_lock in the engine (safe on the GUI thread) and is
+    // polled at 2 Hz by StudioBridge, never per frame. Writes are the engine's own state machine;
+    // the shell never invents an enabled/preview pair.
+    bool studioFfiAvailable() const;
+    qint32 studioStateJson(QString *json);
+    qint32 studioSetEnabled(bool enabled);
+    qint32 sceneSetPreview(const QString &name);
+    qint32 studioTrigger();
 
     // Changes on every probe()/reset(); lets consumers notice a new engine.
     quint64 engineEpoch() const { return m_engineEpoch; }
@@ -477,6 +518,12 @@ public:
     qint32 gpuTimestamps();
 
     // ---- Audio mixer (single meter consumer lives in MixerBridge) ---------
+    // The opaque engine handle (null before create and after destroy). Everything audio
+    // normally goes through the typed wrappers below; MixerBridge needs the raw pointer for the
+    // one audio export that this bridge does not wrap (`ferrous_audio_set_master_monitor`,
+    // resolved against the same already-loaded DLL), and it may only call it from the GUI thread
+    // while `running()` is true, exactly like the wrappers do.
+    FerrousEngine *audioHandle() const { return m_engine; }
     // `audioSnapshot` is the only entry point that calls the destructive
     // ferrous_audio_snapshot; use it from one timer. It grows its own strip
     // buffer and re-polls when the channel count exceeds the capacity, as the
@@ -610,6 +657,11 @@ private:
     using PreviewSharedAcquireTargetFn = qint32 (*)(FerrousEngine *, const char *,
                                                     FerrousSharedPreview *);
     using PreviewSetConfigFn = qint32 (*)(FerrousEngine *, const FerrousPreviewConfig *);
+    // Studio mode state (ferrous-ffi/src/studio.rs). Optional: an older DLL leaves these null.
+    using StudioStateJsonFn = qint32 (*)(FerrousEngine *, char **);
+    using StudioSetEnabledFn = qint32 (*)(FerrousEngine *, quint8);
+    using SceneSetPreviewFn = qint32 (*)(FerrousEngine *, const char *);
+    using StudioTriggerFn = qint32 (*)(FerrousEngine *);
     using StreamStartFn = qint32 (*)(FerrousEngine *, const char *);
     using StreamStopFn = void (*)(FerrousEngine *);
     using RecordStartFn = qint32 (*)(FerrousEngine *, char **);
@@ -758,6 +810,10 @@ private:
     PreviewSharedDisableTargetFn m_previewDisableTarget = nullptr;
     PreviewSharedAcquireTargetFn m_previewAcquireTarget = nullptr;
     PreviewSetConfigFn m_previewSetConfig = nullptr;
+    StudioStateJsonFn m_studioStateJson = nullptr;
+    StudioSetEnabledFn m_studioSetEnabled = nullptr;
+    SceneSetPreviewFn m_sceneSetPreview = nullptr;
+    StudioTriggerFn m_studioTrigger = nullptr;
     StreamStartFn m_streamStart = nullptr;
     StreamStopFn m_streamStop = nullptr;
     RecordStartFn m_recordStart = nullptr;
@@ -805,6 +861,10 @@ private:
     // Serialises engine-handle use against destroy()/probe() on the GUI thread.
     mutable QMutex m_engineMutex;
     quint64 m_engineEpoch = 0;
+    // Bit per ProgramRingOwner; reset with the engine handle (a new handle has no ring).
+    unsigned m_programRingOwners = 0;
+    // Worker body of previewSharedEnableFor/previewSharedReRequestFor, called with the mutex held.
+    int enableProgramRingLocked(quint32 width, quint32 height, quint32 format);
 
     // Declared before the engine handle: the store flushes before probe() can
     // destroy the engine that produced the pending documents.

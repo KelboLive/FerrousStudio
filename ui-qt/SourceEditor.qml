@@ -145,6 +145,8 @@ Item {
             return root.statusText
         if (engineBridge.collectionStatus !== "")
             return engineBridge.collectionStatus
+        if (root.pluginSettings && !root.createMode)
+            return qsTr("Each plugin row writes its own key; there is no whole-source draft here")
         return root.dirty ? qsTr("edited · Apply writes the whole source once")
                           : qsTr("No edit to apply")
     }
@@ -347,6 +349,8 @@ Item {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontTable
             wrapMode: Text.WordWrap
+                lineHeight: 1.45
+                lineHeightMode: Text.ProportionalHeight
         }
 
         // Identity line: what is being edited, the TEST chip and the native size. The dialog
@@ -418,6 +422,8 @@ Item {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
+                lineHeight: 1.45
+                lineHeightMode: Text.ProportionalHeight
         }
 
         // Create mode opens with a name field above the generated rows (mockup rail: create mode
@@ -501,6 +507,8 @@ Item {
                         font.family: Theme.monoFont
                         font.pixelSize: Theme.fontMicro
                         wrapMode: Text.WordWrap
+                lineHeight: 1.45
+                lineHeightMode: Text.ProportionalHeight
                         elide: Text.ElideRight
                         maximumLineCount: 2
                     }
@@ -521,6 +529,8 @@ Item {
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontBody
                 wrapMode: Text.WordWrap
+                lineHeight: 1.45
+                lineHeightMode: Text.ProportionalHeight
             }
 
             Text {
@@ -531,6 +541,8 @@ Item {
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
                 wrapMode: Text.WordWrap
+                lineHeight: 1.45
+                lineHeightMode: Text.ProportionalHeight
             }
 
             Text {
@@ -540,6 +552,8 @@ Item {
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
                 wrapMode: Text.WordWrap
+                lineHeight: 1.45
+                lineHeightMode: Text.ProportionalHeight
             }
 
             Item { Layout.fillHeight: true }
@@ -554,6 +568,8 @@ Item {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
+                lineHeight: 1.45
+                lineHeightMode: Text.ProportionalHeight
         }
 
         // OBS plugin sources: the plugin's own property tree, not the catalog's field list.
@@ -565,6 +581,22 @@ Item {
             sourceId: root.sourceId
             typeId: root.draftValues["type_id"] !== undefined
                     ? String(root.draftValues["type_id"]) : ""
+        }
+
+        // In create mode the host has not built the new source yet, so the property tree cannot
+        // exist. Say that instead of leaving an empty Source tab under the type picker.
+        Text {
+            Layout.fillWidth: true
+            visible: root.pluginSettings && root.createMode
+            text: qsTr("The plugin's own properties appear after Create: the host builds them "
+                       + "from the chosen type. This form cannot invent a row the plugin has not "
+                       + "answered with.")
+            color: Theme.faint
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontMeta
+            wrapMode: Text.WordWrap
+            lineHeight: 1.45
+            lineHeightMode: Text.ProportionalHeight
         }
 
         ScrollView {
@@ -639,11 +671,16 @@ Item {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMicro
             wrapMode: Text.WordWrap
+                lineHeight: 1.45
+                lineHeightMode: Text.ProportionalHeight
         }
 
         RowLayout {
             Layout.fillWidth: true
+            // A plugin source has no whole-source draft: its rows write one key at a time through
+            // the host (ObsPropertyForm), so Revert/Apply here would be dead controls.
             visible: root.kindName !== "" && !root.engineOwnedEmpty
+                     && !(root.pluginSettings && !root.createMode)
             spacing: Theme.space3
 
             FerrousButton {

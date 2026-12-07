@@ -56,13 +56,28 @@ Rectangle {
     Keys.onSpacePressed: chip.clicked()
     activeFocusOnTab: true
 
+    // A chip is a Tab stop; without this it had no visible focus at all.
+    Rectangle {
+        anchors.fill: parent
+        anchors.margins: -Theme.focusWidth
+        radius: parent.radius + Theme.focusWidth
+        color: "transparent"
+        border.width: Theme.focusWidth
+        border.color: Theme.accent
+        visible: chip.activeFocus
+        z: 2
+    }
+
     Text {
         id: label
         anchors.centerIn: parent
         text: chip.text
-        color: chip.checked || chip.tone === "acc" ? Theme.accent
+        // `.chip.acc` accent ink is 4.47:1 on Broadcast's own 15 % fill; use
+        // the text token for the lit/acc tones, and dark ink on the live fill
+        // (white on #ff4d6d is 3.21:1).
+        color: chip.checked || chip.tone === "acc" ? Theme.text
                : chip.tone === "clip" ? Theme.clipInk
-               : chip.tone === "live" ? "#ffffff"
+               : chip.tone === "live" ? "#120306"
                : Theme.muted
         font.family: Theme.monoFont
         font.pixelSize: Theme.fontMeta

@@ -173,6 +173,7 @@ set(FERROUS_QML_FILES
     ControlsPanel.qml
     MixerPanel.qml
     MultiviewPanel.qml
+    ProjectorWindow.qml
     VerticalPanel.qml
     SetupDialog.qml
     SettingsDialog.qml
@@ -273,6 +274,15 @@ qt_add_qml_module(ferrous_qt
         # VerticalPanel.qml instantiates.
         verticalpreviewcontroller.h
         verticalpreviewcontroller.cpp
+        # StudioBridge + StudioTextureItem (studio mode's "preview" shared ring).
+        # Same reason: StudioTextureItem is a QML_ELEMENT PreviewPanel.qml instantiates.
+        studiobridge.h
+        studiobridge.cpp
+        # ProjectorOutputController + ProjectorTextureItem: the projector output windows.
+        # QML_ELEMENT because Main.qml instantiates the controller and ProjectorWindow.qml
+        # instantiates the texture item.
+        projectorwindow.h
+        projectorwindow.cpp
     QML_FILES
         ${FERROUS_QML_FILES}
     RESOURCES

@@ -105,8 +105,8 @@ Rectangle {
     // `.stline` values come from the SAME StatRowModel rows the full list
     // draws; the models are delegate-only from QML, so an invisible tap below
     // mirrors the five rows this preset reads. Nothing is sampled twice, and a
-    // metric with no source (there is no encode-time counter in the stats
-    // snapshot) prints the mockup's dash -- never a zero, never an invention.
+    // metric with no source (`encode_ms` null while no output runs) prints the
+    // mockup's dash -- never a zero, never an invention.
     property var metrics: ({})
 
     function tapStat(statId, value, unit, progress, shown) {
@@ -117,8 +117,7 @@ Rectangle {
 
     // A row the user unchecked in "Choose statistics" leaves the preset too;
     // a metric the bridge does not publish at all has no row to tick, so it is
-    // ABSENT rather than a dash (owner calm-dashboard pass). ENCODE is the only
-    // one today: the snapshot carries no encode-time counter yet.
+    // ABSENT rather than a dash (owner calm-dashboard pass).
     function metricShown(statId) {
         const m = root.metrics[statId]
         return m === undefined || m.shown
@@ -218,6 +217,12 @@ Rectangle {
         Layout.fillWidth: true
         spacing: 6
 
+        // One spoken readout ("ENCODE 4.2 ms") instead of three loose fragments
+        // ("ENCODE", "4.2", "ms") in the accessibility tree.
+        Accessible.role: Accessible.StaticText
+        Accessible.name: statLine.label + " "
+                         + (statLine.value !== "" ? statLine.value : "\u2014")
+
         Text {
             text: statLine.label
             color: Theme.faint
@@ -225,6 +230,7 @@ Rectangle {
             font.pixelSize: Theme.fontMicro
             font.letterSpacing: 0.9
             Layout.alignment: Qt.AlignVCenter
+            Accessible.ignored: true
         }
 
         Item {
@@ -240,6 +246,7 @@ Rectangle {
             horizontalAlignment: Text.AlignRight
             Layout.minimumWidth: Theme.scaled(46)
             Layout.alignment: Qt.AlignVCenter
+            Accessible.ignored: true
         }
 
         Text {
@@ -249,6 +256,7 @@ Rectangle {
             font.pixelSize: Theme.fontMicro
             Layout.preferredWidth: Theme.scaled(24)
             Layout.alignment: Qt.AlignVCenter
+            Accessible.ignored: true
         }
     }
 
@@ -417,9 +425,11 @@ Rectangle {
                     StatLine {
                         label: qsTr("ENCODE")
                         value: root.metricText("encode")
-                        // Absent, not dashed: no encode-time counter exists in
-                        // the snapshot, so there is no row to show.
-                        visible: root.metricExists("encode")
+                        // `encode_ms` is the engine's EMA of one frame's encode submission
+                        // (`null` while no output runs, so the value above is the dash). The
+                        // row exists as soon as this bridge publishes it; the readout is the
+                        // user's to hide in "Choose statistics" like any other.
+                        visible: root.metricExists("encode") && root.metricShown("encode")
                     }
 
                     StatLine {

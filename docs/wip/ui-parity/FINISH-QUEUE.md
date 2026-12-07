@@ -4,6 +4,34 @@ Owner directive (2026-12-07): finish the whole UI and the post-beta features. Th
 the build, full `--verify`, captures and commits. Subagents edit only their lane's files and never
 build, run `ferrous_qt`, or commit; the main session integrates and gates each batch.
 
+## Lane status (2026-12-07)
+
+| Lane | State |
+|---|---|
+| L1 Studio Mode | implemented + smoke/capture verified (`studio-mode-1440x725.png`); final gate PASS |
+| L2 Audio master monitor + limiter | implemented; 52 audio tests, FFI tests, header check pass; mix tick 20.6 µs (0.2 %) |
+| L3 Stats ENCODE | implemented; output/NVENC tests pass; ENCODE row shows `—` when idle |
+| L4 Dock polish | implemented; static qml harness + lane measurements; final gate PASS |
+| L5 OBS plugin UI | implemented; existing import/picker/form smoke cases pass |
+| L6 Transition GPU mix | implemented; 5 engine + 1 FFI + 1 GPU test pass; cost measurement pending |
+| L7 Projector output | implemented; 166/167 assertions pass; per-scene and true N-consumer limits documented |
+| L8 A11y/DPI on the above | done; chip focus ring + AA ink added in the shared kit; TikTok/Home/End and OBS tree-list runtime fixes follow |
+| Settings staged diff | committed `b8a7a88` |
+| Snapshot / vertical PVW | implemented; snapshots land in Pictures/Ferrous Studio |
+
+The 9:16 PVW wedge deliberately holds no ring lease: the live vertical picture is the Vertical dock /
+vertical canvas, and the live 16:9 preview is Studio Mode. A second consumer on the single vertical
+controller crashed on the floating Vertical panel and stalled the shared preview after a GPU epoch;
+the Vertical panel's texture is hidden while the dock floats. Final gate: **677 ticks / 0 failures /
+850.4 s**, a11y 140 stops / 0 unnamed, 0 contrast failures, `pipeline-budget` PASS.
+
+Known post-lane gaps (stated, not hidden): per-scene projector targets need engine work; true concurrent
+consumers on the program ring need the `consumer_index` fence-cache key or engine eviction; TikTok's
+numeric sign-in code is an ABI/crate capability, the UI uses the OAuth hand-off; filters A/B has no
+before/after frames in the bridge; transition stinger alpha and the limiter `mix_tick_cost` need a
+runtime measurement; GPU budget rows for Studio on, transition frames and the projector need
+`gpu-probe`/`pipeline-budget` evidence before release.
+
 ## Done in the current (ungated at time of writing) batch
 
 - 9:16 PVW wedge bound to the engine's vertical ring (live when a vertical output/canvas publishes;

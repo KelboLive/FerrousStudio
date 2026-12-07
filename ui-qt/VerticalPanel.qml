@@ -28,6 +28,11 @@ import QtQuick.Layouts
 Rectangle {
     id: root
 
+    // KDDW moves the guest into a second native window when the dock floats.
+    // The shared-texture node belongs to the old window's RHI; hiding the item
+    // while floating avoids the stale window/RHI path (the schematic remains).
+    property bool dockFloating: false
+
     readonly property int previewPad: 10
     readonly property bool hasPlan: verticalBridge.placementCount > 0
     readonly property real fitScale: Math.max(0.0001, Math.min(
@@ -380,6 +385,7 @@ Rectangle {
                         VerticalTextureItem {
                             id: verticalTexture
                             anchors.fill: parent
+                            visible: !root.dockFloating
                             controller: verticalPreview
                         }
 

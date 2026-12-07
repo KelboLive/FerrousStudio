@@ -100,7 +100,9 @@ Popup {
     property int headerHeight: 52
     property int footerHeight: 52
     property int chainWidth: 214
-    readonly property int rowHeight: Theme.controlMd
+    // 27 px chain rows, the mockup's `.frow` height. The dock uses the same
+    // metric, so the two surfaces cannot drift apart.
+    readonly property int rowHeight: Theme.scaled(27)
     readonly property int rowPitch: rowHeight + Theme.space1
 
     // 2 px accent bar + a 10–15 % wash (docs/mockups/README.md, "Selection").

@@ -66,7 +66,9 @@ void EnginePreviewSource::setEnabled(bool enabled)
 
     if (!enabled) {
         if (m_bridge && m_enableRequested) {
-            m_bridge->previewSharedDisable();
+            // Withdraw only the Preview dock's interest: an open projector keeps the program ring
+            // requested (EngineBridge counts the owners).
+            m_bridge->previewSharedDisableFor(EngineBridge::PreviewPaneRing);
             m_enableRequested = false;
         }
         m_supported = false;
@@ -250,8 +252,8 @@ void EnginePreviewSource::probeAndEnable()
     // BGRA8 only: RGBA16F is reserved for the future HDR canvas and returns
     // FERROUS_E_UNSUPPORTED. The ring is allocated at the compositor canvas
     // size; 0x0 are hints, not a resize request.
-    const qint32 enabled =
-        m_bridge->previewSharedEnable(0, 0, FERROUS_PREVIEW_FORMAT_BGRA8);
+    const qint32 enabled = m_bridge->previewSharedEnableFor(
+        EngineBridge::PreviewPaneRing, 0, 0, FERROUS_PREVIEW_FORMAT_BGRA8);
     if (enabled == FERROUS_OK) {
         m_supported = true;
         m_unsupported = false;
@@ -334,7 +336,7 @@ void EnginePreviewSource::poll()
     // different adapters. Disable the ring and stay on the local producer.
     if (m_luidMismatchFlag.load()) {
         if (m_enableRequested) {
-            m_bridge->previewSharedDisable();
+            m_bridge->previewSharedDisableFor(EngineBridge::PreviewPaneRing);
             m_enableRequested = false;
         }
         m_supported = false;
@@ -370,15 +372,16 @@ void EnginePreviewSource::poll()
             && (m_lastReenableMs == 0 || (now - m_lastReenableMs) > 5000)) {
             ++m_reenableAttempts;
             m_lastReenableMs = now;
-            m_bridge->previewSharedDisable();
-            const qint32 rc =
-                m_bridge->previewSharedEnable(0, 0, FERROUS_PREVIEW_FORMAT_BGRA8);
+            // Force a fresh generation for every consumer of the program ring (the dock and any
+            // open projector), instead of withdrawing only this owner's interest.
+            const qint32 rc = m_bridge->previewSharedReRequestFor(
+                EngineBridge::PreviewPaneRing, 0, 0, FERROUS_PREVIEW_FORMAT_BGRA8);
             qInfo().noquote()
                 << "[engine-preview] shared ring stalled; re-requested (attempt"
                 << m_reenableAttempts << ") ->" << codeText(rc);
             if (rc == FERROUS_OK)
                 m_enableRequestedAtMs = now;
-            else
+            else if (rc != FERROUS_E_AGAIN && rc != FERROUS_E_BUSY)
                 m_supported = false;
         }
     }

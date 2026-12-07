@@ -39,6 +39,29 @@ Rectangle {
     // vertical canvas in Settings if it is off, so switching does not land on a blank pane.
     // Main.qml demands the vertical ring from `previewPanel.verticalCanvas`.
     property bool verticalCanvas: false
+    // The Vertical dock owns the ring while it is open/floating; the 9:16
+    // wedge must not hold a second lease on the same controller.
+    property bool verticalDockOpen: false
+    // The mockup's 9:16 PVW wedge is on screen in Studio frame mode: it shows
+    // the engine's vertical ring beside the program, so the vertical target
+    // must be requested while the wedge is visible (Main.qml's demand binding).
+    // Studio mode's 16:9 preview pane takes this slot while it is on, so the
+    // wedge is hidden then (documented in docs/wip/ui-parity/STUDIO-MODE.md).
+    readonly property bool pvwVisible: view.mode === 0 && !verticalCanvas && !studioPaneVisible
+
+    // Studio mode (docs/wip/ui-parity/STUDIO-MODE.md): the engine owns the preview/program pair
+    // and publishes the preview scene on the "preview" shared ring. `studioMode` is the engine's
+    // own `enabled` (Main.qml binds it), so the pane can never claim a mode the engine refused.
+    property bool studioMode: false
+    // A refused enable (CPU fallback / no preview target) is reported as a toast by Main; the pane
+    // itself only exists while the engine's mode is on.
+    signal studioUnavailable(string reason)
+    readonly property bool studioPaneVisible: studioMode && view.mode === 0 && !verticalCanvas
+    // The 9:16 wedge does not own a vertical-ring lease. The live vertical
+    // target belongs to the Vertical dock (or the Preview's vertical canvas);
+    // a second consumer on the same controller stalled the shared preview after
+    // a GPU-epoch rebuild. The wedge is the mockup's placeholder/tag.
+    readonly property bool pvwRingWanted: false
 
     readonly property bool textureLive: !nativeFallback && sharedPreview.active
     // True only for in-scene Item popups; native Popup.Window menus/dialogs can
@@ -83,6 +106,17 @@ Rectangle {
     // Dock chrome (C03).
     property bool dockActive: false
     signal dockCommand(string command)
+    signal snapshotFinished(bool ok, string path)
+
+    // The mockup's Snapshot chip: one user-initiated grab of the program view.
+    // This is a click-time readback, not a per-frame copy (GPU budget).
+    function takeSnapshot() {
+        previewArea.grabToImage(function (result) {
+            const path = engineBridge.snapshotPath()
+            const ok = result.saveToFile(path)
+            root.snapshotFinished(ok, path)
+        })
+    }
 
     // The overlay ComboBox/Popup are verify fixtures, not product controls
     // (C15). --verify keeps them for cases 3-6; the product screenshots turn
@@ -747,7 +781,7 @@ Rectangle {
                         // The wedge is a schematic of the vertical target beside the 16:9
                         // program. On the real vertical canvas the program IS that frame,
                         // so the schematic would be a drawing of the thing next to it.
-                        visible: view.mode === 0 && !root.verticalCanvas
+                        visible: root.pvwVisible
                         // `.duo`'s second track is 72 px, bottom-aligned with the program
                         // screen (`align-items:end`, ui-studio-v4.html:84). The track is
                         // text-scale aware: its own tag and Fade key are text, so a fixed
@@ -814,10 +848,8 @@ Rectangle {
                                 Accessible.name: qsTr("Vertical preview target")
                             }
 
-                            // Owner D2: there is no second (preview) feed — the engine
-                            // publishes one program ring — so the tile states the empty
-                            // state instead of pretending to show a picture. The mockup's
-                            // live PVW tile is the one thing this architecture cannot draw.
+                            // The live vertical ring replaces the placeholder; while it
+                            // is paused the reason is the engine's own string.
                             Text {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
@@ -826,7 +858,10 @@ Rectangle {
                                 anchors.rightMargin: 6
                                 anchors.bottomMargin: 8
                                 visible: !root.verticalCanvas
-                                text: qsTr("Studio Mode off")
+                                text: root.verticalDockOpen
+                                      ? qsTr("Vertical preview in dock")
+                                      : qsTr("No vertical output")
+                                Accessible.description: verticalPreview.reasonText
                                 color: Theme.muted
                                 font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontMicro
@@ -843,18 +878,22 @@ Rectangle {
                         // rather than wired to an invented action.
                         Item {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 24
+                            // 24 px at 100 %; the label is text, so the key follows it
+                            // (200 % text elided inside a fixed 24 px key).
+                            Layout.preferredHeight: Theme.scaled(24)
 
                             HoverHandler { id: fadeHover }
 
                             FerrousButton {
                                 anchors.fill: parent
-                                implicitHeight: 24
+                                implicitHeight: Theme.scaled(24)
                                 accent: true
                                 enabled: false
                                 font.pixelSize: Theme.fontMeta
                                 text: qsTr("Fade \u2192")
 
+                                // A disabled key: name + the reason it cannot act.
+                                Accessible.name: qsTr("Fade the preview to program")
                                 Accessible.description: qsTr("Studio Mode is off: the preview shows the vertical target, not a second feed")
                             }
 
@@ -864,6 +903,154 @@ Rectangle {
 
                         ToolTip.visible: pvwHover.hovered && !verifyMode
                         ToolTip.text: view.verticalKnown ? qsTr("Vertical target %1 × %2. The program is 16:9; the Vertical canvas places sources for this frame.").arg(view.verticalWidth).arg(view.verticalHeight) : qsTr("Vertical target, 9:16. The program is 16:9; the Vertical canvas places sources for this frame.")
+                    }
+
+                    // ------------------------------------------- studio pane (16:9 PVW)
+                    // Studio mode's preview target. The engine composes the preview scene and
+                    // publishes it on the "preview" shared ring; StudioTextureItem imports that
+                    // texture on Qt's own D3D11 device (the same fence protocol as the program and
+                    // vertical panes: no read-back, no copy, no second render). It takes the 9:16
+                    // wedge's slot while Studio mode is on; the wedge returns when it is off.
+                    ColumnLayout {
+                        id: studioPane
+                        objectName: "studioPane"
+                        visible: root.studioPaneVisible
+                        Layout.preferredWidth: Math.round(stage.width * 0.34)
+                        Layout.maximumWidth: Math.round(stage.width * 0.34)
+                        Layout.alignment: Qt.AlignBottom
+                        // `.duo{align-items:end}`: align the pane with the program screen, not the
+                        // stage, mirroring the wedge's slack at the bottom.
+                        Layout.bottomMargin: Math.max(0, Math.round(
+                                                         (screenSlot.height - previewArea.height) / 2))
+                        spacing: 6
+
+                        Rectangle {
+                            id: studioScreen
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Math.round(width * 9 / 16)
+                            radius: Theme.radiusControl
+                            color: Theme.bg
+                            border.width: 1
+                            border.color: Qt.rgba(Theme.mockWarn.r, Theme.mockWarn.g,
+                                                  Theme.mockWarn.b, 0.55)
+                            clip: true
+
+                            Accessible.role: Accessible.Graphic
+                            Accessible.name: qsTr("Studio preview")
+                            Accessible.description: studioBridge.live
+                                                    ? qsTr("Live preview scene, %1 by %2.")
+                                                          .arg(studioBridge.width)
+                                                          .arg(studioBridge.height)
+                                                    : (studioBridge.reason !== ""
+                                                       ? studioBridge.reason
+                                                       : qsTr("Waiting for the preview."))
+
+                            StudioTextureItem {
+                                anchors.fill: parent
+                                controller: studioBridge
+                            }
+
+                            // No texture yet (off, unavailable, recovering, stalled): the engine's
+                            // own reason, never an invented state.
+                            Text {
+                                anchors.centerIn: parent
+                                width: Math.min(parent.width - 16, 240)
+                                visible: !studioBridge.live
+                                text: studioBridge.reason !== "" ? studioBridge.reason
+                                                                 : qsTr("Waiting for the preview\u2026")
+                                color: Theme.muted
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMeta
+                                wrapMode: Text.WordWrap
+                                horizontalAlignment: Text.AlignHCenter
+                                Accessible.ignored: true
+                            }
+
+                            Text {
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.leftMargin: 8
+                                anchors.topMargin: 6
+                                text: qsTr("PVW")
+                                color: Theme.mockWarn
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                                font.letterSpacing: 0.9
+
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: qsTr("Studio preview target")
+                            }
+                        }
+
+                        // Preview-scene selector: the engine's collection, by name. The state poll
+                        // keeps `currentIndex` on the engine's preview scene, so a take (which
+                        // swaps preview and program) is visible here too.
+                        FerrousCombo {
+                            id: studioSceneCombo
+                            Layout.fillWidth: true
+                            compact: true
+                            model: engineBridge.scenes
+                            textRole: "name"
+                            // Assigned by the state poll below, never bound: a user pick must not
+                            // be clobbered by a stale binding.
+                            currentIndex: -1
+                            enabled: studioBridge.enabled
+                            Accessible.name: qsTr("Preview scene")
+                            Accessible.description: studioBridge.enabled
+                                                    ? qsTr("The scene the preview pane shows and Fade takes to program.")
+                                                    : (studioBridge.reason !== ""
+                                                       ? studioBridge.reason
+                                                       : qsTr("Studio mode is off."))
+                            onActivated: function (index) {
+                                const scenes = engineBridge.scenes
+                                if (index >= 0 && index < scenes.length)
+                                    studioBridge.setPreviewScene(String(scenes[index].name))
+                            }
+                        }
+
+                        Connections {
+                            target: studioBridge
+                            function onStateChanged() {
+                                const index = studioBridge.previewIndex
+                                if (index >= 0 && studioSceneCombo.currentIndex !== index)
+                                    studioSceneCombo.currentIndex = index
+                                // The engine is authoritative for the toggle's latched state.
+                                if (studioChip.checked !== studioBridge.enabled)
+                                    studioChip.checked = studioBridge.enabled
+                            }
+                        }
+
+                        // The take key: enabled only while the engine has studio mode on and can
+                        // show the preview. Disabled reasons are the engine's own text.
+                        FerrousButton {
+                            Layout.fillWidth: true
+                            implicitHeight: Theme.scaled(24)
+                            accent: true
+                            text: qsTr("Fade \u2192")
+                            enabled: studioBridge.enabled && studioBridge.available
+                                     && !studioBridge.recovering
+                            font.pixelSize: Theme.fontMeta
+                            onClicked: studioBridge.take()
+
+                            Accessible.name: qsTr("Fade the preview to program")
+                            Accessible.description: !studioBridge.enabled
+                                                    ? qsTr("Studio mode is off.")
+                                                    : !studioBridge.available
+                                                      ? (studioBridge.reason !== ""
+                                                         ? studioBridge.reason
+                                                         : qsTr("The engine cannot show a studio preview."))
+                                                    : studioBridge.recovering
+                                                      ? qsTr("The GPU is rebuilding; the take waits until it recovers.")
+                                                      : qsTr("Moves the preview scene to program and the old program to preview.")
+                        }
+
+                        ToolTip.visible: studioHover.hovered && !verifyMode
+                        ToolTip.text: studioBridge.enabled
+                                      ? qsTr("Fade: the preview scene goes on air through the collection's transition")
+                                      : (studioBridge.reason !== "" ? studioBridge.reason
+                                                                    : qsTr("Studio mode is off"))
+
+                        HoverHandler { id: studioHover }
                     }
                 }
             }
@@ -877,39 +1064,99 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: 6                              // .prevbar gap: 6px (:96)
 
-                // The chip owns `checked`: a two-way `checked: <state>` binding would be
-                // clobbered by the first click (the VerticalPanel comment's trap). The
-                // guide layer binds to the chip's own state instead.
-                FerrousChip {
-                    id: safeAreaChip
-                    text: view.mode === 2 ? qsTr("Safe area \u00b7 TikTok") : qsTr("Safe area")
-                    checked: false
-                    onClicked: checked = !checked
-                    Accessible.name: qsTr("Safe area guides")
-                    Accessible.description: view.mode === 2
-                                            ? qsTr("Shows the TikTok LIVE zones over the 9:16 frame.")
-                                            : qsTr("Shows the action-safe and title-safe rules.")
+                // The chips wrap instead of running under the rate chip when the
+                // text size doubles: the flow takes the slack the old spacer
+                // held, so at 100 % every chip stays on one line in the same
+                // place and the rate chip stays right-aligned.
+                Flow {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: implicitHeight
+                    spacing: 6
 
-                    HoverHandler { id: safeHover }
-                    ToolTip.visible: safeHover.hovered && !verifyMode
-                    ToolTip.text: view.mode === 2
-                                  ? qsTr("TikTok LIVE zones: top chrome, bottom chrome, rail, comments")
-                                  : qsTr("Action safe 90 % and title safe 80 %")
+                    // Studio mode: the engine's preview/program pair (docs/wip/ui-parity/
+                    // STUDIO-MODE.md). The latched state is the engine's `enabled`, synced by the
+                    // state poll above; a refusal (CPU fallback, no preview target) opens the pane's
+                    // notice with the engine's reason instead of doing nothing.
+                    FerrousChip {
+                        id: studioChip
+                        text: qsTr("Studio mode")
+                        // The engine's state poll is the source of truth; a click
+                        // asks and the next poll confirms (or reports the refusal).
+                        checked: studioBridge.enabled
+                        onClicked: {
+                            const wanted = !studioBridge.enabled
+                            studioBridge.setEnabled(wanted)
+                            // A refused enable says why through Main's toast; the toggle stays off.
+                            if (wanted && !studioBridge.enabled) {
+                                const why = studioBridge.reason !== ""
+                                            ? studioBridge.reason
+                                            : qsTr("Studio mode is unavailable on this engine")
+                                root.studioUnavailable(why)
+                            }
+                        }
+                        Accessible.name: qsTr("Studio mode")
+                        Accessible.description: studioBridge.enabled
+                                                ? qsTr("On. The 16:9 preview pane shows the preview scene; Fade takes it to program. Activates to turn Studio mode off.")
+                                                : (studioBridge.available
+                                                   ? qsTr("Off. Activates to turn on the 16:9 preview pane and the take key.")
+                                                   : (studioBridge.reason !== ""
+                                                      ? studioBridge.reason
+                                                      : qsTr("Studio mode is unavailable on this engine.")))
+
+                        HoverHandler { id: studioChipHover }
+                        ToolTip.visible: studioChipHover.hovered && !verifyMode
+                        ToolTip.text: studioBridge.enabled
+                                      ? qsTr("Studio mode on: preview scene beside the program")
+                                      : (studioBridge.available
+                                         ? qsTr("Studio mode off. Shows the preview scene beside the program.")
+                                         : (studioBridge.reason !== "" ? studioBridge.reason
+                                                                       : qsTr("Studio mode is unavailable on this engine")))
+                    }
+
+                    // The chip owns `checked`: a two-way `checked: <state>` binding would be
+                    // clobbered by the first click (the VerticalPanel comment's trap). The
+                    // guide layer binds to the chip's own state instead.
+                    FerrousChip {
+                        id: safeAreaChip
+                        text: view.mode === 2 ? qsTr("Safe area \u00b7 TikTok") : qsTr("Safe area")
+                        checked: false
+                        onClicked: checked = !checked
+                        Accessible.name: qsTr("Safe area guides")
+                        Accessible.description: view.mode === 2
+                                                ? qsTr("Shows the TikTok LIVE zones over the 9:16 frame.")
+                                                : qsTr("Shows the action-safe and title-safe rules.")
+
+                        HoverHandler { id: safeHover }
+                        ToolTip.visible: safeHover.hovered && !verifyMode
+                        ToolTip.text: view.mode === 2
+                                      ? qsTr("TikTok LIVE zones: top chrome, bottom chrome, rail, comments")
+                                      : qsTr("Action safe 90 % and title safe 80 %")
+                    }
+
+                    FerrousChip {
+                        id: gridChip
+                        text: qsTr("Grid")
+                        checked: false
+                        onClicked: checked = !checked
+                        Accessible.name: qsTr("Rule-of-thirds grid")
+
+                        HoverHandler { id: gridHover }
+                        ToolTip.visible: gridHover.hovered && !verifyMode
+                        ToolTip.text: qsTr("Rule-of-thirds grid over the program")
+                    }
+
+                    FerrousChip {
+                        text: qsTr("Snapshot")
+                        Accessible.name: qsTr("Save a snapshot of the program")
+                        Accessible.description: qsTr("Grabs the current program picture once and saves a "
+                                                     + "PNG in Pictures/Ferrous Studio.")
+                        onClicked: root.takeSnapshot()
+
+                        HoverHandler { id: snapshotHover }
+                        ToolTip.visible: snapshotHover.hovered && !verifyMode
+                        ToolTip.text: qsTr("Save the program view as a PNG in Pictures/Ferrous Studio")
+                    }
                 }
-
-                FerrousChip {
-                    id: gridChip
-                    text: qsTr("Grid")
-                    checked: false
-                    onClicked: checked = !checked
-                    Accessible.name: qsTr("Rule-of-thirds grid")
-
-                    HoverHandler { id: gridHover }
-                    ToolTip.visible: gridHover.hovered && !verifyMode
-                    ToolTip.text: qsTr("Rule-of-thirds grid over the program")
-                }
-
-                Item { Layout.fillWidth: true }
 
                 // Right-aligned status only when the transport is abnormal.
                 Text {

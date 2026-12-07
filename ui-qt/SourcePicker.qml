@@ -7,6 +7,14 @@ import QtQuick.Layouts
 // EngineBridge.choicesFor(), so this file knows no device shape and no kind: the caller passes
 // the catalog field's `source` name. A row with `section: true` is a group header (the OBS type
 // list groups by the only axis its ABI reports: video versus audio-only).
+//
+// States, all from real bridge state — never an empty list with no explanation:
+//   enumerated lists (monitors/windows/cameras/audio/obs types)  loading / error / ready-empty,
+//   each with Refresh (the only action that changes anything);
+//   collection lists (scenes / collection items)  always current, so no Refresh is drawn;
+//   OBS types  the host block above the list (state, reason, how to fix it) plus Refresh.
+// Filtering only narrows the rows; a section whose rows are all filtered out is dropped, and the
+// keyboard cursor is moved to a real row so Enter can never activate a hidden one.
 Popup {
     id: root
 
@@ -33,14 +41,39 @@ Popup {
     property var filtered: []
     property string query: ""
 
-    readonly property bool searchable: sourceName === "windows" || sourceName === "scenes"
-                                       || sourceName === "cameras"
-                                       || sourceName === "collection_items"
-                                       || sourceName === "windows.process_name"
-                                       || sourceName === "obs_plugins"
+    readonly property bool searchable: root.hostList || root.sourceName === "windows"
+                                       || root.sourceName === "cameras"
+                                       || root.sourceName === "scenes"
+                                       || root.sourceName === "collection_items"
+                                       || root.sourceName === "windows.process_name"
+                                       || root.entries.length > 5
     // The OBS type list is a host round trip with a state of its own; the block above the list
     // says what the ABI reported instead of showing an empty list with no explanation.
     readonly property bool hostList: sourceName === "obs_plugins"
+    // Collection-backed lists are already current; Refresh would do nothing, so it is not drawn.
+    readonly property bool refreshable: root.hostList
+                                        || root.sourceName === "monitors"
+                                        || root.sourceName === "windows"
+                                        || root.sourceName === "windows.process_name"
+                                        || root.sourceName === "cameras"
+                                        || root.sourceName === "audio_inputs"
+                                        || root.sourceName === "audio_outputs"
+    // The deviceLists state key for this list ("" for a collection-backed list).
+    readonly property string listKey: root.sourceName === "monitors" ? "monitors"
+                                    : (root.sourceName === "windows"
+                                       || root.sourceName === "windows.process_name")
+                                      ? "windows"
+                                    : root.sourceName === "cameras" ? "cameras"
+                                    : (root.sourceName === "audio_inputs"
+                                       || root.sourceName === "audio_outputs") ? "audio"
+                                    : root.hostList ? "obs_plugins" : ""
+    // `idle` when this list has no enumerated state of its own.
+    readonly property string listState: {
+        if (root.listKey === "")
+            return "idle"
+        const state = engineBridge.deviceListStates[root.listKey]
+        return state === undefined || state === null ? "idle" : String(state)
+    }
 
     function statusTitle() {
         if (!root.hostList)
@@ -99,21 +132,73 @@ Popup {
         return state === "error" || state === "not_found"
     }
 
+    // The generic block for an enumerated list that has no host of its own.
+    function deviceTitle() {
+        if (root.hostList || root.listKey === "")
+            return ""
+        if (root.listState === "loading")
+            return "Enumerating " + root.subject.toLowerCase() + "…"
+        if (root.listState === "error")
+            return "The " + root.subject.toLowerCase() + " list could not be read"
+        if (root.listState === "ready" && root.entryCount() === 0)
+            return "The engine found no " + root.subject.toLowerCase()
+                   + (root.subject.slice(-1) === "s" ? "" : "s")
+        return ""
+    }
+
+    function deviceDetail() {
+        if (root.hostList || root.listKey === "")
+            return ""
+        if (root.listState === "loading")
+            return "The list fills when the enumeration worker answers; Refresh asks again."
+        if (root.listState === "error")
+            return "Nothing was returned; Refresh asks the engine to enumerate again."
+        if (root.listState === "ready" && root.entryCount() === 0)
+            return "The enumeration succeeded and returned nothing. Refresh asks again."
+        return ""
+    }
+
+    function deviceWarn() {
+        return !root.hostList && root.listState === "error"
+    }
+
+    function entryCount() {
+        let n = 0
+        for (let i = 0; i < root.entries.length; ++i) {
+            if (root.entries[i].section !== true)
+                n += 1
+        }
+        return n
+    }
+
     function reload() {
         if (engineBridge === null)
             return
         engineBridge.refreshChoices(root.sourceName)
         root.entries = engineBridge.choicesFor(root.sourceName)
         root.applyFilter()
-        if (root.preferredIndex >= 0 && root.preferredIndex < root.filtered.length)
+        if (root.preferredIndex >= 0 && root.preferredIndex < root.filtered.length
+                && root.filtered[root.preferredIndex].section !== true) {
             list.currentIndex = root.preferredIndex
-        else
-            list.currentIndex = root.selectedIndex()
+        } else {
+            const selected = root.selectedIndex()
+            list.currentIndex = selected >= 0 ? selected : root.firstRow()
+        }
     }
 
     function rescan() {
+        if (!root.refreshable)
+            return
         engineBridge.rescanChoices(root.sourceName)
         root.reload()
+    }
+
+    function firstRow() {
+        for (let i = 0; i < root.filtered.length; ++i) {
+            if (root.filtered[i].section !== true)
+                return i
+        }
+        return -1
     }
 
     function applyFilter() {
@@ -125,7 +210,6 @@ Popup {
             if (q === "" || haystack.indexOf(q) >= 0)
                 out.push(entry)
         }
-        root.filtered = out
         // With a search on, a section header whose rows were all filtered out is noise.
         if (q !== "") {
             const kept = []
@@ -140,7 +224,24 @@ Popup {
                 kept.push(out[i])
             }
             root.filtered = kept
+        } else {
+            root.filtered = out
         }
+        root.ensureCurrent()
+    }
+
+    // The cursor may not rest on a header or on a row the filter removed: Enter
+    // would activate something that is not on screen.
+    function ensureCurrent() {
+        if (root.filtered.length === 0) {
+            list.currentIndex = -1
+            return
+        }
+        if (list.currentIndex >= 0 && list.currentIndex < root.filtered.length
+                && root.filtered[list.currentIndex].section !== true)
+            return
+        const selected = root.selectedIndex()
+        list.currentIndex = selected >= 0 ? selected : root.firstRow()
     }
 
     function selectedIndex() {
@@ -179,10 +280,21 @@ Popup {
         list.positionViewAtIndex(list.currentIndex, ListView.Contain)
     }
 
+    function clearQuery() {
+        root.query = ""
+        searchField.text = ""
+        root.applyFilter()
+        searchField.forceActiveFocus()
+    }
+
     onOpened: {
         root.query = ""
+        searchField.text = ""
         root.reload()
-        searchField.forceActiveFocus()
+        if (root.searchable)
+            searchField.forceActiveFocus()
+        else
+            list.forceActiveFocus()
     }
 
     Connections {
@@ -205,6 +317,11 @@ Popup {
     contentItem: ColumnLayout {
         spacing: 0
 
+        Accessible.role: Accessible.Dialog
+        Accessible.name: root.subject + " picker"
+        Accessible.description: qsTr("Type to filter. Up and Down move, Enter picks, "
+                                     + "Escape closes.")
+
         RowLayout {
             Layout.fillWidth: true
             Layout.margins: Theme.pad
@@ -226,16 +343,23 @@ Popup {
                 font.family: Theme.monoFont
                 font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
+                Accessible.ignored: true
             }
 
             FerrousButton {
-                text: "Refresh"
+                visible: root.refreshable
+                text: root.listState === "loading" ? qsTr("Refreshing…") : qsTr("Refresh")
                 compact: true
+                enabled: root.listState !== "loading"
+                Accessible.name: qsTr("Refresh the %1 list").arg(root.subject.toLowerCase())
                 onClicked: root.rescan()
+
+                ToolTip.visible: hovered
+                ToolTip.text: qsTr("Asks the engine to enumerate again (on a worker thread)")
             }
 
             FerrousButton {
-                text: "Close"
+                text: qsTr("Close")
                 compact: true
                 onClicked: root.close()
             }
@@ -283,20 +407,98 @@ Popup {
                     wrapMode: Text.WordWrap
                 }
             }
+
+            Accessible.role: root.statusWarn() ? Accessible.AlertMessage : Accessible.StaticText
+            Accessible.name: root.statusWarn() ? root.statusTitle() + ". " + root.statusDetail()
+                                               : root.statusTitle()
         }
 
-        FerrousField {
-            id: searchField
+        // The same statement for an enumerated list with no host of its own: loading, failed, or
+        // ready-and-empty. A collection-backed list draws nothing here (it is already current).
+        Rectangle {
             Layout.fillWidth: true
             Layout.leftMargin: Theme.pad
             Layout.rightMargin: Theme.pad
             Layout.bottomMargin: 6
-            fill: Theme.mockWell
+            visible: root.deviceTitle() !== ""
+            implicitHeight: deviceColumn.implicitHeight + 12
+            radius: Theme.radiusSm
+            color: root.deviceWarn() ? Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.12)
+                                     : Theme.surface
+            border.width: 1
+            border.color: root.deviceWarn()
+                          ? Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.5) : Theme.border
+
+            ColumnLayout {
+                id: deviceColumn
+                anchors.fill: parent
+                anchors.margins: 6
+                spacing: Theme.space1
+
+                Text {
+                    Layout.fillWidth: true
+                    text: root.deviceTitle()
+                    color: root.deviceWarn() ? Theme.warn : Theme.text
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMeta
+                    font.bold: true
+                    elide: Text.ElideRight
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    visible: text !== ""
+                    text: root.deviceDetail()
+                    color: Theme.muted
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMicro
+                    wrapMode: Text.WordWrap
+                }
+            }
+
+            Accessible.role: root.deviceWarn() ? Accessible.AlertMessage : Accessible.StaticText
+            Accessible.name: root.deviceTitle() + ". " + root.deviceDetail()
+        }
+
+        // Search row: the filter and its one clear key.
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: Theme.pad
+            Layout.rightMargin: Theme.pad
+            Layout.bottomMargin: 6
+            spacing: Theme.space2
             visible: root.searchable
-            placeholderText: "Search…"
-            onTextEdited: {
-                root.query = text
-                root.applyFilter()
+
+            FerrousField {
+                id: searchField
+                Layout.fillWidth: true
+                fill: Theme.mockWell
+                placeholderText: qsTr("Search %1…").arg(root.subject.toLowerCase())
+                Accessible.name: qsTr("Filter the %1 list").arg(root.subject.toLowerCase())
+                onTextEdited: {
+                    root.query = text
+                    root.applyFilter()
+                }
+                Keys.onDownPressed: {
+                    list.forceActiveFocus()
+                    if (list.currentIndex < 0)
+                        list.currentIndex = root.firstRow()
+                }
+                Keys.onReturnPressed: root.activate(list.currentIndex)
+                Keys.onEnterPressed: root.activate(list.currentIndex)
+            }
+
+            FerrousButton {
+                visible: root.query !== ""
+                iconOnly: true
+                iconName: "close"
+                implicitHeight: Theme.controlMd
+                implicitWidth: Theme.controlMd
+                Accessible.name: qsTr("Clear the search")
+                onClicked: root.clearQuery()
+
+                ToolTip.visible: hovered
+                ToolTip.text: qsTr("Clear the filter")
             }
         }
 
@@ -318,6 +520,7 @@ Popup {
             keyNavigationEnabled: true
             Accessible.role: Accessible.List
             Accessible.name: root.subject + " list, " + root.filtered.length + " entries"
+            Accessible.description: qsTr("Up and Down move, Home and End jump, Enter picks.")
             Keys.onPressed: function (event) {
                 if (event.key === Qt.Key_Down) {
                     root.step(1)
@@ -421,20 +624,55 @@ Popup {
                 }
             }
 
-            Text {
+            // Empty states: no rows at all (the list or the collection is empty) and no match for
+            // the filter are different facts, and the action differs too.
+            Column {
                 anchors.centerIn: parent
-                width: parent.width - 24
+                width: parent.width - 32
+                spacing: Theme.space3
                 visible: root.filtered.length === 0
-                text: root.entries.length === 0
-                      ? (root.hostList && root.statusWarn()
-                         ? "Nothing to list — see the state above."
-                         : "Nothing found — press Refresh")
-                      : "No match for the search"
-                color: Theme.faint
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontTable
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
+
+                Text {
+                    width: parent.width
+                    text: root.entries.length === 0
+                          ? (root.hostList && root.statusWarn()
+                             ? qsTr("Nothing to list — see the state above.")
+                             : root.listState === "error"
+                               ? qsTr("The list could not be read — Refresh asks again.")
+                               : root.listState === "loading"
+                                 ? qsTr("Enumerating…")
+                                 : root.refreshable
+                                   ? qsTr("The engine returned no %1 entries.")
+                                     .arg(root.subject.toLowerCase())
+                                   : qsTr("The collection has no %1 to pick.")
+                                     .arg(root.subject.toLowerCase()))
+                          : qsTr("No match for: %1").arg(root.query)
+                    color: Theme.faint
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontTable
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    lineHeight: 1.45
+                    lineHeightMode: Text.ProportionalHeight
+                }
+
+                FerrousButton {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: root.query !== ""
+                    text: qsTr("Clear search")
+                    compact: true
+                    onClicked: root.clearQuery()
+                }
+
+                FerrousButton {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: root.query === "" && root.entries.length === 0 && root.refreshable
+                    text: qsTr("Refresh")
+                    compact: true
+                    enabled: root.listState !== "loading"
+                    Accessible.name: qsTr("Refresh the %1 list").arg(root.subject.toLowerCase())
+                    onClicked: root.rescan()
+                }
             }
         }
     }

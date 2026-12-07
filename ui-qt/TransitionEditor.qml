@@ -20,10 +20,12 @@ import QtQuick.Layouts
 // `noteCollectionChanged` (2 s debounce). No crates/ or C++ change is involved.
 //
 // Layout follows docs/mockups/ui-recovery.html §3: the eight kinds are cards
-// (no ninth), the stinger's fields are path / cut point / duration, and the two
-// things the model cannot do are drawn as statements, not as fake controls —
-// there is no stinger audio track (`{ path, cut_point_ms }` only), and no ABI
-// call plays a transition on demand.
+// (no ninth), the stinger's fields are path / cut point / duration, and the one
+// thing the model cannot do is drawn as a statement, not as a fake control —
+// there is no stinger audio track (`{ path, cut_point_ms }` only). Program
+// switches (a Scenes click, studio Take) play the saved transition: the engine
+// mixes it on the GPU and reports progress through
+// `ferrous_transition_state_json`.
 Item {
     id: root
 
@@ -376,8 +378,8 @@ Item {
         return qsTr("to the bottom")
     }
 
-    // A sentence about the saved value, not a preview: the ABI has no call that
-    // plays a transition on demand (ui-recovery.html, Decisions "preview").
+    // A sentence about the saved value. The switch itself is played by the render loop (the GPU
+    // mix for anything but a cut); this editor only writes the collection document.
     function previewText() {
         var id = currentKind()
         var window = Math.round(durationSpin.value)
@@ -424,8 +426,8 @@ Item {
     // What the engine actually does with no video: a stinger's picture is a cut
     // underneath the overlay, so the outgoing scene holds until the cut point
     // and the incoming one shows after it; a matte holds the outgoing scene for
-    // the whole transition (ferrous-engine/src/lib.rs:4634-4706). Neither
-    // draws a video and neither aborts the switch.
+    // the whole transition (blend_transition_cpu / GpuCompositor::compose_transition).
+    // Neither draws a video and neither aborts the switch.
     function missingMediaBehaviourText() {
         var window = Math.round(durationSpin.value)
         if (root.currentKind() === "matte" || Math.round(root.cutPointMs) >= window)
@@ -974,6 +976,11 @@ Item {
                 border.width: Theme.borderWidth
                 border.color: Theme.border
 
+                // A pointer duplicate of the "Pick…" button beside it. The
+                // button is the keyboard path; an unlabelled click target here
+                // would be a second, unnamed stop for a screen reader.
+                Accessible.ignored: true
+
                 MouseArea {
                     anchors.fill: parent
                     onClicked: colourDialog.open()
@@ -990,6 +997,8 @@ Item {
                 Layout.preferredWidth: 120
                 text: root.hexColor
                 font.family: Theme.monoFont
+                Accessible.name: qsTr("Fade colour hex value")
+                Accessible.description: qsTr("Six-digit hex colour, without the #.")
                 onEditingFinished: {
                     root.hexColor = text
                     root.commit()
@@ -1010,6 +1019,7 @@ Item {
                 id: directionCombo
                 Layout.preferredWidth: 160
                 model: root.directions
+                Accessible.name: qsTr("Direction")
                 onActivated: {
                     root.directionIndex = currentIndex
                     root.commit()
@@ -1029,6 +1039,7 @@ Item {
                 id: matteCombo
                 Layout.preferredWidth: 160
                 model: root.matteLayouts
+                Accessible.name: qsTr("Matte layout")
                 onActivated: {
                     root.matteLayoutIndex = currentIndex
                     root.commit()
@@ -1057,6 +1068,7 @@ Item {
                 id: wipeCombo
                 Layout.fillWidth: true
                 model: root.wipes
+                Accessible.name: qsTr("Wipe map")
                 onActivated: {
                     root.wipeIndex = currentIndex
                     root.commit()
@@ -1122,7 +1134,8 @@ Item {
         }
 
         // -------------------------------------------------------- preview
-        // A sentence, not a play button: no ABI plays a transition on demand.
+        // A statement of the saved value, not a play button: the next Program switch plays it, and
+        // the render loop's frame-clock progress is readable through the transition state JSON.
         Rectangle {
             width: parent.width
             height: previewColumn.implicitHeight + Theme.space3 * 2
@@ -1148,6 +1161,17 @@ Item {
                     Chip {
                         label: qsTr("next switch")
                         tint: Theme.accent
+                        Accessible.name: qsTr("Preview of the next switch")
+                    }
+
+                    Chip {
+                        label: qsTr("GPU mix")
+                        tint: root.currentKind() === "cut" ? Theme.faint : Theme.accent
+                        // The chip word alone ("GPU mix") does not say which way it
+                        // applies; the name carries the state.
+                        Accessible.name: root.currentKind() === "cut"
+                                         ? qsTr("A cut runs no mix pass")
+                                         : qsTr("The switch is mixed on the GPU")
                     }
 
                     Item { Layout.fillWidth: true }
@@ -1162,14 +1186,21 @@ Item {
                     lineHeight: 15
                     lineHeightMode: Text.FixedHeight
                     wrapMode: Text.WordWrap
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: qsTr("Next switch: %1").arg(root.previewText())
                 }
 
                 Text {
                     width: parent.width
                     textFormat: Text.StyledText
-                    text: qsTr("Nothing plays on demand: the ABI has no transition preview call, so "
-                               + "this is a statement of the saved value, not a button that "
-                               + "pretends.")
+                    text: root.currentKind() === "cut"
+                          ? qsTr("A Scenes click or studio Take cuts straight to the new scene: "
+                                 + "no mix pass runs, so nothing is added to the frame.")
+                          : qsTr("A Scenes click or studio Take plays this %1 over the program "
+                                 + "picture; the render loop mixes it on the GPU and reports "
+                                 + "frame-clock progress through ferrous_transition_state_json.")
+                                .arg(root.summary({ "kind": root.kindObject,
+                                                     "duration_ms": Math.round(durationSpin.value) }))
                     color: Theme.faint
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.fontMicro
@@ -1224,7 +1255,9 @@ Item {
         property color tint: Theme.faint
 
         implicitWidth: chipText.implicitWidth + Theme.space3 * 2
-        implicitHeight: 16
+        // 16 px at 100 %; the label is 9 px text, so the pill follows it or a
+        // 200 % label overflows the old fixed 16 px height.
+        implicitHeight: Theme.scaled(16)
         radius: Theme.pill(implicitHeight)
         color: Qt.rgba(tint.r, tint.g, tint.b, 0.12)
         border.width: Theme.borderWidth

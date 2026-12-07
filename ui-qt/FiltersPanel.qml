@@ -3,18 +3,48 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
 
-// Filters tab of the Properties group (`filters` panel id).
+// Filters tab of the Properties group (`filters` panel id), rebuilt to the
+// editing-docks mockup (docs/mockups/ui-editing-docks.html §1):
 //
-// Everything below is generated: the Add-filter menu and each parameter editor
-// come from `filtersBridge.kindGroups` / `filtersBridge.rows`, which are built
-// from `ferrous.filters.schema/1`. Planned (not implemented) filters are never
-// in the menu. Edits stay local until Apply, which writes one
-// `ferrous_source_update_json` item with both chains.
+//   * 27 px chain rows — grip, 24 × 20 power key, name, kind, chevron — with a
+//     2 px accent edge and a 14 % wash on the selected row;
+//   * one expanded block under the selected row (never a second panel): the
+//     enable/bypass chip, Reset/Remove, the A/B split of the filter's real
+//     output and the schema-driven parameter grid;
+//   * the parameter row is `62 px name / rail / 52 px value`
+//     (FilterParamRow.qml), and the rail commits once per gesture.
+//
+// The design is FiltersDialog's, not a second one: the same power key, the
+// same chain-row metrics, the same A/B block, the same FilterParamRow and the
+// same staged-diff language (`filtersBridge` holds the chain; Apply writes both
+// chains in one `ferrous_source_update_json`). The dialog remains the modal
+// surface for Properties → Filters; this dock is the always-available one.
+//
+// The preset/import/export controls sit below the chain, one row high, so they
+// stay reachable without competing with the chain for width.
+//
+// Everything is generated: the Add-filter menu and each parameter editor come
+// from `filtersBridge.kindGroups` / `filtersBridge.rows`, built from
+// `ferrous.filters.schema/1`. Planned (not implemented) filters are never in
+// the menu.
 Rectangle {
     id: root
 
     property real selectedSourceId: -1
     property string presetStatus: ""
+
+    // The expanded row. -1 = nothing expanded; only one at a time, exactly as
+    // the mockup's "expand" decision states.
+    property int selectedIndex: -1
+
+    // Presets are one disclosure below the chain: collapsed by default so the
+    // chain owns the height.
+    property bool presetsOpen: false
+
+    // The grip's drag state (the only reorder affordance).
+    property int dragFrom: -1
+    property real dragDy: 0
+    readonly property int rowPitch: 27 + Theme.space2
 
     // Dock chrome: the KDDW title bar is this dock's single 30 px header
     // (mockup `.dockh`); Float/Close are its own keys. The rail's filter-kind
@@ -75,37 +105,158 @@ Rectangle {
         }
     }
 
-    onSelectedSourceIdChanged: syncSelection()
+    // ------------------------------------------------------------- selection
+    function select(index) {
+        root.selectedIndex = (index === root.selectedIndex) ? -1 : index
+    }
+
+    function collapse() {
+        root.selectedIndex = -1
+    }
+
+    function kindText(row) {
+        const category = row.category !== undefined ? String(row.category) : ""
+        return category.toUpperCase()
+    }
+
+    // The mockup's cost line, with the engine's own honesty rule: an
+    // unmeasured cost is printed as unmeasured, never as 0.
+    function costText() {
+        const count = filtersBridge.filterCount
+        const filters = count === 1 ? qsTr("1 filter") : qsTr("%1 filters").arg(count)
+        return filters + qsTr(" \u00b7 frame cost not measured")
+    }
+
+    // ---------------------------------------------------------------- drag
+    function beginDrag(index) {
+        root.dragFrom = index
+        root.dragDy = 0
+    }
+
+    function updateDrag(dy) {
+        if (root.dragFrom >= 0)
+            root.dragDy = dy
+    }
+
+    function finishDrag(index) {
+        if (root.dragFrom < 0)
+            return
+        const steps = Math.round(root.dragDy / root.rowPitch)
+        const to = Math.max(0, Math.min(filtersBridge.filterCount - 1, index + steps))
+        root.dragFrom = -1
+        root.dragDy = 0
+        if (to !== index)
+            filtersBridge.move(index, to)
+    }
+
+    function cancelDrag() {
+        root.dragFrom = -1
+        root.dragDy = 0
+    }
+
+    onSelectedSourceIdChanged: {
+        root.selectedIndex = -1
+        syncSelection()
+    }
     Component.onCompleted: syncSelection()
+
+    Connections {
+        target: filtersBridge
+        function onChainChanged() {
+            // A removed/loaded chain can leave the expanded index past the end.
+            if (root.selectedIndex >= filtersBridge.filterCount)
+                root.selectedIndex = filtersBridge.filterCount > 0
+                                     ? filtersBridge.filterCount - 1 : -1
+        }
+        function onMediaChanged() {
+            root.selectedIndex = -1
+        }
+    }
 
     // Flat dock cell: the mockup's 1 px grid hairline is the only edge.
     color: Theme.panelFill
     radius: 0
     border.width: 0
 
+    component Rule: Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: Theme.dividerWidth
+        color: Theme.lineSoft
+    }
+
+    // The enable key: 24 × 20, a power glyph, lit accent = on, faint = off.
+    // Never a switch (docs/mockups/ui-editing-docks.html, "enable is a key").
+    // Mirrors FiltersDialog's PowerKey so the dock and the modal cannot drift.
+    component PowerKey: Item {
+        id: key
+
+        // Not `onState`: a root-level `onXxx` property is parsed as a signal
+        // handler and its binding is silently dropped (see Theme.accentInk).
+        property bool keyOn: false
+        property string filterLabel: ""
+
+        signal toggled()
+
+        implicitWidth: 24
+        implicitHeight: 20
+        activeFocusOnTab: true
+        Accessible.role: Accessible.CheckBox
+        Accessible.name: qsTr("Enable %1").arg(key.filterLabel)
+        Accessible.checked: key.keyOn
+
+        Keys.onSpacePressed: key.toggled()
+        Keys.onReturnPressed: key.toggled()
+
+        Rectangle {
+            anchors.fill: parent
+            radius: Theme.radius6
+            color: key.keyOn ? Theme.accentSoft
+                             : (keyHover.hovered ? Theme.hover : Theme.panel)
+            border.width: key.activeFocus ? Theme.focusWidth : Theme.borderWidth
+            border.color: key.keyOn ? Theme.accentDim
+                                    : (key.activeFocus ? Theme.accent : Theme.border)
+
+            Text {
+                anchors.centerIn: parent
+                text: "\uE7E8"                        // MDL2 PowerButton; the sheet has no power mark
+                color: key.keyOn ? Theme.accent : Theme.faint
+                font.family: Theme.iconFont
+                font.pixelSize: Theme.iconSm
+            }
+
+            HoverHandler {
+                id: keyHover
+                cursorShape: Qt.PointingHandCursor
+            }
+
+            TapHandler {
+                onTapped: {
+                    key.forceActiveFocus()
+                    key.toggled()
+                }
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
 
-        ColumnLayout {
+        // ------------------------------------------------------- source bar
+        // One row: media, name, count, add. The old id line and the separate
+        // count row are folded in (the mockup's dock body starts at the chain).
+        RowLayout {
             Layout.fillWidth: true
-            Layout.fillHeight: true
             Layout.leftMargin: Theme.space4
             Layout.rightMargin: Theme.space3
             Layout.topMargin: Theme.space2
-            Layout.bottomMargin: Theme.space3
-            spacing: Theme.space3
-
-        // Media switch stays; the eyebrow and the "FFI ready" chip go (C03/C15).
-        RowLayout {
-            Layout.fillWidth: true
             spacing: Theme.space2
-            visible: filtersBridge.hasSource
+            visible: filtersBridge.available && filtersBridge.hasSource
 
             FerrousSegmented {
                 model: [
-                    { label: qsTr("Video"), width: 64 },
-                    { label: qsTr("Audio"), width: 64 }
+                    { label: qsTr("Video"), width: 56 },
+                    { label: qsTr("Audio"), width: 56 }
                 ]
                 currentIndex: filtersBridge.media === "audio" ? 1 : 0
                 onActivated: function (index) {
@@ -113,10 +264,106 @@ Rectangle {
                 }
             }
 
-            Item { Layout.fillWidth: true }
+            Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                text: filtersBridge.sourceName
+                color: Theme.text
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontTable
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+            }
+
+            Text {
+                text: filtersBridge.filterCount + " / " + filtersBridge.maxChain
+                color: Theme.faint
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontMicro
+            }
+
+            FerrousButton {
+                id: addButton
+                text: qsTr("+ Filter")
+                compact: true
+                accent: true
+                enabled: filtersBridge.filterCount < filtersBridge.maxChain
+                Accessible.name: qsTr("Add a filter")
+                Accessible.description: filtersBridge.filterCount < filtersBridge.maxChain
+                                        ? qsTr("%1 of %2 filters used. Opens the filter menu.")
+                                          .arg(filtersBridge.filterCount)
+                                          .arg(filtersBridge.maxChain)
+                                        : qsTr("Unavailable: the chain is full at %1 filters.")
+                                          .arg(filtersBridge.maxChain)
+                onClicked: addMenu.open()
+
+                ToolTip.visible: hovered
+                ToolTip.text: filtersBridge.filterCount < filtersBridge.maxChain
+                              ? qsTr("Add a filter \u00b7 %1 of %2 used")
+                                .arg(filtersBridge.filterCount).arg(filtersBridge.maxChain)
+                              : qsTr("The chain is full (%1)").arg(filtersBridge.maxChain)
+            }
+
+            FerrousMenu {
+                id: addMenu
+                parent: addButton
+                y: addButton.height + Theme.space2
+                width: 230
+
+                Repeater {
+                    model: root.addMenuModel()
+
+                    FerrousMenuItem {
+                        id: addMenuItem
+                        required property var modelData
+
+                        text: modelData.header ? modelData.label.toUpperCase()
+                                               : modelData.label
+                        enabled: !modelData.header
+                        section: modelData.header
+                        onTriggered: {
+                            if (!modelData.header)
+                                root.addFilter(modelData.id)
+                        }
+
+                        ToolTip.visible: hovered && !modelData.header
+                                         && modelData.help !== undefined
+                                         && modelData.help !== ""
+                        ToolTip.text: modelData.help !== undefined ? modelData.help : ""
+                        ToolTip.delay: 500
+                    }
+                }
+
+                FerrousMenuRule { visible: filtersBridge.planned.length > 0 }
+
+                FerrousMenuItem {
+                    visible: filtersBridge.planned.length > 0
+                    enabled: false
+                    text: filtersBridge.planned.length + " planned filter(s) hidden"
+                }
+            }
+        }
+
+        // One hairline under the source bar: the chain starts below it, as the
+        // mockup's dock header rule does.
+        Rule {
+            Layout.fillWidth: true
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.topMargin: Theme.space2
+            visible: filtersBridge.available && filtersBridge.hasSource
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.topMargin: Theme.space2
+            Layout.bottomMargin: Theme.space2
+            spacing: Theme.space2
+            visible: !filtersBridge.available
 
             Rectangle {
-                visible: !filtersBridge.available
                 implicitWidth: ffiText.implicitWidth + Theme.space3
                 implicitHeight: 20
                 radius: Theme.radiusBadge
@@ -139,9 +386,9 @@ Rectangle {
             }
         }
 
-        // -------------------------------------------------------- empty states
         Text {
             Layout.fillWidth: true
+            Layout.margins: Theme.space4
             visible: !filtersBridge.available
             text: qsTr("The filter service is not available.\n") + filtersBridge.detail
             color: Theme.warn
@@ -154,320 +401,492 @@ Rectangle {
 
         Text {
             Layout.fillWidth: true
+            Layout.margins: Theme.space4
             visible: filtersBridge.available && !filtersBridge.hasSource
-            text: "Select a source in the Sources dock to edit its video and audio filtered chain. "
-                  + "The chain belongs to the selected scene item."
+            text: qsTr("Select a source in the Sources dock to edit its video and audio "
+                       + "filter chain. The chain belongs to the selected scene item.")
             color: Theme.faint
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontTable
             wrapMode: Text.WordWrap
         }
 
-        // ------------------------------------------------------------- source
-        ColumnLayout {
+        // --------------------------------------------------------- chain
+        ScrollView {
+            // Page Up/Down and Home/End belong to the scroll area, not to a
+            // focused child: the pane is its own Tab stop and moves its own flickable
+            // (measured: with the flickable focused, Page Down left contentY at 0).
+            activeFocusOnTab: true
+            Accessible.role: Accessible.Pane
+            Accessible.name: qsTr("Filter chain")
+            Keys.onPressed: function (event) {
+                if (!contentItem)
+                    return
+                const page = Math.max(40, height * 0.9)
+                const maxY = Math.max(0, contentItem.contentHeight - contentItem.height)
+                if (event.key === Qt.Key_PageDown) {
+                    contentItem.contentY = Math.min(maxY, contentItem.contentY + page)
+                    event.accepted = true
+                } else if (event.key === Qt.Key_PageUp) {
+                    contentItem.contentY = Math.max(0, contentItem.contentY - page)
+                    event.accepted = true
+                } else if (event.key === Qt.Key_Home) {
+                    contentItem.contentY = 0
+                    event.accepted = true
+                } else if (event.key === Qt.Key_End) {
+                    contentItem.contentY = maxY
+                    event.accepted = true
+                }
+            }
+            id: chainScroll
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.topMargin: Theme.space2
             visible: filtersBridge.available && filtersBridge.hasSource
-            spacing: Theme.space2
+            clip: true
+            contentWidth: availableWidth
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Theme.space3
+            ColumnLayout {
+                width: chainScroll.availableWidth
+                spacing: Theme.space2
 
-                Text {
+                // ---------------------------------------------- empty chain
+                // The mockup's dashed empty block: what a filter does, then the
+                // two ways forward. A source with no filters is not an error.
+                Rectangle {
                     Layout.fillWidth: true
-                    text: filtersBridge.sourceName
-                    color: Theme.text
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontTitle
-                    font.weight: Font.DemiBold
-                    elide: Text.ElideRight
-                }
+                    Layout.preferredHeight: emptyColumn.implicitHeight + Theme.space4 * 2
+                    visible: filtersBridge.filterCount === 0
+                    radius: Theme.radiusSm
+                    color: "transparent"
+                    border.width: 1
+                    border.color: Theme.border
 
-                Text {
-                    text: "id " + filtersBridge.sourceId
-                    color: Theme.faint
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMicro
-                }
-            }
+                    ColumnLayout {
+                        id: emptyColumn
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.margins: Theme.space4
+                        spacing: Theme.space2
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Theme.space3
+                        Text {
+                            Layout.fillWidth: true
+                            horizontalAlignment: Text.AlignHCenter
+                            text: qsTr("No filters")
+                            color: Theme.text
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontTable
+                            font.weight: Font.DemiBold
+                        }
 
-                Text {
-                    Layout.fillWidth: true
-                    text: filtersBridge.filterCount + " / " + filtersBridge.maxChain
-                          + (filtersBridge.media === "video" ? " video" : " audio")
-                    color: Theme.faint
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMicro
-                }
+                        Text {
+                            Layout.fillWidth: true
+                            horizontalAlignment: Text.AlignHCenter
+                            text: qsTr("Filters change this source's picture. Nothing is applied yet.")
+                            color: Theme.muted
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMeta
+                            wrapMode: Text.WordWrap
+                        }
 
-                Text {
-                    visible: filtersBridge.dirty
-                    text: "unsaved"
-                    color: Theme.warn
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMicro
-                }
+                        RowLayout {
+                            Layout.alignment: Qt.AlignHCenter
+                            spacing: Theme.space2
 
-                FerrousButton {
-                    id: addButton
-                    text: "Add filter ▾"
-                    compact: true
-                    accent: true
-                    enabled: filtersBridge.filterCount < filtersBridge.maxChain
-                    onClicked: addMenu.open()
-                }
-
-                FerrousMenu {
-                    id: addMenu
-                    parent: addButton
-                    y: addButton.height + 2
-                    width: 230
-
-                    Repeater {
-                        model: root.addMenuModel()
-
-                        FerrousMenuItem {
-                            id: addMenuItem
-                            required property var modelData
-
-                            text: modelData.header ? modelData.label.toUpperCase()
-                                                   : modelData.label
-                            enabled: !modelData.header
-                            // Kit section label: uppercase micro faint, 22 px
-                            // (the old per-call-site 9 px bold font was inert
-                            // once the row became a FerrousMenuItem).
-                            section: modelData.header
-                            onTriggered: {
-                                if (!modelData.header)
-                                    root.addFilter(modelData.id)
+                            FerrousButton {
+                                text: qsTr("Add filter")
+                                compact: true
+                                accent: true
+                                enabled: filtersBridge.filterCount < filtersBridge.maxChain
+                                Accessible.description: enabled
+                                                        ? qsTr("Opens the filter menu.")
+                                                        : qsTr("Unavailable: the chain is full at %1 "
+                                                               + "filters.").arg(filtersBridge.maxChain)
+                                onClicked: addMenu.open()
                             }
 
-                            ToolTip.visible: hovered && !modelData.header
-                                             && modelData.help !== undefined
-                                             && modelData.help !== ""
-                            ToolTip.text: modelData.help !== undefined ? modelData.help : ""
-                            ToolTip.delay: 500
+                            FerrousButton {
+                                text: qsTr("Presets")
+                                compact: true
+                                Accessible.description: qsTr("Opens the filter preset picker.")
+                                onClicked: {
+                                    root.presetsOpen = true
+                                    presetCombo.forceActiveFocus()
+                                }
+                            }
                         }
                     }
-
-                    FerrousMenuRule { visible: filtersBridge.planned.length > 0 }
-
-                    FerrousMenuItem {
-                        visible: filtersBridge.planned.length > 0
-                        enabled: false
-                        text: filtersBridge.planned.length + " planned filter(s) hidden"
-                    }
-                }
-            }
-
-            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }
-
-            // --------------------------------------------------------- chain
-            ScrollView {
-                // Page Up/Down and Home/End belong to the scroll area, not to a
-                // focused child: the pane is its own Tab stop and moves its own flickable
-                // (measured: with the flickable focused, Page Down left contentY at 0).
-                activeFocusOnTab: true
-                Accessible.role: Accessible.Pane
-                Accessible.name: qsTr("Filter chain")
-                Keys.onPressed: function (event) {
-                    if (!contentItem)
-                        return
-                    const page = Math.max(40, height * 0.9)
-                    const maxY = Math.max(0, contentItem.contentHeight - contentItem.height)
-                    if (event.key === Qt.Key_PageDown) {
-                        contentItem.contentY = Math.min(maxY, contentItem.contentY + page)
-                        event.accepted = true
-                    } else if (event.key === Qt.Key_PageUp) {
-                        contentItem.contentY = Math.max(0, contentItem.contentY - page)
-                        event.accepted = true
-                    } else if (event.key === Qt.Key_Home) {
-                        contentItem.contentY = 0
-                        event.accepted = true
-                    } else if (event.key === Qt.Key_End) {
-                        contentItem.contentY = maxY
-                        event.accepted = true
-                    }
-                }
-                id: chainScroll
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
-                contentWidth: availableWidth
-                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                ScrollBar.vertical.policy: ScrollBar.AsNeeded
-
-                Text {
-                    anchors.centerIn: parent
-                    width: parent.width - 20
-                    visible: filtersBridge.filterCount === 0
-                    text: "No filters on this source yet. Add one from the menu; "
-                          + "the list only offers filters this renderer implements."
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMeta
-                    wrapMode: Text.WordWrap
-                    horizontalAlignment: Text.AlignHCenter
                 }
 
-                ColumnLayout {
-                    width: chainScroll.availableWidth
-                    spacing: Theme.space2
+                // ---------------------------------------------- chain rows
+                Repeater {
+                    model: filtersBridge.rows
 
-                    Repeater {
-                        model: filtersBridge.rows
+                    Item {
+                        id: rowHost
 
+                        required property var modelData
+                        required property int index
+
+                        readonly property var row: rowHost.modelData
+                        readonly property bool current: root.selectedIndex === rowHost.index
+                        readonly property bool dragged: root.dragFrom === rowHost.index
+                        // 27 px row + one expanded block (or a 4 px gap).
+                        readonly property real rowTop: rowHost.dragged ? root.dragDy : 0
+
+                        Layout.fillWidth: true
+                        implicitHeight: rowRect.height
+                                        + (rowHost.current ? block.height + Theme.space2 : 0)
+                        z: rowHost.dragged ? 2 : 0
+                        opacity: rowHost.dragged ? 0.92 : 1
+
+                        // ------------------------------------------ the row
                         Rectangle {
-                            id: filterRow
+                            id: rowRect
 
-                            required property var modelData
-                            required property int index
+                            y: rowHost.rowTop
+                            width: parent.width
+                            height: 27
+                            radius: Theme.radius6
+                            color: rowHost.current
+                                   ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
+                                   : (rowHover.hovered ? Theme.hover : "transparent")
+                            border.width: (rowHost.row.error !== "" || rowHost.row.valid === false)
+                                          ? Theme.borderWidth : 0
+                            border.color: Theme.warn
 
-                            readonly property var row: filterRow.modelData
+                            HoverHandler { id: rowHover }
 
-                            Layout.fillWidth: true
-                            implicitHeight: rowColumn.implicitHeight + 10
-                            radius: Theme.radiusSm
-                            color: Theme.panel
-                            border.width: 1
-                            border.color: (row.error !== "" || !row.valid)
-                                          ? Theme.warn
-                                          : (row.enabled ? Theme.border : Theme.lineSoft)
+                            // 2 px accent bar on the selected row.
+                            Rectangle {
+                                visible: rowHost.current
+                                x: 0
+                                y: Theme.space1
+                                width: Theme.focusWidth
+                                height: rowRect.height - 2 * Theme.space1
+                                radius: Theme.space1
+                                color: Theme.accent
+                            }
+
+                            // Selection is the whole row except the grip and the key.
+                            MouseArea {
+                                anchors.fill: parent
+                                acceptedButtons: Qt.LeftButton
+                                onClicked: root.select(rowHost.index)
+                            }
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: Theme.space2
+                                anchors.rightMargin: Theme.space3
+                                spacing: Theme.space2
+
+                                // The grip is the only reorder affordance.
+                                Item {
+                                    id: grip
+                                    Layout.preferredWidth: 12
+                                    Layout.fillHeight: true
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: qsTr("Reorder %1").arg(rowHost.row.label)
+                                    Accessible.description: qsTr("Alt+Up or Alt+Down moves the filter in "
+                                                                 + "the chain; Space opens its settings.")
+
+                                    // The grip used to signal focus with ink alone. A 2 px
+                                    // ring (the kit's focus treatment) draws around it
+                                    // without moving the row.
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        anchors.margins: 1
+                                        radius: Theme.radiusXs
+                                        color: "transparent"
+                                        border.width: Theme.focusWidth
+                                        border.color: Theme.focusRing
+                                        visible: grip.activeFocus
+                                    }
+
+                                    Keys.onUpPressed: function (event) {
+                                        if (event.modifiers & Qt.AltModifier) {
+                                            filtersBridge.move(rowHost.index, rowHost.index - 1)
+                                            event.accepted = true
+                                        }
+                                    }
+                                    Keys.onDownPressed: function (event) {
+                                        if (event.modifiers & Qt.AltModifier) {
+                                            filtersBridge.move(rowHost.index, rowHost.index + 1)
+                                            event.accepted = true
+                                        }
+                                    }
+                                    // The grip is the row's one Tab stop, so it also
+                                    // opens the row: Space/Return toggles the block.
+                                    Keys.onSpacePressed: root.select(rowHost.index)
+                                    Keys.onReturnPressed: root.select(rowHost.index)
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "\u22EE\u22EE"
+                                        color: grip.activeFocus ? Theme.muted : Theme.faint
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMicro
+                                        font.letterSpacing: -1
+                                    }
+
+                                    MouseArea {
+                                        id: gripDrag
+                                        anchors.fill: parent
+                                        cursorShape: Qt.SizeVerCursor
+                                        property real pressY: 0
+
+                                        onPressed: function (mouse) {
+                                            grip.forceActiveFocus()
+                                            gripDrag.pressY = mouse.y
+                                            root.beginDrag(rowHost.index)
+                                        }
+                                        onPositionChanged: function (mouse) {
+                                            if (!pressed)
+                                                return
+                                            root.updateDrag(mouse.y - gripDrag.pressY)
+                                        }
+                                        onReleased: root.finishDrag(rowHost.index)
+                                        onCanceled: root.cancelDrag()
+                                    }
+                                }
+
+                                PowerKey {
+                                    Layout.alignment: Qt.AlignVCenter
+                                    keyOn: rowHost.row.enabled === true
+                                    filterLabel: rowHost.row.label
+                                    onToggled: filtersBridge.setEnabled(rowHost.index,
+                                                                        !rowHost.row.enabled)
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    text: rowHost.row.label
+                                    color: rowHost.row.enabled === true ? Theme.text
+                                                                        : Theme.faint
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: Theme.fontBody
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    Layout.minimumWidth: 0
+                                    visible: text !== ""
+                                    text: root.kindText(rowHost.row)
+                                    color: Theme.faint
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                    font.letterSpacing: 0.5
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    Layout.preferredWidth: 10
+                                    horizontalAlignment: Text.AlignRight
+                                    text: rowHost.current ? "\u25BE" : "\u25B8"
+                                    color: rowHost.current ? Theme.muted : Theme.faint
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                }
+                            }
+                        }
+
+                        // ------------------------------- the expanded block
+                        // Under the row, never in a second panel; a 1 px rule
+                        // from the row into the block reads as one card.
+                        Item {
+                            id: block
+
+                            y: rowRect.height + Theme.space2
+                            width: parent.width
+                            height: rowHost.current ? blockColumn.implicitHeight + Theme.space4 * 2 : 0
+                            visible: rowHost.current
+                            clip: true
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: Theme.radiusSm
+                                color: Theme.panel
+                                border.width: Theme.borderWidth
+                                border.color: Theme.lineSoft
+                            }
 
                             ColumnLayout {
-                                id: rowColumn
+                                id: blockColumn
+
                                 anchors.left: parent.left
                                 anchors.right: parent.right
-                                anchors.verticalCenter: parent.verticalCenter
-                                anchors.leftMargin: 6
-                                anchors.rightMargin: 6
-                                spacing: Theme.space2
+                                anchors.top: parent.top
+                                anchors.topMargin: Theme.space4
+                                anchors.leftMargin: Theme.space3
+                                anchors.rightMargin: Theme.space3
+                                spacing: Theme.space3
 
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: Theme.space2
 
-                                    FerrousButton {
-                                        text: filterRow.row.enabled ? "On" : "Off"
-                                        compact: true
-                                        implicitWidth: 34
-                                        selected: filterRow.row.enabled
-                                        onClicked: filtersBridge.setEnabled(
-                                                       filterRow.index,
-                                                       !filterRow.row.enabled)
+                                    Text {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        text: rowHost.row.label
+                                        color: Theme.text
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.fontTable
+                                        font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
                                     }
 
-                                    ColumnLayout {
-                                        Layout.fillWidth: true
-                                        spacing: 0
+                                    Rectangle {
+                                        implicitWidth: stateText.implicitWidth + Theme.space3
+                                        implicitHeight: 18
+                                        radius: Theme.pill(height)
+                                        color: Theme.surface
+                                        border.width: Theme.borderWidth
+                                        border.color: Theme.lineSoft
 
                                         Text {
-                                            Layout.fillWidth: true
-                                            text: filterRow.row.label
-                                            color: filterRow.row.enabled ? Theme.text
-                                                                         : Theme.faint
-                                            font.family: Theme.uiFont
-                                            font.pixelSize: Theme.fontMeta
-                                            font.weight: Font.DemiBold
-                                            elide: Text.ElideRight
-                                        }
-
-                                        Text {
-                                            Layout.fillWidth: true
-                                            text: filterRow.row.summary
-                                            visible: filterRow.row.summary !== ""
-                                            color: Theme.faint
+                                            id: stateText
+                                            anchors.centerIn: parent
+                                            text: rowHost.row.enabled === true
+                                                  ? qsTr("enabled") : qsTr("bypassed")
+                                            color: rowHost.row.enabled === true
+                                                   ? Theme.muted : Theme.faint
                                             font.family: Theme.monoFont
                                             font.pixelSize: Theme.fontMicro
-                                            elide: Text.ElideRight
                                         }
                                     }
 
                                     FerrousButton {
-                                        text: "↑"
+                                        text: qsTr("Reset")
                                         compact: true
-                                        implicitWidth: 24
-                                        implicitHeight: Theme.controlSm
-                                        enabled: filterRow.index > 0
-                                        Accessible.name: qsTr("Move filter earlier")
-                                        onClicked: filtersBridge.move(filterRow.index,
-                                                                      filterRow.index - 1)
+                                        onClicked: {
+                                            const params = rowHost.row.params
+                                            for (let i = 0; i < params.length; ++i) {
+                                                if (params[i].set === true
+                                                        && params[i].default !== undefined)
+                                                    filtersBridge.setParam(rowHost.index,
+                                                                           String(params[i].id),
+                                                                           params[i].default)
+                                            }
+                                        }
 
                                         ToolTip.visible: hovered
-                                        ToolTip.text: "Move earlier in the chain"
-                                    }
-
-                                    FerrousButton {
-                                        text: "↓"
-                                        compact: true
-                                        implicitWidth: 24
-                                        implicitHeight: Theme.controlSm
-                                        enabled: filterRow.index + 1 < filtersBridge.filterCount
-                                        Accessible.name: qsTr("Move filter later")
-                                        onClicked: filtersBridge.move(filterRow.index,
-                                                                      filterRow.index + 1)
-
-                                        ToolTip.visible: hovered
-                                        ToolTip.text: "Move later in the chain"
+                                        ToolTip.text: qsTr("Reset every parameter of this filter")
                                     }
 
                                     FerrousButton {
                                         iconName: "close"
                                         iconOnly: true
                                         compact: true
-                                        implicitWidth: 24
+                                        implicitWidth: Theme.controlSm
                                         implicitHeight: Theme.controlSm
-                                        danger: false
                                         Accessible.name: qsTr("Remove filter")
-                                        onClicked: filtersBridge.remove(filterRow.index)
+                                        onClicked: {
+                                            const index = rowHost.index
+                                            root.selectedIndex = -1
+                                            filtersBridge.remove(index)
+                                        }
 
                                         ToolTip.visible: hovered
-                                        ToolTip.text: "Remove this filter"
+                                        ToolTip.text: qsTr("Remove this filter from the chain")
                                     }
                                 }
 
+                                // ---- A/B: the filter's real output, split.
+                                // The bridge exposes no before/after frames to
+                                // the dock, so the split draws its structure and
+                                // says so instead of inventing a picture.
+                                Rectangle {
+                                    id: abFrame
+                                    Layout.fillWidth: true
+                                    implicitHeight: Math.round(width * 9 / 16)
+                                    radius: Theme.radiusSm
+                                    color: Theme.bg
+                                    border.width: Theme.borderWidth
+                                    border.color: Theme.lineSoft
+                                    clip: true
+
+                                    Text {
+                                        anchors.left: parent.left
+                                        anchors.top: parent.top
+                                        anchors.margins: Theme.space2
+                                        text: qsTr("A \u00b7 ORIGINAL")
+                                        color: Theme.faint
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMicro
+                                        font.letterSpacing: 0.4
+                                    }
+
+                                    Text {
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        anchors.margins: Theme.space2
+                                        text: qsTr("B \u00b7 FILTERED")
+                                        color: Theme.faint
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMicro
+                                        font.letterSpacing: 0.4
+                                    }
+
+                                    Rectangle {
+                                        x: Math.round(abFrame.width * 0.52)
+                                        y: 0
+                                        width: Theme.dividerWidth
+                                        height: abFrame.height
+                                        color: Theme.lineSoft
+                                    }
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        width: parent.width - 2 * Theme.space4
+                                        text: qsTr("No preview frame for this chain yet.")
+                                        color: Theme.faint
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.fontMeta
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+
+                                // ---- parameters, generated from the schema.
                                 Repeater {
-                                    model: filterRow.row.params
+                                    model: rowHost.row.params
 
                                     FilterParamRow {
+                                        required property var modelData
+
                                         Layout.fillWidth: true
-                                        filterIndex: filterRow.index
+                                        filterIndex: rowHost.index
                                         param: modelData
-                                        visible: root.showParam(filterRow.row, modelData)
+                                        visible: root.showParam(rowHost.row, modelData)
                                         onEdited: function (paramId, value) {
-                                            filtersBridge.setParam(filterRow.index, paramId, value)
+                                            filtersBridge.setParam(rowHost.index, paramId, value)
                                         }
                                     }
                                 }
 
-                                RowLayout {
+                                FerrousButton {
                                     Layout.fillWidth: true
-                                    spacing: Theme.space2
-                                    visible: filterRow.row.hasAdvanced
-
-                                    FerrousButton {
-                                        text: filterRow.row.advancedOpen ? "Less" : "More"
-                                        compact: true
-                                        onClicked: filtersBridge.setAdvanced(
-                                                       filterRow.index,
-                                                       !filterRow.row.advancedOpen)
-
-                                        ToolTip.visible: hovered
-                                        ToolTip.text: "Advanced settings"
-                                    }
-
-                                    Item { Layout.fillWidth: true }
+                                    visible: rowHost.row.hasAdvanced === true
+                                    text: rowHost.row.advancedOpen ? qsTr("Fewer settings")
+                                                                   : qsTr("More settings")
+                                    compact: true
+                                    onClicked: filtersBridge.setAdvanced(rowHost.index,
+                                                                         !rowHost.row.advancedOpen)
                                 }
 
                                 Text {
                                     Layout.fillWidth: true
-                                    visible: filterRow.row.error !== ""
-                                    text: filterRow.row.error
+                                    visible: String(rowHost.row.error) !== ""
+                                    text: String(rowHost.row.error)
                                     color: Theme.warn
                                     font.family: Theme.monoFont
                                     font.pixelSize: Theme.fontMicro
@@ -476,8 +895,9 @@ Rectangle {
 
                                 Text {
                                     Layout.fillWidth: true
-                                    visible: filterRow.row.error === "" && filterRow.row.incomplete
-                                    text: "incomplete: choose the missing value before Apply"
+                                    visible: String(rowHost.row.error) === ""
+                                             && rowHost.row.incomplete === true
+                                    text: qsTr("incomplete: choose the missing value before Apply")
                                     color: Theme.warn
                                     font.family: Theme.monoFont
                                     font.pixelSize: Theme.fontMicro
@@ -487,61 +907,82 @@ Rectangle {
                         }
                     }
                 }
-            }
 
-            // ------------------------------------------------------ validation
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Theme.space1
-                visible: filtersBridge.errors.length > 0 || filtersBridge.warnings.length > 0
-
-                Repeater {
-                    model: filtersBridge.errors
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: "• " + (modelData.path !== "" ? modelData.path + " — " : "")
-                              + modelData.message
-                        color: Theme.warn
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
-                        wrapMode: Text.WordWrap
-                    }
-                }
-
-                Repeater {
-                    model: filtersBridge.warnings
+                // The mockup's dashed add row, inside the chain where the next
+                // filter would land.
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 26
+                    visible: filtersBridge.filterCount > 0
+                             && filtersBridge.filterCount < filtersBridge.maxChain
+                    radius: Theme.radius6
+                    color: addRowHover.hovered
+                           ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.06)
+                           : "transparent"
+                    border.width: 1
+                    border.color: addRowHover.hovered ? Theme.accentDim : Theme.border
 
                     Text {
-                        Layout.fillWidth: true
-                        text: "• " + (modelData.path !== "" ? modelData.path + " — " : "")
-                              + modelData.message
-                        color: Theme.muted
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMicro
-                        wrapMode: Text.WordWrap
+                        anchors.centerIn: parent
+                        text: qsTr("+  Add filter")
+                        color: addRowHover.hovered ? Theme.text : Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMeta
                     }
+
+                    HoverHandler {
+                        id: addRowHover
+                        cursorShape: Qt.PointingHandCursor
+                    }
+
+                    TapHandler { onTapped: addMenu.open() }
                 }
             }
+        }
 
-            // ---------------------------------------------------------- footer
+        // ------------------------------------------------------ chain footer
+        // Cost line + validation + the staged write. Presets stay below this
+        // rule so the commit keys are never displaced.
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.topMargin: Theme.space2
+            Layout.bottomMargin: Theme.space3
+            visible: filtersBridge.available && filtersBridge.hasSource
+            spacing: Theme.space2
+
+            Rule {}
+
             RowLayout {
                 Layout.fillWidth: true
                 spacing: Theme.space2
 
-                FerrousButton {
-                    text: "Revert"
-                    compact: true
-                    enabled: filtersBridge.dirty
-                    onClicked: filtersBridge.revert()
-
-                    ToolTip.visible: hovered
-                    ToolTip.text: "Discard local edits and reload the scene item's chain"
+                Text {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    text: root.costText()
+                    color: Theme.faint
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMicro
+                    elide: Text.ElideRight
                 }
 
                 FerrousButton {
-                    Layout.fillWidth: true
-                    text: "Apply"
+                    text: qsTr("Revert")
+                    compact: true
+                    enabled: filtersBridge.dirty
+                    onClicked: {
+                        root.selectedIndex = -1
+                        filtersBridge.revert()
+                    }
+
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Discard local edits and reload the scene item's chain")
+                }
+
+                FerrousButton {
+                    text: qsTr("Apply")
                     compact: true
                     accent: true
                     enabled: filtersBridge.canApply
@@ -549,8 +990,36 @@ Rectangle {
 
                     ToolTip.visible: hovered
                     ToolTip.text: filtersBridge.valid
-                                 ? "Validate and write both chains in one update"
-                                 : "Fix the validation errors first"
+                                  ? qsTr("Validate and write both chains in one update")
+                                  : qsTr("Fix the validation errors first")
+                }
+            }
+
+            Repeater {
+                model: filtersBridge.errors
+
+                Text {
+                    Layout.fillWidth: true
+                    text: "\u2022 " + (modelData.path !== "" ? modelData.path + " \u2014 " : "")
+                          + modelData.message
+                    color: Theme.warn
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMicro
+                    wrapMode: Text.WordWrap
+                }
+            }
+
+            Repeater {
+                model: filtersBridge.warnings
+
+                Text {
+                    Layout.fillWidth: true
+                    text: "\u2022 " + (modelData.path !== "" ? modelData.path + " \u2014 " : "")
+                          + modelData.message
+                    color: Theme.muted
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMicro
+                    wrapMode: Text.WordWrap
                 }
             }
 
@@ -558,6 +1027,7 @@ Rectangle {
                 Layout.fillWidth: true
                 text: filtersBridge.lastError !== "" ? filtersBridge.lastError
                                                      : filtersBridge.status
+                visible: text !== ""
                 color: filtersBridge.lastError !== "" ? Theme.warn : Theme.faint
                 font.family: Theme.monoFont
                 font.pixelSize: Theme.fontMicro
@@ -566,17 +1036,30 @@ Rectangle {
                 elide: Text.ElideRight
             }
 
-            // ---------------------------------------------------- preset bar
-            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.lineSoft }
+            // ---------------------------------------------------- presets
+            // One row high when closed; the chain keeps the height.
+            Rule {}
 
             RowLayout {
                 Layout.fillWidth: true
                 spacing: Theme.space2
 
+                FerrousButton {
+                    text: root.presetsOpen ? qsTr("Presets \u25BE") : qsTr("Presets \u25B8")
+                    compact: true
+                    selected: root.presetsOpen
+                    Accessible.name: qsTr("Presets")
+                    Accessible.description: root.presetsOpen
+                                            ? qsTr("Hide the preset controls")
+                                            : qsTr("Show the preset controls")
+                    onClicked: root.presetsOpen = !root.presetsOpen
+                }
+
                 FerrousCombo {
                     id: presetCombo
                     objectName: "filtersPresetCombo"
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     compact: true
                     // Empty state: nothing to pick, so the combo is disabled and
                     // its hint is drawn as a placeholder (faint), not as a value.
@@ -584,6 +1067,10 @@ Rectangle {
                     placeholder: filtersBridge.presetCount === 0
                     model: filtersBridge.presets
                     textRole: "label"
+                    Accessible.name: qsTr("Filter preset")
+                    Accessible.description: filtersBridge.presetCount > 0
+                                            ? qsTr("Presets saved for this media type.")
+                                            : qsTr("Unavailable: no presets exist for this media type.")
                     displayText: filtersBridge.presetCount === 0
                                  ? "no presets for this media"
                                  : (currentIndex >= 0 && currentIndex < filtersBridge.presetCount
@@ -591,12 +1078,12 @@ Rectangle {
 
                     ToolTip.visible: hovered && filtersBridge.presetCount > 0
                     ToolTip.text: root.selectedPreset() !== ""
-                                 ? "Load '" + root.selectedPreset() + "' into the local chain"
-                                 : ""
+                                  ? "Load '" + root.selectedPreset() + "' into the local chain"
+                                  : ""
                 }
 
                 FerrousButton {
-                    text: "Load"
+                    text: qsTr("Load")
                     compact: true
                     enabled: root.selectedPreset() !== ""
                     onClicked: {
@@ -604,6 +1091,29 @@ Rectangle {
                         if (name !== "")
                             filtersBridge.loadPreset(name)
                     }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: root.presetsOpen
+                spacing: Theme.space2
+
+                FerrousField {
+                    id: presetNameField
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    compact: true
+                    placeholderText: "Preset name"
+                    onAccepted: root.savePreset()
+                }
+
+                FerrousButton {
+                    id: savePresetButton
+                    text: "Save as"
+                    compact: true
+                    enabled: presetNameField.text.trim() !== "" && filtersBridge.filterCount > 0
+                    onClicked: root.savePreset()
                 }
 
                 FerrousButton {
@@ -620,32 +1130,17 @@ Rectangle {
 
             RowLayout {
                 Layout.fillWidth: true
+                visible: root.presetsOpen
                 spacing: Theme.space2
 
-                FerrousField {
-                    id: presetNameField
-                    Layout.fillWidth: true
-                    compact: true
-                    placeholderText: "Preset name"
-                    onAccepted: root.savePreset()
-                }
-
                 FerrousButton {
-                    id: savePresetButton
-                    text: "Save as"
-                    compact: true
-                    enabled: presetNameField.text.trim() !== "" && filtersBridge.filterCount > 0
-                    onClicked: root.savePreset()
-                }
-
-                FerrousButton {
-                    text: "Import…"
+                    text: "Import\u2026"
                     compact: true
                     onClicked: importDialog.open()
                 }
 
                 FerrousButton {
-                    text: "Export…"
+                    text: "Export\u2026"
                     compact: true
                     enabled: root.selectedPreset() !== ""
                     onClicked: {
@@ -657,6 +1152,8 @@ Rectangle {
                         }
                     }
                 }
+
+                Item { Layout.fillWidth: true }
             }
 
             Text {
@@ -668,7 +1165,6 @@ Rectangle {
                 font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
             }
-        }
         }
     }
 

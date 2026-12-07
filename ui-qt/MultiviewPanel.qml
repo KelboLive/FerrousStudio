@@ -10,10 +10,13 @@ import QtQuick.Layouts
 // future P1-6 auxiliary renderer will consume, so the preview cannot disagree
 // with the output.
 //
-// This panel edits and previews configuration only. The P1-6 renderer that
-// draws real scene textures into these rectangles does not exist yet, and no
-// projector window is opened. See docs/PIPELINE-REBUILD-BRIEF.md P1-6 and
-// docs/mockups/ui-data-docks.html §3.
+// This panel edits and previews configuration. The P1-6 *grid* renderer that draws real scene
+// textures into these rectangles still does not exist (no engine grid compose), so the canvas
+// remains a geometry schematic. Projectors are real: a projector card opens a
+// ProjectorWindow (ProjectorWindow.qml) that draws the engine's program shared ring — the same
+// BGRA8 texture the Preview dock samples — through ProjectorOutputController. A scene or multiview
+// projector is refused with the engine reason instead of faked. See
+// docs/wip/ui-parity/PROJECTOR-OUTPUT.md.
 //
 // The preview keeps a 16:9 canvas at every dock size (the grid is a projection
 // of the output canvas, not of the panel's shape). A wide dock puts the tile
@@ -32,11 +35,150 @@ Rectangle {
 
     readonly property bool wide: width >= 760
 
+    // ------------------------------------------------------------ geometry
+    // The multiview mockup's tally red for an on-air tile (`.tile.pgm`
+    // rgba(255,77,109,.85)) — the same fixed product red as the Live badge,
+    // which is why it is not re-derived from a theme accent (Broadcast's accent
+    // *is* the tally red; the tile must not change meaning with the shell).
+    readonly property color tallyRed: "#ff4d6d"
+
+    // Tile cards are 3 px, not the 8 px control radius: the grid is a picture
+    // of the output, not a stack of cards (ui-data-docks.html `.tile`).
+    readonly property real tileRadius: Math.min(3, Theme.radiusXs)
+
+    // The mockup's four grid presets. `1+5` is one big tile and five small
+    // ones, which the geometry engine does not plan yet (grid.rs plans a
+    // uniform columns × rows); the chip is present and disabled with the
+    // reason, rather than silently producing a different grid.
+    readonly property var gridPresets: [
+        { label: "2\u00d72", columns: 2, rows: 2, supported: true },
+        { label: "3\u00d72", columns: 3, rows: 2, supported: true },
+        { label: "3\u00d73", columns: 3, rows: 3, supported: true },
+        { label: "1+5", columns: 3, rows: 2, supported: false }
+    ]
+
+    // Preset chips and the grid preset need room; below this the header folds
+    // them into one menu so the 30 px row never wraps.
+    readonly property bool chipsFit: root.width >= 420
+
+    // The last tile row whose menu is open.
+    property int selectedTile: -1
+
+    function applyPreset(columns, rows) {
+        if (!multiviewBridge.available)
+            return
+        multiviewBridge.setAutoGrid(false)
+        multiviewBridge.setColumns(columns)
+        multiviewBridge.setRows(rows)
+    }
+
+    function presetActive(preset) {
+        return multiviewBridge.available && !multiviewBridge.autoGrid
+                && multiviewBridge.columns === preset.columns
+                && multiviewBridge.rows === preset.rows
+                && preset.supported === true
+    }
+
+    function openTileMenu(index, anchor) {
+        root.selectedTile = index
+        const row = root.tileAt(index)
+        tileMenu.tileIndex = index
+        tileLabelField.text = row !== null && row.labelOverride !== undefined
+                              ? row.labelOverride : ""
+        const point = anchor.mapToItem(root, 0, anchor.height + Theme.space1)
+        tileMenu.x = Math.max(Theme.space2, Math.min(point.x,
+                                                    root.width - tileMenu.width - Theme.space2))
+        tileMenu.y = Math.min(point.y, Math.max(Theme.space2,
+                                                root.height - tileMenu.height - Theme.space2))
+        tileMenu.open()
+    }
+
+    function tileAt(index) {
+        const tiles = multiviewBridge.tiles
+        if (index < 0 || index >= tiles.length)
+            return null
+        return tiles[index]
+    }
+
+
+    // The projector controller (Main.qml owns it: one instance per shell, so an open projector
+    // window outlives the Multiview dock).
+    property var projectorController: null
+    readonly property int openProjectorCount: projectorController
+                                              ? projectorController.openCount : 0
+
+    // The controller's own state for one multiview projector row, or null when it is closed.
+    // Reading `projectorStates` here is what makes the card re-evaluate when the controller's
+    // 250 ms tick changes something.
+    function projectorState(index) {
+        const c = root.projectorController
+        if (c === null)
+            return null
+        return c.projectorStates[String(index)] || null
+    }
+
+    function projectorOpen(index) {
+        const c = root.projectorController
+        if (c === null)
+            return false
+        // Read through the notifiable map (not the imperative isIndexOpen()) so every binding that
+        // calls this re-evaluates when a window opens or closes.
+        const state = c.projectorStates[String(index)]
+        return state !== undefined && state !== null && state.open === true
+    }
+
+    function projectorRefusal(target) {
+        const c = root.projectorController
+        return c !== null ? c.openRefusal(target) : qsTr("projector controller is not connected")
+    }
+
+    // Why the Open key cannot act, in the same words the tooltip uses, so a
+    // disabled key is never silent for a keyboard/screen-reader user.
+    function projectorOpenDescription(index, target) {
+        if (root.projectorOpen(index))
+            return qsTr("Closes the projector window. The target row stays configured.")
+        const c = root.projectorController
+        if (c === null)
+            return qsTr("Unavailable: the projector controller is not connected.")
+        const refusal = root.projectorRefusal(target)
+        if (refusal !== "")
+            return qsTr("Unavailable: %1").arg(refusal)
+        if (root.openProjectorCount >= c.maxOpen)
+            return qsTr("Unavailable: %1 windows are already open, the most this build allows.")
+                   .arg(c.maxOpen)
+        return qsTr("Opens a window on the program ring.")
+    }
+
+    function openProjector(row) {
+        if (root.projectorController === null)
+            return
+        root.projectorController.openProjector(row.index, row.id, row.target, row.scene,
+                                               row.display, row.fullscreen,
+                                               row.x, row.y, row.width, row.height)
+    }
+
+    function closeProjector(index) {
+        if (root.projectorController !== null)
+            root.projectorController.closeProjectorIndex(index)
+    }
+
     function sceneNames() {
         const names = []
         const scenes = engineBridge.scenes
         for (let i = 0; i < scenes.length; ++i)
             names.push(scenes[i].name)
+        return names
+    }
+
+    // Qt's own screen names: what @ProjectorWindow matches `display` against, so a fullscreen
+    // projector lands on the display the card names and a removed display can be reported.
+    function screenNames() {
+        const names = []
+        const screens = Qt.application.screens
+        for (let i = 0; i < screens.length; ++i) {
+            if (String(screens[i].name) !== "")
+                names.push(String(screens[i].name))
+        }
         return names
     }
 
@@ -125,6 +267,9 @@ Rectangle {
 
     component SpinField: ColumnLayout {
         property string label: ""
+        // Spoken name for the drag-spin (its visible label is a sibling, often a
+        // bare "x"/"y"). Falls back to the visible label.
+        property string accessibleName: ""
         property real from: 0
         property real to: 100
         property real step: 1
@@ -151,6 +296,7 @@ Rectangle {
             unit: parent.unit
             value: parent.value
             enabled: parent.spinEnabled
+            accessibleName: parent.accessibleName !== "" ? parent.accessibleName : parent.label
             onCommitted: function (v) { parent.committed(v) }
         }
     }
@@ -161,48 +307,129 @@ Rectangle {
         spacing: Theme.space2
 
         // --------------------------------------------------------------- header
-        RowLayout {
+        // One 30 px row. The KDDW title bar is the dock's header (mockup
+        // `.dockh`); the old body title ("MULTIVIEW") and the separate status
+        // row are folded into this one, which is the 55 px of second title the
+        // pixel audit measured. Everything the row carries is state: the
+        // renderer note, the config verdict, the four grid presets and the
+        // tile/projector count.
+        Item {
             Layout.fillWidth: true
-            spacing: Theme.space2
+            Layout.preferredHeight: Theme.rowDock
 
-            SectionLabel {
-                text: qsTr("MULTIVIEW")
-                Layout.fillWidth: true
+            RowLayout {
+                anchors.fill: parent
+                spacing: Theme.space2
+
+                StatusChip {
+                    Layout.alignment: Qt.AlignVCenter
+                    // The canvas below is a geometry schematic, not a rendered grid (the engine has
+                    // no grid compose); projectors, by contrast, are real program windows.
+                    text: qsTr("grid schematic")
+                    tone: Theme.warn
+                }
+
+                StatusChip {
+                    Layout.alignment: Qt.AlignVCenter
+                    visible: root.width >= 320
+                    text: !multiviewBridge.available
+                          ? qsTr("FFI unavailable")
+                          : multiviewBridge.valid ? qsTr("config valid")
+                                                  : qsTr("config invalid")
+                    tone: multiviewBridge.available && multiviewBridge.valid
+                          ? Theme.ok : Theme.warn
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Repeater {
+                    model: root.chipsFit ? root.gridPresets : []
+
+                    FerrousButton {
+                        required property var modelData
+
+                        Layout.alignment: Qt.AlignVCenter
+                        text: modelData.label
+                        compact: true
+                        ghost: !root.presetActive(modelData)
+                        selected: root.presetActive(modelData)
+                        enabled: multiviewBridge.available && modelData.supported === true
+                        Accessible.name: qsTr("%1 grid preset").arg(modelData.label)
+                        Accessible.description: !multiviewBridge.available
+                                                ? qsTr("Unavailable: the multiview service is not connected.")
+                                                : modelData.supported !== true
+                                                  ? qsTr("Unavailable: 1+5 needs the irregular-grid planner; "
+                                                         + "ferrous-multiview plans uniform grids only.")
+                                                  : qsTr("Sets a %1 grid for the multiview canvas.")
+                                                    .arg(modelData.label)
+                        onClicked: root.applyPreset(modelData.columns, modelData.rows)
+
+                        ToolTip.visible: hovered && !verifyMode
+                        ToolTip.text: modelData.supported === true
+                                      ? qsTr("Set a %1 grid").arg(modelData.label)
+                                      : qsTr("1+5 needs the irregular-grid planner; "
+                                             + "ferrous-multiview plans uniform grids only")
+                        ToolTip.delay: 400
+                    }
+                }
+
+                FerrousButton {
+                    id: gridMenuButton
+
+                    Layout.alignment: Qt.AlignVCenter
+                    visible: !root.chipsFit
+                    text: qsTr("Grid \u25BE")
+                    compact: true
+                    enabled: multiviewBridge.available
+                    Accessible.name: qsTr("Grid presets")
+                    Accessible.description: multiviewBridge.available
+                                            ? qsTr("Opens the grid preset menu.")
+                                            : qsTr("Unavailable: the multiview service is not connected.")
+                    onClicked: gridMenu.open()
+                }
+
+                Text {
+                    Layout.alignment: Qt.AlignVCenter
+                    visible: root.width >= 560
+                    text: root.tileCount + (root.tileCount === 1 ? qsTr(" tile")
+                                                                 : qsTr(" tiles"))
+                          + " \u00b7 " + root.projectorCount
+                          + (root.projectorCount === 1 ? qsTr(" projector")
+                                                       : qsTr(" projectors"))
+                    color: Theme.muted
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMicro
+                    elide: Text.ElideRight
+                }
             }
 
-            StatusChip {
-                text: qsTr("preview only")
-                tone: Theme.warn
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: Theme.dividerWidth
+                color: Theme.lineSoft
+            }
+
+            FerrousMenu {
+                id: gridMenu
+                parent: gridMenuButton
+                y: gridMenuButton.height + Theme.space2
+                width: 180
+
+                Repeater {
+                    model: root.gridPresets
+
+                    FerrousMenuItem {
+                        required property var modelData
+
+                        text: modelData.label
+                        enabled: multiviewBridge.available && modelData.supported === true
+                        onTriggered: root.applyPreset(modelData.columns, modelData.rows)
+                    }
+                }
             }
         }
-
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: Theme.space2
-
-            StatusChip {
-                text: !multiviewBridge.available
-                      ? qsTr("FFI unavailable")
-                      : multiviewBridge.valid ? qsTr("config valid") : qsTr("config invalid")
-                tone: multiviewBridge.available && multiviewBridge.valid
-                      ? Theme.ok : Theme.warn
-            }
-
-            Item { Layout.fillWidth: true }
-
-            Text {
-                text: root.tileCount + (root.tileCount === 1 ? qsTr(" tile") : qsTr(" tiles"))
-                      + " · " + root.projectorCount
-                      + (root.projectorCount === 1 ? qsTr(" projector")
-                                                   : qsTr(" projectors"))
-                color: Theme.muted
-                font.family: Theme.monoFont
-                font.pixelSize: Theme.fontMicro
-                elide: Text.ElideRight
-            }
-        }
-
-        Rule {}
 
         // ------------------------------------------------------------- content
         GridLayout {
@@ -310,10 +537,11 @@ Rectangle {
                             height: modelData.height
                             color: Theme.shade(Theme.surface,
                                                modelData.index % 2 === 0 ? 1.0 : 0.84)
+                            radius: root.tileRadius
                             border.width: tileCell.program ? 2 : 1
                             border.color: tileCell.program
-                                          ? Qt.rgba(Theme.live.r, Theme.live.g,
-                                                    Theme.live.b, 0.85)
+                                          ? Qt.rgba(root.tallyRed.r, root.tallyRed.g,
+                                                    root.tallyRed.b, 0.85)
                                           : (modelData.muted ? Theme.lineSoft : Theme.border)
                             clip: true
 
@@ -345,7 +573,7 @@ Rectangle {
                                     }
 
                                     Text {
-                                        text: modelData.fit + " · P1-6 renders here"
+                                        text: modelData.fit
                                         color: Theme.faint
                                         font.family: Theme.monoFont
                                         font.pixelSize: Theme.fontMicro
@@ -403,13 +631,14 @@ Rectangle {
                                 implicitWidth: pgmLabel.implicitWidth + 6
                                 implicitHeight: Theme.scaled(14)
                                 radius: 2
-                                color: Theme.live
+                                color: Qt.rgba(root.tallyRed.r, root.tallyRed.g,
+                                               root.tallyRed.b, 0.85)
 
                                 Text {
                                     id: pgmLabel
                                     anchors.centerIn: parent
                                     text: qsTr("PGM")
-                                    color: Theme.inkOn(Theme.live)
+                                    color: Theme.inkOn(root.tallyRed)
                                     font.family: Theme.monoFont
                                     font.pixelSize: Theme.fontMicro
                                     font.weight: Font.Bold
@@ -517,6 +746,12 @@ Rectangle {
 
                         SpinField {
                             label: qsTr("COLUMNS")
+                            // The spin has no description slot of its own; the name
+                            // carries the disabled reason so Auto grid is never a
+                            // silent refusal.
+                            accessibleName: multiviewBridge.autoGrid
+                                            ? qsTr("Columns, unavailable while Auto grid is on")
+                                            : qsTr("Columns")
                             from: 0
                             to: 6
                             step: 1
@@ -527,6 +762,9 @@ Rectangle {
 
                         SpinField {
                             label: qsTr("ROWS")
+                            accessibleName: multiviewBridge.autoGrid
+                                            ? qsTr("Rows, unavailable while Auto grid is on")
+                                            : qsTr("Rows")
                             from: 0
                             to: 6
                             step: 1
@@ -600,6 +838,9 @@ Rectangle {
                             step: 1
                             value: multiviewBridge.maxChars
                             enabled: multiviewBridge.labelsEnabled
+                            accessibleName: multiviewBridge.labelsEnabled
+                                            ? qsTr("Maximum label characters")
+                                            : qsTr("Maximum label characters, unavailable while labels are off")
                             onCommitted: function (v) { multiviewBridge.setMaxChars(v) }
                         }
                     }
@@ -611,6 +852,10 @@ Rectangle {
                         model: ["top-left", "top-right", "bottom-left", "bottom-right"]
                         currentIndex: Math.max(0, model.indexOf(multiviewBridge.labelPosition))
                         enabled: multiviewBridge.labelsEnabled
+                        Accessible.name: qsTr("Label position")
+                        Accessible.description: multiviewBridge.labelsEnabled
+                                                ? qsTr("Which corner of each tile shows the label.")
+                                                : qsTr("Unavailable while labels are off.")
                         onActivated: multiviewBridge.setLabelPosition(currentText)
 
                         ToolTip.visible: hovered && !verifyMode
@@ -653,6 +898,11 @@ Rectangle {
                             text: qsTr("+ Tile")
                             compact: true
                             enabled: multiviewBridge.available && multiviewBridge.tileCount < 36
+                            Accessible.description: !multiviewBridge.available
+                                                    ? qsTr("Unavailable: the multiview service is not connected.")
+                                                    : multiviewBridge.tileCount >= 36
+                                                      ? qsTr("Unavailable: 36 tiles is the most this build stores.")
+                                                      : qsTr("Appends a tile and re-validates the config.")
                             onClicked: root.addTile()
 
                             ToolTip.visible: hovered && !verifyMode
@@ -663,129 +913,163 @@ Rectangle {
                             text: qsTr("− Last")
                             compact: true
                             enabled: multiviewBridge.tileCount > 0
+                            Accessible.name: qsTr("Remove the last tile")
+                            Accessible.description: multiviewBridge.tileCount > 0
+                                                    ? qsTr("Removes the last tile from the config.")
+                                                    : qsTr("Unavailable: there are no tiles to remove.")
                             onClicked: multiviewBridge.removeTileAt(multiviewBridge.tileCount - 1)
                         }
                     }
 
+                    // The mockup's 27 px one-line rows: number (the contract
+                    // with the grid), the scene, the fit, and one row menu.
+                    // Mute and the label overlay live in that menu so the row
+                    // stays one line; the scene and fit stay on the row because
+                    // they are the two things a tile is.
                     Repeater {
                         model: multiviewBridge.tiles
 
                         Rectangle {
                             id: tileRow
 
-                            Layout.fillWidth: true
-                            implicitHeight: tileColumn.implicitHeight + Theme.space3 * 2
-                            radius: Theme.radiusXs
-                            color: Theme.surface
-                            border.width: 1
-                            border.color: modelData.muted ? Theme.lineSoft : Theme.border
+                            readonly property bool current: root.selectedTile === modelData.index
 
-                            ColumnLayout {
-                                id: tileColumn
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.verticalCenter: parent.verticalCenter
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 27
+                            radius: Theme.radius6
+                            color: tileRow.current
+                                   ? Qt.rgba(Theme.accent.r, Theme.accent.g,
+                                             Theme.accent.b, 0.14)
+                                   : (tileRowHover.hovered ? Theme.hover : "transparent")
+                            border.width: modelData.muted ? Theme.borderWidth : 0
+                            border.color: Theme.lineSoft
+
+                            HoverHandler { id: tileRowHover }
+
+                            // 2 px accent edge, the same selection language as
+                            // the filter chain and the source list.
+                            Rectangle {
+                                visible: tileRow.current
+                                x: 0
+                                y: Theme.space1
+                                width: Theme.focusWidth
+                                height: tileRow.height - 2 * Theme.space1
+                                radius: Theme.space1
+                                color: Theme.accent
+                            }
+
+                            RowLayout {
+                                anchors.fill: parent
                                 anchors.leftMargin: Theme.space2
                                 anchors.rightMargin: Theme.space2
                                 spacing: Theme.space2
 
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: Theme.space2
+                                // The number is the contract: it matches the
+                                // index drawn in the grid.
+                                Rectangle {
+                                    Layout.preferredWidth: Theme.scaled(16)
+                                    Layout.preferredHeight: Theme.scaled(16)
+                                    radius: Theme.radiusXs
+                                    color: Theme.panel
+                                    border.width: 1
+                                    border.color: Theme.lineSoft
 
-                                    // The number is the contract: it matches the
-                                    // index drawn in the grid.
-                                    Rectangle {
-                                        Layout.preferredWidth: Theme.scaled(16)
-                                        Layout.preferredHeight: Theme.scaled(16)
-                                        radius: Theme.radiusXs
-                                        color: Theme.panel
-                                        border.width: 1
-                                        border.color: Theme.lineSoft
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: (modelData.index + 1)
-                                            color: Theme.faint
-                                            font.family: Theme.monoFont
-                                            font.pixelSize: Theme.fontMicro
-                                        }
-                                    }
-
-                                    FerrousCombo {
-                                        id: tileSceneBox
-                                        Layout.fillWidth: true
-                                        compact: true
-                                        editable: true
-                                        model: root.sceneNames()
-                                        Component.onCompleted: editText = modelData.scene
-                                        onActivated: multiviewBridge.setTileScene(
-                                                         modelData.index, currentText)
-                                        onAccepted: {
-                                            if (editText !== modelData.scene)
-                                                multiviewBridge.setTileScene(modelData.index,
-                                                                             editText)
-                                        }
-
-                                        ToolTip.visible: hovered && !verifyMode
-                                        ToolTip.text: qsTr("Scene shown in this tile (type a "
-                                                           + "name or pick one from the "
-                                                           + "collection)")
-                                    }
-
-                                    FerrousCombo {
-                                        id: tileFitBox
-                                        compact: true
-                                        implicitWidth: 88
-                                        model: ["contain", "cover", "stretch"]
-                                        currentIndex: Math.max(0, model.indexOf(modelData.fit))
-                                        onActivated: multiviewBridge.setTileFit(
-                                                         modelData.index, currentText)
-                                    }
-
-                                    FerrousButton {
-                                        text: modelData.muted ? qsTr("Muted") : qsTr("Mute")
-                                        compact: true
-                                        selected: modelData.muted
-                                        onClicked: multiviewBridge.setTileMuted(
-                                                       modelData.index, !modelData.muted)
-
-                                        ToolTip.visible: hovered && !verifyMode
-                                        ToolTip.text: qsTr("Pass the mute flag through to the "
-                                                           + "audio side")
-                                    }
-
-                                    FerrousButton {
-                                        iconName: "close"
-                                        iconOnly: true
-                                        compact: true
-                                        implicitWidth: Theme.controlSm
-                                        implicitHeight: Theme.controlSm
-                                        Accessible.name: qsTr("Remove tile %1")
-                                                        .arg(modelData.index + 1)
-                                        onClicked: multiviewBridge.removeTileAt(
-                                                       modelData.index)
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: (modelData.index + 1)
+                                        color: Theme.faint
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMicro
                                     }
                                 }
 
-                                RowLayout {
+                                FerrousCombo {
+                                    id: tileSceneBox
                                     Layout.fillWidth: true
-                                    spacing: Theme.space2
-
-                                    FieldLabel {
-                                        Layout.fillWidth: false
-                                        text: qsTr("LABEL")
+                                    Layout.minimumWidth: 0
+                                    compact: true
+                                    editable: true
+                                    model: root.sceneNames()
+                                    Component.onCompleted: editText = modelData.scene
+                                    Accessible.name: qsTr("Tile %1 scene").arg(modelData.index + 1)
+                                    Accessible.description: qsTr("Type a scene name or pick one "
+                                                                 + "from the collection.")
+                                    onActivated: multiviewBridge.setTileScene(
+                                                     modelData.index, currentText)
+                                    onAccepted: {
+                                        if (editText !== modelData.scene)
+                                            multiviewBridge.setTileScene(modelData.index,
+                                                                         editText)
                                     }
 
-                                    FerrousField {
-                                        id: tileLabelField
-                                        Layout.fillWidth: true
-                                        compact: true
-                                        text: modelData.labelOverride
-                                        placeholderText: qsTr("scene name")
-                                        onEditingFinished: multiviewBridge.setTileLabelOverride(
-                                                                modelData.index, text)
+                                    ToolTip.visible: hovered && !verifyMode
+                                    ToolTip.text: qsTr("Scene shown in this tile (type a "
+                                                       + "name or pick one from the "
+                                                       + "collection)")
+                                }
+
+                                FerrousCombo {
+                                    id: tileFitBox
+                                    Layout.preferredWidth: 68
+                                    compact: true
+                                    // 9 px mono, dense padding: the 27 px row's
+                                    // fit column shows the whole word
+                                    // ("contain", not "cont…"), as the mockup's
+                                    // 54 px `.tilerow .fit` does.
+                                    font.pixelSize: Theme.fontMicro
+                                    leftPadding: Theme.space2
+                                    rightPadding: Theme.space4
+                                    model: ["contain", "cover", "stretch"]
+                                    currentIndex: Math.max(0, model.indexOf(modelData.fit))
+                                    Accessible.name: qsTr("Tile %1 fit").arg(modelData.index + 1)
+                                    onActivated: multiviewBridge.setTileFit(
+                                                     modelData.index, currentText)
+                                }
+
+                                Text {
+                                    visible: modelData.muted
+                                    text: qsTr("MUTED")
+                                    color: Theme.faint
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                    font.letterSpacing: 0.5
+                                }
+
+                                Item {
+                                    id: tileMenuKey
+
+                                    Layout.preferredWidth: 14
+                                    Layout.fillHeight: true
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: qsTr("Tile %1 menu")
+                                                    .arg(modelData.index + 1)
+                                    Accessible.description: qsTr("Mute, label and remove")
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "\u2026"
+                                        color: tileMenuHover.hovered ? Theme.text : Theme.faint
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontBody
                                     }
+
+                                    HoverHandler {
+                                        id: tileMenuHover
+                                        cursorShape: Qt.PointingHandCursor
+                                    }
+
+                                    TapHandler {
+                                        onTapped: root.openTileMenu(modelData.index,
+                                                                    tileMenuKey)
+                                    }
+
+                                    Keys.onSpacePressed: root.openTileMenu(modelData.index,
+                                                                           tileMenuKey)
+                                    Keys.onReturnPressed: root.openTileMenu(modelData.index,
+                                                                            tileMenuKey)
+                                    Keys.onEnterPressed: root.openTileMenu(modelData.index,
+                                                                           tileMenuKey)
                                 }
                             }
                         }
@@ -807,55 +1091,50 @@ Rectangle {
                             text: qsTr("+ Projector")
                             compact: true
                             enabled: multiviewBridge.available && multiviewBridge.projectorCount < 16
+                            Accessible.description: !multiviewBridge.available
+                                                    ? qsTr("Unavailable: the multiview service is not connected.")
+                                                    : multiviewBridge.projectorCount >= 16
+                                                      ? qsTr("Unavailable: 16 targets is the most this build stores.")
+                                                      : qsTr("Adds a projector target; choose a display or a "
+                                                             + "window rect, then Open.")
                             onClicked: multiviewBridge.addProjector()
+                        }
+
+                        FerrousButton {
+                            text: qsTr("Close all")
+                            compact: true
+                            visible: root.openProjectorCount > 0
+                            enabled: root.openProjectorCount > 0
+                            Accessible.name: qsTr("Close every projector window")
+                            onClicked: {
+                                if (root.projectorController !== null)
+                                    root.projectorController.closeAll()
+                            }
                         }
                     }
 
-                    // The mockup's honesty banner: the renderer is absent, so
-                    // nothing here opens a window or draws a scene texture.
-                    Rectangle {
+                    // The truth about what a projector can show in this build: the engine
+                    // publishes the *program* canvas as a shared ring and nothing else. A scene
+                    // projector would need a `scene:{name}` target and a multiview projector the
+                    // grid compose; neither exists, so those cards refuse to open and say so
+                    // instead of showing a copy or a second compose.
+                    Text {
                         Layout.fillWidth: true
-                        implicitHeight: bannerText.implicitHeight + Theme.space3 * 2
-                        radius: Theme.radiusXs
-                        color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.08)
-                        border.width: 1
-                        border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.34)
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.margins: Theme.space3
-                            spacing: Theme.space2
-
-                            Icon {
-                                name: "warning"   // sheet: triangle + exclamation
-                                size: Theme.iconSm
-                                color: Theme.warn
-                                tinted: true
-                                Layout.alignment: Qt.AlignTop
-                            }
-
-                            Text {
-                                id: bannerText
-                                Layout.fillWidth: true
-                                text: qsTr("The projector renderer is not in this build. "
-                                           + "Geometry and displays save; Open is disabled "
-                                           + "until it is.")
-                                color: Theme.warn
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.fontMicro
-                                lineHeight: Theme.fontMeta
-                                lineHeightMode: Text.FixedHeight
-                                wrapMode: Text.WordWrap
-                            }
-                        }
+                        text: qsTr("A projector is its own window on the engine's program ring: the "
+                                   + "same BGRA8 texture the Preview dock draws, no read-back and no "
+                                   + "second compose. Scene and multiview targets need engine "
+                                   + "targets this build does not publish.")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
                     }
 
                     Text {
                         Layout.fillWidth: true
                         visible: multiviewBridge.projectorCount === 0
-                        text: qsTr("No projector targets. A projector is a window (or full "
-                                   + "screen) that shows one target. Configuration only for "
-                                   + "now.")
+                        text: qsTr("No projector targets. Add one, choose a display or a window "
+                                   + "rect, then Open.")
                         color: Theme.faint
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontMicro
@@ -867,6 +1146,11 @@ Rectangle {
 
                         Rectangle {
                             id: projectorCard
+
+                            // The controller's row for this projector index (null while closed).
+                            // The binding re-evaluates when projectorStates changes, which is the
+                            // 250 ms tick plus every open/close/geometry change.
+                            readonly property var pstate: root.projectorState(modelData.index)
 
                             Layout.fillWidth: true
                             implicitHeight: projectorColumn.implicitHeight + Theme.space3 * 2
@@ -904,6 +1188,10 @@ Rectangle {
                                             color: Theme.faint
                                             font.family: Theme.monoFont
                                             font.pixelSize: Theme.fontMicro
+                                            // The Fullscreen/Window key and the live
+                                            // state row already say this; the tag is
+                                            // the card's visual mark.
+                                            Accessible.ignored: true
                                         }
                                     }
 
@@ -945,8 +1233,14 @@ Rectangle {
                                         implicitHeight: Theme.controlSm
                                         Accessible.name: qsTr("Remove projector %1")
                                                         .arg(modelData.index + 1)
-                                        onClicked: multiviewBridge.removeProjector(
-                                                       modelData.index)
+                                        Accessible.description: qsTr("Deletes this projector target and "
+                                                                     + "closes its window if it is open.")
+                                        onClicked: {
+                                            if (root.projectorController !== null)
+                                                root.projectorController.noteProjectorRemoved(
+                                                    modelData.index)
+                                            multiviewBridge.removeProjector(modelData.index)
+                                        }
                                     }
                                 }
 
@@ -959,17 +1253,25 @@ Rectangle {
                                     model: ["scene", "program", "multiview"]
                                     currentIndex: Math.max(0,
                                                            model.indexOf(modelData.target))
+                                    Accessible.name: qsTr("Projector %1 target")
+                                                     .arg(modelData.index + 1)
+                                    Accessible.description: qsTr("What the window shows: the program "
+                                                                 + "canvas, or a scene or multiview "
+                                                                 + "target where the engine publishes one.")
                                     onActivated: multiviewBridge.setProjectorTarget(
                                                      modelData.index, currentText)
                                 }
 
                                 FerrousCombo {
+                                    id: targetSceneBox
                                     Layout.fillWidth: true
                                     compact: true
                                     visible: modelData.target === "scene"
                                     editable: true
                                     model: root.sceneNames()
                                     Component.onCompleted: editText = modelData.scene
+                                    Accessible.name: qsTr("Projector %1 scene")
+                                                     .arg(modelData.index + 1)
                                     onActivated: multiviewBridge.setProjectorScene(
                                                      modelData.index, currentText)
                                     onAccepted: {
@@ -985,6 +1287,8 @@ Rectangle {
                                     compact: true
                                     placeholderText: qsTr("projector id")
                                     text: modelData.id
+                                    Accessible.name: qsTr("Projector %1 id")
+                                                     .arg(modelData.index + 1)
                                     onEditingFinished: multiviewBridge.setProjectorId(
                                                             modelData.index, text)
                                 }
@@ -998,14 +1302,32 @@ Rectangle {
                                         text: qsTr("DISPLAY")
                                     }
 
-                                    FerrousField {
+                                    FerrousCombo {
                                         id: displayField
                                         Layout.fillWidth: true
                                         compact: true
-                                        text: modelData.display
-                                        placeholderText: qsTr("default display")
-                                        onEditingFinished: multiviewBridge.setProjectorDisplay(
-                                                                modelData.index, text)
+                                        editable: true
+                                        // The config stores a display *name*; @ProjectorWindow
+                                        // matches it against Qt's screens. Listing them keeps a
+                                        // typo from silently turning a fullscreen projector into a
+                                        // windowed one on the wrong monitor.
+                                        model: root.screenNames()
+                                        Component.onCompleted: editText = modelData.display
+                                        Accessible.name: qsTr("Projector %1 display")
+                                                         .arg(modelData.index + 1)
+                                        Accessible.description: qsTr("Display name, or empty for "
+                                                                     + "the default display.")
+                                        onActivated: multiviewBridge.setProjectorDisplay(
+                                                         modelData.index, currentText)
+                                        onAccepted: {
+                                            if (editText !== modelData.display)
+                                                multiviewBridge.setProjectorDisplay(modelData.index,
+                                                                                   editText)
+                                        }
+
+                                        ToolTip.visible: hovered && !verifyMode
+                                        ToolTip.text: qsTr("Display name, or empty for the "
+                                                           + "default display")
                                     }
 
                                     FerrousButton {
@@ -1014,6 +1336,14 @@ Rectangle {
                                         compact: true
                                         selected: modelData.fullscreen
                                         Layout.minimumWidth: 74
+                                        Accessible.name: qsTr("Projector %1 %2")
+                                                         .arg(modelData.index + 1)
+                                                         .arg(modelData.fullscreen
+                                                              ? qsTr("fullscreen")
+                                                              : qsTr("windowed"))
+                                        Accessible.description: modelData.fullscreen
+                                                                ? qsTr("Uses the whole display and ignores the window rect. Activates to go back to a window at the saved rect.")
+                                                                : qsTr("Places the projector at the window rect. Activates to fill the display.")
                                         onClicked: multiviewBridge.setProjectorFullscreen(
                                                        modelData.index, !modelData.fullscreen)
 
@@ -1034,6 +1364,8 @@ Rectangle {
 
                                     SpinField {
                                         label: "x"
+                                        accessibleName: qsTr("Projector %1 window x")
+                                                        .arg(modelData.index + 1)
                                         from: -32768
                                         to: 32768
                                         step: 1
@@ -1045,6 +1377,8 @@ Rectangle {
 
                                     SpinField {
                                         label: "y"
+                                        accessibleName: qsTr("Projector %1 window y")
+                                                        .arg(modelData.index + 1)
                                         from: -32768
                                         to: 32768
                                         step: 1
@@ -1056,6 +1390,8 @@ Rectangle {
 
                                     SpinField {
                                         label: "w"
+                                        accessibleName: qsTr("Projector %1 window width")
+                                                        .arg(modelData.index + 1)
                                         from: 160
                                         to: 16384
                                         step: 1
@@ -1067,6 +1403,8 @@ Rectangle {
 
                                     SpinField {
                                         label: "h"
+                                        accessibleName: qsTr("Projector %1 window height")
+                                                        .arg(modelData.index + 1)
                                         from: 90
                                         to: 16384
                                         step: 1
@@ -1075,6 +1413,111 @@ Rectangle {
                                             multiviewBridge.setProjectorHeight(modelData.index, v)
                                         }
                                     }
+                                }
+
+                                Rule { }
+
+                                // -------------------------------------------------- live state
+                                // Everything below is the controller's answer, not a UI guess:
+                                // whether a window is open, whether the program ring is delivering
+                                // frames, which display it is on, and why it is not showing.
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: Theme.space2
+
+                                    StatusChip {
+                                        Layout.alignment: Qt.AlignVCenter
+                                        text: pstate === null || !pstate.open
+                                              ? qsTr("CLOSED")
+                                              : (pstate.live ? qsTr("LIVE") : qsTr("OPEN"))
+                                        // `faint` ink on the chip's own 11 % wash measured
+                                        // 4.46 / 3.96 / 4.18 (below AA in all three shells);
+                                        // `muted` clears it: 6.39 / 5.77 / 5.11.
+                                        tone: pstate === null || !pstate.open
+                                              ? Theme.muted
+                                              : (pstate.live ? Theme.ok : Theme.warn)
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: pstate !== null && pstate.open
+                                              ? pstate.state + " \u00b7 " + pstate.screen
+                                                + (pstate.alwaysOnTop ? qsTr(" \u00b7 on top") : "")
+                                              : qsTr("not open")
+                                        color: Theme.muted
+                                        font.family: Theme.monoFont
+                                        font.pixelSize: Theme.fontMicro
+                                        elide: Text.ElideRight
+                                    }
+
+                                    FerrousButton {
+                                        id: projectorOpenButton
+
+                                        Layout.alignment: Qt.AlignVCenter
+                                        compact: true
+                                        Layout.minimumWidth: 62
+                                        text: root.projectorOpen(modelData.index)
+                                              ? qsTr("Close") : qsTr("Open")
+                                        selected: root.projectorOpen(modelData.index)
+                                        enabled: {
+                                            if (root.projectorOpen(modelData.index))
+                                                return true
+                                            const controller = root.projectorController
+                                            if (controller === null)
+                                                return false
+                                            return root.projectorRefusal(modelData.target) === ""
+                                                   && root.openProjectorCount < controller.maxOpen
+                                        }
+                                        Accessible.name: (root.projectorOpen(modelData.index)
+                                                          ? qsTr("Close projector %1")
+                                                          : qsTr("Open projector %1"))
+                                                         .arg(modelData.index + 1)
+                                        Accessible.description: root.projectorOpenDescription(
+                                                                     modelData.index,
+                                                                     modelData.target)
+                                        onClicked: {
+                                            if (root.projectorOpen(modelData.index))
+                                                root.closeProjector(modelData.index)
+                                            else
+                                                root.openProjector(modelData)
+                                        }
+
+                                        ToolTip.visible: hovered && !verifyMode
+                                        ToolTip.text: {
+                                            if (root.projectorOpen(modelData.index))
+                                                return qsTr("Close this projector window")
+                                            const refusal =
+                                                root.projectorRefusal(modelData.target)
+                                            if (refusal !== "")
+                                                return refusal
+                                            return qsTr("Open a window on the program ring")
+                                        }
+                                        ToolTip.delay: 300
+                                    }
+                                }
+
+                                // The reason an Open was refused, or why an open window has no
+                                // picture: the controller's own words (display gone, adapter
+                                // mismatch, CPU compositor, ring stopped...).
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: {
+                                        const refusal = root.projectorRefusal(modelData.target)
+                                        if (refusal !== "" && !root.projectorOpen(modelData.index))
+                                            return true
+                                        return pstate !== null && pstate.open
+                                               && pstate.reason !== ""
+                                    }
+                                    text: {
+                                        const refusal = root.projectorRefusal(modelData.target)
+                                        if (refusal !== "" && !root.projectorOpen(modelData.index))
+                                            return refusal
+                                        return pstate !== null && pstate.open ? pstate.reason : ""
+                                    }
+                                    color: Theme.warn
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: Theme.fontMicro
+                                    wrapMode: Text.WordWrap
                                 }
                             }
                         }
@@ -1134,6 +1577,10 @@ Rectangle {
                             text: qsTr("Defaults")
                             compact: true
                             enabled: multiviewBridge.available
+                            Accessible.description: multiviewBridge.available
+                                                    ? qsTr("Reloads the multiview defaults from the "
+                                                           + "engine.")
+                                                    : qsTr("Unavailable: the multiview service is not connected.")
                             onClicked: multiviewBridge.reloadDefaults()
 
                             ToolTip.visible: hovered && !verifyMode
@@ -1162,6 +1609,94 @@ Rectangle {
                         tone: "warn"
                         title: multiviewBridge.lastError
                     }
+                }
+            }
+        }
+    }
+
+    // One shared popup for every tile row: mute, the label overlay and remove
+    // live here so the row stays one 27 px line (ui-data-docks.html `.tilerow`
+    // has no inline controls). It is a popup, not a menu, because the label is
+    // typed — a menu row cannot own a field.
+    Popup {
+        id: tileMenu
+
+        property int tileIndex: -1
+
+        parent: root
+        width: Math.min(260, root.width - Theme.space4 * 2)
+        padding: Theme.space3
+        modal: false
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        background: Rectangle {
+            color: Theme.popupFill
+            radius: Theme.radiusSm
+            border.width: Theme.borderWidth
+            border.color: Theme.border
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.space2
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("Tile %1").arg(tileMenu.tileIndex + 1)
+                color: Theme.text
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontTable
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+            }
+
+            FieldLabel { text: qsTr("LABEL OVERLAY") }
+
+            FerrousField {
+                id: tileLabelField
+
+                Layout.fillWidth: true
+                compact: true
+                placeholderText: qsTr("scene name")
+                Accessible.name: qsTr("Tile %1 label overlay").arg(tileMenu.tileIndex + 1)
+                onEditingFinished: {
+                    if (tileMenu.tileIndex >= 0)
+                        multiviewBridge.setTileLabelOverride(tileMenu.tileIndex, text)
+                }
+            }
+
+            FerrousButton {
+                Layout.fillWidth: true
+                compact: true
+                text: {
+                    const tile = root.tileAt(tileMenu.tileIndex)
+                    return tile !== null && tile.muted ? qsTr("Unmute tile")
+                                                       : qsTr("Mute tile")
+                }
+                selected: {
+                    const tile = root.tileAt(tileMenu.tileIndex)
+                    return tile !== null && tile.muted
+                }
+                Accessible.description: qsTr("Pass the mute flag through to the audio side")
+                onClicked: {
+                    const tile = root.tileAt(tileMenu.tileIndex)
+                    if (tile !== null)
+                        multiviewBridge.setTileMuted(tileMenu.tileIndex, !tile.muted)
+                }
+            }
+
+            FerrousMenuRule { }
+
+            FerrousButton {
+                Layout.fillWidth: true
+                compact: true
+                text: qsTr("Remove tile")
+                danger: true
+                onClicked: {
+                    const index = tileMenu.tileIndex
+                    tileMenu.close()
+                    root.selectedTile = -1
+                    multiviewBridge.removeTileAt(index)
                 }
             }
         }

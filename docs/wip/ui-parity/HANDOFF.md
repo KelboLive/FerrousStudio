@@ -329,6 +329,58 @@ shadows in the mockup are solid colours (no blur passes).
   NVENC submission on the output thread into the stats document (not a UI field), and the preview
   Snapshot/live PVW need a readback path (GPU budget).
 
+### 2026-12-07 — feature-completion batch (post-beta lanes)
+
+Owners asked for the whole mockup and the post-beta set. The feature lanes:
+
+* **Studio Mode.** New `StudioBridge` (2 Hz state poll, enable/preview/take, availability and
+  device-epoch handling) + `StudioTextureItem` over the engine's `"preview"` shared ring. The
+  Preview dock shows a 16:9 preview pane, preview-scene selector and Fade take while Studio is on;
+  the 9:16 PVW wedge remains the vertical target (it is live only when a vertical canvas/output
+  publishes, otherwise "No vertical output"). Off by default; the `Studio mode` chip and command
+  palette toggle it. Verified with `--studio-mode`: ring 1280x720 BGRA8, pane live, scene combo and
+  Fade present. Evidence: `studio-mode-1440x725.png`. The 9:16 wedge no longer holds a vertical-ring
+  lease at all: the vertical target lives in the Vertical dock (or the Preview's vertical canvas).
+  A second consumer on the same controller stalled the shared preview after a GPU-epoch rebuild
+  (the migrate-preview crash and a 45-minute run), so the wedge is the mockup placeholder/tag and
+  Studio Mode's 16:9 pane is the live PVW. 361-367 smoke green; GPU-reset 250-259 green.
+* **Audio master monitor + limiter.** `MasterLimiter` (lookahead-free -0.8 dBFS brickwall, 120 ms
+  release, snaps to unity below -0.009 dB), master monitor modes Off/Only/AndOutput, state/FFI
+  (`ferrous_audio_set_master_monitor`, `ferrous_audio_master_limiter`, 16-byte struct), mixer
+  master ◉ and LIMITER row. `cargo test -p ferrous-audio`: 52 passed; `-p ferrous-ffi`: 100+39+5
+  passed. The master block fits the default 182 px band. The limiter-in-path mix tick measures
+  **20.6 µs for 8 channels x 960 samples (0.2% of the 10 ms period)**.
+* **Stats ENCODE.** The output/NVENC submission time is EMA'd on the owning thread and published as
+  `encode_ms` (gauge, null when idle); StatsBridge parses it and the ENCODE row is visible (dash
+  when nothing encodes). Output/NVENC tests pass; ABI additive key added to the header test.
+* **Settings staged diff.** 1180x640 three-column Settings, search in the 52 px header, 250 px
+  staged rail built from `ConfigBridge::changes`/`revertPath` over `m_baseDocument`, footer count.
+  Committed in `b8a7a88`.
+* **Snapshot.** User-initiated grab of the program preview to `Pictures/Ferrous Studio` plus toast.
+* **Dock lane.** Filters dock now the dialog's 27 px chain with A/B and the 62/rail/52 parameter
+  row; Multiview one header + presets + radius-3 tiles + 27 px rows; Link 38 px rows, sparkline and
+  one legend; Performance 5 gridlines/callout/targets; TikTok scroll + gifts-only; Soundboard meter
+  and empty slot.
+* **OBS plugin UI.** Import dialog progress/report/bridged-vs-dropped review, grouped collapsible
+  property form with inline validation/masking, device-state pickers, host-state Add Source.
+* **Projector output.** Program projector window on the shared ring's N-consumer fence, open/close
+  from the Multiview cards; lane in progress (docs/wip/ui-parity/PROJECTOR-OUTPUT.md).
+* **Transition GPU mix.** `transition.rs` plan + GPU mix pass (two scratch pictures + one mix into
+  the program target), cut has no pass, state JSON `ferrous_transition_state_json`; plan/FFI/GPU
+  tests pass (5 engine, 1 FFI, 1 GPU). Header regenerated with cbindgen. Measurement vs
+  GPU-BUDGET is still required before calling the cost final.
+
+Evidence captures: `feature-batch-1440x725.png` (ENCODE dash, LIMITER/◉, Studio off),
+`parity-1440x725-{graphite,glass,broadcast}.png`, `studio-mode-1440x725.png`, the usual verify set,
+plus lane docs under `docs/wip/ui-parity/`. Full gate on the final tree: **677 ticks / 0 failures /
+850.4 s** (`verify-final5.err.log`), composition 176/226/186/182, a11y **140 stops / 0 unnamed**,
+**0 contrast failures**; projector 166-167, Studio `--studio-mode`, GPU-reset 250-259 and
+migrate-preview 361-367 smokes green. `pipeline-budget.ps1`: **PASS, no regressions in 6 scenes**.
+The two access violations found while gating were the vertical preview's window/RHI path: a second
+consumer in the 9:16 wedge and the floating Vertical panel. The wedge no longer holds a ring lease,
+and the Vertical panel's texture hides while the dock floats (schematic remains); the live vertical
+picture is the docked panel / vertical canvas.
+
 ### 2026-12-07 — 1:1 pixel audit, Step 1 (measured geometry, kit and chrome)
 
 Four parallel read-only audits compared every mockup group against the build captures at 1:1,

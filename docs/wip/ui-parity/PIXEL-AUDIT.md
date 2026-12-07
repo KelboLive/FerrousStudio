@@ -70,6 +70,12 @@ Full gate on this batch: **656 ticks / 0 failures / 817.2 s**, composition 176/2
 
 ## Step 2 — feature completion
 
+> **PVW note (2026-12-07).** The 9:16 wedge is the mockup placeholder/tag, not a second vertical-ring
+> consumer. The live vertical picture is the Vertical dock / vertical canvas; the live 16:9 preview
+> is Studio Mode's pane. The shared `verticalPreview` controller could not safely serve the dock and
+> the wedge at once (crash on the floating Vertical panel; post-GPU-epoch stall), which is why the
+> wedge was withdrawn from the ring.
+
 These are engine/ABI work, not QML geometry. The studio mode render half **already exists** in
 `crates/ferrous-engine/src/studio.rs` (`STUDIO_PREVIEW_PUBLISHED = true`, target-aware preview ring,
 `ferrous_studio_set_enabled`, `ferrous_scene_set_preview`, `ferrous_studio_trigger`); the shell has

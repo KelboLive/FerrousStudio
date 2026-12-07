@@ -27,6 +27,64 @@ import QtQuick.Layouts
 Rectangle {
     id: root
 
+    // ------------------------------------------------------- bitrate history
+    // The mockup's sender column is "bitrate over the last 60 s", and a
+    // sparkline needs samples: this panel keeps its own 60-sample ring, one
+    // sample per second while the dock is on screen. Nothing is invented —
+    // with no sample there is no bar, and the tooltip says so.
+    property var bitrateHistory: []
+    // The newest bitrate string, published by the first sender's delegate (a
+    // QAbstractListModel row is not readable from QML outside a delegate).
+    property string lastBitrate: ""
+    readonly property int sparkBarCount: 20
+
+    function pushSample(text) {
+        const value = parseFloat(String(text).replace(/[^0-9.]/g, ""))
+        if (!isFinite(value) || value <= 0)
+            return
+        const next = root.bitrateHistory.slice(Math.max(0, root.bitrateHistory.length - 59))
+        next.push(value)
+        root.bitrateHistory = next
+    }
+
+    readonly property real sparkPeak: {
+        let peak = 0
+        for (let i = 0; i < root.bitrateHistory.length; ++i) {
+            if (root.bitrateHistory[i] > peak)
+                peak = root.bitrateHistory[i]
+        }
+        return peak
+    }
+
+    // 0..1 for bar `bar` of the bars currently drawn; the newest sample is the
+    // rightmost bar, so a filling ring grows leftwards.
+    function sparkHeight(bar, bars) {
+        const samples = root.bitrateHistory
+        if (samples.length === 0 || bars <= 0 || root.sparkPeak <= 0)
+            return 0
+        const per = samples.length / bars
+        const start = Math.floor(bar * per)
+        const end = Math.max(start + 1, Math.floor((bar + 1) * per))
+        let peak = 0
+        for (let s = start; s < end && s < samples.length; ++s) {
+            if (samples[s] > peak)
+                peak = samples[s]
+        }
+        return Math.max(0.08, Math.min(1, peak / root.sparkPeak))
+    }
+
+    function sparkSamples() {
+        return Math.min(root.sparkBarCount, root.bitrateHistory.length)
+    }
+
+    function sparkTip() {
+        if (root.bitrateHistory.length === 0)
+            return qsTr("No bitrate sample yet; the sparkline fills at 1 Hz.")
+        return qsTr("Bitrate over the last %1 s (%2 samples)")
+        .arg(root.bitrateHistory.length).arg(root.bitrateHistory.length)
+    }
+
+    // ------------------------------------------------------------ dock state
     // The ApplicationWindow that hosts the dock. A floating KDDW window has no
     // shared GlassBackdrop, so the panel falls back to the opaque Theme.panel
     // fill there instead of a translucent film over a white window.
@@ -84,6 +142,27 @@ Rectangle {
     }
 
     Component.onCompleted: statsBridge.refreshLinkSettings()
+
+    // One sample per second while the dock is on screen with a live sender.
+    // Hidden (the default for this dock) it does not tick.
+    Timer {
+        interval: 1000
+        repeat: true
+        running: root.visible && statsBridge.linkSenderCount > 0 && root.lastBitrate !== ""
+        onTriggered: root.pushSample(root.lastBitrate)
+    }
+
+    // A sender that stops removes its row, so its history goes with it: the
+    // sparkline never shows bars for a link that is gone.
+    Connections {
+        target: statsBridge
+        function onLinkChanged() {
+            if (statsBridge.linkSenderCount === 0 && root.bitrateHistory.length > 0) {
+                root.bitrateHistory = []
+                root.lastBitrate = ""
+            }
+        }
+    }
 
     component SectionLabel: Text {
         color: Theme.faint
@@ -210,7 +289,10 @@ Rectangle {
                         visible: root.wide && statsBridge.linkSenderCount > 0
                         spacing: Theme.space2
 
-                        Item { Layout.preferredWidth: 10 }
+                        // The header's lead cell is the row's 6 px state dot
+                        // plus the same 4 px gap — 10 px here put SENDER 4 px
+                        // right of the name column (pixel audit #5).
+                        Item { Layout.preferredWidth: 6 }
                         HeadCell {
                             Layout.fillWidth: true
                             rightAlign: false
@@ -238,6 +320,10 @@ Rectangle {
                             Layout.preferredWidth: 60
                             text: qsTr("DROPPED")
                         }
+                        HeadCell {
+                            Layout.preferredWidth: 54
+                            text: qsTr("LAST 60 S")
+                        }
                     }
 
                     Repeater {
@@ -258,9 +344,22 @@ Rectangle {
                             required property string skipped
                             required property string senderState
                             required property bool senderActive
+                            required property int index
 
                             Layout.fillWidth: true
                             spacing: 0
+
+                            // The sparkline reads the first sender's bitrate;
+                            // a delegate is the only place a model row is
+                            // readable (QAbstractListModel, no getter).
+                            Component.onCompleted: {
+                                if (senderRow.index === 0)
+                                    root.lastBitrate = senderRow.bitrate
+                            }
+                            onBitrateChanged: {
+                                if (senderRow.index === 0)
+                                    root.lastBitrate = senderRow.bitrate
+                            }
 
                             RowLayout {
                                 Layout.fillWidth: true
@@ -343,6 +442,52 @@ Rectangle {
                                     color: Theme.muted
                                     font.family: Theme.monoFont
                                     font.pixelSize: Theme.fontMicro
+                                }
+
+                                // 54 × 13 bitrate sparkline, the mockup's
+                                // "last 60 s" column.
+                                Item {
+                                    Layout.preferredWidth: 54
+                                    Layout.preferredHeight: 13
+                                    visible: root.wide
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: qsTr("Bitrate, last 60 s")
+                                    Accessible.description: root.sparkTip()
+
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        color: "transparent"
+
+                                        Row {
+                                            anchors.right: parent.right
+                                            anchors.bottom: parent.bottom
+                                            spacing: 0.7
+
+                                            Repeater {
+                                                model: root.sparkSamples()
+
+                                                Rectangle {
+                                                    required property int index
+
+                                                    width: 2
+                                                    height: Math.max(1, Math.round(
+                                                                      root.sparkHeight(index,
+                                                                                       root.sparkSamples())
+                                                                      * 13))
+                                                    radius: 1
+                                                    color: Qt.rgba(Theme.accent2.r,
+                                                                   Theme.accent2.g,
+                                                                   Theme.accent2.b, 0.55)
+                                                }
+                                            }
+                                        }
+
+                                        HoverHandler { id: sparkHover }
+                                    }
+
+                                    ToolTip.visible: sparkHover.hovered
+                                    ToolTip.text: root.sparkTip()
+                                    ToolTip.delay: 300
                                 }
                             }
 
@@ -506,7 +651,11 @@ Rectangle {
 
                             RowLayout {
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: Theme.rowTable
+                                // 38 px pitch, the mockup's receiver row: an
+                                // 11 px name over a 9 px state line plus the
+                                // padding the two-line cell needs. The old
+                                // 22 px table row squeezed it to 27 px.
+                                Layout.preferredHeight: Theme.scaled(38)
                                 spacing: Theme.space2
 
                                 Rectangle {
@@ -762,6 +911,20 @@ Rectangle {
                         font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
                     }
+
+                    // The reset outcome, inline under the rows it applies to —
+                    // it used to sit in the footer prose, a screen away from the
+                    // button. Amber only when it failed; a success is quiet.
+                    Text {
+                        Layout.fillWidth: true
+                        visible: statsBridge.lastLinkResetText !== ""
+                        text: statsBridge.lastLinkResetText
+                        color: statsBridge.lastLinkResetText.indexOf("failed") >= 0
+                               ? Theme.warn : Theme.muted
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
                 }
 
                 // ------------------------------------------------- empty state
@@ -780,7 +943,10 @@ Rectangle {
                     onPrimaryClicked: root.openSettingsRequested()
                 }
 
-                // -------------------------------------------------- semantics
+                // --------------------------------------------------- legend
+                // One 9 px legend footer instead of five prose paragraphs
+                // (pixel audit #5). The bridge's full health sentence stays on
+                // the row's tooltip, so no threshold is re-typed here.
                 ColumnLayout {
                     Layout.fillWidth: true
                     visible: statsBridge.linkSenderCount > 0
@@ -789,58 +955,110 @@ Rectangle {
 
                     Rule {}
 
-                    Text {
+                    Flow {
                         Layout.fillWidth: true
                         Layout.topMargin: Theme.space1
-                        text: statsBridge.linkHealthThresholdsText
-                        color: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        wrapMode: Text.WordWrap
+                        spacing: Theme.space3
+
+                        Row {
+                            spacing: Theme.space1
+
+                            Item {
+                                width: 5
+                                height: 9
+
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 5
+                                    height: 5
+                                    radius: 3
+                                    color: Theme.ok
+                                }
+                            }
+
+                            Text {
+                                text: qsTr("healthy")
+                                color: Theme.faint
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                            }
+                        }
+
+                        Row {
+                            spacing: Theme.space1
+
+                            Item {
+                                width: 5
+                                height: 9
+
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 5
+                                    height: 5
+                                    radius: 3
+                                    color: Theme.warn
+                                }
+                            }
+
+                            Text {
+                                text: qsTr("degraded")
+                                color: Theme.faint
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                            }
+                        }
+
+                        Row {
+                            spacing: Theme.space1
+
+                            Item {
+                                width: 5
+                                height: 9
+
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 5
+                                    height: 5
+                                    radius: 3
+                                    color: Theme.live
+                                }
+                            }
+
+                            Text {
+                                text: qsTr("failing")
+                                color: Theme.faint
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                            }
+                        }
+
+                        Text {
+                            text: qsTr("\u2030 of frames, not %")
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                        }
+
+                        Text {
+                            text: qsTr("0 samples = no data")
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                        }
+
+                        Text {
+                            text: qsTr("reset clears the window only")
+                            color: Theme.faint
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                        }
+
+                        HoverHandler { id: legendHover }
                     }
 
-                    Text {
-                        Layout.fillWidth: true
-                        text: qsTr("Rates are per mille (‰) of frames in the measured "
-                                   + "window, not percentages. Samples 0 means no data, "
-                                   + "which is not the same as a perfect link.")
-                        color: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        wrapMode: Text.WordWrap
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: qsTr("Reset clears the quality window only; the receiver keeps "
-                                   + "running and its lifetime frame counters are untouched.")
-                        color: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        wrapMode: Text.WordWrap
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        visible: statsBridge.lastLinkResetText !== ""
-                        text: statsBridge.lastLinkResetText
-                        color: Theme.muted
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        wrapMode: Text.WordWrap
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: qsTr("Sender codec and fps come from the saved Link settings; "
-                                   + "the runtime snapshot carries counters, the receiver's "
-                                   + "live state and its quality window. A window that "
-                                   + "survives a disconnect is dimmed while the link is down.")
-                        color: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMicro
-                        wrapMode: Text.WordWrap
-                    }
+                    ToolTip.visible: legendHover.hovered
+                    ToolTip.text: statsBridge.linkHealthThresholdsText
+                    ToolTip.delay: 300
                 }
             }
         }
