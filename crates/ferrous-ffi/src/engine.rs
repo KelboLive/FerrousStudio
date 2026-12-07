@@ -1864,7 +1864,7 @@ mod tests {
             );
             // RGBA, opaque: at least one pixel has alpha 255 (the engine writes 255 everywhere).
             assert!(
-                buffer.chunks_exact(4).any(|px| px[3] == 255),
+                buffer.as_chunks::<4>().0.iter().any(|px| px[3] == 255),
                 "the picture is RGBA with opaque pixels"
             );
 
