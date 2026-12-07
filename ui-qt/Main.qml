@@ -71,6 +71,19 @@ ApplicationWindow {
     title: "Ferrous Studio - Qt Shell"
     color: Theme.bg
 
+    // Close-to-tray is opt-in and persisted by TrayController (default off).
+    // While it is on and the notification area exists, Alt+F4 / the close key
+    // hides the window and the tray keeps the app alive; otherwise the event is
+    // not touched and closing behaves exactly as before.
+    onClosing: function (close) {
+        if (typeof trayBridge !== "undefined" && trayBridge.available
+                && trayBridge.closeToTray) {
+            close.accepted = false
+            root.hide()
+            trayBridge.noteHiddenToTray()
+        }
+    }
+
     // Appearance is a shell preference, not engine state: the three themes and the glass level
     // survive a restart in the shell's own QSettings store. Verify/bench runs set themes for
     // screenshots, so they must not write the operator's preference (and do not read it either,
@@ -1067,6 +1080,8 @@ ApplicationWindow {
         cmd("preflight", qsTr("Pre-flight checks"), "\uE73E", "")
         cmd("obsimport", qsTr("Import from OBS"), "\uE896", "")
         cmd("diagnostics", qsTr("Save diagnostics"), "\uE946", "")
+        cmd("report", qsTr("Report a problem"), "\uE946", "")
+        cmd("pasteimage", qsTr("Paste image as source"), "\uE8B9", "")
         cmd("overlay", root.diagnosticsMode ? qsTr("Hide diagnostics overlay")
                                             : qsTr("Show diagnostics overlay"),
             "\uE946", "Ctrl+Shift+D")
@@ -1157,6 +1172,8 @@ ApplicationWindow {
         case "preflight": preflightDialog.openDialog(); break
         case "obsimport": obsImportDialog.openDialog(); break
         case "diagnostics": diagnosticsDialog.openDialog(); break
+        case "report": reportDialog.openDialog(); break
+        case "pasteimage": root.pasteImageAsSource(); break
         case "overlay": root.toggleDiagnostics(); break
         case "layout:save": dockLayout.save(); break
         case "layout:restore": dockLayout.restore(); break
@@ -1171,6 +1188,48 @@ ApplicationWindow {
         interval: 0
         repeat: false
         onTriggered: toolbar.openAppearance()
+    }
+
+    // "Paste image as source": the clipboard helper writes the PNG into the
+    // app's config directory and SourcesPanel.addLocalFile maps it through the
+    // same catalog adapter a drop uses. A missing image is a banner/toast, never
+    // a silent no-op. Nothing is read from the clipboard until this runs.
+    function pasteImageAsSource() {
+        if (!clipboardBridge.hasImage) {
+            const missing = qsTr("The clipboard does not contain an image.")
+            sourcesPanel.actionError = missing
+            toasts.show(missing, "warn")
+            return false
+        }
+        const path = clipboardBridge.saveImagePng("clipboard")
+        if (path === "") {
+            const saveError = clipboardBridge.lastError !== ""
+                    ? clipboardBridge.lastError
+                    : qsTr("The clipboard image could not be saved.")
+            sourcesPanel.actionError = saveError
+            toasts.show(saveError, "warn")
+            return false
+        }
+        if (!sourcesPanel.addLocalFile(path)) {
+            toasts.show(sourcesPanel.actionError !== ""
+                            ? sourcesPanel.actionError
+                            : qsTr("The clipboard image could not be added."), "warn")
+            return false
+        }
+        dockLayout.activatePanel("sources")
+        toasts.show(qsTr("Clipboard image added as a source"), "ok")
+        return true
+    }
+
+    Connections {
+        target: trayBridge
+        function onQuitRequested() { Qt.quit() }
+    }
+
+    Connections {
+        target: ShellActions
+        function onReportProblemRequested() { reportDialog.openDialog() }
+        function onPasteImageRequested() { root.pasteImageAsSource() }
     }
 
     CommandPalette {
@@ -1778,7 +1837,8 @@ ApplicationWindow {
                     // No overlay while a dialog or an in-scene popup covers the program.
                     modalOpen: setupDialog.visible || settingsDialog.visible
                                || obsImportDialog.visible || preflightDialog.visible
-                               || diagnosticsDialog.visible || aboutDialog.visible
+                               || diagnosticsDialog.visible || reportDialog.visible
+                               || aboutDialog.visible
                                || firstRunDialog.visible || sourcePropertiesDialog.visible
                                || filtersDialog.visible || commandPalette.opened
                                || root.viewMenuOpen || toolbar.appearanceOpen
@@ -2430,6 +2490,14 @@ ApplicationWindow {
 
     DiagnosticsDialog {
         id: diagnosticsDialog
+    }
+
+    // Report a problem — the guided version of the same bridge. It owns no
+    // archive logic: preview/write/reveal all call diagnosticsBridge, and the
+    // GitHub issues page is opened externally in the browser.
+    ReportProblemDialog {
+        id: reportDialog
+        onDiagnosticsRequested: diagnosticsDialog.openDialog()
     }
 
     // About — version, licence, the engine log and the honest update state.

@@ -397,6 +397,146 @@ Rectangle {
             root.selectIndex(root.rows.length - 1)
     }
 
+    // ---- external files (drag-and-drop and "Paste image as source") -------------------------
+    // What a local file becomes is the catalog's own vocabulary, not a second table:
+    //   * the image extensions the engine's `image` kind accepts -> image.path
+    //   * the media extensions the engine's `media` kind accepts -> media.input
+    // Everything else is refused with one sentence in the panel's normal banner.
+    // The config is built through sourceDefaultJson/editSourceField, the same
+    // adapter the SourceEditor uses, so a field rename in the catalog cannot
+    // leave a hand-written JSON object behind.
+    readonly property var imageExtensions: ["png", "jpg", "jpeg", "bmp", "gif", "webp"]
+    readonly property var mediaExtensions: ["mp4", "mkv", "mov", "webm", "avi",
+                                            "mp3", "wav", "m4a", "flac"]
+    // True only while the drag over the dock is a local file drag; the veil
+    // must not appear for a KDDW tab drag that the area refused.
+    property bool fileDragActive: false
+
+    function fileExtension(path) {
+        const text = String(path)
+        const slash = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"))
+        const dot = text.lastIndexOf(".")
+        return dot > slash && dot >= 0 ? text.substring(dot + 1).toLowerCase() : ""
+    }
+
+    function sourceKindForPath(path) {
+        const ext = root.fileExtension(path)
+        if (root.imageExtensions.indexOf(ext) >= 0)
+            return { kind: "image", field: "path" }
+        if (root.mediaExtensions.indexOf(ext) >= 0)
+            return { kind: "media", field: "input" }
+        return null
+    }
+
+    function fileNameFor(path) {
+        const text = String(path)
+        const slash = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"))
+        const base = slash >= 0 ? text.substring(slash + 1) : text
+        const dot = base.lastIndexOf(".")
+        return dot > 0 ? base.substring(0, dot) : base
+    }
+
+    function showActionReason(text) {
+        root.actionError = text
+        Accessible.announce(text, Accessible.Polite)
+    }
+
+    // Adds one local file as the matching source. Returns true when the engine
+    // accepted it. The reason is left in `actionError` (and therefore in the
+    // panel's banner) for every refusal.
+    function addLocalFile(path) {
+        const text = String(path)
+        if (text === "") {
+            root.showActionReason(qsTr("No file was given."))
+            return false
+        }
+        if (!engineBridge.loaded) {
+            root.showActionReason(qsTr("The engine is not ready; %1 was not added.").arg(text))
+            return false
+        }
+        const mapping = root.sourceKindForPath(text)
+        if (mapping === null) {
+            root.showActionReason(qsTr("%1 is not an image or a supported media file. "
+                                       + "Images: png, jpg, jpeg, bmp, gif, webp. "
+                                       + "Media: mp4, mkv, mov, webm, avi, mp3, wav, m4a, flac.")
+                                       .arg(root.fileNameFor(text)))
+            return false
+        }
+        const info = engineBridge.kindInfo(mapping.kind)
+        if (info.kind === undefined) {
+            root.showActionReason(qsTr("This engine has no %1 source kind.").arg(mapping.kind))
+            return false
+        }
+        const base = engineBridge.sourceDefaultJson(mapping.kind)
+        if (base === "") {
+            root.showActionReason(qsTr("This engine did not describe the %1 source kind.")
+                                       .arg(mapping.kind))
+            return false
+        }
+        const config = engineBridge.editSourceField(base, mapping.kind, mapping.field, text)
+        if (!engineBridge.addSourceFromSource(mapping.kind, config, root.fileNameFor(text))) {
+            root.showActionReason(engineBridge.lastError !== ""
+                                      ? engineBridge.lastError
+                                      : qsTr("%1 could not be added.").arg(root.fileNameFor(text)))
+            return false
+        }
+        root.actionError = ""
+        root.selectIndex(root.rows.length - 1)
+        Accessible.announce(qsTr("%1 added as a source").arg(root.fileNameFor(text)),
+                            Accessible.Polite)
+        return true
+    }
+
+    // Returns how many files were added; the first refusal is the banner's text.
+    function addLocalFiles(paths) {
+        let added = 0
+        let firstReason = ""
+        for (let i = 0; i < paths.length; ++i) {
+            if (root.addLocalFile(paths[i])) {
+                ++added
+            } else if (firstReason === "") {
+                firstReason = root.actionError
+            }
+        }
+        if (added > 0)
+            root.actionError = ""
+        else if (firstReason !== "")
+            root.actionError = firstReason
+        return added
+    }
+
+    function isLocalFileUrl(value) {
+        return String(value).substring(0, 5).toLowerCase() === "file:"
+    }
+
+    function localPathFromUrl(value) {
+        const text = String(value)
+        if (!root.isLocalFileUrl(text))
+            return ""
+        let rest = text.substring(5) // after "file:"
+        if (rest.indexOf("///") === 0) {
+            rest = rest.substring(3)
+        } else if (rest.indexOf("//") === 0) {
+            rest = "\\\\" + rest.substring(2) // UNC: file://server/share
+        }
+        try {
+            rest = decodeURIComponent(rest)
+        } catch (e) {
+            return ""
+        }
+        return rest.replace(/\//g, "\\")
+    }
+
+    function hasLocalFileUrls(drag) {
+        if (!drag || drag.hasUrls !== true)
+            return false
+        for (let i = 0; i < drag.urls.length; ++i) {
+            if (root.isLocalFileUrl(drag.urls[i]))
+                return true
+        }
+        return false
+    }
+
     function openAddMenu() {
         addMenu.rebuild()
         // The popup is parented to this panel, so its x/y are panel-relative; the mockup's
@@ -937,6 +1077,73 @@ Rectangle {
     onSelectedIndexChanged: {
         if (sources.currentIndex !== root.selectedIndex)
             sources.currentIndex = root.selectedIndex
+    }
+
+    // External drag-and-drop from Explorer. Only a drag that carries *local file
+    // URLs* is accepted: KDDW's tab drags and any text/URL drag leave
+    // `drag.accepted` false, so the dock chrome keeps receiving them. The veil
+    // is visual only (enabled: false) and cannot take the drop from the area.
+    Rectangle {
+        id: dropVeil
+        anchors.fill: parent
+        visible: fileDrop.containsDrag && root.fileDragActive
+        color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.08)
+        border.width: Theme.focusWidth
+        border.color: Theme.accent
+        enabled: false
+        z: 40
+
+        Text {
+            anchors.centerIn: parent
+            text: qsTr("Drop to add as a source")
+            color: Theme.text
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontTable
+            font.weight: Font.DemiBold
+        }
+    }
+
+    DropArea {
+        id: fileDrop
+        anchors.fill: parent
+        z: 41
+
+        onEntered: function (drag) {
+            root.fileDragActive = root.hasLocalFileUrls(drag)
+            drag.accepted = root.fileDragActive
+        }
+
+        onPositionChanged: function (drag) {
+            root.fileDragActive = root.hasLocalFileUrls(drag)
+            drag.accepted = root.fileDragActive
+        }
+
+        onExited: root.fileDragActive = false
+
+        onDropped: function (drop) {
+            root.fileDragActive = false
+            if (!drop.hasUrls) {
+                drop.accepted = false
+                return
+            }
+            const paths = []
+            let refused = 0
+            for (let i = 0; i < drop.urls.length; ++i) {
+                const path = root.localPathFromUrl(drop.urls[i])
+                if (path === "") {
+                    ++refused
+                    continue
+                }
+                paths.push(path)
+            }
+            drop.accepted = true
+            if (paths.length === 0) {
+                if (refused > 0)
+                    root.showActionReason(qsTr("Only local files can be dropped here."))
+                return
+            }
+            root.addLocalFiles(paths)
+        }
     }
 
     Connections {

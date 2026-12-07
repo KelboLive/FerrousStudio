@@ -258,6 +258,11 @@ Popup {
             onActivated: { menu.close(); menu.appearanceRequested() }
         }
 
+        MenuRow {
+            text: qsTr("Paste image as source")
+            onActivated: { menu.close(); ShellActions.pasteImage() }
+        }
+
         MenuRule { }
 
         MenuRow {
@@ -424,6 +429,13 @@ Popup {
         MenuRow {
             visible: menu.sessionOpen
             nested: true
+            text: qsTr("Report a problem…")
+            onActivated: { menu.close(); ShellActions.reportProblem() }
+        }
+
+        MenuRow {
+            visible: menu.sessionOpen
+            nested: true
             text: qsTr("Diagnostics overlay")
             hint: "Ctrl+Shift+D"
             checkable: true
@@ -459,6 +471,17 @@ Popup {
             nested: true
             text: qsTr("Import from OBS…")
             onActivated: { menu.close(); menu.host.obsImportRequested() }
+        }
+
+        MenuRow {
+            text: qsTr("Close to tray")
+            checkable: true
+            checked: trayBridge.closeToTray
+            enabledRow: trayBridge.available
+            onActivated: {
+                if (trayBridge.available)
+                    trayBridge.closeToTray = !trayBridge.closeToTray
+            }
         }
 
         MenuRule { }

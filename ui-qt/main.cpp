@@ -1,6 +1,7 @@
 #include "docklayoutcontroller.h"
 #include "a11yprobe.h"
 #include "autotunebridge.h"
+#include "clipboardbridge.h"
 #include "configbridge.h"
 #include "controlsbridge.h"
 #include "diagnosticsbridge.h"
@@ -21,6 +22,7 @@
 #include "studiobridge.h"
 #include "textscalebridge.h"
 #include "tiktokbridge.h"
+#include "traycontroller.h"
 #include "updatebridge.h"
 #include "verticalbridge.h"
 #include "verticalpreviewcontroller.h"
@@ -33,12 +35,14 @@
 #include <kddockwidgets/qtquick/Platform.h>
 #include <kddockwidgets/qtquick/ViewFactory.h>
 
+#include <QApplication>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFont>
 #include <QFontDatabase>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QLibraryInfo>
 #include <QPalette>
 #include <QQmlApplicationEngine>
@@ -245,7 +249,10 @@ int main(int argc, char *argv[])
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
 
-    QGuiApplication app(argc, argv);
+    // The tray menu is QMenu/QAction based, which requires QApplication's widget
+    // plumbing even though the shell itself draws everything in Qt Quick. The
+    // QML style, palette and RHI choices below are unchanged.
+    QApplication app(argc, argv);
     QGuiApplication::setApplicationName(QStringLiteral("Ferrous Studio Qt Shell"));
 #ifdef FERROUS_APP_VERSION
     QGuiApplication::setApplicationVersion(QStringLiteral(FERROUS_APP_VERSION));
@@ -254,6 +261,9 @@ int main(int argc, char *argv[])
 #endif
     QGuiApplication::setOrganizationName(QStringLiteral("Ferrous"));
     QGuiApplication::setOrganizationDomain(QStringLiteral("ferrous.studio"));
+    // The exe icon (.rc) and the tray share one artwork file, registered as a Qt
+    // resource below so QSystemTrayIcon and the taskbar use the same image.
+    QGuiApplication::setWindowIcon(QIcon(QStringLiteral(":/ferrous.ico")));
 
     // KDDockWidgets has to know which frontend (and therefore which view
     // factory) to instantiate before the QML engine loads the module.
@@ -415,6 +425,16 @@ int main(int argc, char *argv[])
     ControlsBridge controls(&bridge);
     MixerBridge mixer(&bridge);
     StatsBridge stats(&bridge);
+    // System tray + clipboard image helper. Both are declared before the QML
+    // engine so they outlive QML teardown. The tray menu calls the same
+    // ControlsBridge methods the Session panel and toolbar call; the clipboard
+    // helper only writes a PNG, Main.qml adds it through SourcesPanel.
+    const QString trayStore =
+        (restoreMode || benchMode)
+            ? QDir(verifyDir).filePath(QStringLiteral("tray-settings.ini"))
+            : QString();
+    TrayController tray(&controls, trayStore);
+    ClipboardBridge clipboard;
     HotkeysBridge hotkeys(&bridge, &controls);
     hotkeys.setVerifyMode(verifyMode);
     if (restoreMode || benchMode) {
@@ -935,6 +955,8 @@ int main(int argc, char *argv[])
 
     qml.rootContext()->setContextProperty(QStringLiteral("engineBridge"), &bridge);
     qml.rootContext()->setContextProperty(QStringLiteral("controlsBridge"), &controls);
+    qml.rootContext()->setContextProperty(QStringLiteral("trayBridge"), &tray);
+    qml.rootContext()->setContextProperty(QStringLiteral("clipboardBridge"), &clipboard);
     qml.rootContext()->setContextProperty(QStringLiteral("hotkeysBridge"), &hotkeys);
     qml.rootContext()->setContextProperty(QStringLiteral("mixerBridge"), &mixer);
     qml.rootContext()->setContextProperty(QStringLiteral("statsBridge"), &stats);
@@ -1024,6 +1046,9 @@ int main(int argc, char *argv[])
         // into existence now, so the attribute lands before the light caption
         // is ever shown.
         applyDarkCaption(reinterpret_cast<HWND>(window->winId()));
+        // The tray's Show/Hide action and tooltip need the real window. It is a
+        // QPointer on the controller, so QML teardown cannot leave it dangling.
+        tray.setWindow(window);
         // RegisterHotKey targets the main window; WM_HOTKEY is then delivered
         // to it and consumed by HotkeysBridge's native event filter.
         hotkeys.setWindow(window);

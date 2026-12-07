@@ -123,6 +123,12 @@ qt_add_executable(ferrous_qt
     vst3bridge.cpp
     updatebridge.h
     updatebridge.cpp
+    # System tray (QSystemTrayIcon + QAction menu) and the clipboard-image
+    # helper behind "Paste image as source".
+    traycontroller.h
+    traycontroller.cpp
+    clipboardbridge.h
+    clipboardbridge.cpp
     # Source projector: SourceProjectorController (QML_SINGLETON) + SourceProjectorItem.
     sourceprojectorwindow.h
     sourceprojectorwindow.cpp
@@ -131,6 +137,9 @@ qt_add_executable(ferrous_qt
 set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 set_source_files_properties(DockActions.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 set_source_files_properties(ErrorText.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+# Command bus for ViewMenu rows whose owner is Main.qml (report dialog / paste
+# image), since Toolbar.qml is outside this lane's ownership.
+set_source_files_properties(ShellActions.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
 # Windows exe icon. Without a .rc resource the executable carries the generic
 # Windows icon, which is what the taskbar, Alt-Tab, the installer and the
@@ -148,6 +157,7 @@ endif()
 set(FERROUS_QML_FILES
     Main.qml
     Theme.qml
+    ShellActions.qml
     GlassBackdrop.qml
     Toolbar.qml
     ScenesPanel.qml
@@ -187,6 +197,7 @@ set(FERROUS_QML_FILES
     ObsImportDialog.qml
     PreflightDialog.qml
     DiagnosticsDialog.qml
+    ReportProblemDialog.qml
     AboutDialog.qml
     FirstRunDialog.qml
     SettingsField.qml
@@ -272,6 +283,15 @@ endif()
 file(GLOB_RECURSE FERROUS_ICON_RESOURCES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
      "${CMAKE_CURRENT_SOURCE_DIR}/icons/*.svg")
 
+# The app/tray icon. The same .ico already drives the executable's .rc; a Qt
+# resource makes it loadable at runtime for QSystemTrayIcon and the window icon
+# without copying a second artwork file next to the exe.
+qt_add_resources(ferrous_qt "ferrous_app_icon"
+    PREFIX "/"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/../app/windows"
+    FILES "${CMAKE_CURRENT_SOURCE_DIR}/../app/windows/ferrous.ico"
+)
+
 qt_add_qml_module(ferrous_qt
     URI FerrousShell
     VERSION 1.0
@@ -337,6 +357,9 @@ target_link_libraries(ferrous_qt PRIVATE
     Qt6::QuickControls2
     Qt6::GuiPrivate
     Qt6::Network
+    # QSystemTrayIcon / QMenu / QAction for the tray; the shell's own UI is
+    # still entirely Qt Quick.
+    Qt6::Widgets
     KDAB::kddockwidgets
     WebView2Loader
     d3d11
