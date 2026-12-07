@@ -106,7 +106,7 @@ Everything is serial: `render_bench` → `pipeline-budget` → preview → (Full
 | Quick | `preview` | `ferrous_qt.exe --bench --show-panel preview --verify-dir <temp> --theme graphite --window-size 1440x725` × `-Runs`, `FERROUS_PERF_LOG=1` | Compositor presents/s vs the engine ring's publication rate, and whether the ring's frame counter advances. |
 | Full | `vertical_cost` | `tools\vertical-cost.ps1 -Scene animated -Seconds 20 -OutDir <OutDir>\logs\<stamp>\vertical-cost -Json <...>\vertical-cost.json` | 3D usage (and the engine's vertical-compose ms) for V visible / V closed / both closed — from `ferrous.vertical-cost v1`. Exit 2 (not measured) is INVALID, not FAIL. |
 | Full | `encode_budget` | `tools\gpu-encode-budget.ps1 -Rows nvenc,x264 -Seconds 40 -OutDir <...>\logs\<stamp>\encode-budget -WorkDir <...>\temp\<stamp>\encode-budget -Json <...>\gpu-encode-budget.json` | App-pid 3D/VideoEncode during a 1080p60 record, one row per encoder — from `ferrous.gpu-encode-budget v1`. Exit 1 = INVALID rows (gate), exit 2 = setup error. |
-| Full | `link_soak` | `tools\soak-link.ps1 -Minutes 2 -Codec jpeg85 -Keep -Output <OutDir>\link\<stamp> -Json <...>\report.json` | Hand-off p50/p95/max, send-queue depth, audio ratio/denominator, encode rates, memory slope, verdict — from `ferrous.soak-link v1`. |
+| Full | `link_soak` | `tools\soak-link.ps1 -Minutes 2 -Codec jpeg85 -Keep -Output <OutDir>\link\<stamp> -Json <...>\report.json` | Hand-off p50/p95/max, send-queue depth, audio ratio/denominator, encode rates, memory slope, verdict — from `ferrous.soak-link v1`. The document is first validated against the run (`run.minutes`/`run.seconds` and the audio denominator's own wall span); one re-read after 1.5 s, then the phase fails if it still describes another run. |
 | Soak | `soak_av` | `tools\soak-av.ps1 -Shell qt -Exe ui-qt\build\ferrous_qt.exe -Minutes 30 [-HidePanel <name>] -Output <OutDir>\soak\<stamp>.mkv` | Duration, frames vs expected, PTS gaps, A/V delta, host-quiet, `RESULT:`. |
 
 `gpu-probe.ps1` is deliberately **not** automated. It is an interactive, key-marked probe (press
@@ -204,6 +204,7 @@ are looked up by check name, so a renamed number can never borrow another check'
 | Schema field | Run-JSON field | Unit |
 |---|---|---|
 | `checks[].name/status/detail` | `link.checks[]` (and `link.<area>Status`) | — |
+| `run.minutes` / `run.seconds` | `link.runMinutes` / `link.runSeconds` | min / s |
 | `numbers.handoff.p50Ms/p95Ms/maxMs/samples` | `link.handoffP50/P95/Max/Samples` | ms / count |
 | `numbers.queue.p95KB/maxClientKB/limitKB/cuts` | `link.queueP95KB/queueMaxClientKB/queueLimitKB/queueCuts` | KB / count |
 | `numbers.queue.clients/videoMaxFrames/videoLimitFrames/budgetKB` | `link.queueClients/queueVideoMaxFrames/queueVideoLimitFrames/queueBudgetKB` | count / KB |
@@ -212,9 +213,37 @@ are looked up by check name, so a renamed number can never borrow another check'
 | `numbers.memory.startMB/endMB/maxMB/slopeMBPerMin/limitMBPerMin` | `link.memoryStartMB/EndMB/MaxMB/memorySlope/memoryLimitMBPerMin` | MB / MB/min |
 | `numbers.unexpectedDisconnects.unexpected/lastError` | `link.unexpectedDisconnects/unexpectedLastError` | count / text |
 | `verdict`, `exitCode` | `link.result`, `link.exitCode` | PASS / FAIL, 0–7 |
+| (harness check, not a tool field) | `link.matchesRun`, `link.runMismatch[]` | bool / text |
 
 The audio denominator is the receiver's summed *connected* span (the tool's C1 correction), so the
 forced-kill/reconnect gap does not count against it. `report.txt` stays as the human report.
+
+#### The document must describe the run
+
+A Full run printed `audio 3 x nominal over 1 s connected ... need >= 3` from a document whose saved
+copy said `0.9994 x over 117.6 s`. Two separate defects produced that, and both are fixed:
+
+1. **The console numbers were a format string.** `Format-Num $value 1` (and `3`) passed an integer
+   where the helper's second parameter is a .NET *custom format string*, and `"1"`/`"3"` are literal
+   text in one — so those fields printed the digit instead of a value. Every such call site (preview
+   ratio, vertical and encode percentages, canvas ms, the Link audio line, the soak durations and
+   shortfall) now passes `'0.0'` / `'0.000'`. A number printed as `1` or `3` was never a measurement.
+2. **Nothing tied the parsed document to the run.** Before any number from it is gated, the harness
+   now validates `report.json` against the phase:
+
+   - `run.minutes` must equal `-LinkMinutes` (and `run.seconds` the same length in seconds); a document
+     with neither field cannot be tied to a run and fails;
+   - `numbers.audio.wallSec` (the audio denominator's own wall span, when the tool measured audio)
+     must be at least `run length − max(15 s, 10 %)` and at most `2 × run length + 120 s`. The good
+     document above passes at 117.6 s of a 120 s run; a 1 s span does not.
+
+   A document that fails either check is re-read **once** after 1.5 s (the read can race the tool's
+   result write). If it still does not describe the run, the phase **fails** with the path, the
+   requested length and what the document says, and **none of its numbers are gated or printed as
+   this run's**: `link.matchesRun = false`, `link.runMismatch[]` carries the reasons, and the Markdown
+   report names the mismatch instead of the numbers. The null-stays-null rule is unchanged — a
+   missing number is still `null`, never `0`, and the thresholds (`p95 250 / max 500 ms`, the tool's
+   own `verdict`) are unchanged.
 
 ### `pipeline-budget.ps1` (text; the tool has no JSON)
 
@@ -304,6 +333,8 @@ What fails the gate:
   above the baseline by more than 2 pp; a row whose soak reported `RESULT=INVALID` (busy host)
   makes the phase INVALID; a tool setup error (exit 2) fails the phase as an error;
 - Link `verdict = FAIL`, or hand-off p95 > 250 ms / max > 500 ms;
+- a Link `report.json` that does not describe the requested `-LinkMinutes` run (recorded length or
+  audio wall span); it is re-read once, then the phase fails and nothing from it is gated;
 - A/V soak `RESULT: FAIL`; `RESULT: INVALID` makes the whole run INVALID (exit 3), not PASS.
 
 A phase listed in `-Pending` is exempt from all of the above *by explicit request*: it still runs
@@ -444,7 +475,7 @@ quoted argv array and an explicit environment.
 | `vertical` | vVisible / vClosed / vFloor 3D avg/max, samples, H-live, V-frames, engine compose ms; `verdict`, `invalid[]`, `json` (the `ferrous.vertical-cost` file). |
 | `encode` | one row per encoder: 3D avg/max, VideoEncode, validity, note, `engineSessions`, `soakResult`, `soakLog`, `engineLog`. |
 | `encodeBudget` | the `ferrous.gpu-encode-budget` verdict, exit code, `error`, work dir and JSON path. |
-| `link` | `ferrous.soak-link` verdict/exit code/checks, hand-off p50/p95/max/samples, queue p95/client/limit/cuts, audio ratio/connected/down/wall/sessions, rates, memory slope, `json` + report path. |
+| `link` | `ferrous.soak-link` verdict/exit code/checks, hand-off p50/p95/max/samples, queue p95/client/limit/cuts, audio ratio/connected/down/wall/sessions, rates, memory slope, `runMinutes`/`runSeconds`, `matchesRun`/`runMismatch[]`, `json` + report path. |
 | `soak` | result, container/measured duration, frames vs expected, shortfall %, PTS gaps and largest, A/V delta, host quiet, report path. |
 | `gate` | `status` (`PASS`/`FAIL`/`INVALID`), `failures[]`, `invalid[]`. |
 
@@ -461,8 +492,9 @@ with `gate.status = INVALID`, the sampled machine, and the error — never a fab
   GPU capture tool, not a console parser.
 - **Pixel/quality parity** (SSIM/VMAF). Needs captured frames and a reference; `--verify` and
   `tools/bench-all` only assert counters and cadence.
-- **The full `--verify` evidence run** (~7 min, one `ferrous_qt` at a time). That is the merge
-  gate's separate tier (`docs/QT-CI.md`); this tool does not run it.
+- **The full `--verify` evidence run** (one `ferrous_qt` at a time). That is the merge gate's
+  separate tier (`docs/QT-CI.md`); this tool does not run it. Its loudness cases (452–455, below) are
+  part of that tier, not of any phase here.
 - **CPU compositor rows** (`render_bench … cpu …`), projector rows (`pipeline-budget -Projectors`),
   and startup/launch budgets (`STARTUP-UI-BUDGET.md`). Run those directly.
 - **Two-PC Link behaviour.** The soak is loopback: one clock, no NIC. `AUDIT-LINK` §5 keeps the
@@ -520,3 +552,36 @@ with `gate.status = INVALID`, the sampled machine, and the error — never a fab
    hand, and the suite does not sample it.
 10. **Reduced motion is read from the OS once at startup** (`SystemParametersInfoW`), with no argv
     or profile override, so a headless run cannot force it. The suite records the observed value.
+11. **The console formatters took a digit as a format string.** `Format-Num`'s second parameter is a
+    .NET custom format string, but many call sites passed `1` or `3`; those are *literal text* in a
+    format string, so the line printed the digit instead of the value (this is what made a healthy
+    2-minute Link soak print `3 x nominal over 1 s`). Fixed at every call site (`'0.0'`, `'0.000'`).
+
+---
+
+## Verify-harness loudness cases (the tier this tool does not run)
+
+The loudness lane's bridge (`MixerBridge`) is covered by the Qt evidence run, not by a bench phase.
+`ui-qt/VerifyHarness.qml` cases 452–455 sit after the documented stream-health/toast cases
+(448–451, unchanged) and before `finishVerify("end")`, which now lives in 455:
+
+| Case | What it asserts (every stop has a named `[verify] assert:` line) |
+|---|---|
+| 452 | logs `mixerBridge.loudnessReport()` before and after `setLoudnessTargetPreset(0)`; preset 0 target `-14`, preset 0 selected, label `Streaming -14`; the state rule and the clip rule below |
+| 453 | report at `-14` and at `-23` from the same tick; preset 1 target `-23` / label `Broadcast -23`; `delta(-23) − delta(-14) = 9 LU` when a reading exists (not asserted without one) |
+| 454 | `setLoudnessTargetPreset(2)` keeps the number and takes the label (`Custom -23`) |
+| 455 | from Broadcast, `setLoudnessTarget(-18)` selects preset 2 / `Custom -18`; then restores preset 0 (`Streaming -14`) and ends the run |
+
+Both shared rules read the bridge's own report and never invent a reading:
+
+- **state** — measured only while `available && master.integratedValid && !master.stale`; then
+  `|deltaLu| <= 1` is `onTarget`, below is `quiet`, above is `loud`. With no reading the state must be
+  `unknown` with a delta of 0, so the fixture having no audio is a pass and a stale/absent reading
+  can never read "On target".
+- **`peaksClipping`** — exactly `available && master.truePeakValid && !master.stale &&
+  master.truePeak > -1` dBTP (the limiter's -0.8 dB ceiling alone does not raise it).
+
+The run is deterministic: the verify path already hands `MixerBridge` an isolated
+`mixer-settings.ini` (`main.cpp`), and 455 restores preset 0 anyway. Expected suite length grows by
+four stops (452–455); the a11y focus-chain count is read from the run's own
+`[verify] a11y focus chain:` line rather than assumed, because this lane adds no focusable QML.

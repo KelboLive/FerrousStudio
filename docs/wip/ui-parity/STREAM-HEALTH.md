@@ -107,7 +107,7 @@ moved to **450/451**; case numbers 0-447 are untouched.
 | 448 | `ctx.statusBar.healthRow` exists; `healthItems()` returns exactly four items with ids `loudness,dropped,network,encoder`; every item has a non-empty name **and** description; the row is one Tab stop with an Accessible summary; `droppedText` equals `Math.round(<active output>.framesSkipped) + " dropped"` (0 while idle); `encoderText` is `no output` when no output runs and not `no output` when one does (and follows `encoderName(activeEncoderId)` for a known id); `networkText` is `idle` when not streaming, else `reconnecting`/`<n> kbps`; `loudnessVerdict` equals `mixerBridge.loudnessVerdictText` (or `"—"` while `loudnessAvailable` is false, so the case passes on a bridge without the lane); the visible loudness text does not repeat the `Loudness:` prefix; the tone is one of `onTarget/quiet/loud/clip/unknown`; an absent verdict cannot carry a state colour | `stream-health.png`, `[verify] stream health: …` log line |
 | 449 | closes the Stats dock, focuses the row through the real focus path, calls `activate()` | `[verify] stream health activation: focus: …` |
 | 450 | the activation **opened the Stats dock** (`ctx.statsDw.isOpen`), then closes it again so the toast evidence is unchanged; also shows the three toast fixtures (moved from the old 448) | `[verify]` assert line |
-| 451 | the toast row still renders three chips, captures it, dismisses, `finishVerify("end")` | `toast-chips.png` |
+| 451 | the toast row still renders three chips, captures it, dismisses | `toast-chips.png` |
 
 The a11y cases are unchanged: the focus-chain/unnamed-stop audit (331) and the tab walk (332) now
 include the health row as one more named stop (the row is visible under `--verify` because the status

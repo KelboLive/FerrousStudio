@@ -43,7 +43,10 @@
 #                        INVALID rows (gate); exit 2 = setup error.
 #   Full   adds link_soak      tools/soak-link.ps1 -Minutes 2 -Codec jpeg85 -Keep -Json ...
 #                        Reads ferrous.soak-link v1 (checks[], numbers.handoff/queue/audio,
-#                        verdict); report.txt stays as the human evidence.
+#                        verdict) and first validates it against the run it was asked for
+#                        (run.{minutes,seconds}, the audio denominator's wall span); a document
+#                        that describes another/shorter run is re-read once, then fails the phase.
+#                        report.txt stays as the human evidence.
 #
 #   Soak   adds soak_av     tools/soak-av.ps1 -Shell qt -Exe ui-qt\build\ferrous_qt.exe
 #                        -Minutes 30 (+ -HidePanel when this run was asked for one). Parses
@@ -960,6 +963,10 @@ function ConvertFrom-LinkJson {
         result                = Get-JsonValue $doc 'verdict'
         exitCode              = Get-JsonNumberOrNull $doc 'exitCode'
         checks                = @((Get-JsonValue $doc 'checks') | Where-Object { $null -ne $_ })
+        # run.{minutes,seconds}: the length the tool was asked to soak. The phase validates the
+        # document against it before gating anything from it (Test-LinkReportMatchesRun).
+        runMinutes            = Get-JsonNumberOrNull $doc 'run.minutes'
+        runSeconds            = Get-JsonNumberOrNull $doc 'run.seconds'
         connectSec            = Get-JsonNumberOrNull $doc 'numbers.connectSec'
         handoffStatus         = Get-LinkCheckStatus $doc 'picture hand-off latency'
         handoffP50            = Get-JsonNumberOrNull $handoff 'p50Ms'
@@ -1000,7 +1007,74 @@ function ConvertFrom-LinkJson {
         unexpectedDisconnects = Get-JsonNumberOrNull $disconnects 'unexpected'
         unexpectedLastError   = Get-JsonValue $disconnects 'lastError'
         avProxyP95Ms          = Get-JsonNumberOrNull $doc 'numbers.avProxyP95Ms'
+        # Filled in by Test-LinkReportMatchesRun after the read: whether the document describes the
+        # run this phase asked for, and why not when it does not. A parsed document starts as
+        # unvalidated so a path that never reaches the check cannot look like a pass.
+        matchesRun            = $false
+        runMismatch           = @()
     }
+}
+
+# ---------------------------------------------------------------------------
+# Is report.json the report of the run this phase just finished?
+#
+# A Full run printed "audio 3 x nominal over 1 s connected ... need >= 3" while the document on
+# disk said 0.9994 x over 117.6 s (see docs/BENCH-AUTOMATION.md, "the document must describe the
+# run"). Two things made that possible and both are fixed here:
+#
+#   * the printed numbers used an integer as a custom .NET format string, and "1"/"3" are literal
+#     text in a format string, so every one of those fields printed the digit instead of a value
+#     (the same call pattern existed on the preview/vertical/encode/soak lines; all are fixed);
+#   * nothing checked that the parsed document belonged to this run at all, so a partial or other
+#     document could gate the phase's numbers.
+#
+# The tool records the length it was asked for (`run.minutes` / `run.seconds`) and the audio
+# denominator's own wall span (`numbers.audio.wallSec`). A document whose recorded length is not
+# -LinkMinutes, or whose audio spans a fraction of it, belongs to a different measurement and is
+# never gated: the phase re-reads the file once (the read can race the tool's result write) and
+# then fails with the values it saw. Missing fields are a mismatch, never a pass; unmeasured
+# numbers stay null (null is never coerced to 0).
+#
+# Returns the reasons it does not describe the run (empty array = it does).
+# ---------------------------------------------------------------------------
+function Test-LinkReportMatchesRun($Data, [double]$Minutes) {
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Data) {
+        $reasons.Add('no result document was read')
+        return $reasons.ToArray()
+    }
+    $wantSeconds = [Math]::Round($Minutes * 60.0, 1)
+    if ($null -eq $Data.runMinutes -and $null -eq $Data.runSeconds) {
+        $reasons.Add('the document records no run length (run.minutes/run.seconds), so it cannot be tied to this run')
+    } else {
+        if ($null -ne $Data.runMinutes -and [Math]::Abs([double]$Data.runMinutes - $Minutes) -gt 0.001) {
+            $reasons.Add(("it is a {0} min run, not the {1} min run requested" -f
+                (Format-Num $Data.runMinutes '0.###'), (Format-Num $Minutes '0.###')))
+        }
+        if ($null -ne $Data.runSeconds -and [Math]::Abs([double]$Data.runSeconds - $wantSeconds) -gt 0.5) {
+            $reasons.Add(("it soaked {0} s, not the {1} s requested" -f
+                (Format-Num $Data.runSeconds '0.0'), (Format-Num $wantSeconds '0.0')))
+        }
+    }
+    # The audio denominator spans the soak's wall clock (first session start to the last receiver
+    # state). 117.6 s of a 120 s run is fine; 1 s is a partial/other document. Allow 10 % or 15 s,
+    # whichever is larger, for a run that ends a little early; anything past a doubled length plus
+    # two minutes is not this run either.
+    if ($null -ne $Data.audioWallSec) {
+        $wall = [double]$Data.audioWallSec
+        $minWall = [Math]::Max(1.0, $wantSeconds - [Math]::Max(15.0, $wantSeconds * 0.1))
+        $maxWall = ($wantSeconds * 2.0) + 120.0
+        if ($wall -lt $minWall) {
+            $reasons.Add(("its audio denominator spans {0} s, less than the {1} s a {2} min run needs" -f
+                (Format-Num $wall '0.0'), (Format-Num $minWall '0.0'),
+                (Format-Num $Minutes '0.###')))
+        } elseif ($wall -gt $maxWall) {
+            $reasons.Add(("its audio denominator spans {0} s, longer than the {1} s a {2} min run can" -f
+                (Format-Num $wall '0.0'), (Format-Num $maxWall '0.0'),
+                (Format-Num $Minutes '0.###')))
+        }
+    }
+    return $reasons.ToArray()
 }
 
 # ===========================================================================
@@ -1353,9 +1427,10 @@ function Invoke-DryRun {
     Write-Host '                rows[].{row,valid,d3dAvgPct,d3dMaxPct,videoEncodePct,engineSessions,'
     Write-Host '                soakResult}; verdict (exit 1 = INVALID rows, exit 2 = setup error)'
     Write-Host '  link          ferrous.soak-link v1'
+    Write-Host '                run.{minutes,seconds} (must match -LinkMinutes before anything is gated);'
     Write-Host '                checks[].{name,status}; numbers.handoff.{p50Ms,p95Ms,maxMs,samples};'
     Write-Host '                numbers.queue.{p95KB,maxClientKB,limitKB,cuts}; numbers.audio.{ratio,'
-    Write-Host '                connectedSec,requiredRatio}; staticRate/animatedRate; memory; verdict'
+    Write-Host '                connectedSec,downSec,wallSec,requiredRatio}; staticRate/animatedRate; memory; verdict'
     Write-Host '  preview       \[qml\] compositor fps (\d+)  (1 Hz)'
     Write-Host '                \[shared-preview-stats\] path=(.+?) fps=([0-9.]+) frames=(\d+) ... gen=(\d+)  (4 Hz)'
     Write-Host '  pipeline      PASS: no regressions / REGRESSIONS (n) / exit code (the gate is the tool''s own)'
@@ -1859,7 +1934,7 @@ try {
                 $parsed | Add-Member -NotePropertyName Ratio -NotePropertyValue $ratio
                 $limit = $script:T.PreviewRatioMax * $parsed.RingFpsMean
                 Write-Host ("    compositor {0} fps / ring {1} fps = {2} (limit {3} fps = {4} x ring)" -f
-                    (Format-Num $parsed.CompositorMean), (Format-Num $parsed.RingFpsMean), (Format-Num $ratio 3), (Format-Num $limit), $script:T.PreviewRatioMax)
+                    (Format-Num $parsed.CompositorMean), (Format-Num $parsed.RingFpsMean), (Format-Num $ratio '0.000'), (Format-Num $limit), $script:T.PreviewRatioMax)
                 if ($parsed.CompositorMean -gt ($limit + 1e-9)) {
                     Add-Failure ("preview run {0}: compositor {1} fps is above {2} x ring {3} fps (limit {4} fps)" -f
                         $run, (Format-Num $parsed.CompositorMean), $script:T.PreviewRatioMax,
@@ -1982,9 +2057,9 @@ try {
             } else {
                 $delta = $verticalData.vVisible.d3dAvg - $verticalData.vClosed.d3dAvg
                 Write-Host ("    V visible {0}% / V closed {1}% / floor {2}% 3D; V-visible delta {3:+0.0;-0.0;0.0} pp; engine vertical canvas {4} ms" -f
-                    (Format-Num $verticalData.vVisible.d3dAvg 1), (Format-Num $verticalData.vClosed.d3dAvg 1),
-                    (Format-Num $verticalData.vFloor.d3dAvg 1), $delta,
-                    (Format-Num $verticalData.vVisible.canvasMs 3))
+                    (Format-Num $verticalData.vVisible.d3dAvg '0.0'), (Format-Num $verticalData.vClosed.d3dAvg '0.0'),
+                    (Format-Num $verticalData.vFloor.d3dAvg '0.0'), $delta,
+                    (Format-Num $verticalData.vVisible.canvasMs '0.000'))
                 if ($baselineComparable -and $baselineDoc -and $baselineDoc.PSObject.Properties['vertical']) {
                     foreach ($slot in @('vVisible', 'vClosed', 'vFloor')) {
                         if (-not $baselineDoc.vertical.PSObject.Properties[$slot]) { continue }
@@ -1992,16 +2067,16 @@ try {
                         $limit = [double]$baseState.d3dAvg + $script:T.Vertical3dRisePp
                         if ($verticalData[$slot].d3dAvg -gt ($limit + 1e-9)) {
                             Add-Failure ("vertical-cost {0}: 3D {1}% avg is above the baseline {2}% + {3} pp (limit {4}%)" -f
-                                $slot, (Format-Num $verticalData[$slot].d3dAvg 1), (Format-Num $baseState.d3dAvg 1),
-                                $script:T.Vertical3dRisePp, (Format-Num $limit 1))
+                                $slot, (Format-Num $verticalData[$slot].d3dAvg '0.0'), (Format-Num $baseState.d3dAvg '0.0'),
+                                $script:T.Vertical3dRisePp, (Format-Num $limit '0.0'))
                             $verticalStatus = 'FAIL'
                         }
                         if ($null -ne $baseState.canvasMs -and $null -ne $verticalData[$slot].canvasMs) {
                             $msLimit = [double]$baseState.canvasMs * (1.0 + ($script:T.VerticalMsRisePct / 100.0))
                             if ($verticalData[$slot].canvasMs -gt ($msLimit + 1e-9)) {
                                 Add-Failure ("vertical-cost {0}: vertical canvas {1} ms is above the baseline {2} ms + {3}% (limit {4} ms)" -f
-                                    $slot, (Format-Num $verticalData[$slot].canvasMs 3), (Format-Num $baseState.canvasMs 3),
-                                    $script:T.VerticalMsRisePct, (Format-Num $msLimit 3))
+                                    $slot, (Format-Num $verticalData[$slot].canvasMs '0.000'), (Format-Num $baseState.canvasMs '0.000'),
+                                    $script:T.VerticalMsRisePct, (Format-Num $msLimit '0.000'))
                                 $verticalStatus = 'FAIL'
                             }
                         }
@@ -2067,7 +2142,7 @@ try {
         foreach ($row in $encodeRows) {
             $sessionsText = if ($null -ne $row.engineSessions) { [string][int]$row.engineSessions } else { 'n/a' }
             Write-Host ("    {0}: 3D {1}% avg / {2}% max, VideoEncode {3}%, sessions {4}{5}" -f
-                $row.row, (Format-Num $row.d3dAvg 1), (Format-Num $row.d3dMax 1), (Format-Num $row.vencAvg 1),
+                $row.row, (Format-Num $row.d3dAvg '0.0'), (Format-Num $row.d3dMax '0.0'), (Format-Num $row.vencAvg '0.0'),
                 $sessionsText,
                 $(if ($row.valid) { '' } else { ' (INVALID: ' + $row.note + ')' }))
             if (-not $row.valid) {
@@ -2090,8 +2165,8 @@ try {
                 $limit = [double]$baseRow.d3dAvg + $script:T.Encode3dRisePp
                 if ($row.d3dAvg -gt ($limit + 1e-9)) {
                     Add-Failure ("encode row {0}: 3D {1}% avg is above the baseline {2}% + {3} pp (limit {4}%)" -f
-                        $row.row, (Format-Num $row.d3dAvg 1), (Format-Num $baseRow.d3dAvg 1),
-                        $script:T.Encode3dRisePp, (Format-Num $limit 1))
+                        $row.row, (Format-Num $row.d3dAvg '0.0'), (Format-Num $baseRow.d3dAvg '0.0'),
+                        $script:T.Encode3dRisePp, (Format-Num $limit '0.0'))
                     $encodeStatus = 'FAIL'
                 }
             }
@@ -2128,12 +2203,36 @@ try {
         } else {
             try {
                 $linkData = ConvertFrom-LinkJson -Path $linkJson -ReportPath $reportPath
+                $linkMismatch = @(Test-LinkReportMatchesRun -Data $linkData -Minutes $LinkMinutes)
+                if ($linkMismatch.Count -gt 0) {
+                    # The document does not describe this run (a partial read, or a result written
+                    # by something other than the soak this phase just ran). Read it once more
+                    # before failing: the tool writes report.json at its result step and the read
+                    # can land against a file that is still being replaced.
+                    Write-Host ("    note: {0} does not describe this run yet ({1}); re-reading it once" -f
+                        $linkJson, ($linkMismatch -join '; ')) -ForegroundColor Yellow
+                    Start-Sleep -Milliseconds 1500
+                    $linkData = ConvertFrom-LinkJson -Path $linkJson -ReportPath $reportPath
+                    $linkMismatch = @(Test-LinkReportMatchesRun -Data $linkData -Minutes $LinkMinutes)
+                    if ($linkMismatch.Count -gt 0) {
+                        # Fail with what it actually says; the phase is not gated on numbers that
+                        # belong to another measurement. The document is still recorded as data so
+                        # the evidence shows what was read.
+                        $linkStatus = 'FAIL'
+                        Add-Failure ("soak-link report.json at {0} does not describe the {1} min run it was asked for ({2}); nothing from it is gated (see {3})" -f
+                            $linkJson, $LinkMinutes, ($linkMismatch -join '; '), $log)
+                    }
+                }
+                if ($null -ne $linkData) {
+                    $linkData.matchesRun = ($linkMismatch.Count -eq 0)
+                    $linkData.runMismatch = @($linkMismatch)
+                }
             } catch {
                 $linkStatus = 'FAIL'
                 Add-Failure ("soak-link: {0} (see {1})" -f $_.Exception.Message, $log)
             }
         }
-        if ($null -ne $linkData) {
+        if ($null -ne $linkData -and $linkData.matchesRun) {
             $linkFailuresBefore = $script:Failures.Count
             if ($linkData.result -ne 'PASS') {
                 $resultText = if ($linkData.result) { $linkData.result } else { 'missing verdict' }
@@ -2167,13 +2266,16 @@ try {
             }
             if ($null -ne $linkData.audioRatio) {
                 Write-Host ("    audio {0} x nominal over {1} s connected (denominator; {2} s down excluded of {3} s wall; need >= {4})" -f
-                    (Format-Num $linkData.audioRatio 3), (Format-Num $linkData.audioConnectedSec 1),
-                    (Format-Num $linkData.audioDownSec 1), (Format-Num $linkData.audioWallSec 1), (Format-Num $linkData.audioRequired 3))
+                    (Format-Num $linkData.audioRatio '0.000'), (Format-Num $linkData.audioConnectedSec '0.0'),
+                    (Format-Num $linkData.audioDownSec '0.0'), (Format-Num $linkData.audioWallSec '0.0'), (Format-Num $linkData.audioRequired '0.000'))
             }
             if ($script:Failures.Count -gt $linkFailuresBefore) { $linkStatus = 'FAIL' }
         }
         Add-Phase 'link_soak' $linkStatus $phaseSw.Elapsed.TotalSeconds $reportPath $linkData `
-            ("{0} min, jpeg85; report in {1}" -f $LinkMinutes, $linkDir)
+            ("{0} min, jpeg85; report in {1}{2}" -f $LinkMinutes, $linkDir,
+                $(if ($null -ne $linkData -and -not $linkData.matchesRun) {
+                    '; report.json did not describe this run: ' + (@($linkData.runMismatch) -join '; ')
+                } else { '' }))
 
         # ===================================================================
         # Phase 7 (Soak only): A/V recording soak
@@ -2209,10 +2311,10 @@ try {
             } else {
                 $soakData = ConvertFrom-SoakReport -Text (Get-Content -LiteralPath $soakReport -Raw) -ReportPath $soakReport
                 Write-Host ("    duration {0} s of {1} s wall; frames {2} of {3}; shortfall {4}%; PTS gaps {5}; A/V delta {6} s; host quiet {7}" -f
-                    (Format-Num $soakData.containerSec 3), (Format-Num $soakData.measuredSec 1),
-                    $soakData.videoFrames, $soakData.expectedFrames, (Format-Num $soakData.shortfallPct 3),
+                    (Format-Num $soakData.containerSec '0.000'), (Format-Num $soakData.measuredSec '0.0'),
+                    $soakData.videoFrames, $soakData.expectedFrames, (Format-Num $soakData.shortfallPct '0.000'),
                     $(if ($null -ne $soakData.ptsGaps) { $soakData.ptsGaps } else { 'n/a' }),
-                    (Format-Num $soakData.avDeltaSec 3), $soakData.hostQuiet)
+                    (Format-Num $soakData.avDeltaSec '0.000'), $soakData.hostQuiet)
                 switch ($soakData.result) {
                     'PASS' { }
                     'INVALID' {
@@ -2437,11 +2539,11 @@ try {
         foreach ($r in $previewSummary.runs) {
             $i++
             $previewRows += , @($i, (Format-Num $r.compositorFps), (Format-Num $r.ringFps),
-                (Format-Num $r.ratio 3), $r.framesFirst, $r.framesLast, $r.frozenPairs, $r.path)
+                (Format-Num $r.ratio '0.000'), $r.framesFirst, $r.framesLast, $r.frozenPairs, $r.path)
         }
         Add-MdTable -Lines $md -Headers @('run', 'compositor fps', 'ring fps', 'ratio', 'frames first', 'frames last', 'frozen pairs', 'path') -Rows $previewRows
         $md.Add(("- **median ratio:** {0} (limit {1} x ring); **frames must advance through the run**" -f
-            (Format-Num $previewSummary.ratio 3), $script:T.PreviewRatioMax))
+            (Format-Num $previewSummary.ratio '0.000'), $script:T.PreviewRatioMax))
     } else {
         $md.Add('_no preview run produced samples_')
     }
@@ -2454,7 +2556,7 @@ try {
         foreach ($slot in @('vVisible', 'vClosed', 'vFloor')) {
             if (-not $verticalData.Contains($slot)) { continue }
             $s = $verticalData[$slot]
-            $verticalRows += , @($s.label, (Format-Num $s.d3dAvg 1), (Format-Num $s.d3dMax 1), $s.samples, (Format-Num $s.canvasMs 3), $s.hLive, $s.vFrames)
+            $verticalRows += , @($s.label, (Format-Num $s.d3dAvg '0.0'), (Format-Num $s.d3dMax '0.0'), $s.samples, (Format-Num $s.canvasMs '0.000'), $s.hLive, $s.vFrames)
         }
         Add-MdTable -Lines $md -Headers @('state', '3D avg %', '3D max %', 'samples', 'vertical canvas ms', 'H live', 'V frames') -Rows $verticalRows
         if ($verticalData['json']) { $md.Add(('- schema: `{0}` (`{1}`)' -f 'ferrous.vertical-cost v1', $verticalData['json'])) }
@@ -2465,7 +2567,7 @@ try {
         $md.Add('')
         $encodeTable = @()
         foreach ($row in $encodeRows) {
-            $encodeTable += , @($row.row, $(if ($row.valid) { 'ok' } else { 'INVALID' }), (Format-Num $row.d3dAvg 1), (Format-Num $row.d3dMax 1), (Format-Num $row.vencAvg 1), $row.note)
+            $encodeTable += , @($row.row, $(if ($row.valid) { 'ok' } else { 'INVALID' }), (Format-Num $row.d3dAvg '0.0'), (Format-Num $row.d3dMax '0.0'), (Format-Num $row.vencAvg '0.0'), $row.note)
         }
         Add-MdTable -Lines $md -Headers @('row', 'valid', '3D avg %', '3D max %', 'VideoEncode %', 'note') -Rows $encodeTable
         if ($null -ne $encodeResult -and $encodeResult.json) {
@@ -2476,26 +2578,36 @@ try {
     if ($linkData) {
         $md.Add('## Link loopback soak')
         $md.Add('')
-        $md.Add(("- RESULT={0}; hand-off p50/p95/max {1}/{2}/{3} ms over {4} picture(s) (limits p95 {5}, max {6})" -f
-            $linkData.result,
-            (Format-Num $linkData.handoffP50 0), (Format-Num $linkData.handoffP95 0), (Format-Num $linkData.handoffMax 0),
-            (Format-Num $linkData.handoffSamples 0), $script:T.LinkP95Ms, $script:T.LinkMaxMs))
-        $md.Add(("- send queue p95 {0} KB over {1} client(s), max/client {2} KB (limit {3} KB), {4} cut(s)" -f
-            $linkData.queueP95KB, (Format-Num $linkData.queueClients 0), $linkData.queueMaxClientKB, $linkData.queueLimitKB, (Format-Num $linkData.queueCuts 0)))
-        $md.Add(("- audio {0} x nominal over {1} s connected (denominator; need >= {2})" -f
-            (Format-Num $linkData.audioRatio 3), (Format-Num $linkData.audioConnectedSec 1), (Format-Num $linkData.audioRequired 3)))
-        $md.Add(('- report: `{0}`' -f $linkData.report))
-        $md.Add(('- schema: `{0}` (`{1}`)' -f 'ferrous.soak-link v1', $linkData.json))
-        $md.Add('')
+        if (-not $linkData.matchesRun) {
+            # Numbers from a document that does not describe this run are not this run's numbers:
+            # the phase failed above and the evidence is the mismatch plus the document path.
+            $md.Add(("- **report.json did not describe this run:** {0}" -f
+                (@($linkData.runMismatch) -join '; ')))
+            $md.Add(('- report: `{0}`' -f $linkData.report))
+            $md.Add(('- schema: `{0}` (`{1}`)' -f 'ferrous.soak-link v1', $linkData.json))
+            $md.Add('')
+        } else {
+            $md.Add(("- RESULT={0}; hand-off p50/p95/max {1}/{2}/{3} ms over {4} picture(s) (limits p95 {5}, max {6})" -f
+                $linkData.result,
+                (Format-Num $linkData.handoffP50 0), (Format-Num $linkData.handoffP95 0), (Format-Num $linkData.handoffMax 0),
+                (Format-Num $linkData.handoffSamples 0), $script:T.LinkP95Ms, $script:T.LinkMaxMs))
+            $md.Add(("- send queue p95 {0} KB over {1} client(s), max/client {2} KB (limit {3} KB), {4} cut(s)" -f
+                $linkData.queueP95KB, (Format-Num $linkData.queueClients 0), $linkData.queueMaxClientKB, $linkData.queueLimitKB, (Format-Num $linkData.queueCuts 0)))
+            $md.Add(("- audio {0} x nominal over {1} s connected (denominator; need >= {2})" -f
+                (Format-Num $linkData.audioRatio '0.000'), (Format-Num $linkData.audioConnectedSec '0.0'), (Format-Num $linkData.audioRequired '0.000')))
+            $md.Add(('- report: `{0}`' -f $linkData.report))
+            $md.Add(('- schema: `{0}` (`{1}`)' -f 'ferrous.soak-link v1', $linkData.json))
+            $md.Add('')
+        }
     }
     if ($soakData) {
         $md.Add('## A/V recording soak')
         $md.Add('')
         $md.Add(("- RESULT={0}; duration {1} s of {2} s wall; frames {3} of {4} ({5} % short); PTS gaps {6}; A/V delta {7} s; host quiet {8}" -f
-            $soakData.result, (Format-Num $soakData.containerSec 3), (Format-Num $soakData.measuredSec 1),
-            $soakData.videoFrames, $soakData.expectedFrames, (Format-Num $soakData.shortfallPct 3),
+            $soakData.result, (Format-Num $soakData.containerSec '0.000'), (Format-Num $soakData.measuredSec '0.0'),
+            $soakData.videoFrames, $soakData.expectedFrames, (Format-Num $soakData.shortfallPct '0.000'),
             $(if ($null -ne $soakData.ptsGaps) { $soakData.ptsGaps } else { 'n/a' }),
-            (Format-Num $soakData.avDeltaSec 3), $soakData.hostQuiet))
+            (Format-Num $soakData.avDeltaSec '0.000'), $soakData.hostQuiet))
         $md.Add(('- report: `{0}`' -f $soakData.report))
         $md.Add('')
     }

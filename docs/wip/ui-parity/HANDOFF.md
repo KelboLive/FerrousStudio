@@ -672,3 +672,48 @@ the payload audit and the staged launch from a temporary clean profile:
 
 The old `target\qt-package\FerrousStudio-Qt-1.1.6-Setup.exe` predates this build; the installer was
 not rebuilt (Inno Setup is not installed). Tester guide: `docs/DOGFOODING.md`.
+
+### 2026-12-07 - release polish: loudness verify cases, Link report validation
+
+Files: `ui-qt/VerifyHarness.qml`, `tools/bench-all.ps1`, `docs/BENCH-AUTOMATION.md`, this note. No
+build or run in this lane (parser checks only: `qmllint` exits 0 on the harness with only that file's
+pre-existing unqualified-access/import warnings, PowerShell AST parse clean on `bench-all`); the next
+full `--verify` and the next `Full` bench run are the first real executions of both changes.
+
+**Verify harness: cases 452-455 (loudness), appended after the documented stream-health/toast cases.**
+448-451 are unchanged except that 451 no longer calls `finishVerify("end")` — 455 does. Appended
+instead of inserted so the documented case numbers in `docs/wip/ui-parity/STREAM-HEALTH.md` stay
+valid (that file still says 451 ends the run; its owner should move that one sentence to 455).
+
+- 452: logs `mixerBridge.loudnessReport()` before/after `setLoudnessTargetPreset(0)`; asserts target
+  `-14`, preset 0, label `Streaming -14`.
+- 453: same-tick reports at `-14`/`-23`; asserts preset 1 / target `-23` / label `Broadcast -23`, and
+  that the broadcast delta sits exactly 9 LU below streaming **when a reading exists** (skipped, not
+  failed, when the fixture has no audio).
+- 454: `setLoudnessTargetPreset(2)` keeps the number and takes `Custom -23`.
+- 455: from Broadcast, `setLoudnessTarget(-18)` selects preset 2 / `Custom -18`; restores preset 0 and
+  ends the run.
+
+Every stop has named asserts. The state assert is derived from the bridge's own report: measured only
+while `available && integratedValid && !stale`, then `|deltaLu| <= 1` is `onTarget`, below `quiet`,
+above `loud`; with no reading it must be `unknown` with a delta of 0. `peaksClipping` must equal
+exactly `available && truePeakValid && !stale && truePeak > -1` dBTP. Target writes go to the isolated
+`mixer-settings.ini` the verify path already gives `MixerBridge`, and 455 restores preset 0 anyway.
+Expected suite delta: four more stops (452-455). Do not assume an a11y focus-chain total from this
+lane: it adds no focusable QML, and the number is read from the run's `[verify] a11y focus chain:`
+line.
+
+**bench-all Link: the `audio 3 x nominal over 1 s` line had two causes; both are fixed.**
+
+1. `Format-Num $v 1` / `3` passed an integer as the .NET *custom format string* — `"1"`/`"3"` are
+   literal text there, so the audio ratio, connected/down/wall seconds and required ratio all printed
+   digits (the same pattern was on the preview, vertical, encode and soak lines). All call sites now
+   pass `'0.0'` / `'0.000'`.
+2. Nothing tied the parsed document to the run. `link_soak` now validates `report.json` first:
+   `run.minutes`/`run.seconds` must match `-LinkMinutes`, and `numbers.audio.wallSec` must be at least
+   `length - max(15 s, 10 %)` (117.6 s of 120 s passes; 1 s does not) and at most
+   `2 x length + 120 s`. A mismatch is re-read once after 1.5 s; if it still does not match, the phase
+   **fails** with the path, the requested length and what the document says, and nothing from it is
+   gated or printed as this run's (`link.matchesRun = false`, `link.runMismatch[]`). Null stays null,
+   thresholds (p95 250 / max 500 ms, the tool's verdict) unchanged. `docs/BENCH-AUTOMATION.md` has the
+   rule, the new `run.*` fields and the loudness cases.

@@ -25,6 +25,11 @@ Item {
     property var root: null
     property QtObject ctx: null
 
+    // Loudness cases (452-455): the reports read on either side of a preset write. Kept on the
+    // harness (Main.qml is another lane's file) so a case can compare both deltas from one tick.
+    property var verifyLoudStreaming: null
+    property var verifyLoudBroadcast: null
+
     function finishVerify(kind) {
         const seconds = root.verifyStartedAt > 0
                 ? (Date.now() - root.verifyStartedAt) / 1000 : 0
@@ -94,6 +99,76 @@ Item {
             console.warn("[verify] assert FAILED:", label)
         }
         return ok
+    }
+
+    // ---- Loudness (docs/wip/ui-parity/AUDIO-MASTER-LIMITER.md §5) -------------------------------
+    // MixerBridge owns the loudness judgement, so these read its report and never compute a
+    // reading of their own: every expectation is derived from the numbers the bridge reported.
+    // A verify run's target store is the isolated `mixer-settings.ini` main.cpp hands the bridge,
+    // so these writes cannot reach the operator's settings; case 455 restores preset 0 anyway.
+    function verifyLoudness() {
+        try {
+            return JSON.parse(mixerBridge.loudnessReport())
+        } catch (e) {
+            console.warn("[verify] loudness report is not JSON:", e)
+            return null
+        }
+    }
+
+    // The bridge's rule applied to the numbers it just reported: a reading is measured only while
+    // the DLL is available, the integrated value is valid and the reading is fresh (5 s). Then
+    // |delta| <= 1 LU is onTarget, below is quiet and above is loud. With no reading the state must
+    // be `unknown` and the delta 0, so a silent, stale or absent reading can never pass as
+    // "On target" — and the verify fixture may have no audio at all.
+    function verifyLoudnessState(report, label) {
+        if (report === null)
+            return verifyAssert(label + ": the report is JSON", false)
+        const state = String(report.state)
+        const delta = Number(report.deltaLu)
+        const master = (report.master !== undefined && report.master !== null) ? report.master : {}
+        const measured = report.available === true && master.integratedValid === true
+                && master.stale === false
+        const shown = Math.round(delta * 100) / 100
+        if (!measured) {
+            return verifyAssert(label + ": no reading is unknown (" + state + ", delta "
+                                + shown + " LU)", state === "unknown" && Math.abs(delta) < 0.000001)
+        }
+        let want = "onTarget"
+        if (delta < -1.0)
+            want = "quiet"
+        else if (delta > 1.0)
+            want = "loud"
+        return verifyAssert(label + ": " + state + " follows delta " + shown
+                            + " LU (|delta| <= 1 is onTarget)", state === want)
+    }
+
+    // peaksClipping is exactly the bridge's expression — available, a valid true peak, a fresh
+    // reading and a peak above -1 dBTP. The limiter's -0.8 dB ceiling alone must not raise it.
+    function verifyPeaksClip(report, label) {
+        if (report === null)
+            return false
+        const master = (report.master !== undefined && report.master !== null) ? report.master : {}
+        const fresh = master.stale === false
+        const want = report.available === true && master.truePeakValid === true && fresh
+                && Number(master.truePeak) > -1.0
+        return verifyAssert(label + ": peaksClipping " + report.peaksClipping + " is " + want
+                            + " (true peak " + master.truePeak + " dBTP, fresh " + fresh + ")",
+                            report.peaksClipping === want)
+    }
+
+    // One target preset as the bridge reports it: the number, the selected preset, the chip's label,
+    // then the verdict and clip rules above.
+    function verifyLoudnessPreset(report, preset, target, labelText, label) {
+        if (report === null)
+            return verifyAssert(label + ": the report is JSON", false)
+        verifyAssert(label + ": target is " + target + " (" + report.target + ")",
+                     Number(report.target) === target)
+        verifyAssert(label + ": preset is " + preset + " (" + report.targetPreset + ")",
+                     Number(report.targetPreset) === preset)
+        verifyAssert(label + ": label is \"" + labelText + "\" (" + report.targetLabel + ")",
+                     String(report.targetLabel) === labelText)
+        verifyLoudnessState(report, label)
+        verifyPeaksClip(report, label)
     }
 
     // Every tick ends here instead of `verifyStep += 1`, so a run can stop at a case or jump from
@@ -6685,6 +6760,88 @@ Item {
                 verifyAssert("toasts: three chip rows are visible", ctx.toasts.count === 3)
                 dockLayout.captureRoot(verifyDir + "/toast-chips.png")
                 ctx.toasts.dismissAll()
+                // The loudness cases (452-455) run after the toasts and end the run in 455, so the
+                // toast evidence is unchanged by them. They are appended, not inserted, because
+                // 448-451 are the documented stream-health cases (docs/wip/ui-parity/STREAM-HEALTH.md).
+                break
+            case 452:
+                // ---- Loudness target and verdict --------------------------------------------
+                // Logs the bridge's report before and after the preset write, then asserts the
+                // preset from that same report. Nothing here is a reading of this file's own:
+                // target, label, state and delta all come back from MixerBridge, so the case
+                // proves the round trip rather than re-deriving the verdict.
+                {
+                    console.log("[verify] loudness before presets:",
+                                mixerBridge.loudnessReport())
+                    mixerBridge.setLoudnessTargetPreset(0)
+                    verifyLoudStreaming = verifyLoudness()
+                    console.log("[verify] loudness preset 0 (streaming):",
+                                mixerBridge.loudnessReport())
+                    verifyLoudnessPreset(verifyLoudStreaming, 0, -14, "Streaming -14",
+                                         "loudness: preset 0")
+                }
+                break
+            case 453:
+                {
+                    // Both reports from the same tick, so the two deltas differ by exactly the 9 LU
+                    // between -14 and -23 even while a live reading keeps moving.
+                    verifyLoudStreaming = verifyLoudness()
+                    console.log("[verify] loudness before preset 1:",
+                                mixerBridge.loudnessReport())
+                    mixerBridge.setLoudnessTargetPreset(1)
+                    verifyLoudBroadcast = verifyLoudness()
+                    console.log("[verify] loudness preset 1 (broadcast):",
+                                mixerBridge.loudnessReport())
+                    verifyLoudnessPreset(verifyLoudBroadcast, 1, -23, "Broadcast -23",
+                                         "loudness: preset 1")
+                    if (verifyLoudStreaming !== null && verifyLoudBroadcast !== null
+                            && verifyLoudStreaming.state !== "unknown"
+                            && verifyLoudBroadcast.state !== "unknown") {
+                        const shift = Number(verifyLoudBroadcast.deltaLu)
+                                - Number(verifyLoudStreaming.deltaLu)
+                        verifyAssert("loudness: broadcast sits 9 LU below streaming ("
+                                     + (Math.round(shift * 100) / 100) + ")",
+                                     Math.abs(shift - 9.0) < 0.01)
+                    } else {
+                        console.log("[verify] loudness: no reading, the 9 LU preset shift is not"
+                                    + " asserted")
+                    }
+                }
+                break
+            case 454:
+                {
+                    // Preset 2 keeps the current number and only takes the label: "Custom -23" at
+                    // this point, because case 453 left the target on -23.
+                    console.log("[verify] loudness before preset 2:",
+                                mixerBridge.loudnessReport())
+                    mixerBridge.setLoudnessTargetPreset(2)
+                    console.log("[verify] loudness preset 2 (custom, number unchanged):",
+                                mixerBridge.loudnessReport())
+                    verifyLoudnessPreset(verifyLoudness(), 2, -23, "Custom -23",
+                                         "loudness: preset 2")
+                }
+                break
+            case 455:
+                {
+                    // A typed target is by definition Custom. Select Broadcast first so the switch
+                    // to preset 2 is proven here, not inherited from the previous case.
+                    mixerBridge.setLoudnessTargetPreset(1)
+                    console.log("[verify] loudness back to broadcast:",
+                                mixerBridge.loudnessReport())
+                    mixerBridge.setLoudnessTarget(-18)
+                    console.log("[verify] loudness typed -18:",
+                                mixerBridge.loudnessReport())
+                    verifyLoudnessPreset(verifyLoudness(), 2, -18, "Custom -18",
+                                         "loudness: typed -18 is Custom")
+                    // Restore preset 0 (the isolated mixer-settings.ini makes this cosmetic, but a
+                    // repeat run must start where this one did), then end the run.
+                    console.log("[verify] loudness before restore:",
+                                mixerBridge.loudnessReport())
+                    mixerBridge.setLoudnessTargetPreset(0)
+                    console.log("[verify] loudness restored:", mixerBridge.loudnessReport())
+                    verifyLoudnessPreset(verifyLoudness(), 0, -14, "Streaming -14",
+                                         "loudness: restored preset 0")
+                }
                 finishVerify("end")
                 break
             case 349:
