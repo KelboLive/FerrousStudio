@@ -231,6 +231,7 @@ set(FERROUS_QML_FILES
     FerrousTitleBar.qml
     FerrousTabBar.qml
     FerrousToolTip.qml
+    VerifyHarness.qml
     ParamRow.qml
 )
 

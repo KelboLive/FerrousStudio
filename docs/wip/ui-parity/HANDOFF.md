@@ -570,3 +570,26 @@ and PROJECTOR-OUTPUT.md).
   first 0 / last 1540.483 s, **0 PTS gaps > 1.5 frames, max gap 16.67 ms** (exactly one frame);
   audio first -0.021 / last 1540.821, **A/V last delta 0.338 s** (gate 0.5); 63.2 MB. A clean
   30-minute run on the final artifact is still owed before release.
+
+### 2026-12-07 - Main.qml split: the evidence harness moves out
+
+`Main.qml` was 9,724 lines, ~6,900 of them the `--verify` case switch inside one timer. The helpers
+(finish/assert/advance plus the row lookups), the case timer, the watchdog and the restore timer now
+live in `ui-qt/VerifyHarness.qml` (7,148 lines); `Main.qml` is **2,616 lines**: window chrome, the
+default layout, panel wiring and test-only properties. Nothing about the shipping window changed.
+
+The harness receives two handles: `root` (the Main window, for its verify state/properties and
+helpers such as `selectedSourceId`) and `ctx` (a `QtObject` bound in Main listing the 43 QML ids the
+cases drive - docks, panels, dialogs, `verifyAudit`, `verifySourcePicker`). Context properties
+(`verifyMode`, `verifyDir`, `engineBridge`, `dockLayout`, `previewBridge`, ...) are global and resolve
+unchanged. Ids inside the moved cases were rewritten to `ctx.<id>`; the verify state stayed on the
+window, so no external reference moved.
+
+One QML trap hit on the first boot: the harness root cannot be a `QtObject`, because `QtObject` has
+no default property and the three `Timer`s could not be declared in it ("Cannot assign to non-existent
+default property"). It is an invisible zero-size `Item` instead.
+
+Evidence: `qmlformat` parses both files; the boot smoke and the 438-449 range (vertical, canvas,
+source projector) pass with no ReferenceError/TypeError; the full suite runs on the split tree
+(`verify-split.err.log`). The split also makes the harness removable from release builds (CMake flag
+plus a stub) if we want the QML compile/parse saving.
