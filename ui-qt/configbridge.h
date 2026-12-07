@@ -77,6 +77,9 @@ class ConfigBridge final : public QObject
     // True when the document came from a running engine (not schema defaults).
     Q_PROPERTY(bool documentLive READ documentLive NOTIFY documentChanged)
     Q_PROPERTY(bool dirty READ dirty NOTIFY editStateChanged)
+    // The mockup's staged-changes rail: one entry per schema field whose value
+    // differs from the engine's baseline document.
+    Q_PROPERTY(QVariantList changes READ changes NOTIFY changesChanged)
     Q_PROPERTY(int revision READ revision NOTIFY revisionChanged)
     Q_PROPERTY(QString sourceText READ sourceText NOTIFY documentChanged)
 
@@ -135,6 +138,7 @@ public:
     bool documentLoaded() const { return !m_document.isEmpty(); }
     bool documentLive() const { return m_documentLive; }
     bool dirty() const;
+    QVariantList changes() const;
     int revision() const { return m_revision; }
     QString sourceText() const;
 
@@ -168,6 +172,8 @@ public:
     Q_INVOKABLE bool setValue(const QString &path, const QVariant &value);
 
     Q_INVOKABLE void revert();
+    // Reverts one staged field to its engine baseline value.
+    Q_INVOKABLE void revertPath(const QString &path);
     Q_INVOKABLE bool resetDefaults();
     // Re-reads the engine's document. Keeps local edits when `dirty` unless
     // `force` is true. Returns true when a live document was loaded.
@@ -216,6 +222,7 @@ signals:
     void documentChanged();
     void fieldChanged(const QString &path);
     void editStateChanged();
+    void changesChanged();
     void revisionChanged();
     void validationChanged();
     void applyChanged();
@@ -261,6 +268,7 @@ private:
     static void mergeSecrets(QJsonObject &target, const QJsonObject &current);
     static bool isSecretLeaf(const QString &key);
 
+    QString displayValue(const QVariantMap &field, const QJsonValue &value) const;
     QVariantMap makeFieldMap(const QJsonObject &field, const QString &tabId,
                              const QString &tabLabel, const QString &groupId,
                              const QString &groupLabel) const;

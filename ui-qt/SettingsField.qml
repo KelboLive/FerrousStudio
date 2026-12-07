@@ -765,7 +765,7 @@ Item {
             color: Theme.faint
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
-            lineHeight: 14
+            lineHeight: 15
             lineHeightMode: Text.FixedHeight
             wrapMode: Text.WordWrap
         }

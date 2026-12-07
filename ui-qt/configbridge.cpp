@@ -351,6 +351,41 @@ void ConfigBridge::loadSchema()
                       << "| fields:" << m_allFields.size() << "| ABI:" << m_abiVersionText;
 }
 
+QString ConfigBridge::displayValue(const QVariantMap &field, const QJsonValue &value) const
+{
+    if (value.isUndefined() || value.isNull())
+        return QStringLiteral("\u2014");
+    // Enum labels first: an enum value can be a string or a number.
+    for (const QVariant &optionValue : field.value(QStringLiteral("options")).toList()) {
+        const QVariantMap option = optionValue.toMap();
+        if (option.value(QStringLiteral("value")).toJsonValue() == value)
+            return option.value(QStringLiteral("label")).toString();
+    }
+    if (value.isBool())
+        return value.toBool() ? QStringLiteral("On") : QStringLiteral("Off");
+    if (value.isArray()) {
+        QStringList parts;
+        for (const QJsonValue &part : value.toArray())
+            parts << QString::number(part.toDouble(), 'g', 6);
+        return parts.join(QStringLiteral(" \u00d7 "));
+    }
+    if (value.isObject())
+        return QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact));
+    if (value.isString()) {
+        const QString text = value.toString();
+        return text.isEmpty() ? QStringLiteral("\u2014") : text;
+    }
+    if (value.isDouble()) {
+        const double number = value.toDouble();
+        if (qFuzzyCompare(number, qRound64(number)))
+            return QString::number(qRound64(number));
+        return QString::number(number, 'g', 6);
+    }
+    QJsonArray array;
+    array.append(value);
+    return QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact));
+}
+
 QVariantMap ConfigBridge::makeFieldMap(const QJsonObject &field, const QString &tabId,
                                        const QString &tabLabel, const QString &groupId,
                                        const QString &groupLabel) const
@@ -590,6 +625,7 @@ bool ConfigBridge::setValue(const QString &path, const QVariant &value)
     emit fieldChanged(path);
     if (wasDirty != m_dirty || previousRestart != m_restartNotice)
         emit editStateChanged();
+        emit changesChanged();
     // canApply depends on the error list and the engine state.
     emit applyChanged();
     return true;
@@ -649,10 +685,48 @@ void ConfigBridge::revalidate()
 void ConfigBridge::updateDirtyState()
 {
     const bool next = m_document != m_baseDocument;
-    if (next == m_dirty)
-        return;
+    const bool changed = next != m_dirty;
     m_dirty = next;
-    emit editStateChanged();
+    if (changed)
+        emit editStateChanged();
+        emit changesChanged();
+    // The staged rail can change while `dirty` stays true (edit one field,
+    // then another), so it has its own notification.
+    emit changesChanged();
+}
+
+QVariantList ConfigBridge::changes() const
+{
+    QVariantList out;
+    for (const QVariant &entry : m_allFields) {
+        const QVariantMap field = entry.toMap();
+        const QString path = field.value(QStringLiteral("path")).toString();
+        if (path.isEmpty())
+            continue;
+        const QJsonValue before = valueAt(m_baseDocument, path);
+        const QJsonValue after = valueAt(m_document, path);
+        if (before == after)
+            continue;
+        out << QVariantMap{
+            {QStringLiteral("path"), path},
+            {QStringLiteral("label"), field.value(QStringLiteral("label"))},
+            {QStringLiteral("tabLabel"), field.value(QStringLiteral("tabLabel"))},
+            {QStringLiteral("groupLabel"), field.value(QStringLiteral("groupLabel"))},
+            {QStringLiteral("oldText"), displayValue(field, before)},
+            {QStringLiteral("newText"), displayValue(field, after)},
+            {QStringLiteral("restart"),
+             field.value(QStringLiteral("affects")).toString() == QLatin1String("restart")},
+        };
+    }
+    return out;
+}
+
+void ConfigBridge::revertPath(const QString &path)
+{
+    if (path.isEmpty())
+        return;
+    const QJsonValue base = valueAt(m_baseDocument, path);
+    setValue(path, base.isUndefined() ? QVariant() : base.toVariant());
 }
 
 void ConfigBridge::updateRestartNotice()
@@ -681,6 +755,7 @@ void ConfigBridge::updateRestartNotice()
     if (notice != m_restartNotice) {
         m_restartNotice = notice;
         emit editStateChanged();
+        emit changesChanged();
     }
 }
 
@@ -774,6 +849,7 @@ bool ConfigBridge::refreshDocument(bool force)
             emit revisionChanged();
             emit documentChanged();
             emit editStateChanged();
+            emit changesChanged();
             emit validationChanged();
             emit applyChanged();
             return true;
@@ -794,6 +870,7 @@ bool ConfigBridge::refreshDocument(bool force)
     emit revisionChanged();
     emit documentChanged();
     emit editStateChanged();
+    emit changesChanged();
     emit validationChanged();
     emit applyChanged();
     return false;
@@ -811,6 +888,7 @@ void ConfigBridge::revert()
     emit revisionChanged();
     emit documentChanged();
     emit editStateChanged();
+    emit changesChanged();
     emit validationChanged();
     emit applyChanged();
 }
@@ -952,6 +1030,7 @@ void ConfigBridge::onEngineEvent(const QString &kind, const QString &message, bo
         setApplyState(QStringLiteral("applied"), QStringLiteral("Settings applied"));
         qInfo().noquote() << "[config] apply completed: settings_applied";
         emit editStateChanged();
+        emit changesChanged();
         emit applyChanged();
     } else if (kind == QLatin1String("settings_failed")) {
         if (!m_busy)
@@ -1139,6 +1218,7 @@ void ConfigBridge::applyPresetLoad(const QString &name, const QByteArray &raw)
     emit revisionChanged();
     emit documentChanged();
     emit editStateChanged();
+    emit changesChanged();
     emit validationChanged();
     emit applyChanged();
 }

@@ -226,6 +226,87 @@ Rectangle {
             onPrimaryClicked: root.addSourceRequested()
         }
 
+        // The mockup's `.dh`: the source identity and its three keys sit above
+        // both tabs, not only inside Transform.
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: Theme.space4
+            Layout.rightMargin: Theme.space3
+            Layout.preferredHeight: Theme.rowDock
+            visible: root.sourceData.valid || root.createKind !== ""
+            spacing: Theme.space2
+
+            Text {
+                Layout.fillWidth: true
+                Layout.maximumWidth: 120
+                text: root.sourceData.valid ? root.sourceData.name : ""
+                color: Theme.text
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontBody
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+            }
+
+            Rectangle {
+                implicitWidth: kindHeaderText.implicitWidth + Theme.space3
+                implicitHeight: 20
+                visible: root.sourceData.valid && root.sourceData.kindLabel !== ""
+                radius: Theme.radiusBadge
+                color: Theme.surface
+                border.width: Theme.borderWidth
+                border.color: Theme.border
+
+                Text {
+                    id: kindHeaderText
+                    anchors.centerIn: parent
+                    text: root.sourceData.valid ? root.sourceData.kindLabel : ""
+                    color: Theme.muted
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontMicro
+                }
+            }
+
+            Text {
+                text: root.sourceData.valid && root.sourceData.locked
+                      ? qsTr("locked") : ""
+                visible: text !== ""
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
+            }
+
+            Item { Layout.fillWidth: true }
+
+            FerrousButton {
+                text: root.sourceData.valid && root.sourceData.visible
+                      ? qsTr("Visible") : qsTr("Hidden")
+                compact: true
+                checkable: true
+                checked: root.sourceData.valid ? root.sourceData.visible : false
+                Accessible.name: qsTr("Source visibility")
+                onClicked: root.toggleVisibility()
+            }
+
+            Item {
+                implicitWidth: headerFilters.implicitWidth
+                implicitHeight: headerFilters.implicitHeight
+
+                FerrousButton {
+                    id: headerFilters
+                    anchors.fill: parent
+                    text: qsTr("Filters…")
+                    compact: true
+                    enabled: root.sourceData.valid && !root.isGroup
+                    onClicked: root.filtersRequested()
+                }
+
+                HoverHandler { id: headerFiltersHover }
+                ToolTip.visible: headerFiltersHover.hovered
+                ToolTip.text: root.isGroup ? root.groupFiltersReason
+                                           : qsTr("Edit this source's video and audio filter chains")
+            }
+        }
+
         // Source / Transform tabs. The Source body is generated from the catalog.
         RowLayout {
             Layout.fillWidth: true
@@ -281,84 +362,8 @@ Rectangle {
                 width: propsScroll.availableWidth
                 spacing: Theme.space4
 
-                Text {
-                    Layout.fillWidth: true
-                    text: root.sourceData.valid ? root.sourceData.name : ""
-                    color: Theme.text
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontTitle
-                    font.weight: Font.DemiBold
-                    elide: Text.ElideRight
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Theme.space2
-
-                    Rectangle {
-                        implicitWidth: kindText.implicitWidth + Theme.space3
-                        implicitHeight: 20
-                        visible: root.sourceData.valid && root.sourceData.kindLabel !== ""
-                        radius: Theme.radiusBadge
-                        color: Theme.surface
-                        border.width: Theme.borderWidth
-                        border.color: Theme.border
-
-                        Text {
-                            id: kindText
-                            anchors.centerIn: parent
-                            text: root.sourceData.valid ? root.sourceData.kindLabel : ""
-                            color: Theme.muted
-                            font.family: Theme.uiFont
-                            font.pixelSize: Theme.fontMicro
-                        }
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: root.sourceData.valid && root.sourceData.locked
-                              ? qsTr("locked") : ""
-                        visible: text !== ""
-                        color: Theme.faint
-                        font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontMeta
-                    }
-
-                    FerrousButton {
-                        text: root.sourceData.valid && root.sourceData.visible
-                              ? qsTr("Visible") : qsTr("Hidden")
-                        compact: true
-                        checkable: true
-                        checked: root.sourceData.valid ? root.sourceData.visible : false
-                        Accessible.name: qsTr("Source visibility")
-                        onClicked: root.toggleVisibility()
-                    }
-
-                    // The wrapper owns the tooltip: a disabled button gets no hover, and the reason a
-                    // group cannot have filters has to be readable exactly then.
-                    Item {
-                        implicitWidth: filtersButton.implicitWidth
-                        implicitHeight: filtersButton.implicitHeight
-
-                        FerrousButton {
-                            id: filtersButton
-                            anchors.fill: parent
-                            text: qsTr("Filters…")
-                            compact: true
-                            enabled: root.sourceData.valid && !root.isGroup
-                            onClicked: root.filtersRequested()
-                        }
-
-                        HoverHandler { id: filtersHover }
-                        ToolTip.visible: filtersHover.hovered
-                        ToolTip.text: root.isGroup
-                                      ? root.groupFiltersReason
-                                      : qsTr("Edit this source's video and audio filter chains")
-                    }
-                }
-
-                // The old 8 px "kind · native 1280 × 720" line is now one 10 px
-                // second line under the name.
+                // The identity/visibility keys live in the shared header above
+                // the tabs; the body keeps the kind · resolution fact.
                 Text {
                     Layout.fillWidth: true
                     text: root.sourceData.valid

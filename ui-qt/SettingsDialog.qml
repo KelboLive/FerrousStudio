@@ -15,12 +15,11 @@ import QtQuick.Layouts
 // font.pixelSize at load time.
 //
 // Look: the label rail plus card-grouped field rows of
-// docs/mockups/ui-controls-settings.html. The mockup's right-hand
-// "Staged changes" rail is not drawn: ConfigBridge exposes `dirty` and an
-// all-or-nothing revert(), not the baseline document or a per-path revert, so
-// old -> new rows and a per-row revert cannot be shown without inventing state.
-// The footer states the stage instead (errors, unsaved, applied) and the error
-// chips keep the per-row action that does exist: jump to the field.
+// docs/mockups/ui-controls-settings.html. The right-hand "Staged changes" rail
+// is the bridge's real diff: ConfigBridge keeps the baseline document and now
+// exposes `changes` (old/new per schema path) and `revertPath`, so the rail can
+// show the mockup's rows without inventing state. The footer still carries
+// errors and the applied/applying stage.
 FerrousDialog {
     id: settingsDialog
 
@@ -71,9 +70,9 @@ FerrousDialog {
     }
 
     // The shared modal surface (C13) owns the scrim, shadow, header and footer.
-    // 820 x 640 leaves the 168 px rail, a 590 px card pane and a 56 px footer
-    // without shrinking the field rows below their 42 px floor.
-    implicitWidth: 820
+    // 1180 x 640 matches the mockup's three-column window: 210 px rail, the
+    // field pane, and the 250 px staged-changes rail.
+    implicitWidth: 1180
     implicitHeight: 640
     title: qsTr("Settings")
     subtitle: configBridge.documentLive ? qsTr("Changes apply live.")
@@ -343,8 +342,28 @@ FerrousDialog {
         }
     }
 
+    Connections {
+        target: configBridge
+        function onSearchChanged() {
+            if (configBridge.searchQuery === "" && searchField.text !== "")
+                searchField.text = ""
+        }
+    }
+
     // Build metadata is a tooltip, not a header chip (C15).
     headerActions: [
+        FerrousField {
+            id: searchField
+            width: 250
+            implicitHeight: 29
+            placeholderText: qsTr("Search every tab - label, help, keywords or path")
+            Accessible.name: qsTr("Search settings")
+            font.pixelSize: Theme.fontBody
+            onTextChanged: {
+                if (configBridge.searchQuery !== text)
+                    configBridge.searchQuery = text
+            }
+        },
         FerrousButton {
             iconOnly: true
             iconName: "info"
@@ -356,15 +375,6 @@ FerrousDialog {
                           + " · " + configBridge.tabCount + " tabs · "
                           + configBridge.fieldCount + " fields"
             ToolTip.delay: 300
-        },
-        FerrousButton {
-            iconOnly: true
-            iconName: "close"
-            Accessible.name: qsTr("Close Settings")
-            ToolTip.visible: hovered
-            ToolTip.text: qsTr("Close")
-            ToolTip.delay: 300
-            onClicked: settingsDialog.closeDialog()
         }
     ]
 
@@ -379,7 +389,10 @@ FerrousDialog {
             text: configBridge.errorCount > 0
                   ? "●  " + configBridge.errorCount + " error"
                     + (configBridge.errorCount === 1 ? "" : "s")
-                  : "●  " + qsTr("Unsaved changes")
+                  : configBridge.changes.length > 0
+                    ? "●  " + configBridge.changes.length + " unsaved change"
+                      + (configBridge.changes.length === 1 ? "" : "s")
+                    : "●  " + qsTr("Unsaved changes")
             color: Theme.warn
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
@@ -469,72 +482,6 @@ FerrousDialog {
         anchors.fill: parent
         spacing: 0
 
-        // ------------------------------------------------------------ search
-        // The search band sits on the chrome fill and its own rule, so the
-        // field reads as the window's tool strip and not as the first form row.
-        Item {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 48
-
-            Rectangle {
-                anchors.fill: parent
-                color: Theme.chrome
-            }
-
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: Theme.space6
-                anchors.rightMargin: Theme.space4
-                spacing: Theme.space3
-
-                FerrousField {
-                    id: searchField
-                    Layout.fillWidth: true
-                    implicitHeight: Theme.controlMd
-                    placeholderText: qsTr("Search every tab - label, help, keywords or path")
-                    Accessible.name: qsTr("Search settings")
-                    font.pixelSize: Theme.fontBody
-                    onTextChanged: {
-                        if (configBridge.searchQuery !== text)
-                            configBridge.searchQuery = text
-                    }
-                }
-
-                Text {
-                    visible: settingsDialog.searching
-                    text: configBridge.filteredFields.length + " match"
-                          + (configBridge.filteredFields.length === 1 ? "" : "es")
-                    color: Theme.muted
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMeta
-                }
-
-                FerrousButton {
-                    text: qsTr("Clear")
-                    compact: true
-                    enabled: searchField.text !== ""
-                    onClicked: {
-                        searchField.text = ""
-                        configBridge.searchQuery = ""
-                    }
-                }
-            }
-
-            Connections {
-                target: configBridge
-                function onSearchChanged() {
-                    if (configBridge.searchQuery === "" && searchField.text !== "")
-                        searchField.text = ""
-                }
-            }
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.preferredHeight: Theme.dividerWidth
-            color: Theme.lineSoft
-        }
-
         // -------------------------------------------------------------- body
         RowLayout {
             Layout.fillWidth: true
@@ -546,7 +493,7 @@ FerrousDialog {
             // the raise fill plus a 2 px accent bar (mockup .cat.on); keyboard
             // focus is a 2 px accent ring, so both stay visible at once.
             Rectangle {
-                Layout.preferredWidth: 168
+                Layout.preferredWidth: 210
                 Layout.fillHeight: true
                 color: Theme.chrome
 
@@ -1854,6 +1801,113 @@ FerrousDialog {
                         }
                     }
                 }
+            Rectangle {
+                Layout.preferredWidth: Theme.dividerWidth
+                Layout.fillHeight: true
+                color: Theme.lineSoft
+            }
+
+            // The mockup's staged-changes rail: the bridge now exposes the
+            // baseline document, so this is the real old -> new diff.
+            Rectangle {
+                Layout.preferredWidth: 250
+                Layout.fillHeight: true
+                color: Theme.chrome
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: Theme.space3
+                    spacing: Theme.space2
+
+                    Text {
+                        text: qsTr("STAGED CHANGES")
+                        color: Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                        font.letterSpacing: 1.2
+                    }
+
+                    Text {
+                        text: configBridge.changes.length === 0
+                              ? qsTr("No staged changes.")
+                              : configBridge.changes.length + qsTr(" change")
+                                + (configBridge.changes.length === 1 ? "" : "s")
+                        color: Theme.muted
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMeta
+                    }
+
+                    ScrollView {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        contentWidth: availableWidth
+                        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                        ScrollBar.vertical.policy: ScrollBar.AsNeeded
+
+                        Column {
+                            width: parent.width
+                            spacing: Theme.space1
+
+                            Repeater {
+                                model: configBridge.changes
+
+                                Rectangle {
+                                    required property var modelData
+                                    width: parent.width
+                                    height: changeColumn.implicitHeight + Theme.space2 * 2
+                                    radius: Theme.radius6
+                                    color: Theme.surface
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.margins: Theme.space2
+                                        spacing: Theme.space2
+
+                                        ColumnLayout {
+                                            id: changeColumn
+                                            Layout.fillWidth: true
+                                            spacing: 1
+
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: modelData.label
+                                                color: Theme.text
+                                                font.family: Theme.uiFont
+                                                font.pixelSize: Theme.fontMeta
+                                                elide: Text.ElideRight
+                                            }
+
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: modelData.oldText + "  \u2192  " + modelData.newText
+                                                color: Theme.faint
+                                                font.family: Theme.monoFont
+                                                font.pixelSize: Theme.fontMicro
+                                                elide: Text.ElideRight
+                                            }
+                                        }
+
+                                        FerrousButton {
+                                            text: qsTr("Revert")
+                                            compact: true
+                                            implicitHeight: Theme.controlSm
+                                            onClicked: configBridge.revertPath(modelData.path)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    FerrousButton {
+                        Layout.fillWidth: true
+                        text: qsTr("Revert all")
+                        enabled: configBridge.dirty
+                        onClicked: configBridge.revert()
+                    }
+                }
+            }
             }
 
     }
