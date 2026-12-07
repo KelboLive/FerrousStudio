@@ -8800,11 +8800,24 @@ mod tests {
             .map(|(a, b)| (*a as i32 - *b as i32).abs())
             .max()
             .unwrap_or(0);
-        assert_eq!(
-            (diffs, worst),
-            (0, 0),
-            "fusion changed pixels ({diffs} bytes differ, max {worst})"
-        );
+        // `gpufx.rs` emulates 8-bit blending with `round8`, and whether FXC keeps that exact
+        // rounding depends on the build: wgpu passes `D3DCOMPILE_SKIP_OPTIMIZATION` only when
+        // `InstanceFlags::DEBUG` is set, which `from_build_config()` does only under
+        // `debug_assertions`. Release therefore lets FXC optimise the fused shader and a couple
+        // of bytes land one level off. Debug stays an exact gate; the release budget is orders
+        // below a real fusion bug (a swapped chain moves ~18 000 bytes by 200+ levels).
+        if cfg!(debug_assertions) {
+            assert_eq!(
+                (diffs, worst),
+                (0, 0),
+                "fusion changed pixels ({diffs} bytes differ, max {worst})"
+            );
+        } else {
+            assert!(
+                worst <= 1 && diffs <= 8,
+                "fusion moved {diffs} bytes, max {worst} level(s) (budget: 8 bytes, 1 level)"
+            );
+        }
     }
 
     #[test]
@@ -12500,9 +12513,7 @@ mod shared_preview_tests {
             HANDLE(meta.fence_handle as *mut _),
         )
         .expect("open the sheet ring on D3D11");
-        let (pitch, data) = reader
-            .read(meta.signal_value)
-            .expect("read the sheet slot");
+        let (pitch, data) = reader.read(meta.signal_value).expect("read the sheet slot");
         (reader, pitch, data)
     }
 
@@ -12548,20 +12559,30 @@ mod shared_preview_tests {
             },
         ];
         let _ = compositor.take_pipeline_counters();
-        let mut first = compositor.compose_multiview_sheet(&tiles).expect("published");
+        let mut first = compositor
+            .compose_multiview_sheet(&tiles)
+            .expect("published");
         assert_eq!(compositor.take_pipeline_counters().compose_passes, 1);
-        assert_eq!(compositor.multiview_sheet_drawn(), 2, "both cells were drawn");
+        assert_eq!(
+            compositor.multiview_sheet_drawn(),
+            2,
+            "both cells were drawn"
+        );
 
         // The ring rotates three slots, and a cell only exists in a slot it was drawn into, so the
         // first three publishes of a new grid each draw every cell (one pass, both cells).
         for _ in 0..2 {
-            first = compositor.compose_multiview_sheet(&tiles).expect("published");
+            first = compositor
+                .compose_multiview_sheet(&tiles)
+                .expect("published");
             assert_eq!(compositor.take_pipeline_counters().compose_passes, 1);
             assert_eq!(compositor.multiview_sheet_drawn(), 2);
         }
         // Every slot now holds both cells: same layers, same serials, nothing to draw and nothing to
         // submit — the previous publication is handed back.
-        let again = compositor.compose_multiview_sheet(&tiles).expect("published");
+        let again = compositor
+            .compose_multiview_sheet(&tiles)
+            .expect("published");
         assert_eq!(compositor.take_pipeline_counters().compose_passes, 0);
         assert_eq!(compositor.multiview_sheet_drawn(), 0);
         assert_eq!(
@@ -12572,10 +12593,7 @@ mod shared_preview_tests {
         // The picture is the one that was composed: cell 0 is `a`, cell 1 is `b`.
         let (reader, pitch, data) = read_sheet(&again);
         assert_eq!(D3d11Readback::pixel(&data, pitch, 8, 8), [10, 20, 30, 255]);
-        assert_eq!(
-            D3d11Readback::pixel(&data, pitch, 72, 8),
-            [40, 50, 60, 255]
-        );
+        assert_eq!(D3d11Readback::pixel(&data, pitch, 72, 8), [40, 50, 60, 255]);
         reader.release(again.free_value).expect("free the slot");
     }
 
@@ -12660,10 +12678,7 @@ mod shared_preview_tests {
             "one pass for the one moving cell"
         );
         assert_eq!(compositor.multiview_sheet_drawn(), 1);
-        assert!(
-            second.serial > first.serial,
-            "a new picture was published"
-        );
+        assert!(second.serial > first.serial, "a new picture was published");
         let (reader, pitch, data) = read_sheet(&second);
         assert_eq!(
             D3d11Readback::pixel(&data, pitch, 8, 8),
@@ -12726,10 +12741,7 @@ mod shared_preview_tests {
         assert_eq!(D3d11Readback::pixel(&data, pitch, 4, 4), [0, 0, 255, 255]);
         assert_eq!(D3d11Readback::pixel(&data, pitch, 60, 4), [0, 0, 255, 255]);
         assert_eq!(D3d11Readback::pixel(&data, pitch, 68, 4), [0, 255, 0, 255]);
-        assert_eq!(
-            D3d11Readback::pixel(&data, pitch, 124, 4),
-            [0, 255, 0, 255]
-        );
+        assert_eq!(D3d11Readback::pixel(&data, pitch, 124, 4), [0, 255, 0, 255]);
         reader.release(published.free_value).expect("free the slot");
     }
 

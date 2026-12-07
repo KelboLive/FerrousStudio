@@ -39,6 +39,7 @@ use std::time::Duration;
 use ferrous_core::{SceneCollection, Settings};
 use ferrous_engine::{
     CanvasTarget, Engine, EngineStatus, FilterPreview, FilterPreviewSide, FilterPreviewStatus,
+    MultiviewFit, MultiviewGrid, MultiviewStatus, MultiviewTileRequest, MultiviewTileSource,
     SharedPreviewSupport,
 };
 use parking_lot::Mutex;
@@ -1925,19 +1926,14 @@ fn build_multiview_grid(
             request.tile_width
         ));
     }
-    if request.tile_height != 0
-        && !(2..=MULTIVIEW_MAX_TILE_W).contains(&request.tile_height)
-    {
+    if request.tile_height != 0 && !(2..=MULTIVIEW_MAX_TILE_W).contains(&request.tile_height) {
         return Err(format!(
             "tileHeight is 0 (derive it) or 2 to {MULTIVIEW_MAX_TILE_W}, got {}",
             request.tile_height
         ));
     }
     if request.max_fps > 240 {
-        return Err(format!(
-            "maxFps is 0 (30) to 240, got {}",
-            request.max_fps
-        ));
+        return Err(format!("maxFps is 0 (30) to 240, got {}", request.max_fps));
     }
     if request.consumers > 4 {
         return Err(format!(
@@ -2175,9 +2171,7 @@ pub unsafe extern "C" fn ferrous_multiview_grid_enable(
 /// # Safety
 /// `handle` must be live.
 #[no_mangle]
-pub unsafe extern "C" fn ferrous_multiview_grid_disable(
-    handle: *mut FerrousEngine,
-) -> FerrousCode {
+pub unsafe extern "C" fn ferrous_multiview_grid_disable(handle: *mut FerrousEngine) -> FerrousCode {
     begin();
     guard(|| {
         // SAFETY: the caller guarantees the pointer contract.
@@ -2415,14 +2409,13 @@ pub unsafe extern "C" fn ferrous_multiview_grid_status(
                 .to_string(),
             );
         }
-        let sheet = status.sheet.map(|(w, h)| serde_json::json!({ "width": w, "height": h }));
+        let sheet = status
+            .sheet
+            .map(|(w, h)| serde_json::json!({ "width": w, "height": h }));
         let grid = grid.map(|grid| {
-            let tile = status.sheet.map(|(w, h)| {
-                (
-                    w / grid.columns.max(1),
-                    h / grid.rows.max(1),
-                )
-            });
+            let tile = status
+                .sheet
+                .map(|(w, h)| (w / grid.columns.max(1), h / grid.rows.max(1)));
             serde_json::json!({
                 "columns": grid.columns,
                 "rows": grid.rows,

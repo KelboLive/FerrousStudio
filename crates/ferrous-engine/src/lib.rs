@@ -6156,7 +6156,13 @@ fn render_loop(
         let preview_ring_ready = preview_ring_serves_pane(
             applied_shared[CanvasTarget::Preview.index()].is_some(),
             shared.shared_preview_support.lock().supported,
-            compositor.shared_target_consumers(CanvasTarget::Preview),
+            compositor.shared_target_consumers(CanvasTarget::Preview).max(
+                // The A/B pane's lease lives for one frame, so a request sampled between two of
+                // its frames would otherwise read "no consumer" and never compose: the pane would
+                // wait for a publication that the gate is withholding. A live request *is* the
+                // consumer intent for this target (FILTERS-AB section 10.3).
+                usize::from(shared.filter_preview.lock().is_some()),
+            ),
         );
         // A target nobody holds must not compose. The first frame of a generation is the exception:
         // nothing can acquire a ring that has no publication yet, so one frame is composed to make

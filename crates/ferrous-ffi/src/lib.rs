@@ -73,7 +73,9 @@ pub use engine::{
     ferrous_engine_scene_count, ferrous_engine_set_collection, ferrous_engine_set_gpu_timestamps,
     ferrous_engine_set_system_monitor, ferrous_engine_settings_json, ferrous_engine_source_view,
     ferrous_engine_start_async, ferrous_engine_stats_json, ferrous_engine_status_json,
-    ferrous_engine_watch_source, FerrousEngine,
+    ferrous_engine_watch_source, ferrous_multiview_grid_acquire, ferrous_multiview_grid_disable,
+    ferrous_multiview_grid_enable, ferrous_multiview_grid_release, ferrous_multiview_grid_status,
+    FerrousEngine,
 };
 pub use error::{
     FerrousCode, FERROUS_ABI_VERSION, FERROUS_E_AGAIN, FERROUS_E_BUSY, FERROUS_E_ENGINE,

@@ -1389,6 +1389,146 @@ FerrousCode ferrous_engine_filter_preview_set(struct FerrousEngine *handle, cons
 FerrousCode ferrous_engine_filter_preview_status(struct FerrousEngine *handle, char **out);
 
 /**
+ * Asks the engine for the multiview grid: one picture per tile, composed alone at tile size into
+ * one sheet ring. This is **tier (b)** of `docs/wip/perf/MULTIVIEW-DESIGN.md` §10.
+ *
+ * `json` is a request document (see the struct docs above):
+ *
+ * ```json
+ * {"tileWidth":480,"tileHeight":0,"columns":3,"rows":3,"maxFps":30,"consumers":1,
+ *  "tiles":[{"index":0,"scene":"Scene 1","fit":"contain","serial":7}]}
+ * ```
+ *
+ * - `tileWidth` is the picture composed per tile. The design's rule is at most
+ *   `canvas_width / 4` (the reduction the compositor's area-average kernel covers).
+ * - `tileHeight` `0` derives it from the canvas aspect (rounded to even).
+ * - `columns`/`rows` are the sheet's cell grid, `1..=6`; a tile's cell is
+ *   `(index % columns, index / columns)`. The shell must sample the same cell.
+ * - each tile names a `scene` (its first drawable item) or an `itemId`, and a `fit`.
+ * - `maxFps` is the compose rate (0 = 30). The sheet composes only while a consumer holds it.
+ * - `consumers` is the ring's fence count (`0`/`1`..`4`); the dock's grid item takes one.
+ *
+ * The sheet is **not** a canvas target: it is allocated at `columns * tileWidth` by
+ * `rows * tileHeight`, it never joins `force_base`, and it never publishes into the program or
+ * preview ring — so opening the dock cannot put the programme compose back at the base size.
+ *
+ * The request is cheap and asynchronous: the render thread creates or retires the sheet ring on
+ * its next frame. Hold the ring with [`ferrous_multiview_grid_acquire`] (one lease per painted
+ * frame, released from `afterFrameEnd`), and poll [`ferrous_multiview_grid_status`].
+ *
+ * Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle, malformed JSON, a grid outside its
+ * limits, a duplicate/out-of-range tile index, an unknown scene or item, an unknown `fit`, or a
+ * tile that names both sources or neither; `FERROUS_E_UNSUPPORTED` when this renderer cannot share
+ * a ring at all (the message says why — Direct3D 12 is required); `FERROUS_E_NOT_RUNNING` when the
+ * engine is not running; `FERROUS_E_AGAIN`/`FERROUS_E_BUSY` while it is starting or a synchronous
+ * command holds it (retry on the next tick). `null` (the JSON literal) or a null pointer clears
+ * the request, like [`ferrous_multiview_grid_disable`].
+ *
+ * # Safety
+ * `handle` must be live; `json` must be null or NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_multiview_grid_enable(struct FerrousEngine *handle, const char *json);
+
+/**
+ * Withdraws the multiview grid request: the render thread retires the sheet ring and composes
+ * nothing more. Idempotent — disabling a grid that was never enabled is `FERROUS_OK`, so the
+ * shell's close path never has to remember whether it opened one.
+ *
+ * A ring a consumer still holds lives until it releases: the dock's item releases its last lease
+ * before it stops painting, and the engine keeps that generation alive until then.
+ *
+ * Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle; `FERROUS_E_NOT_RUNNING` when the
+ * engine is not running; `FERROUS_E_BUSY` while a synchronous command holds it.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_multiview_grid_disable(struct FerrousEngine *handle);
+
+/**
+ * Acquires the newest slot of the multiview sheet ring, as UTF-8 JSON (the same fields
+ * [`crate::ferrous_preview_shared_acquire_target`] fills — this is the same 3-slot shared-ring
+ * protocol, one texture per tile cell instead of one canvas):
+ *
+ * ```json
+ * {"width":1440,"height":810,"format":1,"ringSize":3,"consumerIndex":0,"consumers":1,"slot":1,
+ *  "generation":5,"textureHandle":"0x1a2b3c4","fenceHandle":"0x1a2b3c5","adapterLuid":123456,
+ *  "signalValue":7,"freeValue":8,"serial":12}
+ * ```
+ *
+ * `textureHandle`/`fenceHandle` are NT handles as **hex strings**, because a 64-bit handle does
+ * not survive a JSON number through a double-precision reader (`QJsonValue`); parse them as
+ * unsigned 64-bit. They are borrowed from the engine and stay valid while the generation is
+ * acquired: never `CloseHandle` them and never keep them past [`ferrous_multiview_grid_release`].
+ * Open them on the adapter whose `adapterLuid` this reports; a different LUID cannot sample the
+ * texture, which is the case the shell must treat as "no picture" rather than guess.
+ *
+ * On success one reference is added to `generation`; pair it with
+ * [`ferrous_multiview_grid_release`], after sampling the fence up to `signal_value` and signalling
+ * `free_value` (from the frame-end hook, not from the sync).
+ *
+ * Codes: `FERROUS_OK` and one Rust-owned string (free it with [`crate::ferrous_string_free`]);
+ * `FERROUS_E_INVALID` for a null handle or `out`; `FERROUS_E_NOT_RUNNING` when the engine is not
+ * running **or no grid is enabled** (nothing will ever publish, so this is not a transient);
+ * `FERROUS_E_UNSUPPORTED` when this renderer cannot share a ring (the message says why);
+ * `FERROUS_E_AGAIN` while a grid is enabled and the sheet has not published yet (keep the last
+ * picture, ask again next tick); `FERROUS_E_BUSY` while a synchronous command holds the engine.
+ *
+ * # Safety
+ * `handle` must be live; `out` must be writable for one `char*`.
+ */
+FerrousCode ferrous_multiview_grid_acquire(struct FerrousEngine *handle, char **out);
+
+/**
+ * Releases one acquire of the multiview sheet (see [`ferrous_multiview_grid_acquire`]).
+ *
+ * Idempotent: a generation that was already released (or never acquired) is `FERROUS_OK`, so a
+ * doubled frame-end hook cannot turn into an error the shell has to explain. The consumer must
+ * have signalled `free_value` on the sheet's fence first; this call only drops the CPU-side lease.
+ *
+ * Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle; `FERROUS_E_NOT_RUNNING` when the
+ * engine is not running; `FERROUS_E_BUSY` while a synchronous command holds it.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_multiview_grid_release(struct FerrousEngine *handle, uint64_t generation);
+
+/**
+ * What the render loop last did with the grid, as UTF-8 JSON:
+ *
+ * ```json
+ * {"state":"running","active":true,"supported":true,"supportReason":null,
+ *  "sheet":{"width":1440,"height":810},
+ *  "grid":{"columns":3,"rows":3,"tileWidth":480,"tileHeight":270},
+ *  "tiles":{"requested":9,"served":9,"drawn":9},
+ *  "composes":391,"gpuMs":0.019,"perTileMs":0.0021,
+ *  "generation":5,"serial":12,"reason":null}
+ * ```
+ *
+ * - `active` is true while a sheet ring exists and the render loop is composing the request.
+ * - `sheet` is the ring's size; `grid` echoes the request with the derived tile size.
+ * - `tiles.drawn` is how many cells the last publish drew: a still grid draws none (the cells the
+ *   ring slot already holds are reused) and keeps the previous publication.
+ * - `gpuMs` is the last sheet pass's GPU time (the whole pass, all drawn cells) and `perTileMs`
+ *   that divided by `tiles.drawn` — the number the GPU budget is stated in (0.005 ms per tile).
+ * - `reason` says why a tile shows nothing (a scene with no item, a source waiting for its first
+ *   frame) or why the sheet is not composing (the renderer cannot share, the request is invalid).
+ * - `state` is this poll's lifecycle (`running`/`starting`/`applying`/`failed`/`busy`).
+ *
+ * Polling is cheap and never blocks: a `try_lock` miss reports `"state":"busy"` with
+ * `active:false` instead of waiting, and nothing is recorded as an error. The returned string is
+ * owned by Rust; free it with [`crate::ferrous_string_free`] exactly once.
+ *
+ * Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle or `out`; `FERROUS_E_ENGINE` if the
+ * document cannot be serialised (practically impossible).
+ *
+ * # Safety
+ * `handle` must be live; `out` must be writable for one `char*`.
+ */
+FerrousCode ferrous_multiview_grid_status(struct FerrousEngine *handle, char **out);
+
+/**
  * Polls at most one event into `out`.
  *
  * Returns 1 when an event was written, 0 when the queue is empty, and `FERROUS_E_INVALID` (-1)

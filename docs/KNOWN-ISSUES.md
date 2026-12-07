@@ -188,3 +188,4 @@ triaged fastest; do not inflate a cosmetic issue to jump the queue.
 - a missing per-source cost;
 - an older build's behaviour already listed as fixed here: ask for the retest on the current build
   first.
+| KI-33 | Scenes | **Duplicating a scene can stall the verify suite after an injected compositor failure.** Verify case 457 passes standalone (copy inserted after the original, fresh ids, independent visibility, removal restores state), but in a full run that has already executed the device-loss block it makes no progress and the suite watchdog aborts. The app-level effect (a real driver reset, then Duplicate) is unproven; the action writes the collection through the same `setCollectionJson` path every other scene edit uses. Reproduce standalone with `--verify-from 457 --verify-to 458`. | Duplicate a scene after forcing a device loss; if the shell stalls, the blocking call is the collection apply on a CPU-fallback compositor. |

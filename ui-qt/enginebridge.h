@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QLibrary>
 #include <QMutex>
+#include <QPointer>
 #include <atomic>
 #include <QObject>
 #include <QSet>
@@ -44,6 +45,8 @@ class ProfileStore;
 //   1. FERROUS_FFI_DLL (or the FERRROUS_FFI_DLL spelling from the task brief)
 //   2. <exe dir>\ferrous_ffi.dll
 //   3. <exe dir>\..\..\target\release\ferrous_ffi.dll
+class QWindow;
+
 class EngineBridge final : public QObject
 {
     Q_OBJECT
