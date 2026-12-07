@@ -875,8 +875,8 @@ Rectangle {
                     // Qt 6.8's Accessible attached type has no value interface, so the
                     // gain reduction is carried by the description (and the bar's width).
                     Accessible.description: qsTr("Ceiling %1, gain reduction %2")
-                                            .arg(mixerBridge.limiterThresholdText,
-                                                 mixerBridge.limiterReductionText)
+                                            .arg(mixerBridge.limiterThresholdText || "—")
+                                            .arg(mixerBridge.limiterReductionText || "—")
 
                     HoverHandler { id: limiterHover }
                     FerrousToolTip {
