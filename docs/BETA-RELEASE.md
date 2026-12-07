@@ -62,7 +62,7 @@ accessibility/DPI pass, and a package + soak.** The items below are post-beta ev
 | Panels for library ABIs | templates, scene doctor, watchdog, loudness advice, automation, chat rules, stream services, update: ABIs exist, no panels | Library-only |
 | HDR / 10-bit (P2-3) | preview is BGRA8; RGBA16F reserved and refused | Product decision |
 | Real TDR / hardware matrix | forced-loss testing only; no real TDR on this machine yet | Hardware day |
-| Signed update check | no update call; `ferrous-update-ffi` not staged | Not wired |
+| Signed update check | Qt ships the **unsigned GitHub releases check** (`UpdateBridge`, About → Check for updates; `docs/wip/ui-parity/UPDATE-CHECK.md`); the signed-manifest path (`ferrous-update-ffi`) has no published manifest URL/key and is still not wired | GitHub check shipped; signed path not wired |
 
 **Rule for the owner:** if a bullet in §6 or the release note is not in the left table of §1.1,
 it is a bug in the note, not a feature.

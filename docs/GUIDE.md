@@ -330,9 +330,10 @@ tell a network problem from an encoder problem.
 - Settings, scenes, profiles and logs live in `%APPDATA%\Ferrous Studio`. **File → Open config
   folder** opens it.
 - Recordings and replay clips go to the folder in Settings → Recording (Videos by default).
-- Ferrous Studio has no telemetry. The startup update check asks GitHub for the latest release; it
-  can be turned off in Settings → General. The diagnostics zip is created only when you ask for it,
-  and secrets are removed.
+- Ferrous Studio has no telemetry. The Qt shell's update check is user-initiated from About (it is
+  not run at startup and has no Settings toggle); when used it asks GitHub for the latest public
+  release and sends only the standard request headers plus the app version as the user agent.
+  The diagnostics zip is created only when you ask for it, and secrets are removed.
 - Updates are installed by running the newer installer over the current one; settings, profiles,
   scenes and plugins are kept.
 

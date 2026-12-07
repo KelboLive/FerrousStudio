@@ -63,7 +63,6 @@ Rectangle {
 
     // The last tile row whose menu is open.
     property int selectedTile: -1
-
     function applyPreset(columns, rows) {
         if (!multiviewBridge.available)
             return
@@ -106,6 +105,22 @@ Rectangle {
     property var projectorController: null
     readonly property int openProjectorCount: projectorController
                                               ? projectorController.openCount : 0
+
+    // The source projector is a QML singleton owned by the engine (Main.qml is not this change's
+    // to edit), so the panel only hands it the two things it cannot know: the engine bridge and a
+    // window component. The controller owns the window it builds from this component, which is
+    // what lets an open projector outlive this dock.
+    Component {
+        id: sourceProjectorComponent
+
+        SourceProjectorWindow {
+        }
+    }
+
+    Component.onCompleted: {
+        SourceProjectorController.engineObject = engineBridge
+        SourceProjectorController.setWindowFactory(sourceProjectorComponent)
+    }
 
     // The controller's own state for one multiview projector row, or null when it is closed.
     // Reading `projectorStates` here is what makes the card re-evaluate when the controller's
@@ -160,6 +175,61 @@ Rectangle {
     function closeProjector(index) {
         if (root.projectorController !== null)
             root.projectorController.closeProjectorIndex(index)
+    }
+
+    // ------------------------------------------------------ source projector
+    // The active scene's projectable items: the engine's own list, minus groups (a group is a
+    // container, not a picture). A hidden item is still projectable - the engine's watch forces
+    // the single item visible when it composes it - so visibility is not a filter here.
+    function sourceRows() {
+        const rows = engineBridge.sourceRows
+        const out = []
+        for (let i = 0; i < rows.length; ++i) {
+            if (rows[i].isGroup === true)
+                continue
+            out.push(rows[i])
+        }
+        return out
+    }
+
+    function sourceRowName(row) {
+        return row.name !== undefined && String(row.name) !== ""
+               ? String(row.name) : qsTr("source %1").arg(Number(row.id))
+    }
+
+    function sourceProjectorOpen(row) {
+        return SourceProjectorController.active
+               && Number(SourceProjectorController.sourceId) === Number(row.id)
+    }
+
+    function sourceProjectorRefusal(row) {
+        return SourceProjectorController.openRefusal(Number(row.id))
+    }
+
+    // Why the row's key cannot act, in the controller's own words: a disabled key is never silent
+    // for a keyboard or screen-reader user.
+    function sourceProjectorDescription(row) {
+        if (root.sourceProjectorOpen(row))
+            return qsTr("Closes the source projector window.")
+        const refusal = root.sourceProjectorRefusal(row)
+        if (refusal !== "")
+            return qsTr("Unavailable: %1").arg(refusal)
+        if (SourceProjectorController.active)
+            return qsTr("Replaces the open source projector: the engine composes one watched "
+                        + "source at a time, so this window moves to the new item.")
+        return qsTr("Opens a window showing only this source, composed alone at about 30 fps.")
+    }
+
+    function openSourceProjector(row) {
+        // A 960x540 window centred on the first screen, like the egui shell's 800x450 default.
+        const screens = Qt.application.screens
+        const screen = screens.length > 0 ? screens[0] : null
+        const w = Math.max(320, screen ? Math.min(960, screen.width - 80) : 960)
+        const h = Math.max(180, Math.round(w * 9 / 16))
+        const x = screen ? Math.round(screen.x + (screen.width - w) / 2) : 120
+        const y = screen ? Math.round(screen.y + (screen.height - h) / 2) : 120
+        SourceProjectorController.open(Number(row.id), root.sourceRowName(row), "", false,
+                                       x, y, w, h)
     }
 
     function sceneNames() {
@@ -1081,6 +1151,133 @@ Rectangle {
                                                                             tileMenuKey)
                                     Keys.onEnterPressed: root.openTileMenu(modelData.index,
                                                                            tileMenuKey)
+                                }
+                            }
+                        }
+                    }
+
+                    Rule {}
+
+                    // -------------------------------------------- source projector
+                    // The multiview config has no source list, so this reads the *active scene's*
+                    // items (`engineBridge.sourceRows`) - the same list the Sources dock shows.
+                    // One item is composed alone at ~30 fps while a window is open, and only one
+                    // source is watched at a time, which is why Open replaces rather than adds.
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.space2
+
+                        SectionLabel {
+                            Layout.fillWidth: true
+                            text: qsTr("SOURCE PROJECTOR")
+                        }
+
+                        StatusChip {
+                            Layout.alignment: Qt.AlignVCenter
+                            text: !SourceProjectorController.active
+                                  ? qsTr("CLOSED")
+                                  : (SourceProjectorController.live ? qsTr("LIVE")
+                                                                    : qsTr("OPEN"))
+                            tone: !SourceProjectorController.active
+                                  ? Theme.muted
+                                  : (SourceProjectorController.live ? Theme.ok : Theme.warn)
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: qsTr("One source on its own in a projector window: the engine "
+                                   + "composes that item alone, about 30 times a second, and the "
+                                   + "window reads the picture back. One source at a time - "
+                                   + "opening another replaces the watch.")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: SourceProjectorController.active
+                        text: (SourceProjectorController.sourceName !== ""
+                               ? SourceProjectorController.sourceName : qsTr("source"))
+                              + " \u00b7 " + SourceProjectorController.state
+                        color: Theme.muted
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMicro
+                        elide: Text.ElideRight
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: SourceProjectorController.reason !== ""
+                        text: SourceProjectorController.reason
+                        color: Theme.warn
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: root.sourceRows().length === 0
+                        text: qsTr("The active scene has no sources to project.")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMicro
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Repeater {
+                        model: root.sourceRows()
+
+                        RowLayout {
+                            id: sourceProjectorRow
+
+                            Layout.fillWidth: true
+                            spacing: Theme.space2
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: root.sourceRowName(modelData)
+                                color: Theme.text
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontTable
+                                elide: Text.ElideRight
+                            }
+
+                            FerrousButton {
+                                Layout.alignment: Qt.AlignVCenter
+                                compact: true
+                                Layout.minimumWidth: 62
+                                text: root.sourceProjectorOpen(modelData) ? qsTr("Close")
+                                                                         : qsTr("Project")
+                                selected: root.sourceProjectorOpen(modelData)
+                                enabled: root.sourceProjectorOpen(modelData)
+                                         || root.sourceProjectorRefusal(modelData) === ""
+                                Accessible.name: (root.sourceProjectorOpen(modelData)
+                                                  ? qsTr("Close the source projector for %1")
+                                                  : qsTr("Open a source projector for %1"))
+                                                 .arg(root.sourceRowName(modelData))
+                                Accessible.description: root.sourceProjectorDescription(modelData)
+                                onClicked: {
+                                    if (root.sourceProjectorOpen(modelData))
+                                        SourceProjectorController.close()
+                                    else
+                                        root.openSourceProjector(modelData)
+                                }
+
+                                FerrousToolTip {
+                                    text: {
+                                        if (root.sourceProjectorOpen(modelData))
+                                            return qsTr("Close the source projector window")
+                                        const refusal = root.sourceProjectorRefusal(modelData)
+                                        return refusal !== ""
+                                               ? refusal
+                                               : qsTr("Show only this source in its own window")
+                                    }
+                                    shown: parent.hovered && !verifyMode
+                                    hoverDelay: 300
                                 }
                             }
                         }

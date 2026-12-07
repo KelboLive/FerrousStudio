@@ -486,11 +486,11 @@ ui-qt\build\ferrous_qt.exe 2> ui-qt\build\stderr.log
 | `performance` | Performance | tabbed bottom-right | `PerformancePanel` (30 s CPU/process/GPU/frame/GPU-time graphs, stage costs, encoder card) |
 | `link` | Ferrous Link | **closed** tab in the bottom-right Stats group; View → Ferrous Link dock | `LinkPanel` (Link senders with target/codec/fps/bitrate/state, running receivers with jitter/loss/late/decode/window and a per-receiver Reset) |
 | `browser` | Browser | **closed** tab in Controls; View → Browser | `BrowserPanel` + WebView2 child |
-| `soundboard` | Soundboard | **closed** tab in the bottom-right group; View → Soundboard | `SoundboardPanel` (4×4 pad grid + `PadEditor`) |
+| `soundboard` | Soundboard | **closed** tab in the bottom-right group; View → Soundboard | `SoundboardPanel` (4×4 pad grid + `PadEditor`), engine-backed playback via `SoundboardStore` |
 | `tiktok` | TikTok LIVE | **closed** tab in Controls; View → TikTok LIVE | `TikTokDock` (sign-in, title/category/mature, Go Live) |
 | `tiktok-chat` | TikTok LIVE Chat | **closed** tab in the bottom-right group; View → TikTok LIVE Chat | `TikTokChatDock` (room feed + live numbers) |
-| `multiview` | Multiview | **closed** tab in the bottom-right group; View → Multiview / projectors dock | `MultiviewPanel` (geometry preview, tiles, grid/labels/safe-area, projector targets) |
-| `vertical` | Vertical | **closed** tab in the bottom-right group; View → Vertical canvas dock | `VerticalPanel` (scene plan, schematic canvas, presets/mode, safe area, per-source placements, Apply/Revert) |
+| `multiview` | Multiview | **closed** tab in the bottom-right group; View → Multiview / projectors dock | `MultiviewPanel` (geometry preview, tiles, grid/labels/safe-area, presets, projector targets and live program projector windows) |
+| `vertical` | Vertical | **closed** tab in the bottom-right group; View → Vertical canvas dock | `VerticalPanel` (live vertical target over the plan canvas, presets/mode, safe area, direct manipulation + numeric placements, Apply/Revert) |
 
 The default layout is built in `Main.qml::buildDefaultLayout()` with
 `addDockWidget`/`addDockWidgetAsTab`:
@@ -1151,12 +1151,13 @@ closed tab in the bottom-right Stats/Performance group, reopened from **View →
 Multiview / projectors dock**. It is a pure QML panel: no native child HWND, no
 dock beyond KDDW, no engine handle.
 
-> **This panel edits and previews configuration only.** The P1-6 auxiliary
-> renderer (the one that draws scene textures into these rectangles and opens
-> projector windows) does not exist yet. Nothing here drives a compositor, opens
-> a window or sends a command to the engine. The dock says so in a banner, and
-> each preview tile is labelled `P1-6 renders here`. The rectangles are exactly
-> what that renderer will receive.
+> **This panel edits configuration and opens real windows.** Program projectors
+> are live: each one draws the engine's program ring through its own fence lease
+> (up to three windows with the Preview dock also drawing), with screen choice,
+> fullscreen and Esc. Scene/multiview targets are refused with the engine's
+> reason because the engine publishes only program/preview/vertical targets. The
+> grid tiles remain a geometry preview - there is no CPU/GPU N-up compositor in
+> the dock.
 
 `MultiviewPanel.qml` is the dock; `multiviewbridge.{h,cpp}` is the data layer
 over `crates/ferrous-multiview-ffi` (header
@@ -1934,7 +1935,7 @@ path (`Toolbar.openViewMenu()` → native Menu → `menuOpenChanged`) is covered
 the `--verify` airspace cases; the menu item itself calls the same
 `browserToggleRequested` handler used by the dock.
 
-## Soundboard dock (stub audio)
+## Soundboard dock (real playback)
 
 The egui **Soundboard** dock (`app.rs:4456-4793`) is ported as
 `SoundboardPanel`, `SoundboardPad` and `PadEditor` (behaviour/API in
@@ -1948,28 +1949,37 @@ The dock hosts a 4-column / 4-row grid with `seedDemoPads: false`; production
 pads come from the persisted model. `SoundboardPanel`'s public API is
 unchanged.
 
-### Current wiring (no audio backend yet)
+### Playback
 
-The Rust Soundboard FFI is a follow-up. `SoundboardStore`
-(`soundboardstore.h/.cpp`, context property `soundboardStore`) is a small local
-adapter:
+`SoundboardStore` (`soundboardstore.h/.cpp`, context property `soundboardStore`)
+keeps the persisted pad document and drives the engine's own soundboard
+(`crates/ferrous-audio/src/soundboard.rs`: decode once to 48 kHz stereo, LRU clip
+cache, bounded voices, mixed into the permanent **SNDBRD** mixer channel) through
+the FFI added in `ferrous-ffi/src/soundboard.rs`:
 
-| Component signal | Stub behaviour |
+| Component signal | Store action |
 |---|---|
-| `padTriggered(pad)` | `[soundboard] padTriggered …` log + status bar `soundboard: triggered <label> · <hold>` |
-| `padReleased(padId)` | `[soundboard] padReleased …` log + status bar |
-| `stopAllRequested()` | `[soundboard] stopAllRequested` log + status bar |
-| `padAdded(pad)` / `padRemoved(padId)` / `padPatched(patch)` | rewrite the whole pad model to JSON (`QSaveFile`, atomic) |
-| `browseRequested(padId)` | status/log only; the native file picker comes with the backend |
+| `padTriggered(pad)` | `ferrous_soundboard_play` with the pad's id, resolved file, volume, mode and retrigger |
+| `padReleased(padId)` | `ferrous_soundboard_release` (Hold pads) |
+| `stopAllRequested()` | `ferrous_soundboard_stop_all` |
+| `padAdded` / `padRemoved` / `padPatched` | rewrite the whole pad model to JSON (`QSaveFile`, atomic) |
+| `browseRequested(padId)` | opens the file picker; the chosen path is persisted in the pad document |
 
-No audio is played or stopped, and the pad visual is still driven by the
-component's own state machine (`setPadPlaying()` stays available for the real
-engine). The status bar line sits next to the engine chips and is hidden while
-no action has happened. `settings.soundboard.pads[].hotkey` is registered by the
-global hotkey bridge (see “Global hotkeys”); a press calls
-`SoundboardPanel.triggerPad()` through that path, but `RegisterHotKey` has no
-release event, so a momentary pad is treated as a one-shot and Hold-pad release
-stays with the pad/editor.
+The pad lamps come from `ferrous_soundboard_playing_json` (4 Hz while something
+sounds, idle otherwise), not from a local fake timer. Ducking is live-only
+(`ferrous_soundboard_set_ducking`, clamped -60..0 dB, up to 64 channel ids). The
+engine has no per-pad "stop" call: a latch stop re-issues the play with
+`STOP_IF_PLAYING` once the poll confirms the pad is sounding (a sub-250 ms double
+press lands one poll late; stated in the lane doc). The status bar line sits next
+to the engine chips and is hidden while no action has happened.
+`settings.soundboard.pads[].hotkey` is registered by the global hotkey bridge
+(see “Global hotkeys”); a press calls `SoundboardPanel.triggerPad()` through that
+path, but `RegisterHotKey` has no release event, so a momentary pad is treated as
+a one-shot and Hold-pad release stays with the pad/editor.
+
+Audible verification (the strip meter, ducking and format support) needs a real
+audio device and is the one open item of
+`docs/wip/ui-parity/SOUNDBOARD-PLAYBACK.md` §5.
 
 The document is `ferrous.soundboard-pads` schema 1:
 

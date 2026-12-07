@@ -20,6 +20,9 @@ build, run `ferrous_qt`, or commit; the main session integrates and gates each b
 | L10 Canvas direct editing (16:9 + 9:16) | implemented; smoke 438-447 (program resize read-back, vertical staged move); captures `canvas-edit-program/vertical.png` |
 | L11 Soundboard playback | implemented; engine FFI + store + panel; 39+5 FFI tests; header regenerated |
 | L12 Concurrent projector consumers | implemented; two-window smoke: distinct consumer indexes, `consumers=3/3`, close one leaves the other live |
+| L13 Update check (GitHub) | implemented in Qt's About dialog; user-initiated only, no startup request; signed manifest path still needs a published URL/key |
+| L14 Source projector | implemented; engine watch/source-view FFI + one window; smoke 446-447 live 1280x720, watch cleared on close |
+| L15 Pipeline audits (encode/render, preview, Link) | read-only audits running; candidates go to docs/wip/perf/ before any change |
 | Settings staged diff | committed `b8a7a88` |
 | Snapshot / vertical PVW | implemented; snapshots land in Pictures/Ferrous Studio |
 

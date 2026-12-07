@@ -545,3 +545,28 @@ and PROJECTOR-OUTPUT.md).
   foreign-adapter re-acquire loop (LUID remembered). Smoke 165-168: two windows hold distinct
   consumer indexes, both live, `consumers=3/3`; close one, the other stays live; close the last and
   the dock still owns the ring (`owners=1`).
+
+### 2026-12-07 - update check, source projector, packaged long run
+
+- **Update check (GitHub, user-initiated).** `UpdateBridge` ports `app/src/update.rs`: async `GET
+  https://api.github.com/repos/KelboLive/FerrousStudio/releases/latest` with the same headers and a
+  10 s bound, numeric semver compare against `applicationVersion()`, drafts/prereleases ignored, and
+  a specific reason for offline/HTTP/rate-limit/JSON/version failures. About gains **Check for
+  updates** plus a status line and **Open release page**; nothing downloads or installs and there is
+  no startup request. Qt Network is linked (package-qt stages it via windeployqt). Docs:
+  `docs/wip/ui-parity/UPDATE-CHECK.md`. Build fix found by the gate: the request construction was a
+  most-vexing-parse function declaration; brace-init fixed it.
+- **Source projector (one watched source).** The engine already composed a watched item alone at
+  30 fps (`watch_source`/`source_view`); new FFI `ferrous_engine_watch_source` and
+  `ferrous_engine_source_view` (caller-owned buffer, size query, serial gating) plus
+  `SourceProjectorController`/`SourceProjectorItem` and `SourceProjectorWindow.qml`. One window at a
+  time (the engine watches one id); opening another replaces it with the reason, close/hide clears
+  the watch. Smoke 446-447: opened on Display, `live 1280x720`, `14 fps`, close cleared the watch,
+  0 failures. Docs: `docs/wip/ui-parity/SOURCE-PROJECTOR.md`.
+- **Packaged long run (not the full 30 minutes).** The soak script's wrapper exited early (exit 1)
+  after starting the recording; the app kept recording, and the app's own hotkey finalized the file
+  at 25.7 min. Manual ffprobe on that file: container 1540.86 s; h264 1920x1080 r/avg 60/60 (the
+  shell applied its compiled defaults, not the soak's requested 720p30); **92,430 video packets**,
+  first 0 / last 1540.483 s, **0 PTS gaps > 1.5 frames, max gap 16.67 ms** (exactly one frame);
+  audio first -0.021 / last 1540.821, **A/V last delta 0.338 s** (gate 0.5); 63.2 MB. A clean
+  30-minute run on the final artifact is still owed before release.

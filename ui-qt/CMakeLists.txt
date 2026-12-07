@@ -17,7 +17,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Quick QuickControls2 Gui Widgets)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Quick QuickControls2 Gui Widgets Network)
 find_package(KDDockWidgets-qt6 2.5 REQUIRED)
 
 qt_standard_project_setup()
@@ -121,6 +121,11 @@ qt_add_executable(ferrous_qt
     vst3editorhost.cpp
     vst3bridge.h
     vst3bridge.cpp
+    updatebridge.h
+    updatebridge.cpp
+    # Source projector: SourceProjectorController (QML_SINGLETON) + SourceProjectorItem.
+    sourceprojectorwindow.h
+    sourceprojectorwindow.cpp
 )
 
 set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
@@ -149,6 +154,7 @@ set(FERROUS_QML_FILES
     SceneRow.qml
     SourcesPanel.qml
     SourceRow.qml
+    SourceProjectorWindow.qml
     AddSourceMenu.qml
     SourceEditor.qml
     SourceField.qml
@@ -328,6 +334,7 @@ target_link_libraries(ferrous_qt PRIVATE
     Qt6::Quick
     Qt6::QuickControls2
     Qt6::GuiPrivate
+    Qt6::Network
     KDAB::kddockwidgets
     WebView2Loader
     d3d11

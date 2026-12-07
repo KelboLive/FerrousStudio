@@ -524,7 +524,7 @@ Rectangle {
         // when that size is actually missing.
         if (!root.canvasEditingActive || root.selectedSourceId <= 0)
             return
-        const items = root.programItems
+        const items = root.programCanvasItems()
         for (let i = 0; i < items.length; ++i) {
             if (Number(items[i].id) === Number(root.selectedSourceId) && items[i].hasSize)
                 return

@@ -58,7 +58,7 @@ The Qt shell has **16 KDDW dock ids** (`ui-qt/Main.qml:700-918`) and persists th
 | `stats` | Stats | tabbed bottom-right | Live engine readouts from a 250 ms sample, output/destination table, "Choose stats"; `StatsPanel` | `d9152ba` (ABI `07ea8b7`) |
 | `performance` | Performance | tabbed bottom-right | 30 s CPU/GPU/frame/GPU-time graphs, stage costs, encoder card; per-source cost is **not exposed** (KI-24); `PerformancePanel` | `d9152ba` |
 | `browser` | Browser | **closed** tab in Controls; View → Browser | WebView2 native child over `BrowserPanel.browserItem`, with the airspace guard | `cecc4e6`, `03bcfcb` |
-| `soundboard` | Soundboard | **closed** tab in the bottom-right group; View → Soundboard | 4x4 pad grid + inline editor, persisted pad JSON. **No audio backend**: trigger/release log only | `a3363b7`; `ui-qt/README.md` "Soundboard dock (stub audio)" |
+| `soundboard` | Soundboard | **closed** tab in the bottom-right group; View → Soundboard | 4x4 pad grid + inline editor, persisted pad JSON, **engine-backed playback** through `soundboardstore` (`ferrous_soundboard_play/release/stop_all/playing_json/set_ducking`) | `a3363b7`, `47884ad` |
 | `tiktok` | TikTok LIVE | **closed** tab in Controls; View → TikTok LIVE | Headless service through `ferrous_tiktok_ffi.dll`; stream key handed off without echoing | `0e3057c` |
 | `tiktok-chat` | TikTok LIVE Chat | **closed** tab in the bottom-right group; View → TikTok LIVE Chat | Bounded room feed + live numbers | `3fd7f05` |
 | `multiview` | Multiview | **closed** tab in the bottom-right group; View → Multiview / projectors dock | Config/geometry preview + presets (2x2/3x2/3x3/1+5), 27 px tile rows, real projector cards (CLOSED/OPEN/LIVE, screen, Open/Close/Close all) backed by the program shared ring; no CPU multiview grid compositor | `c584267` (ABI `1959504`), `10c2ca2` |
@@ -68,12 +68,12 @@ Not in the shell yet (do not describe these as present):
 
 | Item | State | Reference |
 |---|---|---|
-| Preview canvas editing (drag/resize/8 handles/rotate/crop/snapping) | Absent; transform is numeric/slider through Properties (the Vertical canvas has its own placement handles) | `ui-qt/README.md`; KNOWN-ISSUES KI-03 |
+| Preview canvas editing (drag/resize/8 handles/rotate/crop/snapping) | **Done** (`47884ad`): `CanvasEditor.qml` on both the program and vertical canvases; groups stay move-only | `docs/wip/ui-parity/CANVAS-EDITING.md` |
 | Studio Mode / transitions / live vertical texture | **Done** (`10c2ca2`): 16:9 preview pane off by default, GPU transition mix, vertical target bound in the dock | `docs/wip/ui-parity/{STUDIO-MODE,TRANSITIONS-GPU}.md` |
 | Multiview grid compositor (a rendered N-up program grid) | Absent; the panel edits `ferrous.multiview/1` and draws the geometry, and projector windows are live | `c584267`, P1-6 |
 | Projector windows | **Done** (`10c2ca2`): program projector windows on the shared ring, per-scene targets refused with the engine reason | `docs/wip/ui-parity/PROJECTOR-OUTPUT.md` |
 | Hotkey record-a-chord capture | **In progress in the working tree**: `ui-qt/hotkeysbridge.{h,cpp}` plus the Settings/Hotkeys QML (`SettingsDialog.qml`, `SettingsField.qml`, `Main.qml`, new `HotkeyListField.qml`) are modified at HEAD `71eb427` (capture object, `resolveChord`, row transforms). Committed state is the typed Keys field + read-only registration panel | `ff220f5`; `git status ui-qt` |
-| Soundboard audio playback and file picker | Absent (stub store) | `a3363b7` |
+| Soundboard audio playback | **Done** (`47884ad`): engine soundboard over FFI, store + panel wiring; the audible-device pass is manual | `docs/wip/ui-parity/SOUNDBOARD-PLAYBACK.md` |
 | Tray, update check, crash-reporter UI, OS file drop/drag-out, image clipboard | Absent from `ui-qt` (tree search at HEAD) | §4 rows below |
 
 ### 1.2 View menu and toolbar (actual entries)

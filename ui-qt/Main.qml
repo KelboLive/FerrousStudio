@@ -436,6 +436,7 @@ ApplicationWindow {
     property real verifyCanvasY: 0
     property real verifyCanvasScaleX: 1
     property real verifyCanvasScaleY: 1
+    property real verifySourceProjectorId: 0
     property bool verifySoloBefore: false
     property real verifyMasterBefore: 0
     property string verifyDeviceBefore: ""
@@ -8737,6 +8738,63 @@ ApplicationWindow {
                 }
                 break
             case 446:
+                // Source projector: the engine composes the one watched item; the window
+                // must come up on that frame (one watch at a time). Prefer a test pattern
+                // that is visible in the active scene: a capture source may be starting.
+                {
+                    const sources = engineBridge.sources
+                    let pick = null
+                    for (let i = 0; i < sources.length; ++i) {
+                        const row = sources[i]
+                        const visible = row.effectiveVisible !== undefined
+                                        ? row.effectiveVisible === true
+                                        : row.visible !== false
+                        if (visible && String(row.kind || "") !== "group"
+                                && String(row.kind || "") === "test_pattern") {
+                            pick = row
+                            break
+                        }
+                    }
+                    if (pick === null) {
+                        const rows = previewPanel.programCanvasItems().filter(function (row) {
+                            return row.hasSize && !row.isGroup && row.visible
+                        })
+                        pick = rows.length > 0 ? rows[0] : null
+                    }
+                    root.verifySourceProjectorId = pick !== null ? Number(pick.id) : 0
+                    if (!SourceProjectorController.active)
+                        root.verifyWaitTicks = 0
+                    const opened = pick !== null
+                        && SourceProjectorController.open(root.verifySourceProjectorId,
+                                                          String(pick.name), "", false, 80, 80,
+                                                          480, 270)
+                    console.log("[verify] source projector open:", opened,
+                                "| id:", root.verifySourceProjectorId,
+                                "|", SourceProjectorController.report())
+                    root.verifyAssert("source projector opened for a sized source",
+                                      opened && SourceProjectorController.active)
+                }
+                break
+            case 447:
+                // The watch composes at 30 fps; on a loaded full run the first picture can
+                // take a few ticks. Wait bounded instead of asserting on one.
+                if (!SourceProjectorController.live && SourceProjectorController.active
+                        && root.verifyWaitTicks < 20) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 446
+                    break
+                }
+                console.log("[verify] source projector live:", SourceProjectorController.live,
+                            "|", SourceProjectorController.sourceSize,
+                            "|", SourceProjectorController.report())
+                root.verifyAssert("source projector receives the watched frame",
+                                  SourceProjectorController.live
+                                  && SourceProjectorController.sourceSize !== "")
+                SourceProjectorController.close()
+                root.verifyAssert("source projector close clears the watch",
+                                  !SourceProjectorController.active)
+                break
+            case 448:
                 // Toast row (owner pass): the chip family at 100 % — ok, a long
                 // warn, and an UNDO. Shown here, captured on the next tick, so
                 // the delegates have laid out before the grab.
@@ -8744,7 +8802,7 @@ ApplicationWindow {
                 toasts.show("Display capture lost: display FIXTURE-GONE is gone", "warn")
                 toasts.show("Microphone removed", "ok", "undo:sources")
                 break
-            case 447:
+            case 449:
                 root.verifyAssert("toasts: three chip rows are visible", toasts.count === 3)
                 dockLayout.captureRoot(verifyDir + "/toast-chips.png")
                 toasts.dismissAll()

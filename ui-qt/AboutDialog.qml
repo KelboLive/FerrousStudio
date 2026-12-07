@@ -7,7 +7,7 @@ import QtQuick.Layouts
 // Every value here is live data or a documented fact, not a marketing string:
 //   * wordmark and product name: brand text, the same "FERROUS" the app bar uses;
 //   * version: Qt.application.name / .version, which QML reads straight from
-//     QGuiApplication::setApplicationName/Version (main.cpp:161-165; the
+//     QGuiApplication::setApplicationName/Version (main.cpp:248-253; the
 //     version is the workspace Cargo.toml value compiled in as
 //     FERROUS_APP_VERSION, "dev" only when the define is missing). This file
 //     hardcodes no beta or version string, and an unset value is reported as
@@ -22,14 +22,16 @@ import QtQuick.Layouts
 //     %LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log, overridable with
 //     FERROUS_LOG_DIR (enginebridge.h:514-519). This shell has no crash-reporter
 //     UI (docs/QT-UI-INVENTORY.md:76,180), so the log is the crash record;
-//   * update state: docs/BETA-RELEASE.md:65 records "no update call;
-//     ferrous-update-ffi not staged". Downloads publish SHA-256 hashes in
+//   * update state: UpdateBridge performs the user-initiated check against the
+//     same GitHub endpoint the egui app uses (app/src/update.rs:12), and the
+//     live result, the compared versions and a plain reason for every failure
+//     are bridge properties. Nothing checks at startup, and nothing is ever
+//     downloaded or installed. Release downloads publish SHA-256 hashes in
 //     SHA256SUMS and in the release note (docs/BETA-RUNBOOK.md steps 12-13).
 //
-// This build has no updater and no upload, so the surface has no check button,
-// no download control and no progress state. The only action opens the existing
-// diagnostics bundle dialog, which builds a local zip the operator shares
-// himself. Static content only: no timer, no animation, no GPU pass.
+// The only action outside the update check opens the existing diagnostics
+// bundle dialog, which builds a local zip the operator shares himself. No
+// timer, no animation, no GPU pass.
 FerrousDialog {
     id: aboutDialog
 
@@ -40,14 +42,17 @@ FerrousDialog {
     objectName: "aboutDialog"
     footerText: qsTr("GPL-3.0-or-later")
 
-    // Main.qml owns the DiagnosticsDialog instance. About never calls a bridge
-    // itself, so opening this dialog cannot start a bundle or touch the engine.
+    // Main.qml owns the DiagnosticsDialog instance. About never calls the
+    // diagnostics or engine bridges itself, so opening this dialog cannot
+    // start a bundle or touch the engine; the update check is the one bridge
+    // call and it only runs when the user clicks.
     signal diagnosticsRequested()
 
-    // QGuiApplication::setApplicationVersion("0.2.0") in main.cpp:162. The same
-    // value is exposed to QML through Qt.application, so no new bridge property
-    // and no duplicated constant are needed. An empty value means the host did
-    // not set one: say so instead of showing a plausible-looking number.
+    // FERROUS_APP_VERSION (CMakeLists.txt:8-14 reads the workspace Cargo.toml;
+    // main.cpp sets QGuiApplication::setApplicationVersion, "dev" only when the
+    // define is missing). The same value is exposed to QML through
+    // Qt.application, so no duplicated constant is needed. An empty value means
+    // the host did not set one: say so instead of showing a plausible number.
     function versionText() {
         return Qt.application.version !== "" ? Qt.application.version
                                              : qsTr("version not reported")
@@ -68,6 +73,51 @@ FerrousDialog {
     // Return accepts the dialog; there is nothing to save, so it only closes.
     // Escape closes through FerrousDialog's closePolicy.
     onAccepted: close()
+
+    // The update check's live status. The result sentence mirrors the egui
+    // toasts (app/src/app.rs:800-824); every failure shows the bridge's own
+    // reason and is never dressed up as "up to date".
+    function updateStatusText() {
+        if (updateBridge.state === "checking")
+            return qsTr("Checking GitHub for the latest release…")
+        if (updateBridge.state === "error")
+            return updateBridge.reason !== "" ? updateBridge.reason
+                                              : qsTr("The check could not be completed.")
+        if (updateBridge.state === "available")
+            return qsTr("Ferrous Studio %1 is available. You have %2.")
+                   .arg(updateBridge.latestVersion)
+                   .arg(updateBridge.currentVersion)
+        if (updateBridge.state === "upToDate")
+            return qsTr("Ferrous Studio %1 is the latest version.")
+                   .arg(updateBridge.currentVersion)
+        if (updateBridge.lastChecked !== "")
+            return qsTr("Last checked %1. Run the check again for the current result.")
+                   .arg(updateBridge.lastChecked)
+        return qsTr("Not checked yet.")
+    }
+
+    function updateStatusColor() {
+        if (updateBridge.state === "available")
+            return Theme.accent
+        if (updateBridge.state === "upToDate")
+            return Theme.ok
+        if (updateBridge.state === "error")
+            return Theme.warn
+        return Theme.muted
+    }
+
+    // The result is spoken once when it lands; the status line is also a named
+    // StaticText, so it is read on navigation. There is no live region in Qt
+    // Quick, so Accessible.announce() is the equivalent (StatusBar.qml:30-51).
+    Connections {
+        target: updateBridge
+        enabled: aboutDialog.visible
+        function onChanged() {
+            if (updateBridge.state === "upToDate" || updateBridge.state === "available"
+                    || updateBridge.state === "error")
+                updateStatus.announceResult()
+        }
+    }
 
     component SectionLabel: Text {
         color: Theme.faint
@@ -108,6 +158,15 @@ FerrousDialog {
     }
 
     footerActions: [
+        FerrousButton {
+            text: updateBridge.checking ? qsTr("Checking…") : qsTr("Check for updates")
+            implicitHeight: Theme.controlMd
+            enabled: updateBridge.canCheck
+            Accessible.name: qsTr("Check for updates")
+            Accessible.description: qsTr("Asks GitHub for the latest Ferrous Studio release. "
+                                         + "One request; nothing is downloaded or installed.")
+            onClicked: updateBridge.checkNow()
+        },
         FerrousButton {
             text: qsTr("Close")
             implicitHeight: Theme.controlMd
@@ -319,28 +378,94 @@ FerrousDialog {
                 // --------------------------------------------------- updates
                 Column {
                     width: parent.width
-                    spacing: Theme.space1
+                    spacing: Theme.space2
 
                     SectionLabel {
                         text: qsTr("UPDATES")
                     }
 
+                    // The live status: the result, or the exact reason the check
+                    // was blocked. A failed request is an error state, never an
+                    // invented "up to date" (UpdateBridge never fakes a result).
+                    Text {
+                        id: updateStatus
+                        width: parent.width
+                        text: aboutDialog.updateStatusText()
+                        color: aboutDialog.updateStatusColor()
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontTable
+                        wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingTable
+                        lineHeightMode: Text.FixedHeight
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
+
+                        // Accessible is attached to this Text, so the announcement
+                        // has a real target.
+                        function announceResult() {
+                            Accessible.announce(text, Accessible.Polite)
+                        }
+                    }
+
+                    FactLine {
+                        visible: updateBridge.latestVersion !== ""
+                        label: qsTr("Latest release")
+                        value: updateBridge.latestVersion
+                    }
+
                     Text {
                         width: parent.width
-                        text: qsTr("This preview build does not check for or install updates.")
+                        visible: updateBridge.state === "available"
+                                 && updateBridge.releaseName !== ""
+                        text: updateBridge.releaseName
                         color: Theme.text
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable
                         wrapMode: Text.WordWrap
+                    }
+
+                    // Plain text on purpose: release notes are markdown, and a
+                    // tag or a link must render literally, not as rich text.
+                    Text {
+                        width: parent.width
+                        visible: updateBridge.state === "available"
+                                 && updateBridge.releaseNotes !== ""
+                        text: updateBridge.releaseNotes
+                        color: Theme.muted
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontTable
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
                         lineHeight: Theme.leadingTable
                         lineHeightMode: Text.FixedHeight
                     }
 
                     Text {
                         width: parent.width
-                        text: qsTr("Release downloads publish SHA-256 hashes in SHA256SUMS "
-                                   + "and in the release note. Compare them before running the "
-                                   + "installer.")
+                        text: qsTr("The check runs only when you ask; nothing runs at startup.")
+                        color: Theme.faint
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontMeta
+                        wrapMode: Text.WordWrap
+                    }
+
+                    FerrousButton {
+                        visible: updateBridge.canOpenRelease
+                        text: qsTr("Open release page")
+                        compact: true
+                        Accessible.name: qsTr("Open the release page on GitHub")
+                        Accessible.description: qsTr("Opens the release's web page in your "
+                                                     + "browser. Nothing is downloaded or installed.")
+                        onClicked: updateBridge.openReleasePage()
+                    }
+
+                    Text {
+                        width: parent.width
+                        text: qsTr("The check sends this build's version and nothing else: no "
+                                   + "account, machine or scene data. It never downloads, verifies "
+                                   + "or installs a file. Release downloads publish SHA-256 hashes "
+                                   + "in SHA256SUMS and in the release note; compare them before "
+                                   + "running the installer.")
                         color: Theme.muted
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable

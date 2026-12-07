@@ -21,6 +21,7 @@
 #include "studiobridge.h"
 #include "textscalebridge.h"
 #include "tiktokbridge.h"
+#include "updatebridge.h"
 #include "verticalbridge.h"
 #include "verticalpreviewcontroller.h"
 #include "vst3bridge.h"
@@ -756,6 +757,21 @@ int main(int argc, char *argv[])
         qInfo().noquote() << "migrate detail:"
                           << migrate.detail().split(QLatin1Char('\n')).constFirst();
 
+    // GitHub release check (the egui port, app/src/update.rs:12). User-initiated
+    // only: About -> "Check for updates" sends one request; there is no startup
+    // check and no periodic timer. The only write is the last-checked time in QSettings
+    // (an INI beside the layout fixture in evidence runs). It never downloads
+    // or installs anything - "Open release page" hands the URL to the browser.
+    UpdateBridge updates;
+    updates.setVerifyMode(verifyMode);
+    if (restoreMode || benchMode)
+        updates.setStoragePath(QDir(verifyDir).filePath(QStringLiteral("update-settings.ini")));
+    qInfo().noquote() << "update check:" << updates.endpoint()
+                      << "| current:" << updates.currentVersion()
+                      << "| last checked:"
+                      << (updates.lastChecked().isEmpty() ? QStringLiteral("never")
+                                                          : updates.lastChecked());
+
     PreflightBridge preflight(&bridge, &config);
     qInfo().noquote() << "preflight:" << (preflight.available() ? "available" : "unavailable")
                       << "| path:" << preflight.libraryPath()
@@ -938,6 +954,7 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("preflightBridge"), &preflight);
     qml.rootContext()->setContextProperty(QStringLiteral("diagnosticsBridge"), &diagnostics);
     qml.rootContext()->setContextProperty(QStringLiteral("migrateBridge"), &migrate);
+    qml.rootContext()->setContextProperty(QStringLiteral("updateBridge"), &updates);
     qml.rootContext()->setContextProperty(QStringLiteral("filtersBridge"), &filters);
     qml.rootContext()->setContextProperty(QStringLiteral("multiviewBridge"), &multiview);
     qml.rootContext()->setContextProperty(QStringLiteral("verticalBridge"), &vertical);
