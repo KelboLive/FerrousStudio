@@ -31,11 +31,13 @@ renderer will use later.
 | `ferrous_multiview_validate_displays_json(config, display_count, &out)` | the same, plus `"displays": [0..n-1]`, with display existence checked |
 | `ferrous_multiview_upgrade_json(config, &out)` | the same grid as a `ferrous.multiview/2` document, no projectors |
 | `ferrous_multiview_geometry_json(config, canvas_w, canvas_h, &out)` | `ferrous.multiview.geometry/1` |
+| `ferrous_multiview_sheet_json(config, sheet_w, sheet_h, tile_w, &out)` | `ferrous.multiview.sheet/1` (the live grid's tile-sized picture and its cost) |
 
 Codes: `0` OK, `-1` invalid argument (null, not UTF-8), `-3` canvas out of range, `-5` config does not validate,
 `-7` config over 1 MiB, `-8` panic caught. Every call is wrapped in `catch_unwind`; on failure `*out` is null.
 `validate` returns 0 with a result even for an invalid config (and for text that is not JSON: `invalid_json`);
-`geometry` and `upgrade` return `-5` with the first failing path in `last_error` (`... and N more`).
+`geometry`, `sheet` and `upgrade` return `-5` with the first failing path in `last_error` (`... and N more`);
+`sheet` also returns `-3` (message from the sheet module) for a tile width outside 16..=4096.
 
 ## Version negotiation
 
@@ -239,6 +241,47 @@ the tile). It is `null` (with `label_text`) when labels are off.
 returns `safe_area.rect` for the whole canvas and `safe_rect` per tile so a UI can draw guides; when `safe_area` is true,
 labels are anchored in the tile's `safe_rect` instead of the tile so they are not hidden by platform chrome or overscan.
 The grid itself is not moved.
+
+## Sheet: `ferrous.multiview.sheet/1`
+
+The document a **live grid** consumes (`docs/wip/perf/MULTIVIEW-DESIGN.md`, tier (a)): one picture of
+the programme scene at *tile* size, which the grid draws into every tile, plus the integer cost the
+GPU budget needs before a pixel changes.
+
+`ferrous_multiview_sheet_json(config, sheet_w, sheet_h, tile_w, &out)` — `sheet_w` x `sheet_h` is the
+canvas the grid is laid out in (the dock's 16:9 preview, or a projector's output size); `tile_w` is
+the picture's width, `16..=4096`. Its height is **derived** from the sheet's aspect (`tile_h =
+round(tile_w * sheet_h / sheet_w)`, made even) so the picture is a scaled copy of the canvas rather
+than a crop, and no letterboxing is applied twice.
+
+```json
+{ "schema": "ferrous.multiview.sheet/1",
+  "tile": { "width": 320, "height": 180 },
+  "sheet": { "width": 1280, "height": 720 },
+  "grid": { "columns": 3, "rows": 3 },
+  "tiles": [ { "index","scene","fit","label_text","dest_rect","uv" } ],
+  "empty_cells": [ ... ],
+  "cost": { "composePixels","copyPixels","sheetPixels",
+            "composeFractionOfSheet","copyFractionOfSheet",
+            "readbackBytes","readbackRowBytes","ringVramBytes" },
+  "warnings": [ { "code", "message" } ] }
+```
+
+`tiles[].dest_rect` and `tiles[].uv` are the **same** rectangles `ferrous_multiview_geometry_json`
+returns for that sheet — this call does not reimplement the grid, so the panel, the renderer and a
+projector cannot disagree. What it adds:
+
+| field | meaning |
+| --- | --- |
+| `cost.composePixels` | `tile_w * tile_h`: what one compose of the picture writes |
+| `cost.copyPixels` | the sum of every `dest_rect`: what the grid draws. Cannot exceed `sheetPixels`: the tiles partition the sheet |
+| `cost.sheetPixels` | `sheet_w * sheet_h`, the reference for the two fractions |
+| `cost.readbackBytes` | only if the picture is read back to the CPU: BGRA8 with each row padded to 256 bytes (`readbackRowBytes`) |
+| `cost.ringVramBytes` | only if the picture is published as a shared ring: 3 slots x BGRA8 at the tile size |
+
+64x36 to 16384x16384 for the sheet, `-3` outside it or for a tile width outside 16..=4096. The
+document is deterministic. `cargo run -p ferrous-multiview --example sheet` prints it for a given
+grid and tile size.
 
 ## Projector model
 

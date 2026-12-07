@@ -1602,3 +1602,117 @@ fn panics_are_contained() {
     assert_eq!(error::guard(|| panic!("boom")), FERROUS_MULTIVIEW_E_PANIC);
     assert!(last_error().contains("boom"));
 }
+
+// ---- sheet (the tile-sized picture a live grid draws) ----------------------------------------
+
+fn sheet_text(cfg: &str, w: u32, h: u32, tile: u32) -> Result<Value, i32> {
+    let mut out = std::ptr::null_mut();
+    let text = c(cfg);
+    let code = unsafe { ferrous_multiview_sheet_json(text.as_ptr(), w, h, tile, &mut out) };
+    if code == 0 {
+        Ok(serde_json::from_str(&take(out)).unwrap())
+    } else {
+        assert!(out.is_null());
+        Err(code)
+    }
+}
+
+fn sheet_of(cfg: &Value, w: u32, h: u32, tile: u32) -> Value {
+    sheet_text(&cfg.to_string(), w, h, tile)
+        .unwrap_or_else(|code| panic!("code {code}: {}", last_error()))
+}
+
+#[test]
+fn sheet_places_the_same_rectangles_as_the_geometry() {
+    for fit in ["contain", "cover", "stretch"] {
+        let cfg = with_tiles(9, fit);
+        let sheet = sheet_of(&cfg, 600, 338, 320);
+        let geom = geometry(&cfg, 600, 338);
+        assert_eq!(sheet["schema"], "ferrous.multiview.sheet/1");
+        assert_eq!(sheet["tile"]["width"], 320);
+        assert_eq!(sheet["tile"]["height"], 180); // 320 * 338 / 600 = 180.3
+        let a = sheet["tiles"].as_array().unwrap();
+        let b = geom["tiles"].as_array().unwrap();
+        assert_eq!(a.len(), 9, "{fit}");
+        for (s, g) in a.iter().zip(b) {
+            assert_eq!(s["index"], g["index"]);
+            assert_eq!(s["dest_rect"], g["dest_rect"], "{fit}");
+            assert_eq!(s["uv"], g["uv"], "{fit}");
+            assert_eq!(s["label_text"], g["label_text"]);
+        }
+        assert_eq!(sheet["empty_cells"], geom["empty_cells"]);
+    }
+}
+
+#[test]
+fn sheet_cost_is_the_arithmetic_the_budget_quotes() {
+    let cfg = with_tiles(9, "contain");
+    let sheet = sheet_of(&cfg, 1280, 720, 320);
+    let cost = &sheet["cost"];
+    // docs/wip/perf/MULTIVIEW-DESIGN.md 3: one 320x180 compose is 6.25 % of a 1280x720 pass.
+    assert_eq!(cost["composePixels"], 57_600);
+    assert_eq!(cost["sheetPixels"], 921_600);
+    assert_eq!(cost["composeFractionOfSheet"], 0.0625);
+    // The tiles partition the sheet, so the scaled copies cost at most one sheet's fill.
+    let copies = cost["copyPixels"].as_u64().unwrap();
+    assert!(copies > 0 && copies <= 921_600, "{copies}");
+    assert!(cost["copyFractionOfSheet"].as_f64().unwrap() <= 1.0);
+    // A 320-wide BGRA8 row is already 256-byte aligned.
+    assert_eq!(cost["readbackRowBytes"], 1280);
+    assert_eq!(cost["readbackBytes"], 230_400);
+    assert_eq!(cost["ringVramBytes"], 691_200);
+}
+
+#[test]
+fn sheet_range_and_config_errors() {
+    let cfg = with_tiles(2, "contain").to_string();
+    for (w, h) in [(0, 0), (63, 36), (16385, 1080)] {
+        assert_eq!(
+            sheet_text(&cfg, w, h, 320),
+            Err(FERROUS_MULTIVIEW_E_RANGE),
+            "{w}x{h}"
+        );
+        assert!(last_error().contains("outside"));
+    }
+    for tile in [0u32, 8, 4097] {
+        assert_eq!(
+            sheet_text(&cfg, 1280, 720, tile),
+            Err(FERROUS_MULTIVIEW_E_RANGE),
+            "tile {tile}"
+        );
+        assert!(last_error().contains("tile width"));
+    }
+    // An invalid config is the geometry's error, not a range error.
+    let mut bad = with_tiles(2, "contain");
+    bad["tiles"][1]["fit"] = json!("zoom");
+    assert_eq!(
+        sheet_text(&bad.to_string(), 1280, 720, 320),
+        Err(FERROUS_MULTIVIEW_E_CONFIG)
+    );
+    assert!(last_error().contains("tiles[1].fit"));
+    // Null arguments are errors, not crashes.
+    let mut out: *mut c_char = std::ptr::null_mut();
+    let text = c(&cfg);
+    unsafe {
+        assert_eq!(
+            ferrous_multiview_sheet_json(std::ptr::null(), 1280, 720, 320, &mut out),
+            FERROUS_MULTIVIEW_E_INVALID
+        );
+        assert_eq!(
+            ferrous_multiview_sheet_json(text.as_ptr(), 1280, 720, 320, std::ptr::null_mut()),
+            FERROUS_MULTIVIEW_E_INVALID
+        );
+    }
+}
+
+#[test]
+fn sheet_is_deterministic_and_reports_no_tiles_as_empty() {
+    let cfg = with_tiles(4, "contain");
+    let a = sheet_of(&cfg, 1920, 1080, 320).to_string();
+    let b = sheet_of(&cfg, 1920, 1080, 320).to_string();
+    assert_eq!(a, b);
+    let none = sheet_of(&json!({}), 600, 338, 320);
+    assert_eq!(none["tiles"].as_array().unwrap().len(), 0);
+    assert_eq!(none["cost"]["copyPixels"], 0);
+    assert_eq!(none["cost"]["composePixels"], 57_600);
+}

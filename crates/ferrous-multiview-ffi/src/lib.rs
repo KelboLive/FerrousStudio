@@ -26,6 +26,7 @@
 mod config;
 mod error;
 mod geometry;
+mod sheet;
 mod strings;
 mod validate;
 
@@ -314,5 +315,56 @@ pub unsafe extern "C" fn ferrous_multiview_geometry_json(
         let v = geometry::compute(doc.grid(), canvas_width, canvas_height);
         // SAFETY: out_json checked above.
         unsafe { write_string(out_json, &v.to_string()) }
+    })
+}
+
+/// Computes the tile-sized picture a live multiview grid draws and every tile's placement in the
+/// sheet, with the integer cost block (`ferrous.multiview.sheet/1`).
+///
+/// `sheet_width` x `sheet_height` is the canvas the grid is laid out in (the dock's 16:9 preview);
+/// `tile_width` is the width of the one picture the engine composes (`16..=4096`), and its height
+/// is derived from the sheet's aspect so the picture is a scaled copy of the canvas rather than a
+/// crop. The rectangles are the same ones `ferrous_multiview_geometry_json` returns for that
+/// sheet; this call only adds the tile size and the cost. `E_CONFIG` if the config does not
+/// validate (the first failing path is in the last error), `E_RANGE` for a sheet size or tile
+/// width outside the limits.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_multiview_sheet_json(
+    config_json: *const c_char,
+    sheet_width: u32,
+    sheet_height: u32,
+    tile_width: u32,
+    out_json: *mut *mut c_char,
+) -> FerrousMultiviewCode {
+    guard(|| {
+        if let Err(c) = out_ptr(out_json) {
+            return c;
+        }
+        // SAFETY: caller contract.
+        let text = match unsafe { input_str(config_json, "config_json", config::MAX_CONFIG_BYTES) }
+        {
+            Ok(t) => t,
+            Err(c) => return c,
+        };
+        let (doc, issues) = validate::parse(text);
+        if let Some(first) = issues.first() {
+            let more = if issues.len() > 1 {
+                format!(" (and {} more)", issues.len() - 1)
+            } else {
+                String::new()
+            };
+            return fail(
+                FERROUS_MULTIVIEW_E_CONFIG,
+                format!(
+                    "config does not validate: {}: {}{more}",
+                    first.path, first.message
+                ),
+            );
+        }
+        match sheet::compute(doc.grid(), sheet_width, sheet_height, tile_width) {
+            // SAFETY: out_json checked above.
+            Ok(v) => unsafe { write_string(out_json, &v.to_string()) },
+            Err(error) => fail(FERROUS_MULTIVIEW_E_RANGE, error.to_string()),
+        }
     })
 }

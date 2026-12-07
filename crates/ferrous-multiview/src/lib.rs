@@ -13,6 +13,7 @@
 pub mod config;
 pub mod geometry;
 pub mod grid;
+pub mod sheet;
 pub mod validate;
 
 /// The crate's own name and version, for callers that log what they loaded.

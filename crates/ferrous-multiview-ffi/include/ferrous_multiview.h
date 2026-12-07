@@ -124,6 +124,20 @@ FerrousMultiviewCode ferrous_multiview_upgrade_json(const char *config_json, cha
  */
 FerrousMultiviewCode ferrous_multiview_geometry_json(const char *config_json, uint32_t canvas_width, uint32_t canvas_height, char **out_json);
 
+/**
+ * Computes the tile-sized picture a live multiview grid draws and every tile's placement in the
+ * sheet, with the integer cost block (`ferrous.multiview.sheet/1`).
+ *
+ * `sheet_width` x `sheet_height` is the canvas the grid is laid out in (the dock's 16:9 preview);
+ * `tile_width` is the width of the one picture the engine composes (`16..=4096`), and its height
+ * is derived from the sheet's aspect so the picture is a scaled copy of the canvas rather than a
+ * crop. The rectangles are the same ones `ferrous_multiview_geometry_json` returns for that
+ * sheet; this call only adds the tile size and the cost. `E_CONFIG` if the config does not
+ * validate (the first failing path is in the last error), `E_RANGE` for a sheet size or tile
+ * width outside the limits.
+ */
+FerrousMultiviewCode ferrous_multiview_sheet_json(const char *config_json, uint32_t sheet_width, uint32_t sheet_height, uint32_t tile_width, char **out_json);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus
