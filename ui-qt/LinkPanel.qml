@@ -533,6 +533,8 @@ Rectangle {
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingMeta
+                        lineHeightMode: Text.FixedHeight
                     }
                 }
 
@@ -869,6 +871,8 @@ Rectangle {
                                 font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontTable
                                 wrapMode: Text.WordWrap
+                                lineHeight: Theme.leadingTable
+                                lineHeightMode: Text.FixedHeight
                             }
 
                             Text {
@@ -881,6 +885,8 @@ Rectangle {
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontTable
                                 wrapMode: Text.WordWrap
+                                lineHeight: Theme.leadingTable
+                                lineHeightMode: Text.FixedHeight
                             }
 
                             // No samples is a state, not a zero row.
@@ -896,6 +902,8 @@ Rectangle {
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontTable
                                 wrapMode: Text.WordWrap
+                                lineHeight: Theme.leadingTable
+                                lineHeightMode: Text.FixedHeight
                             }
 
                             Rule { Layout.topMargin: 2 }
@@ -913,6 +921,8 @@ Rectangle {
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingMeta
+                        lineHeightMode: Text.FixedHeight
                     }
 
                     // The reset outcome, inline under the rows it applies to —
@@ -931,12 +941,15 @@ Rectangle {
                 }
 
                 // ------------------------------------------------- empty state
+                // The mockup's one solid empty block is the "Not connected" cell;
+                // no sender and no receiver is this panel's connection state.
                 FerrousEmptyState {
                     Layout.fillWidth: true
                     Layout.preferredHeight: Math.max(240, scroll.availableHeight
                                                      - Theme.space6)
                     visible: statsBridge.linkSenderCount === 0
                              && statsBridge.linkReceiverCount === 0
+                    solidFrame: true
                     glyph: "\uE71B"          // FerrousEmptyState maps this to "link"
                     title: qsTr("Ferrous Link is idle")
                     body: qsTr("No Link sender or receiver is running. Enable a Link "

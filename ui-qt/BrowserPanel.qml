@@ -160,6 +160,8 @@ Rectangle {
                     font.pixelSize: Theme.fontTable
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
+                    lineHeight: Theme.leadingTable
+                    lineHeightMode: Text.FixedHeight
                 }
 
                 Text {

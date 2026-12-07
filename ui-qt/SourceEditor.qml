@@ -349,8 +349,8 @@ Item {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontTable
             wrapMode: Text.WordWrap
-                lineHeight: 1.45
-                lineHeightMode: Text.ProportionalHeight
+            lineHeight: Theme.leadingTable
+            lineHeightMode: Text.FixedHeight
         }
 
         // Identity line: what is being edited, the TEST chip and the native size. The dialog
@@ -422,8 +422,8 @@ Item {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
-                lineHeight: 1.45
-                lineHeightMode: Text.ProportionalHeight
+            lineHeight: Theme.leadingMeta
+            lineHeightMode: Text.FixedHeight
         }
 
         // Create mode opens with a name field above the generated rows (mockup rail: create mode
@@ -529,8 +529,8 @@ Item {
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontBody
                 wrapMode: Text.WordWrap
-                lineHeight: 1.45
-                lineHeightMode: Text.ProportionalHeight
+                lineHeight: Theme.leadingBody
+                lineHeightMode: Text.FixedHeight
             }
 
             Text {
@@ -541,8 +541,8 @@ Item {
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
                 wrapMode: Text.WordWrap
-                lineHeight: 1.45
-                lineHeightMode: Text.ProportionalHeight
+                lineHeight: Theme.leadingMeta
+                lineHeightMode: Text.FixedHeight
             }
 
             Text {
@@ -552,8 +552,8 @@ Item {
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
                 wrapMode: Text.WordWrap
-                lineHeight: 1.45
-                lineHeightMode: Text.ProportionalHeight
+                lineHeight: Theme.leadingMeta
+                lineHeightMode: Text.FixedHeight
             }
 
             Item { Layout.fillHeight: true }
@@ -568,8 +568,8 @@ Item {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
-                lineHeight: 1.45
-                lineHeightMode: Text.ProportionalHeight
+            lineHeight: Theme.leadingMeta
+            lineHeightMode: Text.FixedHeight
         }
 
         // OBS plugin sources: the plugin's own property tree, not the catalog's field list.
@@ -595,8 +595,8 @@ Item {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
-            lineHeight: 1.45
-            lineHeightMode: Text.ProportionalHeight
+            lineHeight: Theme.leadingMeta
+            lineHeightMode: Text.FixedHeight
         }
 
         ScrollView {

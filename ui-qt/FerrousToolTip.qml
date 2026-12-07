@@ -93,7 +93,7 @@ Popup {
         font.pixelSize: Theme.fontTable
         wrapMode: Text.Wrap
         // The mockup's 1.45 leading at 11 px, integer for Qt 6.8.3.
-        lineHeight: Theme.scaled(16)
+        lineHeight: Theme.leadingTable
         lineHeightMode: Text.FixedHeight
         verticalAlignment: Text.AlignVCenter
     }

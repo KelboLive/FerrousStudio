@@ -337,6 +337,8 @@ Rectangle {
                         font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
                         horizontalAlignment: Text.AlignHCenter
+                        lineHeight: Theme.leadingMeta
+                        lineHeightMode: Text.FixedHeight
                     }
 
                     ListView {

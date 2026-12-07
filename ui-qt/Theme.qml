@@ -75,6 +75,17 @@ QtObject {
     readonly property int fontDisplay: scaled(22)
     readonly property int fontMono: scaled(11)
 
+    // Leadings for wrapped prose only. The mockups set prose at 1.45-1.6 of the
+    // glyph size (ui-kit.html `.empty .d` 11/1.5 and `.banner` 11/1.45,
+    // ui-source-editor.html `.help` 10/1.5, `.rnote` 10.5/1.55); Qt's default is
+    // ~1.33. Integer pixels like the ramp, so 100 % renders 14/16/18 and the
+    // text-size slider moves the leading with the glyphs. Single-line labels,
+    // table cells, chips, metrics, titles and field/editor text keep Qt's own
+    // leading.
+    readonly property int leadingMeta: scaled(14)    // 10 px meta prose; 9 px/1.5 notes (14/9)
+    readonly property int leadingTable: scaled(16)   // 11 px prose (16/11 = 1.45)
+    readonly property int leadingBody: scaled(18)    // 12 px prose (18/12 = 1.5)
+
     // ------------------------------------------------------------ spacing
     // The only layout spacing values. 1 px rules/borders, the 2 px focus ring
     // and the 90 ms motion are the documented exceptions.

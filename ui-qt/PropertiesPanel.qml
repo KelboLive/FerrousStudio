@@ -278,13 +278,27 @@ Rectangle {
             Item { Layout.fillWidth: true }
 
             FerrousButton {
-                text: root.sourceData.valid && root.sourceData.visible
-                      ? qsTr("Visible") : qsTr("Hidden")
+                // The mockup's eye key: the visibility state is the open/crossed
+                // eye, not a second label in a 30 px row. The action, the checked
+                // binding and the accessible name are the ones the text button
+                // had; the words moved into the tooltip/description.
+                iconName: root.sourceData.valid && root.sourceData.visible
+                          ? "eye" : "eye-off"
+                iconOnly: true
                 compact: true
                 checkable: true
                 checked: root.sourceData.valid ? root.sourceData.visible : false
                 Accessible.name: qsTr("Source visibility")
+                Accessible.description: root.sourceData.valid && root.sourceData.visible
+                                        ? qsTr("Visible — activate to hide")
+                                        : qsTr("Hidden — activate to show")
                 onClicked: root.toggleVisibility()
+
+                FerrousToolTip {
+                    text: root.sourceData.valid && root.sourceData.visible
+                          ? qsTr("Visible — click to hide") : qsTr("Hidden — click to show")
+                    shown: parent.hovered
+                }
             }
 
             Item {
@@ -388,6 +402,8 @@ Rectangle {
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.fontMeta
                     wrapMode: Text.WordWrap
+                    lineHeight: Theme.leadingMeta
+                    lineHeightMode: Text.FixedHeight
                 }
 
                 Text {
@@ -398,6 +414,8 @@ Rectangle {
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.fontMeta
                     wrapMode: Text.WordWrap
+                    lineHeight: Theme.leadingMeta
+                    lineHeightMode: Text.FixedHeight
                 }
 
                 TransformRow {
@@ -519,6 +537,8 @@ Rectangle {
                 text: root.refusal !== "" ? root.refusal : engineBridge.lastError
                 visible: text !== ""
                 wrapMode: Text.WordWrap
+                lineHeight: Theme.leadingMeta
+                lineHeightMode: Text.FixedHeight
                 maximumLineCount: 3
                 Accessible.role: Accessible.AlertMessage
                 Accessible.name: text

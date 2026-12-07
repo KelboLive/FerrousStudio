@@ -363,6 +363,8 @@ Rectangle {
                                 font.pixelSize: Theme.fontMeta
                                 wrapMode: Text.WordWrap
                                 horizontalAlignment: Text.AlignHCenter
+                                lineHeight: Theme.leadingMeta
+                                lineHeightMode: Text.FixedHeight
                             }
 
                             Rectangle {
@@ -971,6 +973,8 @@ Rectangle {
                                 font.pixelSize: Theme.fontMeta
                                 wrapMode: Text.WordWrap
                                 horizontalAlignment: Text.AlignHCenter
+                                lineHeight: Theme.leadingMeta
+                                lineHeightMode: Text.FixedHeight
                                 Accessible.ignored: true
                             }
 

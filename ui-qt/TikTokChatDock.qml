@@ -701,6 +701,8 @@ Rectangle {
                         font.pixelSize: Theme.fontTable
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
+                        lineHeight: Theme.leadingTable
+                        lineHeightMode: Text.FixedHeight
                     }
 
                     FerrousButton {

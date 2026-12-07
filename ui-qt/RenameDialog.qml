@@ -93,7 +93,7 @@ FerrousDialog {
             color: Theme.faint
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
-            lineHeight: 14
+            lineHeight: Theme.leadingMeta
             lineHeightMode: Text.FixedHeight
             wrapMode: Text.WordWrap
         }

@@ -853,7 +853,7 @@ Rectangle {
                                 color: Theme.warn
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontTable
-                                lineHeight: 16
+                                lineHeight: Theme.leadingTable
                                 lineHeightMode: Text.FixedHeight
                                 wrapMode: Text.WordWrap
                             }
@@ -896,7 +896,7 @@ Rectangle {
                         color: Theme.warn
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable
-                        lineHeight: 16
+                        lineHeight: Theme.leadingTable
                         lineHeightMode: Text.FixedHeight
                         wrapMode: Text.WordWrap
                     }
@@ -982,7 +982,7 @@ Rectangle {
                                 color: Theme.faint
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontTable
-                                lineHeight: 16
+                                lineHeight: Theme.leadingTable
                                 lineHeightMode: Text.FixedHeight
                                 wrapMode: Text.WordWrap
                             }
@@ -1190,7 +1190,7 @@ Rectangle {
                     color: Theme.faint
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.fontTable
-                    lineHeight: 16
+                    lineHeight: Theme.leadingTable
                     lineHeightMode: Text.FixedHeight
                     wrapMode: Text.WordWrap
                 }

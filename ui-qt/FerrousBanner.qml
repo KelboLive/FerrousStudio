@@ -33,7 +33,7 @@ Item {
     property bool dismissed: false
 
     visible: active && !dismissed
-    implicitHeight: visible ? bannerColumn.implicitHeight + Theme.space3 * 2 : 0
+    implicitHeight: visible ? bannerRow.implicitHeight + Theme.space3 * 2 : 0
 
     readonly property color toneColor: tone === "error" ? Theme.rec
                                     : tone === "info" ? Theme.accent
@@ -50,38 +50,41 @@ Item {
         border.width: Theme.borderWidth
         border.color: Qt.rgba(root.toneColor.r, root.toneColor.g, root.toneColor.b, 0.40)
 
-        ColumnLayout {
-            id: bannerColumn
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
+        // The mockup's banner is one row: icon, the words (title + body, wrapping)
+        // and the action inline at the trailing edge. A ColumnLayout here put the
+        // action under the text and made the block grow by a button's height.
+        // Nothing has a fixed height, so 200 % text grows the row instead of
+        // clipping it.
+        RowLayout {
+            id: bannerRow
+            anchors.fill: parent
             anchors.margins: Theme.space3
-            spacing: Theme.space2
+            spacing: Theme.space3
 
-            RowLayout {
+            // The tone's sheet icon (ui-qt/icons). A caller that still passes
+            // a raw MDL2 literal through `glyph` keeps the Text path.
+            Text {
+                Layout.alignment: Qt.AlignTop
+                visible: root.glyph !== ""
+                text: root.glyph
+                font.family: Theme.iconFont
+                font.pixelSize: Theme.iconSm
+                color: root.toneColor
+                Accessible.ignored: true
+            }
+
+            Icon {
+                Layout.alignment: Qt.AlignTop
+                visible: root.glyph === ""
+                name: root.toneIconName
+                size: Theme.iconSm
+                color: root.toneColor
+                tinted: true
+            }
+
+            ColumnLayout {
                 Layout.fillWidth: true
-                spacing: Theme.space3
-
-                // The tone's sheet icon (ui-qt/icons). A caller that still passes
-                // a raw MDL2 literal through `glyph` keeps the Text path.
-                Text {
-                    Layout.alignment: Qt.AlignTop
-                    visible: root.glyph !== ""
-                    text: root.glyph
-                    font.family: Theme.iconFont
-                    font.pixelSize: Theme.iconSm
-                    color: root.toneColor
-                    Accessible.ignored: true
-                }
-
-                Icon {
-                    Layout.alignment: Qt.AlignTop
-                    visible: root.glyph === ""
-                    name: root.toneIconName
-                    size: Theme.iconSm
-                    color: root.toneColor
-                    tinted: true
-                }
+                spacing: Theme.space1
 
                 Text {
                     Layout.fillWidth: true
@@ -90,43 +93,32 @@ Item {
                     color: Theme.text
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.fontTable
-                    lineHeight: 16
+                    lineHeight: Theme.leadingTable
                     lineHeightMode: Text.FixedHeight
                     wrapMode: Text.WordWrap
                 }
 
-                FerrousButton {
-                    visible: root.dismissible
-                    iconName: "close"                // ui-qt/icons
-                    iconOnly: true
-                    compact: true
-                    Accessible.name: qsTr("Dismiss this message")
-                    onClicked: {
-                        root.dismissed = true
-                        root.dismissed()
-                    }
-                }
-            }
-
-            Text {
-                Layout.fillWidth: true
-                visible: root.body !== ""
-                text: root.body
-                color: Theme.muted
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.fontTable
-                lineHeight: 16
-                lineHeightMode: Text.FixedHeight
-                wrapMode: Text.WordWrap
-                FerrousToolTip {
+                Text {
+                    Layout.fillWidth: true
+                    visible: root.body !== ""
                     text: root.body
-                    shown: bodyHover.hovered && root.body !== ""
-                }
+                    color: Theme.muted
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontTable
+                    lineHeight: Theme.leadingTable
+                    lineHeightMode: Text.FixedHeight
+                    wrapMode: Text.WordWrap
+                    FerrousToolTip {
+                        text: root.body
+                        shown: bodyHover.hovered && root.body !== ""
+                    }
 
-                HoverHandler { id: bodyHover }
+                    HoverHandler { id: bodyHover }
+                }
             }
 
             FerrousButton {
+                Layout.alignment: Qt.AlignTop
                 visible: root.actionText !== ""
                 text: root.actionText
                 compact: true
@@ -134,6 +126,19 @@ Item {
                 Accessible.name: root.actionAccessibleName !== ""
                                ? root.actionAccessibleName : root.actionText
                 onClicked: root.actionTriggered()
+            }
+
+            FerrousButton {
+                Layout.alignment: Qt.AlignTop
+                visible: root.dismissible
+                iconName: "close"                // ui-qt/icons
+                iconOnly: true
+                compact: true
+                Accessible.name: qsTr("Dismiss this message")
+                onClicked: {
+                    root.dismissed = true
+                    root.dismissed()
+                }
             }
         }
     }

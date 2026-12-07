@@ -476,8 +476,8 @@ Popup {
                     font.pixelSize: Theme.fontTable
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
-                    lineHeight: 1.45
-                    lineHeightMode: Text.ProportionalHeight
+                    lineHeight: Theme.leadingTable
+                    lineHeightMode: Text.FixedHeight
                 }
 
                 Text {

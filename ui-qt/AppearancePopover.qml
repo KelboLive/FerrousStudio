@@ -137,6 +137,8 @@ Popup {
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontTable
                 wrapMode: Text.WordWrap
+                lineHeight: Theme.leadingTable
+                lineHeightMode: Text.FixedHeight
             }
         }
     }

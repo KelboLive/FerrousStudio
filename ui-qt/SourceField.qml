@@ -632,7 +632,7 @@ ColumnLayout {
         color: root.requiredMissing() ? Theme.warn : Theme.faint
         font.family: Theme.uiFont
         font.pixelSize: Theme.fontMeta
-        lineHeight: Theme.fontMeta + Theme.space1
+        lineHeight: Theme.leadingMeta
         lineHeightMode: Text.FixedHeight
         wrapMode: Text.WordWrap
     }

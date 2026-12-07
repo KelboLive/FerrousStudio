@@ -482,6 +482,8 @@ Rectangle {
                         font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
                         horizontalAlignment: Text.AlignHCenter
+                        lineHeight: Theme.leadingMeta
+                        lineHeightMode: Text.FixedHeight
                     }
 
                     // Canvas safe-area guide (`safe_area.rect` from the geometry).

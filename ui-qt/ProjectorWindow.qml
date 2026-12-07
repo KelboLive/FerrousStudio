@@ -269,6 +269,8 @@ Window {
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
+                lineHeight: Theme.leadingMeta
+                lineHeightMode: Text.FixedHeight
             }
 
             Text {

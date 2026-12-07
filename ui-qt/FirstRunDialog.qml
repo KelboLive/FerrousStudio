@@ -212,7 +212,7 @@ FerrousDialog {
         color: Theme.muted
         font.family: Theme.uiFont
         font.pixelSize: Theme.fontBody
-        lineHeight: 16
+        lineHeight: Theme.leadingBody
         lineHeightMode: Text.FixedHeight
         wrapMode: Text.WordWrap
     }
@@ -502,6 +502,8 @@ FerrousDialog {
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontTable
                                 wrapMode: Text.WrapAnywhere
+                                lineHeight: Theme.leadingTable
+                                lineHeightMode: Text.FixedHeight
                             }
 
                             Text {
@@ -548,7 +550,7 @@ FerrousDialog {
                                 color: Theme.muted
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontTable
-                                lineHeight: 17
+                                lineHeight: Theme.leadingTable
                                 lineHeightMode: Text.FixedHeight
                                 wrapMode: Text.WordWrap
                             }
@@ -621,7 +623,7 @@ FerrousDialog {
                                                 color: Theme.muted
                                                 font.family: Theme.uiFont
                                                 font.pixelSize: Theme.fontTable
-                                                lineHeight: 16
+                                                lineHeight: Theme.leadingTable
                                                 lineHeightMode: Text.FixedHeight
                                                 wrapMode: Text.WordWrap
                                             }
@@ -668,6 +670,8 @@ FerrousDialog {
                             font.family: Theme.uiFont
                             font.pixelSize: Theme.fontTable
                             wrapMode: Text.WrapAnywhere
+                            lineHeight: Theme.leadingTable
+                            lineHeightMode: Text.FixedHeight
                         }
 
                         // Import failed: the engine's own text, verbatim.
@@ -722,7 +726,7 @@ FerrousDialog {
                                     color: Theme.text
                                     font.family: Theme.uiFont
                                     font.pixelSize: Theme.fontBody
-                                    lineHeight: 17
+                                    lineHeight: Theme.leadingBody
                                     lineHeightMode: Text.FixedHeight
                                     wrapMode: Text.WordWrap
                                 }
@@ -750,7 +754,7 @@ FerrousDialog {
                                     color: Theme.muted
                                     font.family: Theme.uiFont
                                     font.pixelSize: Theme.fontTable
-                                    lineHeight: 16
+                                    lineHeight: Theme.leadingTable
                                     lineHeightMode: Text.FixedHeight
                                     wrapMode: Text.WordWrap
                                 }
@@ -963,7 +967,7 @@ FerrousDialog {
                             color: Theme.faint
                             font.family: Theme.uiFont
                             font.pixelSize: Theme.fontTable
-                            lineHeight: 16
+                            lineHeight: Theme.leadingTable
                             lineHeightMode: Text.FixedHeight
                             wrapMode: Text.WordWrap
                         }
@@ -1015,7 +1019,7 @@ FerrousDialog {
                                     color: Theme.warn
                                     font.family: Theme.uiFont
                                     font.pixelSize: Theme.fontTable
-                                    lineHeight: 16
+                                    lineHeight: Theme.leadingTable
                                     lineHeightMode: Text.FixedHeight
                                     wrapMode: Text.WordWrap
                                 }
@@ -1060,7 +1064,7 @@ FerrousDialog {
                                     color: Theme.text
                                     font.family: Theme.uiFont
                                     font.pixelSize: Theme.fontTable
-                                    lineHeight: 16
+                                    lineHeight: Theme.leadingTable
                                     lineHeightMode: Text.FixedHeight
                                     wrapMode: Text.WordWrap
                                 }
@@ -1105,6 +1109,8 @@ FerrousDialog {
                             font.family: Theme.uiFont
                             font.pixelSize: Theme.fontTable
                             wrapMode: Text.WordWrap
+                            lineHeight: Theme.leadingTable
+                            lineHeightMode: Text.FixedHeight
                         }
 
                         Text {
@@ -1117,6 +1123,8 @@ FerrousDialog {
                             font.family: Theme.uiFont
                             font.pixelSize: Theme.fontTable
                             wrapMode: Text.WordWrap
+                            lineHeight: Theme.leadingTable
+                            lineHeightMode: Text.FixedHeight
                         }
 
                         Text {
@@ -1129,6 +1137,8 @@ FerrousDialog {
                             font.family: Theme.uiFont
                             font.pixelSize: Theme.fontTable
                             wrapMode: Text.WordWrap
+                            lineHeight: Theme.leadingTable
+                            lineHeightMode: Text.FixedHeight
                         }
                     }
 
@@ -1205,7 +1215,7 @@ FerrousDialog {
                                     color: migrateBridge.layoutApplied ? Theme.ok : Theme.warn
                                     font.family: Theme.uiFont
                                     font.pixelSize: Theme.fontTable
-                                    lineHeight: 16
+                                    lineHeight: Theme.leadingTable
                                     lineHeightMode: Text.FixedHeight
                                     wrapMode: Text.WordWrap
                                 }
@@ -1221,7 +1231,7 @@ FerrousDialog {
                                     color: Theme.text
                                     font.family: Theme.uiFont
                                     font.pixelSize: Theme.fontTable
-                                    lineHeight: 16
+                                    lineHeight: Theme.leadingTable
                                     lineHeightMode: Text.FixedHeight
                                     wrapMode: Text.WordWrap
                                 }
@@ -1353,7 +1363,7 @@ FerrousDialog {
                         color: Theme.faint
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable
-                        lineHeight: 16
+                        lineHeight: Theme.leadingTable
                         lineHeightMode: Text.FixedHeight
                         wrapMode: Text.WordWrap
                     }
@@ -1401,7 +1411,7 @@ FerrousDialog {
                                                                                : Theme.muted
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontTable
-                                lineHeight: 16
+                                lineHeight: Theme.leadingTable
                                 lineHeightMode: Text.FixedHeight
                                 wrapMode: Text.WordWrap
                             }
@@ -1415,7 +1425,7 @@ FerrousDialog {
                                 color: Theme.faint
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontTable
-                                lineHeight: 16
+                                lineHeight: Theme.leadingTable
                                 lineHeightMode: Text.FixedHeight
                                 wrapMode: Text.WordWrap
                             }

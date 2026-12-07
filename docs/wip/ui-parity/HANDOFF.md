@@ -489,3 +489,28 @@ the Popup's `parent` is the control. Full `--verify`: **656 ticks / 0 failures /
 `shown` in a diagnostic build and reverted (this desktop will not give the app
 the foreground, and hover needs the pointer over the focused window). Lane doc:
 `docs/wip/ui-parity/TOOLTIPS.md`.
+
+### 2026-12-07 - prose parity: prose leading, dashed empty state, one-row banner
+
+The last prose-level audit rows are closed on the same tree.
+
+- **Type ramp.** `Theme.leadingMeta/Table/Body` are 14/16/18 px via `Theme.scaled()`
+  (1.40/1.45/1.50 against the mockups' 1.45-1.6), documented next to the font ramp. 101 wrapped
+  prose `Text` items now use the matching token with `lineHeightMode: Text.FixedHeight`: banner and
+  empty-state bodies, dock notices/reasons, Settings help, Diagnostics, OBS import/property warnings,
+  recovery/setup/pre-flight prose, transition, tooltip and palette copy. 9 px mono notes keep their
+  13 px leading; single-line labels, table cells, chips, metrics and editable text are untouched.
+- **Empty state.** The solid frame that only appeared above 220x120 is now the mockup's dashed 1 px
+  frame at any size (5 px dashes / 4 px gaps, plain Rectangles - no shader, canvas or texture). The
+  one solid cell in the mockup ("Not connected") is an explicit `solidFrame` opt-in, used by Link.
+- **Banner.** One row: tone icon, wrapping title/body, action inline at the trailing edge, dismiss;
+  `implicitHeight` comes from the row, so 200 % text grows instead of clipping. The API
+  (`actionText`, action signal, tone, dismiss, a11y names) is unchanged.
+- **Source identity.** The 30 px identity row was already hoisted above the Source/Transform tabs in
+  `b8a7a88`; this pass gives it the mockup's eye key (same checked binding, action and accessible
+  name) and prose leading. The mockup has no kind glyph there, so none was invented.
+
+Full `--verify` on this tree: **656 ticks / 0 failures / 817.3 s**, 174 assertions, composition
+176/226/186/182 (`verify-prose.err.log`). Residual, stated: the Soundboard empty-state host is a
+fixed 150 px (`SoundboardPanel.qml:754`), so at 200 % text its 12/18 body can outgrow the host;
+geometry was not changed in a prose batch.

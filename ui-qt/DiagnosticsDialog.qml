@@ -168,7 +168,7 @@ FerrousDialog {
                 color: Theme.text
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontTable
-                lineHeight: 16
+                lineHeight: Theme.leadingTable
                 lineHeightMode: Text.FixedHeight
                 wrapMode: Text.WordWrap
             }
@@ -509,7 +509,7 @@ FerrousDialog {
                                 color: Theme.warn
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontMeta
-                                lineHeight: 14
+                                lineHeight: Theme.leadingMeta
                                 lineHeightMode: Text.FixedHeight
                                 wrapMode: Text.WordWrap
                             }

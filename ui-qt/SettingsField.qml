@@ -750,6 +750,8 @@ Item {
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingMeta
+                        lineHeightMode: Text.FixedHeight
                     }
                 }
             }
@@ -765,7 +767,7 @@ Item {
             color: Theme.faint
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
-            lineHeight: 15
+            lineHeight: Theme.leadingMeta
             lineHeightMode: Text.FixedHeight
             wrapMode: Text.WordWrap
         }
@@ -778,6 +780,8 @@ Item {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
+            lineHeight: Theme.leadingMeta
+            lineHeightMode: Text.FixedHeight
         }
 
         Text {
@@ -788,6 +792,8 @@ Item {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
             wrapMode: Text.WordWrap
+            lineHeight: Theme.leadingMeta
+            lineHeightMode: Text.FixedHeight
         }
 
         Rectangle {

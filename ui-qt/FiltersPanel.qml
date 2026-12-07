@@ -400,7 +400,7 @@ Rectangle {
             color: Theme.warn
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontBody
-            lineHeight: 16
+            lineHeight: Theme.leadingBody
             lineHeightMode: Text.FixedHeight
             wrapMode: Text.WordWrap
         }
@@ -415,6 +415,8 @@ Rectangle {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontTable
             wrapMode: Text.WordWrap
+            lineHeight: Theme.leadingTable
+            lineHeightMode: Text.FixedHeight
         }
 
         // --------------------------------------------------------- chain
@@ -498,6 +500,8 @@ Rectangle {
                             font.family: Theme.uiFont
                             font.pixelSize: Theme.fontMeta
                             wrapMode: Text.WordWrap
+                            lineHeight: Theme.leadingMeta
+                            lineHeightMode: Text.FixedHeight
                         }
 
                         RowLayout {
@@ -863,6 +867,8 @@ Rectangle {
                                         font.pixelSize: Theme.fontMeta
                                         horizontalAlignment: Text.AlignHCenter
                                         wrapMode: Text.WordWrap
+                                        lineHeight: Theme.leadingMeta
+                                        lineHeightMode: Text.FixedHeight
                                     }
                                 }
 

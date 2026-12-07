@@ -751,6 +751,8 @@ FerrousDialog {
                         font.pixelSize: Theme.fontMeta
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingMeta
+                        lineHeightMode: Text.FixedHeight
                     }
                 }
 
@@ -1255,8 +1257,8 @@ FerrousDialog {
                         font.pixelSize: Theme.fontMeta
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.WordWrap
-                        lineHeight: 1.45
-                        lineHeightMode: Text.ProportionalHeight
+                        lineHeight: Theme.leadingMeta
+                        lineHeightMode: Text.FixedHeight
                     }
                 }
 

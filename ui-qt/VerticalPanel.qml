@@ -290,6 +290,8 @@ Rectangle {
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
                 wrapMode: Text.WordWrap
+                lineHeight: Theme.leadingMeta
+                lineHeightMode: Text.FixedHeight
             }
         }
 
@@ -327,6 +329,8 @@ Rectangle {
                     font.pixelSize: Theme.fontMeta
                     wrapMode: Text.WordWrap
                     horizontalAlignment: Text.AlignHCenter
+                    lineHeight: Theme.leadingMeta
+                    lineHeightMode: Text.FixedHeight
                 }
 
                 Text {

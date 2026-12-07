@@ -245,6 +245,8 @@ FerrousDialog {
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable
                         wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingTable
+                        lineHeightMode: Text.FixedHeight
                     }
 
                     Text {
@@ -256,6 +258,8 @@ FerrousDialog {
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable
                         wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingTable
+                        lineHeightMode: Text.FixedHeight
                     }
                 }
 
@@ -292,6 +296,8 @@ FerrousDialog {
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable
                         wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingTable
+                        lineHeightMode: Text.FixedHeight
                     }
 
                     FerrousButton {
@@ -326,6 +332,8 @@ FerrousDialog {
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable
                         wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingTable
+                        lineHeightMode: Text.FixedHeight
                     }
 
                     Text {
@@ -337,6 +345,8 @@ FerrousDialog {
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable
                         wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingTable
+                        lineHeightMode: Text.FixedHeight
                     }
                 }
             }

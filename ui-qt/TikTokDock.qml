@@ -291,6 +291,8 @@ Rectangle {
                 font.pixelSize: Theme.fontTable
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
+                lineHeight: Theme.leadingTable
+                lineHeightMode: Text.FixedHeight
             }
 
             FerrousButton {
@@ -402,6 +404,8 @@ Rectangle {
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontBody
                         wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingBody
+                        lineHeightMode: Text.FixedHeight
                     }
 
                     Text {
@@ -414,6 +418,8 @@ Rectangle {
                         font.pixelSize: Theme.fontMeta
                         wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                         textFormat: Text.PlainText
+                        lineHeight: Theme.leadingMeta
+                        lineHeightMode: Text.FixedHeight
                     }
                 }
 
@@ -512,6 +518,8 @@ Rectangle {
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable
                         wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingTable
+                        lineHeightMode: Text.FixedHeight
                     }
 
                     RowLayout {

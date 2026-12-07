@@ -738,6 +738,8 @@ Popup {
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontTable
                                 wrapMode: Text.WordWrap
+                                lineHeight: Theme.leadingTable
+                                lineHeightMode: Text.FixedHeight
                             }
 
                             FerrousButton {
@@ -768,6 +770,8 @@ Popup {
                             font.family: Theme.uiFont
                             font.pixelSize: Theme.fontTable
                             wrapMode: Text.WordWrap
+                            lineHeight: Theme.leadingTable
+                            lineHeightMode: Text.FixedHeight
                         }
 
                         // ---- the selected filter's block
@@ -912,6 +916,8 @@ Popup {
                                     font.pixelSize: Theme.fontMeta
                                     horizontalAlignment: Text.AlignHCenter
                                     wrapMode: Text.WordWrap
+                                    lineHeight: Theme.leadingMeta
+                                    lineHeightMode: Text.FixedHeight
                                 }
                             }
 

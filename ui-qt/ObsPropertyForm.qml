@@ -328,6 +328,8 @@ ColumnLayout {
                 font.pixelSize: Theme.fontMeta
                 font.bold: true
                 wrapMode: Text.WordWrap
+                lineHeight: Theme.leadingMeta
+                lineHeightMode: Text.FixedHeight
             }
 
             // The host's own text, verbatim. A silent host says so rather than showing a slate.
@@ -398,6 +400,8 @@ ColumnLayout {
         font.family: Theme.uiFont
         font.pixelSize: Theme.fontMeta
         wrapMode: Text.WordWrap
+        lineHeight: Theme.leadingMeta
+        lineHeightMode: Text.FixedHeight
     }
 
     Text {
@@ -408,6 +412,8 @@ ColumnLayout {
         font.family: Theme.uiFont
         font.pixelSize: Theme.fontMeta
         wrapMode: Text.WordWrap
+        lineHeight: Theme.leadingMeta
+        lineHeightMode: Text.FixedHeight
     }
 
     // A host that is not there has no tree to give. Say that under the banner; an empty panel
@@ -434,8 +440,8 @@ ColumnLayout {
                 color: Theme.muted
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
-                lineHeight: 1.45
-                lineHeightMode: Text.ProportionalHeight
+                lineHeight: Theme.leadingMeta
+                lineHeightMode: Text.FixedHeight
                 wrapMode: Text.WordWrap
                 horizontalAlignment: Text.AlignHCenter
             }

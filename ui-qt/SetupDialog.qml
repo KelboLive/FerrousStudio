@@ -543,6 +543,8 @@ FerrousDialog {
                             font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMeta
                             wrapMode: Text.WordWrap
+                            lineHeight: Theme.leadingMeta
+                            lineHeightMode: Text.FixedHeight
                         }
                     }
                 }
@@ -750,7 +752,7 @@ FerrousDialog {
                             color: Theme.warn
                             font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMeta
-                            lineHeight: 14
+                            lineHeight: Theme.leadingMeta
                             lineHeightMode: Text.FixedHeight
                             wrapMode: Text.WordWrap
                         }
@@ -786,7 +788,7 @@ FerrousDialog {
                             color: Theme.muted
                             font.family: Theme.uiFont
                             font.pixelSize: Theme.fontTable
-                            lineHeight: 16
+                            lineHeight: Theme.leadingTable
                             lineHeightMode: Text.FixedHeight
                             wrapMode: Text.WordWrap
                         }
@@ -901,7 +903,7 @@ FerrousDialog {
                                     color: Theme.muted
                                     font.family: Theme.uiFont
                                     font.pixelSize: Theme.fontTable
-                                    lineHeight: 16
+                                    lineHeight: Theme.leadingTable
                                     lineHeightMode: Text.FixedHeight
                                     wrapMode: Text.WordWrap
                                 }
@@ -1064,7 +1066,7 @@ FerrousDialog {
                                     color: Theme.warn
                                     font.family: Theme.monoFont
                                     font.pixelSize: Theme.fontMeta
-                                    lineHeight: 14
+                                    lineHeight: Theme.leadingMeta
                                     lineHeightMode: Text.FixedHeight
                                     wrapMode: Text.WordWrap
                                 }
