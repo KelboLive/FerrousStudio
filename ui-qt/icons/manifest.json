@@ -215,6 +215,21 @@
       "name": "wifi",
       "group": "status",
       "description": "Network signal: three arcs over a dot."
+    },
+    {
+      "name": "edit",
+      "group": "action",
+      "description": "Edit or rename: a pencil with its tip underlined."
+    },
+    {
+      "name": "minus",
+      "group": "action",
+      "description": "Remove or decrease: a single horizontal bar."
+    },
+    {
+      "name": "more",
+      "group": "navigation",
+      "description": "More actions: three dots in a row."
     }
   ]
 }
