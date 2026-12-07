@@ -861,9 +861,9 @@ function ConvertFrom-VerticalCostJson {
         if ($null -eq $state) { continue }
         $map[$slot] = [ordered]@{
             label        = [string](Get-JsonValue $state 'label')
-            d3dAvg       = Get-JsonNumber $state 'd3dAvgPct' 'vertical-cost'
-            d3dMax       = Get-JsonNumber $state 'd3dMaxPct' 'vertical-cost'
-            samples      = [int](Get-JsonNumber $state 'samples' 'vertical-cost')
+            d3dAvg       = Get-JsonNumberOrNull $state 'd3dAvgPct'
+            d3dMax       = Get-JsonNumberOrNull $state 'd3dMaxPct'
+            samples      = Get-JsonNumberOrNull $state 'samples'
             hLive        = Get-JsonValue $state 'hLive'
             vFrames      = Get-JsonValue $state 'vFrames'
             canvasMs     = Get-JsonNumberOrNull $state 'canvasMs'
@@ -1103,21 +1103,23 @@ function Get-PreviewArgs([string]$VerifyDir, [int]$WatchdogMs) {
         '--window-size', $WindowSize, '--quit-after', "$WatchdogMs")
 }
 
-function Get-VerticalCostArgs([string]$OutDir = '', [string]$JsonPath = '', [bool]$KeepRuns = $false) {
+function Get-VerticalCostArgs([string]$OutDir = '', [string]$JsonPath = '', [bool]$KeepRuns = $false, [string]$QtBinDir = '') {
     $argList = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'vertical-cost.ps1'),
         '-Scene', 'animated', '-Seconds', '20')
     if ($OutDir) { $argList += @('-OutDir', $OutDir) }
     if ($JsonPath) { $argList += @('-Json', $JsonPath) }
     if ($KeepRuns) { $argList += '-Keep' }
+    if ($QtBinDir) { $argList += @('-QtBinDir', $QtBinDir) }
     return $argList
 }
 
-function Get-EncodeBudgetArgs([string]$OutDir = '', [string]$WorkDir = '', [string]$JsonPath = '') {
+function Get-EncodeBudgetArgs([string]$OutDir = '', [string]$WorkDir = '', [string]$JsonPath = '', [string]$QtBinDir = '') {
     $argList = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'gpu-encode-budget.ps1'),
         '-Rows', 'nvenc,x264', '-Seconds', '40')
     if ($OutDir) { $argList += @('-OutDir', $OutDir) }
     if ($WorkDir) { $argList += @('-WorkDir', $WorkDir) }
     if ($JsonPath) { $argList += @('-Json', $JsonPath) }
+    if ($QtBinDir) { $argList += @('-QtBinDir', $QtBinDir) }
     return $argList
 }
 
@@ -1321,9 +1323,9 @@ function Invoke-DryRun {
     Write-Host ('    env: FERROUS_PERF_LOG=1, QT_ASSUME_STDERR_HAS_CONSOLE=1, PATH={0};$env:PATH' -f $QtBinDir)
     Write-Host ('    x{0} runs, fresh --verify-dir each time (profile/log never the user profile)' -f $Runs)
     if ($Mode -in @('Full', 'Soak')) {
-        Write-Host ('  {0} {1}' -f $pwsh, ((Get-VerticalCostArgs -OutDir "$dryLogs\vertical-cost" -JsonPath "$dryLogs\vertical-cost\vertical-cost.json" -KeepRuns ([bool]$KeepTemp) |
+        Write-Host ('  {0} {1}' -f $pwsh, ((Get-VerticalCostArgs -OutDir "$dryLogs\vertical-cost" -JsonPath "$dryLogs\vertical-cost\vertical-cost.json" -KeepRuns ([bool]$KeepTemp) -QtBinDir $QtBinDir |
                     ForEach-Object { Quote-Arg $_ }) -join ' '))
-        Write-Host ('  {0} {1}' -f $pwsh, ((Get-EncodeBudgetArgs -OutDir "$dryLogs\encode-budget" -WorkDir "$dryTemp\encode-budget" -JsonPath "$dryLogs\encode-budget\gpu-encode-budget.json" |
+        Write-Host ('  {0} {1}' -f $pwsh, ((Get-EncodeBudgetArgs -OutDir "$dryLogs\encode-budget" -WorkDir "$dryTemp\encode-budget" -JsonPath "$dryLogs\encode-budget\gpu-encode-budget.json" -QtBinDir $QtBinDir |
                     ForEach-Object { Quote-Arg $_ }) -join ' '))
         Write-Host ('  {0} {1}' -f $pwsh, (((Get-LinkSoakArgs '<out>\link\<stamp>' '<out>\link\<stamp>\report.json') | ForEach-Object { Quote-Arg $_ }) -join ' '))
     }
@@ -1935,7 +1937,7 @@ try {
         $log = Join-Path $logRoot 'vertical-cost.log'
         $verticalDir = Join-Path $logRoot 'vertical-cost'
         $verticalJson = Join-Path $verticalDir 'vertical-cost.json'
-        $result = Invoke-Captured -FilePath $pwshExeFull -Arguments (Get-VerticalCostArgs -OutDir $verticalDir -JsonPath $verticalJson -KeepRuns ([bool]$KeepTemp)) `
+        $result = Invoke-Captured -FilePath $pwshExeFull -Arguments (Get-VerticalCostArgs -OutDir $verticalDir -JsonPath $verticalJson -KeepRuns ([bool]$KeepTemp) -QtBinDir $QtBinDir) `
             -LogPath $log -EnvironmentOverrides $tmpEnv -TimeoutSec $script:Limits.VerticalCost
         $phaseSw.Stop()
         $verticalStatus = 'PASS'
@@ -2025,7 +2027,7 @@ try {
         $encodeDir = Join-Path $logRoot 'encode-budget'
         $encodeWork = Join-Path $tempRoot 'encode-budget'
         $encodeJson = Join-Path $encodeDir 'gpu-encode-budget.json'
-        $result = Invoke-Captured -FilePath $pwshExeFull -Arguments (Get-EncodeBudgetArgs -OutDir $encodeDir -WorkDir $encodeWork -JsonPath $encodeJson) `
+        $result = Invoke-Captured -FilePath $pwshExeFull -Arguments (Get-EncodeBudgetArgs -OutDir $encodeDir -WorkDir $encodeWork -JsonPath $encodeJson -QtBinDir $QtBinDir) `
             -LogPath $log -EnvironmentOverrides $tmpEnv -TimeoutSec $script:Limits.EncodeBudget
         $phaseSw.Stop()
         $encodeStatus = 'PASS'
