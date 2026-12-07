@@ -439,6 +439,9 @@ int ProjectorOutputController::openProjector(int index, const QString &id, const
     state.lastAcquireCode.store(0, std::memory_order_relaxed);
     state.deviceError.store(0, std::memory_order_relaxed);
     state.luidMismatch.store(false, std::memory_order_relaxed);
+    state.consumer.store(0, std::memory_order_relaxed);
+    state.ringSlot.store(0, std::memory_order_relaxed);
+    state.lastAgainMs.store(0, std::memory_order_relaxed);
 
     m_model->addRow(row);
     qInfo().noquote() << "[projector] opened | index" << index << "| slot" << slot << "|"
@@ -472,6 +475,11 @@ void ProjectorOutputController::resetSlot(int slot)
     state.lastAcquireCode.store(0, std::memory_order_relaxed);
     state.deviceError.store(0, std::memory_order_relaxed);
     state.luidMismatch.store(false, std::memory_order_relaxed);
+    // The window's consumer lease is gone with it (the per-frame lease was already released);
+    // forgetting the index here is what keeps a reopened window from reusing a stale wait value.
+    state.consumer.store(0, std::memory_order_relaxed);
+    state.ringSlot.store(0, std::memory_order_relaxed);
+    state.lastAgainMs.store(0, std::memory_order_relaxed);
 }
 
 void ProjectorOutputController::closeSlot(int slot)
@@ -484,14 +492,17 @@ void ProjectorOutputController::closeSlot(int slot)
     const auto *entry = m_model->rowAt(row);
     qInfo().noquote() << "[projector] closing | slot" << slot << "|"
                       << (entry ? entry->title : QString()) << "| index"
-                      << (entry ? entry->index : -1);
+                      << (entry ? entry->index : -1) << "| consumer"
+                      << m_slots[size_t(slot)].consumer.load(std::memory_order_relaxed);
     savePlacement(slot);
     m_model->removeRowAt(row);
     resetSlot(slot);
 
-    // The lease is per painted frame, so nothing is outstanding by now; withdrawing the ring is
-    // only about the request. The last projector out turns the program ring off, unless the
-    // Preview dock still draws it (EngineBridge counts owners).
+    // The lease is per painted frame and per consumer, so this window's lease is already gone and
+    // the engine only drops the lease count it holds; a generated ring another window still
+    // samples stays alive until that window releases too. Withdrawing the ring is only about the
+    // request: the last projector out turns the program ring off, unless the Preview dock still
+    // draws it (EngineBridge counts owners).
     if (openCount() == 0)
         withdrawRing();
 
@@ -550,6 +561,33 @@ int ProjectorOutputController::slotForIndex(int index) const
         return -1;
     const int row = m_model->rowForIndex(index);
     return row >= 0 ? m_model->rowAt(row)->slot : -1;
+}
+
+int ProjectorOutputController::desiredConsumers() const
+{
+    // One consumer lease per open window: a second window needs its own fence, or it can only
+    // time-share the first one's. The Preview dock is one more when it owns the same ring - the
+    // consumer count is a property of the ring, not of this controller, so sizing it for the
+    // projectors alone would leave the dock sharing a lease with a projector.
+    // kMaxOpen is the engine's MAX_CONSUMERS (4); with the dock drawing the ring too, four
+    // projectors plus the dock is one more consumer than the engine can serve, and the extra one
+    // falls back to FERROUS_E_AGAIN (safe, but a reason to keep the shell's cap in mind).
+    int consumers = openCount();
+    if (m_bridge != nullptr) {
+        const int owners = m_bridge->programRingOwnerCount();
+        // `owners` counts the ring's owner bits (PreviewPaneRing, ProjectorRing). Before this
+        // controller joins, any owner is the dock; afterwards, more than one owner means the dock
+        // is drawing the same ring.
+        const bool dockOwnsRing = m_ringRequested ? owners > 1 : owners > 0;
+        if (dockOwnsRing)
+            ++consumers;
+    }
+    return std::clamp(consumers, 1, kMaxOpen);
+}
+
+int ProjectorOutputController::ringConsumers() const
+{
+    return m_ringConsumers.load(std::memory_order_relaxed);
 }
 
 QVariantMap ProjectorOutputController::stateForIndex(int index) const
@@ -667,35 +705,55 @@ void ProjectorOutputController::refreshScreens()
 
 void ProjectorOutputController::requestRing()
 {
-    if (m_bridge == nullptr || m_ringRequested || openCount() == 0)
+    if (m_bridge == nullptr || openCount() == 0)
+        return;
+    // One consumer lease per open window. The count only grows within an epoch: shrinking it would
+    // rebuild the generation for the windows that stay, and a configured consumer that never
+    // acquires costs the producer nothing (`SharedSlot::holds` is false until that consumer takes
+    // a slot). The last window out withdraws the ring, which resets it.
+    const int wanted = desiredConsumers();
+    if (m_ringRequested && m_consumersRequested >= wanted)
         return;
     if (!m_bridge->loaded() || !m_bridge->ready()) {
         m_ringFailed = false;
         return; // the 250 ms tick retries once the engine is up
     }
-    const qint32 supported = m_bridge->previewSharedSupported();
-    if (supported == FERROUS_E_AGAIN || supported == FERROUS_E_BUSY)
-        return;
-    if (supported < 0) {
-        m_ringFailed = true;
-        m_ringReason = QStringLiteral("ferrous_preview_shared_supported -> %1")
-                           .arg(codeText(supported));
-        qWarning().noquote() << "[projector]" << m_ringReason;
-        return;
+    if (!m_ringRequested) {
+        const qint32 supported = m_bridge->previewSharedSupported();
+        if (supported == FERROUS_E_AGAIN || supported == FERROUS_E_BUSY)
+            return;
+        if (supported < 0) {
+            m_ringFailed = true;
+            m_ringReason = QStringLiteral("ferrous_preview_shared_supported -> %1")
+                               .arg(codeText(supported));
+            qWarning().noquote() << "[projector]" << m_ringReason;
+            return;
+        }
     }
 
     // BGRA8 only (RGBA16F is reserved for the HDR canvas). 0x0 are hints: the ring is allocated at
-    // the program canvas size and acquire reports the real size. One consumer: see the header.
+    // the program canvas size and acquire reports the real size.
+    //
+    // The consumer count belongs here: `wanted` is what the windows need (plus the Preview dock
+    // when it holds the same ring). The engine shapes the generation's fences from it, and every
+    // consumer side (this controller and the Preview dock) is keyed by
+    // (generation, ring slot, consumer_index).
     const qint32 code = m_bridge->previewSharedEnableFor(
-        EngineBridge::ProjectorRing, 0, 0, FERROUS_PREVIEW_FORMAT_BGRA8);
+        EngineBridge::ProjectorRing, 0, 0, FERROUS_PREVIEW_FORMAT_BGRA8, wanted);
     if (code == FERROUS_OK) {
         m_ringRequested = true;
         m_ringFailed = false;
         m_ringReason.clear();
+        m_consumersRequested = std::max(m_consumersRequested, wanted);
+        // Whatever the previous generation served says nothing about this request (the engine may
+        // rebuild the ring for a new consumer count), so the served count is re-read from the next
+        // acquire instead of being carried over.
+        m_ringConsumers.store(0, std::memory_order_relaxed);
         m_requestedAtMs = steadyNowMs();
         m_reenableAttempts = 0;
         qInfo().noquote() << "[projector] program ring requested | owners:"
-                          << m_bridge->programRingOwnerCount();
+                          << m_bridge->programRingOwnerCount() << "| windows:" << openCount()
+                          << "| consumers wanted:" << wanted;
         return;
     }
     if (code == FERROUS_E_AGAIN || code == FERROUS_E_BUSY)
@@ -712,6 +770,8 @@ void ProjectorOutputController::withdrawRing()
     if (!m_ringRequested)
         return;
     m_ringRequested = false;
+    m_consumersRequested = 0;
+    m_ringConsumers.store(0, std::memory_order_relaxed);
     m_reenableAttempts = 0;
     m_requestedAtMs = 0;
     if (m_bridge == nullptr)
@@ -748,6 +808,8 @@ void ProjectorOutputController::poll()
                 withdrawRing();
             m_ringFailed = false;
             m_ringReason.clear();
+            m_consumersRequested = 0;
+            m_ringConsumers.store(0, std::memory_order_relaxed);
             for (int slot = 0; slot < kMaxOpen; ++slot) {
                 SlotState &state = m_slots[size_t(slot)];
                 state.serial.store(0, std::memory_order_relaxed);
@@ -759,6 +821,9 @@ void ProjectorOutputController::poll()
                 state.lastAcquireCode.store(0, std::memory_order_relaxed);
                 state.deviceError.store(0, std::memory_order_relaxed);
                 state.luidMismatch.store(false, std::memory_order_relaxed);
+                state.consumer.store(0, std::memory_order_relaxed);
+                state.ringSlot.store(0, std::memory_order_relaxed);
+                state.lastAgainMs.store(0, std::memory_order_relaxed);
             }
             qInfo().noquote() << "[projector] engine/gpu epoch ->" << engineEpoch << "/"
                               << gpuEpoch << "(re-requesting the program ring)";
@@ -792,14 +857,17 @@ void ProjectorOutputController::poll()
             ++m_reenableAttempts;
             m_lastReenableMs = now;
             const qint32 code = m_bridge->previewSharedReRequestFor(
-                EngineBridge::ProjectorRing, 0, 0, FERROUS_PREVIEW_FORMAT_BGRA8);
+                EngineBridge::ProjectorRing, 0, 0, FERROUS_PREVIEW_FORMAT_BGRA8,
+                desiredConsumers());
             qInfo().noquote() << "[projector] program ring stalled; re-requested (attempt"
-                              << m_reenableAttempts << ") ->" << codeText(code);
+                              << m_reenableAttempts << "| consumers wanted:"
+                              << desiredConsumers() << ") ->" << codeText(code);
             if (code != FERROUS_OK && code != FERROUS_E_AGAIN && code != FERROUS_E_BUSY) {
                 m_ringRequested = false;
                 m_ringFailed = true;
                 m_ringReason = QStringLiteral("program ring re-request -> %1").arg(codeText(code));
             } else {
+                m_ringConsumers.store(0, std::memory_order_relaxed);
                 m_requestedAtMs = now;
             }
         }
@@ -856,6 +924,11 @@ void ProjectorOutputController::updateStates()
         const quint64 frames = state.frames.load(std::memory_order_relaxed);
         const bool fresh = lastFrame > 0 && (now - lastFrame) < 3000;
         const bool live = open && demand && fresh && !luidMismatch && deviceError == 0;
+        // The ring served another window at that instant (it serves one lease per consumer, and
+        // fewer while the request is still at one). Not an error: the window asks again on its
+        // next tick. This is what one consumer per window removes.
+        const qint64 lastAgain = state.lastAgainMs.load(std::memory_order_relaxed);
+        const bool contended = lastAgain > 0 && (now - lastAgain) < 1500;
         // The render thread draws only while a frame is live; an empty rect (rather than a hidden
         // item) reveals the notice without stopping the acquire loop that has to recover a stall.
         m_slots[size_t(entry->slot)].showing.store(live, std::memory_order_relaxed);
@@ -897,6 +970,14 @@ void ProjectorOutputController::updateStates()
             if (!m_ringRequested) {
                 text = QStringLiteral("waiting for the ring");
                 reason = QStringLiteral("the program ring is not published yet");
+            } else if (contended && openCount() > 1) {
+                const int serving = std::max(1, ringConsumers());
+                text = QStringLiteral("waiting for the program ring");
+                reason = QStringLiteral("%1 windows share %2 program lease%3; this window keeps "
+                                        "its last picture and asks again on its next tick")
+                             .arg(openCount())
+                             .arg(serving)
+                             .arg(serving == 1 ? QString() : QStringLiteral("s"));
             } else if (frames == 0) {
                 text = QStringLiteral("waiting for the first program frame");
                 reason = QStringLiteral("the program ring is requested and has not delivered yet");
@@ -932,6 +1013,8 @@ void ProjectorOutputController::updateStates()
         QVariantMap map;
         map.insert(QStringLiteral("open"), open);
         map.insert(QStringLiteral("slot"), entry->slot);
+        map.insert(QStringLiteral("consumer"),
+                   state.consumer.load(std::memory_order_relaxed));
         map.insert(QStringLiteral("index"), entry->index);
         map.insert(QStringLiteral("id"), entry->id);
         map.insert(QStringLiteral("live"), live);
@@ -951,7 +1034,11 @@ void ProjectorOutputController::updateStates()
         map.insert(QStringLiteral("sourceSize"), sourceSize);
         states.insert(QString::number(entry->index), map);
 
-        openText.append(QStringLiteral("#%1 slot %2 %3").arg(entry->index).arg(entry->slot).arg(text));
+        openText.append(QStringLiteral("#%1 slot %2 consumer %3 %4")
+                            .arg(entry->index)
+                            .arg(entry->slot)
+                            .arg(state.consumer.load(std::memory_order_relaxed))
+                            .arg(text));
     }
 
     if (openCount() > 0) {
@@ -962,7 +1049,7 @@ void ProjectorOutputController::updateStates()
                                                           : QStringLiteral("not yet requested")));
     }
     detail = QStringLiteral("open=%1 requested=%2 failed=%3 owners=%4 engine_epoch=%5 "
-                            "gpu_epoch=%6 screens=%7 | %8")
+                            "gpu_epoch=%6 screens=%7 consumers=%8/%9 | %10")
                  .arg(openCount())
                  .arg(m_ringRequested ? 1 : 0)
                  .arg(m_ringFailed ? 1 : 0)
@@ -970,6 +1057,8 @@ void ProjectorOutputController::updateStates()
                  .arg(m_engineEpoch)
                  .arg(m_gpuEpoch)
                  .arg(m_screens.join(QLatin1Char(',')))
+                 .arg(ringConsumers())
+                 .arg(desiredConsumers())
                  .arg(openText.isEmpty() ? QStringLiteral("none")
                                          : openText.join(QStringLiteral("; ")));
 
@@ -986,7 +1075,7 @@ void ProjectorOutputController::updateStates()
 QString ProjectorOutputController::report() const
 {
     QString text = QStringLiteral("open=%1 max=%2 requested=%3 failed=%4 owners=%5 "
-                                  "engine_epoch=%6 gpu_epoch=%7 screens=%8")
+                                  "engine_epoch=%6 gpu_epoch=%7 screens=%8 consumers=%9/%10")
                        .arg(openCount())
                        .arg(kMaxOpen)
                        .arg(m_ringRequested ? 1 : 0)
@@ -994,13 +1083,15 @@ QString ProjectorOutputController::report() const
                        .arg(m_bridge ? m_bridge->programRingOwnerCount() : 0)
                        .arg(m_engineEpoch)
                        .arg(m_gpuEpoch)
-                       .arg(m_screens.join(QLatin1Char(',')));
+                       .arg(m_screens.join(QLatin1Char(',')))
+                       .arg(ringConsumers())
+                       .arg(desiredConsumers());
     if (m_model != nullptr) {
         for (int row = 0; row < m_model->rowCount(); ++row) {
             const auto *entry = m_model->rowAt(row);
             const SlotState &state = m_slots[size_t(entry->slot)];
             text += QStringLiteral(" | index=%1 slot=%2 state=%3 live=%4 frames=%5 gen=%6 "
-                                   "size=%7x%8 acquire=%9 luid=%10")
+                                   "size=%7x%8 acquire=%9 luid=%10 consumer=%11 ring=%12")
                         .arg(entry->index)
                         .arg(entry->slot)
                         .arg(entry->state)
@@ -1010,7 +1101,9 @@ QString ProjectorOutputController::report() const
                         .arg(state.width.load(std::memory_order_relaxed))
                         .arg(state.height.load(std::memory_order_relaxed))
                         .arg(codeText(state.lastAcquireCode.load(std::memory_order_relaxed)))
-                        .arg(state.luidMismatch.load(std::memory_order_relaxed) ? 0 : 1);
+                        .arg(state.luidMismatch.load(std::memory_order_relaxed) ? 0 : 1)
+                        .arg(state.consumer.load(std::memory_order_relaxed))
+                        .arg(state.ringSlot.load(std::memory_order_relaxed));
         }
     }
     return text;
@@ -1047,28 +1140,43 @@ qint32 ProjectorOutputController::acquire(int slot, FerrousSharedPreview *out)
         std::memset(out, 0, sizeof(*out));
         return FERROUS_E_AGAIN;
     }
-    return m_bridge->previewSharedAcquire(out);
+    const qint32 code = m_bridge->previewSharedAcquire(out);
+    if (code == FERROUS_OK && out->consumers > 0) {
+        // What the generation actually serves (one per requested consumer). The acquire is the only
+        // place that knows it, and it runs on the render thread, so it is an atomic max: the value
+        // for a generation cannot change, and a newer generation is re-learned on its first lease.
+        int seen = m_ringConsumers.load(std::memory_order_relaxed);
+        while (int(out->consumers) > seen
+               && !m_ringConsumers.compare_exchange_weak(seen, int(out->consumers),
+                                                         std::memory_order_relaxed,
+                                                         std::memory_order_relaxed)) {
+        }
+    }
+    return code;
 }
 
 void ProjectorOutputController::release(int /*slot*/, quint64 generation)
 {
     if (m_bridge == nullptr || generation == 0)
         return;
+    // Generation-scoped by design: the engine decrements this generation's lease count, so this
+    // window lets go of its own consumer lease and no other window's.
     m_bridge->previewSharedRelease(generation);
 }
 
-void ProjectorOutputController::noteFrame(int slot, quint64 serial, int width, int height,
-                                          quint32 ringSlot, quint64 generation)
+void ProjectorOutputController::noteFrame(int slot, const FerrousSharedPreview &preview)
 {
     if (slot < 0 || slot >= kMaxOpen)
         return;
     SlotState &state = m_slots[size_t(slot)];
     const quint64 seen = state.frames.fetch_add(1, std::memory_order_relaxed) + 1;
-    state.serial.store(serial, std::memory_order_relaxed);
+    state.serial.store(preview.serial, std::memory_order_relaxed);
     state.lastFrameMs.store(steadyNowMs(), std::memory_order_relaxed);
-    state.width.store(width, std::memory_order_relaxed);
-    state.height.store(height, std::memory_order_relaxed);
-    state.generation.store(generation, std::memory_order_relaxed);
+    state.width.store(int(preview.width), std::memory_order_relaxed);
+    state.height.store(int(preview.height), std::memory_order_relaxed);
+    state.generation.store(preview.generation, std::memory_order_relaxed);
+    state.consumer.store(preview.consumer_index, std::memory_order_relaxed);
+    state.ringSlot.store(preview.slot, std::memory_order_relaxed);
     state.lastAcquireCode.store(FERROUS_OK, std::memory_order_relaxed);
     state.deviceError.store(0, std::memory_order_relaxed);
     // A frame arrived: the window may draw it at once instead of waiting for the 250 ms poll that
@@ -1076,9 +1184,10 @@ void ProjectorOutputController::noteFrame(int slot, quint64 serial, int width, i
     if (state.demand.load(std::memory_order_relaxed))
         state.showing.store(true, std::memory_order_relaxed);
     if (seen == 1) {
-        qInfo().noquote() << "[projector] first program frame | slot" << slot << "|" << width
-                          << "x" << height << "| ring slot" << ringSlot << "| generation"
-                          << generation;
+        qInfo().noquote() << "[projector] first program frame | slot" << slot << "|"
+                          << preview.width << "x" << preview.height << "| ring slot"
+                          << preview.slot << "| consumer" << preview.consumer_index << "/"
+                          << preview.consumers << "| generation" << preview.generation;
     }
 }
 
@@ -1086,7 +1195,13 @@ void ProjectorOutputController::noteAcquireFailure(int slot, int code)
 {
     if (slot < 0 || slot >= kMaxOpen)
         return;
-    m_slots[size_t(slot)].lastAcquireCode.store(code, std::memory_order_relaxed);
+    SlotState &state = m_slots[size_t(slot)];
+    state.lastAcquireCode.store(code, std::memory_order_relaxed);
+    // E_AGAIN is contention, not an error: the ring was serving another window at that instant
+    // (it serves one lease per consumer, and fewer consumers than windows while the request is at
+    // one). Remembering when keeps the state text honest instead of saying "ring stopped".
+    if (code == FERROUS_E_AGAIN)
+        state.lastAgainMs.store(steadyNowMs(), std::memory_order_relaxed);
 }
 
 void ProjectorOutputController::noteLuidMismatch(int slot, qint64 engineLuid, qint64 qtLuid)
@@ -1113,12 +1228,23 @@ void ProjectorOutputController::noteDeviceError(int slot, int hresult)
 }
 
 // ---------------------------------------------------------------------------
-// QSG node: one opened texture + fence + QSGTexture per (generation, ring slot, consumer).
+// QSG node: one opened texture + fence + QSGTexture per lease identity, i.e. per
+// (generation, ring slot, consumer_index).
 //
 // The protocol is TextureItem's/VerticalTextureNode's engine path verbatim: acquire a slot, wait
 // for the shared fence to reach signal_value before Qt samples it, signal free_value from
-// afterFrameEnd (after submission) and release the generation. The consumer index is part of the
-// cache key so a consumer whose id moved could never signal another consumer's fence.
+// afterFrameEnd (after submission) and release the generation. The engine writes one fence per
+// consumer per slot and its producer waits on the fences of the consumers that acquired the slot
+// (ferrous-render `SharedSlot::holds`), so:
+//
+//  * the fence we wait on and signal is the one the acquire named (`consumer_index`), never one
+//    cached by ring slot alone - two windows on the same ring slot keep independent values;
+//  * the consumer index and the generation are part of the cache key, so a consumer index that
+//    moved between frames opens a new entry instead of signalling another consumer's fence;
+//  * every successful acquire is *closed out* with free_value on the acquired fence, even when the
+//    picture cannot be imported (device failure, adapter mismatch). An acquire that is dropped
+//    without signalling leaves the producer's staged GPU wait on that slot unsatisfied, which
+//    stalls the render thread once all three slots are held.
 // ---------------------------------------------------------------------------
 class ProjectorTextureNode : public QSGSimpleTextureNode
 {
@@ -1179,6 +1305,18 @@ public:
 
     qint64 qtLuid() const { return m_qtLuid; }
     bool luidMatches(qint64 engineLuid) const { return engineLuid == m_qtLuid; }
+    // The producing adapter, remembered from the first acquire. A ring on another adapter can
+    // never be sampled here, and every acquire on it would take a lease this device cannot sign
+    // free (stranding the slot in the producer's wait set, see abandonLease), so the item stops
+    // acquiring instead of asking again every 33 ms. Reopening the projector builds a new node and
+    // checks again, which is the moment a person would try after changing GPUs.
+    bool luidKnown() const { return m_luidKnown; }
+    qint64 engineLuid() const { return m_engineLuid; }
+    void noteEngineLuid(qint64 luid)
+    {
+        m_engineLuid = luid;
+        m_luidKnown = true;
+    }
 
     bool ensureDevice(QQuickWindow *window, QString *error)
     {
@@ -1251,9 +1389,17 @@ public:
 
         const bool newGeneration = preview.generation != m_generation;
         if (!newGeneration) {
+            // The cache key is the lease identity. Including the consumer index is what lets two
+            // windows sample the same ring slot concurrently: each opens the fence the acquire
+            // named and keeps its own last-signalled value. A window whose consumer index moved
+            // gets a new entry (and a new QSGTexture over the same shared texture) rather than
+            // waiting on, or signalling, the value of the consumer that held the index before it.
+            // A ring resize/reformat publishes a new generation, so a hit is always the same size.
             for (Slot &slot : m_slots) {
-                if (slot.index == preview.slot && slot.consumer == preview.consumer_index)
+                if (slot.generation == preview.generation && slot.index == preview.slot
+                    && slot.consumer == preview.consumer_index) {
                     return &slot;
+                }
             }
         }
 
@@ -1401,6 +1547,39 @@ public:
         m_waited = false;
     }
 
+    // Closes out an acquire that is not going to be painted: open the fence the lease named and
+    // signal free_value on it, then release the lease. The producer only stops waiting on a slot
+    // when every consumer that acquired it has signalled free_value (ferrous-render
+    // `SharedSlot::holds`), so dropping a lease without this is a permanent GPU wait on that slot.
+    // Only the failure paths take this route (device/adapter/import errors), so the extra
+    // OpenSharedFence is not on the frame path.
+    void abandonLease(const FerrousSharedPreview &preview)
+    {
+        if (m_context4 && m_device5 && preview.fence_handle && preview.free_value > 0) {
+            ComPtr<ID3D11Fence> fence;
+            const HRESULT hr = m_device5->OpenSharedFence(
+                static_cast<HANDLE>(preview.fence_handle), IID_PPV_ARGS(fence.GetAddressOf()));
+            if (SUCCEEDED(hr) && fence) {
+                if (fence->GetCompletedValue() < preview.free_value) {
+                    const HRESULT signalled = m_context4->Signal(fence.Get(), preview.free_value);
+                    if (FAILED(signalled) && m_controller)
+                        m_controller->noteDeviceError(m_windowSlot, int(signalled));
+                }
+                m_context4->Flush();
+            } else if (!m_abandonWarned) {
+                // The adapter cannot open the producing fence at all: the slot stays held in the
+                // engine (nothing on this device can sign it). Said once, not per frame.
+                m_abandonWarned = true;
+                qWarning().noquote() << "[projector] could not open the acquired fence to sign it "
+                                        "free (0x"
+                                     << QString::number(quint32(hr), 16) << ") | window"
+                                     << m_windowSlot;
+            }
+        }
+        if (m_controller)
+            m_controller->release(m_windowSlot, preview.generation);
+    }
+
 private:
     struct RetiredQgs
     {
@@ -1509,6 +1688,9 @@ private:
     ComPtr<ID3D11Device5> m_device5;
     ComPtr<ID3D11DeviceContext4> m_context4;
     qint64 m_qtLuid = 0;
+    qint64 m_engineLuid = 0;
+    bool m_luidKnown = false;
+    bool m_abandonWarned = false;
     bool m_deviceReady = false;
     qint64 m_lastSuccessMs = 0;
 
@@ -1607,8 +1789,9 @@ void ProjectorTextureItem::setSlot(int slot)
 int ProjectorTextureItem::projectorFps() const
 {
     // The projector cadence (docs/DESIGN-PROJECTOR.md §5: default 30 fps). The program ring
-    // publishes every frame; a projector samples a slice of it, so asking at 30 Hz is also what
-    // keeps it from contending with the Preview dock for the single program lease.
+    // publishes every frame; a projector samples a slice of it. The cadence also matters while the
+    // ring serves fewer consumers than there are windows: the slower each window asks, the fewer
+    // frames collide on the one lease.
     static const int fps = [] {
         bool ok = false;
         const int parsed = qEnvironmentVariableIntValue("FERROUS_PROJECTOR_RING_FPS", &ok);
@@ -1639,9 +1822,10 @@ void ProjectorTextureItem::onTick()
 
     // This window drives its own repaint at the projector cadence instead of joining the shared
     // 16 ms preview driver. That is deliberate: the driver ticks the Preview dock's item in the
-    // same event-loop turn, so both windows would ask for the single program lease at the same
-    // instant and one of them would lose every frame. A 30 Hz timer that is not phase-locked to the
-    // driver asks in a turn where the dock's lease has already been released.
+    // same event-loop turn, so both would ask for a lease at the same instant - which only matters
+    // while the ring serves one consumer, and is exactly the collision the per-window consumer
+    // count removes. A 30 Hz timer that is not phase-locked to the driver also keeps the windows
+    // apart on the frames they do share.
     update();
 }
 
@@ -1725,26 +1909,37 @@ QSGNode *ProjectorTextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNode
     if (m_gateMs > 0 && (now - m_gateMs) < interval)
         return node;
 
+    // The producing adapter is known from an earlier lease and is not ours: the shared texture and
+    // fence cannot be opened here, and every acquire would take a lease this device cannot sign
+    // free (the producer then waits on that slot forever). Stop acquiring and let the card say so.
+    if (node->luidKnown() && !node->luidMatches(node->engineLuid())) {
+        controller->noteLuidMismatch(m_slot, node->engineLuid(), node->qtLuid());
+        return node;
+    }
+
     FerrousSharedPreview preview{};
     const qint32 code = controller->acquire(m_slot, &preview);
     if (code != FERROUS_OK) {
-        if (code != FERROUS_E_AGAIN)
-            controller->noteAcquireFailure(m_slot, code);
-        // FERROUS_E_AGAIN here means another window holds the single program lease for this
-        // frame (docs/wip/ui-parity/PROJECTOR-OUTPUT.md). Keep the last program frame through a
-        // short stall or a generation change instead of blanking the window.
+        // FERROUS_E_AGAIN is contention, not an error: the ring was serving another window at
+        // that instant (it serves one lease per consumer, and the request is at one consumer until
+        // EngineBridge passes the window count). Keep the last program frame through it, and keep
+        // the counter for the state text.
+        controller->noteAcquireFailure(m_slot, code);
         return node;
     }
     m_gateMs = now;
 
+    // From here the lease is this window's: every exit closes it out on the acquired fence. A lease
+    // that is released without free_value would leave the producer's staged GPU wait unsatisfied.
     if (preview.generation == 0 || preview.texture_handle == nullptr
         || preview.fence_handle == nullptr) {
-        controller->release(m_slot, preview.generation);
+        node->abandonLease(preview);
         return node;
     }
+    node->noteEngineLuid(preview.adapter_luid);
     if (!node->luidMatches(preview.adapter_luid)) {
         controller->noteLuidMismatch(m_slot, preview.adapter_luid, node->qtLuid());
-        controller->release(m_slot, preview.generation);
+        node->abandonLease(preview);
         return node;
     }
 
@@ -1752,23 +1947,24 @@ QSGNode *ProjectorTextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNode
     if (!ringSlot) {
         qWarning().noquote() << "[projector] slot import failed:" << error;
         controller->noteAcquireFailure(m_slot, FERROUS_E_ENGINE);
-        controller->release(m_slot, preview.generation);
+        node->abandonLease(preview);
         return node;
     }
 
     node->beginFrame(preview, ringSlot);
     node->noteSuccess();
-    controller->noteFrame(m_slot, preview.serial, int(preview.width), int(preview.height),
-                          preview.slot, preview.generation);
+    controller->noteFrame(m_slot, preview);
     setHasFrame(true);
 
-    static quint64 loggedGeneration = 0;
-    if (loggedGeneration != preview.generation) {
-        loggedGeneration = preview.generation;
+    // Per window, not a process-wide static: a second projector's first frame at a generation is
+    // evidence too (PROJECTOR-OUTPUT.md §6 expects "generation -> N" per window).
+    if (m_loggedGeneration != preview.generation) {
+        m_loggedGeneration = preview.generation;
         qInfo().noquote() << "[projector] shared frame" << preview.width << "x" << preview.height
                           << "BGRA8 gen" << preview.generation << "slot" << preview.slot
-                          << "consumer" << preview.consumer_index << "signal"
-                          << preview.signal_value << "window" << m_slot;
+                          << "consumer" << preview.consumer_index << "/" << preview.consumers
+                          << "signal" << preview.signal_value << "free" << preview.free_value
+                          << "window" << m_slot;
     }
     return node;
 }

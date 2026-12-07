@@ -87,7 +87,8 @@ class EngineBridge final : public QObject
     // Engine scene collection, parsed from ferrous_engine_collection_json().
     // `scenes` is the whole list (each entry carries index/id/name/active/
     // sourceCount); `sources` is the active scene's item list in engine order
-    // (bottom-most first) with id/name/kind/visible/locked and the transform.
+    // (bottom-most first) with id/name/kind/visible/locked and the whole
+    // transform (x/y/scaleX/scaleY/rotation/crop*/opacity).
     // The names the shell opened (ProfileStore): what the app bar chips show. Empty before open.
     Q_PROPERTY(QString collectionName READ collectionName NOTIFY collectionChanged)
     Q_PROPERTY(QString profileName READ profileName NOTIFY collectionChanged)
@@ -393,19 +394,20 @@ public:
     // projector). `consumers` deliberately stays 1: the engine hands the consumer index out by
     // the number of leases currently held (ferrous-engine `acquire_shared_target`), so two
     // per-frame consumers on one target cannot hold stable indices; the second one gets
-    // FERROUS_E_AGAIN and paints again on its next tick. See the projector doc for the exact
-    // condition under which true N consumers becomes safe.
+    // FERROUS_E_AGAIN and paints again on its next tick. The projector controller asks for one
+    // lease per open window (plus the Preview dock when it holds the same ring); the engine
+    // serves up to four, and the acquire result carries each lessor's consumer index.
     enum ProgramRingOwner {
         PreviewPaneRing = 0,
         ProjectorRing = 1,
     };
     int previewSharedEnableFor(ProgramRingOwner owner, quint32 width, quint32 height,
-                               quint32 format);
+                               quint32 format, quint32 consumers = 1);
     int previewSharedDisableFor(ProgramRingOwner owner);
     // Forces a fresh generation (stall recovery): disable then enable, whatever the other owners
     // hold. Used by the 4 s stall path, which is what the plain calls did before owners existed.
     int previewSharedReRequestFor(ProgramRingOwner owner, quint32 width, quint32 height,
-                                  quint32 format);
+                                  quint32 format, quint32 consumers = 1);
     // Whether any shell consumer wants the program ring, and how many do (diagnostics/verify).
     Q_INVOKABLE bool programRingWanted();
     Q_INVOKABLE int programRingOwnerCount();
@@ -863,8 +865,19 @@ private:
     quint64 m_engineEpoch = 0;
     // Bit per ProgramRingOwner; reset with the engine handle (a new handle has no ring).
     unsigned m_programRingOwners = 0;
+    // What the current generation was enabled with. A later owner that needs more concurrent
+    // leases raises the count once (the engine reshapes the generation); a join that needs no more
+    // than the shape already serves returns without touching it.
+    struct ProgramRingShape {
+        quint32 width = 0;
+        quint32 height = 0;
+        quint32 format = 0;
+        quint32 consumers = 0;
+        bool valid = false;
+    };
+    ProgramRingShape m_programRingShape;
     // Worker body of previewSharedEnableFor/previewSharedReRequestFor, called with the mutex held.
-    int enableProgramRingLocked(quint32 width, quint32 height, quint32 format);
+    int enableProgramRingLocked(quint32 width, quint32 height, quint32 format, quint32 consumers);
 
     // Declared before the engine handle: the store flushes before probe() can
     // destroy the engine that produced the pending documents.

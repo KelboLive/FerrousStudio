@@ -591,9 +591,11 @@ int main(int argc, char *argv[])
     qInfo().noquote() << "browser: WebView2 profile" << QDir::toNativeSeparators(browserProfile)
                       << "| COM STA" << (comReady ? "ready" : "already initialised");
 
-    // Soundboard has no audio backend yet: the store only persists the pad model
-    // to a temp JSON document. Evidence runs keep it beside the layout fixture.
-    SoundboardStore soundboard;
+    // Soundboard: the pad model persists to a temp JSON document (beside the layout fixture in
+    // evidence runs) and now plays through the engine's own soundboard. The store resolves the
+    // additive ferrous_soundboard_* exports from the loaded DLL itself, so a DLL that predates
+    // them keeps the dock alive with a named reason instead of audio.
+    SoundboardStore soundboard(&bridge);
     const QString soundboardFile =
         (restoreMode || benchMode)
             ? QDir(verifyDir).filePath(QStringLiteral("soundboard-pads.json"))

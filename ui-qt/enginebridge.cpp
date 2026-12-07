@@ -3949,6 +3949,18 @@ bool EngineBridge::refreshCollection()
                              transform.value(QStringLiteral("scale_y")).toDouble(1));
             sourceRow.insert(QStringLiteral("opacity"),
                              transform.value(QStringLiteral("opacity")).toDouble(1));
+            // The canvas editor (docs/wip/ui-parity/CANVAS-EDITING.md) needs the
+            // whole placed box, not just position and scale; these are the two
+            // parts of the transform `setSourceTransform` does not carry.
+            sourceRow.insert(QStringLiteral("rotation"),
+                             transform.value(QStringLiteral("rotation")).toDouble(0));
+            const QJsonArray crop = transform.value(QStringLiteral("crop")).toArray();
+            sourceRow.insert(QStringLiteral("cropLeft"), crop.size() == 4 ? crop.at(0).toInt() : 0);
+            sourceRow.insert(QStringLiteral("cropTop"), crop.size() == 4 ? crop.at(1).toInt() : 0);
+            sourceRow.insert(QStringLiteral("cropRight"),
+                             crop.size() == 4 ? crop.at(2).toInt() : 0);
+            sourceRow.insert(QStringLiteral("cropBottom"),
+                             crop.size() == 4 ? crop.at(3).toInt() : 0);
             sources.append(sourceRow);
         }
     }
@@ -5099,7 +5111,8 @@ int EngineBridge::previewSharedDisable()
     return previewSharedDisableFor(PreviewPaneRing);
 }
 
-int EngineBridge::enableProgramRingLocked(quint32 width, quint32 height, quint32 format)
+int EngineBridge::enableProgramRingLocked(quint32 width, quint32 height, quint32 format,
+                                          quint32 consumers)
 {
     if (m_engine == nullptr || m_previewEnable == nullptr)
         return FERROUS_E_UNSUPPORTED;
@@ -5118,14 +5131,23 @@ int EngineBridge::enableProgramRingLocked(quint32 width, quint32 height, quint32
         return (ok && parsed <= 240) ? quint32(parsed) : quint32(0);
     }();
     config.max_fps = ringFps;
-    // One consumer per generation: see ProgramRingOwner. Every window that draws the program ring
-    // time-shares this single lease.
-    config.consumers = 1;
-    return m_previewEnable(m_engine, &config);
+    // One fence (and one lease) per concurrent consumer. The engine reshapes the generation when
+    // this changes; every holder re-opens the new generation by id.
+    const quint32 clamped = std::clamp(consumers, quint32(1), quint32(4));
+    config.consumers = clamped;
+    const qint32 code = m_previewEnable(m_engine, &config);
+    if (code == FERROUS_OK || code == FERROUS_E_AGAIN) {
+        m_programRingShape.width = width;
+        m_programRingShape.height = height;
+        m_programRingShape.format = format;
+        m_programRingShape.consumers = clamped;
+        m_programRingShape.valid = true;
+    }
+    return code;
 }
 
 int EngineBridge::previewSharedEnableFor(ProgramRingOwner owner, quint32 width, quint32 height,
-                                         quint32 format)
+                                         quint32 format, quint32 consumers)
 {
     QMutexLocker lock(&m_engineMutex);
     const unsigned bit = 1u << unsigned(owner);
@@ -5133,11 +5155,19 @@ int EngineBridge::previewSharedEnableFor(ProgramRingOwner owner, quint32 width, 
     // that owner), so this one joins rather than re-enabling and publishing a new generation.
     const bool others = (m_programRingOwners & ~bit) != 0;
     m_programRingOwners |= bit;
-    if (others)
-        return FERROUS_OK;
+    const quint32 wanted = std::clamp(consumers, quint32(1), quint32(4));
+    if (others) {
+        // Join when the live generation already serves enough leases and the shape matches. A
+        // larger consumer count is the one join that has to reshape: the engine rebuilds the
+        // generation, and every holder re-opens it by id.
+        const ProgramRingShape &shape = m_programRingShape;
+        if (shape.valid && shape.width == width && shape.height == height
+            && shape.format == format && shape.consumers >= wanted)
+            return FERROUS_OK;
+    }
     // Idempotent when the shape is unchanged: the engine compares the config and returns without
     // touching the generation (ferrous-engine `set_shared_target`), so the retry path is free.
-    const int code = enableProgramRingLocked(width, height, format);
+    const int code = enableProgramRingLocked(width, height, format, wanted);
     if (code == FERROUS_E_UNSUPPORTED || code == FERROUS_E_INVALID) {
         // A definitive refusal must not leave this owner looking satisfied to the next one.
         m_programRingOwners &= ~bit;
@@ -5151,13 +5181,14 @@ int EngineBridge::previewSharedDisableFor(ProgramRingOwner owner)
     m_programRingOwners &= ~(1u << unsigned(owner));
     if (m_programRingOwners != 0)
         return FERROUS_OK; // another shell consumer still draws this ring
+    m_programRingShape = ProgramRingShape{};
     if (m_engine == nullptr || m_previewDisable == nullptr)
         return FERROUS_E_UNSUPPORTED;
     return m_previewDisable(m_engine);
 }
 
 int EngineBridge::previewSharedReRequestFor(ProgramRingOwner owner, quint32 width, quint32 height,
-                                            quint32 format)
+                                            quint32 format, quint32 consumers)
 {
     QMutexLocker lock(&m_engineMutex);
     m_programRingOwners |= 1u << unsigned(owner);
@@ -5169,7 +5200,7 @@ int EngineBridge::previewSharedReRequestFor(ProgramRingOwner owner, quint32 widt
     if (disabled != FERROUS_OK && disabled != FERROUS_E_NOT_RUNNING)
         qInfo().noquote() << "[engine-preview] re-request: disable ->"
                           << codeName(disabled);
-    return enableProgramRingLocked(width, height, format);
+    return enableProgramRingLocked(width, height, format, consumers);
 }
 
 bool EngineBridge::programRingWanted()

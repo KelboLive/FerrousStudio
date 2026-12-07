@@ -42,6 +42,12 @@ Rectangle {
     // The placement the canvas draws the 8 handles around. UI-only: set by a
     // tap on a box or on a row's name, never written back to the engine.
     property real selectedId: 0
+    // Crop mode for the canvas overlay (`C` or the editor's own toggle). It is
+    // UI state only: crop edits stage in the plan like every other edit.
+    property bool cropRequested: false
+    // True while the shared overlay owns a gesture; the active schematic box
+    // stands down so the live overlay box is the only one moving.
+    property bool canvasGestureActive: false
 
     // The selected placement, or the first one that has a faithful box, so the
     // editor always shows the design's selected state after a re-plan.
@@ -59,6 +65,74 @@ Rectangle {
     }
 
     readonly property real activeId: activePlacementId()
+
+    // A source locked in the Sources panel is not editable on the canvas either.
+    // The plan rows do not carry the flag, so read the collection the tree uses.
+    readonly property var lockedSourceIds: {
+        const table = {}
+        const list = engineBridge.sources
+        for (let i = 0; i < list.length; ++i) {
+            if (list[i].locked === true)
+                table[String(list[i].id)] = true
+        }
+        return table
+    }
+
+    // The plan's placements as CanvasEditor's model: canvas pixels, float
+    // precision kept (the plan stores floats), crop and native size included.
+    readonly property var canvasItems: {
+        const rows = verticalBridge.placements
+        const locked = root.lockedSourceIds
+        const items = []
+        for (let i = 0; i < rows.length; ++i) {
+            const row = rows[i]
+            items.push({
+                id: Number(row.itemId),
+                name: String(row.name !== undefined ? row.name : ""),
+                x: Number(row.x),
+                y: Number(row.y),
+                scaleX: Number(row.scaleX),
+                scaleY: Number(row.scaleY),
+                rotation: Number(row.rotation || 0),
+                cropLeft: Number(row.cropLeft || 0),
+                cropTop: Number(row.cropTop || 0),
+                cropRight: Number(row.cropRight || 0),
+                cropBottom: Number(row.cropBottom || 0),
+                sourceWidth: Number(row.sourceWidth || 0),
+                sourceHeight: Number(row.sourceHeight || 0),
+                hasSize: row.hasSize === true,
+                visible: row.visible === true,
+                locked: locked[String(row.itemId)] === true,
+                isGroup: String(row.kind || "") === "group"
+            })
+        }
+        return items
+    }
+
+    // Crop is in source pixels; a left/top crop also moves the placement so the
+    // kept picture stays where it was (the plan anchors the box at x/y).
+    function commitPlacementCrop(id, left, top, right, bottom) {
+        const rows = verticalBridge.placements
+        let row = null
+        for (let i = 0; i < rows.length; ++i) {
+            if (Number(rows[i].itemId) === Number(id))
+                row = rows[i]
+        }
+        if (row === null)
+            return
+        const l = Math.round(left)
+        const t = Math.round(top)
+        const r = Math.round(right)
+        const b = Math.round(bottom)
+        const deltaLeft = l - Number(row.cropLeft || 0)
+        const deltaTop = t - Number(row.cropTop || 0)
+        if (deltaLeft !== 0 || deltaTop !== 0) {
+            verticalBridge.setPlacementPosition(id,
+                                                Number(row.x) + deltaLeft * Number(row.scaleX),
+                                                Number(row.y) + deltaTop * Number(row.scaleY))
+        }
+        verticalBridge.setPlacementCrop(id, l, t, r, b)
+    }
 
     function modeIndex() {
         const index = ["fit", "fill", "stretch", "centre"].indexOf(verticalBridge.mode)
@@ -134,24 +208,6 @@ Rectangle {
         color: Theme.muted
         font.family: Theme.uiFont
         font.pixelSize: Theme.fontMeta
-    }
-
-    // 6 px selection grip, as in the mockup: white, a dark 1 px edge so it
-    // reads on a bright capture, centred on its edge of the box.
-    component Handle: Rectangle {
-        id: grip
-
-        property real fx: 0
-        property real fy: 0
-
-        width: 6
-        height: 6
-        radius: Theme.radiusXs
-        color: Theme.text
-        border.width: Theme.borderWidth
-        border.color: Theme.scrim
-        x: Math.round(grip.fx * parent.width - grip.width / 2)
-        y: Math.round(grip.fy * parent.height - grip.height / 2)
     }
 
     // A platform trim band is a fill with an edge and the pixel count printed
@@ -520,12 +576,8 @@ Rectangle {
                                 required property int index
                                 required property var modelData
 
-                                property real dragX: 0
-                                property real dragY: 0
                                 readonly property real scale: root.fitScale
                                 readonly property bool active: root.activeId === modelData.itemId
-                                readonly property bool showHandles: active && modelData.hasSize
-                                                                   && width > 10 && height > 10
                                 readonly property color boxColor: modelData.offCanvas ? Theme.warn
                                                                                        : Theme.accent
 
@@ -533,19 +585,17 @@ Rectangle {
                                 y: modelData.y * scale
                                 width: Math.max(2, modelData.width * scale)
                                 height: Math.max(2, modelData.height * scale)
+                                // The active placement stands down while a gesture is in
+                                // flight: the shared overlay draws the live box and this
+                                // schematic would otherwise sit still under it.
                                 visible: modelData.visible
+                                         && !(placementItem.active && root.canvasGestureActive)
                                 opacity: modelData.visible ? 1 : 0.45
-                                transform: [
-                                    Rotation {
-                                        origin.x: placementItem.width / 2
-                                        origin.y: placementItem.height / 2
-                                        angle: modelData.rotation
-                                    },
-                                    Translate {
-                                        x: placementItem.dragX
-                                        y: placementItem.dragY
-                                    }
-                                ]
+                                transform: Rotation {
+                                    origin.x: placementItem.width / 2
+                                    origin.y: placementItem.height / 2
+                                    angle: modelData.rotation
+                                }
 
                                 // Sources without a known native size have no faithful box:
                                 // a dot marks their placement point instead.
@@ -612,93 +662,50 @@ Rectangle {
                                         elide: Text.ElideRight
                                     }
                                 }
+                            }
+                        }
 
-                                // The 8 handles of the selected placement. They mark the
-                                // box (and the drag target); resizing stays in the numeric
-                                // fields so no edit path bypasses the bridge's validation.
-                                Handle {
-                                    visible: placementItem.showHandles
-                                    fx: 0
-                                    fy: 0
-                                }
-
-                                Handle {
-                                    visible: placementItem.showHandles
-                                    fx: 0.5
-                                    fy: 0
-                                }
-
-                                Handle {
-                                    visible: placementItem.showHandles
-                                    fx: 1
-                                    fy: 0
-                                }
-
-                                Handle {
-                                    visible: placementItem.showHandles
-                                    fx: 0
-                                    fy: 0.5
-                                }
-
-                                Handle {
-                                    visible: placementItem.showHandles
-                                    fx: 1
-                                    fy: 0.5
-                                }
-
-                                Handle {
-                                    visible: placementItem.showHandles
-                                    fx: 0
-                                    fy: 1
-                                }
-
-                                Handle {
-                                    visible: placementItem.showHandles
-                                    fx: 0.5
-                                    fy: 1
-                                }
-
-                                Handle {
-                                    visible: placementItem.showHandles
-                                    fx: 1
-                                    fy: 1
-                                }
-
-                                HoverHandler {
-                                    cursorShape: modelData.hasSize ? Qt.SizeAllCursor
-                                                                   : Qt.ArrowCursor
-                                }
-
-                                // Selection only. A tap is not a drag, so the drag
-                                // below still owns every move.
-                                TapHandler {
-                                    onTapped: root.selectedId = modelData.itemId
-                                }
-
-                                DragHandler {
-                                    id: mover
-                                    target: null
-                                    enabled: modelData.hasSize
-                                    onActiveChanged: {
-                                        if (active)
-                                            return
-                                        const nextX = modelData.x + mover.translation.x / root.fitScale
-                                        const nextY = modelData.y + mover.translation.y / root.fitScale
-                                        placementItem.dragX = 0
-                                        placementItem.dragY = 0
-                                        if (Math.abs(mover.translation.x) > 1
-                                            || Math.abs(mover.translation.y) > 1) {
-                                            verticalBridge.setPlacementPosition(modelData.itemId,
-                                                                                nextX, nextY)
-                                        }
-                                    }
-                                    onTranslationChanged: {
-                                        if (!active)
-                                            return
-                                        placementItem.dragX = translation.x
-                                        placementItem.dragY = translation.y
-                                    }
-                                }
+                        // One shared overlay (CanvasEditor.qml) owns every gesture on
+                        // this canvas: click to select, drag to move, the eight handles
+                        // to resize, the handle above to rotate, crop mode, snapping
+                        // guides and keyboard nudge. It draws above the live texture and
+                        // the schematic boxes (this is the last child of the frame) and
+                        // every commit still goes through the plan, so Apply stays the
+                        // only engine write.
+                        CanvasEditor {
+                            id: verticalCanvasEditor
+                            objectName: "verticalCanvasEditor"
+                            anchors.fill: parent
+                            editable: verticalBridge.available && root.hasPlan
+                            canvasWidth: verticalBridge.canvasWidth
+                            canvasHeight: verticalBridge.canvasHeight
+                            items: root.canvasItems
+                            selectedId: root.activeId
+                            // The plan keeps float precision; the program rounds.
+                            integerPixels: false
+                            minScale: 0.01
+                            maxScale: 16
+                            cropMode: root.cropRequested
+                            onGestureChanged: root.canvasGestureActive =
+                                              verticalCanvasEditor.gesture !== ""
+                            onSelectionRequested: function (id) { root.selectedId = id }
+                            onSelectionCleared: {
+                                root.cropRequested = false
+                                root.selectedId = 0
+                            }
+                            onCropModeRequested: function (on) { root.cropRequested = on }
+                            onMoveCommitted: function (id, x, y) {
+                                verticalBridge.setPlacementPosition(id, x, y)
+                            }
+                            onResizeCommitted: function (id, x, y, scaleX, scaleY) {
+                                verticalBridge.setPlacementScale(id, scaleX, scaleY)
+                                verticalBridge.setPlacementPosition(id, x, y)
+                            }
+                            onRotateCommitted: function (id, degrees) {
+                                verticalBridge.setPlacementRotation(id, degrees)
+                            }
+                            onCropCommitted: function (id, left, top, right, bottom) {
+                                root.commitPlacementCrop(id, left, top, right, bottom)
                             }
                         }
                     }

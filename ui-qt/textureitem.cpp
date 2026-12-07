@@ -143,7 +143,7 @@ qint64 steadyNowMs()
 //   * Engine: the ferrous-ffi shared D3D12 ring. Handles are borrowed, the
 //     fence is waited on before sampling and signalled after the frame is
 //     submitted. One opened texture/fence/QSGTexture is cached per
-//     (generation, ring slot).
+//     (generation, ring slot, consumer).
 // ---------------------------------------------------------------------------
 class TextureNode : public QSGSimpleTextureNode
 {
@@ -158,6 +158,10 @@ public:
     {
         quint64 generation = 0;
         quint32 index = 0;
+        // The engine hands each concurrent lessor its own fence on the same
+        // slot, so the cache is keyed by (generation, slot, consumer): at two
+        // consumers the same slot index carries two different fences.
+        quint32 consumer = 0;
         QSize size;
         ComPtr<ID3D11Texture2D> texture;
         ComPtr<ID3D11Fence> fence;
@@ -427,7 +431,8 @@ public:
         const bool newGeneration = preview.generation != m_engineGeneration;
         if (!newGeneration) {
             for (EngineSlot &slot : m_engineSlots) {
-                if (slot.index == preview.slot)
+                if (slot.index == preview.slot
+                    && slot.consumer == preview.consumer_index)
                     return &slot;
             }
         }
@@ -435,6 +440,7 @@ public:
         EngineSlot created;
         created.generation = preview.generation;
         created.index = preview.slot;
+        created.consumer = preview.consumer_index;
         created.size = size;
 
         // Borrowed NT handle: open it on Qt's device and never CloseHandle it.
@@ -490,6 +496,7 @@ public:
         m_enginePendingFree = preview.free_value;
         m_enginePendingGeneration = preview.generation;
         m_enginePendingSlotIndex = preview.slot;
+        m_enginePendingConsumer = preview.consumer_index;
         m_engineSignal = preview.signal_value;
         m_engineLeaseHeld = true;
         m_engineWaited = false;
@@ -533,7 +540,8 @@ public:
             EngineSlot *slot = nullptr;
             for (EngineSlot &candidate : m_engineSlots) {
                 if (candidate.generation == m_enginePendingGeneration
-                    && candidate.index == m_enginePendingSlotIndex) {
+                    && candidate.index == m_enginePendingSlotIndex
+                    && candidate.consumer == m_enginePendingConsumer) {
                     slot = &candidate;
                     break;
                 }
@@ -542,7 +550,8 @@ public:
                 for (RetiredEngine &retired : m_engineRetired) {
                     for (EngineSlot &candidate : retired.resources) {
                         if (candidate.generation == m_enginePendingGeneration
-                            && candidate.index == m_enginePendingSlotIndex) {
+                            && candidate.index == m_enginePendingSlotIndex
+                            && candidate.consumer == m_enginePendingConsumer) {
                             slot = &candidate;
                             break;
                         }
@@ -728,6 +737,7 @@ private:
     quint64 m_enginePendingFree = 0;
     quint64 m_enginePendingGeneration = 0;
     quint32 m_enginePendingSlotIndex = 0;
+    quint32 m_enginePendingConsumer = 0;
     bool m_engineLeaseHeld = false;
     bool m_engineWaited = false;
     qint64 m_engineLastSuccessMs = 0;

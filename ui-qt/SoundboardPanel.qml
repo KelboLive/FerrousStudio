@@ -10,14 +10,22 @@ import FerrousShell
 // mode), a responsive pad grid that scrolls with the inline editor under it,
 // and a master row at the bottom (Stop all + the facts a user needs).
 //
-// It has no engine dependency: the shell binds the `padTriggered` /
-// `padReleased` / `stopAllRequested` signals to the audio backend, persists
-// padAdded/padRemoved/padPatched through soundboardStore, and keeps `playing`
-// in sync with `setPadPlaying()`.
+// It has no direct engine dependency: the shell binds the `padTriggered` /
+// `padReleased` / `stopAllRequested` signals to `soundboardStore`, which plays
+// through the engine's own soundboard and persists padAdded/padRemoved/
+// padPatched. When that store is present, the `playing` lamps come from its
+// 4 Hz `playingIds` poll (one timer in the store, never one per pad) and a
+// playback problem is shown in the master row. The standalone preview harness
+// has no store, so the component keeps its own state there.
+//
+// The editor's Test button uses the same real playback (a one-shot preview),
+// not a local timer: the engine owns the clip's lifetime and the poll clears
+// the lamp when it ends.
 //
 // Honesty notes (docs/mockups/README.md):
 //   * the meter well is drawn with its scale and marks, and stays unlit with a
-//     "—" readout: there is no level source yet, so no number is invented;
+//     "—" readout: the board's level is the Mixer's SNDBRD strip, not a second
+//     tap here, so no number is invented;
 //   * there is no master fader here — the board is the Mixer's SNDBRD channel,
 //     so its level is that strip's fader (the mockup's own note), and a second
 //     unpersisted volume would be a dead control;
@@ -41,6 +49,15 @@ Rectangle {
     property string selectedPadId: ""
     property bool editorOpen: false
     property int playingCount: 0
+
+    // Engine-backed playback, mirrored from the shell's SoundboardStore when the
+    // context property exists. Without it (the standalone qml.exe preview) the
+    // component keeps its own state so the pad state machine can still be
+    // exercised. `playbackStatus` is the store's reason when a press cannot
+    // play (old DLL, engine down, file not found); it is shown in the master row.
+    readonly property var store: (typeof soundboardStore !== "undefined") ? soundboardStore : null
+    property bool playbackAvailable: true
+    property string playbackStatus: ""
 
     // Preview/standalone use only. The real shell calls setPads().
     property bool seedDemoPads: false
@@ -366,16 +383,48 @@ Rectangle {
         root.recountPlaying();
     }
 
+    // The engine's playing list is the truth for the lamps. It replaces every local `playing`
+    // flag in one pass, so the pad indicator cannot drift from what is actually audible.
+    function applyPlayback(ids, available, status) {
+        root.playbackAvailable = available === true
+        root.playbackStatus = (status === undefined || status === null) ? "" : ("" + status)
+        const live = {}
+        const list = ids || []
+        for (let i = 0; i < list.length; ++i)
+            live["" + list[i]] = true
+        for (let i = 0; i < padModel.count; ++i) {
+            const pad = padModel.get(i)
+            const on = live[pad.padId] === true
+            if (pad.playing !== on)
+                padModel.setProperty(i, "playing", on)
+        }
+        root.recountPlaying()
+        if (root.previewPadId !== "" && live[root.previewPadId] !== true)
+            root.previewPadId = ""
+    }
+
+    function syncPlayback() {
+        if (root.store === null)
+            return
+        root.applyPlayback(root.store.playingIds, root.store.playbackAvailable,
+                           root.store.playbackStatus)
+    }
+
     function handleTriggered(padId, holdMode) {
-        root.setPadPlaying(padId, true);
-        const pad = root.padById(padId);
+        // Optimistic only when playback exists: the next playing poll confirms or clears it, so
+        // the lamp does not blink while the decoder starts. With no engine the pad must not
+        // pretend to sound.
+        if (root.playbackAvailable)
+            root.setPadPlaying(padId, true)
+        const pad = root.padById(padId)
         if (pad)
-            root.padTriggered(pad);
+            root.padTriggered(pad)
     }
 
     function handleReleased(padId) {
-        root.setPadPlaying(padId, false);
-        root.padReleased(padId);
+        if (root.playbackAvailable)
+            root.setPadPlaying(padId, false)
+        root.padReleased(padId)
     }
 
     function pressPad(padId) {
@@ -404,9 +453,17 @@ Rectangle {
         if (!pad)
             return;
         root.previewPadId = padId;
-        root.setPadPlaying(padId, true);
-        root.padTriggered(pad);
-        previewTimer.restart();
+        if (root.store !== null) {
+            // Real playback: a one-shot preview owned by the engine, and the playing poll clears
+            // the lamp when the clip ends. No local 1.4 s fake timer.
+            if (root.playbackAvailable)
+                root.setPadPlaying(padId, true);
+            root.store.previewPad(pad);
+        } else {
+            // Standalone component preview: there is no engine to own the clip's lifetime, so
+            // the pad stays lit until Stop all. The shipping shell always has a store.
+            root.setPadPlaying(padId, true);
+        }
     }
 
     function stopAll() {
@@ -678,6 +735,11 @@ Rectangle {
                             playing: model.playing
                             selected: root.selectedPadId === model.padId
                             editMode: root.editMode
+                            unavailableReason: root.playbackAvailable
+                                               ? ""
+                                               : (root.playbackStatus !== ""
+                                                  ? root.playbackStatus
+                                                  : qsTr("Audio playback is unavailable"))
 
                             onTriggered: function (padId, holdMode) {
                                 root.handleTriggered(padId, holdMode);
@@ -792,11 +854,18 @@ Rectangle {
             FerrousButton {
                 text: qsTr("Stop all")
                 compact: true
-                enabled: root.playingCount > 0
+                // Stops every voice the engine owns, not just the pads this panel lit.
+                enabled: root.playingCount > 0 && root.playbackAvailable
                 onClicked: root.stopAll()
-                Accessible.description: qsTr("Silence every playing pad")
+                Accessible.description: root.playbackAvailable
+                                        ? qsTr("Silence every playing pad")
+                                        : qsTr("No audio playback: %1").arg(root.playbackStatus)
                 FerrousToolTip {
-                    text: qsTr("Stop every playing pad")
+                    text: root.playbackAvailable
+                          ? qsTr("Stop every playing pad")
+                          : (root.playbackStatus !== ""
+                             ? root.playbackStatus
+                             : qsTr("Audio playback is unavailable"))
                     shown: parent.hovered
                 }
             }
@@ -813,18 +882,33 @@ Rectangle {
                 Layout.fillWidth: true
             }
 
+            // A playback problem wins over the hint line: it is the one fact the
+            // user needs when a pad press did not sound. No new row, no height
+            // change; the tooltip carries the untruncated reason.
             Text {
+                id: hintText
                 Layout.fillWidth: true
                 Layout.alignment: Qt.AlignVCenter
                 horizontalAlignment: Text.AlignRight
-                text: root.editMode ? qsTr("Edit mode · click a pad to edit")
-                                    : root.selectedPadId !== ""
-                                      ? qsTr("Space plays the selected pad · right-click to edit")
-                                      : qsTr("Click to play · right-click to edit")
-                color: Theme.faint
+                text: root.playbackStatus !== ""
+                      ? root.playbackStatus
+                      : root.editMode ? qsTr("Edit mode · click a pad to edit")
+                                      : root.selectedPadId !== ""
+                                        ? qsTr("Space plays the selected pad · right-click to edit")
+                                        : qsTr("Click to play · right-click to edit")
+                color: root.playbackStatus !== "" ? Theme.warn : Theme.faint
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontMeta
                 elide: Text.ElideRight
+
+                HoverHandler {
+                    id: hintHover
+                }
+
+                FerrousToolTip {
+                    text: root.playbackStatus
+                    shown: hintHover.hovered && root.playbackStatus !== ""
+                }
             }
         }
     }
@@ -849,19 +933,6 @@ Rectangle {
         FerrousMenuItem {
             text: qsTr("Remove pad")
             onTriggered: root.removePad(padContext.padId)
-        }
-    }
-
-    Timer {
-        id: previewTimer
-        interval: 1400
-        repeat: false
-        onTriggered: {
-            if (root.previewPadId !== "") {
-                root.setPadPlaying(root.previewPadId, false);
-                root.padReleased(root.previewPadId);
-                root.previewPadId = "";
-            }
         }
     }
 
@@ -915,10 +986,21 @@ Rectangle {
         }
     }
 
+    // The store polls the engine at 4 Hz only while something is playing; this is the one
+    // consumer of its playing list, so a pad's lamp cannot be fed by two sources.
+    Connections {
+        target: root.store
+
+        function onPlaybackChanged() {
+            root.syncPlayback();
+        }
+    }
+
     Component.onCompleted: {
         if (root.seedDemoPads)
             root.loadDemoPads();
         else
             root.recountPlaying();
+        root.syncPlayback();
     }
 }

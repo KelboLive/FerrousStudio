@@ -514,3 +514,34 @@ Full `--verify` on this tree: **656 ticks / 0 failures / 817.3 s**, 174 assertio
 176/226/186/182 (`verify-prose.err.log`). Residual, stated: the Soundboard empty-state host is a
 fixed 150 px (`SoundboardPanel.qml:754`), so at 200 % text its 12/18 body can outgrow the host;
 geometry was not changed in a prose batch.
+
+### 2026-12-07 - canvas editing, soundboard playback, concurrent projectors
+
+Three lanes landed together on the same tree (details in CANVAS-EDITING.md, SOUNDBOARD-PLAYBACK.md
+and PROJECTOR-OUTPUT.md).
+
+- **Canvas editing, both surfaces.** `ui-qt/CanvasEditor.qml` is one overlay: click-select, drag with
+  snapping and guide lines, eight resize handles (Shift aspect, opposite edge anchored), rotation
+  handle (Shift 15 degrees), crop mode with source clamping, keyboard nudges/rotate/scale and Esc.
+  The program surface patches only changed transform fields through `updateSourceJson` (one queued
+  mutation per gesture; the engine treats `transform` as a patch); the vertical surface stages the
+  plan through `setPlacement*` and still writes only on Apply. Groups stay move-only (no picture box
+  in the engine, and group scale pivots at the origin); the selection is one named Tab stop (+1 at
+  most), the handles are pointer targets. Smoke 438-447: program resize read back `0,0 @0.55x0.55`,
+  vertical move staged `dirty`, 0 failures; captures `canvas-edit-program.png`,
+  `canvas-edit-vertical.png`.
+- **Soundboard playback.** New `crates/ferrous-ffi/src/soundboard.rs` exposes the engine's existing
+  `SoundboardEngine` (`play`/`release`/`stop_all`/`playing_json`/`set_ducking`, a 1100-byte pad
+  struct, bounded ids/paths/ducking). The Qt store resolves the symbols, keeps the pad document, polls
+  the playing list at 4 Hz while something sounds, and the panel drives real playback, lamps, Stop all
+  and the Test action (the fake 1.4 s timer is gone). No per-pad stop exists in the engine, so a
+  latch stop re-issues a `STOP_IF_PLAYING` play for a pad the poll believes sounds (documented
+  sub-250 ms deferral). Rust: fmt clean; `ferrous-ffi` 39 + 5 tests pass, soundboard layout/argument/
+  play-release/stop/ducking tests included; header regenerated with cbindgen 0.29.4.
+- **Concurrent projector consumers.** Program-ring leases are now one per open window plus the
+  Preview dock, shaped through `EngineBridge` (`consumers` on the enable, joins never lower it), with
+  both nodes keyed by `(generation, ring slot, consumer_index)`. Fixed a lease leak that could stall
+  the program render thread (a failed import released without signalling `free_value`) and a
+  foreign-adapter re-acquire loop (LUID remembered). Smoke 165-168: two windows hold distinct
+  consumer indexes, both live, `consumers=3/3`; close one, the other stays live; close the last and
+  the dock still owns the ring (`owners=1`).

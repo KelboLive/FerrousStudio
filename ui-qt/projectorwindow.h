@@ -38,13 +38,27 @@ struct FerrousSharedPreview;
 // ProgramRingOwner: the Preview dock and the projector set), enabled by the first and disabled by
 // the last, so closing a projector can never turn off the ring the dock is still drawing.
 //
-// The ring keeps `consumers = 1` on purpose. The engine hands a consumer index out by the number
-// of leases currently held (crates/ferrous-engine/src/lib.rs, acquire_shared_target), so two
-// per-frame consumers on one target would swap consumer 0/1 between frames and signal each other's
-// fences. At one consumer the second window's acquire simply answers FERROUS_E_AGAIN for that
-// frame, which is safe: it keeps its last picture and paints again on its next tick. The
-// projector asks at 30 fps (the rate DESIGN-PROJECTOR §5 gives it), so it contends with the dock
-// on a minority of frames. PROJECTOR-OUTPUT.md records the exact condition for true N consumers.
+// Consumer leases. The ring serves up to MAX_CONSUMERS (4) consumers with one fence per consumer
+// per slot (crates/ferrous-render/src/shared.rs, `SharedSlot::fences`): consumer k waits for
+// `signal_value` on *its* fence and signals `free_value` on that same fence, and the producer only
+// waits on the fences of consumers that actually acquired the slot. Every open projector window is
+// one consumer, so the controller asks for `desiredConsumers()` (one per open window, plus the
+// Preview dock when it draws the same ring, clamped to [1, kMaxOpen]) and, once the ring serves N,
+// N windows draw concurrently instead of time-sharing.
+// `acquire_shared_target` names the index per lease (`FerrousSharedPreview::consumer_index`, which
+// is the number of leases held on the generation at that instant), so the Qt-side cache key is the
+// whole lease identity: (generation, ring slot, consumer_index). A window that is handed a
+// different index than last frame opens that index's fence as a new cache entry rather than
+// waiting on a value another consumer owns.
+//
+// Until EngineBridge passes the count (its `enableProgramRingLocked` still sets
+// `config.consumers = 1`), the ring serves one lease: the second window's acquire answers
+// FERROUS_E_AGAIN for the frames it collides on, which is safe - it keeps its last picture and
+// paints again on its next tick, and the card says the ring is shared. PROJECTOR-OUTPUT.md §2/§7
+// records that gap. Raising the count also needs the Preview dock's node (`textureitem.cpp`) to key
+// its fence/QSGTexture cache by consumer index: at more than one consumer the dock can be handed
+// consumer 1 while its cache still holds consumer 0's fence. Projector windows are already correct
+// (the key below), so that is the only other consumer to move.
 //
 // Targets: `program` is projected from the engine's program ring. `scene` and `multiview` need an
 // engine target and a grid compose that this engine does not publish (there is no `scene:{name}`
@@ -181,6 +195,14 @@ public:
     Q_INVOKABLE void noteProjectorRemoved(int index);
     Q_INVOKABLE bool isIndexOpen(int index) const;
     Q_INVOKABLE int slotForIndex(int index) const;
+    // How many consumer leases the windows need: one per open projector window, plus the Preview
+    // dock when it draws the same program ring; clamped to [1, kMaxOpen] (kMaxOpen is the engine's
+    // MAX_CONSUMERS). This is what the ring is requested with, and what `ringConsumers()` is
+    // compared against for the per-window state text and the evidence report.
+    Q_INVOKABLE int desiredConsumers() const;
+    // How many consumers the ring's current generation actually serves, as reported by the last
+    // successful acquire (0 until one answered, i.e. "not known yet").
+    Q_INVOKABLE int ringConsumers() const;
     // Why the card's Open is disabled ("" when it is not). Kept here, not in QML, so the panel and
     // the state rows cannot disagree about the reason.
     Q_INVOKABLE QString openRefusal(const QString &target) const;
@@ -202,10 +224,13 @@ public:
     bool slotOpen(int slot) const;
     // ferrous_preview_shared_acquire(handle, out) on the program target.
     qint32 acquire(int slot, FerrousSharedPreview *out);
-    // ferrous_preview_shared_release(handle, generation); generations are process-unique.
+    // ferrous_preview_shared_release(handle, generation); generations are process-unique and the
+    // engine releases *this* lease only (the generation's lease count drops by one, so a closing
+    // window never drops a lease another window still holds).
     void release(int slot, quint64 generation);
-    void noteFrame(int slot, quint64 serial, int width, int height, quint32 ringSlot,
-                   quint64 generation);
+    // Records the lease the acquire named: consumer index, ring slot, generation, size, serial and
+    // how many consumers the generation serves.
+    void noteFrame(int slot, const FerrousSharedPreview &preview);
     void noteAcquireFailure(int slot, int code);
     void noteLuidMismatch(int slot, qint64 engineLuid, qint64 qtLuid);
     void noteDeviceError(int slot, int hresult);
@@ -235,6 +260,15 @@ private:
         std::atomic<qint64> engineLuid{0};
         std::atomic<qint64> qtLuid{0};
         std::atomic<bool> luidMismatch{false};
+        // The lease this window last held, as the acquire named it. `consumer` is the fence this
+        // window waited on and signalled (its own, even when another window samples the same ring
+        // slot); `ringSlot` is which of the ring's three slots it sampled. Both are per window, so
+        // two windows on one slot never share a wait value.
+        std::atomic<quint32> consumer{0};
+        std::atomic<quint32> ringSlot{0};
+        // Last FERROUS_E_AGAIN from the acquire: the ring was serving another window at that
+        // instant. Diagnostics only (the state text); it is not a lease and never blocks anything.
+        std::atomic<qint64> lastAgainMs{0};
     };
 
     void start();
@@ -265,6 +299,12 @@ private:
     qint64 m_requestedAtMs = 0;
     qint64 m_lastReenableMs = 0;
     int m_reenableAttempts = 0;
+    // Consumers the ring was last requested with. Only ever raised within an epoch (see
+    // requestRing), reset by withdrawRing and by an engine/gpu epoch change.
+    int m_consumersRequested = 0;
+    // Consumers the current generation serves, learned from the acquire. Written on the render
+    // thread, read by the GUI thread for the state text/report.
+    std::atomic<int> m_ringConsumers{0};
 
     int m_revision = 0;
     QVariantMap m_states;
@@ -283,11 +323,12 @@ private:
 // The protocol is StudioTextureItem's/VerticalTextureItem's engine path verbatim: one lease per
 // painted frame, OpenSharedResource1 on the window's own D3D11 device, OpenSharedFence for the
 // consumer the acquire named, Wait(signal_value) before Qt records its draws, Signal(free_value)
-// from afterFrameEnd and release. Textures/fences are cached per (generation, ring slot, consumer)
-// so a consumer id that ever moved could not make us signal another consumer's fence. The acquire
-// is rate-gated to the projector's cadence (30 fps by default): the ring publishes at the program
-// rate, a projector samples a slice of it, and the slower the projector asks the less it can
-// contend with the Preview dock for the single program lease.
+// from afterFrameEnd and release. Textures/fences/last-signalled values are cached per
+// (generation, ring slot, consumer_index) - the lease identity - so two windows on the same ring
+// slot keep independent wait values and a window whose consumer index moved can never signal
+// another consumer's fence. The acquire is rate-gated to the projector's cadence (30 fps by
+// default): the ring publishes at the program rate and a projector samples a slice of it, so the
+// slower the projector asks the less it can collide while the ring still serves one consumer.
 class ProjectorTextureItem : public QQuickItem
 {
     Q_OBJECT
@@ -334,6 +375,8 @@ private:
     std::atomic<bool> m_connectedRenderSignals{false};
     // Render thread: when this window last asked the ring for a slot (the projector's cadence).
     qint64 m_gateMs = 0;
+    // Render thread: the generation this window last logged a first frame for.
+    quint64 m_loggedGeneration = 0;
 
     // Render-thread-only state.
     ProjectorTextureNode *m_node = nullptr;

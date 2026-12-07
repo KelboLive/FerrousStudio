@@ -103,6 +103,234 @@ Rectangle {
     function placeholderPixelSize() { return previewEmpty.titleItem.font.pixelSize }
     function placeholderVisible() { return previewEmpty.visible }
 
+    // ------------------------------------------------- program canvas editing
+    // docs/wip/ui-parity/CANVAS-EDITING.md: direct manipulation of the program
+    // picture through CanvasEditor. The model is the active scene's source list
+    // (injected by Main.qml; this pane never imports the Sources panel) with
+    // group ancestry composed into canvas coordinates and the native size from
+    // the bridge's own source states. Selection is Main.qml's selectedSourceId,
+    // shared with the Sources tree both ways.
+    property real selectedSourceId: -1
+    property var sceneSources: []
+    // A modal dialog or an in-scene popup owns the pointer: the overlay stands
+    // down instead of eating its clicks.
+    property bool modalOpen: false
+    signal sourceSelected(real sourceId)
+    // Engine canvas pixels, read when the collection or the engine state
+    // changes instead of bound to an engine call.
+    property int canvasWidthPx: 1920
+    property int canvasHeightPx: 1080
+
+    readonly property bool canvasEditingActive: root.visible && root.textureLive
+                                                && !root.nativeFallback
+                                                && !root.verticalCanvas
+                                                && view.mode !== 2
+                                                && !root.studioPaneVisible
+                                                && !root.modalOpen
+                                                && !root.overlayItemOpen
+
+    function refreshCanvasSize() {
+        const size = engineBridge.canvasSize()
+        if (size && Number(size.width) > 0 && Number(size.height) > 0) {
+            root.canvasWidthPx = Number(size.width)
+            root.canvasHeightPx = Number(size.height)
+        }
+    }
+
+    // Native size per source id (ferrous_source_info), as the bridge reports it.
+    function sourceSizeTable() {
+        const table = {}
+        const states = engineBridge.sourceStates
+        for (let i = 0; i < states.length; ++i) {
+            table[Number(states[i].id)] = {
+                width: Number(states[i].width || 0),
+                height: Number(states[i].height || 0)
+            }
+        }
+        return table
+    }
+
+    // A group and its members draw as one block at the group's place in the
+    // engine list (ferrous-core groups), so the overlay hit-tests the same
+    // stacking the compositor does.
+    function sourceDrawOrder(list) {
+        const byId = {}
+        for (let i = 0; i < list.length; ++i)
+            byId[Number(list[i].id)] = list[i]
+        const emitted = {}
+        const order = []
+        function emit(item, depth) {
+            const id = Number(item.id)
+            if (depth > 32 || emitted[id])
+                return
+            emitted[id] = true
+            order.push(item)
+            for (let i = 0; i < list.length; ++i) {
+                if (Number(list[i].parent || 0) === id)
+                    emit(list[i], depth + 1)
+            }
+        }
+        for (let i = 0; i < list.length; ++i) {
+            const parent = Number(list[i].parent || 0)
+            if (parent !== 0 && byId[parent] !== undefined)
+                continue
+            emit(list[i], 0)
+        }
+        for (let i = 0; i < list.length; ++i) {
+            if (!emitted[Number(list[i].id)])
+                emit(list[i], 0)
+        }
+        return order
+    }
+
+    function programCanvasItems() {
+        const list = root.sceneSources
+        if (!list || list.length === 0)
+            return []
+        const byId = {}
+        for (let i = 0; i < list.length; ++i)
+            byId[Number(list[i].id)] = list[i]
+        const sizes = root.sourceSizeTable()
+        const order = root.sourceDrawOrder(list)
+        const items = []
+        for (let i = 0; i < order.length; ++i) {
+            const row = order[i]
+            // A member's placement is relative to its group: compose the chain.
+            let x = Number(row.x || 0)
+            let y = Number(row.y || 0)
+            let scaleX = Number(row.scaleX !== undefined ? row.scaleX : 1)
+            let scaleY = Number(row.scaleY !== undefined ? row.scaleY : 1)
+            let parentId = Number(row.parent || 0)
+            let hops = 0
+            while (parentId !== 0 && byId[parentId] !== undefined && hops < 32) {
+                const parent = byId[parentId]
+                const parentScale = Number(parent.scaleX !== undefined ? parent.scaleX : 1)
+                x = Number(parent.x || 0) + parentScale * x
+                y = Number(parent.y || 0) + parentScale * y
+                scaleX *= parentScale
+                scaleY *= parentScale
+                parentId = Number(parent.parent || 0)
+                ++hops
+            }
+            const size = sizes[Number(row.id)]
+            const hasSize = size !== undefined && size.width > 0 && size.height > 0
+            items.push({
+                id: Number(row.id),
+                name: String(row.name !== undefined ? row.name : ""),
+                x: x,
+                y: y,
+                scaleX: scaleX,
+                scaleY: scaleY,
+                rotation: Number(row.rotation || 0),
+                cropLeft: Number(row.cropLeft || 0),
+                cropTop: Number(row.cropTop || 0),
+                cropRight: Number(row.cropRight || 0),
+                cropBottom: Number(row.cropBottom || 0),
+                sourceWidth: hasSize ? size.width : 0,
+                sourceHeight: hasSize ? size.height : 0,
+                hasSize: hasSize,
+                visible: row.effectiveVisible !== undefined
+                         ? row.effectiveVisible === true
+                         : row.visible !== false,
+                locked: row.locked === true,
+                isGroup: row.isGroup === true
+            })
+        }
+        return items
+    }
+
+    // The map a source's ancestors apply, so a canvas-space commit can be
+    // written back as the member-relative placement the engine stores.
+    function programParentMap(id) {
+        const list = root.sceneSources
+        const byId = {}
+        for (let i = 0; i < list.length; ++i)
+            byId[Number(list[i].id)] = list[i]
+        let item = byId[Number(id)]
+        let map = { x: 0, y: 0, scale: 1 }
+        let guard = 0
+        while (item !== undefined && guard < 32) {
+            const parent = byId[Number(item.parent || 0)]
+            if (parent === undefined)
+                break
+            const scale = Number(parent.scaleX !== undefined ? parent.scaleX : 1)
+            map = {
+                x: Number(parent.x || 0) + scale * map.x,
+                y: Number(parent.y || 0) + scale * map.y,
+                scale: scale * map.scale
+            }
+            item = parent
+            ++guard
+        }
+        return map
+    }
+
+    function finite(value, fallback) {
+        return typeof value === "number" && isFinite(value) ? value : fallback
+    }
+
+    // The ONE program write path: the engine treats `transform` as a patch, so
+    // only the fields this gesture changed are sent.
+    function patchProgramTransform(id, fields) {
+        engineBridge.updateSourceJson(Number(id), JSON.stringify({ transform: fields }))
+    }
+
+    function commitProgramMove(id, x, y) {
+        const map = root.programParentMap(id)
+        root.patchProgramTransform(id, {
+            x: root.finite((x - map.x) / map.scale, 0),
+            y: root.finite((y - map.y) / map.scale, 0)
+        })
+    }
+
+    function commitProgramResize(id, x, y, scaleX, scaleY) {
+        const map = root.programParentMap(id)
+        const item = root.programCanvasItems().filter(function (row) {
+            return Number(row.id) === Number(id)
+        })[0]
+        const limit = function (value) {
+            const wanted = root.finite(value, 1) / map.scale
+            return Math.max(0.01, Math.min(16, wanted))
+        }
+        const uniform = item !== undefined && item.isGroup === true
+        root.patchProgramTransform(id, {
+            x: root.finite((x - map.x) / map.scale, 0),
+            y: root.finite((y - map.y) / map.scale, 0),
+            scale_x: uniform ? limit((scaleX + scaleY) / 2) : limit(scaleX),
+            scale_y: uniform ? limit((scaleX + scaleY) / 2) : limit(scaleY)
+        })
+    }
+
+    function commitProgramRotate(id, degrees) {
+        root.patchProgramTransform(id, { rotation: root.finite(degrees, 0) })
+    }
+
+    // Crop is in source pixels. A left/top crop also moves the box so the kept
+    // picture stays where it was (the engine anchors the box at x/y).
+    function commitProgramCrop(id, left, top, right, bottom) {
+        const items = root.programCanvasItems()
+        let item = null
+        for (let i = 0; i < items.length; ++i) {
+            if (Number(items[i].id) === Number(id))
+                item = items[i]
+        }
+        if (item === null)
+            return
+        const map = root.programParentMap(id)
+        const l = Math.round(root.finite(left, 0))
+        const t = Math.round(root.finite(top, 0))
+        const r = Math.round(root.finite(right, 0))
+        const b = Math.round(root.finite(bottom, 0))
+        const patch = { crop: [l, t, r, b] }
+        const deltaLeft = l - item.cropLeft
+        const deltaTop = t - item.cropTop
+        if (deltaLeft !== 0 || deltaTop !== 0) {
+            patch.x = root.finite((item.x + deltaLeft * item.scaleX - map.x) / map.scale, 0)
+            patch.y = root.finite((item.y + deltaTop * item.scaleY - map.y) / map.scale, 0)
+        }
+        root.patchProgramTransform(id, patch)
+    }
+
     // Dock chrome (C03).
     property bool dockActive: false
     signal dockCommand(string command)
@@ -251,9 +479,57 @@ Rectangle {
 
     Component.onCompleted: {
         DockActions.register("Preview", previewActions)
+        root.refreshCanvasSize()
     }
     Component.onDestruction: {
         DockActions.unregister("Preview")
+    }
+
+    // Source sizes come from the bridge's own ferrous_source_info cache; asking
+    // for them only while the overlay is live keeps the preview at the same
+    // cost as before when the pane is showing but nothing is being edited.
+    // `statusChanged` fires on every 1 Hz poll, so it is only used to notice the
+    // first ready and the end of a settings apply (the things that establish or
+    // change the canvas size).
+    property bool engineSeenReady: false
+    property bool engineWasBusy: false
+
+    Connections {
+        target: engineBridge
+
+        function onCollectionChanged() {
+            if (root.canvasEditingActive)
+                engineBridge.refreshSourceStates()
+        }
+
+        function onStatusChanged() {
+            const ready = engineBridge.ready
+            const busy = engineBridge.busy
+            if (ready && (!root.engineSeenReady || (root.engineWasBusy && !busy)))
+                root.refreshCanvasSize()
+            root.engineSeenReady = ready
+            root.engineWasBusy = busy
+        }
+    }
+
+    onCanvasEditingActiveChanged: {
+        if (root.canvasEditingActive) {
+            root.refreshCanvasSize()
+            engineBridge.refreshSourceStates()
+        }
+    }
+
+    onSelectedSourceIdChanged: {
+        // A new selection may carry a size the cache has not seen yet; only ask
+        // when that size is actually missing.
+        if (!root.canvasEditingActive || root.selectedSourceId <= 0)
+            return
+        const items = root.programItems
+        for (let i = 0; i < items.length; ++i) {
+            if (Number(items[i].id) === Number(root.selectedSourceId) && items[i].hasSize)
+                return
+        }
+        engineBridge.refreshSourceStates()
     }
 
     ColumnLayout {
@@ -576,6 +852,44 @@ Rectangle {
                                             font.pixelSize: Theme.fontMicro
                                         }
                                     }
+                                }
+                            }
+
+                            // ------------------------------------- direct editing
+                            // One shared overlay (CanvasEditor.qml) over the program picture:
+                            // drag/resize/rotate/crop with snapping guides. It draws a handful
+                            // of 2D items above the texture, never a pass or a read-back, and it
+                            // only commits at gesture end. Hidden while the ring is not live, on
+                            // the Vertical frame and while a dialog or popup covers the pane.
+                            CanvasEditor {
+                                id: programCanvasEditor
+                                objectName: "programCanvasEditor"
+                                anchors.fill: parent
+                                visible: root.canvasEditingActive
+                                editable: visible
+                                canvasWidth: root.canvasWidthPx
+                                canvasHeight: root.canvasHeightPx
+                                items: root.programCanvasItems()
+                                selectedId: root.selectedSourceId
+                                integerPixels: true
+                                // The program's numeric editor limits (PropertiesPanel).
+                                minScale: 0.05
+                                maxScale: 3
+                                cropMode: cropChip.checked
+                                onSelectionRequested: function (id) { root.sourceSelected(id) }
+                                onSelectionCleared: root.sourceSelected(-1)
+                                onCropModeRequested: function (on) { cropChip.checked = on }
+                                onMoveCommitted: function (id, x, y) {
+                                    root.commitProgramMove(id, x, y)
+                                }
+                                onResizeCommitted: function (id, x, y, scaleX, scaleY) {
+                                    root.commitProgramResize(id, x, y, scaleX, scaleY)
+                                }
+                                onRotateCommitted: function (id, degrees) {
+                                    root.commitProgramRotate(id, degrees)
+                                }
+                                onCropCommitted: function (id, left, top, right, bottom) {
+                                    root.commitProgramCrop(id, left, top, right, bottom)
                                 }
                             }
 
@@ -1162,6 +1476,31 @@ Rectangle {
                         FerrousToolTip {
                             text: qsTr("Rule-of-thirds grid over the program")
                             shown: gridHover.hovered && !verifyMode
+                        }
+                    }
+
+                    // Crop mode for the program canvas overlay: the selection's
+                    // eight handles become the source's crop edges. Off for a
+                    // group or a locked source (the engine refuses group crop).
+                    FerrousChip {
+                        id: cropChip
+                        text: qsTr("Crop")
+                        checked: false
+                        enabled: programCanvasEditor.cropAvailable
+                        onClicked: checked = !checked
+                        Accessible.name: qsTr("Crop mode")
+                        Accessible.description: programCanvasEditor.cropAvailable
+                                                ? qsTr("Turns the selection handles into the source's crop edges. "
+                                                       + "Key C in the canvas toggles it. Escape leaves the canvas.")
+                                                : qsTr("Select an unlocked source with a known size to crop it. "
+                                                       + "A group has no picture to crop; crop its members.")
+
+                        HoverHandler { id: cropHover }
+                        FerrousToolTip {
+                            text: programCanvasEditor.cropAvailable
+                                  ? qsTr("Crop the selected source: drag the edges, clamped to the media")
+                                  : qsTr("Select an unlocked source with a known size to crop it")
+                            shown: cropHover.hovered && !verifyMode
                         }
                     }
 

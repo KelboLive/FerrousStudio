@@ -74,3 +74,36 @@ hidden, as the vertical canvas does today).
   other theme.
 - A11y: handle stops are named; the focus chain count is re-measured.
 - Post-check: `qmlformat`, full `--verify`, and `pipeline-budget` (must stay counter-identical).
+
+## Implemented (2026-12-07)
+
+`ui-qt/CanvasEditor.qml` is the shared overlay; `PreviewPanel` feeds it the active scene's composed
+items and `VerticalPanel` feeds it the plan's placements. Surfaces map a commit back through
+`programParentMap()` (program, member-relative) or the vertical setters (staged until Apply).
+
+API as shipped: inputs `canvasWidth/Height`, `items`, `selectedId`, `editable`, `cropMode`,
+`integerPixels`, `snapping`, `minScale/maxScale`; outputs `moveCommitted`, `resizeCommitted`,
+`rotateCommitted`, `cropCommitted`, `selectionRequested`, `selectionCleared`, `cropModeRequested`.
+A box's size is `(sourceWidth - cropLeft - cropRight) * scaleX` (matches `Transform::output_size`).
+
+Deviations from the plan above, deliberate:
+
+- **Groups are move-only on canvas.** The engine gives a group no picture box (`source_info` has no
+  size for `kind: group`) and a group's scale pivots about its origin, so a box resize would write a
+  wrong `x/y`. Rotate/crop are hidden/refused with the engine's own reason; group scale stays in the
+  Properties panel, which already offers it.
+- **One focus stop, not nine.** The selection is one Tab-reachable item named
+  "Selected source, <name>, <w> by <h> pixels, at x, y" and it describes every keyboard alternative;
+  the eight handles and the rotate dot are pointer targets (`Accessible.ignored`). Tab reaches the
+  box only while something is selected, so the chain grows by at most 1. Esc deselects.
+- **One commit per key event**, not a debounce: no timers are allowed. Auto-repeat is one write per
+  repeat, still not per frame.
+- **Crop compensates x/y** so the kept picture does not slide (the engine anchors the box at `x/y`).
+- **Scale clamps in the shell**: program 0.05-3 (Properties rows), vertical 0.01-16.
+
+Evidence (`--verify-smoke 438..447`, 11 ticks / 0 failures / 14.4 s): a program source resized to
+0.55 through the editor's commit path reads back `0,0 @0.55x0.55`, and a vertical placement move sets
+the plan dirty without an engine write. Captures: `canvas-edit-program.png` (selection border, eight
+handles and rotate dot over the program picture), `canvas-edit-vertical.png` (the same overlay over
+the live vertical canvas, placement selected). The right-click tree selection and the collapsed-group
+highlight remain the stated gaps.

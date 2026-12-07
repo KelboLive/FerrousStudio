@@ -17,6 +17,9 @@ build, run `ferrous_qt`, or commit; the main session integrates and gates each b
 | L7 Projector output | implemented; 166/167 assertions pass; per-scene and true N-consumer limits documented |
 | L8 A11y/DPI on the above | done; chip focus ring + AA ink added in the shared kit; TikTok/Home/End and OBS tree-list runtime fixes follow |
 | L9 Package + soak | done; package payload/launch passed; Qt A/V soak 7353/7353 frames, A/V 0.081 s, no PTS gaps, GPU mean 3.1 %; Link soak p95 30 ms, 0 drops (2 min) |
+| L10 Canvas direct editing (16:9 + 9:16) | implemented; smoke 438-447 (program resize read-back, vertical staged move); captures `canvas-edit-program/vertical.png` |
+| L11 Soundboard playback | implemented; engine FFI + store + panel; 39+5 FFI tests; header regenerated |
+| L12 Concurrent projector consumers | implemented; two-window smoke: distinct consumer indexes, `consumers=3/3`, close one leaves the other live |
 | Settings staged diff | committed `b8a7a88` |
 | Snapshot / vertical PVW | implemented; snapshots land in Pictures/Ferrous Studio |
 
@@ -26,12 +29,12 @@ controller crashed on the floating Vertical panel and stalled the shared preview
 the Vertical panel's texture is hidden while the dock floats. Final gate: **677 ticks / 0 failures /
 850.4 s**, a11y 140 stops / 0 unnamed, 0 contrast failures, `pipeline-budget` PASS.
 
-Known post-lane gaps (stated, not hidden): per-scene projector targets need engine work; true concurrent
-consumers on the program ring need the `consumer_index` fence-cache key or engine eviction; TikTok's
+Known post-lane gaps (stated, not hidden): per-scene projector targets need engine work; TikTok's
 numeric sign-in code is an ABI/crate capability, the UI uses the OAuth hand-off; filters A/B has no
 before/after frames in the bridge; the transition's runtime stinger alpha and the four-state
 `gpu-probe` series for Studio on / transition frames / projector open remain release evidence (the
-counter arithmetic and `pipeline-budget` are done).
+counter arithmetic and `pipeline-budget` are done); the soundboard needs a real audio-device run
+(audible strip, ducking, formats) before release.
 
 ## Done in the current (ungated at time of writing) batch
 

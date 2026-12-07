@@ -430,6 +430,12 @@ ApplicationWindow {
     property real verifyMixerBefore: 0
     // --verify projector output: the window slot opened in the multiview case (>= 0 while open).
     property int verifyProjectorSlot: -1
+    property int verifyProjectorSlot2: -1
+    property real verifyCanvasId: -1
+    property real verifyCanvasX: 0
+    property real verifyCanvasY: 0
+    property real verifyCanvasScaleX: 1
+    property real verifyCanvasScaleY: 1
     property bool verifySoloBefore: false
     property real verifyMasterBefore: 0
     property string verifyDeviceBefore: ""
@@ -1864,6 +1870,20 @@ ApplicationWindow {
                     nativeFallback: root.nativeFallback
                     verticalDockOpen: verticalPanel.visible
                     studioMode: studioBridge.enabled
+                    // Program-canvas direct editing (docs/wip/ui-parity/CANVAS-EDITING.md):
+                    // the Sources tree owns the selection and this pane follows it both ways.
+                    selectedSourceId: root.selectedSourceId
+                    sceneSources: engineBridge.sources
+                    // No overlay while a dialog or an in-scene popup covers the program.
+                    modalOpen: setupDialog.visible || settingsDialog.visible
+                               || obsImportDialog.visible || preflightDialog.visible
+                               || diagnosticsDialog.visible || aboutDialog.visible
+                               || firstRunDialog.visible || sourcePropertiesDialog.visible
+                               || filtersDialog.visible || commandPalette.opened
+                               || root.viewMenuOpen || toolbar.appearanceOpen
+                    onSourceSelected: function (sourceId) {
+                        root.selectedSourceId = sourceId
+                    }
                 }
             }
 
@@ -4440,6 +4460,20 @@ ApplicationWindow {
                                       && projectorOutput.openCount === 1
                                       && projectorOutput.isIndexOpen(0))
 
+                    // A second program projector must take its own consumer lease, not
+                    // time-share the first one (PROJECTOR-OUTPUT.md §2/§5).
+                    root.verifyProjectorSlot2 = projectorOutput.openProjector(
+                        1, "pgm-out-2", "program", "", "", false, 420, 300, 320, 180)
+                    console.log("[verify] projector second: slot",
+                                root.verifyProjectorSlot2, "| windows:",
+                                projectorOutput.openCount, "| wanted:",
+                                projectorOutput.desiredConsumers(), "|",
+                                projectorOutput.report())
+                    root.verifyAssert("second program projector opened",
+                                      root.verifyProjectorSlot2 >= 0
+                                      && projectorOutput.openCount === 2
+                                      && projectorOutput.isIndexOpen(1))
+
                     // Tile count drives the auto grid: 2 -> 4 must change it.
                     multiviewBridge.setTileCount(2)
                     multiviewBridge.setTileScene(0, sceneName)
@@ -4491,17 +4525,36 @@ ApplicationWindow {
                                 projectorOutput.stateForIndex(0)))
                 root.verifyAssert("projector still open after a tick",
                                   projectorOutput.isIndexOpen(0)
-                                  && projectorOutput.openCount === 1)
+                                  && projectorOutput.openCount === 2)
                 root.verifyAssert("projector state row has a state text",
                                   String(projectorOutput.stateForIndex(0).state || "") !== "")
                 root.verifyAssert("projector window listens to the program ring",
                                   engineBridge.programRingOwnerCount() >= 1)
+                // Two windows on one program ring: the engine hands each its own consumer
+                // index; the second must not report a contention reason.
+                const consumer0 = projectorOutput.stateForIndex(0).consumer
+                const consumer1 = projectorOutput.stateForIndex(1).consumer
+                console.log("[verify] projector consumers:", consumer0, consumer1,
+                            "|", projectorOutput.report())
+                root.verifyAssert("two projectors hold distinct consumer leases",
+                                  consumer0 !== undefined && consumer1 !== undefined
+                                  && Number(consumer0) !== Number(consumer1))
+                root.verifyAssert("second projector is live",
+                                  projectorOutput.stateForIndex(1).live === true)
                 projectorOutput.closeProjectorIndex(0)
+                console.log("[verify] projector one closed:", projectorOutput.report())
+                root.verifyAssert("closing one projector leaves the other live",
+                                  projectorOutput.openCount === 1
+                                  && projectorOutput.isIndexOpen(1)
+                                  && projectorOutput.stateForIndex(1).live === true)
+                projectorOutput.closeProjectorIndex(1)
                 console.log("[verify] projector closed:", projectorOutput.report())
                 root.verifyAssert("projector close removed the window",
                                   projectorOutput.openCount === 0
-                                  && !projectorOutput.isIndexOpen(0))
+                                  && !projectorOutput.isIndexOpen(0)
+                                  && !projectorOutput.isIndexOpen(1))
                 root.verifyProjectorSlot = -1
+                root.verifyProjectorSlot2 = -1
                 break
             case 168:
                 // An invalid document is rejected and reports every path; the
@@ -8613,6 +8666,77 @@ ApplicationWindow {
                                   !previewPanel.verticalCanvas)
                 break
             case 443:
+                // Canvas direct editing (docs/wip/ui-parity/CANVAS-EDITING.md): pick a
+                // sized top-level source for the program overlay.
+                {
+                    const rows = previewPanel.programCanvasItems().filter(function (row) {
+                        return row.hasSize && !row.isGroup && !row.locked && row.visible
+                            && Number(row.parent || 0) === 0
+                    })
+                    root.verifyCanvasId = rows.length > 0 ? rows[0].id : -1
+                    root.verifyCanvasX = rows.length > 0 ? rows[0].x : 0
+                    root.verifyCanvasY = rows.length > 0 ? rows[0].y : 0
+                    root.verifyCanvasScaleX = rows.length > 0 ? rows[0].scaleX : 1
+                    root.verifyCanvasScaleY = rows.length > 0 ? rows[0].scaleY : 1
+                    previewPanel.selectedSourceId = root.verifyCanvasId
+                    console.log("[verify] canvas select:", root.verifyCanvasId,
+                                "| editing:", previewPanel.canvasEditingActive)
+                }
+                break
+            case 444:
+                root.verifyAssert("canvas editor is active with a sized source selected",
+                                  root.verifyCanvasId > 0 && previewPanel.canvasEditingActive)
+                // A 55 % box shows the border, the 8 handles and the rotate dot away from
+                // the picture edge; the numeric editor and the engine read-back follow it.
+                previewPanel.commitProgramResize(root.verifyCanvasId, root.verifyCanvasX,
+                                                 root.verifyCanvasY, 0.55, 0.55)
+                break
+            case 445:
+                {
+                    const list = engineBridge.sources
+                    let row = null
+                    for (let i = 0; i < list.length; ++i) {
+                        if (Number(list[i].id) === Number(root.verifyCanvasId))
+                            row = list[i]
+                    }
+                    console.log("[verify] canvas resize read-back:",
+                                row !== null ? (row.x + "," + row.y + " @"
+                                                + row.scaleX + "x" + row.scaleY) : "none")
+                    root.verifyAssert("program canvas resize reached the engine",
+                                      row !== null
+                                      && Math.abs(Number(row.x) - root.verifyCanvasX) < 0.001
+                                      && Math.abs(Number(row.y) - root.verifyCanvasY) < 0.001
+                                      && Math.abs(Number(row.scaleX) - 0.55) < 0.001
+                                      && Math.abs(Number(row.scaleY) - 0.55) < 0.001)
+                    dockLayout.captureRoot(verifyDir + "/canvas-edit-program.png")
+                    previewPanel.commitProgramResize(root.verifyCanvasId, root.verifyCanvasX,
+                                                     root.verifyCanvasY,
+                                                     root.verifyCanvasScaleX,
+                                                     root.verifyCanvasScaleY)
+                    // The vertical dock draws the same overlay over the live vertical
+                    // target; commits stay in the staged plan until Apply.
+                    if (!verticalDw.isOpen)
+                        verticalDw.open()
+                    dockLayout.activatePanel("vertical")
+                    const placements = verticalBridge.placements
+                    if (placements.length > 0) {
+                        const p = placements[0]
+                        verticalPanel.selectedId = p.itemId
+                        verticalBridge.setPlacementPosition(p.itemId, Number(p.x) + 10,
+                                                            Number(p.y))
+                        root.verifyAssert("vertical canvas move stages the plan (dirty)",
+                                          verticalBridge.dirty)
+                        dockLayout.captureRoot(verifyDir + "/canvas-edit-vertical.png")
+                        verticalBridge.reload()
+                        verticalPanel.selectedId = 0
+                    } else {
+                        console.log("[verify] canvas vertical: no plan loaded; staging skipped")
+                    }
+                    verticalDw.close()
+                    previewPanel.selectedSourceId = -1
+                }
+                break
+            case 446:
                 // Toast row (owner pass): the chip family at 100 % — ok, a long
                 // warn, and an UNDO. Shown here, captured on the next tick, so
                 // the delegates have laid out before the grab.
@@ -8620,7 +8744,7 @@ ApplicationWindow {
                 toasts.show("Display capture lost: display FIXTURE-GONE is gone", "warn")
                 toasts.show("Microphone removed", "ok", "undo:sources")
                 break
-            case 444:
+            case 447:
                 root.verifyAssert("toasts: three chip rows are visible", toasts.count === 3)
                 dockLayout.captureRoot(verifyDir + "/toast-chips.png")
                 toasts.dismissAll()

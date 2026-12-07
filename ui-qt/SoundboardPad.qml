@@ -56,6 +56,10 @@ Rectangle {
     property bool editMode: false
     property bool held: false
     property bool pressedFlash: false
+    // Why this pad cannot sound right now (empty when playback is available). Set by the panel
+    // when the SoundboardStore reports the engine or its ABI missing; it appears in the tooltip
+    // and the accessible description and changes no layout.
+    property string unavailableReason: ""
 
     readonly property bool momentary: holdMode === "momentary"
     readonly property bool toggle: holdMode === "toggle"
@@ -410,7 +414,7 @@ Rectangle {
 
     Accessible.role: Accessible.Button
     Accessible.name: root.label
-    Accessible.description: (root.soundName !== "" ? root.soundName : "No sound") + " · " + root.holdMode + (root.hotkey !== "" ? " · " + root.hotkey : "")
+    Accessible.description: (root.soundName !== "" ? root.soundName : "No sound") + " · " + root.holdMode + (root.hotkey !== "" ? " · " + root.hotkey : "") + (root.unavailableReason !== "" ? " · " + root.unavailableReason : "")
     Accessible.pressed: root.active
     Accessible.onPressAction: {
         root.beginPress();
@@ -419,7 +423,7 @@ Rectangle {
     }
 
     FerrousToolTip {
-        text: root.label + "\n" + (root.soundName !== "" ? root.soundName : "No sound set") + "\nHold: " + root.holdMode + (root.holdMode !== "momentary" ? " · retrigger: " + root.retrigger : "") + "\nSlot " + root.soundSlot + (root.hotkey !== "" ? " · " + root.hotkey : "")
+        text: root.label + "\n" + (root.soundName !== "" ? root.soundName : "No sound set") + "\nHold: " + root.holdMode + (root.holdMode !== "momentary" ? " · retrigger: " + root.retrigger : "") + "\nSlot " + root.soundSlot + (root.hotkey !== "" ? " · " + root.hotkey : "") + (root.unavailableReason !== "" ? "\n" + root.unavailableReason : "")
         shown: hover.hovered && !pointer.pressed
         hoverDelay: 500
     }

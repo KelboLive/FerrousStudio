@@ -159,6 +159,7 @@ set(FERROUS_QML_FILES
     TransformRow.qml
     RenameDialog.qml
     PreviewPanel.qml
+    CanvasEditor.qml
     BrowserPanel.qml
     SoundboardPad.qml
     SoundboardPanel.qml

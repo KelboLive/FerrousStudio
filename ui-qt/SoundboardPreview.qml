@@ -15,6 +15,14 @@ import FerrousShell
 // The window is deliberately 900x600: a real Soundboard float is 640 px wide,
 // and the extra height leaves the inline PadEditor fully visible.
 //
+// This harness runs under plain `qml.exe`, so there is no SoundboardStore and no
+// audio engine: the pads exercise the component's own state machine through the
+// same padTriggered/padReleased/previewPad path the shipping shell binds to the
+// engine. The editor's Test button therefore takes the real component path (the
+// panel calls the store's previewPad when one exists); here the side panel says
+// "component preview" instead of pretending a clip decoded. In a real run the
+// store owns the clip's lifetime and the 4 Hz playing list drives the lamps.
+//
 // The verify run seeds all three pad states at once (green playing, amber
 // held, grey idle) so 01-grid.png is the three-state evidence, not just an idle
 // grid; the interactive demo leaves the board in the green state plus the open
@@ -330,6 +338,9 @@ ApplicationWindow {
                         columns: 4
                         rows: 4
                         seedDemoPads: true
+                        // No SoundboardStore exists in this harness: explicitly keep the
+                        // component-preview state machine that the verify run drives.
+                        playbackAvailable: true
 
                         onStopAllRequested: {
                             root.lastEvent = "stopAllRequested()";
@@ -582,6 +593,36 @@ ApplicationWindow {
                             text: "Momentary — plays while held\nLatch — one-shot, release ignored\nToggle — loop on/off"
                             color: Theme.muted
                             font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMicro
+                            lineHeight: 1.2
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 1
+                            color: Theme.lineSoft
+                        }
+
+                        Text {
+                            text: "PLAYBACK"
+                            color: Theme.faint
+                            font.family: Theme.uiFont
+                            font.pixelSize: Theme.fontMicro
+                            font.bold: true
+                            font.letterSpacing: 0.9
+                        }
+
+                        // The panel is fed by soundboardStore.playingIds in the shipping
+                        // shell; this harness has neither the store nor an engine, so the
+                        // line says so instead of inventing a level or a decode result.
+                        Text {
+                            Layout.fillWidth: true
+                            text: board.playbackAvailable
+                                  ? "component preview — no engine\nTest plays through the panel path"
+                                  : board.playbackStatus
+                            color: board.playbackAvailable ? Theme.muted : Theme.warn
+                            font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMicro
                             lineHeight: 1.2
                             wrapMode: Text.WordWrap

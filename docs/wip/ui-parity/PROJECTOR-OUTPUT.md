@@ -66,26 +66,27 @@ consumer that signals the fence of the index it *cached* rather than the one the
 leaves the producer waiting on a fence nobody signals, which stalls the render thread once all three
 slots are cycled.
 
-`textureitem.cpp` (the Preview dock's node, **not** in this lane's scope) caches its fence by
-`(generation, slot)` only. So a true second consumer on the program ring would need one of:
+**Fixed in the concurrent-consumer batch.** The shell now asks for one lease per open window plus
+the Preview dock when it holds the same ring (`EngineBridge::previewSharedEnableFor` takes the
+count, `enableProgramRingLocked` shapes the generation, and a join never lowers it), and **both**
+nodes key their texture/fence state by `(generation, ring slot, consumer_index)` — the projector's
+node and `textureitem.cpp` (the Preview dock). The engine serves up to `MAX_CONSUMERS = 4`; with four
+windows plus the dock the fifth lease time-shares and says so in the card reason
+(`consumers=served/wanted`), rather than silently starving.
 
-1. a stable consumer id in the acquire (engine change), or
-2. `textureitem.cpp` keying its fence cache by `consumer_index` (≈6 lines), or
-3. the engine's "500 ms eviction" so a mismatched consumer is dropped from the producer's wait set.
+Two real defects were fixed on the same path: an acquired lease whose texture/fence import failed was
+released **without signalling `free_value`**, which held the slot on the producer's wait set until it
+stalled the program render thread; and a foreign-adapter window kept re-acquiring every frame instead
+of remembering the producing LUID. Both are now abandoned/guarded.
 
-None of those is in this lane's file set. The projector therefore runs the **only safe shape under
-the current engine**: the program ring keeps `consumers = 1` and every window that draws it
-time-shares the single lease (the engine itself refuses the second concurrent acquire with
-`FERROUS_E_AGAIN`). The loser of a frame keeps its last picture and paints again on its next tick.
-The projector's own node keys textures/fences by `(generation, ring slot, consumer_index)`, so it is
-already correct if the engine ever pins identities — only the Preview dock's node would then need
-change (2).
+The projector still drives its own 30 Hz repaint rather than joining the 16 ms preview driver, so its
+acquires are not phase-locked to the dock's.
 
-The projector does not join the shared 16 ms preview driver for exactly this reason: that driver
-ticks the dock's item in the same event-loop turn, so both windows would ask for the lease at the
-same instant and one of them would lose *every* frame. The projector drives its own 30 Hz repaint,
-which is not phase-locked to the driver, so it normally asks in a turn where the dock's lease has
-already been released.
+Measured (`--verify-smoke 165..168`): two program projectors open, the controller asks for 3 leases
+(two windows + the Preview dock), the report reads **`consumers=3/3`**, the windows hold **distinct
+consumer indexes (1 and 0)**, both are `live · 1280x720 · gen 2`; closing the first leaves the second
+live at 23 fps, and closing the last withdraws with `consumers=0/1` and `owners=1` (the dock still
+owns the ring).
 
 `PROJECTOR-OUTPUT.md` is the place to record N>1 once (1)/(2)/(3) lands; nothing in the shell has
 to change then except `config.consumers` in `EngineBridge::enableProgramRingLocked`.
@@ -146,9 +147,9 @@ Nothing here adds a GPU pass. A program projector is:
 
 * **0 extra composes, 0 copies, 0 read-backs.** The program target already composes every frame for
   the outputs and the ring; a projector only samples its published slots.
-* **3 fences per slot extra** when both the dock and a projector are open? No: the ring still has
-  one consumer per generation, so the fence count is unchanged. The cost is the *sampling*: one
-  `OpenSharedResource1` + one `OpenSharedFence` per (generation, slot), cached, and one
+* **3 fences per slot extra** only when a second consumer joins: the generation carries one fence
+  per consumer per slot (the engine honours `config.consumers`). The cost is the *sampling*: one
+  `OpenSharedResource1` + one `OpenSharedFence` per (generation, slot, consumer), cached, and one
   Wait/Signal pair per painted frame — the same protocol `QQuickWindow` already pays for the
   Preview dock.
 * **One extra window paint per projector** at the projector cadence (30 fps by default), which is
@@ -230,11 +231,10 @@ Manual checks the bench cannot make (AC-1/AC-3/AC-6 in `DESIGN-PROJECTOR.md` §8
 
 ## 7. Risks and limits (read before promising N projectors)
 
-1. **One lease at a time on the program ring** (§2). The projector asks at 30 fps and does not share
-   the dock's repaint driver, so contention is usually zero; when it does collide, the loser shows
-   its previous frame for one period (and that slot may already have been rewritten by the producer,
-   so it can tear for a frame). This is the same exposure the dock already had on
-   `FERROUS_E_AGAIN`; it is not a new protocol.
+1. **Concurrent leases on the program ring** (§2): one per open window, plus the Preview dock when
+   it holds the same ring, up to the engine's four. A fifth lease (four windows with the dock open)
+   time-shares `FERROUS_E_AGAIN`; the loser keeps its last picture for one period and the card says
+   `consumers=served/wanted`. No protocol change.
 2. **Scene / multiview projectors are not implemented** and refuse with the engine reason. Anything
    else would need an engine target (`scene:{name}`, a grid compose) — an engine lane, not a shell
    one.
@@ -264,7 +264,7 @@ Manual checks the bench cannot make (AC-1/AC-3/AC-6 in `DESIGN-PROJECTOR.md` §8
 | `ui-qt/ProjectorWindow.qml` | new: the projector window (texture, no-signal notice, fullscreen/Esc/cursor, menu, a11y) |
 | `ui-qt/MultiviewPanel.qml` | projector cards: real Open/Close, LIVE/OPEN/CLOSED chip, screen + reason, Close all, a display combo of Qt's screen names, remove the "renderer absent" copy |
 | `ui-qt/Main.qml` | `ProjectorOutputController` + `Instantiator` of `ProjectorWindow`s, controller passed to the panel, verify cases in the multiview block |
-| `ui-qt/enginebridge.h/.cpp` | program-ring ownership set (`ProgramRingOwner`, `previewSharedEnableFor`/`DisableFor`/`ReRequestFor`, owner count), `consumers = 1` stated, owners cleared with the handle |
+| `ui-qt/enginebridge.h/.cpp` | program-ring ownership set (`ProgramRingOwner`, `previewSharedEnableFor`/`DisableFor`/`ReRequestFor`, owner count), consumer count shaped per generation (`config.consumers`, joins never lower it), owners/shape cleared with the handle |
 | `ui-qt/enginepreviewsource.cpp` | the dock's ring request goes through the owner API (disable only when it is the last owner; stall recovery is a forced re-request) |
 | `ui-qt/CMakeLists.txt` | new sources in the QML module, `ProjectorWindow.qml` in the QML files |
 | `docs/wip/ui-parity/PROJECTOR-OUTPUT.md` | this document |

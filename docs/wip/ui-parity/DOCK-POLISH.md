@@ -8,7 +8,11 @@ plus the mockups they cite — `docs/mockups/ui-editing-docks.html` §1 and §3,
 Files in this lane: `ui-qt/FiltersPanel.qml`, `FiltersDialog.qml`,
 `FilterParamRow.qml`, `MultiviewPanel.qml`, `LinkPanel.qml`,
 `PerformancePanel.qml`, `TikTokDock.qml`, `TikTokChatDock.qml`,
-`SoundboardPanel.qml`. No shared kit file, no bridge, no Rust, no CMake.
+`SoundboardPanel.qml`, `SoundboardPad.qml`, `SoundboardPreview.qml`.
+The Soundboard playback follow-up also touches `ui-qt/soundboardstore.h/.cpp`
+and `ui-qt/main.cpp` (the store now takes the `EngineBridge`), plus
+`crates/ferrous-ffi/src/soundboard.rs` and its export table — see
+`SOUNDBOARD-PLAYBACK.md`. No shared kit file and no CMake.
 
 ## Filters — one chain surface, the dialog's design
 
@@ -94,10 +98,35 @@ still computes no geometry itself — every rect is the bridge's.
 ## Soundboard
 
 * Master meter 56 px → **92 px** (mockup `.meter{width:92px}`), scale and marks
-  unchanged, still unlit with a `—` readout (no level source exists).
+  unchanged, still unlit with a `—` readout (the board's level is the Mixer's
+  SNDBRD strip, not a second tap here).
 * Empty slot: one **"+" / "drop a sound"** cell after the last pad, the mockup's
   `.pad.empty` affordance. Square pads unchanged (`aspect-ratio: 1`). The kit
   has no dashed stroke primitive, so the frame is the 1 px hairline.
+* **Playback is real** (follow-up, `SOUNDBOARD-PLAYBACK.md`): a press calls
+  `ferrous_soundboard_play` through `soundboardStore`; a momentary release calls
+  `_release`; a toggle/latch stop re-issues the play with the stop-if-playing
+  rule (the engine has no per-pad stop); **Stop all** calls `_stop_all`. The
+  pad's green lamp is driven by `ferrous_soundboard_playing_json` polled at
+  4 Hz by one timer in the store — not by a local timer and not one timer per
+  pad. The panel's previous 1.4 s preview timer is gone: the editor's **Test**
+  plays once and the poll clears the lamp when the clip ends.
+* When playback can't happen (DLL predates the ABI, engine not running, file not
+  resolved) the master row's hint line becomes the store's amber reason instead
+  of the click hint, the Stop-all button carries the reason in its tooltip, and
+  each pad repeats it in its tooltip/accessible description. Layout is
+  unchanged: the 92 px meter, the empty slot and the pad grid are untouched.
+
+## Soundboard playback wiring
+
+| Piece | Behaviour |
+|---|---|
+| `SoundboardStore` | Persists the pad model exactly as before (same schema, same roles, `QSaveFile`), and resolves `ferrous_soundboard_*` from the already-loaded DLL with `QLibrary` (`PreventUnloadHint`, same as `MixerBridge`). A DLL without them leaves the pointers null and every action reports a reason. |
+| Pad press | `holdMode` maps to the engine mode (momentary → Hold, toggle → Loop, latch → OneShot); `retrigger` maps to restart/overlap/stop-if-playing. |
+| Pad release | Hold stops with `_release`. Toggle and latch-stop use the stop rule, deferred until the poll confirms the voice if the press is still starting (never "starts" a stopped pad). |
+| Playback lamp | One 4 Hz `_playing_json` poll in the store while something plays; the timer stops when the list empties, so an idle board makes no calls. |
+| File resolution | `soundPath`/`file`/`soundName` as an absolute path, else `sounds` / `assets/sounds` beside the exe, `%APPDATA%\Ferrous Studio\sounds` (or `FERROUS_CONFIG_DIR`), the repo's `assets/sounds`, then the engine's own `settings.soundboard.pads` by id/file name/display name. A miss is a named reason, not silence. |
+| Ducking | `setDucking(db, channels)` calls `ferrous_soundboard_set_ducking`; live-only, persistence stays `settings.soundboard.duck_db/duck_channels`. No control is added to the dock yet. |
 
 ## Verify cases to run
 
@@ -111,7 +140,7 @@ still computes no geometry itself — every rect is the bridge's.
 | 271–276 Link | fixture rows, per-mille columns, reset + inline result, empty state |
 | 71–75 Performance | the three themes at the 720×860 float (`graph` line, stage report, encoder summary) |
 | 40–42, 44 TikTok | settings round-trip, chat rows, restore |
-| 35–39 Soundboard | pads, press, editor, restore |
+| 35–39 Soundboard | pads, press, editor, restore (the press now queues real playback; the capture is unchanged because the fixture names resolve to `assets/sounds` only when the shell runs from the repo root — otherwise the pad shows the reason and the lamp stays off) |
 | a11y soundboard case | the grid keeps exactly one Tab stop (the new empty slot is a TapHandler, not a focus stop) |
 
 Smoke that covers the whole lane: `--verify-smoke --verify-from 353 --verify-to 380`
@@ -136,9 +165,28 @@ component files:
   (`contain` / `cover` fully readable), the 38 px receiver rows with the one-row
   legend, the 5-line frame chart, the gifts-only filter, and the 92 px meter
   with the empty pad slot.
+* Soundboard playback follow-up: `qmlformat.exe` (Qt 6.8.3) parsed
+  `SoundboardPanel.qml`, `SoundboardPad.qml` and `SoundboardPreview.qml` with
+  exit 0. No build, no `ferrous_qt`, no cargo (lane rules); the Rust and store
+  compile paths are covered by the steps in `SOUNDBOARD-PLAYBACK.md`.
 
 ## Risks
 
+* **Soundboard file resolution is a search, not a picker.** The pad document
+  keeps its `soundName` format; the store resolves it against the starter-sound
+  directories and the engine's own pad list. A pad whose name matches nothing
+  shows an amber reason and does not play. A future browse/pick action should
+  write an absolute `soundPath`, which `resolvePadFile` already prefers.
+* **Soundboard stop is a play with the stop rule.** The engine has release
+  (Hold) and stop-all but no per-pad stop, so a toggle/latch stop re-issues the
+  play with `STOP_IF_PLAYING`. That call *starts* a pad that is not playing, so
+  the store only sends it for a pad the poll (or the 2 s grace) believes is
+  sounding, and defers it to the next confirm when the first press is still
+  decoding. It is bounded, not racy-free against a sub-250 ms double press.
+* **Soundboard decode failures are engine logs.** `ferrous_soundboard_play`
+  returns "queued", not "decoded"; Media Foundation has no Ogg Vorbis decoder.
+  The store reports a missing/unresolved file, but a corrupt WAV shows only the
+  engine's warning and no lamp.
 * **Filter rail commit timing.** The rail writes on release (or 140 ms after a
   settled keyboard/wheel change) and `FilterParamRow.lastCommitted` suppresses
   the reload echo, so a `rows` rebuild cannot stage an edit nobody made. The
