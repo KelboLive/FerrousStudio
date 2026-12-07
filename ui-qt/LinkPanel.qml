@@ -485,9 +485,11 @@ Rectangle {
                                         HoverHandler { id: sparkHover }
                                     }
 
-                                    ToolTip.visible: sparkHover.hovered
-                                    ToolTip.text: root.sparkTip()
-                                    ToolTip.delay: 300
+                                    FerrousToolTip {
+                                        text: root.sparkTip()
+                                        shown: sparkHover.hovered
+                                        hoverDelay: 300
+                                    }
                                 }
                             }
 
@@ -803,10 +805,11 @@ Rectangle {
                                     implicitHeight: Theme.controlSm
                                     Accessible.name: qsTr("Reset the quality window for %1")
                                                     .arg(receiverRow.receiverName)
-                                    ToolTip.visible: hovered
-                                    ToolTip.text: qsTr("Clear this receiver's measurement window; "
-                                                       + "the receiver keeps running")
-                                    ToolTip.delay: 400
+                                    FerrousToolTip {
+                                        text: qsTr("Clear this receiver's measurement window; "
+                                                           + "the receiver keeps running")
+                                        shown: parent.hovered
+                                    }
                                     onClicked: statsBridge.resetLinkQuality(
                                                    receiverRow.receiverId,
                                                    receiverRow.receiverName)
@@ -1056,9 +1059,11 @@ Rectangle {
                         HoverHandler { id: legendHover }
                     }
 
-                    ToolTip.visible: legendHover.hovered
-                    ToolTip.text: statsBridge.linkHealthThresholdsText
-                    ToolTip.delay: 300
+                    FerrousToolTip {
+                        text: statsBridge.linkHealthThresholdsText
+                        shown: legendHover.hovered
+                        hoverDelay: 300
+                    }
                 }
             }
         }

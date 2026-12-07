@@ -699,8 +699,10 @@ Item {
                 enabled: root.dirty
                 onClicked: root.revert()
 
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Drops the draft and re-reads the stored source")
+                FerrousToolTip {
+                    text: qsTr("Drops the draft and re-reads the stored source")
+                    shown: parent.hovered
+                }
             }
 
             FerrousButton {
@@ -712,10 +714,12 @@ Item {
                 enabled: root.canCreate()
                 onClicked: root.create()
 
-                ToolTip.visible: hovered
-                ToolTip.text: root.canCreate()
-                               ? qsTr("Adds the source to the active scene")
-                               : qsTr("Fill in: ") + root.missingRequired().join(", ")
+                FerrousToolTip {
+                    text: root.canCreate()
+                                   ? qsTr("Adds the source to the active scene")
+                                   : qsTr("Fill in: ") + root.missingRequired().join(", ")
+                    shown: parent.hovered
+                }
             }
 
             FerrousButton {
@@ -727,10 +731,12 @@ Item {
                 enabled: root.canApply()
                 onClicked: root.apply()
 
-                ToolTip.visible: hovered
-                ToolTip.text: root.dirty
-                               ? qsTr("Writes the whole source once. Changing an address re-opens the capture.")
-                               : qsTr("No edit to apply")
+                FerrousToolTip {
+                    text: root.dirty
+                                   ? qsTr("Writes the whole source once. Changing an address re-opens the capture.")
+                                   : qsTr("No edit to apply")
+                    shown: parent.hovered
+                }
             }
         }
 

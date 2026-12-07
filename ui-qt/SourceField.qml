@@ -207,8 +207,10 @@ ColumnLayout {
 
         HoverHandler { id: tagHover; enabled: tag.tip !== "" }
 
-        ToolTip.visible: tagHover.hovered
-        ToolTip.text: tag.tip
+        FerrousToolTip {
+            text: tag.tip
+            shown: tagHover.hovered
+        }
     }
 
     // ---- label row ---------------------------------------------------------------------------
@@ -298,8 +300,10 @@ ColumnLayout {
                 }
             }
 
-            ToolTip.visible: numberHover.hovered && root.rangeText() !== ""
-            ToolTip.text: root.rangeText()
+            FerrousToolTip {
+                text: root.rangeText()
+                shown: numberHover.hovered && root.rangeText() !== ""
+            }
 
             HoverHandler { id: numberHover }
         }
@@ -426,8 +430,10 @@ ColumnLayout {
                 root.rebuildEntries()
             }
 
-            ToolTip.visible: hovered
-            ToolTip.text: qsTr("Re-read the list; the stored value is kept")
+            FerrousToolTip {
+                text: qsTr("Re-read the list; the stored value is kept")
+                shown: parent.hovered
+            }
         }
     }
 

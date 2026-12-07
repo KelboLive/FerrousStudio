@@ -321,8 +321,10 @@ FerrousDialog {
                                       : qsTr("Drops the previewed document; the live collection is untouched.")
             onClicked: obsImportBridge.clearPreview()
 
-            ToolTip.visible: hovered
-            ToolTip.text: qsTr("Drops the previewed document; the live collection is untouched")
+            FerrousToolTip {
+                text: qsTr("Drops the previewed document; the live collection is untouched")
+                shown: parent.hovered
+            }
         },
         FerrousButton {
             text: obsDialog.reportMode ? qsTr("Imported") : qsTr("Import collection")
@@ -345,14 +347,16 @@ FerrousDialog {
                                           : qsTr("Replaces the live scene collection with the previewed one.")
             onClicked: obsImportBridge.confirmImport()
 
-            ToolTip.visible: hovered
-            ToolTip.text: !obsImportBridge.available
-                          ? qsTr("OBS import bridge unavailable")
-                          : obsDialog.reportMode
-                            ? qsTr("This preview was already imported")
-                            : obsImportBridge.hasReport
-                              ? qsTr("Writes the previewed collection over the live one")
-                              : qsTr("Review a collection first")
+            FerrousToolTip {
+                text: !obsImportBridge.available
+                              ? qsTr("OBS import bridge unavailable")
+                              : obsDialog.reportMode
+                                ? qsTr("This preview was already imported")
+                                : obsImportBridge.hasReport
+                                  ? qsTr("Writes the previewed collection over the live one")
+                                  : qsTr("Review a collection first")
+                shown: parent.hovered
+            }
         }
     ]
 
@@ -438,9 +442,11 @@ FerrousDialog {
                                           : qsTr("Lists the scene collections in an OBS data folder.")
                 onClicked: portableDialog.open()
 
-                ToolTip.visible: hovered
-                ToolTip.text: enabled ? qsTr("Lists the scene collections in an OBS data folder")
-                                      : qsTr("OBS import bridge unavailable")
+                FerrousToolTip {
+                    text: parent.enabled ? qsTr("Lists the scene collections in an OBS data folder")
+                                          : qsTr("OBS import bridge unavailable")
+                    shown: parent.hovered
+                }
             }
 
             FerrousButton {
@@ -459,9 +465,11 @@ FerrousDialog {
                                           : qsTr("Previews one OBS scene collection file.")
                 onClicked: collectionDialog.open()
 
-                ToolTip.visible: hovered
-                ToolTip.text: enabled ? qsTr("Previews one OBS scene collection file")
-                                      : qsTr("OBS import bridge unavailable")
+                FerrousToolTip {
+                    text: parent.enabled ? qsTr("Previews one OBS scene collection file")
+                                          : qsTr("OBS import bridge unavailable")
+                    shown: parent.hovered
+                }
             }
         }
 
@@ -807,8 +815,10 @@ FerrousDialog {
                                 wrapMode: Text.WordWrap
                                 maximumLineCount: 2
                                 elide: Text.ElideRight
-                                ToolTip.visible: detailHover.hovered
-                                ToolTip.text: text
+                                FerrousToolTip {
+                                    text: parent.text
+                                    shown: detailHover.hovered
+                                }
 
                                 HoverHandler { id: detailHover }
                             }
@@ -830,8 +840,10 @@ FerrousDialog {
                     wrapMode: Text.WordWrap
                     maximumLineCount: 2
                     elide: Text.ElideRight
-                    ToolTip.visible: noteHover.hovered
-                    ToolTip.text: text
+                    FerrousToolTip {
+                        text: parent.text
+                        shown: noteHover.hovered
+                    }
 
                     HoverHandler { id: noteHover }
                 }
@@ -882,14 +894,16 @@ FerrousDialog {
                                                              + "onto the current Settings and applies them.")
                         onClicked: obsImportBridge.applyProfile(obsDialog.selectedProfile)
 
-                        ToolTip.visible: hovered
-                        ToolTip.text: !obsImportBridge.available
-                                      ? qsTr("OBS import bridge unavailable")
-                                      : obsImportBridge.profiles.length === 0
-                                        ? qsTr("No OBS profile found")
-                                        : qsTr("Merges canvas, frame rate, bitrate and service "
-                                               + "onto Settings. Your stream key is not read "
-                                               + "from OBS.")
+                        FerrousToolTip {
+                            text: !obsImportBridge.available
+                                          ? qsTr("OBS import bridge unavailable")
+                                          : obsImportBridge.profiles.length === 0
+                                            ? qsTr("No OBS profile found")
+                                            : qsTr("Merges canvas, frame rate, bitrate and service "
+                                                   + "onto Settings. Your stream key is not read "
+                                                   + "from OBS.")
+                            shown: parent.hovered
+                        }
                     }
 
                     ListView {
@@ -987,8 +1001,10 @@ FerrousDialog {
                         wrapMode: Text.WordWrap
                         maximumLineCount: 2
                         elide: Text.ElideRight
-                        ToolTip.visible: profileNoteHover.hovered
-                        ToolTip.text: text
+                        FerrousToolTip {
+                            text: parent.text
+                            shown: profileNoteHover.hovered
+                        }
 
                         HoverHandler { id: profileNoteHover }
                     }
@@ -1100,8 +1116,10 @@ FerrousDialog {
                                 font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontMicro
                                 elide: Text.ElideRight
-                                ToolTip.visible: conflictHover.hovered
-                                ToolTip.text: text
+                                FerrousToolTip {
+                                    text: parent.text
+                                    shown: conflictHover.hovered
+                                }
 
                                 HoverHandler { id: conflictHover }
                             }
@@ -1210,8 +1228,10 @@ FerrousDialog {
                                 font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontMicro
                                 elide: Text.ElideRight
-                                ToolTip.visible: noteRowHover.hovered
-                                ToolTip.text: obsDialog.rowNote(modelData)
+                                FerrousToolTip {
+                                    text: obsDialog.rowNote(modelData)
+                                    shown: noteRowHover.hovered
+                                }
 
                                 HoverHandler { id: noteRowHover }
                             }
@@ -1274,11 +1294,13 @@ FerrousDialog {
                                                 : qsTr("Unavailable: nothing was skipped by the importer.")
                         onClicked: obsDialog.showSkipped = !obsDialog.showSkipped
 
-                        ToolTip.visible: hovered
-                        ToolTip.text: enabled
-                                      ? qsTr("Filters, transitions and global audio devices have "
-                                             + "no equivalent and are listed here")
-                                      : qsTr("Nothing was skipped by the importer")
+                        FerrousToolTip {
+                            text: parent.enabled
+                                          ? qsTr("Filters, transitions and global audio devices have "
+                                                 + "no equivalent and are listed here")
+                                          : qsTr("Nothing was skipped by the importer")
+                            shown: parent.hovered
+                        }
                     }
                 }
 

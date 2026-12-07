@@ -455,3 +455,37 @@ On the loaded full-suite run at 22:56 the async settings apply landed after that
 read `vertical preview paused (dock hidden)`. It now waits for `verticalPreview.live` (bounded at 90
 ticks) before asserting; the targeted 438–442 smoke passes (`ticks=6`, 8.4 s) and the full rerun
 above passes.
+
+### 2026-12-07 - tooltip parity: one frame for every hover
+
+The audit's tooltip row is closed. The mockup specifies a 238 px bubble, 7/9 px
+padding, 8 px radius, 11/16 type in `--muted`, and an 8 px notch
+(`ui-kit.html:53-60`). Qt's attached `ToolTip` renders Basic: radius 0,
+`palette.toolTipBase`, 6 px padding, no notch, no width - and the attached API
+has no per-site frame hook.
+
+The global route was tried and rejected: pointing `QQuickStyle` at a QML-only
+style directory (`:/qt/qml/FerrousShell/style` with one `ToolTip.qml`) makes Qt
+classify it as a native style, and every `background`/`contentItem`
+customization in the shell then logs *"The current style does not support
+customization of this control"* (`FerrousButton.qml:135`, `FerrousField.qml:78`).
+A non-native style needs a `QQuickStylePlugin` DLL for one hover frame, so the
+style path was reverted to Basic.
+
+Instead `ui-qt/FerrousToolTip.qml` is the frame as a component, and all **135**
+attached sites in **35** files were converted in one sweep. `shown` replaces
+`ToolTip.visible`, `text` replaces `ToolTip.text`, 45 default 400 ms delays were
+dropped and the 18 non-default ones became `hoverDelay`. Placement is above the
+control, flipped below with no room, clamped inside the window, notch on the
+edge facing the control; it opens after the delay, closes with the hover, and
+takes no focus. Attached bindings that resolved unqualified names against the
+control are now `parent.hovered`/`parent.text`/`parent.enabled`/`parent.live`.
+
+Evidence: `qmlformat` parses all 35 files; the 69 `parent.hovered` sites are all
+inside Controls that own `hovered`; a temporary runtime probe (removed) proved
+the Popup's `parent` is the control. Full `--verify`: **656 ticks / 0 failures /
+814.8 s**, 174 assertions, composition 176/226/186/182
+(`verify-tooltip.err.log`). Frame capture: `tooltip-frame-1440x860.png`, forced
+`shown` in a diagnostic build and reverted (this desktop will not give the app
+the foreground, and hover needs the pointer over the focused window). Lane doc:
+`docs/wip/ui-parity/TOOLTIPS.md`.

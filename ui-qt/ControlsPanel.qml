@@ -394,12 +394,13 @@ Rectangle {
                                  : (key.armed ? key.stopText : key.startText)
         Accessible.onPressAction: key.clicked()
 
-        ToolTip.visible: key.hovered
-                         && (key.blockedReason !== "" || key.armed || key.busy)
-        ToolTip.text: key.blockedReason !== "" ? key.blockedReason
-                      : key.busy && !key.armed ? qsTr("Cancel the start")
-                      : key.stopText
-        ToolTip.delay: 400
+        FerrousToolTip {
+            text: key.blockedReason !== "" ? key.blockedReason
+                          : key.busy && !key.armed ? qsTr("Cancel the start")
+                          : key.stopText
+            shown: key.hovered
+                             && (key.blockedReason !== "" || key.armed || key.busy)
+        }
 
         contentItem: Item {
             Text {
@@ -588,10 +589,11 @@ Rectangle {
                     font.family: Theme.monoFont
                     font.pixelSize: Theme.fontMeta
                     elide: Text.ElideRight
-                    ToolTip.visible: detailHover.hovered
-                                     && (row.warningLine || detail.truncated)
-                    ToolTip.text: text
-                    ToolTip.delay: 400
+                    FerrousToolTip {
+                        text: parent.text
+                        shown: detailHover.hovered
+                                         && (row.warningLine || detail.truncated)
+                    }
 
                     HoverHandler { id: detailHover }
                 }
@@ -749,9 +751,10 @@ Rectangle {
                                     font.family: Theme.uiFont
                                     font.pixelSize: Theme.fontBody
                                     elide: Text.ElideMiddle
-                                    ToolTip.visible: destHover.hovered && text !== ""
-                                    ToolTip.text: text
-                                    ToolTip.delay: 400
+                                    FerrousToolTip {
+                                        text: parent.text
+                                        shown: destHover.hovered && parent.text !== ""
+                                    }
 
                                     HoverHandler { id: destHover }
                                 }
@@ -874,10 +877,12 @@ Rectangle {
                         Accessible.description: root.streamBlockReason
                         onClicked: root.toggleStream()
 
-                        ToolTip.visible: goLive.hovered && !goLive.enabled
-                                         && root.streamBlockReason !== ""
-                        ToolTip.text: root.streamBlockReason
-                        ToolTip.delay: 200
+                        FerrousToolTip {
+                            text: root.streamBlockReason
+                            shown: goLive.hovered && !goLive.enabled
+                                             && root.streamBlockReason !== ""
+                            hoverDelay: 200
+                        }
                     }
 
                     // A custom destination with an empty field is the one
@@ -1065,9 +1070,10 @@ Rectangle {
                     font.family: Theme.monoFont
                     font.pixelSize: Theme.fontMeta
                     elide: Text.ElideMiddle
-                    ToolTip.visible: clipHover.hovered
-                    ToolTip.text: text
-                    ToolTip.delay: 400
+                    FerrousToolTip {
+                        text: parent.text
+                        shown: clipHover.hovered
+                    }
 
                     HoverHandler { id: clipHover }
                 }
@@ -1145,13 +1151,14 @@ Rectangle {
                                 font.pixelSize: Theme.fontMeta
                                 elide: Text.ElideRight
                                 wrapMode: Text.NoWrap
-                                ToolTip.visible: verticalDetailHover.hovered
-                                                 && (root.verticalInvalid
-                                                     || root.verticalBlockedReason !== "")
-                                ToolTip.text: root.verticalBlockedReason !== ""
-                                              ? root.verticalBlockedReason
-                                              : root.verticalDetailText
-                                ToolTip.delay: 400
+                                FerrousToolTip {
+                                    text: root.verticalBlockedReason !== ""
+                                                  ? root.verticalBlockedReason
+                                                  : root.verticalDetailText
+                                    shown: verticalDetailHover.hovered
+                                                     && (root.verticalInvalid
+                                                         || root.verticalBlockedReason !== "")
+                                }
 
                                 HoverHandler { id: verticalDetailHover }
                             }

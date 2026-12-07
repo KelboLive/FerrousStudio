@@ -333,8 +333,10 @@ Popup {
                         Accessible.name: qsTr("Close")
                         onClicked: dialog.discard()
 
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Close without applying · Esc")
+                        FerrousToolTip {
+                            text: qsTr("Close without applying · Esc")
+                            shown: parent.hovered
+                        }
                     }
                 }
             }
@@ -393,10 +395,12 @@ Popup {
                         accent: true
                         onClicked: dialog.accept()
 
-                        ToolTip.visible: hovered
-                        ToolTip.text: dialog.canCreate() ? qsTr("Create the source · Return")
-                                      : dialog.canApply() ? qsTr("Write the staged changes · Return")
-                                                          : qsTr("Nothing staged — OK closes without writing")
+                        FerrousToolTip {
+                            text: dialog.canCreate() ? qsTr("Create the source · Return")
+                                          : dialog.canApply() ? qsTr("Write the staged changes · Return")
+                                                              : qsTr("Nothing staged — OK closes without writing")
+                            shown: parent.hovered
+                        }
                     }
                 }
             }

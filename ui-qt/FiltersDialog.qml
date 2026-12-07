@@ -459,11 +459,13 @@ Popup {
                         Accessible.name: qsTr("Add a filter")
                         onClicked: dialog.openPicker()
 
-                        ToolTip.visible: hovered
-                        ToolTip.text: dialog.canAdd
-                                      ? qsTr("Add a filter · %1 of %2 used")
-                                        .arg(dialog.rows.length).arg(dialog.maxChain)
-                                      : qsTr("The chain is full (%1)").arg(dialog.maxChain)
+                        FerrousToolTip {
+                            text: dialog.canAdd
+                                          ? qsTr("Add a filter · %1 of %2 used")
+                                            .arg(dialog.rows.length).arg(dialog.maxChain)
+                                          : qsTr("The chain is full (%1)").arg(dialog.maxChain)
+                            shown: parent.hovered
+                        }
                     }
 
                     FerrousButton {
@@ -472,8 +474,10 @@ Popup {
                         Accessible.name: qsTr("Close")
                         onClicked: dialog.dismiss()
 
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Close and discard the staged chain · Esc")
+                        FerrousToolTip {
+                            text: qsTr("Close and discard the staged chain · Esc")
+                            shown: parent.hovered
+                        }
                     }
                 }
             }
@@ -798,8 +802,10 @@ Popup {
                                     enabled: dialog.selectedRow !== null
                                     onClicked: dialog.resetRequested(dialog.selectedIndex)
 
-                                    ToolTip.visible: hovered
-                                    ToolTip.text: qsTr("Reset every parameter of this filter")
+                                    FerrousToolTip {
+                                        text: qsTr("Reset every parameter of this filter")
+                                        shown: parent.hovered
+                                    }
                                 }
 
                                 FerrousButton {
@@ -812,8 +818,10 @@ Popup {
                                         dialog.selectedIndex = Math.max(-1, index - 1)
                                     }
 
-                                    ToolTip.visible: hovered
-                                    ToolTip.text: qsTr("Remove this filter from the chain")
+                                    FerrousToolTip {
+                                        text: qsTr("Remove this filter from the chain")
+                                        shown: parent.hovered
+                                    }
                                 }
                             }
 
@@ -1024,8 +1032,10 @@ Popup {
                         compact: true
                         onClicked: dialog.dismiss()
 
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Discard the staged chain · Esc")
+                        FerrousToolTip {
+                            text: qsTr("Discard the staged chain · Esc")
+                            shown: parent.hovered
+                        }
                     }
 
                     FerrousButton {
@@ -1035,11 +1045,13 @@ Popup {
                         enabled: dialog.canApply
                         onClicked: dialog.apply()
 
-                        ToolTip.visible: hovered
-                        ToolTip.text: !dialog.valid
-                                      ? qsTr("Fix the chain's validation errors first")
-                                      : (dialog.dirty ? qsTr("Commit the staged chain · Return")
-                                                      : qsTr("Nothing staged to apply"))
+                        FerrousToolTip {
+                            text: !dialog.valid
+                                          ? qsTr("Fix the chain's validation errors first")
+                                          : (dialog.dirty ? qsTr("Commit the staged chain · Return")
+                                                          : qsTr("Nothing staged to apply"))
+                            shown: parent.hovered
+                        }
                     }
                 }
             }

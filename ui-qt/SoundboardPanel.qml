@@ -582,9 +582,10 @@ Rectangle {
                     id: levelHover
                 }
 
-                ToolTip.visible: levelHover.hovered
-                ToolTip.delay: 400
-                ToolTip.text: qsTr("No audio engine yet, so the board level is not measured.\nThe pads' own level is the Mixer's SNDBRD strip.")
+                FerrousToolTip {
+                    text: qsTr("No audio engine yet, so the board level is not measured.\nThe pads' own level is the Mixer's SNDBRD strip.")
+                    shown: levelHover.hovered
+                }
             }
 
             Item {
@@ -596,9 +597,10 @@ Rectangle {
                 iconName: "plus"                           // sheet: Add
                 onClicked: root.addPad()
                 Accessible.name: qsTr("Add a pad")
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Add a pad")
-                ToolTip.delay: 400
+                FerrousToolTip {
+                    text: qsTr("Add a pad")
+                    shown: parent.hovered
+                }
             }
 
             FerrousButton {
@@ -610,10 +612,11 @@ Rectangle {
                 Accessible.description: root.editMode
                                         ? qsTr("On: click a pad to edit it")
                                         : qsTr("Off: click a pad to play it")
-                ToolTip.visible: hovered
-                ToolTip.text: root.editMode ? qsTr("Edit mode: click a pad to edit")
-                                            : qsTr("Editing is off: click a pad to play")
-                ToolTip.delay: 400
+                FerrousToolTip {
+                    text: root.editMode ? qsTr("Edit mode: click a pad to edit")
+                                                : qsTr("Editing is off: click a pad to play")
+                    shown: parent.hovered
+                }
             }
         }
 
@@ -792,9 +795,10 @@ Rectangle {
                 enabled: root.playingCount > 0
                 onClicked: root.stopAll()
                 Accessible.description: qsTr("Silence every playing pad")
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Stop every playing pad")
-                ToolTip.delay: 400
+                FerrousToolTip {
+                    text: qsTr("Stop every playing pad")
+                    shown: parent.hovered
+                }
             }
 
             Text {

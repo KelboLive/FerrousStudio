@@ -13,7 +13,7 @@ build, run `ferrous_qt`, or commit; the main session integrates and gates each b
 | L3 Stats ENCODE | implemented; output/NVENC tests pass; ENCODE row shows `—` when idle |
 | L4 Dock polish | implemented; static qml harness + lane measurements; final gate PASS |
 | L5 OBS plugin UI | implemented; existing import/picker/form smoke cases pass |
-| L6 Transition GPU mix | implemented; 5 engine + 1 FFI + 1 GPU test pass; cost measurement pending |
+| L6 Transition GPU mix | implemented; 5 engine + 1 FFI + 1 GPU test pass; counters pinned (3.00 passes / 1.00 read-back); budget PASS, static scenes unchanged |
 | L7 Projector output | implemented; 166/167 assertions pass; per-scene and true N-consumer limits documented |
 | L8 A11y/DPI on the above | done; chip focus ring + AA ink added in the shared kit; TikTok/Home/End and OBS tree-list runtime fixes follow |
 | L9 Package + soak | done; package payload/launch passed; Qt A/V soak 7353/7353 frames, A/V 0.081 s, no PTS gaps, GPU mean 3.1 %; Link soak p95 30 ms, 0 drops (2 min) |
@@ -29,9 +29,9 @@ the Vertical panel's texture is hidden while the dock floats. Final gate: **677 
 Known post-lane gaps (stated, not hidden): per-scene projector targets need engine work; true concurrent
 consumers on the program ring need the `consumer_index` fence-cache key or engine eviction; TikTok's
 numeric sign-in code is an ABI/crate capability, the UI uses the OAuth hand-off; filters A/B has no
-before/after frames in the bridge; transition stinger alpha and the limiter `mix_tick_cost` need a
-runtime measurement; GPU budget rows for Studio on, transition frames and the projector need
-`gpu-probe`/`pipeline-budget` evidence before release.
+before/after frames in the bridge; the transition's runtime stinger alpha and the four-state
+`gpu-probe` series for Studio on / transition frames / projector open remain release evidence (the
+counter arithmetic and `pipeline-budget` are done).
 
 ## Done in the current (ungated at time of writing) batch
 

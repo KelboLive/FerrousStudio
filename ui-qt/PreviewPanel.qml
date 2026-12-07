@@ -197,8 +197,10 @@ Rectangle {
             onActivated: function (index) { view.mode = index }
 
             HoverHandler { id: frameHover }
-            ToolTip.visible: frameHover.hovered && !verifyMode
-            ToolTip.text: qsTr("Frame only: the program picture is the same in all three")
+            FerrousToolTip {
+                text: qsTr("Frame only: the program picture is the same in all three")
+                shown: frameHover.hovered && !verifyMode
+            }
         }
     }
 
@@ -232,8 +234,10 @@ Rectangle {
                 onActivated: function (index) { root.setCanvasMode(index === 1) }
 
                 HoverHandler { id: canvasHover }
-                ToolTip.visible: canvasHover.hovered && !verifyMode
-                ToolTip.text: qsTr("Which canvas the engine publishes here: 16:9 program or the 9:16 vertical canvas")
+                FerrousToolTip {
+                    text: qsTr("Which canvas the engine publishes here: 16:9 program or the 9:16 vertical canvas")
+                    shown: canvasHover.hovered && !verifyMode
+                }
             }
 
             // The mockup's header fact (".chip", ui-studio-v4.html:211): 10 px mono,
@@ -897,12 +901,16 @@ Rectangle {
                                 Accessible.description: qsTr("Studio Mode is off: the preview shows the vertical target, not a second feed")
                             }
 
-                            ToolTip.visible: fadeHover.hovered && !verifyMode
-                            ToolTip.text: qsTr("Studio Mode is off: the preview shows the vertical target, not a second feed")
+                            FerrousToolTip {
+                                text: qsTr("Studio Mode is off: the preview shows the vertical target, not a second feed")
+                                shown: fadeHover.hovered && !verifyMode
+                            }
                         }
 
-                        ToolTip.visible: pvwHover.hovered && !verifyMode
-                        ToolTip.text: view.verticalKnown ? qsTr("Vertical target %1 × %2. The program is 16:9; the Vertical canvas places sources for this frame.").arg(view.verticalWidth).arg(view.verticalHeight) : qsTr("Vertical target, 9:16. The program is 16:9; the Vertical canvas places sources for this frame.")
+                        FerrousToolTip {
+                            text: view.verticalKnown ? qsTr("Vertical target %1 × %2. The program is 16:9; the Vertical canvas places sources for this frame.").arg(view.verticalWidth).arg(view.verticalHeight) : qsTr("Vertical target, 9:16. The program is 16:9; the Vertical canvas places sources for this frame.")
+                            shown: pvwHover.hovered && !verifyMode
+                        }
                     }
 
                     // ------------------------------------------- studio pane (16:9 PVW)
@@ -1044,11 +1052,13 @@ Rectangle {
                                                       : qsTr("Moves the preview scene to program and the old program to preview.")
                         }
 
-                        ToolTip.visible: studioHover.hovered && !verifyMode
-                        ToolTip.text: studioBridge.enabled
-                                      ? qsTr("Fade: the preview scene goes on air through the collection's transition")
-                                      : (studioBridge.reason !== "" ? studioBridge.reason
-                                                                    : qsTr("Studio mode is off"))
+                        FerrousToolTip {
+                            text: studioBridge.enabled
+                                          ? qsTr("Fade: the preview scene goes on air through the collection's transition")
+                                          : (studioBridge.reason !== "" ? studioBridge.reason
+                                                                        : qsTr("Studio mode is off"))
+                            shown: studioHover.hovered && !verifyMode
+                        }
 
                         HoverHandler { id: studioHover }
                     }
@@ -1104,13 +1114,15 @@ Rectangle {
                                                       : qsTr("Studio mode is unavailable on this engine.")))
 
                         HoverHandler { id: studioChipHover }
-                        ToolTip.visible: studioChipHover.hovered && !verifyMode
-                        ToolTip.text: studioBridge.enabled
-                                      ? qsTr("Studio mode on: preview scene beside the program")
-                                      : (studioBridge.available
-                                         ? qsTr("Studio mode off. Shows the preview scene beside the program.")
-                                         : (studioBridge.reason !== "" ? studioBridge.reason
-                                                                       : qsTr("Studio mode is unavailable on this engine")))
+                        FerrousToolTip {
+                            text: studioBridge.enabled
+                                          ? qsTr("Studio mode on: preview scene beside the program")
+                                          : (studioBridge.available
+                                             ? qsTr("Studio mode off. Shows the preview scene beside the program.")
+                                             : (studioBridge.reason !== "" ? studioBridge.reason
+                                                                           : qsTr("Studio mode is unavailable on this engine")))
+                            shown: studioChipHover.hovered && !verifyMode
+                        }
                     }
 
                     // The chip owns `checked`: a two-way `checked: <state>` binding would be
@@ -1127,10 +1139,12 @@ Rectangle {
                                                 : qsTr("Shows the action-safe and title-safe rules.")
 
                         HoverHandler { id: safeHover }
-                        ToolTip.visible: safeHover.hovered && !verifyMode
-                        ToolTip.text: view.mode === 2
-                                      ? qsTr("TikTok LIVE zones: top chrome, bottom chrome, rail, comments")
-                                      : qsTr("Action safe 90 % and title safe 80 %")
+                        FerrousToolTip {
+                            text: view.mode === 2
+                                          ? qsTr("TikTok LIVE zones: top chrome, bottom chrome, rail, comments")
+                                          : qsTr("Action safe 90 % and title safe 80 %")
+                            shown: safeHover.hovered && !verifyMode
+                        }
                     }
 
                     FerrousChip {
@@ -1141,8 +1155,10 @@ Rectangle {
                         Accessible.name: qsTr("Rule-of-thirds grid")
 
                         HoverHandler { id: gridHover }
-                        ToolTip.visible: gridHover.hovered && !verifyMode
-                        ToolTip.text: qsTr("Rule-of-thirds grid over the program")
+                        FerrousToolTip {
+                            text: qsTr("Rule-of-thirds grid over the program")
+                            shown: gridHover.hovered && !verifyMode
+                        }
                     }
 
                     FerrousChip {
@@ -1153,8 +1169,10 @@ Rectangle {
                         onClicked: root.takeSnapshot()
 
                         HoverHandler { id: snapshotHover }
-                        ToolTip.visible: snapshotHover.hovered && !verifyMode
-                        ToolTip.text: qsTr("Save the program view as a PNG in Pictures/Ferrous Studio")
+                        FerrousToolTip {
+                            text: qsTr("Save the program view as a PNG in Pictures/Ferrous Studio")
+                            shown: snapshotHover.hovered && !verifyMode
+                        }
                     }
                 }
 

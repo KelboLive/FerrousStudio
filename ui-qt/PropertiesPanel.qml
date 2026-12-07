@@ -301,9 +301,11 @@ Rectangle {
                 }
 
                 HoverHandler { id: headerFiltersHover }
-                ToolTip.visible: headerFiltersHover.hovered
-                ToolTip.text: root.isGroup ? root.groupFiltersReason
-                                           : qsTr("Edit this source's video and audio filter chains")
+                FerrousToolTip {
+                    text: root.isGroup ? root.groupFiltersReason
+                                               : qsTr("Edit this source's video and audio filter chains")
+                    shown: headerFiltersHover.hovered
+                }
             }
         }
 

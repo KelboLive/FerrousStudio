@@ -155,9 +155,10 @@ Rectangle {
             Accessible.role: Accessible.StaticText
             Accessible.name: qsTr("Last error: %1").arg(text)
             Accessible.description: ErrorText.details(engineBridge.lastError)
-            ToolTip.visible: errorHover.hovered
-            ToolTip.text: ErrorText.details(engineBridge.lastError)
-            ToolTip.delay: 400
+            FerrousToolTip {
+                text: ErrorText.details(engineBridge.lastError)
+                shown: errorHover.hovered
+            }
 
             HoverHandler { id: errorHover }
 
@@ -220,9 +221,11 @@ Rectangle {
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
             elide: Text.ElideRight
-            ToolTip.visible: detailHover.hovered && text !== ""
-            ToolTip.text: text
-            ToolTip.delay: 300
+            FerrousToolTip {
+                text: parent.text
+                shown: detailHover.hovered && parent.text !== ""
+                hoverDelay: 300
+            }
 
             HoverHandler { id: detailHover }
         }
@@ -271,17 +274,19 @@ Rectangle {
             implicitWidth: Theme.scaled(20)
             radius: Theme.radius3
             Accessible.name: qsTr("Diagnostics")
-            ToolTip.visible: diagnosticsHover.hovered
-            ToolTip.text: root.diagnostics ? qsTr("Hide diagnostics")
-                                           : qsTr("Show diagnostics")
-            ToolTip.delay: 400
+            FerrousToolTip {
+                text: root.diagnostics ? qsTr("Hide diagnostics")
+                                               : qsTr("Show diagnostics")
+                shown: diagnosticsHover.hovered
+            }
             onClicked: root.diagnosticsRequested()
 
             HoverHandler { id: diagnosticsHover }
         }
     }
 
-    ToolTip.visible: engineHover.hovered && engineBridge.detail !== ""
-    ToolTip.text: engineBridge.detail
-    ToolTip.delay: 400
+    FerrousToolTip {
+        text: engineBridge.detail
+        shown: engineHover.hovered && engineBridge.detail !== ""
+    }
 }

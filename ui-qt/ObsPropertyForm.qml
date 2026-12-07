@@ -294,8 +294,10 @@ ColumnLayout {
                                     : qsTr("Asks the plugin for its property tree and its current settings.")
             onClicked: root.request()
 
-            ToolTip.visible: hovered
-            ToolTip.text: qsTr("Asks the plugin for its property tree and its current settings")
+            FerrousToolTip {
+                text: qsTr("Asks the plugin for its property tree and its current settings")
+                shown: parent.hovered
+            }
         }
     }
 
@@ -359,9 +361,11 @@ ColumnLayout {
                     accent: true
                     onClicked: root.retry()
 
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Starts the OBS plugin host again (ferrous_source_retry). "
-                                       + "The attempt counter is in the source's own status.")
+                    FerrousToolTip {
+                        text: qsTr("Starts the OBS plugin host again (ferrous_source_retry). "
+                                           + "The attempt counter is in the source's own status.")
+                        shown: parent.hovered
+                    }
                 }
 
                 FerrousButton {
@@ -738,9 +742,11 @@ ColumnLayout {
                                                           : qsTr("Reveal %1").arg(row.fieldName)
                             onClicked: row.revealed = !row.revealed
 
-                            ToolTip.visible: hovered
-                            ToolTip.text: row.revealed ? qsTr("Mask the value again")
-                                                       : qsTr("Show the stored value")
+                            FerrousToolTip {
+                                text: row.revealed ? qsTr("Mask the value again")
+                                                           : qsTr("Show the stored value")
+                                shown: parent.hovered
+                            }
                         }
                     }
 
@@ -811,12 +817,14 @@ ColumnLayout {
                                 pathDialog.open()
                             }
 
-                            ToolTip.visible: hovered
-                            ToolTip.text: row.node.directory === true
-                                          ? qsTr("Chooses a folder for this setting")
-                                          : row.node.save === true
-                                            ? qsTr("Chooses where this setting writes")
-                                            : qsTr("Chooses a file for this setting")
+                            FerrousToolTip {
+                                text: row.node.directory === true
+                                              ? qsTr("Chooses a folder for this setting")
+                                              : row.node.save === true
+                                                ? qsTr("Chooses where this setting writes")
+                                                : qsTr("Chooses a file for this setting")
+                                shown: parent.hovered
+                            }
                         }
                     }
 
@@ -942,9 +950,11 @@ ColumnLayout {
                             engineBridge.clickObsProperty(Number(root.sourceId), row.fieldName)
                         }
 
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Sends this press to the plugin; it may change nothing "
-                                           + "on screen")
+                        FerrousToolTip {
+                            text: qsTr("Sends this press to the plugin; it may change nothing "
+                                               + "on screen")
+                            shown: parent.hovered
+                        }
                     }
 
                     // -- font: the ABI reports no family/size/style, only the setting -----------

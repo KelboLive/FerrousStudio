@@ -47,7 +47,7 @@ Full gate on this batch: **656 ticks / 0 failures / 817.2 s**, composition 176/2
 |---|---|---|---|---|
 | 1 | Settings | 820x640 three-strip vs mockup 1180x640 three-column (210 rail, 250 staged rail); 48 px search band; staged old->new diff absent because the bridge exposes only `dirty`/all-or-nothing revert | P1 | widen + move search into the 54 px header + add the right rail; needs a baseline/per-path revert (Step 2) |
 | 2 | Dialogs | 52/52 header/footer and radius 12 vs ui-recovery 56/56/radius 12 and ui-chrome 52/radius 14; footer Cancel 24 vs primary 28 top-aligned | P1/P2 | pick the frame variant (owner), then one footer height/vertical centring |
-| 3 | Tooltip | stock Basic: radius 0, padding 6, wrong fill/border, no notch | P1 | `FerrousToolTip.qml` + sweep (109 sites) or a custom Controls style |
+| 3 | Tooltip | stock Basic: radius 0, padding 6, wrong fill/border, no notch | **Fixed** — `FerrousToolTip.qml`, all 135 sites; see `TOOLTIPS.md` |
 | 4 | Source editor | identity/visibility row exists only on the Transform tab; tabs 24 px but no 30 px identity header | P2 | hoist the identity row above the tabs |
 | 5 | Link | sender header 4 px off; 27 px row pitch vs 38; no sparkline; footer is prose; reset error in footer | P2 | per-row metrics |
 | 6 | Multiview | +55 px chrome/second title, no 2x2/3x2/3x3/1+5 preset chips, radius 0 tiles vs 3, dev copy "P1-6 renders here", 64 px tile cards vs 27 px rows | P2 | fold status into the header, add presets, one row list |

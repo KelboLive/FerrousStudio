@@ -202,9 +202,11 @@ Rectangle {
             font.letterSpacing: 0.5
         }
 
-        ToolTip.visible: num.tooltip !== "" && numHover.hovered
-        ToolTip.text: num.tooltip
-        ToolTip.delay: 500
+        FerrousToolTip {
+            text: num.tooltip
+            shown: num.tooltip !== "" && numHover.hovered
+            hoverDelay: 500
+        }
     }
 
     // The command-palette entry: a field-shaped button, 250 px, "Ctrl+K" key hint on the right.
@@ -396,10 +398,11 @@ Rectangle {
                 }
             }
             onClicked: live ? controlsBridge.stopStream() : controlsBridge.startStream("{}")
-            ToolTip.visible: hovered
-            ToolTip.text: live ? qsTr("Stop the live stream")
-                               : qsTr("Go live. Replay buffer and virtual camera live in the Session dock.")
-            ToolTip.delay: 400
+            FerrousToolTip {
+                text: parent.live ? qsTr("Stop the live stream")
+                                   : qsTr("Go live. Replay buffer and virtual camera live in the Session dock.")
+                shown: parent.hovered
+            }
         }
 
         // REC: the red chip while recording (click stops it); a plain Record button otherwise.
@@ -430,12 +433,13 @@ Rectangle {
                                          : ""
             enabled: controlsBridge.available && !controlsBridge.record.pending
             onClicked: live ? controlsBridge.stopRecord() : controlsBridge.startRecord()
-            ToolTip.visible: recordHover.hovered
-            ToolTip.text: (controlsBridge.record.summary !== ""
-                           ? controlsBridge.record.summary : qsTr("Record idle"))
-                          + (controlsBridge.record.path !== ""
-                             ? "\n" + controlsBridge.record.path : "")
-            ToolTip.delay: 400
+            FerrousToolTip {
+                text: (controlsBridge.record.summary !== ""
+                               ? controlsBridge.record.summary : qsTr("Record idle"))
+                              + (controlsBridge.record.path !== ""
+                                 ? "\n" + controlsBridge.record.path : "")
+                shown: recordHover.hovered
+            }
             HoverHandler { id: recordHover }
         }
 
@@ -453,9 +457,10 @@ Rectangle {
             ghost: true
             Accessible.name: qsTr("View and more")
             Accessible.description: qsTr("View menu: panels, layout, appearance, stream")
-            ToolTip.visible: hovered && !viewMenu.opened
-            ToolTip.text: qsTr("View, layout and stream")
-            ToolTip.delay: 400
+            FerrousToolTip {
+                text: qsTr("View, layout and stream")
+                shown: parent.hovered && !viewMenu.opened
+            }
             onClicked: viewMenu.opened ? viewMenu.close() : viewMenu.open()
         }
 
@@ -480,3 +485,5 @@ Rectangle {
         }
     }
 }
+
+

@@ -26,8 +26,10 @@ Item {
 
     // On the row itself, not on the dimmed content, so the tooltip still shows when disabled.
     HoverHandler { id: rowHover }
-    ToolTip.visible: rowHover.hovered && root.disabledReason !== ""
-    ToolTip.text: root.disabledReason
+    FerrousToolTip {
+        text: root.disabledReason
+        shown: rowHover.hovered && root.disabledReason !== ""
+    }
     Accessible.description: root.disabledReason !== "" ? root.disabledReason : ""
 
     // The Slider's own `value: root.value` binding is broken by user input, so

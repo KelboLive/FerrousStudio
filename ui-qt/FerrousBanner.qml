@@ -118,9 +118,10 @@ Item {
                 lineHeight: 16
                 lineHeightMode: Text.FixedHeight
                 wrapMode: Text.WordWrap
-                ToolTip.visible: bodyHover.hovered && root.body !== ""
-                ToolTip.text: root.body
-                ToolTip.delay: 400
+                FerrousToolTip {
+                    text: root.body
+                    shown: bodyHover.hovered && root.body !== ""
+                }
 
                 HoverHandler { id: bodyHover }
             }

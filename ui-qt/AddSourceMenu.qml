@@ -316,8 +316,10 @@ Popup {
                 Accessible.name: qsTr("Clear the search")
                 onClicked: root.clearSearch()
 
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Clear the filter")
+                FerrousToolTip {
+                    text: qsTr("Clear the filter")
+                    shown: parent.hovered
+                }
             }
         }
 

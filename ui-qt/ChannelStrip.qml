@@ -499,18 +499,19 @@ Item {
 
                 HoverHandler { id: nameHover }
 
-                ToolTip.visible: nameHover.hovered
-                ToolTip.text: root.master
-                              ? qsTr("Master · post-mix gain, every track and the monitor mix")
-                              : root.label + " · " + root.kindLabel
-                                + (root.tracksLabel !== "" ? " · " + root.tracksLabel : "")
-                                + root.totalDelayText
-                                + (root.silencedBySolo ? " · silent: another channel is soloed" : "")
-                                + "\npeak " + root.levelText(root.peak)
-                                + " · rms " + root.levelText(root.rms)
-                                + " · hold " + root.levelText(root.held)
-                                + "\nI " + root.integratedText
-                ToolTip.delay: 400
+                FerrousToolTip {
+                    text: root.master
+                                  ? qsTr("Master · post-mix gain, every track and the monitor mix")
+                                  : root.label + " · " + root.kindLabel
+                                    + (root.tracksLabel !== "" ? " · " + root.tracksLabel : "")
+                                    + root.totalDelayText
+                                    + (root.silencedBySolo ? " · silent: another channel is soloed" : "")
+                                    + "\npeak " + root.levelText(root.peak)
+                                    + " · rms " + root.levelText(root.rms)
+                                    + " · hold " + root.levelText(root.held)
+                                    + "\nI " + root.integratedText
+                    shown: nameHover.hovered
+                }
             }
 
             // `.trs`: the track chips. 11 x 11, radius 2, 2 px apart. A chip is
@@ -819,9 +820,10 @@ Item {
                 onTapped: meter.clipCleared()
             }
 
-            ToolTip.visible: clipHover.hovered && meter.clipped
-            ToolTip.text: meter.clearTooltip
-            ToolTip.delay: 400
+            FerrousToolTip {
+                text: meter.clearTooltip
+                shown: clipHover.hovered && meter.clipped
+            }
             HoverHandler { id: clipHover }
         }
     }
@@ -927,9 +929,10 @@ Item {
             }
             onCanceled: rail.dragFraction = -1
 
-            ToolTip.visible: volMouse.containsMouse && rail.tooltipText !== ""
-            ToolTip.text: rail.tooltipText
-            ToolTip.delay: 400
+            FerrousToolTip {
+                text: rail.tooltipText
+                shown: volMouse.containsMouse && rail.tooltipText !== ""
+            }
         }
 
         Rectangle {
@@ -1066,9 +1069,10 @@ Item {
             cursorShape: Qt.PointingHandCursor
             onClicked: key.triggered()
 
-            ToolTip.visible: keyMouse.containsMouse && key.tooltipText !== ""
-            ToolTip.text: key.tooltipText
-            ToolTip.delay: 400
+            FerrousToolTip {
+                text: key.tooltipText
+                shown: keyMouse.containsMouse && key.tooltipText !== ""
+            }
         }
 
         Keys.onReturnPressed: key.triggered()

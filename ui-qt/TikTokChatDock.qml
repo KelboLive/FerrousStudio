@@ -452,9 +452,10 @@ Rectangle {
                     Accessible.description: room.giftsOnly
                                             ? qsTr("On: comments, joins, follows and likes are hidden")
                                             : qsTr("Off: every row is shown")
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Filter the local feed to gifts; the room is untouched")
-                    ToolTip.delay: 400
+                    FerrousToolTip {
+                        text: qsTr("Filter the local feed to gifts; the room is untouched")
+                        shown: parent.hovered
+                    }
                     onClicked: room.giftsOnly = checked
                 }
             }
@@ -721,9 +722,10 @@ Rectangle {
                     selected: !room.following
                     Accessible.name: room.following ? qsTr("Pause following new rows")
                                                     : qsTr("Resume following new rows")
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Stop the list from jumping to new rows")
-                    ToolTip.delay: 400
+                    FerrousToolTip {
+                        text: qsTr("Stop the list from jumping to new rows")
+                        shown: parent.hovered
+                    }
                     onClicked: room.following = !room.following
                 }
 
@@ -750,9 +752,10 @@ Rectangle {
                     text: qsTr("%1 hidden").arg(room.mutedCount)
                     compact: true
                     Accessible.name: qsTr("Show hidden senders again")
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Show every sender again")
-                    ToolTip.delay: 400
+                    FerrousToolTip {
+                        text: qsTr("Show every sender again")
+                        shown: parent.hovered
+                    }
                     onClicked: room.unmuteAll()
                 }
             }

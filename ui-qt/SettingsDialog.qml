@@ -371,13 +371,15 @@ FerrousDialog {
             iconOnly: true
             iconName: "info"
             Accessible.name: qsTr("Settings schema")
-            ToolTip.visible: hovered
-            ToolTip.text: "ferrous.config.schema/1 · config "
-                          + (configBridge.abiVersion !== "" ? configBridge.abiVersion
-                                                           : "unavailable")
-                          + " · " + configBridge.tabCount + " tabs · "
-                          + configBridge.fieldCount + " fields"
-            ToolTip.delay: 300
+            FerrousToolTip {
+                text: "ferrous.config.schema/1 · config "
+                              + (configBridge.abiVersion !== "" ? configBridge.abiVersion
+                                                               : "unavailable")
+                              + " · " + configBridge.tabCount + " tabs · "
+                              + configBridge.fieldCount + " fields"
+                shown: parent.hovered
+                hoverDelay: 300
+            }
         }
     ]
 

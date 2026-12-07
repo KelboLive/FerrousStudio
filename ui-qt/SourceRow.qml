@@ -301,8 +301,10 @@ Item {
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMeta
             // The engine's own refusal/error text, when there is one.
-            ToolTip.visible: stateHover.hovered && row.stateDetail !== ""
-            ToolTip.text: row.stateDetail
+            FerrousToolTip {
+                text: row.stateDetail
+                shown: stateHover.hovered && row.stateDetail !== ""
+            }
             HoverHandler { id: stateHover }
         }
 
@@ -328,10 +330,11 @@ Item {
 
             HoverHandler { id: lockHover }
 
-            ToolTip.visible: lockHover.hovered
-            ToolTip.delay: 400
-            ToolTip.text: row.locked ? qsTr("Unlock %1").arg(row.label)
-                                     : qsTr("Lock %1").arg(row.label)
+            FerrousToolTip {
+                text: row.locked ? qsTr("Unlock %1").arg(row.label)
+                                         : qsTr("Lock %1").arg(row.label)
+                shown: lockHover.hovered
+            }
 
             MouseArea {
                 anchors.fill: parent

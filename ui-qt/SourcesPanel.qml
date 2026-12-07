@@ -709,9 +709,10 @@ Rectangle {
 
                     // The chain belongs to the selected source; the header names it on hover
                     // rather than spending a line on it, and the count is the right-hand fact.
-                    ToolTip.visible: filtersHover.hovered && root.selectedLabel !== ""
-                    ToolTip.delay: 400
-                    ToolTip.text: qsTr("Filters on %1").arg(root.selectedLabel)
+                    FerrousToolTip {
+                        text: qsTr("Filters on %1").arg(root.selectedLabel)
+                        shown: filtersHover.hovered && root.selectedLabel !== ""
+                    }
                     HoverHandler { id: filtersHover }
 
                     Text {

@@ -297,11 +297,13 @@ Rectangle {
                                           .arg(filtersBridge.maxChain)
                 onClicked: addMenu.open()
 
-                ToolTip.visible: hovered
-                ToolTip.text: filtersBridge.filterCount < filtersBridge.maxChain
-                              ? qsTr("Add a filter \u00b7 %1 of %2 used")
-                                .arg(filtersBridge.filterCount).arg(filtersBridge.maxChain)
-                              : qsTr("The chain is full (%1)").arg(filtersBridge.maxChain)
+                FerrousToolTip {
+                    text: filtersBridge.filterCount < filtersBridge.maxChain
+                                  ? qsTr("Add a filter \u00b7 %1 of %2 used")
+                                    .arg(filtersBridge.filterCount).arg(filtersBridge.maxChain)
+                                  : qsTr("The chain is full (%1)").arg(filtersBridge.maxChain)
+                    shown: parent.hovered
+                }
             }
 
             FerrousMenu {
@@ -326,11 +328,13 @@ Rectangle {
                                 root.addFilter(modelData.id)
                         }
 
-                        ToolTip.visible: hovered && !modelData.header
-                                         && modelData.help !== undefined
-                                         && modelData.help !== ""
-                        ToolTip.text: modelData.help !== undefined ? modelData.help : ""
-                        ToolTip.delay: 500
+                        FerrousToolTip {
+                            text: modelData.help !== undefined ? modelData.help : ""
+                            shown: parent.hovered && !modelData.header
+                                             && modelData.help !== undefined
+                                             && modelData.help !== ""
+                            hoverDelay: 500
+                        }
                     }
                 }
 
@@ -380,8 +384,10 @@ Rectangle {
                     font.pixelSize: Theme.fontMeta
                 }
 
-                ToolTip.visible: ffiHover.hovered
-                ToolTip.text: filtersBridge.detail
+                FerrousToolTip {
+                    text: filtersBridge.detail
+                    shown: ffiHover.hovered
+                }
                 HoverHandler { id: ffiHover }
             }
         }
@@ -778,8 +784,10 @@ Rectangle {
                                             }
                                         }
 
-                                        ToolTip.visible: hovered
-                                        ToolTip.text: qsTr("Reset every parameter of this filter")
+                                        FerrousToolTip {
+                                            text: qsTr("Reset every parameter of this filter")
+                                            shown: parent.hovered
+                                        }
                                     }
 
                                     FerrousButton {
@@ -795,8 +803,10 @@ Rectangle {
                                             filtersBridge.remove(index)
                                         }
 
-                                        ToolTip.visible: hovered
-                                        ToolTip.text: qsTr("Remove this filter from the chain")
+                                        FerrousToolTip {
+                                            text: qsTr("Remove this filter from the chain")
+                                            shown: parent.hovered
+                                        }
                                     }
                                 }
 
@@ -977,8 +987,10 @@ Rectangle {
                         filtersBridge.revert()
                     }
 
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Discard local edits and reload the scene item's chain")
+                    FerrousToolTip {
+                        text: qsTr("Discard local edits and reload the scene item's chain")
+                        shown: parent.hovered
+                    }
                 }
 
                 FerrousButton {
@@ -988,10 +1000,12 @@ Rectangle {
                     enabled: filtersBridge.canApply
                     onClicked: filtersBridge.apply()
 
-                    ToolTip.visible: hovered
-                    ToolTip.text: filtersBridge.valid
-                                  ? qsTr("Validate and write both chains in one update")
-                                  : qsTr("Fix the validation errors first")
+                    FerrousToolTip {
+                        text: filtersBridge.valid
+                                      ? qsTr("Validate and write both chains in one update")
+                                      : qsTr("Fix the validation errors first")
+                        shown: parent.hovered
+                    }
                 }
             }
 
@@ -1076,10 +1090,12 @@ Rectangle {
                                  : (currentIndex >= 0 && currentIndex < filtersBridge.presetCount
                                     ? filtersBridge.presets[currentIndex].label : "")
 
-                    ToolTip.visible: hovered && filtersBridge.presetCount > 0
-                    ToolTip.text: root.selectedPreset() !== ""
-                                  ? "Load '" + root.selectedPreset() + "' into the local chain"
-                                  : ""
+                    FerrousToolTip {
+                        text: root.selectedPreset() !== ""
+                                      ? "Load '" + root.selectedPreset() + "' into the local chain"
+                                      : ""
+                        shown: parent.hovered && filtersBridge.presetCount > 0
+                    }
                 }
 
                 FerrousButton {

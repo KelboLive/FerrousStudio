@@ -181,9 +181,10 @@ Popup {
                         implicitWidth: Theme.controlSm
                         Layout.alignment: Qt.AlignVCenter
                         Accessible.name: qsTr("Close %1").arg(dialog.title)
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Close (Esc)")
-                        ToolTip.delay: 400
+                        FerrousToolTip {
+                            text: qsTr("Close (Esc)")
+                            shown: parent.hovered
+                        }
                         onClicked: dialog.close()
                     }
                 }

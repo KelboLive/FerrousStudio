@@ -253,12 +253,14 @@ Rectangle {
                 visible: root.integratedValid
 
                 HoverHandler { id: headerLoudnessHover }
-                ToolTip.visible: headerLoudnessHover.hovered
-                ToolTip.text: mixerBridge.loudnessStatus
-                              + "\n" + mixerBridge.loudnessAgeText
-                              + "\nMaster integrated (I) loudness. A silent or stale "
-                              + "window reads \u2014, never a made-up number."
-                ToolTip.delay: 300
+                FerrousToolTip {
+                    text: mixerBridge.loudnessStatus
+                                  + "\n" + mixerBridge.loudnessAgeText
+                                  + "\nMaster integrated (I) loudness. A silent or stale "
+                                  + "window reads \u2014, never a made-up number."
+                    shown: headerLoudnessHover.hovered
+                    hoverDelay: 300
+                }
             }
 
             FerrousChip {
@@ -266,11 +268,13 @@ Rectangle {
                 text: "48 kHz"
 
                 HoverHandler { id: headerRateHover }
-                ToolTip.visible: headerRateHover.hovered
-                ToolTip.text: qsTr("Engine mixer rate: 48 kHz (ferrous_audio "
-                                   + "SAMPLE_RATE, fixed at build time). Capture "
-                                   + "devices are resampled to it.")
-                ToolTip.delay: 300
+                FerrousToolTip {
+                    text: qsTr("Engine mixer rate: 48 kHz (ferrous_audio "
+                                       + "SAMPLE_RATE, fixed at build time). Capture "
+                                       + "devices are resampled to it.")
+                    shown: headerRateHover.hovered
+                    hoverDelay: 300
+                }
             }
         }
     }
@@ -292,11 +296,13 @@ Rectangle {
                 onClicked: root.clearAllClips()
 
                 HoverHandler { id: headerClipsHover }
-                ToolTip.visible: headerClipsHover.hovered
-                ToolTip.text: qsTr("Clip latched on %1 channel").arg(root.clipCount)
-                              + "\nClick to clear every latch. A meter's own cap "
-                              + "clears just that channel."
-                ToolTip.delay: 300
+                FerrousToolTip {
+                    text: qsTr("Clip latched on %1 channel").arg(root.clipCount)
+                                  + "\nClick to clear every latch. A meter's own cap "
+                                  + "clears just that channel."
+                    shown: headerClipsHover.hovered
+                    hoverDelay: 300
+                }
             }
 
             FerrousChip {
@@ -308,10 +314,11 @@ Rectangle {
                 onClicked: mixerBridge.resetLoudness()
 
                 HoverHandler { id: headerResetHover }
-                ToolTip.visible: headerResetHover.hovered
-                ToolTip.text: "Reset every loudness window (integrated, short-term, "
-                              + "true peak, LRA)"
-                ToolTip.delay: 400
+                FerrousToolTip {
+                    text: "Reset every loudness window (integrated, short-term, "
+                                  + "true peak, LRA)"
+                    shown: headerResetHover.hovered
+                }
             }
         }
     }
@@ -535,15 +542,16 @@ Rectangle {
                         Accessible.ignored: true
 
                         HoverHandler { id: masterKickerHover }
-                        ToolTip.visible: masterKickerHover.hovered
-                        ToolTip.text: qsTr("%1 channels \u00b7 %2 tracks")
-                                      .arg(mixerBridge.channelCount)
-                                      .arg(mixerBridge.trackCount)
-                                      + (mixerBridge.anySolo ? "\n" + mixerBridge.soloStatus : "")
-                                      + "\nPeak " + mixerBridge.masterPeakText
-                                      + " \u00b7 RMS " + mixerBridge.masterRmsText
-                                      + "\n" + mixerBridge.statusText
-                        ToolTip.delay: 400
+                        FerrousToolTip {
+                            text: qsTr("%1 channels \u00b7 %2 tracks")
+                                          .arg(mixerBridge.channelCount)
+                                          .arg(mixerBridge.trackCount)
+                                          + (mixerBridge.anySolo ? "\n" + mixerBridge.soloStatus : "")
+                                          + "\nPeak " + mixerBridge.masterPeakText
+                                          + " \u00b7 RMS " + mixerBridge.masterRmsText
+                                          + "\n" + mixerBridge.statusText
+                            shown: masterKickerHover.hovered
+                        }
                     }
 
                     FerrousChip {
@@ -558,13 +566,14 @@ Rectangle {
                                                 : qsTr("This build has no master gain control.")
 
                         HoverHandler { id: masterGainHover }
-                        ToolTip.visible: masterGainHover.hovered
-                        ToolTip.text: mixerBridge.masterVolumeFfiAvailable
-                                      ? qsTr("Post-mix master gain %1, applied to every "
-                                             + "track and the monitor mix")
-                                        .arg(mixerBridge.masterGainText)
-                                      : qsTr("ferrous_audio_set_master_volume is missing")
-                        ToolTip.delay: 400
+                        FerrousToolTip {
+                            text: mixerBridge.masterVolumeFfiAvailable
+                                          ? qsTr("Post-mix master gain %1, applied to every "
+                                                 + "track and the monitor mix")
+                                            .arg(mixerBridge.masterGainText)
+                                          : qsTr("ferrous_audio_set_master_volume is missing")
+                            shown: masterGainHover.hovered
+                        }
                     }
                 }
 
@@ -628,11 +637,13 @@ Rectangle {
                     spacing: 5
 
                     HoverHandler { id: lufsHover }
-                    ToolTip.visible: lufsHover.hovered
-                    ToolTip.text: mixerBridge.loudnessStatus
-                                  + "\n" + mixerBridge.loudnessAgeText
-                                  + "\nA box with no current reading shows \u2014."
-                    ToolTip.delay: 300
+                    FerrousToolTip {
+                        text: mixerBridge.loudnessStatus
+                                      + "\n" + mixerBridge.loudnessAgeText
+                                      + "\nA box with no current reading shows \u2014."
+                        shown: lufsHover.hovered
+                        hoverDelay: 300
+                    }
 
                     LoudnessBox {
                         Layout.fillWidth: true
@@ -696,12 +707,14 @@ Rectangle {
                                                  mixerBridge.limiterReductionText)
 
                     HoverHandler { id: limiterHover }
-                    ToolTip.visible: limiterHover.hovered
-                    ToolTip.text: mixerBridge.limiterStatus
-                                  + "\nA brickwall peak limiter holds the program bus after the "
-                                  + "master fader and mute. The bar shows how much it is pulling "
-                                  + "down (0 to 12 dB)."
-                    ToolTip.delay: 300
+                    FerrousToolTip {
+                        text: mixerBridge.limiterStatus
+                                      + "\nA brickwall peak limiter holds the program bus after the "
+                                      + "master fader and mute. The bar shows how much it is pulling "
+                                      + "down (0 to 12 dB)."
+                        shown: limiterHover.hovered
+                        hoverDelay: 300
+                    }
 
                     Text {
                         anchors.left: parent.left
@@ -830,11 +843,12 @@ Rectangle {
                         }
 
                         HoverHandler { id: devicesChipHover }
-                        ToolTip.visible: devicesChipHover.hovered
-                        ToolTip.text: mixerBridge.selectedDevicesText
-                                      + "\nSwitch the desktop (loopback) and microphone "
-                                      + "devices; a failed switch keeps the previous one."
-                        ToolTip.delay: 400
+                        FerrousToolTip {
+                            text: mixerBridge.selectedDevicesText
+                                          + "\nSwitch the desktop (loopback) and microphone "
+                                          + "devices; a failed switch keeps the previous one."
+                            shown: devicesChipHover.hovered
+                        }
                     }
 
                     FerrousChip {
@@ -848,10 +862,12 @@ Rectangle {
                                          .arg(root.integratedChipText)
 
                         HoverHandler { id: masterLoudnessHover }
-                        ToolTip.visible: masterLoudnessHover.hovered
-                        ToolTip.text: mixerBridge.loudnessStatus
-                                      + "\n" + mixerBridge.loudnessAgeText
-                        ToolTip.delay: 300
+                        FerrousToolTip {
+                            text: mixerBridge.loudnessStatus
+                                          + "\n" + mixerBridge.loudnessAgeText
+                            shown: masterLoudnessHover.hovered
+                            hoverDelay: 300
+                        }
                     }
                 }
             }
@@ -943,9 +959,10 @@ Rectangle {
             cursorShape: Qt.PointingHandCursor
             onClicked: masterKey.triggered()
 
-            ToolTip.visible: masterKeyMouse.containsMouse && masterKey.tooltipText !== ""
-            ToolTip.text: masterKey.tooltipText
-            ToolTip.delay: 400
+            FerrousToolTip {
+                text: masterKey.tooltipText
+                shown: masterKeyMouse.containsMouse && masterKey.tooltipText !== ""
+            }
         }
 
         Keys.onReturnPressed: masterKey.triggered()

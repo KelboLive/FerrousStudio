@@ -745,10 +745,12 @@ Rectangle {
                                 Accessible.name: modelData.label + " canvas, safe area "
                                                  + modelData.safeTop + " top, "
                                                  + modelData.safeBottom + " bottom"
-                                ToolTip.visible: hovered && !verifyMode
-                                ToolTip.text: modelData.note + " · safe "
-                                              + modelData.safeTop + " / " + modelData.safeBottom
-                                              + " px (advisory)"
+                                FerrousToolTip {
+                                    text: modelData.note + " · safe "
+                                                  + modelData.safeTop + " / " + modelData.safeBottom
+                                                  + " px (advisory)"
+                                    shown: parent.hovered && !verifyMode
+                                }
                             }
                         }
                     }
@@ -772,8 +774,10 @@ Rectangle {
                                 root.syncModeBox()
                             }
 
-                            ToolTip.visible: hovered && !verifyMode
-                            ToolTip.text: "Mapping used for sources without a placement yet"
+                            FerrousToolTip {
+                                text: "Mapping used for sources without a placement yet"
+                                shown: parent.hovered && !verifyMode
+                            }
                         }
                     }
 
@@ -788,8 +792,10 @@ Rectangle {
                             checked: verticalBridge.safeAreaVisible
                             onClicked: verticalBridge.setSafeAreaVisible(checked)
 
-                            ToolTip.visible: hovered && !verifyMode
-                            ToolTip.text: verticalBridge.safeAreaNote
+                            FerrousToolTip {
+                                text: verticalBridge.safeAreaNote
+                                shown: parent.hovered && !verifyMode
+                            }
                         }
 
                         Item { Layout.fillWidth: true }
@@ -849,8 +855,10 @@ Rectangle {
                             enabled: verticalBridge.available && verticalBridge.placementCount > 0
                             onClicked: verticalBridge.resetToMode()
 
-                            ToolTip.visible: hovered && !verifyMode
-                            ToolTip.text: "ferrous_vertical_defaults_json for the current mode"
+                            FerrousToolTip {
+                                text: "ferrous_vertical_defaults_json for the current mode"
+                                shown: parent.hovered && !verifyMode
+                            }
                         }
                     }
 
@@ -933,9 +941,11 @@ Rectangle {
 
                                                 HoverHandler { cursorShape: Qt.PointingHandCursor }
 
-                                                ToolTip.visible: hoverHandler.hovered
-                                                                 && !verifyMode
-                                                ToolTip.text: "Select this placement in the canvas"
+                                                FerrousToolTip {
+                                                    text: "Select this placement in the canvas"
+                                                    shown: hoverHandler.hovered
+                                                                     && !verifyMode
+                                                }
 
                                                 HoverHandler { id: hoverHandler }
                                             }
@@ -963,8 +973,10 @@ Rectangle {
                                                 onClicked: verticalBridge.resetPlacement(
                                                                modelData.itemId)
 
-                                                ToolTip.visible: hovered && !verifyMode
-                                                ToolTip.text: "Reset this source to the mode's default"
+                                                FerrousToolTip {
+                                                    text: "Reset this source to the mode's default"
+                                                    shown: parent.hovered && !verifyMode
+                                                }
                                             }
                                         }
 
@@ -1264,8 +1276,10 @@ Rectangle {
                 enabled: verticalBridge.dirty
                 onClicked: verticalBridge.reload()
 
-                ToolTip.visible: hovered && !verifyMode
-                ToolTip.text: "Discard local edits and plan again from the scene"
+                FerrousToolTip {
+                    text: "Discard local edits and plan again from the scene"
+                    shown: parent.hovered && !verifyMode
+                }
             }
 
             FerrousButton {
@@ -1275,8 +1289,10 @@ Rectangle {
                 enabled: verticalBridge.canApply
                 onClicked: verticalBridge.apply()
 
-                ToolTip.visible: hovered && !verifyMode
-                ToolTip.text: "Write the placements into the scene (one collection update)"
+                FerrousToolTip {
+                    text: "Write the placements into the scene (one collection update)"
+                    shown: parent.hovered && !verifyMode
+                }
             }
         }
     }

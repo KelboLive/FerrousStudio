@@ -77,7 +77,9 @@ Rectangle {
         onClicked: key.triggered()
     }
 
-    ToolTip.visible: keyMouse.containsMouse && key.tooltip !== ""
-    ToolTip.text: key.tooltip
-    ToolTip.delay: 500
+    FerrousToolTip {
+        text: key.tooltip
+        shown: keyMouse.containsMouse && key.tooltip !== ""
+        hoverDelay: 500
+    }
 }

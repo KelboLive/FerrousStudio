@@ -120,8 +120,10 @@ Rectangle {
                          && !vst3Bridge.scanning
                 onActivated: function (index) { vst3Bridge.selectIndex(index) }
 
-                ToolTip.visible: hovered && vst3Bridge.selectedLabel !== ""
-                ToolTip.text: vst3Bridge.selectedLabel
+                FerrousToolTip {
+                    text: vst3Bridge.selectedLabel
+                    shown: parent.hovered && vst3Bridge.selectedLabel !== ""
+                }
             }
 
             FerrousButton {
@@ -153,8 +155,10 @@ Rectangle {
                 font.pixelSize: Theme.fontMicro
                 elide: Text.ElideRight
 
-                ToolTip.visible: scanHover.hovered
-                ToolTip.text: vst3Bridge.searchPathText
+                FerrousToolTip {
+                    text: vst3Bridge.searchPathText
+                    shown: scanHover.hovered
+                }
                 HoverHandler { id: scanHover }
             }
         }
@@ -254,10 +258,12 @@ Rectangle {
                 displayText: vst3Bridge.hasPrograms ? currentText : "no factory programs"
                 onActivated: function (index) { vst3Bridge.setProgram(index) }
 
-                ToolTip.visible: hovered
-                ToolTip.text: vst3Bridge.hasPrograms
-                               ? vst3Bridge.programListName
-                               : "the plugin exposes no factory programs"
+                FerrousToolTip {
+                    text: vst3Bridge.hasPrograms
+                                   ? vst3Bridge.programListName
+                                   : "the plugin exposes no factory programs"
+                    shown: parent.hovered
+                }
             }
 
             FerrousButton {
@@ -422,11 +428,13 @@ Rectangle {
                                     enabled: !paramRow.readOnly
                                     onMoved: vst3Bridge.setParam(paramRow.paramId, value)
 
-                                    ToolTip.visible: hovered
-                                    ToolTip.text: paramRow.readOnly
-                                                  ? "read-only parameter"
-                                                  : (paramRow.paramName + " · "
-                                                     + root.formatValue(paramRow))
+                                    FerrousToolTip {
+                                        text: paramRow.readOnly
+                                                      ? "read-only parameter"
+                                                      : (paramRow.paramName + " · "
+                                                         + root.formatValue(paramRow))
+                                        shown: parent.hovered
+                                    }
                                 }
                             }
                         }
@@ -520,8 +528,10 @@ Rectangle {
                 font.pixelSize: Theme.fontMicro
                 elide: Text.ElideMiddle
 
-                ToolTip.visible: stateHover.hovered
-                ToolTip.text: vst3Bridge.statePath
+                FerrousToolTip {
+                    text: vst3Bridge.statePath
+                    shown: stateHover.hovered
+                }
                 HoverHandler { id: stateHover }
             }
         }

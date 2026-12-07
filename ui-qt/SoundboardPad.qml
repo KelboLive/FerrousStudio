@@ -418,7 +418,9 @@ Rectangle {
             accessReleaseTimer.restart();
     }
 
-    ToolTip.visible: hover.hovered && !pointer.pressed
-    ToolTip.delay: 500
-    ToolTip.text: root.label + "\n" + (root.soundName !== "" ? root.soundName : "No sound set") + "\nHold: " + root.holdMode + (root.holdMode !== "momentary" ? " · retrigger: " + root.retrigger : "") + "\nSlot " + root.soundSlot + (root.hotkey !== "" ? " · " + root.hotkey : "")
+    FerrousToolTip {
+        text: root.label + "\n" + (root.soundName !== "" ? root.soundName : "No sound set") + "\nHold: " + root.holdMode + (root.holdMode !== "momentary" ? " · retrigger: " + root.retrigger : "") + "\nSlot " + root.soundSlot + (root.hotkey !== "" ? " · " + root.hotkey : "")
+        shown: hover.hovered && !pointer.pressed
+        hoverDelay: 500
+    }
 }

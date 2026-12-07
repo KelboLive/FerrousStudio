@@ -223,6 +223,7 @@ set(FERROUS_QML_FILES
     ToastHost.qml
     FerrousTitleBar.qml
     FerrousTabBar.qml
+    FerrousToolTip.qml
     ParamRow.qml
 )
 

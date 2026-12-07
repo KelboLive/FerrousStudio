@@ -354,8 +354,10 @@ Popup {
                 Accessible.name: qsTr("Refresh the %1 list").arg(root.subject.toLowerCase())
                 onClicked: root.rescan()
 
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Asks the engine to enumerate again (on a worker thread)")
+                FerrousToolTip {
+                    text: qsTr("Asks the engine to enumerate again (on a worker thread)")
+                    shown: parent.hovered
+                }
             }
 
             FerrousButton {
@@ -497,8 +499,10 @@ Popup {
                 Accessible.name: qsTr("Clear the search")
                 onClicked: root.clearQuery()
 
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Clear the filter")
+                FerrousToolTip {
+                    text: qsTr("Clear the filter")
+                    shown: parent.hovered
+                }
             }
         }
 

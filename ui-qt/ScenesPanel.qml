@@ -622,10 +622,11 @@ Rectangle {
 
                             HoverHandler { id: valueHover }
 
-                            ToolTip.visible: valueHover.hovered
-                                            && root.transitionTooltip !== ""
-                            ToolTip.text: root.transitionTooltip
-                            ToolTip.delay: 400
+                            FerrousToolTip {
+                                text: root.transitionTooltip
+                                shown: valueHover.hovered
+                                                && root.transitionTooltip !== ""
+                            }
                         }
                     }
 
@@ -657,9 +658,10 @@ Rectangle {
                             enabled: false
                             Accessible.name: qsTr("Transition to the selected scene")
                             Accessible.description: qsTr("Needs Studio Mode: the engine has no switch-with-transition call yet")
-                            ToolTip.visible: hovered
-                            ToolTip.text: qsTr("Needs Studio Mode: the engine has no switch-with-transition call yet")
-                            ToolTip.delay: 400
+                            FerrousToolTip {
+                                text: qsTr("Needs Studio Mode: the engine has no switch-with-transition call yet")
+                                shown: parent.hovered
+                            }
                         }
                     }
                 }

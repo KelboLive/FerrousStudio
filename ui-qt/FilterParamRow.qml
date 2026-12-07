@@ -304,10 +304,11 @@ Item {
                         }
                     }
 
-                    ToolTip.visible: resetHover.hovered
-                    ToolTip.text: qsTr("Reset to the schema default (")
-                                  + JSON.stringify(root.defaultNow()) + ")"
-                    ToolTip.delay: 400
+                    FerrousToolTip {
+                        text: qsTr("Reset to the schema default (")
+                                      + JSON.stringify(root.defaultNow()) + ")"
+                        shown: resetHover.hovered
+                    }
                 }
             }
 
@@ -617,10 +618,12 @@ Item {
         }
     }
 
-    ToolTip.visible: helpHover.hovered && root.param.help !== undefined
-                     && root.param.help !== ""
-    ToolTip.text: root.param.help !== undefined ? root.param.help : ""
-    ToolTip.delay: 600
+    FerrousToolTip {
+        text: root.param.help !== undefined ? root.param.help : ""
+        shown: helpHover.hovered && root.param.help !== undefined
+                         && root.param.help !== ""
+        hoverDelay: 600
+    }
 
     // Settles a keyboard/wheel change on the rail into one staged write.
     Timer {

@@ -1049,9 +1049,10 @@ Rectangle {
 
                 HoverHandler { id: footnoteHover }
 
-                ToolTip.visible: footnoteHover.hovered
-                ToolTip.text: text
-                ToolTip.delay: 400
+                FerrousToolTip {
+                    text: parent.text
+                    shown: footnoteHover.hovered
+                }
             }
         }
     }

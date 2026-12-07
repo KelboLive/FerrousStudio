@@ -1673,14 +1673,15 @@ ApplicationWindow {
                         elide: Text.ElideRight
 
                         HoverHandler { id: mediaBannerHover }
-                        ToolTip.visible: mediaBannerHover.hovered
-                                         && controlsBridge.mediaProblem !== ""
-                        ToolTip.text: controlsBridge.mediaProblem
-                                      + (controlsBridge.mediaDetail !== ""
-                                         && controlsBridge.mediaDetail
-                                            !== controlsBridge.mediaProblem
-                                         ? "\n" + controlsBridge.mediaDetail : "")
-                        ToolTip.delay: 400
+                        FerrousToolTip {
+                            text: controlsBridge.mediaProblem
+                                          + (controlsBridge.mediaDetail !== ""
+                                             && controlsBridge.mediaDetail
+                                                !== controlsBridge.mediaProblem
+                                             ? "\n" + controlsBridge.mediaDetail : "")
+                            shown: mediaBannerHover.hovered
+                                             && controlsBridge.mediaProblem !== ""
+                        }
                     }
 
                     FerrousButton {
@@ -1748,10 +1749,11 @@ ApplicationWindow {
                         elide: Text.ElideRight
 
                         HoverHandler { id: gpuBannerHover }
-                        ToolTip.visible: gpuBannerHover.hovered
-                                         && sharedPreview.gpuBannerDetail !== ""
-                        ToolTip.text: sharedPreview.gpuBannerDetail
-                        ToolTip.delay: 400
+                        FerrousToolTip {
+                            text: sharedPreview.gpuBannerDetail
+                            shown: gpuBannerHover.hovered
+                                             && sharedPreview.gpuBannerDetail !== ""
+                        }
                     }
 
                     Text {

@@ -364,12 +364,13 @@ Rectangle {
                                                     .arg(modelData.label)
                         onClicked: root.applyPreset(modelData.columns, modelData.rows)
 
-                        ToolTip.visible: hovered && !verifyMode
-                        ToolTip.text: modelData.supported === true
-                                      ? qsTr("Set a %1 grid").arg(modelData.label)
-                                      : qsTr("1+5 needs the irregular-grid planner; "
-                                             + "ferrous-multiview plans uniform grids only")
-                        ToolTip.delay: 400
+                        FerrousToolTip {
+                            text: modelData.supported === true
+                                          ? qsTr("Set a %1 grid").arg(modelData.label)
+                                          : qsTr("1+5 needs the irregular-grid planner; "
+                                                 + "ferrous-multiview plans uniform grids only")
+                            shown: parent.hovered && !verifyMode
+                        }
                     }
                 }
 
@@ -858,8 +859,10 @@ Rectangle {
                                                 : qsTr("Unavailable while labels are off.")
                         onActivated: multiviewBridge.setLabelPosition(currentText)
 
-                        ToolTip.visible: hovered && !verifyMode
-                        ToolTip.text: qsTr("Label corner inside each tile (or its safe rect)")
+                        FerrousToolTip {
+                            text: qsTr("Label corner inside each tile (or its safe rect)")
+                            shown: parent.hovered && !verifyMode
+                        }
                     }
 
                     FerrousButton {
@@ -870,9 +873,11 @@ Rectangle {
                         checked: multiviewBridge.safeArea
                         onClicked: multiviewBridge.setSafeArea(checked)
 
-                        ToolTip.visible: hovered && !verifyMode
-                        ToolTip.text: qsTr("Draw the geometry's 5 % safe area and per-tile "
-                                           + "safe rects")
+                        FerrousToolTip {
+                            text: qsTr("Draw the geometry's 5 % safe area and per-tile "
+                                               + "safe rects")
+                            shown: parent.hovered && !verifyMode
+                        }
                     }
 
                     Rule {}
@@ -905,8 +910,10 @@ Rectangle {
                                                       : qsTr("Appends a tile and re-validates the config.")
                             onClicked: root.addTile()
 
-                            ToolTip.visible: hovered && !verifyMode
-                            ToolTip.text: qsTr("Append a tile and re-validate the config")
+                            FerrousToolTip {
+                                text: qsTr("Append a tile and re-validate the config")
+                                shown: parent.hovered && !verifyMode
+                            }
                         }
 
                         FerrousButton {
@@ -1002,10 +1009,12 @@ Rectangle {
                                                                          editText)
                                     }
 
-                                    ToolTip.visible: hovered && !verifyMode
-                                    ToolTip.text: qsTr("Scene shown in this tile (type a "
-                                                       + "name or pick one from the "
-                                                       + "collection)")
+                                    FerrousToolTip {
+                                        text: qsTr("Scene shown in this tile (type a "
+                                                           + "name or pick one from the "
+                                                           + "collection)")
+                                        shown: parent.hovered && !verifyMode
+                                    }
                                 }
 
                                 FerrousCombo {
@@ -1325,9 +1334,11 @@ Rectangle {
                                                                                    editText)
                                         }
 
-                                        ToolTip.visible: hovered && !verifyMode
-                                        ToolTip.text: qsTr("Display name, or empty for the "
-                                                           + "default display")
+                                        FerrousToolTip {
+                                            text: qsTr("Display name, or empty for the "
+                                                               + "default display")
+                                            shown: parent.hovered && !verifyMode
+                                        }
                                     }
 
                                     FerrousButton {
@@ -1347,12 +1358,14 @@ Rectangle {
                                         onClicked: multiviewBridge.setProjectorFullscreen(
                                                        modelData.index, !modelData.fullscreen)
 
-                                        ToolTip.visible: hovered && !verifyMode
-                                        ToolTip.text: modelData.fullscreen
-                                                      ? qsTr("Use the whole display and ignore "
-                                                             + "the window rect")
-                                                      : qsTr("Place the projector at the window "
-                                                             + "rect")
+                                        FerrousToolTip {
+                                            text: modelData.fullscreen
+                                                          ? qsTr("Use the whole display and ignore "
+                                                                 + "the window rect")
+                                                          : qsTr("Place the projector at the window "
+                                                                 + "rect")
+                                            shown: parent.hovered && !verifyMode
+                                        }
                                     }
                                 }
 
@@ -1482,17 +1495,19 @@ Rectangle {
                                                 root.openProjector(modelData)
                                         }
 
-                                        ToolTip.visible: hovered && !verifyMode
-                                        ToolTip.text: {
-                                            if (root.projectorOpen(modelData.index))
-                                                return qsTr("Close this projector window")
-                                            const refusal =
-                                                root.projectorRefusal(modelData.target)
-                                            if (refusal !== "")
-                                                return refusal
-                                            return qsTr("Open a window on the program ring")
+                                        FerrousToolTip {
+                                            text: {
+                                                if (root.projectorOpen(modelData.index))
+                                                    return qsTr("Close this projector window")
+                                                const refusal =
+                                                    root.projectorRefusal(modelData.target)
+                                                if (refusal !== "")
+                                                    return refusal
+                                                return qsTr("Open a window on the program ring")
+                                            }
+                                            shown: parent.hovered && !verifyMode
+                                            hoverDelay: 300
                                         }
-                                        ToolTip.delay: 300
                                     }
                                 }
 
@@ -1583,8 +1598,10 @@ Rectangle {
                                                     : qsTr("Unavailable: the multiview service is not connected.")
                             onClicked: multiviewBridge.reloadDefaults()
 
-                            ToolTip.visible: hovered && !verifyMode
-                            ToolTip.text: qsTr("Reload ferrous_multiview_config_json()")
+                            FerrousToolTip {
+                                text: qsTr("Reload ferrous_multiview_config_json()")
+                                shown: parent.hovered && !verifyMode
+                            }
                         }
 
                         Item { Layout.fillWidth: true }

@@ -223,9 +223,10 @@ Rectangle {
                 iconName: "play"
                 onClicked: root.previewRequested(root.padId)
                 Accessible.name: qsTr("Test this sound")
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Play the sound without saving")
-                ToolTip.delay: 400
+                FerrousToolTip {
+                    text: qsTr("Play the sound without saving")
+                    shown: parent.hovered
+                }
             }
 
             FerrousButton {
@@ -233,9 +234,10 @@ Rectangle {
                 iconName: "close"
                 onClicked: root.closed()
                 Accessible.name: qsTr("Close the pad editor")
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Close the editor")
-                ToolTip.delay: 400
+                FerrousToolTip {
+                    text: qsTr("Close the editor")
+                    shown: parent.hovered
+                }
             }
         }
 
@@ -281,9 +283,11 @@ Rectangle {
                 }
             }
 
-            ToolTip.visible: clipHover.hovered
-            ToolTip.delay: 500
-            ToolTip.text: qsTr("Placeholder shape: the pad stores a sound name, not samples or a duration.")
+            FerrousToolTip {
+                text: qsTr("Placeholder shape: the pad stores a sound name, not samples or a duration.")
+                shown: clipHover.hovered
+                hoverDelay: 500
+            }
 
             HoverHandler {
                 id: clipHover
@@ -348,9 +352,10 @@ Rectangle {
                         text: qsTr("Browse…")
                         compact: true
                         onClicked: root.browseRequested(root.padId)
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Choose the sound file")
-                        ToolTip.delay: 400
+                        FerrousToolTip {
+                            text: qsTr("Choose the sound file")
+                            shown: parent.hovered
+                        }
                     }
                 }
             }
@@ -381,9 +386,10 @@ Rectangle {
                         enabled: hotkeyField.text !== ""
                         onClicked: hotkeyField.text = ""
                         Accessible.name: qsTr("Clear the hotkey")
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Clear this pad's hotkey")
-                        ToolTip.delay: 400
+                        FerrousToolTip {
+                            text: qsTr("Clear this pad's hotkey")
+                            shown: parent.hovered
+                        }
                     }
                 }
             }
@@ -553,9 +559,10 @@ Rectangle {
                         colorField.text = "";
                         root.padColor = "";
                     }
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Use the theme's pad colour")
-                    ToolTip.delay: 400
+                    FerrousToolTip {
+                        text: qsTr("Use the theme's pad colour")
+                        shown: parent.hovered
+                    }
                 }
 
                 Item {
@@ -582,10 +589,11 @@ Rectangle {
                         root.confirmRemove = true;
                     }
                 }
-                ToolTip.visible: hovered
-                ToolTip.text: root.confirmRemove ? qsTr("Click again to remove the pad")
-                                                    : qsTr("Remove this pad from the board")
-                ToolTip.delay: 400
+                FerrousToolTip {
+                    text: root.confirmRemove ? qsTr("Click again to remove the pad")
+                                                        : qsTr("Remove this pad from the board")
+                    shown: parent.hovered
+                }
             }
 
             Item {
