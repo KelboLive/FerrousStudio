@@ -102,7 +102,7 @@
   #error Payload is missing Qt6QuickControls2.dll - Qt6QuickControls2.dll. Run tools/package-qt.ps1 first.
 #endif
 #if !FileExists(PayloadCheckDir + '\Qt6QuickEffects.dll')
-  #error Payload is missing Qt6QuickEffects.dll - Qt6QuickEffects.dll (PreviewPanel.qml MultiEffect). Run tools/package-qt.ps1 first.
+  #error Payload is missing Qt6QuickEffects.dll - Qt6QuickEffects.dll (PreviewPanel.qml keeps the QtQuick.Effects import only; the C3 corners use a Shape). Run tools/package-qt.ps1 first.
 #endif
 #if !FileExists(PayloadCheckDir + '\Qt6QuickDialogs2.dll')
   #error Payload is missing Qt6QuickDialogs2.dll - Qt6QuickDialogs2.dll (Settings path browse). Run tools/package-qt.ps1 first.

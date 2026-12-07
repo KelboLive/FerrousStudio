@@ -35,8 +35,8 @@ is kept beside the release. Never copy a number from another build's log into th
 | Branch / HEAD | `ui/modern-shell` / `80d439b` (`2026-12-07 15:00:06 -0500`, *docs: record the cleaned workspace in the dogfood manifest*) |
 | Working tree | **dirty** — see `git status --porcelain`. At the time of writing: `installer/payload.files.iss` (a generated guard comment) and a code lane still landing under `crates/ferrous-render` / `crates/ferrous-output`, plus this document's own edits until committed. |
 | Last full `--verify` | `ui-qt\build\verify\verify-batch4.err.log` — `[verify] summary: kind=end \| smoke=false \| range=0..0 \| ticks=511 \| failures=0 \| seconds=643.2 \| RESULT=PASS`, 223 assertions, composition 176/226/186/182, a11y 140 stops / 0 unnamed. Run against the tree that became `c30bf9b` + `e104c9d` with the **build-tree** exe, not the packaged payload. |
-| Last packaged payload | Dogfood pin `f7effb6`: `target\qt-package\FerrousStudio-Qt\` (383.6 MB) + `FerrousStudio-Qt-1.1.6-win64.zip` (165.5 MB, SHA-256 `B9B8A1EF…CFE7`), audit log `ui-qt\build\verify\package-dogfood.log`; exe SHA-256 `FD0B9E12…FAFB82A` (`docs/DOGFOOD-BUILD.md`). |
-| Setup in the tree | **None.** The installer was not rebuilt (Inno Setup is not installed on this machine) and the stale `FerrousStudio-Qt-1.1.6-Setup.exe` was deleted in the 2026-12-07 cleanup so it cannot be mistaken for this build. The last compile on record is 2026-12-03 (`docs/QT-INSTALLER.md`), from a payload that predates the bundled FFmpeg. |
+| Last packaged payload | Dogfood pin `qt-dogfood-2026-12-08` (`80d439b`): `target\qt-package\FerrousStudio-Qt\` (390.3 MB) + `FerrousStudio-Qt-1.1.6-win64.zip` (168.6 MB, SHA-256 `4162740D…7983D1`), exe SHA-256 `2B0D0049…0A8ABF`, audit log `ui-qt\build\verify\package-batch2b.log`; `docs/DOGFOOD-BUILD.md` and `D:\FerrousStudio-Pins\2026-12-08-dogfood\`. The 2026-12-07 pin (`f7effb6`, 165.5 MB, `B9B8A1EF…CFE7`) is kept beside it. |
+| Setup in the tree | **`target\qt-package\FerrousStudio-Qt-1.1.6-Setup.exe`**, 124,273,163 bytes, SHA-256 `45A23CB3…2739B`, ISCC 6.7.4 `Successful compile` (43.3 s) against the 390.27 MB / 1,445-file payload; silent install / launch / uninstall exercised on this machine (elevated, so the vcam registered). Clean-VM and non-elevated runs are owed (`docs/QT-INSTALLER.md`). |
 | Last packaged 30-min soak | 2026-12-04 artifact only (`docs/VALIDATION.md`, exe SHA-256 `FB7C6C95…`). The 2026-12-07 packaged attempt's wrapper exited early and the app kept recording for 25.7 min (`docs/wip/ui-parity/HANDOFF.md`). Not a 30-minute gate. |
 
 ---
@@ -471,19 +471,20 @@ ISCC /DAppVersion=<version> installer/FerrousQt.iss
 - **Version rule:** `Cargo.toml` first, then the same `X.Y.Z` to `/DAppVersion`; the zip name and the
   Setup name must carry the same version. Omitting the define silently uses the hard-coded `1.1.6` in
   `installer/FerrousQt.iss`.
-- **Status: PARTIAL** — the last compile on record is documented in `docs/QT-INSTALLER.md`: Inno Setup
-  6.7.4 on 2026-12-03, `Successful compile (18.718 sec)`, 61,208,761 bytes, SHA-256
-  `3424AED44C74575417F6F1A65E70938C0B13F0DB9F1A0B7284D50FE836A7E0DF` — from a payload that predates
-  the bundled FFmpeg (decision 2026-12-04) and the whole 2026-12-07 batch, and it was never run. The
-  later 2026-12-05 `121,391,790`-byte Setup was deleted in the 2026-12-07 workspace cleanup
-  (`docs/DOGFOOD-BUILD.md`), so `target\qt-package` currently holds no Setup at all. Rebuild after
-  Phase 3.
-- **Tooling blocker on this machine (2026-12-07):** no Inno Setup is installed — `iscc` is not on
-  `PATH` and `C:\Program Files (x86)\Inno Setup 6\ISCC.exe` does not exist. Phase 4.1 is blocked until
-  Inno Setup 6.6+ is installed (the custom uninstall form needs the 4-argument `CreateCustomForm`) or
-  the compile is done on the release machine.
-- The installer was **never run** on this machine (`QT-INSTALLER.md`); the clean-machine checks below
-  are the evidence.
+- **Status: PASS (compile) — 2026-12-07, ISCC 6.7.4** (`C:\Program Files (x86)\Inno Setup 6\ISCC.exe`,
+  already present via winget; the earlier "not installed" note was wrong). `Successful compile`, 43.3 s,
+  no warnings, `target\qt-package\FerrousStudio-Qt-1.1.6-Setup.exe` 124,273,163 bytes, SHA-256
+  `45A23CB39498F28F1D86DE2C8A8729B41AD0E3439CBA6198F5D0658A7392739B`, against the 2026-12-08 payload
+  (390.27 MB, 1,445 files, exe `2B0D0049…`). The generated guard `installer/payload.files.iss` was
+  regenerated (stale `Qt6QuickEffects` note) and `tools/check-payload-parity.ps1` passes: 52 files,
+  15 FFI DLLs, 13 licences. Silently installed to a temp dir (1,446 files / 377.0 MB, shortcuts and
+  the HKCU uninstall entry correct, no `vc_redist` because the runtime is present), launched from the
+  install dir with a throwaway profile (496 frames, exit 0 through `--quit-after`), uninstalled
+  silently with the directory, uninstall key, Start-menu group, desktop icon and the vcam CLSID all
+  removed. The console was elevated, so the vcam registered rather than skipping — the non-elevated
+  path, `/ALLUSERS`, and the clean VM are the remaining evidence (`docs/QT-INSTALLER.md`).
+- The clean-machine checks below (4.2-4.4) are still the release evidence; this row only proves the
+  compile and the install/uninstall mechanics on the build machine.
 
 ## 4.2 Clean VM / Windows Sandbox install (per user by default)
 
