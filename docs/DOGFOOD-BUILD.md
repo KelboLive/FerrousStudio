@@ -1,0 +1,56 @@
+# Dogfood build — 2026-12-07
+
+Pinned for dogfooding and hardware testing. **Local pin only** — the tag has not been pushed,
+signed, uploaded or published; `release/` and `dist/` are untouched. Publishing remains the owner's
+call (`BETA-RELEASE.md` §8).
+
+| Field | Value |
+|---|---|
+| Git tag | `qt-dogfood-2026-12-07` (annotated, local) |
+| Commit | `f7effb6` (the packaged tree; `9b7133a` is the docs-only commit after it) |
+| Branch | `ui/modern-shell` |
+| Built | 2026-12-07 12:47 (local) |
+| Shell | `ferrous_qt.exe`, 14,922,752 bytes |
+| Staged folder | `target\qt-package\FerrousStudio-Qt` (383.6 MB) |
+| Zip | `target\qt-package\FerrousStudio-Qt-1.1.6-win64.zip` (165.5 MB) |
+| Zip SHA-256 | `B9B8A1EF9605CC73E731BBE1127B07CE36132E4DF9C1D35617DBFC8D0FC0CFE7` |
+| Exe SHA-256 | `FD0B9E1271EC35EF9F0C65AACB8A2351F64ABFFB595869475BF21FDDAFAFB82A` |
+| Checksum file | `target\qt-package\FerrousStudio-Qt-1.1.6-win64.zip.sha256` |
+
+The zip is unsigned (owner decision); SmartScreen may warn on first run. Package check:
+`ui-qt\build\verify\package-dogfood.log` (payload audit passed, staged launch from a clean profile
+stayed alive). The installer was **not** rebuilt — Inno Setup is not installed, and the old
+`FerrousStudio-Qt-1.1.6-Setup.exe` in `target\qt-package` predates this build.
+
+## What is in it
+
+C3 preview corners (no offscreen mask), the plain-language loudness verdict + target + peaks warning,
+the status-bar stream-health row, plus the earlier batches: Studio Mode, GPU transitions, program and
+source projectors, canvas editing on both orientations, soundboard playback, OBS import UI, update
+check, tooltips, a11y/DPI. Gate on the pinned tree: full `--verify` **507 ticks / 0 failures /
+637.2 s**, 198 assertions, composition 176/226/186/182, a11y 140 stops / 0 unnamed
+(`verify-ux.err.log`); `pipeline-budget` PASS; 2-minute Link soak PASS; live RTMP ingest proven on
+loopback (`docs/wip/perf/STREAM-PROBE.md`).
+
+## Known limits at this pin
+
+No real-service stream key yet; live multiview grid absent (GPU decision); per-scene/multiview
+projectors refused; filters A/B absent; TikTok via Streamlabs OAuth only; signed update channel
+absent; soundboard audible/ducking unverified; hardware tested on one NVIDIA machine (the 3900X /
+RTX 2070 SUPER receiver+encoder pair is UNTESTED); preview present-count optimisation (C1/C2) is
+parked with measurements; second-machine Link numbers are a lower bound (loopback).
+
+Tester guide: [`DOGFOODING.md`](DOGFOODING.md).
+
+## Reproduce / verify
+
+```powershell
+git switch --detach qt-dogfood-2026-12-07
+git status --porcelain            # must be empty
+pwsh -File tools/package-qt.ps1   # rebuilds the payload + zip
+Get-FileHash target\qt-package\FerrousStudio-Qt-1.1.6-win64.zip -Algorithm SHA256
+```
+
+The rebuilt zip hash will match only with the same toolchain outputs (Qt deploy, FFmpeg pin, DLL
+build); the commit and the payload audit are the reproducible parts. Push the tag only when a
+release is approved: `git push origin qt-dogfood-2026-12-07`.
