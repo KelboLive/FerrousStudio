@@ -131,124 +131,102 @@ Rectangle {
         value: Theme.radiusSm
     }
 
+    // The mockup's single 30 px `.dockh` (ui-studio-v4.html:209-212): kicker
+    // PREVIEW, the Studio|Program|Vertical frame switch beside it, the
+    // Horizontal|Vertical canvas switch and the resolution chip on the right
+    // (the canvas switch is the build's one addition — it chooses which ring
+    // this pane consumes — and it is sanctioned, docs/wip/ui-parity/HANDOFF).
+    // Registered with the KDDW title bar through DockActions; the old body
+    // header row and its divider are gone with this fold.
+    Component {
+        id: frameActions
+
+        FerrousSegmented {
+            id: frameSwitch
+            // 24 px segments + the 2 px well = 26 px inside the 30 px header.
+            segmentHeight: Theme.controlSm
+            currentIndex: view.mode
+            model: [
+                {
+                    label: qsTr("Studio"), width: 60,
+                    accessibleName: qsTr("Studio frame: program and the vertical target")
+                },
+                {
+                    label: qsTr("Program"), width: 66,
+                    accessibleName: qsTr("Program frame only")
+                },
+                {
+                    label: qsTr("Vertical"), width: 64,
+                    accessibleName: qsTr("Vertical guide over the program")
+                }
+            ]
+            onActivated: function (index) { view.mode = index }
+
+            HoverHandler { id: frameHover }
+            ToolTip.visible: frameHover.hovered && !verifyMode
+            ToolTip.text: qsTr("Frame only: the program picture is the same in all three")
+        }
+    }
+
+    Component {
+        id: previewActions
+
+        Row {
+            spacing: Theme.space1
+
+            FerrousSegmented {
+                id: canvasSwitch
+                segmentHeight: Theme.controlSm
+                model: [
+                    {
+                        label: qsTr("Horizontal"), width: 78,
+                        accessibleName: qsTr("Horizontal canvas")
+                    },
+                    {
+                        label: qsTr("Vertical"), width: 68,
+                        accessibleName: qsTr("Vertical canvas")
+                    }
+                ]
+                currentIndex: root.verticalCanvas ? 1 : 0
+                onActivated: function (index) { root.setCanvasMode(index === 1) }
+
+                HoverHandler { id: canvasHover }
+                ToolTip.visible: canvasHover.hovered && !verifyMode
+                ToolTip.text: qsTr("Which canvas the engine publishes here: 16:9 program or the 9:16 vertical canvas")
+            }
+
+            // The mockup's header fact (".chip", ui-studio-v4.html:211): 10 px mono,
+            // 1 px --line pill. Vertical mode names the aspect in the same chip.
+            FerrousChip {
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.verticalCanvas ? "1080p \u00b7 9:16" : "1080p"
+            }
+        }
+    }
+
+    Component.onCompleted: {
+        DockActions.registerLead("Preview", frameActions)
+        DockActions.register("Preview", previewActions)
+    }
+    Component.onDestruction: {
+        DockActions.unregisterLead("Preview")
+        DockActions.unregister("Preview")
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
 
-        DockRail {
-            Layout.fillWidth: true
-            active: root.dockActive
-            label: root.textureLive ? qsTr("Live") : qsTr("No signal")
-            detail: root.sceneName
-            onFloatRequested: root.dockCommand("float")
-            onCloseRequested: root.dockCommand("close")
-        }
-
         ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: Theme.space4
-            Layout.rightMargin: Theme.space4
-            Layout.topMargin: Theme.space3
-            Layout.bottomMargin: Theme.space4
+            // `.prevwrap{padding:9px;gap:8px}` (ui-studio-v4.html:83). 9 px is
+            // off the spacing scale; the mockup's own number wins here.
+            Layout.leftMargin: 9
+            Layout.rightMargin: 9
+            Layout.topMargin: 9
+            Layout.bottomMargin: 9
             spacing: Theme.space3
-
-            // ---------------------------------------------------------- header
-            // One row, as in the mockup's dock header: a switch on the left,
-            // the frame switch and the resolution chip on the right. Two
-            // different switches, kept apart by the spacer so neither reads as
-            // cryptic:
-            //   * Horizontal | Vertical picks the SOURCE canvas — which engine
-            //     ring this pane demands (16:9 program, or the 9:16 vertical
-            //     canvas). It is the only switch here that changes the picture.
-            //   * Studio | Program | Vertical only changes the guides drawn
-            //     around that one picture.
-            // The chip carries the aspect ("1080p · 9:16" in vertical mode),
-            // so the old standalone 16:9/9:16 text is gone. KDDW owns the 30 px
-            // title bar and DockRail is the one header a dock guest has, so
-            // the strip lives in the body.
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Theme.space3
-
-                FerrousSegmented {
-                    id: canvasSwitch
-                    segmentHeight: Theme.controlSm
-                    model: [
-                        {
-                            label: qsTr("Horizontal"), width: 96,
-                            accessibleName: qsTr("Horizontal canvas")
-                        },
-                        {
-                            label: qsTr("Vertical"), width: 84,
-                            accessibleName: qsTr("Vertical canvas")
-                        }
-                    ]
-                    currentIndex: root.verticalCanvas ? 1 : 0
-                    onActivated: function (index) { root.setCanvasMode(index === 1) }
-
-                    HoverHandler { id: canvasHover }
-                    ToolTip.visible: canvasHover.hovered && !verifyMode
-                    ToolTip.text: qsTr("Which canvas the engine publishes here: 16:9 program or the 9:16 vertical canvas")
-                }
-
-                Item { Layout.fillWidth: true }
-
-                FerrousSegmented {
-                    id: frameSwitch
-                    segmentHeight: Theme.controlSm
-                    currentIndex: view.mode
-                    model: [
-                        {
-                            label: qsTr("Studio"), width: 60,
-                            accessibleName: qsTr("Studio frame: program and the vertical target")
-                        },
-                        {
-                            label: qsTr("Program"), width: 66,
-                            accessibleName: qsTr("Program frame only")
-                        },
-                        {
-                            label: qsTr("Vertical"), width: 64,
-                            accessibleName: qsTr("Vertical guide over the program")
-                        }
-                    ]
-                    onActivated: function (index) { view.mode = index }
-
-                    HoverHandler { id: frameHover }
-                    ToolTip.visible: frameHover.hovered && !verifyMode
-                    ToolTip.text: qsTr("Frame only: the program picture is the same in all three")
-                }
-
-                // Header fact, as in the mockup (the app bar's profile string).
-                Rectangle {
-                    Layout.preferredHeight: 20
-                    Layout.alignment: Qt.AlignVCenter
-                    implicitWidth: resolutionLabel.implicitWidth + Theme.space4 * 2
-                    radius: Theme.pill(height)
-                    color: "transparent"
-                    border.width: Theme.borderWidth
-                    border.color: Theme.lineSoft
-
-                    Text {
-                        id: resolutionLabel
-                        anchors.centerIn: parent
-                        text: root.verticalCanvas ? "1080p \u00b7 9:16" : "1080p"
-                        color: Theme.muted
-                        font.family: Theme.monoFont
-                        font.pixelSize: Theme.fontMeta
-                        Accessible.role: Accessible.StaticText
-                        Accessible.name: root.verticalCanvas
-                                         ? qsTr("Vertical canvas resolution 1080 by 1920")
-                                         : qsTr("Output resolution 1920 by 1080, 60 frames per second target")
-                    }
-                }
-            }
-
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.preferredHeight: Theme.dividerWidth
-                color: Theme.lineSoft
-            }
 
             // ----------------------------------------------------------- stage
             Item {
@@ -258,7 +236,9 @@ Rectangle {
 
                 RowLayout {
                     anchors.fill: parent
-                    spacing: Theme.space4
+                    // `.duo{grid-template-columns:minmax(0,1fr) 72px;gap:8px;
+                    // align-items:end}` (ui-studio-v4.html:84): the gap is 8 px.
+                    spacing: 8
 
                     Item {
                         id: screenSlot
@@ -277,9 +257,10 @@ Rectangle {
                                                                             : parent.height * 16 / 9))
                             height: root.verticalCanvas ? width * 16 / 9 : width * 9 / 16
                             color: Theme.bg
-                            radius: Theme.radiusSm
+                            radius: Theme.radiusControl
                             border.width: 1
-                            border.color: Theme.border
+                            // `.scr{box-shadow:inset 0 0 0 1px #000}`
+                            border.color: "#000000"
                             clip: true
 
                             // The program canvas is the one element a screen reader must be
@@ -580,39 +561,40 @@ Rectangle {
                                 onPrimaryClicked: root.dockCommand("diagnostics")
                             }
 
-                            // Frame tag. A 0.55 scrim keeps a 9 px label legible over a
-                            // bright capture; it is the only fill painted over the video.
-                            Rectangle {
+                            // The mockup's corner tag (`.scr .tag`, ui-studio-v4.html:89): bare
+                            // 9 px mono at 8/6, #5f6a7a — no scrim pill, no live dot. The old
+                            // scrim existed to keep the label legible over bright video; the
+                            // mockup puts it on the bare screen. #5f6a7a is below the text
+                            // floor on panel, but it is decorative chrome over video (logged
+                            // in the parity handoff, not "fixed" by changing the mockup).
+                            Text {
                                 anchors.left: parent.left
                                 anchors.top: parent.top
-                                anchors.margins: Theme.space4
+                                anchors.leftMargin: 8
+                                anchors.topMargin: 6
                                 visible: !root.nativeFallback
-                                width: programTag.implicitWidth + Theme.space3 * 2
-                                height: 18
-                                radius: Theme.radiusXs
-                                color: Theme.scrim
+                                text: qsTr("PGM")
+                                color: Theme.mockTag
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                                font.letterSpacing: 0.9
 
-                                Row {
-                                    anchors.centerIn: parent
-                                    spacing: Theme.space2
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: qsTr("Program")
+                            }
 
-                                    Rectangle {
-                                        width: 6
-                                        height: 6
-                                        radius: 3
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        color: root.textureLive ? Theme.live : Theme.faint
-                                    }
-
-                                    Text {
-                                        id: programTag
-                                        text: qsTr("PGM")
-                                        color: root.textureLive ? Theme.live : Theme.muted
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
-                                        font.letterSpacing: 1
-                                    }
-                                }
+                            // The scene name, centred (`.scr .nm`, ui-studio-v4.html:88):
+                            // 18 px, 650 weight, -0.02 em, #eaf1ff.
+                            Text {
+                                anchors.centerIn: parent
+                                visible: root.textureLive && !root.nativeFallback
+                                text: root.sceneName
+                                color: Theme.mockInk
+                                font.family: Theme.uiFont
+                                font.pixelSize: 18
+                                font.weight: Font.DemiBold
+                                font.letterSpacing: -0.4
+                                Accessible.ignored: true
                             }
 
                             // Abnormal transport state only: the normal run says nothing (the
@@ -752,120 +734,144 @@ Rectangle {
                     // feed and a second TextureItem would be a second consumer of the
                     // programme texture. So the wedge is a vector schematic of the
                     // vertical target (9:16 outline with the 16:9 program band), sized
-                    // from the plan's canvas when verticalBridge is up.
-                    Item {
+                    // from the plan's canvas when verticalBridge is up. The build-only
+                    // captions ("9:16 target" / the canvas px) are gone: the mockup
+                    // shows the PVW tag and nothing else.
+                    ColumnLayout {
                         id: wedge
                         // The wedge is a schematic of the vertical target beside the 16:9
                         // program. On the real vertical canvas the program IS that frame,
                         // so the schematic would be a drawing of the thing next to it.
                         visible: view.mode === 0 && !root.verticalCanvas
+                        // `.duo`'s second track is 72 px, bottom-aligned with the program
+                        // screen (`align-items:end`, ui-studio-v4.html:84).
                         Layout.preferredWidth: 72
-                        Layout.fillHeight: true
+                        Layout.maximumWidth: 72
+                        Layout.alignment: Qt.AlignBottom
+                        // `.wedge{display:grid;gap:6px}` (ui-studio-v4.html:92).
+                        spacing: 6
 
-                        readonly property bool showCaption: height >= 96
-                        readonly property int captionHeight: showCaption ? 24 : 0
-                        readonly property real frameHeight: Math.max(0, Math.min(width * 16 / 9,
-                                                                                  height - captionHeight
-                                                                                  - Theme.space2))
-                        readonly property real frameWidth: frameHeight * 9 / 16
+                        // 9:16 at the 72 px track is 128 px tall. On a short stage the
+                        // frame keeps its aspect and both sides give way, so the Fade key
+                        // never leaves the row.
+                        readonly property real screenHeight: Math.max(0, Math.min(72 * 16 / 9,
+                                                                                stage.height - wedge.spacing - 24))
+                        readonly property real screenWidth: screenHeight * 9 / 16
 
-                        HoverHandler { id: wedgeHover }
+                        // `.scr.pvw{aspect-ratio:9/16;border:1px solid rgba(255,192,77,.55)}`
+                        // (ui-studio-v4.html:85,90): the 9:16 outline at the program
+                        // screen's 8 px radius, 1 px --warn at 55 %.
+                        Rectangle {
+                            id: pvwScreen
+                            Layout.preferredWidth: wedge.screenWidth
+                            Layout.preferredHeight: wedge.screenHeight
+                            Layout.alignment: Qt.AlignHCenter
+                            radius: Theme.radiusControl
+                            color: Theme.bg
+                            border.width: 1
+                            border.color: Qt.rgba(Theme.mockWarn.r, Theme.mockWarn.g,
+                                                  Theme.mockWarn.b, 0.55)
+                            clip: true
 
-                        ToolTip.visible: wedgeHover.hovered && !verifyMode
-                        ToolTip.text: view.verticalKnown ? qsTr("Vertical target %1 × %2. The program is 16:9; the Vertical canvas places sources for this frame.").arg(view.verticalWidth).arg(view.verticalHeight) : qsTr("Vertical target, 9:16. The program is 16:9; the Vertical canvas places sources for this frame.")
+                            HoverHandler { id: pvwHover }
 
-                        Column {
-                            anchors.centerIn: parent
-                            width: wedge.width
-                            spacing: Theme.space1
-
+                            // Where the 16:9 program sits inside a 9:16 frame.
                             Rectangle {
-                                width: wedge.frameWidth
-                                height: wedge.frameHeight
-                                x: (parent.width - width) / 2
-                                radius: Theme.radiusXs
-                                color: Theme.bg
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width
+                                height: width * 9 / 16
+                                color: "transparent"
                                 border.width: Theme.borderWidth
-                                border.color: Theme.lineSoft
-                                clip: true
-
-                                // Where the 16:9 program sits inside a 9:16 frame.
-                                Rectangle {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: parent.width
-                                    height: width * 9 / 16
-                                    color: "transparent"
-                                    border.width: Theme.borderWidth
-                                    border.color: Theme.border
-                                }
+                                border.color: Theme.border
                             }
 
+                            // `.scr.pvw .tag{color:var(--warn)}` (ui-studio-v4.html:89,91):
+                            // bare 9 px mono at 8/6, no pill.
                             Text {
-                                visible: wedge.showCaption
-                                width: parent.width
-                                horizontalAlignment: Text.AlignHCenter
-                                text: qsTr("9:16 target")
-                                color: Theme.muted
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.leftMargin: 8
+                                anchors.topMargin: 6
+                                text: qsTr("PVW")
+                                color: Theme.mockWarn
                                 font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontMicro
-                                elide: Text.ElideRight
-                            }
+                                font.letterSpacing: 0.9
 
-                            Text {
-                                visible: wedge.showCaption && view.verticalKnown
-                                width: parent.width
-                                horizontalAlignment: Text.AlignHCenter
-                                text: view.verticalWidth + "\u00d7" + view.verticalHeight
-                                color: Theme.faint
-                                font.family: Theme.monoFont
-                                font.pixelSize: Theme.fontMicro
-                                elide: Text.ElideRight
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: qsTr("Vertical preview target")
                             }
                         }
+
+                        // `.btn.pri` under the wedge (ui-studio-v4.html:218): 24 px, 10 px
+                        // label. Owner D2, empty state: the pane consumes ONE program ring
+                        // and there is no live PVW feed, so the T-bar key is disabled
+                        // rather than wired to an invented action.
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 24
+
+                            HoverHandler { id: fadeHover }
+
+                            FerrousButton {
+                                anchors.fill: parent
+                                implicitHeight: 24
+                                accent: true
+                                enabled: false
+                                font.pixelSize: Theme.fontMeta
+                                text: qsTr("Fade \u2192")
+
+                                Accessible.description: qsTr("Studio Mode is off: the preview shows the vertical target, not a second feed")
+                            }
+
+                            ToolTip.visible: fadeHover.hovered && !verifyMode
+                            ToolTip.text: qsTr("Studio Mode is off: the preview shows the vertical target, not a second feed")
+                        }
+
+                        ToolTip.visible: pvwHover.hovered && !verifyMode
+                        ToolTip.text: view.verticalKnown ? qsTr("Vertical target %1 × %2. The program is 16:9; the Vertical canvas places sources for this frame.").arg(view.verticalWidth).arg(view.verticalHeight) : qsTr("Vertical target, 9:16. The program is 16:9; the Vertical canvas places sources for this frame.")
                     }
                 }
             }
 
             // ------------------------------------------------------------- bar
-            // Mockup bar: Safe area / Grid / Snapshot, then the rate. Snapshot is
-            // absent on purpose: the panel has no snapshot path (the only capture
-            // entry point writes verify evidence into the shots folder), and a dead
-            // action is worse than none.
+            // The mockup's prevbar (`.prevbar`, ui-studio-v4.html:96,221-224): chips at
+            // rest, not pills with plates. Snapshot is absent on purpose: the panel has
+            // no snapshot path (the only capture entry point writes verify evidence into
+            // the shots folder), and a dead action is worse than none.
             RowLayout {
                 Layout.fillWidth: true
-                spacing: Theme.space3
+                spacing: 6                              // .prevbar gap: 6px (:96)
 
-                // The button owns `checked`: a two-way `checked: <state>` binding would be
+                // The chip owns `checked`: a two-way `checked: <state>` binding would be
                 // clobbered by the first click (the VerticalPanel comment's trap). The
-                // guides bind to the button's own state instead.
-                FerrousButton {
+                // guide layer binds to the chip's own state instead.
+                FerrousChip {
                     id: safeAreaChip
                     text: view.mode === 2 ? qsTr("Safe area \u00b7 TikTok") : qsTr("Safe area")
-                    compact: true
-                    checkable: true
                     checked: false
-                    implicitHeight: Theme.controlSm
-                    radius: Theme.pill(Theme.controlSm)
+                    onClicked: checked = !checked
                     Accessible.name: qsTr("Safe area guides")
                     Accessible.description: view.mode === 2
                                             ? qsTr("Shows the TikTok LIVE zones over the 9:16 frame.")
                                             : qsTr("Shows the action-safe and title-safe rules.")
-                    ToolTip.visible: hovered && !verifyMode
+
+                    HoverHandler { id: safeHover }
+                    ToolTip.visible: safeHover.hovered && !verifyMode
                     ToolTip.text: view.mode === 2
                                   ? qsTr("TikTok LIVE zones: top chrome, bottom chrome, rail, comments")
                                   : qsTr("Action safe 90 % and title safe 80 %")
                 }
 
-                FerrousButton {
+                FerrousChip {
                     id: gridChip
                     text: qsTr("Grid")
-                    compact: true
-                    checkable: true
                     checked: false
-                    implicitHeight: Theme.controlSm
-                    radius: Theme.pill(Theme.controlSm)
+                    onClicked: checked = !checked
                     Accessible.name: qsTr("Rule-of-thirds grid")
-                    ToolTip.visible: hovered && !verifyMode
+
+                    HoverHandler { id: gridHover }
+                    ToolTip.visible: gridHover.hovered && !verifyMode
                     ToolTip.text: qsTr("Rule-of-thirds grid over the program")
                 }
 
@@ -884,14 +890,19 @@ Rectangle {
                     Layout.maximumWidth: 260
                 }
 
+                // The rate readout takes `.chip`'s plain metrics (ui-studio-v4.html:
+                // 26-29) but stays a Rectangle, not a FerrousChip: it reports the
+                // program rate and has no action, so it must not be a focus stop or
+                // answer a press. The text is the real measured rate (or the idle
+                // wording) — no invented bitrate.
                 Rectangle {
-                    Layout.preferredHeight: 20
+                    Layout.preferredHeight: 22
                     Layout.alignment: Qt.AlignVCenter
-                    implicitWidth: rateLabel.implicitWidth + Theme.space4 * 2
+                    implicitWidth: rateLabel.implicitWidth + Theme.space3 * 2
                     radius: Theme.pill(height)
                     color: "transparent"
                     border.width: Theme.borderWidth
-                    border.color: Theme.lineSoft
+                    border.color: Theme.border
 
                     Text {
                         id: rateLabel
@@ -899,9 +910,11 @@ Rectangle {
                         text: root.displayFps > 0.5
                               ? root.displayFps.toFixed(1) + " fps"
                               : qsTr("compositor idle")
-                        color: root.displayFps > 0.5 ? Theme.text : Theme.faint
+                        color: root.displayFps > 0.5 ? Theme.muted : Theme.faint
                         font.family: Theme.monoFont
                         font.pixelSize: Theme.fontMeta
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: 0.5
                         Accessible.role: Accessible.StaticText
                         Accessible.name: root.displayFps > 0.5
                                          ? qsTr("Program %1 frames per second").arg(root.displayFps.toFixed(1))

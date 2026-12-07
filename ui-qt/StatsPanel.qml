@@ -10,13 +10,16 @@ import QtQuick.Layouts
 // are `visible: false`, which Qt Quick Layouts ignore, so the 1-4 column
 // reflow closes the gap automatically.
 //
-// Style: the instrument cluster in docs/mockups/ui-studio-v4.html (a spark
-// strip of the last frame-time samples, tracked mono group labels, one
-// right-aligned number per row, a 3 px ceiling bar where the engine reports
-// one). Progress bars appear only where a value has a natural
-// ceiling (frame time as a share of the observed frame interval, CPU/GPU 0-100 %,
-// memory shares); counters without a ceiling stay plain readouts, and a readout
-// with no sample prints the bridge's own "no data" text, never a zero.
+// Style: the instrument cluster in docs/mockups/ui-studio-v4.html. At the
+// dock's narrow/default width the body is the mockup's compact preset
+// (`.st`, :231-241): an 18 px spark strip of real frame-time samples, four
+// tracked mono readouts (ENCODE / COMPOSE / DROPPED / VRAM), then GPU and CPU
+// each over a 4 px accent bar. Widened, the same rows appear as the full
+// instrument list (tracked group labels, one right-aligned number per row, a
+// 3 px ceiling bar where the engine reports one; counters without a ceiling
+// stay plain readouts, and a readout with no sample prints a dash, never a
+// zero). Both layouts read the same StatRowModel rows -- one source, no second
+// sampling path.
 Rectangle {
     id: root
 
@@ -43,46 +46,11 @@ Rectangle {
     readonly property bool showOutputSkipped: root.width >= 500
     readonly property bool showOutputSpeed: root.width >= 600
 
-    // At the approved 186 px column the full instrument labels elide to
-    // nonsense ("Frame time (ren...", "Frames skipped (pipeli..."). The mockup's
-    // own narrow stats use short tracked labels (ENCODE, COMPOSE, DROPPED), so
-    // the dock switches to them below 240 px; widen or float the dock and the
-    // full labels come back. Only the wording changes: the rows, their order
-    // and the "Choose statistics" selection are the user's.
-    readonly property bool compact: root.width > 0 && root.width < 240
-
-    function shortLabel(statId) {
-        switch (statId) {
-        case "fps": return qsTr("FPS")
-        case "frame_interval": return qsTr("INTERVAL")
-        case "frame_time": return qsTr("RENDER")
-        case "max_frame": return qsTr("WORST")
-        case "lagged": return qsTr("MISSED")
-        case "dropped": return qsTr("DROPPED")
-        case "renderer": return qsTr("COMPOSITOR")
-        case "gpu_pass": return qsTr("COMPOSE")
-        case "gpu_wait": return qsTr("GPU WAIT")
-        case "gpu_stalls": return qsTr("GPU STALLS")
-        case "proc_cpu": return qsTr("CPU")
-        case "proc_gpu": return qsTr("GPU")
-        case "proc_mem": return qsTr("MEMORY")
-        case "proc_vram": return qsTr("VRAM")
-        case "sys_cpu": return qsTr("SYS CPU")
-        case "sys_mem": return qsTr("SYS MEM")
-        case "gpu": return qsTr("GPU")
-        case "vram_used": return qsTr("VRAM")
-        case "disk_free": return qsTr("DISK")
-        case "scene_count": return qsTr("SCENES")
-        default: return ""
-        }
-    }
-
-    // The renderer row's value is the backend's own name ("GPU: NVIDIA …"),
-    // a static fact that cannot fit 186 px; the mockup's narrow stats carry
-    // metrics only. Every other chosen row stays.
-    function compactHidden(statId) {
-        return statId === "renderer"
-    }
+    // At the approved 186 px column the dock is the mockup's compact preset
+    // (`.st`); widening past 300 px brings the full instrument list back. The
+    // rows, their order and the "Choose statistics" selection are the user's
+    // in either layout -- only the presentation changes.
+    readonly property bool compact: root.width > 0 && root.width < 300
 
     function statusColor(status) {
         if (status === "ok")
@@ -133,9 +101,70 @@ Rectangle {
         return Theme.faint
     }
 
+    // ------------------------------------------------ compact preset values
+    // `.stline` values come from the SAME StatRowModel rows the full list
+    // draws; the models are delegate-only from QML, so an invisible tap below
+    // mirrors the five rows this preset reads. Nothing is sampled twice, and a
+    // metric with no source (there is no encode-time counter in the stats
+    // snapshot) prints the mockup's dash -- never a zero, never an invention.
+    property var metrics: ({})
+
+    function tapStat(statId, value, unit, progress, shown) {
+        const next = Object.assign({}, root.metrics)
+        next[statId] = { value: value, unit: unit, progress: progress, shown: shown }
+        root.metrics = next
+    }
+
+    // A row the user unchecked in "Choose statistics" leaves the preset too;
+    // a metric that has no row at all has nothing to uncheck, so it stays and
+    // reads as a dash.
+    function metricShown(statId) {
+        const m = root.metrics[statId]
+        return m === undefined || m.shown
+    }
+
+    function metricText(statId) {
+        const m = root.metrics[statId]
+        if (m === undefined || m.value === "" || m.value.indexOf("n/a") === 0)
+            return "—"
+        return m.unit !== "" ? m.value + " " + m.unit : m.value
+    }
+
+    function metricProgress(statId) {
+        const m = root.metrics[statId]
+        if (m === undefined || !m.shown || !(m.progress >= 0))
+            return -1
+        return Math.max(0, Math.min(1, m.progress))
+    }
+
+    // The mockup's Stats header (`.dockh`, :230) is ONE 30 px row: the kicker
+    // and the dock's own gear. Registered with the title bar (DockActions) so
+    // the dock opens without the old rail row; Float/Close stay on the title
+    // bar's own keys. The gear is the real "Choose statistics" picker.
+    Component {
+        id: headerActions
+
+        Row {
+            spacing: Theme.space1
+
+            DockHeaderKey {
+                glyph: "\uE713"                     // Segoe MDL2 Setting
+                label: qsTr("Choose statistics")
+                onTriggered: root.openChoosePopup()
+            }
+        }
+    }
+
     onWidthChanged: statsBridge.setPanelWidth(width)
 
-    Component.onCompleted: statsBridge.setPanelWidth(width)
+    // One Component.onCompleted per object, so the header registration joins
+    // the width sync here.
+    Component.onCompleted: {
+        statsBridge.setPanelWidth(width)
+        DockActions.register("Stats", headerActions)
+    }
+
+    Component.onDestruction: DockActions.unregister("Stats")
 
     function openChoosePopup() {
         choosePopup.open()
@@ -160,25 +189,110 @@ Rectangle {
         color: Theme.lineSoft
     }
 
+    // Mockup .stline (:233-240): 9 px tracked mono label left, one 10 px mono
+    // number on the right, no bar and no note.
+    component StatLine: RowLayout {
+        id: statLine
+
+        property string label: ""
+        property string value: "—"
+
+        Layout.fillWidth: true
+        spacing: 6
+
+        Text {
+            text: statLine.label
+            color: Theme.faint
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMicro
+            font.letterSpacing: 0.9
+        }
+
+        Item {
+            Layout.fillWidth: true
+        }
+
+        Text {
+            text: statLine.value
+            color: Theme.text
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMeta
+            horizontalAlignment: Text.AlignRight
+        }
+    }
+
+    // Mockup .bar (:237-239): 4 px well, 2 px radius, an accent -> accent2
+    // gradient drawn at full width and revealed by clipping, so a 34 % bar
+    // shows the left 34 % of the ramp instead of a squeezed copy of it.
+    component StatBar: Item {
+        id: statBar
+
+        property real fraction: 0
+
+        Layout.fillWidth: true
+        implicitHeight: 4
+        clip: true
+
+        Rectangle {
+            anchors.fill: parent
+            radius: 2
+            color: Theme.mockWell
+        }
+
+        Item {
+            width: Math.round(statBar.width * Math.max(0, Math.min(1, statBar.fraction)))
+            height: statBar.height
+            clip: true
+
+            Rectangle {
+                width: statBar.width
+                height: statBar.height
+                radius: 2
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0.0; color: Theme.accent }
+                    GradientStop { position: 1.0; color: Theme.accent2 }
+                }
+            }
+        }
+    }
+
+    // Invisible tap over the same StatRowModel rows the full list draws: the
+    // compact preset mirrors this one source for its five readouts. Delegates
+    // update in place at 250 ms, so the map is rebuilt only when a role moved.
+    Item {
+        visible: false
+
+        Repeater {
+            model: statsBridge.statRows
+
+            delegate: Item {
+                required property var rows
+
+                Repeater {
+                    model: rows
+
+                    delegate: Item {
+                        required property string statId
+                        required property string value
+                        required property string unit
+                        required property real progress
+                        required property bool shown
+
+                        Component.onCompleted: root.tapStat(statId, value, unit, progress, shown)
+                        onValueChanged: root.tapStat(statId, value, unit, progress, shown)
+                        onUnitChanged: root.tapStat(statId, value, unit, progress, shown)
+                        onProgressChanged: root.tapStat(statId, value, unit, progress, shown)
+                        onShownChanged: root.tapStat(statId, value, unit, progress, shown)
+                    }
+                }
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
-
-        DockRail {
-            Layout.fillWidth: true
-            active: root.dockActive
-            label: qsTr("Statistics")
-            detail: statsBridge.stale
-                    ? qsTr("Stale · %1").arg(statsBridge.sampleState)
-                    : (verifyMode ? statsBridge.statusText : "")
-            showEdit: true
-            editGlyph: "\uE713"
-            editTooltip: qsTr("Choose statistics")
-            editAccessibleName: qsTr("Choose statistics")
-            onEditRequested: choosePopup.open()
-            onFloatRequested: root.dockCommand("float")
-            onCloseRequested: root.dockCommand("close")
-        }
 
         ScrollView {
             // Page Up/Down and Home/End belong to the scroll area, not to a
@@ -209,17 +323,19 @@ Rectangle {
             id: scroll
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: Theme.space4
-            Layout.rightMargin: Theme.space3
-            Layout.topMargin: Theme.space2
-            Layout.bottomMargin: Theme.space4
+            // Mockup `.st{padding:8px 9px}`: 9 px sides, 8 px top and bottom.
+            Layout.leftMargin: 9
+            Layout.rightMargin: 9
+            Layout.topMargin: 8
+            Layout.bottomMargin: 8
             clip: true
             contentWidth: availableWidth
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
             ColumnLayout {
                 width: scroll.availableWidth
-                spacing: Theme.space4
+                // Mockup `.st{gap:6px}`.
+                spacing: 6
 
                 // ------------------------------------------ instrument cluster
                 // The mockup's spark strip sits above the readouts: the last
@@ -243,8 +359,73 @@ Rectangle {
                             Layout.preferredHeight: 18 * Math.max(0.08,
                                                                Math.min(1, Number(modelData)))
                             radius: 2
-                            color: Theme.accent2
+                            // Mockup `.spark i`: accent2 fading to 22 % cyan
+                            // down the bar, one shared ramp for every sample.
+                            gradient: Gradient {
+                                orientation: Gradient.Vertical
+                                GradientStop { position: 0.0; color: Theme.accent2 }
+                                GradientStop {
+                                    position: 1.0
+                                    color: Qt.rgba(34 / 255, 211 / 255, 238 / 255, 0.22)
+                                }
+                            }
                         }
+                    }
+                }
+
+                // ------------------------------------------- compact preset
+                // The mockup's default body (`.st`, :231-241), shown at the
+                // dock's narrow width: four tracked readouts, then GPU and CPU
+                // each over its own 4 px bar. Values are the bridge's own
+                // formatted rows -- a missing source reads as a dash.
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    visible: root.compact
+
+                    StatLine {
+                        label: qsTr("ENCODE")
+                        value: root.metricText("encode")
+                    }
+
+                    StatLine {
+                        label: qsTr("COMPOSE")
+                        value: root.metricText("gpu_pass")
+                        visible: root.metricShown("gpu_pass")
+                    }
+
+                    StatLine {
+                        label: qsTr("DROPPED")
+                        value: root.metricText("dropped")
+                        visible: root.metricShown("dropped")
+                    }
+
+                    StatLine {
+                        label: qsTr("VRAM")
+                        value: root.metricText("proc_vram")
+                        visible: root.metricShown("proc_vram")
+                    }
+
+                    StatBar {
+                        fraction: Math.max(0, root.metricProgress("gpu"))
+                        visible: root.metricProgress("gpu") >= 0 && root.metricShown("gpu")
+                    }
+
+                    StatLine {
+                        label: qsTr("GPU")
+                        value: root.metricText("gpu")
+                        visible: root.metricShown("gpu")
+                    }
+
+                    StatBar {
+                        fraction: Math.max(0, root.metricProgress("sys_cpu"))
+                        visible: root.metricProgress("sys_cpu") >= 0 && root.metricShown("sys_cpu")
+                    }
+
+                    StatLine {
+                        label: qsTr("CPU")
+                        value: root.metricText("sys_cpu")
+                        visible: root.metricShown("sys_cpu")
                     }
                 }
 
@@ -253,6 +434,9 @@ Rectangle {
                     columns: statsBridge.columns
                     columnSpacing: Theme.space5
                     rowSpacing: Theme.space4
+                    // The full instrument list is the wide layout: the compact
+                    // preset above owns the narrow/default dock.
+                    visible: !root.compact
 
                     Repeater {
                         model: statsBridge.statRows
@@ -295,8 +479,7 @@ Rectangle {
                                     required property real progress
                                     required property bool shown
 
-                                    visible: shown && (!root.compact
-                                                      || !root.compactHidden(statId))
+                                    visible: shown
                                     Layout.fillWidth: true
                                     spacing: 0
 
@@ -307,9 +490,7 @@ Rectangle {
 
                                         Text {
                                             Layout.fillWidth: true
-                                            text: root.compact && root.shortLabel(rowCell.statId) !== ""
-                                                  ? root.shortLabel(rowCell.statId)
-                                                  : rowCell.label
+                                            text: rowCell.label
                                             color: Theme.muted
                                             font.family: Theme.uiFont
                                             font.pixelSize: Theme.fontTable
@@ -319,7 +500,7 @@ Rectangle {
                                         // One right edge for every number in
                                         // every column (C12).
                                         Text {
-                                            Layout.preferredWidth: root.compact ? 72 : 82
+                                            Layout.preferredWidth: 82
                                             text: rowCell.value
                                             color: root.statusColor(rowCell.status)
                                             font.family: Theme.monoFont
@@ -374,9 +555,13 @@ Rectangle {
                 }
 
                 // --------------------------------------------------- outputs
+                // Real monitoring, but the mockup's 186 px column carries only the
+                // cluster above; the table returns with the wide layout (widen or
+                // float the dock). Hiding rather than deleting keeps the data.
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: Theme.space1
+                    visible: !root.compact
 
                     RowLayout {
                         Layout.fillWidth: true

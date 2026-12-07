@@ -486,4 +486,41 @@ QtObject {
     readonly property color meter: "#46c97a"
     readonly property color meterHot: "#f2c04a"
     readonly property color meterPeak: "#e5484d"
+
+    // ------------------------------------------------- mockup-exact literals
+    // The owner ordered 1:1 parity with docs/mockups/ui-studio-v4.html
+    // (2026-12-06). The mockup's vibrance colours sit OUTSIDE theme.rs's fixed
+    // status set (live/ok/warn above mirror theme.rs:354-365 and stay put), so
+    // the surfaces the mockup draws read these hexes verbatim; nothing here is
+    // mirrored in theme.rs. One place, no scattered literals.
+    readonly property color mockLive: "#ff4d6d"     // --live: REC pill, tile dot, clip lamp
+    readonly property color mockGood: "#37e0a0"    // --good: meter green zone
+    readonly property color mockWarn: "#ffc04d"    // --warn: meter amber zone, PVW edge, .db.hot, M-on
+    readonly property color mockWell: "#05070d"    // well fill: stat bars, fader rails, cmdk box
+    readonly property color mockShell: "#070912"   // --shell: app-bar fill
+    readonly property color mockInset: "#141c2e"   // hmeter inset ring
+    readonly property color mockClipCap: "#241016" // unlit clip cap
+    readonly property color mockBox: "#0b0e18"     // track chips + LUFS boxes
+    readonly property color mockMaster: "#0d1019"  // master block fill
+    readonly property color mockTrOff: "#3f4859"   // track-chip off ink, slash-eye
+    readonly property color mockTrOn: "#cfe0ff"    // track-chip on ink
+    readonly property color mockKnobA: "#5a6577"   // fader knob gradient, top
+    readonly property color mockKnobB: "#2b3240"   // fader knob gradient, bottom
+    readonly property color mockKnobEdge: "#39425a"
+    readonly property color mockKeyA: "#151a26"    // M/S key gradient, top
+    readonly property color mockKeyB: "#0f131d"    // M/S key gradient, bottom
+    readonly property color mockHotInk: "#ffe6b0"  // M-on ink
+    readonly property color mockMonInk: "#d8fbff"  // monitor-on ink
+    readonly property color mockTag: "#5f6a7a"     // PGM/PVW corner tag ink
+    readonly property color mockInk: "#eaf1ff"     // PGM scene-name ink, peak-hold bar
+    readonly property color lockOff: "#5d6779"     // sources lock, off
+    readonly property color lockOn: "#9db4ff"      // sources lock, on
+    readonly property color clipInk: "#ff9dac"     // .chip.clip ink
+
+    // The mockup's radius rungs below the 12/8/4 ladder: tiles/seg/master boxes
+    // at 6, meter wells/seg tiles/keys at 3, bars/sparks at 2. Flat shells only;
+    // Glass/Broadcast keep their own ladder for everything above.
+    readonly property real radius6: 6
+    readonly property real radius3: 3
+    readonly property real radius2: 2
 }

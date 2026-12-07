@@ -30,8 +30,10 @@ Rectangle {
 
     // ---------------------------------------------------------------- surface
     // Public surface, unchanged: Main.qml and the --verify cases read/write
-    // sessionExpanded and sessionPreset, bind dockActive, and route the rail's
-    // float/close through dockCommand.
+    // sessionExpanded and sessionPreset and bind dockActive. The KDDW title bar
+    // is this dock's single 30 px header (mockup `.dockh`); Float/Close are its
+    // own keys, and the rail's output tally ("Ready", "1 output live") is
+    // dropped, so there is no second row.
     property bool sessionExpanded: false
     // 0 = saved settings, 1 = custom server + key.
     property int sessionPreset: 0
@@ -631,24 +633,6 @@ Rectangle {
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
-
-        DockRail {
-            Layout.fillWidth: true
-            active: root.dockActive
-            label: !controlsBridge.available ? qsTr("Outputs unavailable")
-                   : controlsBridge.pendingCount > 0 ? qsTr("%1 pending").arg(controlsBridge.pendingCount)
-                   : root.failedCount > 0 && root.runningCount === 0
-                     ? (root.failedCount === 1 ? qsTr("1 output failed")
-                                               : qsTr("%1 outputs failed").arg(root.failedCount))
-                   : root.runningCount === 1 ? qsTr("1 output live")
-                   : root.runningCount > 1 ? qsTr("%1 outputs live").arg(root.runningCount)
-                   : qsTr("Ready")
-            detail: controlsBridge.pendingCount > 0 ? ""
-                    : root.mediaBlocked ? qsTr("FFmpeg unavailable")
-                    : controlsBridge.engineState
-            onFloatRequested: root.dockCommand("float")
-            onCloseRequested: root.dockCommand("close")
-        }
 
         ScrollView {
             id: controlsScroll

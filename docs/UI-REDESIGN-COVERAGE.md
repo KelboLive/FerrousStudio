@@ -18,21 +18,22 @@ Written against `ui-qt/` at 69 QML files / ~41 800 lines (2026-12-05).
 
 ## 2 · Docks (17 + preview)
 
-Every dock gets the same frame: 30 px header with a tracked uppercase kicker and named Float/Close
-title keys (`FerrousTitleBar.qml`, loaded through `FerrousViewFactory`), a 1 px rule underneath, and
-body padding 4–10 px depending on row density. The tab strip is the shell's own
-`FerrousTabBar.qml`; only the splitter handles are still KDDW's. The old `⋯` overflow menu is
-retired everywhere except FiltersPanel — its Float/Close commands moved onto the title keys.
+Every dock gets the same frame: one 30 px header with a tracked uppercase kicker, the dock's own
+actions beside it (registered through `DockActions.qml` — `register` / `registerLead` /
+`registerKicker`), a 1 px rule underneath, and named Float/Close title keys (`FerrousTitleBar.qml`
+loaded through `FerrousViewFactory`). No dock draws a second rail row. The tab strip is the shell's
+own `FerrousTabBar.qml`; only the splitter handles are still KDDW's. The old `⋯` overflow menu is
+retired everywhere.
 
 | Dock | File | Status | Notes |
 |---|---|---|---|
-| Scenes | `ScenesPanel.qml` 618, `SceneRow.qml` 476 | **DONE** | tile grid + transition card; keyboard reorder (`Ctrl+↑/↓`), lock (`Ctrl+L`), merged arrow navigation, inline refusals. `21-scenes-populated.png`, `groups-01-tree-graphite.png` |
-| Sources | `SourcesPanel.qml` 881, `SourceRow.qml` 401 | **DONE** | group/ungroup tree, visibility/lock, filter summary, row menu with Properties/Filters, double-click Properties. `22-source-selected.png`, `groups-01-tree-graphite.png` |
+| Scenes | `ScenesPanel.qml`, `SceneRow.qml` | **DONE** | mockup tiles (gradient thumb, live dot, 1 px accent ring), header `+`/lens, transition card with **Configure** + present-but-disabled **Transition** (D1); keyboard reorder, lock, merged arrow navigation, inline refusals. `21-scenes-populated.png`, `parity-full-normal.png` |
+| Sources | `SourcesPanel.qml`, `SourceRow.qml` | **DONE** | 26 px rows, 15 px tree indent, mockup ink/meta/eye/lock; header `+`, new-group, `⋯` (rename/group/ungroup/remove); group/ungroup tree, visibility/lock, double-click Properties. `22-source-selected.png`, `parity-full-normal.png` |
 | Properties | `PropertiesPanel.qml` 485 (closed), `SourcePropertiesDialog.qml` 357 | **DONE** | the dock is replaced by a dialog from the row menu or a double-click (OBS behaviour); the dock stays registered and closed so saved layouts and verify keep it. `dialog-properties-graphite.png`, `303-source-editor-graphite-2.png` |
-| Preview | `PreviewPanel.qml` 817 | **DONE** | H\|V with the zero-readback vertical pane, PGM/PVW chips, safe area + grid, fallback border; one-row header (parity batch). `18b-preview-floating-desktop.png`, `mig-04-preview-graphite.png`, `vertical-preview-live.png`, `parity-dock-chrome-normal.png` |
+| Preview | `PreviewPanel.qml` | **DONE** | one-row header (frame switch leads, H\|V + 1080p chip), 9 px inset, bare PGM tag + centred 18 px scene name, 72 px PVW wedge (amber edge, warn tag, `Fade →` disabled per D2), FerrousChip prevbar; zero-readback vertical ring, safe area + grid, fallback border. `18b-preview-floating-desktop.png`, `vertical-preview-live.png`, `parity-full-normal.png` |
 | Controls | `ControlsPanel.qml` 1143 | **DONE** | session block, three tally rows + the vertical key, live sub-lines and blocked reasons. `53-controls-panel.png`, `mig-07-controls-graphite.png` |
-| Mixer | `MixerPanel.qml` 750 | **DONE** | rows, ballistics, blended zones, device meters, solo/mute keys; boxed INT/PK loudness readouts (parity batch). The band is the mockup's 182 px with two channel columns and a 248 px master; a third row only appears with more than four channels. `54-mixer-panel.png`, `56-mixer-glass.png`, `parity-dock-chrome-normal.png` |
-| Stats | `StatsPanel.qml` 540 | **DONE** | instrument cluster, choose-stats popup, outputs table; spark strip fed by real `frameMs` history only (parity batch). At the approved 186 px column it uses short tracked labels (FPS / RENDER / COMPOSE / DROPPED / GPU) so nothing elides; widen or float it and the full labels return. `69-stats-graphite-2.png`, `70-stats-choose-stats-2.png`, `parity-dock-chrome-normal.png` |
+| Mixer | `MixerPanel.qml`, `ChannelStrip.qml` | **DONE** | mockup band: header chips (LUFS / 48 kHz / clip / Reset), 1 px gutters, 34 px rows with track chips and a UI-only selected row, 7/9 px zone meters, 3 px rail + unity tick + knob, 22 px M/MON keys, `#0d1019` master with INT/TP/LRA boxes; no LIMITER (D3). `54-mixer-panel.png`, `56-mixer-glass.png`, `parity-full-normal.png` |
+| Stats | `StatsPanel.qml` | **DONE** | at the approved 186 px column: spark + ENCODE/COMPOSE/DROPPED/VRAM + GPU/CPU bars (mockup preset, real rows, ENCODE `—` without a counter); wide layout keeps the full instrument list, choose-stats popup and outputs table. `69-stats-graphite-2.png`, `70-stats-choose-stats-2.png`, `parity-full-normal.png` |
 | Performance | `PerformancePanel.qml` 957 | **DONE** | 120-sample frame bars against 16.7 ms, p95 hairline, real passes/frame counters (no invented ms), utilisation graphs. `71-performance-graphite-2.png` |
 | Ferrous Link | `LinkPanel.qml` 748 | **DONE** | sender and receiver tables at ≥700 px, wrapped metric grid below; per-mille loss/late, decode p50/p95, reset, health rule in the footer. `271-link-graphite-2.png` |
 | Browser | `BrowserPanel.qml` 173 | **OUT (chrome)** | WebView2 is a native child; only the frame is ours |

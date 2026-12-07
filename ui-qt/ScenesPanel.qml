@@ -20,11 +20,15 @@ Rectangle {
     // Tile that opened the scene context menu.
     property int contextIndex: -1
 
-    // Dock chrome (C03): the KDDW title bar already names the panel, so the
-    // guest draws only the 28 px action rail. `dockActive` is the current-tab
-    // marker; `dockCommand` forwards Float/Close to Main.qml, which owns KDDW.
+    // Dock chrome (mockup `.dockh`): the KDDW title bar is the single 30 px
+    // header. The guest registers the mockup's header actions (the "+" add key
+    // and the search lens) through DockActions; Float/Close stay on the title
+    // bar's own keys. `dockActive` is still the current-tab marker.
     property bool dockActive: false
     signal dockCommand(string command)
+    // The mockup's header lens: the shell's command palette already searches
+    // scenes and sources, so the lens opens it rather than being a dead glyph.
+    signal paletteRequested()
 
     // Keyboard surface: the GridView owns focus and arrow navigation (see
     // keyNavigationEnabled below). The alias is also read by the --verify a11y
@@ -348,30 +352,34 @@ Rectangle {
     radius: 0
     border.width: 0
 
+    // The mockup's Scenes header (ui-studio-v4.html:180): "+" then the search
+    // lens, right-aligned. Registered with the title bar (DockActions) so the
+    // dock has ONE 30 px header, not a title bar plus a rail row.
+    Component {
+        id: headerActions
+
+        Row {
+            spacing: Theme.space1
+
+            DockHeaderKey {
+                glyph: "\uE710"                     // Segoe MDL2 Add
+                label: qsTr("Add scene")
+                onTriggered: root.addSceneNow()
+            }
+
+            DockHeaderKey {
+                glyph: "\uE721"                     // Segoe MDL2 Search
+                label: qsTr("Search scenes")
+                onTriggered: root.paletteRequested()
+            }
+        }
+    }
+
+    Component.onDestruction: DockActions.unregister("Scenes")
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
-
-        DockRail {
-            Layout.fillWidth: true
-            active: root.dockActive
-            label: engineBridge.scenes.length === 1
-                   ? qsTr("1 scene")
-                   : qsTr("%1 scenes").arg(engineBridge.scenes.length)
-            showAdd: true
-            showRemove: true
-            showEdit: true
-            addTooltip: qsTr("Add scene")
-            removeTooltip: qsTr("Remove scene")
-            editTooltip: qsTr("Rename scene")
-            removeEnabled: engineBridge.scenes.length > 1
-            editEnabled: engineBridge.scenes.length > 0
-            onAddRequested: root.addSceneNow()
-            onRemoveRequested: root.removeSelected()
-            onEditRequested: root.beginRenameSelected()
-            onFloatRequested: root.dockCommand("float")
-            onCloseRequested: root.dockCommand("close")
-        }
 
         ColumnLayout {
             Layout.fillWidth: true
@@ -473,10 +481,10 @@ Rectangle {
                         y: 0
                         width: Math.max(0, scenes.cellWidth - root.tileGutter)
                         height: Math.max(0, scenes.cellHeight - root.tileGutter)
-                        radius: Theme.radiusSm
+                        radius: Theme.radiusControl
                         color: addHover.hovered ? Theme.hover : "transparent"
                         border.width: Theme.borderWidth
-                        border.color: addHover.hovered ? Theme.hoverBorder : Theme.lineSoft
+                        border.color: addHover.hovered ? Theme.hoverBorder : Theme.border
 
                         HoverHandler { id: addHover }
 
@@ -534,27 +542,26 @@ Rectangle {
                 onSecondaryClicked: root.dockCommand("diagnostics")
             }
 
-            // Transition card: the mockup's `.trans` block, under the grid, in
-            // the same 8 px inset. It reads the engine's collection document and
-            // its one action opens the per-scene transition editor, the same
-            // entry point the context menu uses. The mockup's primary
-            // "Transition" button (switch now) has no ABI — there is no
-            // set_program-with-transition — so it is not drawn as a dead control.
+            // Transition card: the mockup's `.trans` block (ui-studio-v4.html:66-68,187-190),
+            // under the grid in the same 8 px inset: row 1 is the TRANSITION kicker and the
+            // collection summary, row 2 the ghost Configure and the primary Transition keys.
+            // The primary "Transition" (switch now with the collection transition) has no ABI —
+            // there is no set_program-with-transition — so it is present but disabled (owner D1).
             Rectangle {
                 id: transitionCard
                 Layout.fillWidth: true
                 implicitHeight: cardColumn.implicitHeight + 2 * Theme.space3
                 visible: engineBridge.scenes.length > 0
-                radius: Theme.radiusSm
+                radius: Theme.radiusControl
                 color: Theme.surface
                 border.width: Theme.borderWidth
-                border.color: Theme.lineSoft
+                border.color: Theme.border
 
                 ColumnLayout {
                     id: cardColumn
                     anchors.fill: parent
                     anchors.margins: Theme.space3
-                    spacing: Theme.space2
+                    spacing: Theme.space1 + Theme.space2   // mockup `.trans .l+.l{margin-top:6px}`
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -576,7 +583,7 @@ Rectangle {
                             elide: Text.ElideRight
                             color: Theme.muted
                             font.family: Theme.monoFont
-                            font.pixelSize: Theme.fontMeta
+                            font.pixelSize: Theme.fontTable
 
                             HoverHandler { id: valueHover }
 
@@ -587,13 +594,38 @@ Rectangle {
                         }
                     }
 
-                    FerrousButton {
+                    RowLayout {
                         Layout.fillWidth: true
-                        text: qsTr("Configure transition…")
-                        compact: true
-                        enabled: root.selectedIndex >= 0
-                                 && root.selectedIndex < engineBridge.scenes.length
-                        onClicked: root.openSceneTransition(root.selectedIndex)
+                        spacing: Theme.space2
+
+                        FerrousButton {
+                            Layout.fillWidth: true
+                            text: qsTr("Configure")
+                            compact: true
+                            ghost: true
+                            implicitHeight: Theme.scaled(22)
+                            Accessible.name: qsTr("Configure transition…")
+                            enabled: root.selectedIndex >= 0
+                                     && root.selectedIndex < engineBridge.scenes.length
+                            onClicked: root.openSceneTransition(root.selectedIndex)
+                        }
+
+                        FerrousButton {
+                            Layout.fillWidth: true
+                            text: qsTr("Transition")
+                            compact: true
+                            accent: true
+                            implicitHeight: Theme.scaled(22)
+                            // Owner D1: present and disabled — the engine has no
+                            // switch-with-transition call, and a live key would be a
+                            // control that cannot do what it says.
+                            enabled: false
+                            Accessible.name: qsTr("Transition to the selected scene")
+                            Accessible.description: qsTr("Needs Studio Mode: the engine has no switch-with-transition call yet")
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("Needs Studio Mode: the engine has no switch-with-transition call yet")
+                            ToolTip.delay: 400
+                        }
                     }
                 }
             }
@@ -675,6 +707,7 @@ Rectangle {
     }
 
     Component.onCompleted: {
+        DockActions.register("Scenes", headerActions)
         root.selectedIndex = engineBridge.activeScene
         root.selectedScene = engineBridge.activeSceneName
         root.refreshSceneFacts()

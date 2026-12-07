@@ -149,3 +149,75 @@ Two known costs / open points, not silently dropped:
   1.31:1 on the panel — below the 3:1 floor `docs/A11Y-GAPS.md` §3 set for identifying edges. The
   kit keeps `fieldEdge`/`selectedEdge` (≥3:1) on inputs and selected controls; a decorative sweep of
   tile/hairline borders toward `--line` is queued as its own step, inputs stay gated.
+
+### 2026-12-06 — 1:1 surface batch (all six mockup docks + every panel header)
+
+Owner: "Make everything a 1:1 with the mockup… do not stop until the UI is 1:1 parity with the
+entire mockup." This batch closes the structural gap the earlier batches left open: the build was
+still **two headers per dock** (KDDW title bar + DockRail) and the panels still carried pre-mockup
+bodies. Evidence capture: `ui-qt/build/verify/parity-full-normal.png` (normal run, fresh layout,
+1440 x 860), startup/settled columns 176 / 226 / stats 186 / band 182.
+
+**Header fold (all 13 docks).** `DockActions.qml` (new singleton): a panel registers a Component of
+header actions keyed by its KDDW title — `register` (right-aligned, after the mockup's `grow`),
+`registerLead` (hugging the kicker), `registerKicker` (header text override without renaming the
+dock). `FerrousTitleBar.qml` renders exactly one 30 px `.dockh` row: 9 px uppercase tracked faint
+kicker, lead actions, right actions, then the quiet Float/Close keys (`DockHeaderKey.qml`, 24 px,
+named, Tab-focusable — the mockup draws no keys but removing them strands the user). Scenes,
+Sources, Preview, Stats, Mixer, Filters, Controls, Performance, Properties, Link, TikTok and TikTok
+Chat no longer draw a rail row; the seven non-mockup docks had no dock actions at all (their rails
+were text facts + a Float/Close duplicate), so their headers are now kicker + keys with nothing
+lost. The mixer registers the kicker "Audio" (its dock stays titled "Mixer" for layout files).
+
+**Shared components.** `FerrousChip.qml` (new): the mockup `.chip` — 22 px, mono 10 DemiBold,
+letter-spacing 0.5, 999 pill, 1 px `--line`, tones plain / acc / clip / live. `FerrousSegmented`
+restyled to `.seg`: `--raise` well (Theme.surface, radius 6), DARK `--panel` selected tile
+(radius 3, 10 px, no weight shift) — the inverse of the old raised-surface tile. `FerrousButton`
+gained `ghost` (transparent fill, `.btn.ghost`) and `liveChip` (`.chip.live` #ff4d6d; ink stays
+dark at 5.8:1 — white on #ff4d6d is 3.2:1). `Theme.qml` gained the mockup-exact literals the
+palettes cannot carry (`mockLive/Good/Warn/Well/Shell/Inset/ClipCap/Box/Master/TrOff/TrOn/KnobA/B/
+Edge/KeyA/B/HotInk/MonInk/Tag/Ink`, `lockOff/On`, `clipInk`, `radius6/3/2`) — theme.rs status
+tokens untouched.
+
+**Surfaces, mockup line → change.**
+* App bar (`Toolbar.qml`): shell fill (`.appbar background:var(--shell)`), full `--line` bottom
+  rule, muted context kind, 29 px cmdk on `#05070d` radius 6, kbd radius 3 / 17 px, REC live pill
+  (#ff4d6d, 24 px, mono 10), trailing `⋯` 26 px ghost, lens glyph as `\uE721` (was a raw literal).
+* Scenes (`ScenesPanel.qml`, `SceneRow.qml`): header `+` and lens (opens the command palette);
+  tiles radius 8, `.thumb` gradient with 5 px `--live` dot and a 1 px accent ring; removed the
+  invented picture glyph, "N src" label, in-tile rule and selected bold name (the mockup has none);
+  transitions card radius 8 with the ghost **Configure** and the primary **Transition** present and
+  disabled (D1, no switch-with-transition ABI).
+* Sources (`SourcesPanel.qml`, `SourceRow.qml`): header `+` / new-group / `⋯` (rename, group,
+  ungroup, remove); rows 26 px radius 6, 15 px icon column, 15 px child indent, 6 px gaps,
+  `--text` names, faint meta, `--accent2` eye, `#5d6779`/`#9db4ff` lock.
+* Preview (`PreviewPanel.qml`): header fold (frame switch leads; H|V + 1080p chip right — the H|V
+  switch is the build's one sanctioned addition), 9 px `.prevwrap` inset, bare 9 px PGM tag at 8/6,
+  18 px `#eaf1ff` centred scene name, black screen edge, `.duo` gap 8 with the wedge bottom-aligned
+  at 72 px, PVW wedge radius 8 + `rgba(255,192,77,.55)` edge + bare warn PVW tag + 6 px gap,
+  `Fade →` present and disabled (D2 empty state), prevbar gap 6 with FerrousChip guides.
+* Stats (`StatsPanel.qml`): header fold (gear → choose-statistics kept); `.st` padding 8/9, gap 6;
+  spark bars with the accent2 → 22 % vertical gradient; at the approved 186 px column the body is
+  the mockup cluster — ENCODE / COMPOSE / DROPPED / VRAM, then GPU and CPU each over a 4 px
+  accent→accent2 bar on `#05070d`; wide layout keeps the full instrument list and outputs table.
+  Values come from the bridge's own rows (ENCODE prints `—`: no encode-time counter exists).
+* Mixer (`MixerPanel.qml`, `ChannelStrip.qml`): header chips `− LUFS` (acc, real EBU R128 I),
+  `48 kHz` (compile-time engine rate), clip chip (real latches, hidden at 0) and Reset; band
+  1 px `--line` gutters, `.mcol` padding 4/6, master 248 px on `#0d1019`; rows 34 px radius 6,
+  2 px left edge + accentSoft when selected, `.trs` chips (real track mask), 7 px hmeters (master
+  9) with the mockup zone blend, `#141c2e` inset, `#eaf1ff` hold and `#241016`→`--live` clip cap;
+  3 px vol rail on `#05070d`, unity tick, `#5a6577→#2b3240` knob; 22 px keys with the mockup's
+  amber M-on / cyan MON-on states; master INT/TP/LRA boxes on `#0b0e18`. No LIMITER row (D3).
+
+**Evidence / gates.** Full build green; a11y smoke 330–332 PASS (contrast pairs 0 below 4.5, focus
+chain 0 unnamed — the new `DockHeaderKey`/`FerrousChip` stops are named); capture above. The full
+`--verify` suite is still deferred (GPU busy with the owner's local model) and is the release gate.
+
+**Deviations, stated not hidden.** ENCODE reads `—` (no counter in the ABI); no bitrate in the
+preview rate chip and no Snapshot chip (no data, no capture path); Stats keeps the real gear for
+its preset picker instead of a decorative `⋯`; the mixer master draws the real Devices + LUFS chips
+where the mockup draws M/◉ (the audio ABI has no master mute/monitor); the unity tick sits at the
+true 0 dB (90.9 %) rather than the mockup's arbitrary 78 %; the master fader is kept (the mockup
+shows only its readout) so the shipped post-mix gain is not stranded; the Transition and Fade keys
+are present-but-disabled per D1/D2; the outputs table appears only in the wide stats layout; glow
+shadows in the mockup are solid colours (no blur passes).

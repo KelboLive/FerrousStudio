@@ -8,8 +8,9 @@ import com.kdab.dockwidgets 2.0
 // Theme singleton into scope — same-module files get that scope for free, URL-loaded ones do not.
 //
 // It replaces KDDW's SystemPalette-driven TitleBar.qml with the kit's dock header
-// (docs/mockups/ui-studio-v4.html ".dockh"): 30 px, the dock's name as a tracked 10 px kicker,
-// a 1 px rule underneath, and 24 px keys for Float / Close drawn in the shell's own state model
+// (docs/mockups/ui-studio-v4.html ".dockh"): 30 px, the dock's name as a tracked 9 px
+// kicker, the dock's registered actions beside it (DockActions.qml), a 1 px rule
+// underneath, and 24 px keys for Float / Close drawn in the shell's own state model
 // (hover +4.5 % white, 2 px focus ring, disabled 40 %). It derives from TitleBarBase, which owns
 // the drag area, the double-click handler and the C++ wiring (titleBarCpp), exactly as KDDW
 // documents for custom title bars. Floating windows load the same file.
@@ -26,76 +27,63 @@ TitleBarBase {
     Accessible.role: Accessible.ToolBar
     Accessible.name: qsTr("%1 panel header").arg(root.title)
 
-    // One 24 px key. `glyph` is a Segoe MDL2 code point.
-    component TitleKey: Rectangle {
-        id: key
-
-        property string glyph: ""
-        property string label: ""
-        signal triggered()
-
-        width: Theme.controlSm
-        height: Theme.controlSm
-        radius: Theme.radiusSm
-        color: !key.enabled ? "transparent"
-               : keyMouse.pressed ? Theme.pressed
-               : keyMouse.containsMouse ? Theme.hover : "transparent"
-        opacity: key.enabled ? 1 : Theme.disabledOpacity
-        activeFocusOnTab: true
-
-        Accessible.role: Accessible.Button
-        Accessible.name: key.label
-        Accessible.onPressAction: key.triggered()
-        Keys.onReturnPressed: key.triggered()
-        Keys.onSpacePressed: key.triggered()
-
-        Text {
-            anchors.centerIn: parent
-            text: key.glyph
-            color: keyMouse.containsMouse ? Theme.text : Theme.muted
-            font.family: Theme.iconFont
-            font.pixelSize: Theme.iconSm
-            Accessible.ignored: true
-        }
-
-        // Focus ring: drawn over the key, never changes layout (a click does not take focus).
-        Rectangle {
-            anchors.fill: parent
-            radius: parent.radius
-            color: "transparent"
-            border.width: Theme.focusWidth
-            border.color: Theme.focusRing
-            visible: key.activeFocus
-        }
-
-        MouseArea {
-            id: keyMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            enabled: key.enabled
-            onClicked: key.triggered()
-        }
-    }
-
-    // The dock's name: a kicker, brighter while this dock holds focus.
+    // The dock's name: the mockup's `.kicker` — 9 px uppercase tracked faint,
+    // brighter while this dock holds focus. The mockup sets 9.5 px; Qt 6.8.3
+    // drops a fractional pixelSize, so 9 (Theme.qml's integer ramp).
+    // Width is capped against the right action row (not the lead row, which
+    // sits after it) so elision works without a circular anchor.
     Text {
         id: kicker
         anchors.left: parent.left
         anchors.leftMargin: Theme.space3 + Theme.space1
-        anchors.right: keys.left
-        anchors.rightMargin: Theme.space3
         anchors.verticalCenter: parent.verticalCenter
-        text: root.title
+        width: Math.min(implicitWidth, actions.x - x - Theme.space3)
+        text: DockActions.kickerFor(root.title) !== "" ? DockActions.kickerFor(root.title)
+                                                       : root.title
         color: root.isFocused ? Theme.text : Theme.faint
         font.family: Theme.uiFont
-        font.pixelSize: Theme.fontMeta
-        font.weight: Font.DemiBold
+        font.pixelSize: Theme.fontMicro
         font.capitalization: Font.AllUppercase
         font.letterSpacing: 1.2
         elide: Text.ElideRight
         Accessible.ignored: true
     }
 
+    // Lead actions: the mockup's `.dockh` splits its content around a `grow`
+    // spacer — the preview's segmented switch and the mixer's LUFS / 48 kHz
+    // chips hug the kicker; "+"/"⌕" and the clip/Reset chips sit right. Panels
+    // register the lead half through DockActions.registerLead.
+    Row {
+        id: lead
+        anchors.left: kicker.right
+        anchors.leftMargin: Theme.space2 + 1   // mockup .dockh gap: 7px
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Theme.space1 + 1              // mockup .dockh gap: 7px
+
+        Loader {
+            sourceComponent: DockActions.leadComponentFor(root.title)
+        }
+    }
+
+    // The mockup's `.dockh` carries the dock's own actions beside the kicker
+    // ("+" and the search lens on Scenes, the segmented view switch on
+    // Preview…). Panels register a Component of those actions through
+    // DockActions.qml keyed by their dock title; this Loader instantiates it.
+    // Without an entry the row is empty and the header is kicker + keys alone.
+    Row {
+        id: actions
+        anchors.right: keys.left
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Theme.space1
+
+        Loader {
+            sourceComponent: DockActions.componentFor(root.title)
+        }
+    }
+
+    // Float/Close are KDDW's own contract with the dock (drag, undock, close);
+    // the mockup's header draws no keys, but removing them would strand the
+    // user. They sit last, quiet, in the same key visual as the panel actions.
     Row {
         id: keys
         anchors.right: parent.right
@@ -103,21 +91,21 @@ TitleBarBase {
         anchors.verticalCenter: parent.verticalCenter
         spacing: Theme.space1
 
-        TitleKey {
+        DockHeaderKey {
             visible: root.minimizeButtonVisible
             glyph: "\uE921"
             label: qsTr("Minimize %1").arg(root.title)
             onTriggered: root.minimizeButtonClicked()
         }
 
-        TitleKey {
+        DockHeaderKey {
             visible: root.floatButtonVisible
             glyph: "\uE8A7"
             label: qsTr("Float %1").arg(root.title)
             onTriggered: root.floatButtonClicked()
         }
 
-        TitleKey {
+        DockHeaderKey {
             visible: root.maximizeButtonVisible
             glyph: root.maximizeUsesRestoreIcon ? "\uE923" : "\uE922"
             label: root.maximizeUsesRestoreIcon ? qsTr("Restore %1").arg(root.title)
@@ -125,7 +113,7 @@ TitleBarBase {
             onTriggered: root.maximizeButtonClicked()
         }
 
-        TitleKey {
+        DockHeaderKey {
             enabled: root.closeButtonEnabled
             glyph: "\uE711"
             label: qsTr("Close %1").arg(root.title)

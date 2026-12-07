@@ -399,20 +399,20 @@ Rectangle {
 
     function openAddMenu() {
         addMenu.rebuild()
-        // The popup is parented to this panel, so its x/y are panel-relative; decide the room
-        // above/below in window coordinates and place it wholly on screen. It may extend to the
-        // right of a narrow dock (the rail only has room for icons).
-        const point = rail.mapToItem(addMenu.parent, 0, rail.height + 2)
-        const sceneY = addMenu.parent.mapToItem(null, 0, point.y).y
+        // The popup is parented to this panel, so its x/y are panel-relative; the mockup's
+        // header "+" now lives in the KDDW title bar (DockActions), so the menu drops from the
+        // panel's own top edge and is placed wholly on screen when there is room.
+        const topY = root.mapToItem(addMenu.parent, 0, 0).y
+        const sceneY = addMenu.parent.mapToItem(null, 0, topY).y
         const winHeight = Window.window ? Window.window.height : 900
         const winWidth = Window.window ? Window.window.width : 1456
         const below = winHeight - sceneY - 12
-        const above = sceneY - rail.height - 12
+        const above = sceneY - 12
         const openUp = below < 420 && above > below
         addMenu.width = Math.max(240, Math.min(340, winWidth - 24))
         addMenu.maxHeight = Math.min(500, Math.max(220, openUp ? above : below))
         addMenu.x = Theme.space3
-        addMenu.y = openUp ? point.y - rail.height - addMenu.height - 4 : point.y
+        addMenu.y = openUp ? topY - addMenu.height - 4 : topY + 2
         addMenu.open()
     }
 
@@ -528,32 +528,84 @@ Rectangle {
     radius: 0
     border.width: 0
 
+    // The mockup's Sources header (ui-studio-v4.html:195): "+" add source, the
+    // group key, then "⋯" for the dock-level actions (rename / remove / ungroup)
+    // that used to live on the rail. Registered through DockActions so the dock
+    // has ONE 30 px header; Float/Close stay on the title bar's own keys.
+    Component {
+        id: headerActions
+
+        Row {
+            spacing: Theme.space1
+
+            DockHeaderKey {
+                glyph: "\uE710"                     // Segoe MDL2 Add
+                label: qsTr("Add source")
+                onTriggered: root.openAddMenu()
+            }
+
+            DockHeaderKey {
+                glyph: "\uE8F4"                     // Segoe MDL2 NewFolder (mockup "▤")
+                label: qsTr("New group")
+                onTriggered: root.newEmptyGroup()
+            }
+
+            DockHeaderKey {
+                id: sourcesMoreKey
+                glyph: "\uE712"                     // Segoe MDL2 More
+                label: qsTr("More source actions")
+                onTriggered: sourcesHeaderMenu.open()
+
+                Menu {
+                    id: sourcesHeaderMenu
+                    parent: sourcesMoreKey
+                    y: sourcesMoreKey.height
+                    width: Theme.scaled(220)
+
+                    background: Rectangle {
+                        color: Theme.popupFill
+                        radius: Theme.radiusSm
+                        border.width: Theme.borderWidth
+                        border.color: Theme.border
+                    }
+
+                    MenuItem {
+                        text: qsTr("Rename source")
+                        enabled: root.selectedSourceId >= 0
+                        onTriggered: root.beginRenameSelected()
+                    }
+
+                    MenuItem {
+                        text: qsTr("Group selected")
+                        enabled: root.groupTargets().length > 0
+                        onTriggered: root.groupSelected()
+                    }
+
+                    MenuItem {
+                        text: qsTr("Ungroup")
+                        enabled: {
+                            const row = root.selectedRow()
+                            return row !== null && row.isGroup === true
+                        }
+                        onTriggered: root.ungroupSelected()
+                    }
+
+                    MenuItem {
+                        text: qsTr("Remove source")
+                        enabled: engineBridge.sources.length > 0
+                        onTriggered: root.removeSelected()
+                    }
+                }
+            }
+        }
+    }
+
+    Component.onCompleted: DockActions.register("Sources", headerActions)
+    Component.onDestruction: DockActions.unregister("Sources")
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
-
-        DockRail {
-            id: rail
-            Layout.fillWidth: true
-            active: root.dockActive
-            label: engineBridge.sources.length === 1
-                   ? qsTr("1 source")
-                   : qsTr("%1 sources").arg(engineBridge.sources.length)
-            detail: engineBridge.activeSceneName
-            showAdd: true
-            showRemove: true
-            showEdit: true
-            addTooltip: qsTr("Add source")
-            removeTooltip: qsTr("Remove source")
-            editTooltip: qsTr("Rename source")
-            removeEnabled: engineBridge.sources.length > 0
-            editEnabled: engineBridge.sources.length > 0
-            onAddRequested: root.openAddMenu()
-            onRemoveRequested: root.removeSelected()
-            onEditRequested: root.beginRenameSelected()
-            onFloatRequested: root.dockCommand("float")
-            onCloseRequested: root.dockCommand("close")
-        }
 
         // The list, then the filter section. No left/right margin here: the row owns its 12 px
         // leading inset and 8 px trailing gap (C05), and the filter section pads itself the same

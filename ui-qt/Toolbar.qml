@@ -105,7 +105,12 @@ Rectangle {
     }
 
     implicitHeight: Theme.scaled(44)
-    color: Theme.chrome
+    // Mockup `.appbar` (ui-studio-v4.html:40): `background:var(--shell)` — the
+    // #070912 shell between bg and panel, one step darker than the panels.
+    // Studio Glass keeps its 72 % chrome film (two stacked films would erase
+    // the blobs); high contrast stays black.
+    color: Theme.highContrast ? "#000000"
+                              : (Theme.glassy ? Theme.chrome : Theme.mockShell)
     Accessible.role: Accessible.ToolBar
     Accessible.name: qsTr("App bar")
 
@@ -114,7 +119,9 @@ Rectangle {
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         height: 1
-        color: Theme.lineSoft
+        // .appbar `border-bottom:1px solid var(--line)` — the full line, not
+        // the softened lineSoft hairline.
+        color: Theme.border
     }
 
     // Context chip: "Collection  Streaming". A readout, not a button: the name is the value.
@@ -141,7 +148,8 @@ Rectangle {
 
             Text {
                 text: ctx.kind
-                color: Theme.faint
+                // .ctx{color:var(--muted)} — the kind is the secondary half.
+                color: Theme.muted
                 font.family: Theme.uiFont
                 font.pixelSize: Theme.fontTable
                 anchors.verticalCenter: parent.verticalCenter
@@ -190,6 +198,8 @@ Rectangle {
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMeta
             font.weight: Font.DemiBold
+            // .chip{font:600 10px;letter-spacing:.05em}
+            font.letterSpacing: 0.5
         }
 
         ToolTip.visible: num.tooltip !== "" && numHover.hovered
@@ -199,12 +209,13 @@ Rectangle {
 
     // The command-palette entry: a field-shaped button, 250 px, "Ctrl+K" key hint on the right.
     // Not a TextField: typing happens in the palette, so the bar never holds a second editor.
+    // Mockup `.cmdk` (ui-studio-v4.html:45): 250 x 29, radius 6, `#05070d` well fill, 1 px --line.
     component CommandEntry: Item {
         id: entry
 
         signal activated()
 
-        implicitHeight: Theme.controlMd
+        implicitHeight: Theme.scaled(29)
         activeFocusOnTab: true
         Accessible.role: Accessible.Button
         Accessible.name: qsTr("Command palette")
@@ -219,9 +230,10 @@ Rectangle {
 
         Rectangle {
             anchors.fill: parent
-            radius: Theme.radiusControl
-            color: entryHover.hovered ? Theme.lerp(Theme.bg, Qt.rgba(1, 1, 1, 1), 0.045)
-                                      : Theme.bg
+            radius: Theme.radius6
+            color: entryHover.hovered
+                   ? Theme.lerp(Theme.mockWell, Qt.rgba(1, 1, 1, 1), 0.045)
+                   : Theme.mockWell
             border.width: entry.activeFocus ? Theme.focusWidth : Theme.borderWidth
             border.color: entry.activeFocus ? Theme.focusRing : Theme.border
         }
@@ -231,7 +243,7 @@ Rectangle {
             anchors.left: parent.left
             anchors.leftMargin: Theme.space3
             anchors.verticalCenter: parent.verticalCenter
-            text: ""
+            text: "\uE721"
             color: Theme.faint
             font.family: Theme.iconFont
             font.pixelSize: Theme.iconSm
@@ -258,9 +270,9 @@ Rectangle {
             anchors.right: parent.right
             anchors.rightMargin: Theme.space3
             anchors.verticalCenter: parent.verticalCenter
-            width: kbdText.implicitWidth + Theme.space3
-            height: Theme.scaled(18)
-            radius: Theme.radiusBadge
+            width: kbdText.implicitWidth + Theme.scaled(10)   // .cmdk kbd padding: 2px 5px
+            height: Theme.scaled(17)
+            radius: Theme.radius3
             color: "transparent"
             border.width: Theme.borderWidth
             border.color: Theme.border
@@ -353,7 +365,14 @@ Rectangle {
                   : controlsBridge.record.pending ? qsTr("Starting…")
                                                   : qsTr("Record")
             compact: true
-            implicitHeight: Theme.controlMd
+            // The mockup's `.chip.live`: 10 px mono, tracked, on #ff4d6d with no
+            // border (ui-studio-v4.html:28,173). Ink stays dark for AA (3.2:1
+            // white); radius 999 keeps the pill through both states.
+            liveChip: live
+            implicitHeight: live ? Theme.controlSm : Theme.controlMd
+            font.family: live ? Theme.monoFont : Theme.uiFont
+            font.pixelSize: live ? Theme.fontMeta : Theme.fontTable
+            font.letterSpacing: live ? 0.5 : 0
             accent: !live
             danger: live
             // Live is the mockup's red pill (radius 999); idle stays a control-radius button.
@@ -377,12 +396,16 @@ Rectangle {
 
         // The one trailing key of the approved bar ("..."): it opens the whole View menu, which
         // now also carries Layout and Stream. The id stays `viewButton` for the focus hooks.
+        // Mockup `.btn.ghost` at 26 px (ui-studio-v4.html:34,174): transparent fill, 1 px line,
+        // radius 6.
         FerrousButton {
             id: viewButton
             iconOnly: true
             glyph: "\uE712"
-            implicitHeight: Theme.controlMd
-            implicitWidth: Theme.controlMd
+            implicitHeight: Theme.scaled(26)
+            implicitWidth: Theme.scaled(26)
+            radius: Theme.radius6
+            ghost: true
             Accessible.name: qsTr("View and more")
             Accessible.description: qsTr("View menu: panels, layout, appearance, stream")
             ToolTip.visible: hovered

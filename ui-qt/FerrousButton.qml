@@ -29,6 +29,14 @@ Button {
 
     property bool accent: false
     property bool danger: false
+    // The mockup's `.chip.live` fill (#ff4d6d) on the app bar's REC pill. A
+    // separate flag from `danger` because danger stays the theme's own rec
+    // token everywhere else; the label ink stays the AA-safe dark ink
+    // (white on #ff4d6d is 3.2:1 — the mockup's white fails the text floor).
+    property bool liveChip: false
+    // The mockup's `.btn.ghost` (transparent fill, 1 px line): the app bar's
+    // trailing key, the Scenes Configure button, the prevbar chips.
+    property bool ghost: false
     property bool compact: false
     property bool selected: false
     // Icon-only button: 24x24 hit area with a 16 px Segoe MDL2 glyph. Always set
@@ -53,8 +61,12 @@ Button {
             return Theme.accentSoft
         if (control.accent)
             return Theme.accent
+        if (control.liveChip)
+            return Theme.mockLive
         if (control.danger)
             return Theme.rec
+        if (control.ghost)
+            return "transparent"
         return Theme.surface
     }
 
@@ -89,7 +101,7 @@ Button {
         border.width: Theme.focusWidth
         // Dark ink would disappear against the panel; on an accent/danger fill
         // the ring is text-coloured, on every other fill it is the accent.
-        border.color: (control.accent || control.danger) ? Theme.text : Theme.accent
+        border.color: (control.accent || control.danger || control.liveChip) ? Theme.text : Theme.accent
         // visualFocus is activeFocus restricted to the keyboard (Tab / shortcut),
         // so a mouse click focuses the button without drawing the ring. A call
         // site that replaces `background` draws its own focus treatment
@@ -112,6 +124,8 @@ Button {
             // (Broadcast's white on #ff3b30 was 3.55:1).
             if (control.danger)
                 return "#120306";
+            if (control.liveChip)
+                return "#120306";
             if (control.accent)
                 return Theme.accentInk;
             if (control.selected || control.checked)
@@ -133,6 +147,15 @@ Button {
             // longer dims itself on top of that (0.40 fill x 0.40 item = 0.16).
             if (!control.enabled)
                 return control.restFill;
+            // A transparent rest fill cannot be "lifted" (lift keeps the alpha),
+            // so the ghost's hover/press are the kit's own wallpaper values.
+            if (control.ghost) {
+                if (control.down)
+                    return Theme.pressed;
+                if (hover.hovered)
+                    return Theme.hover;
+                return "transparent";
+            }
             if (control.down)
                 return Theme.shade(control.restFill, 0.92);
             if (hover.hovered)
@@ -143,7 +166,7 @@ Button {
         border.color: {
             if (!control.enabled)
                 return Theme.border;
-            if (control.accent || control.danger)
+            if (control.accent || control.danger || control.liveChip)
                 return "transparent";
             if (control.selected || control.checked)
                 return Theme.selectedEdge;

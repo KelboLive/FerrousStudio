@@ -61,15 +61,18 @@ Item {
     property bool multiSelected: false
 
     // --------------------------------------------------------------- the grid
-    // One 12 px step per group level (docs/mockups/*: `.row.child` indents once).
-    readonly property real indent: row.depth * Theme.space4
-    // Width of everything left of the name: the row's leading inset, the indent and the glyph.
-    readonly property real leadWidth: Theme.space4 + row.indent + Theme.iconSm + Theme.space3
-    // Width of the lock slot and the eye, with their gaps; the click target stops before the lock.
-    readonly property real tailWidth: Theme.iconSm + Theme.space3 + Theme.iconSm + Theme.space3
+    // The mockup's row grid (ui-studio-v4.html:71-79): 15 px icon column, name,
+    // meta, eye; 6 px gaps, 6 px side padding, 26 px rows. Each group level
+    // indents 15 px (`.row.child{padding-left:21px}` minus the row's own 6).
+    readonly property real indent: row.depth * 15
+    // Width of everything left of the name: the row's 6 px inset, the indent,
+    // the 15 px icon column and the 6 px gap.
+    readonly property real leadWidth: 6 + row.indent + 15 + 6
+    // Width of the lock slot and the eye, with their 6 px gaps; the click target stops before the lock.
+    readonly property real tailWidth: Theme.iconSm + 6 + Theme.iconSm + 6
     // Where the row body (name + meta) starts. A group's leading slot is the chevron and is its
     // own target; a member's is a decorative glyph, so a click on it selects the row.
-    readonly property real bodyInset: row.isGroup ? row.leadWidth : (Theme.space4 + row.indent)
+    readonly property real bodyInset: row.isGroup ? row.leadWidth : (6 + row.indent)
     // The fixed meta column: 46 px, the mockup's tabular column.
     readonly property int metaWidth: 46
     readonly property bool dimmed: row.sourceVisible && !row.effectiveVisible
@@ -115,11 +118,11 @@ Item {
             return row.childCount > 0 ? String(row.childCount) : qsTr("group")
         return row.kindShort
     }
-    // The state tone paints the meta (the same rule the old chip used); a plain fact stays faint
-    // at rest and lifts to muted on the lighter selected/hover fill.
+    // The state tone paints the meta (the same rule the old chip used); a plain fact stays the
+    // mockup's faint `.meta` (:76).
     readonly property color metaColor: {
         if (row.stateText === "")
-            return (row.selected || hover.hovered) ? Theme.muted : Theme.faint
+            return Theme.faint
         if (row.stateTone === "synthetic")
             return Theme.accent
         if (row.stateTone === "error")
@@ -127,7 +130,7 @@ Item {
         return Theme.muted
     }
 
-    implicitHeight: Theme.rowDock
+    implicitHeight: Theme.scaled(26)
     z: dragOffset !== 0 ? 100 : 0
 
     Accessible.role: Accessible.ListItem
@@ -160,7 +163,7 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        radius: Theme.radiusSm
+        radius: Theme.radius6
         color: row.selected ? Theme.accentSoft
                             : (row.multiSelected ? Theme.hover
                                                  : (hover.hovered ? Theme.hover : "transparent"))
@@ -197,8 +200,8 @@ Item {
         id: content
         anchors.fill: parent
         anchors.leftMargin: row.leadWidth
-        anchors.rightMargin: Theme.space3
-        spacing: Theme.space3
+        anchors.rightMargin: 6                     // .row padding: 0 6px
+        spacing: 6                                 // .row gap: 6px
         // The mockup's `.row.dim > *`: one fade for the whole content block, not a colour per
         // part. Background, focus ring and insertion line are outside this item, so a faded row
         // still shows its selection and its drop target.
@@ -250,10 +253,12 @@ Item {
             Layout.fillWidth: true
             text: row.label
             elide: Text.ElideRight
-            color: (row.selected || hover.hovered) ? Theme.text : Theme.muted
+            // `.row` inherits the body ink (no per-state colour in the mockup);
+            // selection is the wash + the 2 px accent edge.
+            color: Theme.text
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontBody
-            font.weight: row.selected ? Font.DemiBold : Font.Normal
+            font.weight: Font.Normal
             Behavior on color { ColorAnimation { duration: Theme.animMs } }
         }
 
@@ -302,7 +307,8 @@ Item {
 
                 ShapePath {
                     fillColor: "transparent"
-                    strokeColor: row.locked ? Theme.accent : Theme.muted
+                    // .row .lock{color:#5d6779}, .lock.on{color:#9db4ff} (:80-81).
+                    strokeColor: row.locked ? Theme.lockOn : Theme.lockOff
                     strokeWidth: 1.7
                     capStyle: ShapePath.RoundCap
                     joinStyle: ShapePath.RoundJoin
@@ -344,7 +350,9 @@ Item {
                 anchors.centerIn: parent
                 // E7B3 "View" / E7B4 "Hide" from Segoe MDL2 Assets.
                 text: row.sourceVisible ? "\uE7B3" : "\uE7B4"
-                color: row.sourceVisible ? Theme.muted : Theme.faint
+                // .row .eye{color:var(--accent2)}; the mockup's hidden row paints
+                // the slash-eye #3f4859.
+                color: row.sourceVisible ? Theme.accent2 : Theme.mockTrOff
                 font.family: Theme.iconFont
                 font.pixelSize: Theme.iconSm
                 // Decorative: the name lives on the click target below.

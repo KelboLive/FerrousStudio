@@ -25,7 +25,10 @@ Rectangle {
     property var hostWindow: null
     readonly property bool detached: hostWindow !== null && root.window !== hostWindow
 
-    // Dock chrome (C03).
+    // Dock chrome: the KDDW title bar is this dock's single 30 px header
+    // (mockup `.dockh`); Float/Close are its own keys. The rail's "Last 30 s" /
+    // stale fact is dropped and the dock registers no header actions, so there
+    // is no second row. `dockActive` stays the current-tab marker.
     property bool dockActive: false
     signal dockCommand(string command)
 
@@ -469,18 +472,6 @@ Rectangle {
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
-
-        DockRail {
-            Layout.fillWidth: true
-            active: root.dockActive
-            // Not "Performance": that word is already the tab title (C03).
-            label: qsTr("Last 30 s")
-            detail: statsBridge.stale
-                    ? qsTr("Stale · %1").arg(statsBridge.sampleState)
-                    : (verifyMode ? statsBridge.statusText : "")
-            onFloatRequested: root.dockCommand("float")
-            onCloseRequested: root.dockCommand("close")
-        }
 
         ScrollView {
             // Page Up/Down and Home/End belong to the scroll area, not to a

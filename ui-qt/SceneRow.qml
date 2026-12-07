@@ -271,21 +271,23 @@ Item {
         anchors.bottomMargin: row.gutter
         visible: row.tile
 
-        // Active glow: a painted 1 px halo, not a shadow (elevation level 0
-        // never gets a shadow, docs/UI-REFRESH.md §3.5).
+        // Active ring: the mockup's `.tile.on` outline — `box-shadow:0 0 0 1px
+        // var(--accent)` is a 1 px accent ring outside the tile edge. The soft
+        // drop shadow in the mockup is a blur (GPU budget: no glow passes).
         Rectangle {
             anchors.fill: parent
-            anchors.margins: -Theme.space1
-            radius: Theme.radiusSm + Theme.space1
-            color: row.selected || row.live
-                   ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.12)
-                   : "transparent"
+            anchors.margins: -Theme.borderWidth
+            radius: Theme.radiusControl + Theme.borderWidth
+            color: "transparent"
+            border.width: Theme.borderWidth
+            border.color: Theme.accent
+            visible: row.selected || row.live
         }
 
         Rectangle {
             id: tileFill
             anchors.fill: parent
-            radius: Theme.radiusSm
+            radius: Theme.radiusControl
             // The mockup keeps the tile fill and moves the border, so the active
             // tile is not a second selection wash on top of the thumb's tint.
             color: tileMouse.pressed ? Theme.pressed
@@ -294,82 +296,65 @@ Item {
             clip: true
             Behavior on color { ColorAnimation { duration: Theme.animMs } }
 
-            // ---- thumb area: the mockup's 40 px picture, as an inset screen.
-            // ferrous_engine_collection_json carries names, items and
-            // transitions, not frames, so there is no per-scene image to draw:
-            // this is a placeholder with the source count (the row's "3 src"),
-            // never an invented thumbnail.
+            // ---- thumb area: the mockup's 40 px placeholder picture (`.tile
+            // .thumb`, ui-studio-v4.html:59-61): a linear 135° gradient from
+            // #101728 through #16203a(60%) to #0b0f18, under a radial accent
+            // wash. ferrous_engine_collection_json carries no frames, so this
+            // is a gradient, not an invented image or glyph. Rectangle
+            // gradients are linear only; the radial wash is drawn as a soft
+            // top-left tint band (no blur passes).
             Rectangle {
                 id: thumb
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
                 height: row.thumbHeight
-                color: Theme.panelFill
+                gradient: Gradient {
+                    GradientStop { position: 0.0; color: "#101728" }
+                    GradientStop { position: 0.6; color: "#16203a" }
+                    GradientStop { position: 1.0; color: "#0b0f18" }
+                }
+
+                // The mockup's radial accent wash at 30% 20% — two very low-alpha
+                // bands approximate the falloff without a blur or a shader pass.
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    width: parent.width * 0.5
+                    height: parent.height * 0.5
+                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.06)
+                }
 
                 Rectangle {
-                    anchors.fill: parent
-                    visible: row.selected || row.live
-                    color: Qt.rgba(Theme.accent.r, Theme.accent.g,
-                                   Theme.accent.b, 0.12)
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    width: parent.width * 0.75
+                    height: parent.height * 0.75
+                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.035)
                 }
 
-                Text {
-                    anchors.centerIn: parent
-                    text: "\uE8A5"          // Segoe MDL2 picture, as the empty state
-                    color: row.selected || row.live ? Theme.accent : Theme.faint
-                    font.family: Theme.iconFont
-                    font.pixelSize: Theme.iconMd
-                }
-
-                Text {
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    anchors.margins: Theme.space2
-                    text: row.sourceCount + " src"
-                    color: Theme.faint
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontMicro
-                }
-
-                // Soft halo + 6 px dot: the live tally, top-right as in the mockup.
+                // The mockup's 5 px live dot (`.tile .dot`): top-right, --live.
+                // The mockup's glow is a blur; the solid dot carries it.
                 Rectangle {
                     visible: row.live
-                    x: thumb.width - width - Theme.space2
-                    y: Theme.space2
-                    width: 10
-                    height: 10
+                    x: thumb.width - width - 4     // .tile .dot{right:4px;top:4px}
+                    y: 4
+                    width: 5
+                    height: 5
                     radius: Theme.pill(height)
-                    color: Qt.rgba(Theme.live.r, Theme.live.g, Theme.live.b, 0.28)
+                    color: Theme.mockLive
                 }
-
-                Rectangle {
-                    visible: row.live
-                    x: thumb.width - width - Theme.space2 - Theme.space1
-                    y: Theme.space2 + Theme.space1
-                    width: 6
-                    height: 6
-                    radius: Theme.pill(height)
-                    color: Theme.live
-                }
-            }
-
-            // The 1 px rule between the thumb and the name.
-            Rectangle {
-                id: nameRule
-                y: row.thumbHeight
-                width: parent.width
-                height: Theme.dividerWidth
-                color: Theme.lineSoft
             }
 
             RowLayout {
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.top: nameRule.bottom
+                anchors.top: thumb.bottom
                 anchors.bottom: parent.bottom
-                anchors.leftMargin: Theme.space2
-                anchors.rightMargin: Theme.space2
+                anchors.leftMargin: 6              // .tile .nm{padding:5px 6px}
+                anchors.rightMargin: 6
+                anchors.topMargin: 5
+                anchors.bottomMargin: 5
                 spacing: Theme.space1
 
                 Text {
@@ -377,14 +362,12 @@ Item {
                     text: row.label
                     elide: Text.ElideRight
                     maximumLineCount: 1
-                    color: (row.selected || row.live || hover.hovered)
-                           ? Theme.text : Theme.muted
+                    color: Theme.text
                     font.family: Theme.uiFont
                     // 11 px: the mockup's 10.5 rounded up. Qt 6.8.3 silently
                     // drops a fractional font.pixelSize, so the ramp is integer.
                     font.pixelSize: Theme.fontTable
-                    font.weight: row.selected || row.live ? Font.DemiBold
-                                                          : Font.Normal
+                    font.weight: Font.Normal
                     Behavior on color { ColorAnimation { duration: Theme.animMs } }
                 }
 
@@ -404,13 +387,13 @@ Item {
         // the thumb would lose its top edge.
         Rectangle {
             anchors.fill: tileFill
-            radius: Theme.radiusSm
+            radius: Theme.radiusControl
             color: "transparent"
             border.width: row.keyboardCurrent ? Theme.focusWidth : Theme.borderWidth
             border.color: row.keyboardCurrent ? Theme.text
                         : (row.selected || row.live) ? Theme.accent
                         : hover.hovered ? Theme.hoverBorder
-                        : Theme.lineSoft
+                        : Theme.border
             Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
         }
 

@@ -1732,6 +1732,7 @@ ApplicationWindow {
                     onDockCommand: function (command) {
                         root.runDockCommand("scenes", command)
                     }
+                    onPaletteRequested: root.openPalette()
                     onSceneActivated: function (name) { root.sceneName = name }
                 }
             }

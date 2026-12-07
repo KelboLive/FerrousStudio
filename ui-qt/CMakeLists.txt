@@ -124,6 +124,7 @@ qt_add_executable(ferrous_qt
 )
 
 set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+set_source_files_properties(DockActions.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
 # Windows exe icon. Without a .rc resource the executable carries the generic
 # Windows icon, which is what the taskbar, Alt-Tab, the installer and the
@@ -196,6 +197,9 @@ set(FERROUS_QML_FILES
     FerrousSegmented.qml
     FerrousEmptyState.qml
     FerrousBanner.qml
+    FerrousChip.qml
+    DockActions.qml
+    DockHeaderKey.qml
     FerrousField.qml
     FerrousCheck.qml
     FerrousCombo.qml

@@ -346,16 +346,9 @@ Rectangle {
         anchors.fill: parent
         spacing: 0
 
-        // KDDW owns the 30 px title bar; this is the one header a dock guest has.
-        // No ⋯ menu: Main.qml has no dockCommand wiring for "tiktok-chat" yet, so
-        // a menu that cannot float or close the dock would be a dead action.
-        DockRail {
-            Layout.fillWidth: true
-            label: root.kindCount === 1 ? qsTr("1 row") : qsTr("%1 rows").arg(root.kindCount)
-            detail: tiktokBridge.watching.length > 0 ? "@" + tiktokBridge.watching
-                                                     : tiktokBridge.chatStatusText
-            showMenu: false
-        }
+        // The KDDW title bar is this dock's single 30 px header (mockup
+        // `.dockh`): it carries Float/Close, the rail's row-count/handle fact is
+        // dropped, and there are no header actions.
 
         // ------------------------------------------------------- six numbers
         Rectangle {

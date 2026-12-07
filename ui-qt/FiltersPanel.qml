@@ -16,7 +16,11 @@ Rectangle {
     property real selectedSourceId: -1
     property string presetStatus: ""
 
-    // Dock chrome (C03).
+    // Dock chrome: the KDDW title bar is this dock's single 30 px header
+    // (mockup `.dockh`); Float/Close are its own keys. The rail's filter-kind
+    // fact ("Audio filters") is dropped and the dock registers no header
+    // actions, so there is no second row. `dockActive` stays the current-tab
+    // marker.
     property bool dockActive: false
     signal dockCommand(string command)
 
@@ -82,18 +86,6 @@ Rectangle {
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
-
-        DockRail {
-            Layout.fillWidth: true
-            active: root.dockActive
-            label: filtersBridge.available
-                   ? (filtersBridge.media === "audio" ? qsTr("Audio filters")
-                                                      : qsTr("Video filters"))
-                   : qsTr("Filters unavailable")
-            showMenu: true
-            onFloatRequested: root.dockCommand("float")
-            onCloseRequested: root.dockCommand("close")
-        }
 
         ColumnLayout {
             Layout.fillWidth: true

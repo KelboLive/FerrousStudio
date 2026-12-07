@@ -1,0 +1,73 @@
+import QtQuick
+import FerrousShell 1.0
+
+// The mockup's `.chip` (docs/mockups/ui-studio-v4.html:26-29), one component
+// for every pill in the studio: app-bar counters, the preview header's
+// resolution chip, the mixer band's loudness/clip/reset chips, the prevbar
+// toggles.
+//
+//     .chip{font:600 10px var(--mono);letter-spacing:.05em;padding:3px 8px;
+//           border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+//
+// Tones map the mockup's three chip variants verbatim:
+//   plain  transparent fill, 1 px --line, --muted ink
+//   acc    --accent ink, border rgba(accent,.45), fill rgba(accent,.15)
+//   clip   #ff9dac ink, border rgba(live,.5), fill rgba(live,.12)
+//   live   white on --live, no border (the REC pill)
+// `checked` is the shell's own state for toggle chips the mockup only shows at
+// rest (Safe area / Grid): the acc family, so a latched guide reads as a lit
+// chip rather than a filled FerrousButton.
+Rectangle {
+    id: chip
+
+    property string text: ""
+    // plain | acc | clip | live
+    property string tone: "plain"
+    property bool checked: false
+    signal clicked()
+
+    height: 22
+    width: label.implicitWidth + Theme.space3 * 2
+    radius: Theme.pill(height)
+    border.width: Theme.borderWidth
+    color: chip.checked || chip.tone === "acc"
+           ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.15)
+           : chip.tone === "clip" ? Qt.rgba(0xff / 255, 0x4d / 255, 0x6d / 255, 0.12)
+           : chip.tone === "live" ? Theme.mockLive
+           : "transparent"
+    border.color: chip.checked || chip.tone === "acc"
+                  ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+                  : chip.tone === "clip" ? Qt.rgba(0xff / 255, 0x4d / 255, 0x6d / 255, 0.5)
+                  : chip.tone === "live" ? "transparent"
+                  : Theme.border
+
+    Accessible.role: Accessible.Button
+    Accessible.name: chip.text
+    Accessible.checked: chip.checked
+    Accessible.onPressAction: chip.clicked()
+    Keys.onReturnPressed: chip.clicked()
+    Keys.onSpacePressed: chip.clicked()
+    activeFocusOnTab: true
+
+    Text {
+        id: label
+        anchors.centerIn: parent
+        text: chip.text
+        color: chip.checked || chip.tone === "acc" ? Theme.accent
+               : chip.tone === "clip" ? Theme.clipInk
+               : chip.tone === "live" ? "#ffffff"
+               : Theme.muted
+        font.family: Theme.monoFont
+        font.pixelSize: Theme.fontMeta
+        font.weight: Font.DemiBold
+        font.letterSpacing: 0.5
+        Accessible.ignored: true
+    }
+
+    MouseArea {
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: chip.clicked()
+    }
+}
