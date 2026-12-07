@@ -595,33 +595,35 @@ void EngineBridge::reset()
     m_mutationTimer.stop();
     m_obsWriteRefreshTimer.stop();
 
-    if (m_engine != nullptr && m_destroy != nullptr) {
-        QElapsedTimer joinClock;
-        joinClock.start();
-        qInfo().noquote() << "[engine] destroying handle" << m_engine
-                          << "(destroy joins any in-flight async start/apply)";
+    if (m_engine != nullptr) {
+        // Detach the handle under the mutex first, then join OUTSIDE it. Holding m_engineMutex
+        // across m_destroy deadlocks: the render thread releases a preview lease from
+        // releaseResources/afterFrameEnd and that call takes the same mutex. Nulling under the
+        // lock is what blocks new render calls (they see no handle); the join itself must not
+        // hold a lock the render thread needs.
+        auto *engineHandle = m_engine;
         {
-            // The scene-graph render thread may be inside acquire/release on
-            // this handle. Block it for the (short) destroy; afterwards it sees
-            // a null handle and falls back to the local producer.
             QMutexLocker lock(&m_engineMutex);
-            // A device switch may be inside a blocking ABI call (up to 5 s).
-            // The handle cannot be destroyed under it, so wait for that one
-            // call; the render thread never takes this mutex.
-            QMutexLocker callLock(&m_engineCallMutex);
-            m_destroy(m_engine);
+            engineHandle = m_engine;
             m_engine = nullptr;
+            ++m_engineEpoch;
+            // A new handle starts with no ring. The consumers re-request on the epoch change; a
+            // stale owner bit here would tell them the ring was already on.
+            m_programRingOwners = 0;
         }
-        qInfo().noquote() << "[engine] destroy/join returned in"
-                          << joinClock.elapsed() << "ms";
-    }
-    {
-        QMutexLocker lock(&m_engineMutex);
-        m_engine = nullptr;
-        ++m_engineEpoch;
-        // A new handle starts with no ring. The consumers re-request on the epoch change; a
-        // stale owner bit here would tell them the ring was already on.
-        m_programRingOwners = 0;
+        if (engineHandle != nullptr && m_destroy != nullptr) {
+            QElapsedTimer joinClock;
+            joinClock.start();
+            qInfo().noquote() << "[engine] destroying handle" << engineHandle
+                              << "(destroy joins any in-flight async start/apply)";
+            // A device switch may be inside a blocking ABI call (up to 5 s). The handle cannot be
+            // destroyed under it, so wait for that one call. Render acquire/release do not take
+            // this mutex; they are excluded by the null handle above.
+            QMutexLocker callLock(&m_engineCallMutex);
+            m_destroy(engineHandle);
+            qInfo().noquote() << "[engine] destroy/join returned in"
+                              << joinClock.elapsed() << "ms";
+        }
     }
 
     m_versionString = nullptr;
@@ -5242,6 +5244,10 @@ int EngineBridge::previewSharedAcquire(FerrousSharedPreview *out)
 {
     if (out == nullptr)
         return FERROUS_E_INVALID;
+    // reset() holds m_engineMutex while m_destroy joins the render thread; a render-thread
+    // acquire must not wait for that mutex or destroy deadlocks.
+    if (m_engineDestroying.load(std::memory_order_acquire))
+        return FERROUS_E_NOT_RUNNING;
     QMutexLocker lock(&m_engineMutex);
     if (m_engine == nullptr || m_previewAcquire == nullptr)
         return FERROUS_E_UNSUPPORTED;
@@ -5252,6 +5258,9 @@ int EngineBridge::previewSharedAcquire(FerrousSharedPreview *out)
 
 int EngineBridge::previewSharedRelease(quint64 generation)
 {
+    // See previewSharedAcquire: refused, not queued, while reset() joins the render thread.
+    if (m_engineDestroying.load(std::memory_order_acquire))
+        return FERROUS_E_NOT_RUNNING;
     QMutexLocker lock(&m_engineMutex);
     if (m_engine == nullptr || m_previewRelease == nullptr)
         return FERROUS_E_UNSUPPORTED;
@@ -5308,6 +5317,10 @@ int EngineBridge::previewSharedAcquireTarget(const QString &target, FerrousShare
 {
     if (out == nullptr)
         return FERROUS_E_INVALID;
+    // Render-thread call (studio/vertical panes). reset() detaches the handle under the mutex and
+    // joins outside it, so this never waits on a teardown; the guard is belt-and-braces.
+    if (m_engineDestroying.load(std::memory_order_acquire))
+        return FERROUS_E_NOT_RUNNING;
     QMutexLocker lock(&m_engineMutex);
     if (m_engine == nullptr || m_previewAcquireTarget == nullptr)
         return FERROUS_E_UNSUPPORTED;

@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QLibrary>
 #include <QMutex>
+#include <atomic>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -862,6 +863,9 @@ private:
 
     // Serialises engine-handle use against destroy()/probe() on the GUI thread.
     mutable QMutex m_engineMutex;
+    // True while reset() holds m_engineMutex and m_destroy joins the render thread.
+    // previewSharedAcquire/Release refuse instead of blocking on the held mutex.
+    std::atomic<bool> m_engineDestroying{false};
     quint64 m_engineEpoch = 0;
     // Bit per ProgramRingOwner; reset with the engine handle (a new handle has no ring).
     unsigned m_programRingOwners = 0;
