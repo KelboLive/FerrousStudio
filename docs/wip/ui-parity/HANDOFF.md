@@ -655,3 +655,20 @@ a real service key is still owed, and `docs/wip/perf/STREAM-PROBE.md` says what 
 dev run with `-Pending preview`: `ui-qt\build\bench\run-20261207-165035Z-227d0ee3cf45.json`), the live
 GPU four-state series, the 30-minute packaged soak, installer/clean-VM install, hardware matrix,
 NVDA/mixed-DPI, soundboard audible run, and the preview C1/C2 redesign (parked with measurements).
+
+### 2026-12-07 - dogfood build packaged (`f7effb6`)
+
+`tools/package-qt.ps1` on the committed tree (`f7effb6`, C3 + loudness verdict + stream health) passed
+the payload audit and the staged launch from a temporary clean profile:
+
+- folder `target\qt-package\FerrousStudio-Qt` (383.6 MB), exe `ferrous_qt.exe` 14,922,752 bytes
+  (2026-12-07 12:47);
+- zip `target\qt-package\FerrousStudio-Qt-1.1.6-win64.zip` (165.5 MB);
+- every FFI/runtime staged (KDDW, TikTok, VST3, config, OBS import, pre-flight, diagnostics,
+  migration, remote, vcam, OBS host); KDDW QML module present (dev builds still fall back to the
+  compile-time import dir - a clean machine uses the staged module);
+- package check log `ui-qt\build\verify\package-dogfood.log`, launch stderr under
+  `target\qt-package\verify`.
+
+The old `target\qt-package\FerrousStudio-Qt-1.1.6-Setup.exe` predates this build; the installer was
+not rebuilt (Inno Setup is not installed). Tester guide: `docs/DOGFOODING.md`.
