@@ -416,6 +416,18 @@ void OutputRowModel::setRows(const QVector<Row> &rows)
     }
 }
 
+QString OutputRowModel::activeBitrateText() const
+{
+    // Rows are record / stream / replay / vcam in that order; the first active
+    // one owns the header chip. A running slot without a bitrate yet (the first
+    // sample after start) answers "", so the chip simply omits the segment.
+    for (const Row &row : m_rows) {
+        if (row.active && !row.bitrateText.isEmpty())
+            return row.bitrateText;
+    }
+    return {};
+}
+
 // ---------------------------------------------------------------------------
 // LinkSenderModel
 // ---------------------------------------------------------------------------
@@ -927,6 +939,11 @@ QString StatsBridge::statsSummaryText() const
     if (m_stale)
         parts << QStringLiteral("stale");
     return parts.join(QStringLiteral(" · "));
+}
+
+QString StatsBridge::activeOutputBitrateText() const
+{
+    return m_outputs ? m_outputs->activeBitrateText() : QString();
 }
 
 void StatsBridge::setDockVisible(const QString &id, bool visible)

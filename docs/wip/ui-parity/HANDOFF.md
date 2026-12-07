@@ -211,10 +211,19 @@ tokens untouched.
 
 **Evidence / gates.** Full build green; a11y smoke 330–332 PASS (contrast pairs 0 below 4.5, focus
 chain 0 unnamed — the new `DockHeaderKey`/`FerrousChip` stops are named); capture above. The full
-`--verify` suite is still deferred (GPU busy with the owner's local model) and is the release gate.
+`--verify` suite ran twice on this tree with the GPU released: **655 ticks / 0 failures** before the
+rate-chip addition and **654 ticks / 0 failures / 813.7 s** after it — every case, including the
+vertical pane (438–442). That is the release gate, not deferred any more.
 
-**Deviations, stated not hidden.** ENCODE reads `—` (no counter in the ABI); no bitrate in the
-preview rate chip and no Snapshot chip (no data, no capture path); Stats keeps the real gear for
+**Rate chip bitrate.** `statsbridge` gained `activeOutputBitrateText` (a read over the
+`OutputRowModel` it already maintains — the live output's own text, record/stream/replay/vcam, empty
+when idle; no new sampling, no new timer). The preview chip appends ` · <bitrate>` only when it is
+non-empty, so the mockup's "60.0 fps · 14.2 Mbps" is drawn with a measured value, never a literal.
+
+**Deviations, stated not hidden.** ENCODE reads `—` (no counter in the ABI); the preview rate chip
+appends the live output's own bitrate text (`statsBridge.activeOutputBitrateText`, record/stream/
+replay/vcam from the stats model) and omits the segment when nothing runs — no Snapshot chip (no
+capture path); Stats keeps the real gear for
 its preset picker instead of a decorative `⋯`; the mixer master draws the real Devices + LUFS chips
 where the mockup draws M/◉ (the audio ABI has no master mute/monitor); the unity tick sits at the
 true 0 dB (90.9 %) rather than the mockup's arbitrary 78 %; the master fader is kept (the mockup

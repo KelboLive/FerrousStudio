@@ -158,6 +158,10 @@ public:
 
     void setRows(const QVector<Row> &rows);
     int count() const { return m_rows.size(); }
+    // The live output's own bitrate string (the same text the outputs table
+    // shows). Empty when nothing is running. The preview header's rate chip
+    // reads this so it can show the mockup's "60.0 fps · 14.2 Mbps" honestly.
+    QString activeBitrateText() const;
 
 private:
     QVector<Row> m_rows;
@@ -396,6 +400,9 @@ class StatsBridge final : public QObject
     Q_PROPERTY(int columns READ columns NOTIFY columnsChanged)
     Q_PROPERTY(QStringList visibleStats READ visibleStats NOTIFY visibleStatsChanged)
     Q_PROPERTY(QString statsSummaryText READ statsSummaryText NOTIFY sampleUpdated)
+    // The live output's bitrate text (record/stream/replay/vcam), "" when idle.
+    // Same string the outputs table draws; no extra sampling.
+    Q_PROPERTY(QString activeOutputBitrateText READ activeOutputBitrateText NOTIFY sampleUpdated)
 
     // QML-facing models (constant objects; values change in place).
     Q_PROPERTY(QObject *statRows READ statRows CONSTANT)
@@ -442,6 +449,7 @@ public:
     int columns() const { return m_columns; }
     QStringList visibleStats() const;
     QString statsSummaryText() const;
+    QString activeOutputBitrateText() const;
 
     QObject *statRows() const { return m_groups; }
     QObject *outputRows() const { return m_outputs; }

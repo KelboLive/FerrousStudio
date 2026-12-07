@@ -915,8 +915,13 @@ Rectangle {
                 // The rate readout takes `.chip`'s plain metrics (ui-studio-v4.html:
                 // 26-29) but stays a Rectangle, not a FerrousChip: it reports the
                 // program rate and has no action, so it must not be a focus stop or
-                // answer a press. The text is the real measured rate (or the idle
-                // wording) — no invented bitrate.
+                // `.prevbar`'s rate chip (:223): "60.0 fps · 14.2 Mbps". The
+                // bitrate segment is the live output's own text from the stats
+                // model (record / stream / replay / vcam) and is simply absent
+                // when nothing is running — the mockup's 14.2 is not invented.
+                // A readout, not a button: chips with an action use FerrousChip,
+                // the rate stays a plain Rectangle so it never enters the focus
+                // chain or answers a press.
                 Rectangle {
                     Layout.preferredHeight: 22
                     Layout.alignment: Qt.AlignVCenter
@@ -929,18 +934,23 @@ Rectangle {
                     Text {
                         id: rateLabel
                         anchors.centerIn: parent
-                        text: root.displayFps > 0.5
-                              ? root.displayFps.toFixed(1) + " fps"
-                              : qsTr("compositor idle")
+                        text: (root.displayFps > 0.5
+                               ? root.displayFps.toFixed(1) + " fps"
+                               : qsTr("compositor idle"))
+                              + (statsBridge.activeOutputBitrateText !== ""
+                                 ? " \u00b7 " + statsBridge.activeOutputBitrateText : "")
                         color: root.displayFps > 0.5 ? Theme.muted : Theme.faint
                         font.family: Theme.monoFont
                         font.pixelSize: Theme.fontMeta
                         font.weight: Font.DemiBold
                         font.letterSpacing: 0.5
                         Accessible.role: Accessible.StaticText
-                        Accessible.name: root.displayFps > 0.5
-                                         ? qsTr("Program %1 frames per second").arg(root.displayFps.toFixed(1))
-                                         : qsTr("Compositor idle")
+                        Accessible.name: (root.displayFps > 0.5
+                                          ? qsTr("Program %1 frames per second").arg(root.displayFps.toFixed(1))
+                                          : qsTr("Compositor idle"))
+                                         + (statsBridge.activeOutputBitrateText !== ""
+                                            ? qsTr(", %1").arg(statsBridge.activeOutputBitrateText)
+                                            : "")
                     }
                 }
             }
