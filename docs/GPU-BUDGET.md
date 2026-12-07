@@ -65,7 +65,7 @@ These either remove GPU work or touch only CPU/disk/lifetime:
 | U8 round font sizes | Fewer atlas entries/uploads. |
 | U9–U12 preview/projector/studio/visibility | Remove readbacks, conversions and hidden draws. |
 | U13 performance style | Removes shadows/glass overdraw. |
-| U14 Qt preview mask removal | Removes a full-preview shader pass. |
+| U14 Qt preview mask removal (**implemented 2026-12-07, pending the per-phase `gpu-probe` number**) | Removes the preview's offscreen layer + mask pass: `TextureItem` draws straight into the window and four anti-aliased corner slivers (`Shape`, fill `previewArea.color`/`Theme.bg`, radius `Theme.radiusControl`) replace the mask. Measured saving owed. |
 | P0-1 encoder sharing | Removes an encoder session and its copies. |
 | P0-2 one canvas copy | Removes copies. |
 | P0-4 GPU media frames | Keeps the decoder texture; removes a GPU→CPU readback and a re-upload. |

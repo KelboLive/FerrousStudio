@@ -292,7 +292,7 @@
       "kind": "dll",
       "stagedBy": "windeployqt",
       "licences": ["LGPL-3.0-only", "Qt-SOURCE"],
-      "note": "PreviewPanel.qml MultiEffect"
+      "note": "PreviewPanel.qml keeps the QtQuick.Effects import only; the C3 corners use a Shape"
     },
     {
       "path": "Qt6QuickDialogs2.dll",

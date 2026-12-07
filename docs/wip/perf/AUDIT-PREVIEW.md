@@ -135,6 +135,34 @@ texture imports/s, memory, resize time, idle cost.
   ≥ 0.99 on the interior and the only diff is the 4 corner tiles. Falsifier: if 3D does not fall,
   the layer is not the cost and the mask item stays.
 - **Class:** throughput (GPU).
+- **Landed (2026-12-07, `ui-qt/PreviewPanel.qml` only):** offscreen layer + mask removed. `TextureItem`
+  now draws straight into the window, and a single `Shape` (`QtQuick.Shapes`, one `ShapePath`, the
+  four corner slivers as `PathSvg` subpaths) paints the area outside the rounded rect on top of the
+  picture. Radius is `previewArea.radius` = `Theme.radiusControl` (DPI-scaled `Theme.radiusSm`,
+  clamped to half the smaller side); fill is `previewArea.color` = `Theme.bg` (opaque, not glassy —
+  this pane paints it behind the picture and the mask only ever revealed that fill);
+  `antialiasing: true` to match the mask's filtered edge. Each sliver is a straight-corner polygon
+  closed by the quarter arc (one subpath each) rather than the outer rect + rounded rect as two
+  odd-even subpaths: those two would share their straight edges along all four sides of the
+  picture, which risks a hairline seam over the video; the geometry is the same, not an
+  approximation. Z-order: above `TextureItem`, below the guide layer, `CanvasEditor`, the PGM/scene
+  labels, the fallback chip, the verify fixtures (`z: 20`) and the popup — the same place the
+  masked picture occupied, so the mode-2 scrim still dims the corners. `previewArea`'s 1 px border
+  is unchanged (it draws under its children; the sliver is outside the border's arc). Removed per
+  present: one full-preview offscreen render, one mask lookup, the mask rectangle's own
+  `layer.enabled: true` FBO, and the `layer.smooth` resample of the picture. Vertical canvas and
+  native child paths untouched (their corners were never masked). `import QtQuick.Effects` stays in
+  the file **only** because `windeployqt` staging, `installer/payload.files.iss` and the CI
+  deploy-check require `Qt6QuickEffects.dll` by name; the packaging follow-up drops the import and
+  those entries together (it is now an "unused import" to qmllint, Info severity).
+  **Measurement:** `ui-qt\build\ferrous_qt.exe --bench` → `[qml] compositor fps` unchanged
+  (~95-126; this candidate does not change the present count, C1 does); `gpu-probe` 3D mean down on
+  the preview phase; `--screenshot` before/after compared as a 64x64 crop of each corner (only the
+  corner tiles may differ); `pipeline-budget` PASS; `--verify` preview and canvas-edit blocks green.
+  **Falsifier:** if 3D does not fall, the layer was not the cost and the mask item should not have
+  been touched; if an interior crop differs beyond noise, the removed layer was not an identity
+  round-trip (fractional `previewArea` origin + `layer.smooth`) and the change needs a pixel gate
+  before it lands.
 
 ---
 

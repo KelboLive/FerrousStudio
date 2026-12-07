@@ -80,8 +80,12 @@ every other control works.
 - Preview: `SharedPreviewController` chooses between the engine shared ring
   (`EnginePreviewSource` + `ferrous_preview_shared_*`) and the local
   `VideoProducer` gradient; `TextureItem` samples the engine ring first and
-  falls back per frame. `PreviewController` still owns the optional
-  child-HWND/swap-chain last resort.
+  falls back per frame, drawing straight into the window's own scene graph (no
+  `layer.enabled`, no mask FBO, no offscreen copy). The rounded corners are four
+  anti-aliased corner slivers painted over the picture by one `Shape` in
+  `previewArea.color` (`Theme.bg`) at `Theme.radiusControl` — the C3 approach
+  (U14), described under “Floating the Preview dock”. `PreviewController` still
+  owns the optional child-HWND/swap-chain last resort.
 - Browser: `WebViewHost` hosts a windowed Microsoft WebView2 controller as a
   native child of the Qt top-level, over `BrowserPanel.browserItem`. It is
   created lazily on first open, tracks the placeholder in physical pixels,
@@ -313,8 +317,11 @@ D:\Qt\6.8.3\msvc2022_64\bin\windeployqt.exe --release --qmldir ui-qt ^
 ui-qt\build\ferrous_qt.exe
 ```
 
-`windeployqt` must deploy `Qt6QuickEffects.dll` as well now: `PreviewPanel.qml`
-imports `QtQuick.Effects` for the rounded-corner mask. It does **not** know
+`windeployqt` must still deploy `Qt6QuickEffects.dll`: `PreviewPanel.qml`
+keeps its `QtQuick.Effects` import even though the C3 corner `Shape` no longer
+instantiates any effect, because `installer/payload.files.iss` and the CI
+deploy-check require that DLL by name (the import's header comment says so; drop
+the import and those entries together). It does **not** know
 about KDDW's QML module or WebView2, so the build does the KDDW staging and
 copies `WebView2Loader.dll` itself.
 
@@ -1726,10 +1733,20 @@ texture generation and `imported 340 x 191 BGRA8`. Re-docking the Preview
 (`19-preview-redocked.png`) brings the texture back without restarting the
 producer.
 
-Rounded clipping is done in QML, not with `SetWindowRgn`: the texture layer is
-rendered through a `MultiEffect` whose `maskSource` is a rounded `Rectangle`.
-The QML preview item therefore clips like any other scene-graph content, with
-anti-aliased corners and normal popup/overlay composition.
+Rounded corners are done in QML, not with `SetWindowRgn`, and without an
+offscreen layer: `TextureItem` draws straight into the window, and one `Shape`
+(`cornerOverlay`) paints the four corner slivers over the picture in
+`previewArea.color` (`Theme.bg`). Each sliver is the straight-corner polygon
+closed by the quarter arc of the radius, so the geometry is the rounded rect
+rather than an approximation; `antialiasing: true` feathers the arc like the
+effect's sampling did. The radius is `previewArea.radius` = `Theme.radiusControl`
+(the active palette's `radiusSm`: 8 Graphite, 10 Studio Glass, 4 Broadcast,
+DPI-scaled and clamped to half the smaller side). There is no `layer.enabled`,
+no mask read/write and no `layer.smooth` resample. The QML preview item
+therefore composes like any other scene-graph content, with anti-aliased corners
+and normal popup/overlay composition. The vertical canvas and the native child
+fallback keep their own (square) corners, untouched. The per-phase `gpu-probe`
+before/after for C3 is still owed.
 
 UV orientation needs no flip: D3D's `v=0` is the top row, and
 `QSGSimpleTextureNode` uses top-left window coordinates. The green top edge,
@@ -4538,7 +4555,7 @@ ui-qt/
   PropertiesPanel.qml      selected source name/kind/visibility + transform, source_info
   TransformRow.qml         label + scrub chip (DragHandler) + slider
   RenameDialog.qml         shared modal rename dialog
-  PreviewPanel.qml         previewArea + TextureItem + rounded mask + overlays
+  PreviewPanel.qml         previewArea + TextureItem + C3 corner Shape + overlays
   BrowserPanel.qml         Browser dock chrome + browserArea WebView2 placeholder
   web/browser-home.html    bundled virtual-host page for the Browser dock
   SoundboardPanel.qml      Soundboard dock: pad grid, header, editor host, hotkeys

@@ -6,6 +6,12 @@ the acceptance matrix, so this document keeps only the material that is still li
 cost with the pane up, which `docs/GPU-BUDGET.md` files as **U1 "conditional idle tick: fewer
 full-window repaints → lower 3D usage"**.
 
+**Corrected 2026-12-07:** the offscreen preview layer + `MultiEffect` mask in §3's cost table was
+removed from `PreviewPanel.qml` (C3: the picture draws straight into the window, four anti-aliased
+`Shape` corner slivers replace the mask). The row and the fill model below are updated; the
+per-phase `gpu-probe` before/after for C3 itself is still owed, so nothing here claims a measured
+C3 win.
+
 ## 0. Where the numbers stand (the matrix that closed the 95 % question)
 
 `%TEMP%\ferrous-gpu-matrix-083532\matrix.txt` (per-engine, per-pid, `tools/gpu-probe.ps1` style):
@@ -191,13 +197,19 @@ Per present with the preview visible (1456×899 = 1.309 Mpx):
 |---|---|
 | window background/clear | 1.309 |
 | item tree (toolbar, dock chrome, panels — ≈ one window area of quads) | 1.309 |
-| preview layer FBO (814×482) + `MultiEffect` mask read+write + composite (`PreviewPanel.qml:108-137`) | 1.568 |
+| preview texture composite (814×482; draws straight into the window, no layer/mask since C3) | 0.392 |
 | present/DWM read of the backbuffer | 1.309 |
-| **total** | **≈ 5.5 Mpx ⇒ 0.053 ms** |
+| **total** | **≈ 4.3 Mpx ⇒ 0.042 ms** |
+
+Before C3, that row covered four steps — the layer FBO render, the `MultiEffect` mask read+write,
+the `layer.smooth` resample and the composite — totalling 1.568 Mpx; the 2026-12-05 table counted
+≈5.5 Mpx and 0.053 ms. The remaining 0.392 Mpx is the composite alone, which every path still pays.
 
 Add the present/queue overhead and compare with the measured floor: the shell at ~130 presents/s
 reads 1.0–1.2 % 3D (`docs/PERFORMANCE.md:30`, `EMPTY-SHELL-FIX.md:108`) ⇒
-`11 ms/s ÷ 130 = 0.085 ms per present`, which brackets the 0.053 ms fill model. Use **0.085 ms**.
+`11 ms/s ÷ 130 = 0.085 ms per present`, which bracketed the old 0.053 ms fill model (the model is
+0.042 ms after C3). Use **0.085 ms** — that pair was measured with the mask still in place, so it is
+now a conservative upper bound; re-measuring the pair on the C3 build is owed.
 
 | presents/s | GPU-busy per second | 3D share |
 |---|---|---|
@@ -212,7 +224,9 @@ the same 0.085 ms/frame at 130 Hz — the difference is purely how many of them 
 
 Cross-check against the only in-hand before/after pair: the encode rows `13.0 % → 12.6 %` = **0.4 pp**
 for removing the pane's repaints entirely. So the honest expectation is **0.4–0.6 pp: 6.1 % →
-5.5–5.7 %**, i.e. 7–10 % of the idle-pane cost. If M1 shows the 130/s is really two presents per
+5.5–5.7 %**, i.e. 7–10 % of the idle-pane cost. C3 removed the layer/mask from that per-present
+cost after this pair was measured, so a U1 run on the C3 build may land at the lower end of the
+range; M1 is still the run that settles it. If M1 shows the 130/s is really two presents per
 request and both are inseparable from one request, the win halves to ~0.3 pp; if it shows the timer
 is already only 62.5 requests and the extra frames are unavoidable, the win is ~0.05 pp (noise) and
 U1 is justified by "idle stays idle" rather than by the counter.

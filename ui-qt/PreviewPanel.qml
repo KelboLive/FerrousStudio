@@ -1,7 +1,14 @@
 import QtQuick
 import QtQuick.Controls
+// Kept deliberately: windeployqt stages Qt6QuickEffects.dll (and the
+// QtQuick/Effects QML module) for this import, and the installer payload and
+// the CI deploy-check both require that DLL by name
+// (installer/payload.files.iss, .github/workflows/qt.yml). The C3 corner
+// overlay in this file no longer instantiates any effect; drop this import
+// only together with those packaging entries.
 import QtQuick.Effects
 import QtQuick.Layouts
+import QtQuick.Shapes
 
 // Centre canvas dock: the program monitor.
 //
@@ -592,19 +599,13 @@ Rectangle {
                                                      + qsTr(" Scene %1.").arg(root.sceneName)
                                                      + (root.nativeFallback ? qsTr(" Native child fallback.") : "")
 
-                            // Shared-texture layer. The MultiEffect mask gives the same
-                            // rounded corners as the old SetWindowRgn path, but in QML and
-                            // with normal scene-graph composition.
+                            // Shared-texture item. It draws straight into the window's own
+                            // scene graph: no layer, no mask pass. The rounded corners are
+                            // painted by cornerOverlay below (C3, AUDIT-PREVIEW.md).
                             Item {
                                 id: textureLayer
                                 anchors.fill: parent
                                 visible: !root.nativeFallback && !root.verticalCanvas
-                                layer.enabled: visible
-                                layer.smooth: true
-                                layer.effect: MultiEffect {
-                                    maskEnabled: true
-                                    maskSource: textureMask
-                                }
 
                                 TextureItem {
                                     id: texturePreview
@@ -614,6 +615,68 @@ Rectangle {
                                     // never black while the engine starts or resizes.
                                     producer: sharedPreview.localProducer
                                     engineProducer: sharedPreview.engineProducer
+                                }
+                            }
+
+                            // Rounded corners without an offscreen layer (C3): the texture is
+                            // rectangular, so the four corner slivers are painted over it in
+                            // the pane's own background colour. Each sliver is the exact
+                            // inverse of the rounded rect at previewArea.radius
+                            // (Theme.radiusControl, DPI scaled) — the straight corner closed
+                            // by the same quarter arc the old MultiEffect mask used — so the
+                            // geometry is not approximated. The fill is previewArea.color
+                            // (Theme.bg, opaque: this pane paints it behind the picture, and
+                            // the mask only ever revealed that fill), which also keeps the
+                            // overlay correct if the token changes.
+                            // Z-order: above the texture, below every guide, badge, chip and
+                            // overlay (declaration order, no z). previewArea's 1 px border is
+                            // painted under its children and the sliver lies outside the
+                            // border's rounded arc, so the border is untouched.
+                            Shape {
+                                id: cornerOverlay
+                                anchors.fill: parent
+                                // Same gate as the texture it follows: the vertical canvas
+                                // and the native child fallback keep their own (square)
+                                // corners, untouched.
+                                visible: textureLayer.visible
+                                // The mask edge was filtered by the effect's sampling; the
+                                // shape has to feather its own arc to match.
+                                antialiasing: true
+
+                                readonly property real cornerRadius: Math.max(0,
+                                                                             Math.min(previewArea.radius,
+                                                                                      width / 2,
+                                                                                      height / 2))
+
+                                // The four slivers, each a "straight corner" polygon closed
+                                // by the quarter arc of the radius. One ShapePath keeps this
+                                // to a handful of cached triangles (rebuilt only when the
+                                // path string changes, i.e. on resize). Two subpaths (outer
+                                // rect + rounded rect, odd-even) would share their straight
+                                // edges with each other and could leave a hairline seam
+                                // along the four sides of the picture; the slivers are
+                                // therefore written out directly.
+                                readonly property string pathData: {
+                                    const w = width
+                                    const h = height
+                                    const r = cornerRadius
+                                    if (w <= 0 || h <= 0 || r <= 0)
+                                        return ""
+                                    return "M 0 0 L " + r + " 0"
+                                         + " A " + r + " " + r + " 0 0 0 0 " + r + " Z"
+                                         + " M " + w + " 0 L " + w + " " + r
+                                         + " A " + r + " " + r + " 0 0 0 " + (w - r) + " 0 Z"
+                                         + " M 0 " + h + " L " + r + " " + h
+                                         + " A " + r + " " + r + " 0 0 1 0 " + (h - r) + " Z"
+                                         + " M " + w + " " + h + " L " + w + " " + (h - r)
+                                         + " A " + r + " " + r + " 0 0 1 " + (w - r) + " " + h + " Z"
+                                }
+
+                                ShapePath {
+                                    fillColor: previewArea.color
+                                    strokeWidth: 0
+                                    strokeColor: "transparent"
+                                    PathSvg { path: cornerOverlay.pathData }
                                 }
                             }
 
@@ -641,15 +704,6 @@ Rectangle {
                                 horizontalAlignment: Text.AlignHCenter
                                 lineHeight: Theme.leadingMeta
                                 lineHeightMode: Text.FixedHeight
-                            }
-
-                            Rectangle {
-                                id: textureMask
-                                anchors.fill: parent
-                                radius: previewArea.radius
-                                color: "white"
-                                visible: false
-                                layer.enabled: true
                             }
 
                             // ------------------------------------------------- guides

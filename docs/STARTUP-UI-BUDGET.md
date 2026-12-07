@@ -210,16 +210,18 @@ Remaining:
 - `EngineBridge` is created and started before `QQmlApplicationEngine::loadFromModule`; the comment
   says the first binding has status. Measure whether the engine start delays the first frame. If it
   does, show the window/QML shell first and let the binding update when `ENGINE_STARTED` arrives.
-- `PreviewPanel.qml:115-124` puts the shared-texture item in a `layer` with a `MultiEffect` mask.
-  That is a full-preview shader pass every frame. A baked rounded mask, a clip that matches the
-  radius, or a mask applied by the producer would remove it. Measure the pass first.
+- `PreviewPanel.qml` no longer puts the shared-texture item in a `layer` with a `MultiEffect`
+  mask (U14/C3, 2026-12-07): `TextureItem` draws straight into the window and four anti-aliased
+  corner slivers (`Shape`, fill `previewArea.color`/`Theme.bg`, radius `Theme.radiusControl`) paint
+  the rounded corners. No offscreen layer, no mask FBO, no per-frame mask shader. The per-phase
+  `gpu-probe` number for the change is still owed.
 - `qt_add_qml_module` gives QML bytecode/cache in release; keep it. Ensure the disk cache path is
   writable and not cleared per launch.
 - Audit `Behavior`/`NumberAnimation` on frequently changing properties; animate only state changes,
   not meters/fps text.
 
-**Accept:** first frame before engine start when the engine is slow; no per-frame mask pass (or a
-measured reason to keep it); idle Qt UI at 0 GPU.
+**Accept:** first frame before engine start when the engine is slow; no per-frame mask pass
+(done — C3, see U14; the per-phase `gpu-probe` number is still owed); idle Qt UI at 0 GPU.
 
 ---
 
@@ -380,17 +382,24 @@ before changing it. Do not remove the visual design by default.
 
 **Accept:** performance mode measurably cheaper; default unchanged.
 
-### U14 — Qt preview `MultiEffect` mask
+### U14 — Qt preview mask (implemented: corner `Shape`, no layer)
 
-**Where:** `ui-qt/PreviewPanel.qml:115-124`.
+**Where:** `ui-qt/PreviewPanel.qml` (`textureLayer` + `cornerOverlay`).
 
-**Why it costs:** a layer + mask shader pass over the preview every frame, just for rounded corners.
+**Why it cost:** the old path wrapped the shared-texture item in `layer.enabled` with a
+`MultiEffect` mask, i.e. a full-preview offscreen render + mask read/write + resample every frame,
+just for rounded corners.
 
-**Fix:** bake the mask into the shared texture path (producer clears outside the radius or writes a
-premultiplied alpha edge), or use a rounded `ShaderEffect` that is cheaper than `MultiEffect`; or
-accept square corners at the smallest sizes. Measure with the Qt RHI.
+**Fix (landed 2026-12-07, C3):** the layer and mask are gone. `TextureItem` draws straight into
+the window's scene graph, and one `Shape` paints four anti-aliased corner slivers over the picture
+in `previewArea.color` (`Theme.bg`), each the straight corner closed by the quarter arc at
+`previewArea.radius` = `Theme.radiusControl` (the active palette's `radiusSm`: 8 Graphite,
+10 Studio Glass, 4 Broadcast, DPI-scaled and clamped to half the smaller side). No offscreen layer,
+no mask FBO, no per-frame mask pass. Vertical canvas and native child fallback unchanged.
 
-**Accept:** one fewer full-preview pass; visual match.
+**Accept:** one fewer full-preview pass; visual match on the four corner tiles. Removed per
+present, but **not yet measured**: the per-phase `gpu-probe` before/after number is owed, so this
+entry stays “implemented, measure owed” rather than a claimed win.
 
 ---
 
@@ -429,7 +438,8 @@ accept square corners at the smallest sizes. Measure with the Qt RHI.
 
 **P2 — Qt shell and polish:**
 
-10. S12/Qt engine-start ordering; U14 preview mask; QML animation audit.
+10. S12/Qt engine-start ordering; QML animation audit. (U14 preview mask: implemented
+    2026-12-07 with the C3 corner `Shape`; the per-phase `gpu-probe` number is still owed.)
 11. U13 performance style flag.
 12. S9/S10/S11 only if measurement says they matter.
 
