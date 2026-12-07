@@ -19,8 +19,9 @@ call (`BETA-RELEASE.md` §8).
 
 The zip is unsigned (owner decision); SmartScreen may warn on first run. Package check:
 `ui-qt\build\verify\package-dogfood.log` (payload audit passed, staged launch from a clean profile
-stayed alive). The installer was **not** rebuilt — Inno Setup is not installed, and the old
-`FerrousStudio-Qt-1.1.6-Setup.exe` in `target\qt-package` predates this build.
+stayed alive). The installer was **not** rebuilt — Inno Setup is not installed; the stale
+`FerrousStudio-Qt-1.1.6-Setup.exe` that used to sit in `target\qt-package` was deleted during the
+2026-12-07 workspace cleanup so it cannot be mistaken for this build.
 
 ## Durable copy (outside the disposable `target\`)
 
