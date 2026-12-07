@@ -40,12 +40,28 @@ baseline; `encode` work mean **1.02 → 0.78 ms**; damage 3.61 → 3.63 % (limit
 `RESULT=PASS`, `report.json` written. The old 0.96× audio figure was mostly the harness denominator;
 the corrected gate is 0.99 and this run is 0.999.
 
-## What is not measured yet
+## Ferrous Link — C4/C5 evidence (2026-12-07)
 
-- Link overload (C4 drop path) needs a 120 fps or 4K run; the queue/hand-off counters are ready.
-- C5 idle release needs the two-process `--pause-poll-at` run; the unit test proves the ring/decode
-  accounting, the working set is not measured.
+C5 idle (two-process `link-idle-check -Mode idle`): **PASS**. 252 pictures skipped while idle
+(25.2/s), **0 decoded** in the last 8 s of the pause while the receiver still received 191,
+a picture within **1 s of resume**, 0 stale polls, 0 disconnects. Working set UNMEASURED (the
+process grew; the ring/decode release is evidenced by the counters and the unit test), never
+claimed as a pass.
+
+C4 stale-job drop (4K120 JPEG, **24 busy CPU processes** deliberately starving the workers, so the
+source outran the encoder): **PASS** — **327 frames skipped by the sender's newest-wins path**
+(624 dropped), hand-off p95 **195 ms** (advisory 150, hard 250) / max **274 ms**, queue budget PASS
+(video max 2 of 3), **0 unexpected disconnects**. The 150 ms advisory is not met under that
+starvation, but latency stayed bounded instead of the pre-fix ~0.5–1 s. On the idle host (even with
+14 busy cores) the queue never overflowed (0 skips), so the earlier "not exercised" results were
+honest; this run is the one that exercised the drop. Real two-machine numbers remain owed on the
+3900X/2070S pair.
+
+## Still not measured
+
 - Receiver memory and A/V offset at a longer duration; two-machine latency/clock offset.
-- The soundboard audible pass, GPU four-state probe, hardware matrix — release checklist items.
-- Preview C1/C2 is parked: baseline compositor 95–98 fps vs 30 fps ring; both attempts regressed or
-  stalled (see PREVIEW-CADENCE-ATTEMPT.md).
+- The soundboard audible pass, GPU four-state probe (including C3's per-phase number), hardware
+  matrix — release checklist items.
+- Preview C1/C2: the first two attempts are recorded in `PREVIEW-CADENCE-ATTEMPT.md`; the current
+  attempt uses two ring consumers (one painting, one prefetched) and is measured with `--bench`
+  when it lands. C3 (no offscreen mask) landed: compositor ~95–98 → 64–65 fps at the same content.

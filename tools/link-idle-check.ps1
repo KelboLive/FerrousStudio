@@ -83,7 +83,7 @@ param(
     [switch]$DryRun,
 
     # overload mode: fps120 = 1080p at 120 fps (the 4090/test box), uhd = 3840x2160 at 60 fps.
-    [ValidateSet("fps120", "uhd")][string]$OverloadPreset = "fps120"
+    [ValidateSet("fps120", "uhd", "uhd120", "8k")][string]$OverloadPreset = "fps120"
 )
 
 $ErrorActionPreference = "Stop"
@@ -675,6 +675,12 @@ function Invoke-Overload {
     if ($OverloadPreset -eq "uhd") {
         $soakArgs += @("-Width", "3840", "-Height", "2160", "-Fps", "60")
         $presetText = "3840x2160 at 60 fps"
+    } elseif ($OverloadPreset -eq "uhd120") {
+        $soakArgs += @("-Width", "3840", "-Height", "2160", "-Fps", "120")
+        $presetText = "3840x2160 at 120 fps"
+    } elseif ($OverloadPreset -eq "8k") {
+        $soakArgs += @("-Width", "7680", "-Height", "4320", "-Fps", "60")
+        $presetText = "7680x4320 at 60 fps"
     } else {
         $soakArgs += @("-Fps", "120")
         $presetText = "1920x1080 at 120 fps"
