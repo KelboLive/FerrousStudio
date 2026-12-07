@@ -441,6 +441,9 @@ ISCC /DAppVersion=<version> installer/FerrousQt.iss
   `installer/FerrousQt.iss`.
 - **Status: PARTIAL** — a local `1.1.6` compile exists (2026-12-05, 121,391,790 bytes,
   `target\qt-package\iscc.log`), but it predates the 2026-12-07 zip. Rebuild after Phase 3.
+- **Tooling blocker on this machine (2026-12-07):** no Inno Setup is installed — `iscc` is not on
+  `PATH` and `C:\Program Files (x86)\Inno Setup 6\ISCC.exe` does not exist. Phase 4.1 is blocked until
+  Inno Setup 6 is installed or the compile is done on the release machine.
 - The installer was **never run** on this machine (`QT-INSTALLER.md`); the clean-machine checks below
   are the evidence.
 
@@ -660,11 +663,29 @@ own dashboard verdict. Never put a stream key in a report, log, screenshot or di
 
 ## 6.6 Hardware matrix (record every row; UNTESTED is not PASS)
 
-The only machine evidenced by this tree is an RTX 4070 Ti SUPER, Windows 11, 2560×1392 at 100 %.
+The only machine evidenced by this tree is an **RTX 4070 Ti SUPER on a Ryzen 9 7950X3D**, Windows 11,
+2560×1392 at 100 %. The intended two-machine topology is:
+
+- **Host / Link sender:** this machine (7950X3D + 4070 Ti SUPER). It captures and encodes the Link
+  pictures; its CPU is fast enough that the sender-side C4 drop path did not fire even at 4K60
+  (loopback overload: p95 127 ms, 0 skipped), so C4 stays unit-tested until the receiving side is
+  exercised.
+- **Receiving + encoding machine:** Ryzen 9 3900X + RTX 2070 SUPER. It decodes the Link feed and
+  runs the streaming/recording encode. The 2070S is **Turing NVENC**: H.264/HEVC encode, **no AV1**.
+  This is the machine that decides whether the real pipeline holds up (CPU JPEG decode + NVENC
+  session + the rest of the app), and it is **UNTESTED**.
+
+Two-machine acceptance (owed): sender on the host, receiver on the 3900X, then a Link source in a
+scene on the 3900X feeding an NVENC stream/record. Record hand-off p95/max, receiver decode rate,
+`frames_idle_skipped`/`audio_chunks_dropped`, queue depth, dropped/skipped output frames, ENCODE ms,
+CPU %, and the 2070S NVENC session/VRAM. The loopback numbers in `RESULTS-PERF-BATCH.md` are a lower
+bound on latency, not the pair's result.
 
 | Case | This machine | Evidence in the tree | Owed coverage |
 |---|---|---|---|
 | NVIDIA (RTX 4070 Ti SUPER) | exercised by verify/soak/package | verify + soak logs above | re-run all gates on the frozen payload |
+| NVIDIA (RTX 2070 SUPER, Turing) | **UNTESTED** | — | two-machine Link receive + NVENC H.264/HEVC stream; no AV1; decode+encode contention on the 3900X |
+| AMD Ryzen 9 3900X | **UNTESTED** | — | CPU JPEG decode at 1080p/4K, Link receive + NVENC output, audio, idle cost |
 | AMD (RDNA) GPU | **UNTESTED** | — | launch, preview, WGC/DXGI, NVENC→FFmpeg encode, device loss |
 | Intel (Arc / iGPU) | **UNTESTED** | — | same; CPU compositor fallback |
 | WGC window capture | **no per-build capture CSV** | — | validation block 4 |
