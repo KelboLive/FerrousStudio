@@ -1,4 +1,26 @@
-# Dogfood build — 2026-12-07
+# Dogfood builds
+
+## Current pin — 2026-12-08 (`qt-dogfood-2026-12-08`)
+
+| Field | Value |
+|---|---|
+| Git tag | `qt-dogfood-2026-12-08` (annotated, local) |
+| Commit | `80d439b` |
+| Shell | `ferrous_qt.exe`, 15,189,504 bytes |
+| Zip | `FerrousStudio-Qt-1.1.6-win64.zip` (168.6 MB) |
+| Zip SHA-256 | `4162740DC3813749E1AA19E15BF370385F3031F9CA324FD8BB94ABDFDC7983D1` |
+| Durable copy | `D:\FerrousStudio-Pins\2026-12-08-dogfood\` (folder + zip + `PIN.md`) |
+
+What it adds over the 2026-12-07 pin: preview **C1/C2** (two-consumer prefetch, presents/paint
+2.0 → 1.16, window 95–98 → 35–37 fps at a 30 fps ring) with the device-loss fix the gate found;
+studio **A1/B4** (`bgra 1.00 → 0.00`, memo); the **platform shell** (tray, report a problem,
+drag-and-drop, clipboard image); multiview and filters A/B designs plus the multiview tile contract;
+the bench `Format-Num`/Link-report fixes; loudness verify cases 452–455. Gate: `--verify` **511 ticks
+/ 0 failures / 643.2 s**, 223 assertions, a11y 140 stops / 0 unnamed.
+
+The installer for this payload is separate — see `docs/QT-INSTALLER.md`.
+
+## Previous pin — 2026-12-07
 
 Pinned for dogfooding and hardware testing. **Local pin only** — the tag has not been pushed,
 signed, uploaded or published; `release/` and `dist/` are untouched. Publishing remains the owner's
