@@ -42,6 +42,7 @@ mod obs_properties;
 mod outputs;
 mod preview;
 mod scenes;
+mod soundboard;
 mod strings;
 mod studio;
 mod transition;
@@ -107,6 +108,14 @@ pub use scenes::{
     ferrous_source_audio_json, ferrous_source_info, ferrous_source_move, ferrous_source_remove,
     ferrous_source_retry, ferrous_source_set_parent, ferrous_source_set_visible,
     ferrous_source_update_json,
+};
+pub use soundboard::{
+    ferrous_soundboard_play, ferrous_soundboard_playing_json, ferrous_soundboard_release,
+    ferrous_soundboard_set_ducking, ferrous_soundboard_stop_all, FerrousSoundPad,
+    FERROUS_SOUND_ID_LEN, FERROUS_SOUND_MAX_DUCK_CHANNELS, FERROUS_SOUND_MAX_DUCK_DB,
+    FERROUS_SOUND_MODE_HOLD, FERROUS_SOUND_MODE_LOOP, FERROUS_SOUND_MODE_ONE_SHOT,
+    FERROUS_SOUND_PATH_LEN, FERROUS_SOUND_RETRIGGER_OVERLAP, FERROUS_SOUND_RETRIGGER_RESTART,
+    FERROUS_SOUND_RETRIGGER_STOP_IF_PLAYING,
 };
 pub use studio::{
     ferrous_scene_set_preview, ferrous_studio_set_enabled, ferrous_studio_state_json,

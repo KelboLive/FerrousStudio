@@ -115,6 +115,58 @@
 #define FERROUS_PREVIEW_FORMAT_RGBA16F 2
 
 /**
+ * A pad that plays once and stops by itself (`FerrousSoundPad::mode`).
+ */
+#define FERROUS_SOUND_MODE_ONE_SHOT 0
+
+/**
+ * A pad that repeats until stopped or released.
+ */
+#define FERROUS_SOUND_MODE_LOOP 1
+
+/**
+ * A pad that plays only while held; [`ferrous_soundboard_release`] stops it.
+ */
+#define FERROUS_SOUND_MODE_HOLD 2
+
+/**
+ * Pressing an already-playing pad starts it over from the beginning.
+ */
+#define FERROUS_SOUND_RETRIGGER_RESTART 0
+
+/**
+ * Pressing an already-playing pad starts a second, overlapping voice (bounded at 16).
+ */
+#define FERROUS_SOUND_RETRIGGER_OVERLAP 1
+
+/**
+ * Pressing an already-playing pad stops it instead of starting another (the toggle rule); the
+ * same call, on a pad that is not playing, starts it.
+ */
+#define FERROUS_SOUND_RETRIGGER_STOP_IF_PLAYING 2
+
+/**
+ * Capacity of `FerrousSoundPad::id`, including the NUL.
+ */
+#define FERROUS_SOUND_ID_LEN 64
+
+/**
+ * Capacity of `FerrousSoundPad::file`, including the NUL. Windows paths can exceed `MAX_PATH`;
+ * this bounds the copy without making the struct unwieldy.
+ */
+#define FERROUS_SOUND_PATH_LEN 1024
+
+/**
+ * The loudest ducking attenuation accepted, in dB. Values below it are clamped; 0 = off.
+ */
+#define FERROUS_SOUND_MAX_DUCK_DB -60.0
+
+/**
+ * Upper bound on the channel list in [`ferrous_soundboard_set_ducking`].
+ */
+#define FERROUS_SOUND_MAX_DUCK_CHANNELS 64
+
+/**
  * Opaque C handle. Created by [`ferrous_engine_create`] or [`ferrous_engine_start_async`],
  * freed only by [`ferrous_engine_destroy`].
  *
@@ -424,6 +476,37 @@ typedef struct FerrousSharedPreview {
      */
     uint64_t serial;
 } FerrousSharedPreview;
+
+/**
+ * One pad to play. Set `struct_size` to `sizeof(FerrousSoundPad)` before the call.
+ *
+ * `id` is the caller's stable pad id (the engine keys its voices and the playing list by it);
+ * `file` is the sound file, normally an absolute path. `volume` is a linear gain on top of the
+ * Soundboard channel's own fader (0.0..=2.0, 1.0 = 0 dB; clamped, NaN rejected).
+ */
+typedef struct FerrousSoundPad {
+    uint32_t struct_size;
+    /**
+     * `FERROUS_SOUND_MODE_*`.
+     */
+    uint8_t mode;
+    /**
+     * `FERROUS_SOUND_RETRIGGER_*`; ignored for `FERROUS_SOUND_MODE_HOLD`.
+     */
+    uint8_t retrigger;
+    /**
+     * Linear gain, 0.0..=2.0 (1.0 = 0 dB).
+     */
+    float volume;
+    /**
+     * Stable pad id, NUL-terminated UTF-8 (empty is rejected).
+     */
+    char id[FERROUS_SOUND_ID_LEN];
+    /**
+     * Sound file, NUL-terminated UTF-8 (empty is rejected; absolute is recommended).
+     */
+    char file[FERROUS_SOUND_PATH_LEN];
+} FerrousSoundPad;
 
 /**
  * Returned when a call succeeded.
@@ -1719,6 +1802,69 @@ FerrousCode ferrous_source_retry(struct FerrousEngine *handle, uint64_t id);
  * `ferrous_string_free`) or null.
  */
 FerrousCode ferrous_source_audio_json(struct FerrousEngine *handle, char **out);
+
+/**
+ * Plays (or, with the stop rule, stops) one pad. `FERROUS_OK` means the command was queued.
+ *
+ * `pad.mode` decides whether it plays once, loops, or plays while held; `pad.retrigger` decides
+ * what a press does to a copy that is already playing (see the module notes). The clip is decoded
+ * on the soundboard thread the first time it is used and cached after that, so a second press of
+ * the same file costs no decode.
+ *
+ * Returns `FERROUS_E_INVALID` for a null `pad`, a too-small `struct_size`, an empty id or file, a
+ * non-finite volume, or an unknown mode/retrigger; `FERROUS_E_NOT_RUNNING`/`FERROUS_E_BUSY` while
+ * the engine is starting, applying settings or stopped.
+ *
+ * # Safety
+ * `handle` must be live; `pad` must point to one readable `FerrousSoundPad`.
+ */
+FerrousCode ferrous_soundboard_play(struct FerrousEngine *handle, const struct FerrousSoundPad *pad);
+
+/**
+ * Releases a Hold-mode pad: the voice a [`ferrous_soundboard_play`] with `FERROUS_SOUND_MODE_HOLD`
+ * started stops. It is a no-op for a OneShot/Loop voice (use the stop rule there) and for an id
+ * that is not sounding.
+ *
+ * # Safety
+ * `handle` must be live; `id` NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_soundboard_release(struct FerrousEngine *handle, const char *id);
+
+/**
+ * Silences every pad, immediately.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_soundboard_stop_all(struct FerrousEngine *handle);
+
+/**
+ * The pads that are audible right now, as `{"ids":["pad-1","pad-2"]}`.
+ *
+ * Non-destructive and cheap (one clone of a small list under a short mutex), so it can be polled
+ * at 2-4 Hz by the dock that lights the pads. Pad ids are the caller's own, untruncated.
+ *
+ * # Safety
+ * `handle` must be live; `out` writable for one `char*` (free with `ferrous_string_free`).
+ */
+FerrousCode ferrous_soundboard_playing_json(struct FerrousEngine *handle, char **out);
+
+/**
+ * Sets live ducking: while any pad sounds, `channels` are attenuated by `db`.
+ *
+ * `db` is in dB, clamped to `-60..=0` (0 = off; a positive value is treated as 0). `channels` is
+ * a JSON array of mixer channel ids (`["mic"]`); null is accepted as an empty list, which clears
+ * the ducked set. Unknown ids are kept (a channel may appear later) but have no effect until one
+ * exists. At most [`FERROUS_SOUND_MAX_DUCK_CHANNELS`] ids are accepted; duplicates are collapsed.
+ * The mix fades rather than snapping, and a channel that leaves the set is released to unity
+ * immediately so it cannot stay stuck quiet.
+ *
+ * Returns `FERROUS_E_INVALID` for a NaN/infinite `db` or malformed channel JSON.
+ *
+ * # Safety
+ * `handle` must be live; `channels` null or NUL-terminated UTF-8 JSON.
+ */
+FerrousCode ferrous_soundboard_set_ducking(struct FerrousEngine *handle, float db, const char *channels);
 
 /**
  * Writes the studio state as JSON.
