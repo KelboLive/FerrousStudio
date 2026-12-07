@@ -520,7 +520,9 @@ impl Renderer {
     }
 
     /// Composes `layers` into `target`'s ring as a side render and publishes it: no read-back, no
-    /// memo, no damage tiles, no prefix cache, no encoder slots. `Ok(None)` when the target has no
+    /// damage tiles, no prefix cache, no encoder slots. [`CanvasTarget::Preview`] additionally keeps
+    /// a memo of the layers it last drew, so an unchanged staging scene reuses its published slot
+    /// (B4); the programme and vertical targets are never memoised. `Ok(None)` when the target has no
     /// live ring (CPU backend, ring not enabled, or a ring that failed and fell back), so the
     /// caller keeps whatever path it had.
     pub fn compose_to_target(

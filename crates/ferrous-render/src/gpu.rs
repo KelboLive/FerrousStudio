@@ -85,6 +85,29 @@ struct TargetRing {
     ring: SharedCanvasRing,
 }
 
+/// B4 step 1: the picture a preview side render last published, with the inputs it was drawn from.
+///
+/// The studio pane is a staging view, and a staging scene is still most of the time: recomposing the
+/// same layers 30 times a second is 30 submits, 30 ring publications and 30 full-canvas clears for
+/// one picture. While `inputs` still describes the layers handed in, the slot the ring published is
+/// the picture those layers produce, so the compose is skipped and that publication stands.
+///
+/// Invalidated by anything that changes the picture:
+/// - a source (frame identity or size), a transform, or a filter plan: `same_inputs` compares all
+///   of them, exactly as the program's memo does;
+/// - a scene/settings change: it arrives as different layers (or a different ring generation);
+/// - the ring's generation: `generation` must still match the ring being composed into, so a
+///   re-enable, a resize/rebuild and a device loss (which builds a new compositor, hence a new memo)
+///   all start from a full compose;
+/// - the target's publication: no published slot means nothing to reuse.
+#[cfg(windows)]
+struct SideMemo {
+    /// Generation of the ring that holds the reused publication.
+    generation: u64,
+    /// What the reused picture was drawn from (`crate::inputs_of`).
+    inputs: crate::Inputs,
+}
+
 /// What the pipeline was asked to do, counted per composition (D8's counts).
 ///
 /// All fields are plain integers: a sample is `Copy`, so collecting counters never allocates. Work
@@ -1000,6 +1023,9 @@ impl GpuCompositor {
             prune_retired_rings();
             self.shared_rings[target.index()] = Some(TargetRing { ring });
             self.shared_last[target.index()] = None;
+            // B4: a new generation holds no preview picture yet, so the memo must not reuse the old
+            // ring's publication.
+            self.side_memo[target.index()] = None;
             if self.shared_live == Some(target) {
                 self.shared_live = None;
             }
@@ -1020,6 +1046,8 @@ impl GpuCompositor {
                 self.shared_retired.push(old.ring);
             }
             self.shared_retired.retain(|r| r.in_use());
+            // B4: nothing is published for this target any more, so nothing is reusable either.
+            self.side_memo[target.index()] = None;
         }
         self.shared_last[target.index()] = None;
         if self.shared_live == Some(target) {
@@ -3145,6 +3173,10 @@ pub struct GpuCompositor {
     shared_retired: Vec<SharedCanvasRing>,
     /// Metadata of the most recently submitted shared slot, per target (published to the shell).
     shared_last: [Option<SharedPreview>; CanvasTarget::SLOTS],
+    /// B4: the last preview side render's inputs, so an unchanged staging scene is not recomposed
+    /// (see [`SideMemo`]). One entry per target; only [`CanvasTarget::Preview`] keeps one.
+    #[cfg(windows)]
+    side_memo: [Option<SideMemo>; CanvasTarget::SLOTS],
     /// The target the next composition goes to. `None` = the private canvas. The program and
     /// vertical targets are drawn by this compositor's own `record`; the preview target is
     /// composed by [`GpuCompositor::compose_side`], which does not go through `record`.
@@ -3537,6 +3569,8 @@ impl GpuCompositor {
             #[cfg(windows)]
             shared_retired: Vec::new(),
             shared_last: [None, None, None],
+            #[cfg(windows)]
+            side_memo: [None, None, None],
             shared_live: None,
             nv12_pool: Vec::new(),
             target_view,
@@ -3894,6 +3928,10 @@ impl GpuCompositor {
         self.side_used.clear();
         self.side_held.clear();
         self.shared_last = [None, None, None];
+        #[cfg(windows)]
+        {
+            self.side_memo = [None, None, None];
+        }
         self.shared_live = None;
         self.perf_pass_ms = None;
         self.perf_yuv_ms = None;
@@ -5666,6 +5704,9 @@ impl GpuCompositor {
         if let (Some(index), Some(slot)) = (shared_target.map(CanvasTarget::index), shared_slot) {
             if let Some(ring) = self.shared_rings[index].as_mut() {
                 self.shared_last[index] = Some(ring.ring.publish(slot));
+                // B4: this slot now holds a picture drawn here, not the one the side render's memo
+                // describes, so nothing about it may be reused.
+                self.side_memo[index] = None;
             }
         }
 
@@ -5727,6 +5768,13 @@ impl GpuCompositor {
     /// or encoder groups, and changes none of the program's counters (only the passes it really
     /// draws are counted).
     ///
+    /// B4 step 1: [`CanvasTarget::Preview`] keeps a memo of the layers it last drew, so a staging
+    /// scene whose inputs are unchanged costs no compose at all — the slot it published is the
+    /// picture those layers produce, and it is returned as-is. Any change to a source, a transform
+    /// or a filter plan (see `same_inputs`), a new ring generation (re-enable, resize/rebuild, device
+    /// loss) or a missing publication forces a full compose. The program and vertical targets are
+    /// never memoised here.
+    ///
     /// Returns `None` when `target` has no ring, or when the ring can no longer stage its fences
     /// (the target is then disabled and the caller falls back to whatever it did before).
     pub fn compose_side(
@@ -5737,7 +5785,19 @@ impl GpuCompositor {
         #[cfg(windows)]
         {
             // No ring: nothing to compose into (the caller keeps its CPU path).
-            self.shared_rings[target.index()].as_ref()?;
+            let generation = self.shared_rings[target.index()]
+                .as_ref()?
+                .ring
+                .generation();
+            // B4: still the same picture in the ring. Nothing to upload, draw, submit or publish:
+            // the publication is returned so the caller's bookkeeping is unchanged.
+            if self.side_memo_reusable(target, generation, layers) {
+                // Hand the frames of the picture already drawn back to their source, exactly as the
+                // start of `prepare_side` would (that draw completed: its ring fence was signalled
+                // before this tick). The slot, the ring's fences and every counter stay as they are.
+                self.side_held.clear();
+                return self.shared_last[target.index()].clone();
+            }
             // Upload and filter first: `prepare_side` may submit the filter encoder, and the ring's
             // signal must stay attached to the submit that writes the slot.
             let (groups, _draw_prefix) = self.prepare_side(layers);
@@ -5753,6 +5813,11 @@ impl GpuCompositor {
                 .ring
                 .publish(slot);
             self.shared_last[target.index()] = Some(published.clone());
+            // Remember what this picture was drawn from, for the next tick's memo decision.
+            self.side_memo[target.index()] = Some(SideMemo {
+                generation,
+                inputs: crate::inputs_of(layers),
+            });
             Some(published)
         }
         #[cfg(not(windows))]
@@ -5760,6 +5825,27 @@ impl GpuCompositor {
             let _ = (target, layers);
             None
         }
+    }
+
+    /// Whether the next side render of `target` would draw exactly the picture the ring already
+    /// holds (B4's preview memo). `generation` is that ring's current generation.
+    #[cfg(windows)]
+    fn side_memo_reusable(
+        &self,
+        target: CanvasTarget,
+        generation: u64,
+        layers: &[Layer<'_>],
+    ) -> bool {
+        // Only the studio preview is memoised: it is the one side-rendered target that runs every
+        // tick of a live pane, and the one whose scene is usually still. The program and vertical
+        // targets publish through `record`, and any other side render keeps drawing when asked.
+        target == CanvasTarget::Preview
+            // Nothing published means nothing to reuse (a fresh generation, or the last compose's
+            // fence could not be staged and the target was disabled).
+            && self.shared_last[target.index()].is_some()
+            && self.side_memo[target.index()].as_ref().is_some_and(|memo| {
+                memo.generation == generation && crate::same_inputs(&memo.inputs, layers)
+            })
     }
 
     /// Composes a scene transition on the GPU and returns the mixed program picture.
@@ -10829,6 +10915,19 @@ mod shared_preview_tests {
         }
     }
 
+    /// A layer drawn at its own place with a filter plan (so a test can rebuild the identical or a
+    /// changed layer for each tick: [`Layer`] is not `Copy`).
+    fn filtered_layer<'a>(
+        frame: &'a VideoFrame,
+        plan: &'a [crate::filters::GpuFilter],
+    ) -> Layer<'a> {
+        Layer {
+            frame,
+            transform: Transform::default(),
+            filters: plan,
+        }
+    }
+
     /// Two targets on one compositor: each publishes its own scene into its own ring under its own
     /// generation, and reading one back does not disturb the other. This is the program/pane
     /// independence the studio pane relies on.
@@ -11076,6 +11175,318 @@ mod shared_preview_tests {
         );
     }
 
+    /// A1, at the compositor: the two states the engine's `studio_costs_program_readback` chooses
+    /// between. While the studio pane holds its preview ring, the program picture is composed with
+    /// no BGRA read-back and the pipelined read-back stays on; the CPU fallback (no ring serving the
+    /// pane) reads it back once per composition, as before.
+    #[test]
+    fn a_held_studio_preview_reads_no_program_bgra_and_keeps_the_pipeline() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-a1-pipeline") else {
+            return;
+        };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip A1 pipeline test: {error:#}");
+                return;
+            }
+        };
+        if compositor.shared_preview_supported().is_err() {
+            eprintln!("skip A1 pipeline test: not Direct3D 12");
+            return;
+        }
+        compositor
+            .enable_shared_target(CanvasTarget::Program, SharedPreviewFormat::Bgra8)
+            .expect("program ring");
+        compositor
+            .enable_shared_target(CanvasTarget::Preview, SharedPreviewFormat::Bgra8)
+            .expect("preview ring");
+
+        // The studio pane: one consumer holds the preview ring, so the pane's picture comes from it.
+        let preview_frame = VideoFrame::solid(W, H, [40, 50, 60, 255]);
+        let held = compositor
+            .compose_side(CanvasTarget::Preview, &[layer_of(&preview_frame)])
+            .expect("preview publication");
+        // The pane's lease, as `Engine::acquire_shared_target` takes it.
+        held.lifetime.consumer_acquire();
+        held.slot_acquired
+            .fetch_max(held.signal_value, Ordering::SeqCst);
+        assert!(
+            compositor.shared_target_held(CanvasTarget::Preview),
+            "the pane holds the preview ring, so it serves the pane"
+        );
+
+        // Ring serving the pane: the engine asks for no BGRA and keeps pipelining.
+        compositor.set_want_bgra(false);
+        let frame = pattern_frame(12);
+        let before = compositor.take_pipeline_counters();
+        compositor.set_shared_preview_live(true);
+        let (primed, primed_current) =
+            compositor.compose_pipelined(&[layer_of(&frame)], Vec::new(), false);
+        let (deferred, deferred_current) =
+            compositor.compose_pipelined(&[layer_of(&frame)], Vec::new(), false);
+        compositor.set_shared_target_live(None);
+        let after = compositor.take_pipeline_counters();
+
+        assert!(
+            primed_current,
+            "the priming call returns the picture it submitted"
+        );
+        assert!(
+            !deferred_current,
+            "the next call returns the frame submitted last time: the pipeline is on"
+        );
+        assert!(
+            primed.data.is_empty() && deferred.data.is_empty(),
+            "no picture comes back to the CPU while the pane is on its ring"
+        );
+        assert_eq!(
+            after.bgra_readbacks - before.bgra_readbacks,
+            0,
+            "the program BGRA read-back is off"
+        );
+        assert_eq!(
+            after.readbacks - before.readbacks,
+            0,
+            "and no other read-back is paid either"
+        );
+        assert!(
+            compositor.shared_target(CanvasTarget::Program).is_some(),
+            "the program still publishes into its ring every frame"
+        );
+
+        // CPU fallback (nothing serves the pane): BGRA on, synchronous, one read-back per picture.
+        compositor.set_want_bgra(true);
+        compositor.set_shared_preview_live(true);
+        let before = compositor.take_pipeline_counters();
+        let out = compositor.compose_into(&[layer_of(&frame)], Vec::new(), false);
+        compositor.set_shared_target_live(None);
+        let after = compositor.take_pipeline_counters();
+        assert_eq!(
+            after.bgra_readbacks - before.bgra_readbacks,
+            1,
+            "the CPU preview fallback reads the program picture back"
+        );
+        assert_eq!(out.data.len(), (W * H * 4) as usize);
+        held.lifetime.consumer_release();
+    }
+
+    /// B4: a still staging scene is not recomposed, and every change that alters the picture
+    /// (a moved layer, a new frame, a different filter plan, a new ring generation) draws it again,
+    /// so the pane never shows a stale picture. A memo hit moves no counter at all.
+    #[test]
+    fn a_static_preview_scene_is_reused_and_any_change_recomposes_it() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-preview-memo") else {
+            return;
+        };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip preview memo test: {error:#}");
+                return;
+            }
+        };
+        if compositor.shared_preview_supported().is_err() {
+            eprintln!("skip preview memo test: not Direct3D 12");
+            return;
+        }
+        compositor
+            .enable_shared_target(CanvasTarget::Preview, SharedPreviewFormat::Bgra8)
+            .expect("preview ring");
+
+        // The pane's centre-left pixel, read from the published slot the way a shell consumer does.
+        let mut readers: HashMap<(u64, u32), D3d11Readback> = HashMap::new();
+        let mut read_px = |meta: &SharedPreview| {
+            let reader = readers
+                .entry((meta.generation, meta.slot))
+                .or_insert_with(|| {
+                    D3d11Readback::new(
+                        luid_from_i64(meta.luid),
+                        HANDLE(meta.handle as *mut _),
+                        HANDLE(meta.fence_handle as *mut _),
+                    )
+                    .expect("open the preview ring on D3D11")
+                });
+            let (pitch, data) = reader.read(meta.signal_value).expect("read the slot");
+            let px = D3d11Readback::pixel(&data, pitch, 4, 4).to_vec();
+            reader
+                .release(meta.free_value)
+                .expect("signal the slot free");
+            px
+        };
+
+        // Still scene: one compose, then one per tick that reuses the publication.
+        let frame_a = VideoFrame::solid(W, H, [10, 20, 30, 255]);
+        let first = compositor
+            .compose_side(CanvasTarget::Preview, &[layer_of(&frame_a)])
+            .expect("first publication");
+        assert_eq!(read_px(&first), [10, 20, 30, 255]);
+
+        // Counters are read as "since the last take": start from zero before the memo tick.
+        let _ = compositor.take_pipeline_counters();
+        let repeat = compositor
+            .compose_side(CanvasTarget::Preview, &[layer_of(&frame_a)])
+            .expect("reused publication");
+        let after = compositor.take_pipeline_counters();
+        assert_eq!(
+            (
+                repeat.generation,
+                repeat.slot,
+                repeat.signal_value,
+                repeat.serial
+            ),
+            (
+                first.generation,
+                first.slot,
+                first.signal_value,
+                first.serial
+            ),
+            "nothing was submitted or published: the same slot is handed back"
+        );
+        assert_eq!(after.compose_passes, 0, "a still scene composes nothing");
+        assert_eq!(after.layer_draws, 0);
+        assert_eq!(after.readbacks, 0);
+        assert_eq!(after.canvas_copies, 0);
+        assert_eq!(after.nv12_passes, 0);
+        assert_eq!(
+            read_px(&repeat),
+            [10, 20, 30, 255],
+            "the ring still holds the picture while the memo reuses it"
+        );
+
+        // A moved layer: recomposed, and the pane shows the new picture (the layer now covers the
+        // right half only, so the sampled pixel is the side render's black clear).
+        let moved = Layer {
+            frame: &frame_a,
+            transform: Transform {
+                x: (W / 2) as f32,
+                ..Default::default()
+            },
+            filters: &[],
+        };
+        let moved_meta = compositor
+            .compose_side(CanvasTarget::Preview, &[moved])
+            .expect("publication after a transform change");
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            1,
+            "a transform change draws the scene again"
+        );
+        assert_eq!(read_px(&moved_meta), [0, 0, 0, 255]);
+
+        // A new source picture: recomposed, and the pane shows it (no stale frame).
+        let frame_b = VideoFrame::solid(W, H, [200, 100, 50, 255]);
+        let source_meta = compositor
+            .compose_side(CanvasTarget::Preview, &[layer_of(&frame_b)])
+            .expect("publication after a source change");
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            1,
+            "a new frame draws the scene again"
+        );
+        assert_eq!(read_px(&source_meta), [200, 100, 50, 255]);
+
+        // A different filter plan on the same frame: recomposed (the memo keys the filter list).
+        let filter = crate::filters::GpuFilter::Scroll { dx: 1.0, dy: 0.0 };
+        let filter_plan = [filter];
+        let filter_meta = compositor
+            .compose_side(
+                CanvasTarget::Preview,
+                &[filtered_layer(&frame_b, &filter_plan)],
+            )
+            .expect("publication after a filter change");
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            1,
+            "a filter plan change draws the scene again"
+        );
+        // The same layer set is still one picture: a second identical call is reused.
+        let filter_again = compositor
+            .compose_side(
+                CanvasTarget::Preview,
+                &[filtered_layer(&frame_b, &filter_plan)],
+            )
+            .expect("reused publication");
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            0,
+            "the filtered picture is memoised like any other"
+        );
+        assert_eq!(filter_again.serial, filter_meta.serial);
+
+        // A new ring generation (a re-enable, a resize/rebuild; a device loss builds a whole new
+        // compositor, which has no memo at all): the identical layers must be drawn into it.
+        let old_generation = filter_meta.generation;
+        compositor
+            .enable_shared_target(CanvasTarget::Preview, SharedPreviewFormat::Bgra8)
+            .expect("re-enabled preview ring");
+        let new_meta = compositor
+            .compose_side(
+                CanvasTarget::Preview,
+                &[filtered_layer(&frame_b, &filter_plan)],
+            )
+            .expect("publication in the new generation");
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            1,
+            "a new generation is composed, never served from the old ring's memo"
+        );
+        assert!(
+            new_meta.generation > old_generation,
+            "the publication belongs to the new ring"
+        );
+        assert_eq!(
+            read_px(&new_meta),
+            [200, 100, 50, 255],
+            "the new generation holds the picture, not an empty slot"
+        );
+    }
+
+    /// B4's other half: a scene that moves composes on every tick it is asked to, exactly as before
+    /// the memo (the pane's cadence must not change for live content).
+    #[test]
+    fn a_moving_preview_scene_composes_on_every_tick() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-preview-moving") else {
+            return;
+        };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip moving preview test: {error:#}");
+                return;
+            }
+        };
+        if compositor.shared_preview_supported().is_err() {
+            eprintln!("skip moving preview test: not Direct3D 12");
+            return;
+        }
+        compositor
+            .enable_shared_target(CanvasTarget::Preview, SharedPreviewFormat::Bgra8)
+            .expect("preview ring");
+        // Counters are read as "since the last take".
+        let _ = compositor.take_pipeline_counters();
+        let mut serials = Vec::new();
+        for step in 0..5u8 {
+            let frame = VideoFrame::solid(W, H, [step, step, step, 255]);
+            let meta = compositor
+                .compose_side(CanvasTarget::Preview, &[layer_of(&frame)])
+                .expect("publication");
+            serials.push(meta.serial);
+        }
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            5,
+            "a new picture every tick composes every tick"
+        );
+        assert!(
+            serials.windows(2).all(|pair| pair[1] > pair[0]),
+            "every tick published a new picture: {serials:?}"
+        );
+    }
+
     /// The fence protocol with a consumer count. One consumer behaves exactly as before (a slot it
     /// frees is reused with no wait); with two, a slot stays held until *both* consumers signal it
     /// free, so the producer stages a GPU wait instead of overwriting a texture a window samples.
@@ -11140,11 +11551,15 @@ mod shared_preview_tests {
 
         // Two consumers: consumer 0 frees, consumer 1 acquires and never frees. After three slots
         // the producer must wait for consumer 1 before reusing one.
+        //
+        // A fresh picture per compose: identical layers would be reused by B4's preview memo (one
+        // publication instead of one per tick), and this test pins the fence protocol, not the memo.
         let mut first_round: Vec<SharedPreview> = Vec::new();
         let mut second_readers: HashMap<(u64, u32), D3d11Readback> = HashMap::new();
-        for _ in 0..3 {
+        for step in 0..3u8 {
+            let moving = VideoFrame::solid(W, H, [12, 34, 56 + step, 255]);
             let meta = compositor
-                .compose_side(CanvasTarget::Preview, &[layer_of(&frame)])
+                .compose_side(CanvasTarget::Preview, &[layer_of(&moving)])
                 .expect("publication");
             meta.slot_acquired
                 .fetch_max(meta.signal_value, Ordering::SeqCst);
@@ -11157,8 +11572,9 @@ mod shared_preview_tests {
         }
         // The fourth frame reuses slot 0 and stages a wait on consumer 1's fence. Do not read it
         // yet: the queue is waiting, and reading would block the test.
+        let fourth_frame = VideoFrame::solid(W, H, [12, 34, 60, 255]);
         let fourth = compositor
-            .compose_side(CanvasTarget::Preview, &[layer_of(&frame)])
+            .compose_side(CanvasTarget::Preview, &[layer_of(&fourth_frame)])
             .expect("publication");
         fourth
             .slot_acquired

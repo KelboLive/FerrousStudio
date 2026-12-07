@@ -4040,6 +4040,26 @@ fn preview_target_due(ring_ready: bool, held: bool, published: bool, due: bool) 
     ring_ready && due && (held || !published)
 }
 
+/// Whether studio mode's pane is served by its preview ring: the target is applied, the adapter
+/// accepted a ring, and that ring serves at least one consumer. Both the preview target's compose
+/// gate and the program picture's studio penalties (A1) are this one condition.
+fn preview_ring_serves_pane(applied: bool, supported: bool, consumers: usize) -> bool {
+    applied && supported && consumers > 0
+}
+
+/// Whether the program picture has to pay studio mode's penalties this frame: the full BGRA
+/// read-back and the synchronous (non-pipelined) compose.
+///
+/// A1: only the CPU preview path needs them. It composes the staging scene on this same compositor
+/// right after the program's compose, so the program picture is handed to the CPU as well, and the
+/// compose that feeds it has to drain the pipeline first. Once the preview ring is live the pane
+/// takes its picture from that ring (its own compose, its own submit), and nothing on the CPU looks
+/// at the program picture for studio mode's sake: the read-back and the stall would be paid for
+/// nobody.
+fn studio_costs_program_readback(studio_on: bool, ring_serves_pane: bool) -> bool {
+    studio_on && !ring_serves_pane
+}
+
 /// Whether GPU pass timestamps start collected: `FERROUS_GPU_STATS` or `FERROUS_PERF_LOG` is set to
 /// something other than empty/`0` (a stats consumer). Cached once in [`Engine::start`] and in the
 /// compositor's own construction; nothing looks the environment up per frame.
@@ -4478,6 +4498,19 @@ fn render_loop(
         }
         last_program = Some((program, scenes.clone()));
 
+        // A1: studio mode on its own no longer costs the program picture anything. Its pane is
+        // served by the preview ring once that target is live; only the CPU fallback (no ring: the
+        // CPU compositor, an adapter that refused one, or a shell that never enabled it) needs the
+        // program picture itself. Read once, so the whole frame sees one value.
+        let studio_on = shared.studio_scene.lock().is_some();
+        let studio_cpu_preview = studio_costs_program_readback(
+            studio_on,
+            preview_ring_serves_pane(
+                applied_shared[CanvasTarget::Preview.index()].is_some(),
+                shared.shared_preview_support.lock().supported,
+                compositor.shared_target_consumers(CanvasTarget::Preview),
+            ),
+        );
         // The program picture is the one steady stream of compositions, so it
         // is the one that can be read back a frame late; a transition or
         // anything else composed meanwhile goes through the waiting path.
@@ -4485,7 +4518,7 @@ fn render_loop(
         // something will encode this picture: skip it for a plain preview.
         let program_pipelined = pipelined_readback
             && transition.is_none()
-            && shared.studio_scene.lock().is_none()
+            && !studio_cpu_preview
             && !shared.links.lock().iter().any(|l| {
                 l.sender.has_clients()
                     && matches!(l.cfg.target, ferrous_core::LinkSourceTarget::Scene { .. })
@@ -4601,7 +4634,9 @@ fn render_loop(
                 || links_bgra
                 || jpeg_needs_bgra
                 || transition.is_some()
-                || shared.studio_scene.lock().is_some();
+                // A1: only while studio mode's pane is on the CPU path; a live preview ring carries
+                // the pane's picture itself.
+                || studio_cpu_preview;
             compositor.set_bgra(program_bgra);
             last_program_bgra = program_bgra;
         }
@@ -4657,8 +4692,7 @@ fn render_loop(
         link_clients_last = links_on;
         // Nothing uses the main canvas this frame (vertical-only on screen, or the window minimised,
         // and no output, active Program Link, virtual camera, studio mode or transition): don't
-        // composite it.
-        let studio_on = shared.studio_scene.lock().is_some();
+        // composite it. `studio_on` is the value read once above (A1).
         // The program ring's demand is the request itself: the shell withdraws it when the pane is not
         // on screen (`SharedPreviewController::setPaneVisible`), which is the only place that knows.
         // Gating on `shared_target_held` here cannot work: the shell leases per Qt frame, so a tick
@@ -5591,10 +5625,16 @@ fn render_loop(
         // Studio mode: the preview scene goes to its own ring when that target is live, and to
         // today's CPU preview frame when it is not (CPU compositor, ring unsupported or the shell
         // did not enable it). The ring path never reads back and never touches the program picture.
+        // The compositor memoises that picture (B4): `compose_to_target` returns the publication it
+        // already holds, and composes nothing, while the staging scene's layers are unchanged, so
+        // `compose passes` stays flat for a still scene without missing a pane tick.
         let studio = *shared.studio_scene.lock();
-        let preview_ring_ready = applied_shared[CanvasTarget::Preview.index()].is_some()
-            && shared.shared_preview_support.lock().supported
-            && compositor.shared_target_consumers(CanvasTarget::Preview) > 0;
+        // The same condition the program's studio penalties are gated on (A1): one definition.
+        let preview_ring_ready = preview_ring_serves_pane(
+            applied_shared[CanvasTarget::Preview.index()].is_some(),
+            shared.shared_preview_support.lock().supported,
+            compositor.shared_target_consumers(CanvasTarget::Preview),
+        );
         // A target nobody holds must not compose. The first frame of a generation is the exception:
         // nothing can acquire a ring that has no publication yet, so one frame is composed to make
         // the generation visible, and after that only a held target composes.
@@ -8249,6 +8289,69 @@ mod preview_target_gate_tests {
         assert!(
             !preview_target_due(false, false, false, true),
             "no vertical ring, no publication"
+        );
+    }
+}
+
+#[cfg(test)]
+mod program_studio_penalty_tests {
+    use super::{preview_ring_serves_pane, studio_costs_program_readback};
+
+    /// A ring the engine applied, on an adapter that accepted it, with one consumer: the shape the
+    /// Qt pane's shared-preview path has while studio mode is on.
+    fn ring_live() -> bool {
+        preview_ring_serves_pane(true, true, 1)
+    }
+
+    #[test]
+    fn a_studio_pane_served_by_its_ring_costs_the_program_nothing() {
+        // A1: studio on, but the pane is fed by the preview target. The program keeps its pipelined
+        // read-back and asks for no BGRA, so the read-back counter stays where it was.
+        assert!(ring_live());
+        assert!(!studio_costs_program_readback(true, ring_live()));
+    }
+
+    #[test]
+    fn the_cpu_studio_fallback_keeps_the_program_readback_and_the_stall() {
+        // No ring: the CPU compositor, an adapter that refused one, or a shell that never enabled
+        // the target. The staging scene is composed on the CPU after the program's picture, so the
+        // old penalties stay exactly as they were.
+        assert!(studio_costs_program_readback(true, false));
+        assert!(studio_costs_program_readback(
+            true,
+            preview_ring_serves_pane(false, true, 1)
+        ));
+        assert!(studio_costs_program_readback(
+            true,
+            preview_ring_serves_pane(true, false, 1)
+        ));
+        assert!(studio_costs_program_readback(
+            true,
+            preview_ring_serves_pane(true, true, 0)
+        ));
+    }
+
+    #[test]
+    fn studio_off_never_pays_the_penalty() {
+        // Studio off is the unchanged path whatever the preview target is doing.
+        assert!(!studio_costs_program_readback(false, false));
+        assert!(!studio_costs_program_readback(false, ring_live()));
+    }
+
+    #[test]
+    fn a_ring_needs_a_consumer_and_adapter_support_to_serve_the_pane() {
+        assert!(preview_ring_serves_pane(true, true, 1));
+        assert!(
+            !preview_ring_serves_pane(true, true, 0),
+            "a ring with no consumer is not serving the pane"
+        );
+        assert!(
+            !preview_ring_serves_pane(true, false, 1),
+            "the CPU compositor cannot publish a ring"
+        );
+        assert!(
+            !preview_ring_serves_pane(false, true, 1),
+            "an unapplied target has no ring"
         );
     }
 }

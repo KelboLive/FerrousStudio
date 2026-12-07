@@ -1,8 +1,10 @@
 # Performance batch results — 2026-12-07
 
-Host: RTX 4070 Ti SUPER, Windows, dev release builds. Single machine; loopback for Link. Numbers
-are from the tree with A3/A2 (render), C1–C5 (Link) and the preview consumer path **reverted** to
-`bf54d86` (see PREVIEW-CADENCE-ATTEMPT.md). Raw logs under `ui-qt/build/verify/`.
+Host: RTX 4070 Ti SUPER, Windows, dev release builds. Single machine; loopback for Link. The render
+table is from the tree with A3/A2 (render), C1–C5 (Link) and the preview consumer path still at
+`bf54d86` (pre-C1/C2, post-C3); the studio A1/B4 and preview C1/C2 passes landed afterwards and are
+recorded in their own notes below and in `PREVIEW-CADENCE-ATTEMPT.md`. Raw logs under
+`ui-qt/build/verify/`.
 
 ## Render / encode (`render_bench 10 gpu <scene>`)
 
@@ -15,6 +17,13 @@ are from the tree with A3/A2 (render), C1–C5 (Link) and the preview consumer p
 | 4k | 6.39 | 0.07 | 1.00 | 2 read-backs (1 bgra) | 33 MB spare |
 | encode | 0.83 | 0.01 | 1.00 | 1 canvas + 1 slot copy, 1 submit | 1 session, 60 MB |
 | studio | 4.91 | 0.02 | 1.50 | 2 read-backs (1 bgra) | preview GPU **0.0184 ms** (plan: 0.025–0.031) |
+
+Studio after A1 (program BGRA read-back only when something consumes it) and B4 (preview memo),
+same command, 1920x1080 preview at 30 fps, one consumer: **`readbacks 1.00 (bgra 0.00)`**,
+work mean **3.03 ms** (p95 4.06), `compose passes 1.50` — the bench's staging scene is the moving
+test pattern, so 1.50 is the correct number there and shows the memo does not freeze the pane;
+`preview_serial 391` advancing, preview GPU 0.0246 ms. The static-scene 1.00 is proven by
+`a_static_preview_scene_is_reused_and_any_change_recomposes_it`, not by this row.
 
 Reference baseline (2026-12-04): static 0.98, filters 1.07, encode 1.02, 4k 6.96–7.08, heavy
 4.83–5.43. Every scene is at or below; the authoritative gate is below.
