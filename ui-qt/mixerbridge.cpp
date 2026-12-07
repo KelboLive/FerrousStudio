@@ -7,6 +7,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QSettings>
 
 #include <algorithm>
 #include <cmath>
@@ -53,6 +54,7 @@ MixerBridge::MixerBridge(EngineBridge *engine, QObject *parent)
                 &MixerBridge::onAudioDeviceSwitchFinished);
     }
 
+    loadLoudnessTarget();
     onEngineStatusChanged();
 }
 
@@ -89,9 +91,9 @@ bool MixerBridge::limiterAvailable() const
 QString MixerBridge::masterMonitorLabel() const
 {
     switch (m_masterMonitorMode) {
-    case 1: return QStringLiteral("MON ONLY");
-    case 2: return QStringLiteral("MON+OUT");
-    default: return QStringLiteral("OFF");
+    case 1: return QStringLiteral("Headphones only");
+    case 2: return QStringLiteral("Headphones + stream");
+    default: return QStringLiteral("Off");
     }
 }
 
@@ -101,11 +103,14 @@ QString MixerBridge::masterMonitorStatus() const
         return QStringLiteral("master monitor: entry point missing");
     switch (m_masterMonitorMode) {
     case 1:
-        return QStringLiteral("master monitor: the limited master only (channel sends muted)");
+        return QStringLiteral("Master monitoring: headphones only \u2014 you hear the limited "
+                              "master instead of the channels' own monitor mix.");
     case 2:
-        return QStringLiteral("master monitor: the limited master plus every channel send");
+        return QStringLiteral("Master monitoring: headphones + stream \u2014 you hear the "
+                              "channels' own monitor mix plus the limited master.");
     default:
-        return QStringLiteral("master monitor: off (channel sends only)");
+        return QStringLiteral("Master monitoring: off \u2014 headphones play the channels' own "
+                              "monitor mix.");
     }
 }
 
@@ -390,6 +395,215 @@ QString MixerBridge::loudnessStatus() const
     return QStringLiteral("loudness: %1 Hz · I %2 · TP %3 · LRA %4")
         .arg(m_loudnessHz)
         .arg(masterIntegratedText(), masterTruePeakText(), masterLraText());
+}
+
+// True only when there is a current integrated reading to judge. A silent window, a stale one
+// (older than kLoudnessStaleMs) or a DLL without loudness all read "unknown", never "on target".
+bool MixerBridge::loudnessMeasured() const
+{
+    return loudnessAvailable() && masterIntegratedValid() && !m_loudnessStale;
+}
+
+QString MixerBridge::loudnessTargetLabel() const
+{
+    switch (m_loudnessTargetPreset) {
+    case LoudnessTargetStreaming: return QStringLiteral("Streaming -14");
+    case LoudnessTargetBroadcast: return QStringLiteral("Broadcast -23");
+    default: return QStringLiteral("Custom %1").arg(m_loudnessTarget);
+    }
+}
+
+QString MixerBridge::loudnessState() const
+{
+    if (!loudnessMeasured())
+        return QStringLiteral("unknown");
+    const double delta = m_masterIntegrated - m_loudnessTarget;
+    if (delta < -kOnTargetToleranceLu)
+        return QStringLiteral("quiet");
+    if (delta > kOnTargetToleranceLu)
+        return QStringLiteral("loud");
+    return QStringLiteral("onTarget");
+}
+
+double MixerBridge::loudnessDelta() const
+{
+    if (!loudnessMeasured())
+        return 0.0;
+    return m_masterIntegrated - m_loudnessTarget;
+}
+
+QString MixerBridge::loudnessVerdictText() const
+{
+    const QString state = loudnessState();
+    if (state == QStringLiteral("onTarget"))
+        return QStringLiteral("On target");
+    if (state == QStringLiteral("quiet")) {
+        return QStringLiteral("Loudness: %1 too quiet")
+            .arg(qAbs(qRound(m_masterIntegrated - m_loudnessTarget)));
+    }
+    if (state == QStringLiteral("loud")) {
+        return QStringLiteral("Loudness: %1 too loud")
+            .arg(qAbs(qRound(m_masterIntegrated - m_loudnessTarget)));
+    }
+    return QStringLiteral("Loudness: no reading yet");
+}
+
+QString MixerBridge::loudnessHint() const
+{
+    const QString state = loudnessState();
+    if (state == QStringLiteral("unknown")) {
+        return QStringLiteral("Play something for a few seconds and the verdict appears; a "
+                              "silent or stale reading is not judged.");
+    }
+    const bool quiet = state == QStringLiteral("quiet");
+    // The normalization sentence belongs to the streaming preset only: broadcasters measure
+    // against -23 and a custom target is the operator's own reference, not a platform policy.
+    switch (m_loudnessTargetPreset) {
+    case LoudnessTargetStreaming:
+        if (state == QStringLiteral("onTarget")) {
+            return QStringLiteral("On target. Streaming services normalize around -14 LUFS, so "
+                                  "this will play back at a familiar level.");
+        }
+        return quiet
+                   ? QStringLiteral("Quieter than -14 LUFS: raise the faders a little. Streaming "
+                                    "services normalize around the target, so fixing it here is "
+                                    "what viewers hear.")
+                   : QStringLiteral("Louder than -14 LUFS: pull the faders down a little. "
+                                    "Streaming services normalize around the target, so extra "
+                                    "level costs peaks without playing louder.");
+    case LoudnessTargetBroadcast:
+        if (state == QStringLiteral("onTarget"))
+            return QStringLiteral("On target for broadcast: -23 LUFS is the level broadcasters "
+                                  "measure against.");
+        return quiet ? QStringLiteral("Quieter than the -23 LUFS broadcast target: raise the "
+                                      "faders a little.")
+                     : QStringLiteral("Louder than the -23 LUFS broadcast target: pull the "
+                                      "faders down a little.");
+    default:
+        if (state == QStringLiteral("onTarget"))
+            return QStringLiteral("On target. No change needed.");
+        return quiet ? QStringLiteral("Quieter than your %1 LUFS target: raise the faders a "
+                                      "little.").arg(m_loudnessTarget)
+                     : QStringLiteral("Louder than your %1 LUFS target: pull the faders down a "
+                                      "little.").arg(m_loudnessTarget);
+    }
+}
+
+bool MixerBridge::peaksClipping() const
+{
+    return loudnessAvailable() && masterTruePeakValid() && !m_loudnessStale
+           && m_masterTruePeak > kPeaksClipDbtp;
+}
+
+QString MixerBridge::loudnessDetailsText() const
+{
+    const bool fresh = !m_loudnessStale;
+    const bool integratedOk = masterIntegratedValid() && fresh;
+    const bool truePeakOk = masterTruePeakValid() && fresh;
+    const bool lraOk = masterLraValid() && fresh;
+    QStringList lines;
+    lines << (integratedOk
+                  ? QStringLiteral("Average loudness: %1 LUFS").arg(m_masterIntegrated, 0, 'f', 1)
+                  : QStringLiteral("Average loudness: no reading yet"));
+    lines << (truePeakOk
+                  ? QStringLiteral("Highest peaks: %1 dBTP").arg(m_masterTruePeak, 0, 'f', 1)
+                  : QStringLiteral("Highest peaks: no reading yet"));
+    lines << (lraOk
+                  ? QStringLiteral("Volume variation: %1 LU").arg(m_masterLra, 0, 'f', 1)
+                  : QStringLiteral("Volume variation: no reading yet"));
+    return lines.join(QLatin1Char('\n'));
+}
+
+namespace {
+// Open the loudness target's store: the operator's normal QSettings, or the isolated INI an
+// evidence run asks for. A template so the QSettings is opened and destroyed around the callback
+// (QSettings is not copyable/movable).
+template <typename Fn> void withLoudnessSettings(const QString &path, Fn &&fn)
+{
+    if (path.isEmpty()) {
+        QSettings settings;
+        fn(settings);
+    } else {
+        QSettings settings(path, QSettings::IniFormat);
+        fn(settings);
+    }
+}
+} // namespace
+
+void MixerBridge::loadLoudnessTarget()
+{
+    // The shell's normal store (main.cpp sets the organization/application names before this
+    // bridge is built). Evidence runs can point this at an isolated INI with setStoragePath, so a
+    // verify run never changes the operator's target. QSettings is read once; the target is a
+    // preference, not a measurement.
+    withLoudnessSettings(m_loudnessSettingsPath, [this](QSettings &settings) {
+        m_loudnessTargetPreset = std::clamp(
+            settings.value(QStringLiteral("mixer/loudnessTargetPreset"),
+                           static_cast<int>(LoudnessTargetStreaming))
+                .toInt(),
+            static_cast<int>(LoudnessTargetStreaming), static_cast<int>(LoudnessTargetCustom));
+        m_loudnessTarget = std::clamp(
+            settings.value(QStringLiteral("mixer/loudnessTarget"), kStreamingTargetLufs).toInt(),
+            kMinLoudnessTargetLufs, kMaxLoudnessTargetLufs);
+        if (m_loudnessTargetPreset == LoudnessTargetStreaming)
+            m_loudnessTarget = kStreamingTargetLufs;
+        else if (m_loudnessTargetPreset == LoudnessTargetBroadcast)
+            m_loudnessTarget = kBroadcastTargetLufs;
+    });
+}
+
+void MixerBridge::saveLoudnessTarget()
+{
+    withLoudnessSettings(m_loudnessSettingsPath, [this](QSettings &settings) {
+        settings.setValue(QStringLiteral("mixer/loudnessTarget"), m_loudnessTarget);
+        settings.setValue(QStringLiteral("mixer/loudnessTargetPreset"), m_loudnessTargetPreset);
+    });
+}
+
+void MixerBridge::setStoragePath(const QString &path)
+{
+    m_loudnessSettingsPath = path;
+    loadLoudnessTarget();
+    emit loudnessTargetChanged();
+}
+
+void MixerBridge::setLoudnessTarget(int lufs)
+{
+    lufs = std::clamp(lufs, kMinLoudnessTargetLufs, kMaxLoudnessTargetLufs);
+    // A typed target is by definition the Custom preset; the label must not claim Streaming
+    // or Broadcast after the number has moved away from the preset value.
+    if (m_loudnessTarget == lufs && m_loudnessTargetPreset == LoudnessTargetCustom)
+        return;
+    m_loudnessTarget = lufs;
+    m_loudnessTargetPreset = LoudnessTargetCustom;
+    saveLoudnessTarget();
+    emit loudnessTargetChanged();
+    // The verdict/state/hint properties notify on loudnessChanged, so a target change has to
+    // wake the same bindings.
+    emit loudnessChanged();
+}
+
+void MixerBridge::setLoudnessTargetPreset(int preset)
+{
+    preset = std::clamp(preset, static_cast<int>(LoudnessTargetStreaming),
+                        static_cast<int>(LoudnessTargetCustom));
+    int target = m_loudnessTarget;
+    if (preset == LoudnessTargetStreaming)
+        target = kStreamingTargetLufs;
+    else if (preset == LoudnessTargetBroadcast)
+        target = kBroadcastTargetLufs;
+    if (m_loudnessTargetPreset == preset && m_loudnessTarget == target)
+        return;
+    m_loudnessTargetPreset = preset;
+    m_loudnessTarget = target;
+    saveLoudnessTarget();
+    emit loudnessTargetChanged();
+    emit loudnessChanged();
+}
+
+void MixerBridge::cycleLoudnessTargetPreset()
+{
+    setLoudnessTargetPreset((m_loudnessTargetPreset + 1) % 3);
 }
 
 bool MixerBridge::anySolo() const
@@ -1248,6 +1462,13 @@ QString MixerBridge::loudnessReport()
     const QJsonObject root{
         { "available", loudnessAvailable() },
         { "hz", m_loudnessHz },
+        { "target", m_loudnessTarget },
+        { "targetPreset", m_loudnessTargetPreset },
+        { "targetLabel", loudnessTargetLabel() },
+        { "state", loudnessState() },
+        { "deltaLu", loudnessDelta() },
+        { "verdict", loudnessVerdictText() },
+        { "peaksClipping", peaksClipping() },
         { "master", master },
         { "strips", strips },
     };

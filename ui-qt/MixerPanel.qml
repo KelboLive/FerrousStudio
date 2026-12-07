@@ -11,8 +11,9 @@ import QtQuick.Layouts
 //   band    two channel columns and the 248 px master block, split by 1 px
 //           Theme.border hairlines; rows are 34 px ChannelStrips (who | hmeter |
 //           volcol | one 22 px key), the master carries its own 9 px meter,
-//           fader, INT/TP/LRA boxes, the LIMITER row with its gain-reduction
-//           bar and its M / ◉ keys
+//           fader, a loudness meter with the target notch and the plain
+//           verdict, the LIMITER row with its gain-reduction bar and its M / ◉
+//           keys
 //
 // One consumer: MixerBridge owns the single meter timer (30 Hz focused, 10 Hz
 // unfocused) and is the only caller of the destructive snapshot. Loudness runs
@@ -37,8 +38,11 @@ import QtQuick.Layouts
 //                    bridge does not expose it, so the chip is a constant
 //   clip chip        root.clipCount (the latches this panel owns)
 //   master gain      mixerBridge.masterGainText
-//   INT/TP/LRA       mixerBridge.masterIntegrated/TruePeak/LraText, "—" when the
-//                    valid bit is unset or the window is stale
+//   loudness         mixerBridge.loudnessVerdictText / loudnessDetailsText. The
+//                    numbers still come from masterIntegrated/TruePeak/LraText
+//                    ("—" when the valid bit is unset or the window is stale);
+//                    INT/TP/LRA live in the details popup under the plain
+//                    labels average loudness / highest peaks / volume variation
 //
 // Hidden dock: `live` is false, so every ChannelStrip disables its Behaviors
 // and lands on the current sample. The bridge keeps its snapshot timer (that
@@ -84,15 +88,17 @@ Rectangle {
     // Two columns only when the second one is still a full row.
     readonly property int meterColumns: band.meters
 
-    // The master block is ~150 px (top row, meter, fader, LUFS boxes, LIMITER
-    // row, key row) under the 30 px header. Below that the LUFS boxes are
-    // dropped rather than clipped: 150 % on a 1366x768 panel leaves a short
-    // dock. The band is 182 px including the 30 px header, so the guest is ~151.
-    // The master column needs 137 px for the meter, the fader, the INT/TP/LRA
-    // boxes, the LIMITER row and the keys; the LIMITER row added 10 px to the
-    // 127 px the other rows already needed, so the boxes now hide below 150
-    // (the old 143 would clip the keys row between 143 and 149, where the
-    // boxes were still drawn). At the default 182 px band they still show.
+    // The master block is ~150 px (top row, meter, fader, loudness meter with the
+    // verdict, LIMITER row, key row) under the 30 px header. Below that the
+    // loudness verdict is dropped rather than clipped (the meter itself stays):
+    // 150 % text on a 1366x768 panel leaves a short dock. The band is 182 px
+    // including the 30 px header, so the guest is ~151. The master column needs
+    // 138 px for the meter, the fader, the loudness row (40), the LIMITER row
+    // and the keys; the loudness row replaced the 34 px INT/TP/LRA boxes, so the
+    // row gap is 4 instead of 5 to keep the same 182 px default layout:
+    // 22+9+12+40+13+22 = 118 plus 5 gaps of 4 = 138 of the 140 usable px.
+    // In a short panel (below 150) only the loudness meter (9 px) is drawn:
+    // 22+9+12+9+13+22 = 87 plus 20 = 107.
     readonly property bool shortPanel: height < Theme.scaled(150)
 
     // The dock's own visibility. Same gate Stats/Performance/Link use for their
@@ -154,15 +160,6 @@ Rectangle {
     readonly property string integratedChipText: root.integratedValid
                                                  ? mixerBridge.masterIntegratedText
                                                  : ""
-
-    // The LUFS boxes carry the number only (the label says the unit).
-    function unitless(text) {
-        return text.replace(/\s+(LUFS|dBTP|LU)$/, "")
-    }
-
-    function loudnessValue(text, valid) {
-        return valid ? root.unitless(text) : "\u2014"
-    }
 
     // Index of `selected` in a QStringList-backed model (or -1).
     function deviceIndex(list, selected) {
@@ -235,6 +232,48 @@ Rectangle {
         return Math.max(0.04, Math.min(1, (lufs + 70) / 70))
     }
 
+    // ------------------------------------------------------- loudness verdict
+    // The master loudness meter spans -40..-5 LUFS (the range the target presets
+    // and every normal program live in). The target band is ±1 LU around the
+    // user's target, so "on target" is visible as the notch sitting inside the
+    // lit band, not as a number the operator has to decode.
+    readonly property bool loudnessMeasured: mixerBridge.loudnessState !== "unknown"
+
+    function loudnessMeterFraction(lufs) {
+        return Math.max(0, Math.min(1, (lufs + 40) / 35))
+    }
+
+    function loudnessBandFraction() {
+        return 2 / 35
+    }
+
+    function loudnessMeterFill() {
+        return root.loudnessMeasured
+               ? root.loudnessMeterFraction(mixerBridge.masterIntegrated)
+               : 0
+    }
+
+    // Text carries the state; colour is only a second cue (never the only one).
+    function loudnessStateColor(state) {
+        if (state === "onTarget")
+            return Theme.mockGood
+        if (state === "quiet")
+            return Theme.accent2
+        if (state === "loud")
+            return Theme.mockWarn
+        return Theme.muted
+    }
+
+    function loudnessStateFill(state) {
+        const c = root.loudnessStateColor(state)
+        return Qt.rgba(c.r, c.g, c.b, 0.14)
+    }
+
+    function loudnessStateEdge(state) {
+        const c = root.loudnessStateColor(state)
+        return Qt.rgba(c.r, c.g, c.b, state === "unknown" ? 0.45 : 0.60)
+    }
+
     // ------------------------------------------------------------------ header
     // The mockup's `.dockh` lead half (".chip.acc" loudness, plain rate). The
     // chips are facts, not controls: `48 kHz` is the engine's fixed mixer rate
@@ -254,10 +293,10 @@ Rectangle {
 
                 HoverHandler { id: headerLoudnessHover }
                 FerrousToolTip {
-                    text: mixerBridge.loudnessStatus
+                    text: mixerBridge.loudnessVerdictText
                                   + "\n" + mixerBridge.loudnessAgeText
-                                  + "\nMaster integrated (I) loudness. A silent or stale "
-                                  + "window reads \u2014, never a made-up number."
+                                  + "\nAverage loudness of the whole mix (LUFS). A silent or "
+                                  + "stale window reads \u2014, never a made-up number."
                     shown: headerLoudnessHover.hovered
                     hoverDelay: 300
                 }
@@ -493,10 +532,11 @@ Rectangle {
         // ------------------------------------------------------------- master
         // `.master{background:#0d1019;padding:8px 10px;display:grid;gap:7px}`.
         // The row order is the mockup's: kicker + gain chip, hmeter, the fader (the mockup draws a
-        // readout only; the shipped control is kept), INT/TP/LRA, LIMITER + its reduction bar, and
-        // the M / ◉ / Devices / LUFS keys. Each of the last four is gated on the ABI it needs:
-        // the boxes on loudness, the LIMITER row on ferrous_audio_master_limiter, the ◉ key on
-        // ferrous_audio_set_master_monitor. A DLL without them leaves no dead control.
+        // readout only; the shipped control is kept), the loudness meter + verdict, LIMITER + its
+        // reduction bar, and the M / ◉ / Devices / peaks keys. Each of the last four is gated on
+        // the ABI it needs: the loudness row on loudness, the LIMITER row on
+        // ferrous_audio_master_limiter, the ◉ key on ferrous_audio_set_master_monitor. A DLL
+        // without them leaves no dead control.
         // The devices popup (which used to hang off the deleted dock rail) lives in the keys row,
         // where the mockup draws the mixer's own controls.
         Rectangle {
@@ -514,13 +554,14 @@ Rectangle {
                 anchors.leftMargin: 10
                 anchors.rightMargin: 10
                 // The mockup's `.master{padding:8px 10px;gap:7px}` cannot hold the LIMITER row in
-                // the 152 px band it draws alongside the LUFS boxes, so the vertical padding is
-                // 6 and the gap 5: 22+9+12+34+13+22 = 112 plus 5 gaps of 5 = 137 of the 140
-                // usable px, 3 px of slack. The horizontal 10 px and every element height are
-                // unchanged.
+                // the 152 px band it draws alongside the loudness row, so the vertical padding is
+                // 6 and the gap 4: 22+9+12+40+13+22 = 118 plus 5 gaps of 4 = 138 of the 140
+                // usable px, 2 px of slack. The loudness row is the 34 px box row + 5 px reclaimed
+                // from the gap + 1 px of the old slack; the horizontal 10 px and the other element
+                // heights are unchanged.
                 anchors.topMargin: 6
                 anchors.bottomMargin: 6
-                spacing: 5
+                spacing: 4
 
                 // `.master .top`: kicker + the post-mix gain readout.
                 // The row follows the text size (the gain chip is Theme.scaled(22), so a
@@ -626,63 +667,194 @@ Rectangle {
                     onVolumeCommitted: mixerBridge.commitMasterVolume()
                 }
 
-                // `.master .lufs`: INT / TP / LRA boxes. An unset valid bit or a
-                // reading older than 5 s dims the box and shows —, never a
-                // fabricated floor.
-                RowLayout {
+                // The loudness row: one meter (target notch + ±1 LU band), a compact
+                // state chip and the plain verdict, with the target control beside
+                // them. The old INT / TP / LRA boxes became the details popup, under
+                // the labels average loudness / highest peaks / volume variation;
+                // their numbers and their valid/stale rules are unchanged.
+                Item {
+                    id: masterLoudnessRow
+
                     Layout.fillWidth: true
-                    // Theme.scaled so the two text lines still fit at 150/200 % text.
-                    Layout.preferredHeight: Math.max(34, Theme.scaled(34))
-                    visible: !root.shortPanel
-                    spacing: 5
+                    // Meter 9 + gap 2 + chip row 14 + gap 2 + verdict line 13 = 40 at
+                    // 100 %. The row is the old 34 px box row plus the 5 px the master
+                    // gap gave back; a short panel keeps only the meter.
+                    Layout.preferredHeight: root.shortPanel
+                                           ? Math.max(9, Theme.scaled(9))
+                                           : Math.max(40, Theme.scaled(40))
 
-                    HoverHandler { id: lufsHover }
-                    FerrousToolTip {
-                        text: mixerBridge.loudnessStatus
-                                      + "\n" + mixerBridge.loudnessAgeText
-                                      + "\nA box with no current reading shows \u2014."
-                        shown: lufsHover.hovered
-                        hoverDelay: 300
+                    Accessible.role: Accessible.Grouping
+                    Accessible.name: qsTr("Master loudness")
+                    Accessible.description: mixerBridge.loudnessVerdictText
+                                            + "\n" + mixerBridge.loudnessDetailsText
+
+                    // The meter well: target band, measured fill, target notch. The
+                    // notch is the target; the band is the ±1 LU "on target" window,
+                    // so the operator sees where the target sits, not just a number.
+                    Item {
+                        id: loudnessMeter
+
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        height: Math.max(9, Theme.scaled(9))
+
+                        Accessible.role: Accessible.ProgressBar
+                        Accessible.name: root.loudnessMeasured
+                                        ? qsTr("Master loudness %1 LUFS, target %2 LUFS")
+                                          .arg(mixerBridge.masterIntegrated.toFixed(1))
+                                          .arg(mixerBridge.loudnessTarget)
+                                        : qsTr("Master loudness: no reading")
+                        Accessible.description: mixerBridge.loudnessVerdictText
+                                                + "\n" + mixerBridge.loudnessDetailsText
+
+                        // Hovering the meter (not the chips, which have their own
+                        // bubbles) shows the verdict, the hint and the old INT/TP/LRA
+                        // numbers under their plain labels.
+                        HoverHandler { id: masterLoudnessHover }
+                        FerrousToolTip {
+                            text: mixerBridge.loudnessVerdictText
+                                  + "\n" + mixerBridge.loudnessHint
+                                  + "\n\n" + mixerBridge.loudnessDetailsText
+                                  + "\n" + mixerBridge.loudnessStatus
+                            shown: masterLoudnessHover.hovered
+                            hoverDelay: 300
+                        }
+
+                        Rectangle {
+                            id: loudnessWell
+                            anchors.fill: parent
+                            radius: Theme.radius3
+                            color: Theme.mockWell
+                            border.width: Theme.borderWidth
+                            border.color: Theme.border
+                            clip: true
+
+                            // ±1 LU around the target.
+                            Rectangle {
+                                width: Math.max(3, Math.round(parent.width
+                                                             * root.loudnessBandFraction()))
+                                height: parent.height
+                                x: Math.round(parent.width
+                                              * root.loudnessMeterFraction(mixerBridge.loudnessTarget)
+                                              - width / 2)
+                                color: Qt.rgba(Theme.text.r, Theme.text.g, Theme.text.b, 0.12)
+                            }
+
+                            // The measured average loudness, in the state's colour.
+                            Rectangle {
+                                width: Math.round(parent.width * root.loudnessMeterFill())
+                                height: parent.height
+                                radius: Theme.radius3
+                                visible: root.loudnessMeasured
+                                color: root.loudnessStateColor(mixerBridge.loudnessState)
+                            }
+
+                            // The target notch, on top of the fill and the band.
+                            Rectangle {
+                                width: 2
+                                height: parent.height
+                                x: Math.round((parent.width - width)
+                                              * root.loudnessMeterFraction(mixerBridge.loudnessTarget))
+                                color: Theme.text
+                                opacity: 0.85
+                            }
+                        }
                     }
 
-                    LoudnessBox {
-                        Layout.fillWidth: true
-                        label: qsTr("INT")
-                        value: root.loudnessValue(mixerBridge.masterIntegratedText,
-                                                  root.integratedValid)
-                        dim: !root.integratedValid
-                        accessibleName: root.integratedValid
-                                        ? qsTr("Master integrated loudness %1 LUFS")
-                                          .arg(root.unitless(mixerBridge.masterIntegratedText))
-                                        : qsTr("Master integrated loudness: no reading")
+                    // State chip (left) + the target control (right). Both are text,
+                    // not colour alone; hover and Enter reach the same details/presets.
+                    RowLayout {
+                        id: loudnessChipLine
+
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: loudnessMeter.bottom
+                        anchors.topMargin: Theme.space1
+                        height: Math.max(14, Theme.scaled(14))
+                        spacing: Theme.space1
+                        visible: !root.shortPanel
+
+                        SmallChip {
+                            id: loudnessStateChip
+
+                            interactive: true
+                            Layout.maximumWidth: Math.max(Theme.scaled(60),
+                                                          Math.round(masterLoudnessRow.width * 0.52))
+                            text: {
+                                switch (mixerBridge.loudnessState) {
+                                case "onTarget": return qsTr("On target")
+                                case "quiet": return qsTr("Too quiet")
+                                case "loud": return qsTr("Too loud")
+                                default: return qsTr("No reading")
+                                }
+                            }
+                            ink: root.loudnessStateColor(mixerBridge.loudnessState)
+                            fill: root.loudnessStateFill(mixerBridge.loudnessState)
+                            edge: root.loudnessStateEdge(mixerBridge.loudnessState)
+                            accessibleName: qsTr("Loudness state: %1").arg(text)
+                            description: mixerBridge.loudnessHint
+                                         + " Activates to open the details: average loudness, "
+                                         + "highest peaks and volume variation."
+                            onClicked: loudnessDetailsPopup.open()
+
+                            FerrousToolTip {
+                                text: mixerBridge.loudnessVerdictText
+                                      + "\nOpen for average loudness, highest peaks and volume "
+                                      + "variation."
+                                shown: loudnessStateChip.hovered
+                                hoverDelay: 300
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        SmallChip {
+                            id: loudnessTargetChip
+
+                            interactive: true
+                            Layout.maximumWidth: Math.max(Theme.scaled(60),
+                                                          Math.round(masterLoudnessRow.width * 0.52))
+                            text: mixerBridge.loudnessTargetLabel
+                            ink: Theme.text
+                            fill: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.12)
+                            edge: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+                            accessibleName: qsTr("Loudness target: %1")
+                                            .arg(mixerBridge.loudnessTargetLabel)
+                            description: qsTr("Choose what the mix is for: Streaming -14 LUFS, "
+                                              + "Broadcast -23 LUFS or Custom. The meter judges "
+                                              + "the average loudness against this target.")
+                            onClicked: loudnessTargetPopup.open()
+
+                            FerrousToolTip {
+                                text: qsTr("Loudness target: %1")
+                                      .arg(mixerBridge.loudnessTargetLabel)
+                                      + " \u00b7 " + mixerBridge.loudnessTarget + " LUFS\n"
+                                      + qsTr("Click for Streaming -14, Broadcast -23 or Custom.")
+                                shown: loudnessTargetChip.hovered
+                                hoverDelay: 300
+                            }
+                        }
                     }
 
-                    LoudnessBox {
-                        Layout.fillWidth: true
-                        label: qsTr("TP")
-                        value: root.loudnessValue(mixerBridge.masterTruePeakText,
-                                                  mixerBridge.masterTruePeakValid
-                                                  && !mixerBridge.loudnessStale)
-                        dim: !mixerBridge.masterTruePeakValid || mixerBridge.loudnessStale
-                        accessibleName: mixerBridge.masterTruePeakValid
-                                        && !mixerBridge.loudnessStale
-                                        ? qsTr("Master true peak %1 dBTP")
-                                          .arg(root.unitless(mixerBridge.masterTruePeakText))
-                                        : qsTr("Master true peak: no reading")
-                    }
+                    // The verdict sentence, full width under the chips so it is never
+                    // squeezed out by a long target label. Elided, never wrapped, so
+                    // a 200 % line cannot push the LIMITER row off the band.
+                    Text {
+                        id: loudnessVerdict
 
-                    LoudnessBox {
-                        Layout.fillWidth: true
-                        label: qsTr("LRA")
-                        value: root.loudnessValue(mixerBridge.masterLraText,
-                                                  mixerBridge.masterLraValid
-                                                  && !mixerBridge.loudnessStale)
-                        dim: !mixerBridge.masterLraValid || mixerBridge.loudnessStale
-                        accessibleName: mixerBridge.masterLraValid
-                                        && !mixerBridge.loudnessStale
-                                        ? qsTr("Master loudness range %1 LU")
-                                          .arg(root.unitless(mixerBridge.masterLraText))
-                                        : qsTr("Master loudness range: no reading")
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: loudnessChipLine.bottom
+                        anchors.topMargin: Theme.space1
+                        visible: !root.shortPanel
+                        text: mixerBridge.loudnessVerdictText
+                        color: root.loudnessStateColor(mixerBridge.loudnessState)
+                        elide: Text.ElideRight
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMeta
+                        font.weight: Font.DemiBold
+                        Accessible.ignored: true
                     }
                 }
 
@@ -708,10 +880,11 @@ Rectangle {
 
                     HoverHandler { id: limiterHover }
                     FerrousToolTip {
-                        text: mixerBridge.limiterStatus
-                                      + "\nA brickwall peak limiter holds the program bus after the "
-                                      + "master fader and mute. The bar shows how much it is pulling "
-                                      + "down (0 to 12 dB)."
+                        text: qsTr("Stops peaks from clipping; %1 is the ceiling.")
+                              .arg(mixerBridge.limiterThresholdText)
+                              + "\n" + mixerBridge.limiterStatus
+                              + "\nThe bar shows how much it is pulling down (0 to 12 dB). "
+                              + "If it moves on every beat, the mix is too loud."
                         shown: limiterHover.hovered
                         hoverDelay: 300
                     }
@@ -719,7 +892,7 @@ Rectangle {
                     Text {
                         anchors.left: parent.left
                         anchors.top: parent.top
-                        text: "LIMITER"
+                        text: qsTr("LIMITER")
                         color: Theme.faint
                         font.family: Theme.monoFont
                         font.pixelSize: Theme.fontMicro
@@ -764,11 +937,12 @@ Rectangle {
 
                 // The master's control row: the mute key the mockup draws (M), the ◉ master
                 // monitor key (its own post-mix tap, never a channel's mode), the audio-device
-                // entry the old dock rail carried, and the integrated loudness chip.
+                // entry the old dock rail carried, and the peaks warning (only while the true
+                // peak is over -1 dBTP; hidden otherwise, never a raw dBTP box).
                 Item {
                     Layout.fillWidth: true
                     // The keys are Theme.scaled(22) squares; a fixed 22 px row let them
-                    // overlap the LUFS/LIMITER rows above at 200 % text.
+                    // overlap the loudness/LIMITER rows above at 200 % text.
                     Layout.preferredHeight: Math.max(22, Theme.scaled(22))
 
                     Row {
@@ -797,10 +971,11 @@ Rectangle {
                             onTriggered: mixerBridge.setMasterMuted(!mixerBridge.masterMuted)
                         }
 
-                        // ◉: the master monitor. Amber for monitor-only (the master is auditioned
-                        // *instead of* the channel sends), cyan for monitor+output (auditioned
-                        // *and* still sent) — the row key's amber/cyan vocabulary. Hidden when
-                        // the DLL has no master monitor, so it never becomes a dead key.
+                        // ◉: the master monitor. Amber for headphones only (the master is
+                        // auditioned *instead of* the channel sends), cyan for headphones +
+                        // stream (auditioned *and* still sent, and outputs never change) —
+                        // the row key's amber/cyan vocabulary. Hidden when the DLL has no
+                        // master monitor, so it never becomes a dead key.
                         MasterKey {
                             id: masterMonitorKey
                             visible: mixerBridge.masterMonitorAvailable
@@ -809,18 +984,18 @@ Rectangle {
                                   : mixerBridge.masterMonitorMode === 1 ? "only" : "off"
                             accessibleName: qsTr("Master monitoring: %1")
                                             .arg(mixerBridge.masterMonitorLabel)
-                            // The control's whole contract in one sentence: what the
-                            // three states are, that it is the post-mix bus, and that a
-                            // channel's own monitor key is a different control.
-                            description: qsTr("Post-mix master bus monitor, after the fader and "
-                                              + "the limiter. Activates to cycle off, monitor only, "
-                                              + "monitor and output. A channel's own monitor key is "
+                            // What the three states are, that it is the post-mix bus, and
+                            // that a channel's own monitor key is a different control.
+                            description: qsTr("What your headphones hear, after the fader and "
+                                              + "the limiter: off, headphones only, or "
+                                              + "headphones + stream. Stream and recording are "
+                                              + "never changed. A channel's own monitor key is "
                                               + "not affected.")
                             tooltipText: mixerBridge.masterMonitorStatus
-                                         + "\nClick to cycle off \u2192 monitor only \u2192 "
-                                         + "monitor + output. This is the post-mix master bus, "
-                                         + "after the fader and the limiter; a channel's own "
-                                         + "monitor key is untouched."
+                                         + "\nClick to cycle Off \u2192 Headphones only \u2192 "
+                                         + "Headphones + stream. This changes only what your "
+                                         + "headphones hear, never the stream or recording; a "
+                                         + "channel's own monitor key is untouched."
                             onTriggered: mixerBridge.cycleMasterMonitor()
                         }
                     }
@@ -851,21 +1026,33 @@ Rectangle {
                         }
                     }
 
-                    FerrousChip {
-                        id: masterLoudnessChip
+                    // The anti-jargon peak warning: red text, no number to interpret,
+                    // and absent entirely while the peaks are safe.
+                    SmallChip {
+                        id: peaksClippingChip
+
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        text: root.integratedChipText
-                        tone: "acc"
-                        visible: root.integratedValid
-                        Accessible.name: qsTr("Master integrated loudness %1")
-                                         .arg(root.integratedChipText)
+                        visible: mixerBridge.peaksClipping
+                        // Never overlap the devices chip at a large text scale: the
+                        // label elides instead (the accessible name keeps it whole).
+                        width: Math.min(implicitWidth,
+                                         Math.max(0, parent.width - devicesChip.x
+                                                     - devicesChip.width - Theme.space2))
+                        text: qsTr("Peaks clipping")
+                        ink: Theme.clipInk
+                        fill: Qt.rgba(Theme.mockLive.r, Theme.mockLive.g, Theme.mockLive.b, 0.14)
+                        edge: Qt.rgba(Theme.mockLive.r, Theme.mockLive.g, Theme.mockLive.b, 0.55)
+                        accessibleName: qsTr("Peaks clipping: true peak above -1 dBTP")
+                        description: qsTr("Turn the master gain or the loudest source down. The "
+                                          + "limiter already holds the output below -0.8 dB, so "
+                                          + "this warning means the peaks are still too hot.")
 
-                        HoverHandler { id: masterLoudnessHover }
                         FerrousToolTip {
-                            text: mixerBridge.loudnessStatus
-                                          + "\n" + mixerBridge.loudnessAgeText
-                            shown: masterLoudnessHover.hovered
+                            text: qsTr("Peaks clipping: the highest peaks are above -1 dBTP.")
+                                  + "\nTurn the master gain or the loudest source down; the "
+                                  + "limiter already holds the output below -0.8 dB."
+                            shown: peaksClippingChip.hovered
                             hoverDelay: 300
                         }
                     }
@@ -969,46 +1156,357 @@ Rectangle {
         Keys.onSpacePressed: masterKey.triggered()
     }
 
-    // The mockup's `.master .lufs .m` box: a tracked mono kicker over a tabular
-    // value, in a bordered well. `dim` is the bridge's own valid/stale state.
-    component LoudnessBox: Rectangle {
-        id: box
+    // A compact, text-first chip for the loudness row and the peaks warning. It is
+    // deliberately smaller than FerrousChip (14 px under the 200 % ramp rather than
+    // 22): the master column only gives the loudness row one 14 px line. The chip
+    // is a Tab stop only when it acts (`interactive`); a state chip that opened
+    // nothing would be a dead button.
+    component SmallChip: Rectangle {
+        id: smallChip
 
-        property string label
-        property string value
-        property string accessibleName
-        property bool dim: false
+        property string text: ""
+        property string ink: Theme.muted
+        property color fill: "transparent"
+        property color edge: Theme.border
+        property bool interactive: false
+        property string accessibleName: ""
+        property string description: ""
 
-        // Two text lines (9 px kicker + 11 px value) at 100 %; the box follows the
-        // type ramp so 150/200 % never clip the value.
-        implicitHeight: Math.max(34, Theme.scaled(34))
-        radius: Theme.radius6
-        color: Theme.mockBox
+        signal clicked()
+
+        readonly property alias hovered: chipMouse.containsMouse
+
+        implicitHeight: Math.max(14, Theme.scaled(14))
+        implicitWidth: chipLabel.implicitWidth + Theme.scaled(8) * 2
+        width: implicitWidth
+        height: implicitHeight
+        radius: Theme.pill(height)
+        color: smallChip.fill
         border.width: Theme.borderWidth
-        border.color: Theme.border
-        opacity: box.dim ? 0.55 : 1.0
+        border.color: smallChip.edge
+
+        activeFocusOnTab: smallChip.interactive
+        Accessible.role: smallChip.interactive ? Accessible.Button : Accessible.StaticText
+        Accessible.name: smallChip.accessibleName !== "" ? smallChip.accessibleName
+                                                         : smallChip.text
+        Accessible.description: smallChip.description
+        Accessible.onPressAction: if (smallChip.interactive) smallChip.clicked()
 
         Text {
-            id: boxKicker
-            x: 5
-            y: 4
-            text: box.label
-            color: Theme.faint
+            id: chipLabel
+            anchors.centerIn: parent
+            width: Math.max(0, Math.min(implicitWidth,
+                                        smallChip.width - Theme.scaled(8) * 2))
+            text: smallChip.text
+            color: smallChip.ink
+            elide: Text.ElideRight
+            horizontalAlignment: Text.AlignHCenter
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMicro
-            font.letterSpacing: 1
+            font.weight: Font.DemiBold
+            font.letterSpacing: 0.6
+            Accessible.ignored: true
         }
 
-        Text {
-            x: 5
-            y: boxKicker.y + boxKicker.height + 1
-            text: box.value
-            Accessible.role: Accessible.StaticText
-            Accessible.name: box.accessibleName
-            color: Theme.text
-            font.family: Theme.monoFont
-            font.pixelSize: Theme.fontTable
-            font.weight: Font.DemiBold
+        Rectangle {
+            anchors.fill: parent
+            anchors.margins: -Theme.focusWidth
+            radius: smallChip.radius + Theme.focusWidth
+            color: "transparent"
+            border.width: Theme.focusWidth
+            border.color: Theme.focusRing
+            visible: smallChip.interactive && smallChip.activeFocus
+        }
+
+        MouseArea {
+            id: chipMouse
+            anchors.fill: parent
+            // Hover is always tracked: the static peaks chip still has a tooltip.
+            hoverEnabled: true
+            cursorShape: smallChip.interactive ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: if (smallChip.interactive) smallChip.clicked()
+        }
+
+        Keys.onReturnPressed: if (smallChip.interactive) smallChip.clicked()
+        Keys.onSpacePressed: if (smallChip.interactive) smallChip.clicked()
+    }
+
+    // ------------------------------------------------------- loudness details
+    // The old INT / TP / LRA boxes, under the plain labels. Reachable from the
+    // loudness state chip (mouse or Enter/Space) and mirrored into the row's
+    // tooltip/accessible description, so a keyboard or screen-reader user never
+    // has to hover a meter to get the numbers.
+    Popup {
+        id: loudnessDetailsPopup
+
+        parent: Overlay.overlay
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(Theme.scaled(330),
+                        Overlay.overlay ? Overlay.overlay.width - Theme.space4 * 2
+                                        : Theme.scaled(330))
+        padding: Theme.space3
+        modal: false
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        Accessible.name: qsTr("Loudness details")
+
+        onOpened: closeLoudnessDetailsButton.forceActiveFocus()
+
+        background: Rectangle {
+            color: Theme.popupFill
+            radius: Theme.radius
+            border.width: Theme.borderWidth
+            border.color: Theme.border
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.space2
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("LOUDNESS DETAILS")
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
+                font.bold: true
+                font.letterSpacing: 1.2
+                Accessible.ignored: true
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: mixerBridge.loudnessVerdictText
+                color: root.loudnessStateColor(mixerBridge.loudnessState)
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontTable
+                font.weight: Font.DemiBold
+                Accessible.role: Accessible.StaticText
+                Accessible.name: qsTr("Verdict: %1").arg(mixerBridge.loudnessVerdictText)
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: mixerBridge.loudnessDetailsText
+                color: Theme.text
+                wrapMode: Text.Wrap
+                lineHeight: Theme.leadingTable
+                lineHeightMode: Text.FixedHeight
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontTable
+                Accessible.role: Accessible.StaticText
+                Accessible.name: mixerBridge.loudnessDetailsText
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: mixerBridge.loudnessHint
+                color: Theme.muted
+                wrapMode: Text.Wrap
+                lineHeight: Theme.leadingTable
+                lineHeightMode: Text.FixedHeight
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontTable
+                Accessible.ignored: true
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: mixerBridge.loudnessStatus + " \u00b7 " + mixerBridge.loudnessAgeText
+                color: Theme.faint
+                wrapMode: Text.Wrap
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontMicro
+                Accessible.ignored: true
+            }
+
+            FerrousButton {
+                id: closeLoudnessDetailsButton
+                text: qsTr("Close")
+                compact: true
+                Layout.alignment: Qt.AlignRight
+                onClicked: loudnessDetailsPopup.close()
+            }
+        }
+    }
+
+    // -------------------------------------------------------- loudness target
+    // Streaming / Broadcast / Custom, with the numeric field only for Custom.
+    // Also the keyboard path for the target chip: Enter/Space opens this popup,
+    // Tab reaches the three presets, Enter picks one, Esc closes.
+    Popup {
+        id: loudnessTargetPopup
+
+        parent: Overlay.overlay
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(Theme.scaled(320),
+                        Overlay.overlay ? Overlay.overlay.width - Theme.space4 * 2
+                                        : Theme.scaled(320))
+        padding: Theme.space3
+        modal: false
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        Accessible.name: qsTr("Loudness target")
+
+        function syncCustomSpin() {
+            customTargetSpin.syncing = true
+            customTargetSpin.value = mixerBridge.loudnessTarget
+            customTargetSpin.syncing = false
+        }
+
+        onOpened: {
+            syncCustomSpin()
+            if (mixerBridge.loudnessTargetPreset === 2)
+                customTargetSpin.forceActiveFocus()
+            else
+                streamingTargetButton.forceActiveFocus()
+        }
+
+        background: Rectangle {
+            color: Theme.popupFill
+            radius: Theme.radius
+            border.width: Theme.borderWidth
+            border.color: Theme.border
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.space2
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("LOUDNESS TARGET")
+                color: Theme.faint
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontMeta
+                font.bold: true
+                font.letterSpacing: 1.2
+                Accessible.ignored: true
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("Pick what the mix is for; the meter checks the average loudness "
+                           + "against it. Streaming services normalize around -14 LUFS, so a "
+                           + "louder mix does not play louder there.")
+                color: Theme.muted
+                wrapMode: Text.Wrap
+                lineHeight: Theme.leadingTable
+                lineHeightMode: Text.FixedHeight
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontTable
+                Accessible.ignored: true
+            }
+
+            FerrousButton {
+                id: streamingTargetButton
+                Layout.fillWidth: true
+                text: qsTr("Streaming \u00b7 -14 LUFS")
+                compact: true
+                selected: mixerBridge.loudnessTargetPreset === 0
+                Accessible.description: qsTr("For Twitch, YouTube and other streaming "
+                                             + "services; they normalize around -14 LUFS.")
+                onClicked: {
+                    mixerBridge.setLoudnessTargetPreset(0)
+                    loudnessTargetPopup.close()
+                }
+            }
+
+            FerrousButton {
+                id: broadcastTargetButton
+                Layout.fillWidth: true
+                text: qsTr("Broadcast \u00b7 -23 LUFS")
+                compact: true
+                selected: mixerBridge.loudnessTargetPreset === 1
+                Accessible.description: qsTr("For broadcast delivery; broadcasters measure "
+                                             + "against -23 LUFS.")
+                onClicked: {
+                    mixerBridge.setLoudnessTargetPreset(1)
+                    loudnessTargetPopup.close()
+                }
+            }
+
+            FerrousButton {
+                id: customTargetButton
+                Layout.fillWidth: true
+                text: qsTr("Custom")
+                compact: true
+                selected: mixerBridge.loudnessTargetPreset === 2
+                Accessible.description: qsTr("Set your own target in LUFS with the field below.")
+                onClicked: {
+                    mixerBridge.setLoudnessTargetPreset(2)
+                    loudnessTargetPopup.syncCustomSpin()
+                    customTargetSpin.forceActiveFocus()
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: mixerBridge.loudnessTargetPreset === 2
+                spacing: Theme.space2
+
+                Text {
+                    text: qsTr("Target")
+                    color: Theme.muted
+                    font.family: Theme.uiFont
+                    font.pixelSize: Theme.fontTable
+                    Accessible.ignored: true
+                }
+
+                SpinBox {
+                    id: customTargetSpin
+
+                    // Guards the valueChanged binding: only a change the user makes
+                    // is written back, never the construction clamp or the
+                    // programmatic sync above. Starts true so the first from/to
+                    // clamp is ignored.
+                    property bool syncing: true
+
+                    Layout.fillWidth: true
+                    from: -40
+                    to: -5
+                    stepSize: 1
+                    editable: true
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontTable
+                    Accessible.name: qsTr("Custom loudness target in LUFS")
+                    Accessible.description: qsTr("Minus 40 to minus 5 LUFS. The verdict and "
+                                                 + "the meter target follow this value.")
+
+                    Component.onCompleted: syncing = false
+
+                    onValueChanged: {
+                        if (!syncing)
+                            mixerBridge.setLoudnessTarget(value)
+                    }
+                }
+
+                Text {
+                    text: qsTr("LUFS")
+                    color: Theme.faint
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontMicro
+                    Accessible.ignored: true
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: mixerBridge.loudnessHint
+                color: Theme.muted
+                wrapMode: Text.Wrap
+                lineHeight: Theme.leadingTable
+                lineHeightMode: Text.FixedHeight
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontTable
+                Accessible.ignored: true
+            }
+
+            FerrousButton {
+                id: closeLoudnessTargetButton
+                text: qsTr("Done")
+                compact: true
+                Layout.alignment: Qt.AlignRight
+                onClicked: loudnessTargetPopup.close()
+            }
         }
     }
 

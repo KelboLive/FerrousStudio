@@ -421,6 +421,9 @@ int main(int argc, char *argv[])
         // Evidence runs keep the hidden-readout list beside the layout fixture,
         // never in the operator's registry.
         stats.setStoragePath(QDir(verifyDir).filePath(QStringLiteral("stats-settings.ini")));
+        // The master loudness target is a UI preference; keep a verify run from changing the
+        // operator's choice.
+        mixer.setStoragePath(QDir(verifyDir).filePath(QStringLiteral("mixer-settings.ini")));
     }
     qInfo().noquote() << "controls bridge:"
                       << (controls.available() ? "available" : "unavailable")

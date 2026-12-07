@@ -1,8 +1,9 @@
 # Lane L2 — master monitor + master limiter
 
 Status: implemented, **not yet built or verified** (this lane may not run cargo, cmake,
-`ferrous_qt.exe` or git; the main session integrates and runs the gates). Evidence to collect is at
-the bottom.
+`ferrous_qt.exe` or git; the main session integrates and runs the gates). The user-facing loudness
+pass (target, verdict, peaks warning, INT/TP/LRA behind plain labels) is in the same state: QML
+validated with `qmlformat`, no build or run. Evidence to collect is at the bottom.
 
 Queue entry: `docs/wip/ui-parity/FINISH-QUEUE.md` L2. Mockup: `docs/mockups/ui-studio-v4.html`
 `.master` (:297-308) — the `stline` LIMITER row, its `bar`, and the `M` / `◉` keys.
@@ -125,21 +126,33 @@ header.
 - `masterMonitor`, `masterMonitorMode`, `masterMonitorLabel`, `masterMonitorStatus`,
   `masterMonitorAvailable`, `setMasterMonitorMode(int)`, `cycleMasterMonitor()`.
   The mode is mirrored from the 2 Hz state JSON (the engine owns it) and updated optimistically after
-  a successful write, like the master mute.
+  a successful write, like the master mute. The labels are the user-facing words, not the ABI's:
+  `Off` / `Headphones only` / `Headphones + stream` (0 / 1 / 2). Behaviour is unchanged.
 - `limiterAvailable`, `limiterThresholdDb`, `limiterReductionDb`, `limiterReductionFraction`,
   `limiterThresholdText`, `limiterReductionText`, `limiterStatus`. The reading is taken on the
   existing 30 Hz meter timer — `ferrous_audio_master_limiter` is non-destructive, so the single
   destructive meter consumer rule is untouched.
-- Verify hooks: `engineMasterMonitorMode()` (state JSON, `-1` when the field is absent) and
-  `limiterReport()` (one JSON object).
+- Loudness target and verdict (shell-only, `QSettings`-backed, never in the engine schema or FFI):
+  `loudnessTarget` (int LUFS, default -14, `WRITE` marks the preset Custom),
+  `loudnessTargetPreset` (0 streaming / 1 broadcast / 2 custom), `loudnessTargetLabel`,
+  `loudnessState` (`onTarget` / `quiet` / `loud` / `unknown`), `loudnessDelta`,
+  `loudnessVerdictText`, `loudnessHint`, `peaksClipping`, `loudnessDetailsText`,
+  `setLoudnessTarget(int)`, `setLoudnessTargetPreset(int)`, `cycleLoudnessTargetPreset()`.
+  See §5 for the thresholds and wording.
+- Verify hooks: `engineMasterMonitorMode()` (state JSON, `-1` when the field is absent),
+  `limiterReport()` (one JSON object) and `loudnessReport()` (now also carries
+  `target`, `targetPreset`, `targetLabel`, `state`, `deltaLu`, `verdict`, `peaksClipping`).
 
-`MixerPanel.qml` master block, in the mockup's order: kicker + gain chip, hmeter, fader, INT/TP/LRA,
-**LIMITER row** (`LIMITER` + `-0.8 dB`, then the 4 px reduction bar, 0…12 dB filling it, `warn` →
-`live`), then the key row **M** / **◉** / Devices / LUFS chip.
+`MixerPanel.qml` master block, in the mockup's order: kicker + gain chip, hmeter, fader, the loudness
+row (meter + target notch/band, state chip, target chip, verdict sentence), **LIMITER row**
+(`LIMITER` + `-0.8 dB`, then the 4 px reduction bar, 0…12 dB filling it, `warn` → `live`), then the
+key row **M** / **◉** / Devices / **Peaks clipping** (the last one only while it is true). The old
+INT/TP/LRA boxes are gone from the band; their numbers and valid/stale rules live in the loudness
+details popup and the meter's tooltip/accessible description, under the plain labels.
 
-- The `◉` key is `MasterKey` with `tone`: off = resting key, **amber** = monitor-only, **cyan** =
-  monitor + output (the mockup's `.k.m.on` amber / `.k.mon.on` cyan; the glyph distinguishes it from
-  the amber M key). Click cycles off → only → monitor+out.
+- The `◉` key is `MasterKey` with `tone`: off = resting key, **amber** = headphones only, **cyan** =
+  headphones + stream (the mockup's `.k.m.on` amber / `.k.mon.on` cyan; the glyph distinguishes it
+  from the amber M key). Click cycles off → headphones only → headphones + stream.
 - Fallbacks (no dead controls): the `◉` key is `visible: mixerBridge.masterMonitorAvailable` and the
   LIMITER row `visible: mixerBridge.limiterAvailable`. Both flags are false when the loaded DLL does
   not export the new symbols; the state JSON fields are parsed defensively, and the limiter row can
@@ -154,21 +167,17 @@ header.
 ### One deliberate pixel change
 
 The mockup's `.master{padding:8px 10px; gap:7px}` cannot hold the LIMITER row inside the 152 px band
-it draws next to the LUFS boxes (the existing stack is already 127 px of 140 usable). The master
-block's vertical padding is therefore 6 px and its gap 5 px:
+it draws next to the loudness row (the existing stack is already 127 px of 140 usable). The master
+block's vertical padding is therefore 6 px, its gap 4 px, and the loudness row is 40 px:
 
-`22 (top) + 9 (meter) + 12 (fader) + 34 (LUFS) + 13 (limiter) + 22 (keys) = 112`, plus 5 gaps of 5 =
-**137 of the 140 usable px** (3 px slack). Element heights, the 10 px horizontal padding and every
-other dock are untouched. `shortPanel` (which hides the INT/TP/LRA boxes) moved from
-`Theme.scaled(143)` to `Theme.scaled(150)` for the same reason: below 150 the 137 px stack does not
-fit, so the boxes are dropped *and* the remaining rows fit; at the default 182 px band the boxes
-still show. `PIXEL-AUDIT.md` still quotes 143 and needs the same one-number correction.
-
-**Risk:** this is a 3 px slack at the default 182 px band. If the band comes back shorter than
-~180 px (a different KDDW title-bar height, a DPI where the fixed element heights do not scale), the
-keys row clips first. The first capture (`13-docked-default.png`) should confirm the band height and
-the keys row; if it clips, drop the limiter block to 11 px (bar 3 px) or fold the threshold text into
-the keys row.
+`22 (top) + 9 (meter) + 12 (fader) + 40 (loudness) + 13 (limiter) + 22 (keys) = 118`, plus 5 gaps of
+4 = **138 of the 140 usable px** (2 px slack). The loudness row replaced the 34 px INT/TP/LRA
+row; the old 5 px gap gave back 5 px and the 40 px row took the last 1 px of the old slack, so the
+default 182 px band is unchanged.
+`shortPanel` (which now hides the loudness chips and verdict, keeping the 9 px meter) stays at
+`Theme.scaled(150)`: below 150 the 138 px stack does not fit, and the short stack is
+`22+9+12+9+13+22 = 87` plus 20 = 107. At the default 182 px band the full row still shows.
+`PIXEL-AUDIT.md` still quotes the old 143/137 numbers and needs the one-number correction.
 
 ### Cross-file exception (needs the main session's decision)
 
@@ -185,7 +194,89 @@ session prefers a typed `audioSetMasterMonitor(quint8)` wrapper on `EngineBridge
 accessor and move the two resolved pointers there — `MixerBridge` only needs one of the two, and the
 rest of this lane is unchanged.
 
-## 5. Tests
+## 5. User-facing loudness verdict and target
+
+The master block used to draw `INT` / `TP` / `LRA` boxes with the engine's names. A non-engineer has
+no way to turn `-27.4 LUFS` into "is my mix too quiet?", so those boxes became a plain verdict and
+the numbers moved behind it. Nothing about the measurement changed: the verdict is derived from the
+same `masterIntegrated` / `masterTruePeak` / `masterLra` readings, and an absent or stale reading is
+`unknown`, never a fabricated "on target".
+
+### Bridge surface
+
+| Property | Type | Meaning |
+| --- | --- | --- |
+| `loudnessTarget` | int | Target in LUFS, `-40…-5`, default `-14`. Persisted (`mixer/loudnessTarget`). A write marks the preset Custom. |
+| `loudnessTargetPreset` | int | `0` Streaming (-14), `1` Broadcast (-23), `2` Custom. Persisted (`mixer/loudnessTargetPreset`). |
+| `loudnessTargetLabel` | string | `Streaming -14`, `Broadcast -23`, `Custom <n>` for the chip. |
+| `loudnessState` | string | `onTarget` when \|INT - target\| ≤ 1 LU; `quiet` below; `loud` above; `unknown` before the first fresh reading. |
+| `loudnessDelta` | double | `INT - target` in LU, signed; `0` while unknown. |
+| `loudnessVerdictText` | string | `On target`, `Loudness: 12 too quiet`, `Loudness: 5 too loud`, `Loudness: no reading yet`. |
+| `loudnessHint` | string | One plain sentence; quiet/loud/on-target variants, and only the streaming preset says platforms normalize around the target. |
+| `peaksClipping` | bool | True only when the true peak is fresh, valid and above **-1 dBTP** (the limiter's -0.8 dB ceiling alone does not raise it). |
+| `loudnessDetailsText` | string | INT/TP/LRA as `Average loudness: … LUFS`, `Highest peaks: … dBTP`, `Volume variation: … LU`; `no reading yet` per line when absent/stale. |
+
+`setLoudnessTarget(int)`, `setLoudnessTargetPreset(int)` and `cycleLoudnessTargetPreset()` are the only
+writers. Target changes emit `loudnessTargetChanged` and `loudnessChanged` (the state/verdict bindings
+listen to the latter). `QSettings` is the shell's normal store; nothing is written through the engine
+or the audio ABI.
+
+### QML structure (master block)
+
+1. **Top row** — `MASTER` + the post-mix gain chip (unchanged).
+2. **Master hmeter** — unchanged.
+3. **Master fader** — unchanged.
+4. **Loudness row (40 px)**:
+   - a 9 px meter well with the measured average as the fill, a **±1 LU target band** and a 2 px
+     **target notch**, so the target is visible without reading a number;
+   - a compact state chip (`On target` / `Too quiet` / `Too loud` / `No reading`) whose text carries
+     the state (colour is only a second cue); it is a Tab stop and opens the details popup;
+   - a compact target chip (`Streaming -14` / `Broadcast -23` / `Custom <n>`) that opens the target
+     popup; a numeric `SpinBox` appears only for Custom (`-40…-5`);
+   - the verdict sentence on its own full-width line (`Loudness: 12 too quiet`), elided rather than
+     wrapped so it never pushes the LIMITER row.
+5. **LIMITER row** — unchanged apart from the tooltip: "Stops peaks from clipping; -0.8 dB is the
+   ceiling."
+6. **Keys row** — M / ◉ / Devices, plus a **Peaks clipping** chip that exists only while
+   `peaksClipping` is true. There is no raw dBTP box anywhere in the band.
+
+A short panel (< 150 px) keeps only the 9 px meter; the chips and verdict are hidden rather than
+clipped. The row heights scale with `Theme.scaled`, so 200 % text grows the block and the master
+block's `clip: true` bounds the overflow exactly as it did before.
+
+### Accessibility
+
+- Meter: `ProgressBar`, name `Master loudness <n> LUFS, target <n> LUFS` (or `no reading`),
+  description = verdict + details.
+- State chip: `Button`, name `Loudness state: <state>`, description = the plain hint + what opens;
+  Enter/Space opens the details popup. The same details are on the meter's tooltip and description,
+  so a keyboard-only or screen-reader user does not need to hover.
+- Target chip: `Button`, name `Loudness target: <label>`, description names the three presets; the
+  popup has three full-width buttons (Streaming / Broadcast / Custom) and a labelled spin box.
+- Peaks chip: `StaticText`, name `Peaks clipping: true peak above -1 dBTP`; it is not a dead button.
+- The master monitor key's name/description now say `Headphones only` / `Headphones + stream`; the
+  tooltip states that stream and recording never change.
+
+### Verify-harness follow-ups (not edited in this lane)
+
+`VerifyHarness.qml` does not read any of the removed QML ids or the old `INT` / `TP` / `LRA` labels;
+it asserts bridge properties only (`loudnessReport()`, `loudnessStale`, `loudnessAgeText`,
+`loudnessStatus`, master fader/monitor/limiter reports), all of which still exist. A case for the new
+verdict would be additive, not a repair:
+
+1. Print `mixerBridge.loudnessReport()` (it now includes `target`, `targetPreset`, `state`, `deltaLu`,
+   `verdict`, `peaksClipping`) before and after `setLoudnessTargetPreset(0/1/2)`.
+2. Assert the state transitions: `unknown` while stale, `onTarget` at \|delta\| ≤ 1, `quiet` below,
+   `loud` above; and that `setLoudnessTarget(<value>)` moves the preset to Custom.
+3. Optionally capture the master block with peaks forced over -1 dBTP and with them safe, to prove the
+   chip is absent when safe.
+
+Because evidence runs share the shell's normal `QSettings` (unlike Stats/Migrate/Update, `MixerBridge`
+has no `setStoragePath`), a verify run that writes a target would persist it for the operator. If that
+matters, the follow-up is a `setStoragePath()` on `MixerBridge` wired from `main.cpp` beside the other
+bridges' INI paths — outside this lane's file list.
+
+## 6. Tests
 
 `crates/ferrous-audio/src/lib.rs`, `mod mix_tests` (all thread-free, they drive `MixPass` directly):
 
@@ -205,7 +296,7 @@ Two existing balance tests were re-fed at 0.5 / 0.25 instead of 1.0 / 0.5: they 
 pan bypass and post-balance meters, and 1.0 now legitimately lands on the -0.8 dBFS ceiling. Their
 intent (the pan law, before/after the master stage) is unchanged and stated in their comments.
 
-## 6. Build / run steps for the main session
+## 7. Build / run steps for the main session
 
 ```powershell
 cargo test -p ferrous-audio
@@ -230,14 +321,18 @@ and monitor+output (cyan), and `mixerBridge.limiterReport()` before/after a hot 
 case for the `◉` cycle (and one for the stale-DLL fallback) belongs in `Main.qml`, which is outside
 this lane.
 
-## 7. Follow-ups / risks
+## 8. Follow-ups / risks
 
 1. **Header regeneration.** `include/ferrous.h` was edited by hand in cbindgen's style (the tool is
    not available to this lane). Run `cbindgen --config cbindgen.toml --crate ferrous-ffi --output
    include/ferrous.h` and confirm the two declarations and `FerrousAudioMasterLimiter` land
    unchanged; add them to `tests/header/audio_smoke.c`.
 2. **`mix_tick_cost` is unmeasured** for the limiter (see 2.3).
-3. **Master block slack is 3 px** at the default band (see 4).
+3. **Master block slack is 2 px** at the default band (see 4). It was 3 px with the old INT/TP/LRA
+   row; the 40 px loudness row took 5 px from the master gap and 1 px of the old slack. If the band
+   comes back shorter than ~180 px the keys row clips first; drop the loudness row to 38 px (meter 8)
+   or the limiter block to 11 px (bar 3) as the fallback. `13-docked-default.png` should confirm the
+   band height.
 4. **Monitor switching is a tick-boundary step.** Turning `MonitorOnly` on/off changes what the
    monitor device is fed at the next 10 ms chunk, exactly like today's per-channel monitor toggles;
    the monitor stream's ~100 ms queue absorbs it, but a hard switch could click on a loud program.

@@ -38,6 +38,12 @@ class EngineBridge;
 // `updated_ms` is more than 5 s behind `ferrous_audio_loudness_clock_ms()` is
 // marked stale and dimmed.
 //
+// The panel judges the master against a user-facing target: `loudnessTarget`
+// (LUFS, QSettings-backed, shell-only) and the derived `loudnessState` /
+// `loudnessVerdictText` / `loudnessHint` / `peaksClipping`. INT/TP/LRA stay the
+// source (nothing is faked); the verdict is just their plain-language view and
+// reads "unknown" until the first fresh integrated measurement.
+//
 // Slow state (`ferrous_audio_state_json`) is polled at 2 Hz for solo,
 // master_volume, buffered_ms, the track count and `selected_devices`. It is
 // non-destructive.
@@ -154,6 +160,23 @@ class MixerBridge final : public QAbstractListModel
     Q_PROPERTY(bool loudnessStale READ loudnessStale NOTIFY loudnessChanged)
     Q_PROPERTY(QString loudnessAgeText READ loudnessAgeText NOTIFY loudnessChanged)
     Q_PROPERTY(QString loudnessStatus READ loudnessStatus NOTIFY loudnessChanged)
+    // ---- user-facing loudness target + verdict (shell-only) ---------------
+    // The target is a UI preference stored in the shell's QSettings; it never reaches the engine
+    // or the ABI. `loudnessTargetPreset` is 0 streaming (-14), 1 broadcast (-23), 2 custom.
+    // `loudnessState` is "onTarget" / "quiet" / "loud" / "unknown"; all the verdict properties
+    // are derived from the existing master integrated/true-peak/LRA readings and go unknown until
+    // the first non-stale measurement (never a fabricated verdict).
+    Q_PROPERTY(int loudnessTarget READ loudnessTarget WRITE setLoudnessTarget
+               NOTIFY loudnessTargetChanged)
+    Q_PROPERTY(int loudnessTargetPreset READ loudnessTargetPreset WRITE setLoudnessTargetPreset
+               NOTIFY loudnessTargetChanged)
+    Q_PROPERTY(QString loudnessTargetLabel READ loudnessTargetLabel NOTIFY loudnessTargetChanged)
+    Q_PROPERTY(QString loudnessState READ loudnessState NOTIFY loudnessChanged)
+    Q_PROPERTY(double loudnessDelta READ loudnessDelta NOTIFY loudnessChanged)
+    Q_PROPERTY(QString loudnessVerdictText READ loudnessVerdictText NOTIFY loudnessChanged)
+    Q_PROPERTY(QString loudnessHint READ loudnessHint NOTIFY loudnessChanged)
+    Q_PROPERTY(bool peaksClipping READ peaksClipping NOTIFY loudnessChanged)
+    Q_PROPERTY(QString loudnessDetailsText READ loudnessDetailsText NOTIFY loudnessChanged)
     Q_PROPERTY(QString snapshotText READ snapshotText NOTIFY statusChanged)
 
 public:
@@ -185,6 +208,15 @@ public:
         IntegratedTextRole,
     };
     Q_ENUM(Roles)
+
+    // The three target presets the panel offers. The values are the ones QML sees through
+    // `loudnessTargetPreset`.
+    enum LoudnessTargetPreset {
+        LoudnessTargetStreaming = 0,
+        LoudnessTargetBroadcast = 1,
+        LoudnessTargetCustom = 2,
+    };
+    Q_ENUM(LoudnessTargetPreset)
 
     explicit MixerBridge(EngineBridge *engine, QObject *parent = nullptr);
 
@@ -257,6 +289,15 @@ public:
     bool loudnessStale() const { return m_loudnessStale; }
     QString loudnessAgeText() const;
     QString loudnessStatus() const;
+    int loudnessTarget() const { return m_loudnessTarget; }
+    int loudnessTargetPreset() const { return m_loudnessTargetPreset; }
+    QString loudnessTargetLabel() const;
+    QString loudnessState() const;
+    double loudnessDelta() const;
+    QString loudnessVerdictText() const;
+    QString loudnessHint() const;
+    bool peaksClipping() const;
+    QString loudnessDetailsText() const;
     QString snapshotText() const { return m_snapshotText; }
 
     // Called by Main.qml when ApplicationWindow.active changes: 30 Hz focused,
@@ -288,6 +329,13 @@ public:
     Q_INVOKABLE void setMasterMonitorMode(int mode);
     Q_INVOKABLE void cycleMasterMonitor();
     Q_INVOKABLE void resetLoudness();
+    // Loudness target (shell-only). `setLoudnessTarget` marks the preset Custom; the preset
+    // setter applies the preset's LUFS value (-14 streaming, -23 broadcast) and leaves the
+    // current target alone for Custom. Both persist to QSettings and re-emit loudnessChanged so
+    // the verdict/state bindings refresh.
+    Q_INVOKABLE void setLoudnessTarget(int lufs);
+    Q_INVOKABLE void setLoudnessTargetPreset(int preset);
+    Q_INVOKABLE void cycleLoudnessTargetPreset();
 
     Q_INVOKABLE QString channelIdAt(int row) const;
     Q_INVOKABLE double volumeDb(const QString &id) const;
@@ -311,6 +359,9 @@ public:
     Q_INVOKABLE QString selectedDevicesJson() const;
     Q_INVOKABLE QString channelReport() const;
     Q_INVOKABLE QString loudnessReport();
+    // Evidence runs point the loudness target at an isolated INI, so a verify run never changes
+    // the operator's target. Empty (the default) uses the shell's normal QSettings store.
+    void setStoragePath(const QString &path);
 
 signals:
     void statusChanged();
@@ -323,6 +374,7 @@ signals:
     void masterMonitorChanged();
     void limiterChanged();
     void loudnessChanged();
+    void loudnessTargetChanged();
     void metersChanged();
     void devicesChanged();
     void deviceChanged();
@@ -373,6 +425,10 @@ private:
     void resolveAudioExtras();
     void applyLoudnessRow(int row, const FerrousAudioLoudness &reading);
     void clearLoudness();
+    bool loudnessMeasured() const;
+    void loadLoudnessTarget();
+    void saveLoudnessTarget();
+    QString m_loudnessSettingsPath;
     void setDevicePending(bool pending, const QString &text = QString());
     static double toDb(double linear);
     static double toLinear(double db);
@@ -441,6 +497,19 @@ private:
     double m_masterLra = 0.0;
     bool m_loudnessStale = true;
     qint64 m_loudnessAgeMs = -1;
+    // User-facing loudness target (LUFS) and its preset. Shell-only: persisted in QSettings,
+    // never sent to the engine. 0 streaming, 1 broadcast, 2 custom.
+    int m_loudnessTarget = -14;
+    int m_loudnessTargetPreset = 0;
+    static constexpr int kStreamingTargetLufs = -14;
+    static constexpr int kBroadcastTargetLufs = -23;
+    static constexpr int kMinLoudnessTargetLufs = -40;
+    static constexpr int kMaxLoudnessTargetLufs = -5;
+    // |integrated - target| within this band reads "On target" (one LU of headroom for the
+    // integrator's own tolerance).
+    static constexpr double kOnTargetToleranceLu = 1.0;
+    // True peak above this reads as clipping (dBTP).
+    static constexpr double kPeaksClipDbtp = -1.0;
     QString m_statusText;
     QString m_lastError;
     QString m_snapshotText;
