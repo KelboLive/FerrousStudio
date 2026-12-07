@@ -697,6 +697,16 @@ FerrousCode ferrous_audio_set_solo(struct FerrousEngine *handle, const char *id,
 FerrousCode ferrous_audio_set_master_volume(struct FerrousEngine *handle, float volume);
 
 /**
+ * Mutes or unmutes the post-mix master. The fader keeps its position, so
+ * unmuting restores exactly the gain it showed; `"master_muted"` in the state
+ * JSON reports the flag.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_audio_set_master_mute(struct FerrousEngine *handle, bool muted);
+
+/**
  * Switches the input (Mic/Aux) or output (Desktop Audio loopback) capture device at runtime.
  *
  * `kind` is `FERROUS_AUDIO_DEVICE_INPUT` or `_OUTPUT`; `id` is a label from

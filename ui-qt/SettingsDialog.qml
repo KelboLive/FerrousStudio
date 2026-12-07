@@ -347,7 +347,7 @@ FerrousDialog {
     headerActions: [
         FerrousButton {
             iconOnly: true
-            glyph: "\uE946"
+            iconName: "info"
             Accessible.name: qsTr("Settings schema")
             ToolTip.visible: hovered
             ToolTip.text: "ferrous.config.schema/1 · config "
@@ -359,7 +359,7 @@ FerrousDialog {
         },
         FerrousButton {
             iconOnly: true
-            glyph: "\uE711"
+            iconName: "close"
             Accessible.name: qsTr("Close Settings")
             ToolTip.visible: hovered
             ToolTip.text: qsTr("Close")

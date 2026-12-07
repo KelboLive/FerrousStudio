@@ -17,7 +17,9 @@ Item {
     property string title: ""
     property string body: ""
     property string tone: "warn"        // "warn" | "error" | "info"
-    property string glyph: ""           // "" = chosen from the tone
+    // A raw override for callers that still carry a Segoe MDL2 literal. Empty
+    // means the tone picks the sheet icon below (the only path in use today).
+    property string glyph: ""
     property string actionText: ""
     property string actionAccessibleName: ""
     property bool actionEnabled: true
@@ -36,7 +38,8 @@ Item {
     readonly property color toneColor: tone === "error" ? Theme.rec
                                     : tone === "info" ? Theme.accent
                                     : Theme.warn
-    readonly property string toneGlyph: tone === "info" ? "\uE946" : "\uE7BA"
+    // The sheet icon the tone draws (ui-qt/icons); "error" reads as "warning".
+    readonly property string toneIconName: tone === "info" ? "info" : "warning"
 
     onActiveChanged: if (active) dismissed = false
 
@@ -59,13 +62,25 @@ Item {
                 Layout.fillWidth: true
                 spacing: Theme.space3
 
+                // The tone's sheet icon (ui-qt/icons). A caller that still passes
+                // a raw MDL2 literal through `glyph` keeps the Text path.
                 Text {
                     Layout.alignment: Qt.AlignTop
-                    text: root.glyph !== "" ? root.glyph : root.toneGlyph
+                    visible: root.glyph !== ""
+                    text: root.glyph
                     font.family: Theme.iconFont
                     font.pixelSize: Theme.iconSm
                     color: root.toneColor
                     Accessible.ignored: true
+                }
+
+                Icon {
+                    Layout.alignment: Qt.AlignTop
+                    visible: root.glyph === ""
+                    name: root.toneIconName
+                    size: Theme.iconSm
+                    color: root.toneColor
+                    tinted: true
                 }
 
                 Text {
@@ -82,7 +97,7 @@ Item {
 
                 FerrousButton {
                     visible: root.dismissible
-                    glyph: "\uE711"                 // MDL2: cancel
+                    iconName: "close"                // ui-qt/icons
                     iconOnly: true
                     compact: true
                     Accessible.name: qsTr("Dismiss this message")

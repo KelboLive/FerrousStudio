@@ -366,6 +366,9 @@ Rectangle {
         property bool busy: false
         // Invalid state (a setup problem, a failed destination): amber, never red.
         property bool invalid: false
+        // A sheet icon name (ui-qt/icons, via Icon.qml); when set it replaces
+        // `glyph`. Only the vertical key's text mark ("9:16") still uses glyph.
+        property string iconName: ""
         property string glyph: ""
         property string glyphFont: Theme.iconFont
         property int glyphPixelSize: Theme.iconMd
@@ -402,6 +405,7 @@ Rectangle {
             Text {
                 anchors.centerIn: parent
                 anchors.verticalCenterOffset: key.down ? 1 : 0
+                visible: key.iconName === ""
                 text: key.glyph
                 font.family: key.glyphFont
                 font.pixelSize: key.glyphPixelSize
@@ -412,6 +416,23 @@ Rectangle {
                      : key.hovered ? Theme.text
                      : Theme.muted
                 Behavior on color { ColorAnimation { duration: Theme.animMs } }
+            }
+
+            // The tally mark is a sheet icon on every output key: same ink
+            // ladder as the text above, so the two can never disagree.
+            Icon {
+                anchors.centerIn: parent
+                anchors.verticalCenterOffset: key.down ? 1 : 0
+                visible: key.iconName !== ""
+                name: key.iconName
+                size: Theme.iconMd
+                color: key.armed ? Theme.inkOn(key.tone)
+                     : key.invalid && !key.armed ? Theme.warn
+                     : key.busy ? key.tone
+                     : !key.enabled ? Theme.faint
+                     : key.hovered ? Theme.text
+                     : Theme.muted
+                tinted: true
             }
         }
 
@@ -457,7 +478,8 @@ Rectangle {
         // Sentence-case output name ("Record", "Replay buffer", …).
         property string name: ""
         property color tone: Theme.accent
-        property string glyph: ""
+        // The row's and the key's mark: a sheet icon name (ui-qt/icons).
+        property string iconName: ""
         // Arming state when stopped: "recording off", "buffer off", …
         property string offText: ""
         // Set when the key is disabled; repeated in the sub-line, not hidden.
@@ -533,12 +555,14 @@ Rectangle {
             anchors.rightMargin: Theme.space3
             spacing: Theme.space3
 
-            Text {
+            // Identity mark: a sheet icon, decorative (the row's name and the
+            // key's Accessible.name say what it is).
+            Icon {
                 Layout.alignment: Qt.AlignVCenter
-                text: row.glyph
-                font.family: Theme.iconFont
-                font.pixelSize: Theme.iconMd
+                name: row.iconName
+                size: Theme.iconMd
                 color: row.running ? row.tone : row.failed ? Theme.rec : Theme.faint
+                tinted: true
             }
 
             ColumnLayout {
@@ -588,7 +612,7 @@ Rectangle {
                 tone: row.tone
                 armed: row.running
                 busy: row.starting || row.stopping
-                glyph: row.glyph
+                iconName: row.iconName
                 outputTitle: row.name
                 startText: qsTr("Start %1").arg(row.name.toLowerCase())
                 stopText: qsTr("Stop %1").arg(row.name.toLowerCase())
@@ -702,11 +726,13 @@ Rectangle {
                                 anchors.rightMargin: Theme.space3
                                 spacing: Theme.space3
 
-                                Text {
-                                    text: "\uE93E"          // MDL2: broadcast
-                                    font.family: Theme.iconFont
-                                    font.pixelSize: Theme.iconSm
+                                // The stream's own mark: the sheet's network glyph
+                                // (was Segoe MDL2 broadcast, \uE93E).
+                                Icon {
+                                    name: "wifi"
+                                    size: Theme.iconSm
                                     color: Theme.muted
+                                    tinted: true
                                 }
 
                                 Text {
@@ -992,7 +1018,7 @@ Rectangle {
                     slot: controlsBridge.record
                     name: root.outputName(controlsBridge.record)
                     tone: root.recordTone
-                    glyph: "\uE7C8"                     // MDL2: record
+                    iconName: "record"
                     offText: controlsBridge.record.target !== ""
                              ? qsTr("recording off · %1").arg(controlsBridge.record.target)
                              : qsTr("recording off · saved recording settings")
@@ -1014,7 +1040,7 @@ Rectangle {
                     slot: controlsBridge.replay
                     name: root.outputName(controlsBridge.replay)
                     tone: root.replayTone
-                    glyph: "\uE81C"                     // MDL2: history (buffer)
+                    iconName: "replay"
                     offText: qsTr("buffer off")
                     blockedReason: !controlsBridge.available ? root.unavailableShort
                                    : root.mediaBlocked ? qsTr("cannot start — FFmpeg is not available")
@@ -1053,7 +1079,7 @@ Rectangle {
                     slot: controlsBridge.vcam
                     name: root.outputName(controlsBridge.vcam)
                     tone: root.vcamTone
-                    glyph: "\uE714"                     // MDL2: video camera
+                    iconName: "vcam"
                     offText: qsTr("camera off")
                     blockedReason: !controlsBridge.available ? root.unavailableShort : ""
                     blockedDetail: !controlsBridge.available ? root.unavailableText : ""

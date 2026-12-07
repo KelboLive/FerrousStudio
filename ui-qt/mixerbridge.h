@@ -97,6 +97,8 @@ class MixerBridge final : public QAbstractListModel
     Q_PROPERTY(double masterVolumeDb READ masterVolumeDb NOTIFY masterVolumeChanged)
     Q_PROPERTY(QString masterGainText READ masterGainText NOTIFY masterVolumeChanged)
     Q_PROPERTY(bool masterVolumeFfiAvailable READ masterVolumeFfiAvailable NOTIFY statusChanged)
+    // Post-mix master mute: the fader keeps its position (audio ABI 1.1+).
+    Q_PROPERTY(bool masterMuted READ masterMuted NOTIFY masterMuteChanged)
 
     // ---- loudness (EBU R128, master and per strip) ------------------------
     Q_PROPERTY(bool loudnessAvailable READ loudnessAvailable NOTIFY loudnessChanged)
@@ -185,6 +187,7 @@ public:
     double masterVolumeDb() const { return m_masterVolumeDb; }
     QString masterGainText() const;
     bool masterVolumeFfiAvailable() const;
+    bool masterMuted() const { return m_masterMuted; }
 
     bool loudnessAvailable() const;
     double masterIntegrated() const { return m_masterIntegrated; }
@@ -227,6 +230,7 @@ public:
     Q_INVOKABLE void setSolo(const QString &id, bool solo);
     Q_INVOKABLE void setMasterVolumeDb(double db);
     Q_INVOKABLE void commitMasterVolume();
+    Q_INVOKABLE void setMasterMuted(bool muted);
     Q_INVOKABLE void resetLoudness();
 
     Q_INVOKABLE QString channelIdAt(int row) const;
@@ -254,6 +258,7 @@ signals:
     void soloChanged();
     void masterChanged();
     void masterVolumeChanged();
+    void masterMuteChanged();
     void loudnessChanged();
     void metersChanged();
     void devicesChanged();
@@ -321,6 +326,7 @@ private:
     QSet<QString> m_volumeOverride;
     bool m_masterVolumeOverride = false;
     float m_pendingMasterVolume = 1.0f;
+    bool m_masterMuted = false;
     bool m_windowActive = true;
     bool m_dockVisible = true;
     int m_meterHz = 30;

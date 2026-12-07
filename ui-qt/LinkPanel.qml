@@ -754,7 +754,7 @@ Rectangle {
                                                      - Theme.space6)
                     visible: statsBridge.linkSenderCount === 0
                              && statsBridge.linkReceiverCount === 0
-                    glyph: "\uE71B"          // MDL2 link glyph
+                    glyph: "\uE71B"          // FerrousEmptyState maps this to "link"
                     title: qsTr("Ferrous Link is idle")
                     body: qsTr("No Link sender or receiver is running. Enable a Link "
                                + "output in Settings, or add a Link receiver source to "

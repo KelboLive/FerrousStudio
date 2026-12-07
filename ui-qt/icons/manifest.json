@@ -230,6 +230,26 @@
       "name": "more",
       "group": "navigation",
       "description": "More actions: three dots in a row."
+    },
+    {
+      "name": "minimize",
+      "group": "navigation",
+      "description": "Minimize: a single horizontal bar."
+    },
+    {
+      "name": "maximize",
+      "group": "navigation",
+      "description": "Maximize: a square."
+    },
+    {
+      "name": "restore",
+      "group": "navigation",
+      "description": "Restore: a square with a second edge behind it."
+    },
+    {
+      "name": "float",
+      "group": "navigation",
+      "description": "Float or pop out: a square with an arrow leaving it."
     }
   ]
 }

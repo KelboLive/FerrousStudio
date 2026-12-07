@@ -173,7 +173,7 @@ Popup {
                     FerrousButton {
                         visible: dialog.showClose
                         iconOnly: true
-                        glyph: "\uE711"
+                        iconName: "close"
                         implicitHeight: Theme.controlSm
                         implicitWidth: Theme.controlSm
                         Layout.alignment: Qt.AlignVCenter

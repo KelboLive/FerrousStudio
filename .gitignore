@@ -12,3 +12,5 @@
 *.mp4
 *.zip
 *.log
+# generated icon tints (ui-qt/icons/generate-tinted.ps1 at configure time)
+/ui-qt/icons/variants/

@@ -589,7 +589,7 @@ Rectangle {
 
             FerrousButton {
                 iconOnly: true
-                glyph: "\uE710"                        // MDL2: Add
+                iconName: "plus"                           // sheet: Add
                 onClicked: root.addPad()
                 Accessible.name: qsTr("Add a pad")
                 ToolTip.visible: hovered
@@ -599,7 +599,7 @@ Rectangle {
 
             FerrousButton {
                 iconOnly: true
-                glyph: "\uE70F"                        // MDL2: Edit
+                iconName: "edit"                           // sheet: pencil
                 selected: root.editMode
                 onClicked: root.editMode = !root.editMode
                 Accessible.name: qsTr("Edit pads")
@@ -694,7 +694,7 @@ Rectangle {
                     width: parent.width
                     height: 150
                     visible: root.padCount === 0
-                    glyph: "\uE8D6"                        // MDL2: Audio
+                    glyph: "\uE8D6"                        // MDL2 Audio; mapped to "speaker"
                     title: qsTr("No pads yet")
                     body: qsTr("Add a pad to play a sound from the board.")
                     primaryText: qsTr("Add pad")

@@ -299,3 +299,54 @@ shadows in the mockup are solid colours (no blur passes).
   paths, handles and cause chains are stripped, recognised failures get a plain sentence and the
   next step, and the raw string stays in Diagnostics/tooltips. `Accessible` text uses the
   sentence.
+
+### 2026-12-06 — polish pass: icon sheet, master mute, tile variants, View menu popup
+
+* **Icon sheet live.** `Icon.qml` moved to the module root (subdirectory QML files are not
+  registered as types) and the 47-sheet svgs + per-colour variants ship as module resources.
+  `icons/generate-tinted.ps1` runs at configure time over the union of the three palettes' icon
+  colours (plus status/mock tokens and `#000000`), because Qt 6.8 paints `currentColor` black and
+  a runtime tint would need a shader pass. `FerrousButton`/`DockHeaderKey` gained `iconName`
+  (`icon` is FINAL on `AbstractButton`), and the five sweeps replaced the MDL2 sites across the
+  chrome, scenes/sources, preview/stats, mixer/controls and the remaining panels. `FerrousEmptyState`
+  keeps its public `glyph` argument and maps it to a sheet name internally. Colours are one hue per
+  source kind (display/link accent2, camera amber, audio green, browser blue, generic muted).
+* **Master mute (audio ABI).** `Mixer` has `master_muted` (an `AtomicBool` applied at the same
+  post-mix point as the fader, which keeps its position), the FFI exports
+  `ferrous_audio_set_master_mute` and the state JSON carries `"master_muted"`; the Qt bridge reads
+  it and the mixer's master row draws the **M** key. Unit test
+  `master_mute_silences_without_moving_the_fader` passes. The master **◉** is still not drawn: the
+  audio ABI has no master-monitor concept, and a dead key is worse than none.
+* **Tile variants.** The mockup's three placeholder thumbs (accent / cyan / amber) cycle per tile
+  from the row's `variant`, still gradient-only (no invented images).
+* **View menu rebuilt as a `Popup`.** The Qt `Menu` was the wrong base: its list view kept the
+  slot of a `visible: false` row (blank bands between collapsed sections) and activating a
+  `MenuItem` dismissed the menu, so a disclosure row could not expand it. `ViewMenu.qml` is a
+  plain `Popup` with a `Column` of `MenuRow`s: sections collapse to nothing, actions close, the
+  `⋯` toggles (presses on its own anchor are ignored), and there is no submenu popup window that
+  could flash white. The existing verify case 54/55 now captures it (`33c-view-menu.png`).
+* **Still deferred, stated:** the stats `ENCODE` counter needs a measurement threaded from the
+  NVENC submission on the output thread into the stats document (not a UI field), and the preview
+  Snapshot/live PVW need a readback path (GPU budget).
+
+### 2026-12-06 — final gate: icon sheet live on the whole tree
+
+The polish batch above is gated as one change. `cargo build --release -p ferrous-ffi` (40.5 s) and
+the Qt build (179 targets) are green; the release DLL in `target/release` postdates the last audio
+edit. Full `--verify` (`ui-qt/build/verify/verify-final2.err.log`): **675 ticks / 0 failures /
+840.0 s**, composition **176 / 226 / 186 / 182**, a11y round-2 0 failures, vertical ring live
+(`live vertical canvas · BGRA8 · 1080×1920 · 30 fps`). Unit test
+`master_mute_silences_without_moving_the_fader` passes. Icon lint: **47 svgs, manifest parity, 24
+grid, 1.7, round, fill=none, currentColor — OK**. Captures: `polish-normal.png` (normal run),
+`33c-view-menu.png`, `vertical-preview-live.png`, `toast-chips.png`.
+
+Cleanup in the same change: `FerrousIcon.qml` (the interim name→MDL2 component) is deleted with its
+`CMakeLists.txt` line; `ui-qt/icons/variants/` is git-ignored because `generate-tinted.ps1` writes it
+at configure time; the docs that still called the sheet inert (coverage, ICON-SET §10/§11,
+icons/README, the A11Y-GAPS path) now state the shipped wiring.
+
+One harness flake fixed, not hidden: case 441 asserted the vertical ring after a fixed two-tick wait.
+On the loaded full-suite run at 22:56 the async settings apply landed after that wait and the case
+read `vertical preview paused (dock hidden)`. It now waits for `verticalPreview.live` (bounded at 90
+ticks) before asserting; the targeted 438–442 smoke passes (`ticks=6`, 8.4 s) and the full rerun
+above passes.

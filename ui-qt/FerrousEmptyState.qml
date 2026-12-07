@@ -11,7 +11,7 @@ import QtQuick.Layouts
 Item {
     id: root
 
-    property string glyph: "\uE946"          // Segoe MDL2 Assets
+    property string glyph: "\uE946"          // Segoe MDL2 Assets, or a mapped one
     property string title: ""
     property string body: ""
     property string primaryText: ""
@@ -24,6 +24,22 @@ Item {
     property alias titleItem: titleLabel
     property alias bodyItem: bodyLabel
 
+    // Segoe MDL2 code points the shell's empty states pass today -> sheet names
+    // (ui-qt/icons/manifest.json). Only meanings the sheet actually draws are
+    // mapped; a code point with no honest name (chat, a message) keeps the text
+    // it renders today. The public `glyph` argument does not change: the map is
+    // the only new code here, so no call site has to migrate first.
+    function _iconName(glyph) {
+        switch (glyph) {
+        case "\uE946": return "info"       // Info (the block's default)
+        case "\uE71B": return "link"       // Link
+        case "\uE8B7": return "folder"     // Folder, the generic source mark
+        case "\uE8A5": return "scene"      // Document, used as the scene mark
+        case "\uE8D6": return "speaker"    // Audio
+        default:       return ""
+        }
+    }
+
     implicitWidth: 280
 
     Column {
@@ -32,13 +48,33 @@ Item {
         y: Math.max(0, root.height * 0.4 - implicitHeight / 2)
         spacing: Theme.space3
 
-        Text {
+        // The hero: one 24 px slot. A mapped MDL2 code point draws the sheet
+        // icon; anything else keeps the glyph Text, so an un-mapped argument
+        // is unchanged. Decorative either way (the block carries the words).
+        Item {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: root.glyph
+            width: Theme.iconXl
+            height: Theme.iconXl
             visible: !root.busy && root.glyph !== ""
-            color: Theme.faint
-            font.family: Theme.iconFont
-            font.pixelSize: Theme.iconXl
+
+            Text {
+                anchors.centerIn: parent
+                visible: root._iconName(root.glyph) === ""
+                text: root.glyph
+                color: Theme.faint
+                font.family: Theme.iconFont
+                font.pixelSize: Theme.iconXl
+                Accessible.ignored: true
+            }
+
+            Icon {
+                anchors.centerIn: parent
+                visible: root._iconName(root.glyph) !== ""
+                name: root._iconName(root.glyph)
+                size: Theme.iconXl
+                color: Theme.faint
+                tinted: true
+            }
         }
 
         // Loading is the same block with a 16 px spinner in place of the icon,

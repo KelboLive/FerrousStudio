@@ -1063,11 +1063,13 @@ Rectangle {
                         font.weight: Font.DemiBold
                     }
 
-                    Text {
-                        text: "\uE946"
-                        color: Theme.faint
-                        font.family: Theme.iconFont
-                        font.pixelSize: Theme.iconSm
+                    // The info mark is a sheet icon now. It stays decorative
+                    // (Icon ignores accessibility), so the Item around it keeps
+                    // the name and owns the tooltip.
+                    Item {
+                        implicitWidth: Theme.iconSm
+                        implicitHeight: Theme.iconSm
+                        Accessible.role: Accessible.StaticText
                         Accessible.name: qsTr("Why there is no per-source cost")
                         ToolTip.visible: infoHover.hovered
                         ToolTip.text: qsTr("ferrous_engine_stats_json carries process and "
@@ -1077,6 +1079,14 @@ Rectangle {
                                            + "adds no estimated numbers.")
                         ToolTip.delay: 300
                         HoverHandler { id: infoHover }
+
+                        Icon {
+                            anchors.centerIn: parent
+                            name: "info"
+                            size: Theme.iconSm
+                            color: Theme.faint
+                            tinted: true
+                        }
                     }
                 }
             }

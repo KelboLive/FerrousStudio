@@ -376,6 +376,9 @@ pub struct Mixer {
     pub master_levels: LevelTap,
     /// Post-mix gain for every track and the monitor mix (linear, 1.0 = 0 dB).
     master_volume: AtomicF32,
+    /// Mutes the post-mix master without moving the fader (same rule as a
+    /// channel's mute: the fader keeps its position, unmuting restores it).
+    master_muted: AtomicBool,
     /// Live device selection, updated by a successful switch.
     devices: Mutex<SelectedDevices>,
     /// Commands for the thread that owns the cpal streams; `None` until an engine starts.
@@ -391,6 +394,7 @@ impl Default for Mixer {
             master_peak: [AtomicF32::default(), AtomicF32::default()],
             master_levels: LevelTap::default(),
             master_volume: AtomicF32::new(1.0),
+            master_muted: AtomicBool::new(false),
             devices: Mutex::default(),
             device_tx: Mutex::default(),
             loudness: LoudnessTap::default(),
@@ -434,6 +438,15 @@ impl Mixer {
         if !volume.is_nan() {
             self.master_volume.set(volume.clamp(0.0, 2.0));
         }
+    }
+    /// True while the post-mix master is muted.
+    pub fn master_muted(&self) -> bool {
+        self.master_muted.load(Ordering::Relaxed)
+    }
+    /// Mutes the post-mix master. The fader is untouched, so unmuting restores
+    /// exactly the gain it showed; the meters still read the pre-mute mix.
+    pub fn set_master_muted(&self, muted: bool) {
+        self.master_muted.store(muted, Ordering::Relaxed);
     }
 
     /// EBU R 128 loudness of every track and of the master, as of the last publish.
@@ -996,7 +1009,13 @@ impl MixPass {
         }
         // The master fader sits after the per-channel sum. At unity the samples are untouched
         // (no extra multiply in the hot path), so a mixer that never uses it costs nothing.
-        let master = mixer.master_volume();
+        // The master mute is a 0× gain applied at the same point: the fader keeps its position
+        // and the meters above still read the pre-mute mix (the channel rule).
+        let master = if mixer.master_muted() {
+            0.0
+        } else {
+            mixer.master_volume()
+        };
         let mut peaks = [0f32; 2];
         for (t, chunk) in self.chunks.iter_mut().enumerate() {
             if wanted & (1 << t) == 0 {
@@ -1596,6 +1615,29 @@ mod mix_tests {
         assert_eq!(mixer.master_volume(), 0.0);
         mixer.set_master_volume(f32::NAN);
         assert_eq!(mixer.master_volume(), 0.0, "NaN is ignored");
+    }
+
+    #[test]
+    fn master_mute_silences_without_moving_the_fader() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let channels = [a.clone()];
+        let mut pass = MixPass::new();
+
+        feed(&a, 0.4);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.4);
+
+        mixer.set_master_muted(true);
+        feed(&a, 0.4);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.0);
+        assert_eq!(mixer.master_volume(), 1.0, "the fader keeps its position");
+
+        mixer.set_master_muted(false);
+        feed(&a, 0.4);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.4);
     }
 
     #[test]

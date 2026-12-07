@@ -79,7 +79,7 @@ by `docs/A11Y-AUDIT.md` are omitted.
 - **Reduced motion** from the OS switch (`main.cpp:108-113` → `Theme.qml:403-405`); all three
   infinite loops gate on it (`SoundboardPad.qml:222`, `FerrousEmptyState.qml:77`).
 - **DPI hygiene**: `PassThrough` rounding (`main.cpp:126`), no `devicePixelRatio` arithmetic,
-  no fractional `pixelSize`, the one `Image` sets `sourceSize` (`icons/Icon.qml:80-85`).
+  no fractional `pixelSize`, the one `Image` sets `sourceSize` (`Icon.qml`).
 - **Harness**: contrast sweep (`Main.qml:6100-6186`), 140-stop focus chain with unnamed-stop
   detector (`:6194-6213`), focus trap (`:6316-6336`), per-dialog Escape, 125/150 % cases.
 

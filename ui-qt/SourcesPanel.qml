@@ -539,20 +539,20 @@ Rectangle {
             spacing: Theme.space1
 
             DockHeaderKey {
-                glyph: "\uE710"                     // Segoe MDL2 Add
+                iconName: "plus"
                 label: qsTr("Add source")
                 onTriggered: root.openAddMenu()
             }
 
             DockHeaderKey {
-                glyph: "\uE8F4"                     // Segoe MDL2 NewFolder (mockup "▤")
+                iconName: "folder"
                 label: qsTr("New group")
                 onTriggered: root.newEmptyGroup()
             }
 
             DockHeaderKey {
                 id: sourcesMoreKey
-                glyph: "\uE712"                     // Segoe MDL2 More
+                iconName: "more"
                 label: qsTr("More source actions")
                 onTriggered: sourcesHeaderMenu.open()
 
@@ -772,6 +772,8 @@ Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 visible: engineBridge.sources.length === 0
+                // FerrousEmptyState owns only `glyph` (no sheet-icon slot yet), so
+                // this stays an MDL2 picture until that component takes an `icon`.
                 glyph: "\uE8B7"
                 busy: engineBridge.busy
                 title: engineBridge.state === "failed" ? qsTr("The engine could not start")

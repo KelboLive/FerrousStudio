@@ -820,6 +820,27 @@ pub unsafe extern "C" fn ferrous_audio_set_master_volume(
     })
 }
 
+/// Mutes or unmutes the post-mix master. The fader keeps its position, so
+/// unmuting restores exactly the gain it showed; `"master_muted"` in the state
+/// JSON reports the flag.
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_set_master_mute(
+    handle: *mut FerrousEngine,
+    muted: bool,
+) -> FerrousCode {
+    begin();
+    guard(|| match mixer_of(handle) {
+        Ok((mixer, _)) => {
+            mixer.set_master_muted(muted);
+            FERROUS_OK
+        }
+        Err(code) => code,
+    })
+}
+
 /// Records a successful live switch in the engine's settings snapshot.
 ///
 /// The switch has already happened; this only makes the engine's `Settings` say the same thing,
@@ -958,6 +979,8 @@ struct StateJson {
     max_tracks: usize,
     /// Post-mix master gain (linear, 1.0 = 0 dB).
     master_volume: f32,
+    /// Post-mix master mute; the fader keeps its position while this is true.
+    master_muted: bool,
     selected_devices: SelectedDevices,
 }
 
@@ -1010,6 +1033,7 @@ pub unsafe extern "C" fn ferrous_audio_state_json(
                 channels,
                 max_tracks: MAX_TRACKS,
                 master_volume: mixer.master_volume(),
+                master_muted: mixer.master_muted(),
                 // The live selection, read from the mixer rather than the settings snapshot, so a
                 // runtime switch (including `None` = system default) is reported here as soon as
                 // the device thread took it.

@@ -418,7 +418,7 @@ ColumnLayout {
 
         FerrousButton {
             iconOnly: true
-            glyph: "\uE72C"                    // Segoe MDL2 Assets: Refresh
+            iconName: "refresh"
             visible: root.sourceName !== ""
             Accessible.name: qsTr("Refresh the list")
             onClicked: {

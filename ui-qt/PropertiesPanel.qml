@@ -219,7 +219,7 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             visible: !root.sourceData.valid && root.createKind === ""
-            glyph: "\uE8B7"
+            glyph: "\uE8B7"          // MDL2 Folder; FerrousEmptyState maps it to "folder"
             title: qsTr("Nothing selected")
             body: qsTr("Select a source to edit its transform, or add one.")
             primaryText: qsTr("Add source")

@@ -263,7 +263,7 @@ Rectangle {
 
         FerrousButton {
             iconOnly: true
-            glyph: "\uE946"
+            iconName: "info"
             implicitHeight: Theme.controlSm
             implicitWidth: Theme.scaled(24)
             Accessible.name: qsTr("Diagnostics")

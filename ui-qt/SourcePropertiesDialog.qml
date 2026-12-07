@@ -329,7 +329,7 @@ Popup {
 
                     FerrousButton {
                         iconOnly: true
-                        glyph: "\uE711"                       // MDL2 Cancel
+                        iconName: "close"
                         Accessible.name: qsTr("Close")
                         onClicked: dialog.discard()
 

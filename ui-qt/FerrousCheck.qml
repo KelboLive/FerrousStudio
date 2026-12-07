@@ -65,15 +65,16 @@ CheckBox {
         Behavior on color { ColorAnimation { duration: Theme.animMs } }
         Behavior on border.color { ColorAnimation { duration: Theme.animMs } }
 
-        Text {
+        Icon {
             anchors.centerIn: parent
             visible: control.checked
-            text: "\uE73E"                      // Segoe MDL2 Assets: CheckMark
+            name: "check"                       // ui-qt/icons: the kit's tick
             color: Theme.accentInk
-            // fontMicro is the only 9 px token in the ramp, and the kit's tick
-            // is 9 px (a 12 px glyph fills the whole 13 px box).
-            font.family: Theme.iconFont
-            font.pixelSize: Theme.fontMicro
+            // The sheet tick is drawn on a 24 px grid with its ink inset, so the
+            // ladder's smallest rung (12) keeps the mark inside the 13 px box —
+            // the 9 px MDL2 glyph it replaces was the same visual weight.
+            size: Theme.iconSm
+            tinted: true
         }
 
         // Keyboard ring: 2 px accent, 2 px offset, drawn as a child of the

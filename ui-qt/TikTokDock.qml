@@ -263,12 +263,12 @@ Rectangle {
             anchors.margins: Theme.space3
             spacing: Theme.space3
 
-            Text {
+            Icon {
                 Layout.alignment: Qt.AlignTop
-                text: "\uE7BA"                      // Segoe MDL2 Assets: warning
+                name: "warning"                     // sheet: triangle + exclamation
+                size: Theme.iconSm
                 color: Theme.live
-                font.family: Theme.iconFont
-                font.pixelSize: Theme.iconSm
+                tinted: true
             }
 
             Text {

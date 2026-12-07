@@ -756,7 +756,8 @@ Rectangle {
                                     }
 
                                     FerrousButton {
-                                        text: "×"
+                                        iconName: "close"
+                                        iconOnly: true
                                         compact: true
                                         implicitWidth: Theme.controlSm
                                         implicitHeight: Theme.controlSm
@@ -825,11 +826,11 @@ Rectangle {
                             anchors.margins: Theme.space3
                             spacing: Theme.space2
 
-                            Text {
-                                text: "\uE7BA"   // MDL2 warning triangle
+                            Icon {
+                                name: "warning"   // sheet: triangle + exclamation
+                                size: Theme.iconSm
                                 color: Theme.warn
-                                font.family: Theme.iconFont
-                                font.pixelSize: Theme.iconSm
+                                tinted: true
                                 Layout.alignment: Qt.AlignTop
                             }
 
@@ -937,7 +938,8 @@ Rectangle {
                                     }
 
                                     FerrousButton {
-                                        text: "×"
+                                        iconName: "close"
+                                        iconOnly: true
                                         compact: true
                                         implicitWidth: Theme.controlSm
                                         implicitHeight: Theme.controlSm

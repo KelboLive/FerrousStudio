@@ -191,7 +191,6 @@ set(FERROUS_QML_FILES
     ChannelStrip.qml
     StatusBar.qml
     FerrousButton.qml
-    FerrousIcon.qml
     FerrousDockWidgetView.qml
     FerrousSeparator.qml
     FerrousGroup.qml
@@ -199,10 +198,12 @@ set(FERROUS_QML_FILES
     FerrousEmptyState.qml
     FerrousBanner.qml
     FerrousChip.qml
+    Icon.qml
     DockActions.qml
     DockHeaderKey.qml
     ErrorText.qml
     SessionSetupStrip.qml
+    ViewMenu.qml
     FerrousField.qml
     FerrousCheck.qml
     FerrousCombo.qml
@@ -224,6 +225,42 @@ set(FERROUS_QML_FILES
     ParamRow.qml
 )
 
+# ---------------------------------------------------------------- icon sheet
+# The svgs are stroked with currentColor, which Qt 6.8 paints black, so the tint
+# is a generated file per colour (icons/generate-tinted.ps1). Generate the union
+# of the three palettes' icon colours at configure time, then ship the base svgs
+# and the variants as module resources; Icon.qml resolves them relative to
+# itself. Keep this list beside the QML it colours: a palette edit means a new
+# colour here (a missing variant warns once and falls back to the black base).
+set(FERROUS_ICON_COLORS
+    "#f4f7ff;#9aa6bd;#7b8798;#5f8bff;#22d3ee"
+    "#f1ecff;#b4a7d1;#96849f;#c084fc;#5eead4"
+    "#ffffff;#9c9ca6;#8a8a95;#ff3b30;#ff8a3d"
+    "#e5484d;#46c97a;#f2c04a"
+    "#37e0a0;#ffc04d;#ff4d6d;#5f6a7a;#5d6779;#9db4ff;#cfe0ff;#3f4859;#ff9dac;#eaf1ff;#d4d4d4;#000000"
+    # High contrast: accent = lerp(palette accent, white, 0.25) at runtime.
+    # onAccentInk (the check/tick ink on accent fills) per palette.
+    "#87a8ff;#d0a3fd;#ff6c64;#07101f;#170a2b;#1a0000"
+)
+string(REPLACE ";" "," FERROUS_ICON_COLOR_LIST "${FERROUS_ICON_COLORS}")
+find_program(FERROUS_PWSH NAMES pwsh powershell)
+if(FERROUS_PWSH)
+    execute_process(
+        COMMAND "${FERROUS_PWSH}" -NoProfile -ExecutionPolicy Bypass
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/icons/generate-tinted.ps1"
+                -Color "${FERROUS_ICON_COLOR_LIST}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        RESULT_VARIABLE _icon_tint_result
+        OUTPUT_QUIET)
+    if(NOT _icon_tint_result EQUAL 0)
+        message(FATAL_ERROR "icon tint generation failed (${_icon_tint_result})")
+    endif()
+else()
+    message(WARNING "pwsh not found: Icon.qml falls back to the black base svgs")
+endif()
+file(GLOB_RECURSE FERROUS_ICON_RESOURCES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+     "${CMAKE_CURRENT_SOURCE_DIR}/icons/*.svg")
+
 qt_add_qml_module(ferrous_qt
     URI FerrousShell
     VERSION 1.0
@@ -238,6 +275,8 @@ qt_add_qml_module(ferrous_qt
         verticalpreviewcontroller.cpp
     QML_FILES
         ${FERROUS_QML_FILES}
+    RESOURCES
+        ${FERROUS_ICON_RESOURCES}
 )
 
 # MSVC's optimizer reports a false C4702 ("unreachable code") inside Qt's

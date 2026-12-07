@@ -451,6 +451,9 @@ Rectangle {
         FerrousEmptyState {
             anchors.fill: channelFlick
             visible: mixerBridge.channelCount === 0
+            // FerrousEmptyState maps this code point to the sheet's "speaker"
+            // (ui-qt/icons) and draws the vector; the call site keeps passing
+            // the literal it always has.
             glyph: "\uE8D6"
             title: mixerBridge.available ? qsTr("No mixer channels yet")
                                          : qsTr("Audio mixer unavailable")
@@ -649,16 +652,55 @@ Rectangle {
                     }
                 }
 
-                // The master's control row (the mockup's M / ◉ / loudness chip
-                // slot): the audio-device entry the old dock rail carried, and
-                // the integrated loudness chip.
+                // The master's control row: the mute key the mockup draws (M),
+                // the audio-device entry the old dock rail carried, and the
+                // integrated loudness chip. The ABI has no master *monitor*, so
+                // only the mute key is drawn (no dead control).
                 Item {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 22
 
+                    Rectangle {
+                        id: masterMuteKey
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Theme.scaled(22)
+                        height: Theme.scaled(22)
+                        radius: Theme.radius3
+                        color: mixerBridge.masterMuted
+                               ? Qt.rgba(Theme.mockWarn.r, Theme.mockWarn.g, Theme.mockWarn.b, 0.18)
+                               : "transparent"
+                        border.width: Theme.borderWidth
+                        border.color: mixerBridge.masterMuted
+                                      ? Qt.rgba(Theme.mockWarn.r, Theme.mockWarn.g, Theme.mockWarn.b, 0.75)
+                                      : Theme.border
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "M"
+                            color: mixerBridge.masterMuted ? Theme.mockHotInk : Theme.muted
+                            font.family: Theme.monoFont
+                            font.pixelSize: Theme.fontMicro
+                            font.weight: Font.DemiBold
+                            Accessible.ignored: true
+                        }
+
+                        Accessible.role: Accessible.Button
+                        Accessible.name: mixerBridge.masterMuted ? qsTr("Unmute master")
+                                                                 : qsTr("Mute master")
+                        Accessible.onPressAction: mixerBridge.setMasterMuted(!mixerBridge.masterMuted)
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: mixerBridge.setMasterMuted(!mixerBridge.masterMuted)
+                        }
+                    }
+
                     FerrousChip {
                         id: devicesChip
-                        anchors.left: parent.left
+                        anchors.left: masterMuteKey.right
+                        anchors.leftMargin: Theme.space2
                         anchors.verticalCenter: parent.verticalCenter
                         text: qsTr("Devices")
                         onClicked: {

@@ -335,11 +335,20 @@ FerrousDialog {
 
                             Text {
                                 anchors.centerIn: parent
-                                text: stepRow.state === "done" ? "\uE73E" : "" + (stepRow.index + 1)
+                                visible: stepRow.state !== "done"
+                                text: "" + (stepRow.index + 1)
                                 color: firstRunDialog.stepInk(stepRow.state)
-                                font.family: stepRow.state === "done"
-                                             ? Theme.iconFont : Theme.monoFont
+                                font.family: Theme.monoFont
                                 font.pixelSize: Theme.fontMicro
+                            }
+
+                            Icon {
+                                anchors.centerIn: parent
+                                visible: stepRow.state === "done"
+                                name: "check"
+                                size: Theme.iconSm
+                                color: firstRunDialog.stepInk(stepRow.state)
+                                tinted: true
                             }
                         }
 
@@ -688,11 +697,11 @@ FerrousDialog {
                                 Row {
                                     spacing: Theme.space2
 
-                                    Text {
-                                        text: "\uE7BA"      // Segoe MDL2 Assets: Warning
+                                    Icon {
+                                        name: "warning"
+                                        size: Theme.iconSm
                                         color: Theme.rec
-                                        font.family: Theme.iconFont
-                                        font.pixelSize: Theme.fontMicro
+                                        tinted: true
                                         anchors.verticalCenter: parent.verticalCenter
                                     }
 

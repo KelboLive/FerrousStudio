@@ -492,8 +492,10 @@ public:
     qint32 audioSetDelayMs(const QString &id, quint32 delayMs);
     qint32 audioSetSolo(const QString &id, bool solo);
     qint32 audioSetMasterVolume(float volume);
+    qint32 audioSetMasterMute(bool muted);
     bool audioSoloFfiAvailable() const { return m_audioSetSolo != nullptr; }
     bool audioMasterVolumeFfiAvailable() const { return m_audioSetMasterVolume != nullptr; }
+    bool audioMasterMuteFfiAvailable() const { return m_audioSetMasterMute != nullptr; }
     bool audioDeviceFfiAvailable() const { return m_audioSetDevice != nullptr; }
     // Device enumeration blocks on the OS, so it runs on the thread pool and
     // reports through audioDevicesLoaded().
@@ -643,6 +645,7 @@ private:
     using AudioSetDeviceFn = qint32 (*)(FerrousEngine *, quint8, const char *);
     using AudioSetSoloFn = qint32 (*)(FerrousEngine *, const char *, quint8);
     using AudioSetMasterVolumeFn = qint32 (*)(FerrousEngine *, float);
+    using AudioSetMasterMuteFn = qint32 (*)(FerrousEngine *, bool);
     using AudioLoudnessFn = qint32 (*)(FerrousEngine *, quint32, FerrousAudioLoudness *);
     using AudioMasterLoudnessFn = qint32 (*)(FerrousEngine *, FerrousAudioLoudness *);
     using AudioLoudnessResetFn = qint32 (*)(FerrousEngine *);
@@ -782,6 +785,7 @@ private:
     AudioSetDeviceFn m_audioSetDevice = nullptr;
     AudioSetSoloFn m_audioSetSolo = nullptr;
     AudioSetMasterVolumeFn m_audioSetMasterVolume = nullptr;
+    AudioSetMasterMuteFn m_audioSetMasterMute = nullptr;
     AudioLoudnessFn m_audioLoudness = nullptr;
     AudioMasterLoudnessFn m_audioMasterLoudness = nullptr;
     AudioLoudnessResetFn m_audioLoudnessReset = nullptr;

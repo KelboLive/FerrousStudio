@@ -8,8 +8,9 @@
 #
 # -Check lints the directory instead (XML, grid, stroke, fills, manifest parity).
 #
-# NOT part of any build. A later task should run this from CMake against the
-# palette tokens in Theme.qml so a palette edit regenerates the variants.
+# Runs from CMake at configure time over FERROUS_ICON_COLORS (the union of the
+# palette icon tokens), so a palette edit regenerates the variants. The output
+# (variants/) is generated, not source: it is git-ignored.
 #
 # ASCII only on purpose: this file is read by plain PowerShell on Windows.
 

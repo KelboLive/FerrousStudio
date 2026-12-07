@@ -33,14 +33,14 @@ MenuItem {
     hoverEnabled: true
     opacity: enabled ? 1 : Theme.disabledOpacity
 
-    indicator: Text {
+    indicator: Icon {
         x: Theme.space3
         anchors.verticalCenter: parent.verticalCenter
         visible: item.checkable && item.checked
-        text: ""
+        name: "check"
+        size: Theme.iconSm
         color: Theme.accent
-        font.family: Theme.iconFont
-        font.pixelSize: Theme.iconSm
+        tinted: true
     }
 
     contentItem: Item {
@@ -66,17 +66,16 @@ MenuItem {
             elide: Text.ElideRight
         }
 
-        Text {
+        Icon {
             id: chevron
             anchors.right: parent.right
             anchors.rightMargin: Theme.space3
             anchors.verticalCenter: parent.verticalCenter
             visible: item.disclosure
-            text: item.expanded ? "\uE70D" : "\uE76C"
+            name: item.expanded ? "chevron-down" : "chevron-right"
+            size: Theme.iconSm
             color: item.highlighted ? Theme.text : Theme.faint
-            font.family: Theme.iconFont
-            font.pixelSize: Theme.iconSm
-            Accessible.ignored: true
+            tinted: true
         }
 
         Text {

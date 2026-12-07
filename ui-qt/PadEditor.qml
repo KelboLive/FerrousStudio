@@ -220,7 +220,7 @@ Rectangle {
 
             FerrousButton {
                 iconOnly: true
-                glyph: "\uE768"                    // MDL2: Play
+                iconName: "play"
                 onClicked: root.previewRequested(root.padId)
                 Accessible.name: qsTr("Test this sound")
                 ToolTip.visible: hovered
@@ -230,7 +230,7 @@ Rectangle {
 
             FerrousButton {
                 iconOnly: true
-                glyph: "\uE711"                    // MDL2: Cancel
+                iconName: "close"
                 onClicked: root.closed()
                 Accessible.name: qsTr("Close the pad editor")
                 ToolTip.visible: hovered
@@ -377,7 +377,7 @@ Rectangle {
 
                     FerrousButton {
                         iconOnly: true
-                        glyph: "\uE711"            // MDL2: Cancel
+                        iconName: "close"           // clear the field
                         enabled: hotkeyField.text !== ""
                         onClicked: hotkeyField.text = ""
                         Accessible.name: qsTr("Clear the hotkey")

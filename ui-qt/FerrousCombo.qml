@@ -1,9 +1,9 @@
 import QtQuick
 import QtQuick.Controls
 
-// One Ferrous combo box: the same 28 px surface as FerrousField, an MDL2
-// chevron instead of the stock indicator, and a tokenised popup (popupFill,
-// radiusSm, 1 px border, 28 px rows / 24 px when compact). Used by Settings,
+// One Ferrous combo box: the same 28 px surface as FerrousField, a sheet
+// chevron (ui-qt/icons) instead of the stock indicator, and a tokenised popup
+// (popupFill, radiusSm, 1 px border, 28 px rows / 24 px when compact). Used by Settings,
 // the transition picker and every panel so a dropdown is no longer a stock
 // control.
 //
@@ -54,13 +54,13 @@ ComboBox {
 
     HoverHandler { id: hover; enabled: control.enabled }
 
-    indicator: Text {
+    indicator: Icon {
         x: control.width - width - Theme.space3
         y: (control.height - height) / 2
-        text: "\uE70D"                          // Segoe MDL2 Assets: ChevronDown
+        name: "chevron-down"                    // ui-qt/icons
         color: control.enabled ? Theme.muted : Theme.disabledText
-        font.family: Theme.iconFont
-        font.pixelSize: Theme.iconSm
+        size: Theme.iconSm
+        tinted: true
     }
 
     contentItem: TextField {

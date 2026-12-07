@@ -29,6 +29,8 @@ Item {
     // focus; renders a 2 px ring without touching the layout.
     property bool keyboardCurrent: false
     property bool live: false
+    // Placeholder-thumb variant (0..2): the mockup's accent / cyan / amber set.
+    property int variant: 0
     property int rowIndex: 0
     property int rowCount: 0
     // Row mode: the vertical offset the grip's DragHandler applies while
@@ -297,12 +299,20 @@ Item {
             Behavior on color { ColorAnimation { duration: Theme.animMs } }
 
             // ---- thumb area: the mockup's 40 px placeholder picture (`.tile
-            // .thumb`, ui-studio-v4.html:59-61): a linear 135° gradient from
-            // #101728 through #16203a(60%) to #0b0f18, under a radial accent
-            // wash. ferrous_engine_collection_json carries no frames, so this
-            // is a gradient, not an invented image or glyph. Rectangle
-            // gradients are linear only; the radial wash is drawn as a soft
-            // top-left tint band (no blur passes).
+            // .thumb`, ui-studio-v4.html:59-61). The mockup draws three
+            // placeholder variants (accent, cyan, amber); with no frames in the
+            // collection JSON these gradients are the honest stand-in, cycling
+            // per tile so the grid reads as a set instead of one repeated tile.
+            readonly property var thumbVariants: [
+                { a: "#101728", b: "#16203a", c: "#0b0f18" },
+                { a: "#0d1520", b: "#13202c", c: "#080c12" },
+                { a: "#12141a", b: "#1a1d24", c: "#0a0c10" }
+            ]
+            readonly property var thumbColors: thumbVariants[Math.abs(row.variant) % 3]
+            readonly property color thumbWash: row.variant % 3 === 1 ? Theme.accent2
+                                              : row.variant % 3 === 2 ? Theme.mockWarn
+                                                                      : Theme.accent
+
             Rectangle {
                 id: thumb
                 anchors.left: parent.left
@@ -310,19 +320,19 @@ Item {
                 anchors.top: parent.top
                 height: row.thumbHeight
                 gradient: Gradient {
-                    GradientStop { position: 0.0; color: "#101728" }
-                    GradientStop { position: 0.6; color: "#16203a" }
-                    GradientStop { position: 1.0; color: "#0b0f18" }
+                    GradientStop { position: 0.0; color: tileFill.thumbColors.a }
+                    GradientStop { position: 0.6; color: tileFill.thumbColors.b }
+                    GradientStop { position: 1.0; color: tileFill.thumbColors.c }
                 }
 
-                // The mockup's radial accent wash at 30% 20% — two very low-alpha
-                // bands approximate the falloff without a blur or a shader pass.
+                // The mockup's radial wash at 30% 20% — two very low-alpha
+                // bands approximate the falloff without a blur or shader pass.
                 Rectangle {
                     anchors.left: parent.left
                     anchors.top: parent.top
                     width: parent.width * 0.5
                     height: parent.height * 0.5
-                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.06)
+                    color: Qt.rgba(tileFill.thumbWash.r, tileFill.thumbWash.g, tileFill.thumbWash.b, 0.06)
                 }
 
                 Rectangle {
@@ -330,7 +340,7 @@ Item {
                     anchors.top: parent.top
                     width: parent.width * 0.75
                     height: parent.height * 0.75
-                    color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.035)
+                    color: Qt.rgba(tileFill.thumbWash.r, tileFill.thumbWash.g, tileFill.thumbWash.b, 0.035)
                 }
 
                 // The mockup's 5 px live dot (`.tile .dot`): top-right, --live.

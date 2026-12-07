@@ -153,7 +153,7 @@ Rectangle {
             spacing: Theme.space1
 
             DockHeaderKey {
-                glyph: "\uE713"                     // Segoe MDL2 Setting
+                iconName: "settings"                    // ui-qt/icons: the cog (was Segoe MDL2 \uE713)
                 label: qsTr("Choose statistics")
                 // The old body footnote lives here now: it is developer copy,
                 // and it was the line that made the dock read like a build.

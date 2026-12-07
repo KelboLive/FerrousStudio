@@ -1,8 +1,13 @@
 # Icons in the build — review notes
 
-Status: **prepared, not applied, not built.** No cmake, cargo, `ferrous_qt.exe` or git command was
-run; `cmake.diff`'s hunk offsets and context lines were verified textually against the current files
-(see "How this was checked").
+> **Applied (2026-12-06).** The shipped wiring lives in `ui-qt/CMakeLists.txt` and `ui-qt/Icon.qml`:
+> the component is at the module root (a subdirectory file is not registered as a type), the sheet is
+> 47 svgs, and the configure-time tint step writes `ui-qt/icons/variants/` (git-ignored). This folder
+> is kept as the review record; `cmake.diff` is not the current file.
+
+Status at authoring: **prepared, not applied, not built.** No cmake, cargo, `ferrous_qt.exe` or git
+command was run; `cmake.diff`'s hunk offsets and context lines were verified textually against the
+current files (see "How this was checked").
 
 Files in this folder:
 

@@ -43,6 +43,8 @@ Button {
     // Accessible.name and a ToolTip on the call site.
     property bool iconOnly: false
     property string glyph: ""
+    // A sheet icon name (ui-qt/icons); when set it replaces `glyph`/`text`.
+    property string iconName: ""
     // Corner radius of the fill. Segmented controls pass 0 for inner segments.
     property real radius: Theme.radiusSm
 
@@ -71,6 +73,27 @@ Button {
     }
 
     hoverEnabled: true
+    // The label/icon ink, in one place so the MDL2 Text and the sheet Icon can
+    // never disagree about state colour.
+    readonly property color ink: {
+        if (!control.enabled)
+            return Theme.disabledText;
+        // Dark ink on the red accent/danger fills: AA in all three themes
+        // (Broadcast's white on #ff3b30 was 3.55:1).
+        if (control.danger)
+            return "#120306";
+        if (control.liveChip)
+            return "#120306";
+        if (control.accent)
+            return Theme.accentInk;
+        if (control.selected || control.checked)
+            return Theme.text;
+        // `down` and `visualFocus` keep the label at full contrast even if
+        // the pointer left the control mid-press: muted on the pressed fill
+        // measured 3.77:1 (Graphite) / 3.95:1 (Broadcast).
+        return (control.visualFocus || hover.hovered || control.down) ? Theme.text
+                                                                      : Theme.muted;
+    }
     implicitHeight: iconOnly ? Theme.controlSm : (compact ? Theme.controlSm : 30)
     implicitWidth: iconOnly ? Theme.controlSm : implicitContentWidth + leftPadding + rightPadding
     leftPadding: iconOnly ? 0 : (compact ? Theme.space3 : Theme.space4)
@@ -109,34 +132,33 @@ Button {
         visible: control.visualFocus && control.enabled && control.background === plate
     }
 
-    contentItem: Text {
-        text: control.glyph !== "" ? control.glyph : control.text
-        font: control.glyph !== ""
-              ? Qt.font({ family: Theme.iconFont, pixelSize: Theme.iconMd })
-              : control.font
-        horizontalAlignment: Text.AlignHCenter
-        verticalAlignment: Text.AlignVCenter
-        elide: Text.ElideRight
-        color: {
-            if (!control.enabled)
-                return Theme.disabledText;
-            // Dark ink on the red accent/danger fills: AA in all three themes
-            // (Broadcast's white on #ff3b30 was 3.55:1).
-            if (control.danger)
-                return "#120306";
-            if (control.liveChip)
-                return "#120306";
-            if (control.accent)
-                return Theme.accentInk;
-            if (control.selected || control.checked)
-                return Theme.text;
-            // `down` and `visualFocus` keep the label at full contrast even if
-            // the pointer left the control mid-press: muted on the pressed fill
-            // measured 3.77:1 (Graphite) / 3.95:1 (Broadcast).
-            return (control.visualFocus || hover.hovered || control.down) ? Theme.text
-                                                                          : Theme.muted;
+    contentItem: Item {
+        implicitWidth: control.iconName !== "" ? Theme.iconMd : label.implicitWidth
+        implicitHeight: control.iconName !== "" ? Theme.iconMd : label.implicitHeight
+
+        Text {
+            id: label
+            visible: control.iconName === ""
+            anchors.centerIn: parent
+            text: control.glyph !== "" ? control.glyph : control.text
+            font: control.glyph !== ""
+                  ? Qt.font({ family: Theme.iconFont, pixelSize: Theme.iconMd })
+                  : control.font
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+            color: control.ink
+            Behavior on color { ColorAnimation { duration: Theme.animMs } }
         }
-        Behavior on color { ColorAnimation { duration: Theme.animMs } }
+
+        Icon {
+            anchors.centerIn: parent
+            visible: control.iconName !== ""
+            name: control.iconName
+            size: Theme.iconMd
+            color: control.ink
+            tinted: true
+        }
     }
 
     background: Rectangle {

@@ -2668,6 +2668,7 @@ ApplicationWindow {
                             "browser covered:", browserBridge.covered,
                             "pageVisible:", browserBridge.pageVisible)
                 previewBridge.capture("33-browser-airspace-guard")
+                dockLayout.captureRoot(verifyDir + "/33c-view-menu.png")
                 dockLayout.captureDesktop("33b-browser-airspace-menu-desktop.png")
                 toolbar.closeViewMenu()
                 break
@@ -8458,6 +8459,7 @@ ApplicationWindow {
             case 438:
                 // The approved vertical studio: the same program canvas as 9:16, fed by the
                 // engine's "vertical" ring, with the canvas enabled on first switch.
+                root.verifyWaitTicks = 0
                 previewPanel.setCanvasMode(true)
                 console.log("[verify] vertical canvas: switched on, waiting for the ring")
                 break
@@ -8466,6 +8468,17 @@ ApplicationWindow {
             case 440:
                 break // one tick for the first vertical frame
             case 441:
+                // The canvas switch runs an async settings apply and the compositor
+                // rebuild; on a loaded machine that can take longer than the two ticks
+                // above (a full-suite run asserted "paused (dock hidden)" here while
+                // the apply was still in flight). Wait for the ring, bounded.
+                if (!verticalPreview.live && root.verifyWaitTicks < 90) {
+                    root.verifyWaitTicks += 1
+                    root.verifyStep = 441
+                    console.log("[verify] waiting for the vertical ring:", verticalPreview.statusText)
+                    break
+                }
+                root.verifyWaitTicks = 0
                 root.verifyAssert("vertical preview: the ring is live (" + verticalPreview.statusText + ")",
                                   verticalPreview.live)
                 dockLayout.captureRoot(verifyDir + "/vertical-preview-live.png")

@@ -158,8 +158,9 @@ Item {
         return qsTr("wipe map")
     }
 
-    // Segoe MDL2 Assets. Each kind keeps one glyph; none of them carries a
-    // meaning on its own (the label is always next to it).
+    // Segoe MDL2 Assets, the fallback for a kind the sheet does not draw (see
+    // kindIcon). Each kind keeps one glyph; none of them carries a meaning on
+    // its own (the label is always next to it).
     function kindGlyph(id) {
         if (id === "cut")
             return "\uE8C6"                       // Cut
@@ -176,6 +177,20 @@ Item {
         if (id === "matte")
             return "\uE81E"                       // Layers
         return "\uE7A1"                           // Contrast
+    }
+
+    // The sheet names the icon set actually draws for a kind. The kinds with no
+    // honest counterpart (brightness, colour, arrows, layers, contrast) keep
+    // their MDL2 glyph from kindGlyph: the label carries the meaning and the
+    // mark is decorative either way.
+    function kindIcon(id) {
+        if (id === "cut")
+            return "scissors"
+        if (id === "fade")
+            return "transition"
+        if (id === "stinger")
+            return "play"
+        return ""
     }
 
     function summary(value) {
@@ -560,6 +575,7 @@ Item {
                         label: modelData.label
                         hint: root.kindHint(modelData.id)
                         glyph: root.kindGlyph(modelData.id)
+                        iconName: root.kindIcon(modelData.id)
                         current: root.kindIndex === index
                         onActivated: root.selectKind(index)
                     }
@@ -616,11 +632,11 @@ Item {
                     anchors.margins: Theme.space3
                     spacing: Theme.space2
 
-                    Text {
-                        text: "\uE7BA"              // Warning
+                    Icon {
+                        name: "warning"
+                        size: Theme.iconSm
                         color: Theme.warn
-                        font.family: Theme.iconFont
-                        font.pixelSize: Theme.iconSm
+                        tinted: true
                     }
 
                     Column {
@@ -722,11 +738,11 @@ Item {
                         anchors.rightMargin: Theme.space2
                         spacing: Theme.space2
 
-                        Text {
-                            text: "\uE72E"                  // Lock
+                        Icon {
+                            name: "lock"
+                            size: Theme.iconSm
                             color: Theme.disabledText
-                            font.family: Theme.iconFont
-                            font.pixelSize: Theme.iconSm
+                            tinted: true
                         }
 
                         Rectangle {
@@ -1233,6 +1249,7 @@ Item {
         property string label: ""
         property string hint: ""
         property string glyph: ""
+        property string iconName: ""
         property bool current: false
 
         signal activated()
@@ -1264,10 +1281,19 @@ Item {
                     spacing: Theme.space2
 
                     Text {
+                        visible: card.iconName === ""
                         text: card.glyph
                         color: card.current ? Theme.accent : Theme.muted
                         font.family: Theme.iconFont
                         font.pixelSize: Theme.iconSm
+                    }
+
+                    Icon {
+                        visible: card.iconName !== ""
+                        name: card.iconName
+                        size: Theme.iconSm
+                        color: card.current ? Theme.accent : Theme.muted
+                        tinted: true
                     }
 
                     Text {

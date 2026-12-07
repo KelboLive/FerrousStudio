@@ -1,12 +1,15 @@
 # ICON-SET — the icon vocabulary for the Qt shell
 
-Status: **decision document + one inert component.** No panel is restyled and no glyph is moved by
-this lane. `ui-qt/FerrousIcon.qml` is registered (one `CMakeLists.txt` line, §10) and has no call
-site; the tail wires it later.
+Status: **decided and implemented.** The 47-glyph sheet ships as module resources and is wired
+through `ui-qt/Icon.qml`: `FerrousButton`/`DockHeaderKey` take `iconName`, `FerrousEmptyState` maps
+its MDL2 `glyph` argument internally, and the MDL2 sweep is complete across chrome, docks,
+scenes/sources, preview/stats, mixer/controls and dialogs. §1 keeps the 2026-12-05 pre-sweep
+measurement as the baseline; `FerrousIcon.qml` (the interim name→MDL2 component) is deleted.
 
 Sources of record, in order: `docs/mockups/ui-chrome.html` §05 (52-glyph sheet),
-`docs/UI-REFRESH.md` §3.8 (size ladder, glyph list), `ui-qt/icons/README.md` (40 committed svgs,
-24-unit grid, 1.7 stroke), `ui-qt/Theme.qml` (the ramp and the colour tokens).
+`docs/UI-REFRESH.md` §3.8 (size ladder, glyph list), `ui-qt/icons/README.md` (40 committed svgs
+at the time of the measurement, 47 today; 24-unit grid, 1.7 stroke), `ui-qt/Theme.qml` (the ramp
+and the colour tokens).
 
 ---
 
@@ -310,6 +313,9 @@ So: **text now, image later, Shape never** (except for the one lock until it is 
 
 ## 10. Component contract — `ui-qt/FerrousIcon.qml`
 
+> **Superseded (2026-12-06).** The vector sheet is registered and the shell calls `ui-qt/Icon.qml`
+> directly; `FerrousIcon.qml` is deleted. The contract below is kept as the design record.
+
 ```qml
 FerrousIcon { name: "record"; size: Theme.iconMd; tone: Theme.live }
 ```
@@ -342,7 +348,7 @@ The component is **not** a long-term name. When the vector sheet is registered, 
 `FerrousIcon` is the stable interface, `icons/Icon.qml` is the implementation detail. Do not wire
 both.
 
-## 11. Wiring order for the tail (not done here)
+## 11. Wiring order for the tail (executed; kept as the record)
 
 1. `DockRail` (add/remove/edit/menu) — needs `plus`, `minus`, `edit`, `more`; three assets missing.
 2. `FerrousButton.glyph` — the single choke point for every icon-only button; keep the property,

@@ -378,7 +378,7 @@ Popup {
 
             Text {
                 anchors.centerIn: parent
-                text: "\uE7E8"                        // MDL2 PowerButton
+                text: "\uE7E8"                        // MDL2 PowerButton; the sheet has no power mark
                 color: key.keyOn ? Theme.accent : Theme.faint
                 font.family: Theme.iconFont
                 font.pixelSize: Theme.iconSm
@@ -452,7 +452,7 @@ Popup {
                     FerrousButton {
                         id: addButton
                         iconOnly: true
-                        glyph: "\uE710"                   // MDL2 Add
+                        iconName: "plus"
                         enabled: dialog.canAdd
                         Accessible.name: qsTr("Add a filter")
                         onClicked: dialog.openPicker()
@@ -466,7 +466,7 @@ Popup {
 
                     FerrousButton {
                         iconOnly: true
-                        glyph: "\uE711"                   // MDL2 Cancel
+                        iconName: "close"
                         Accessible.name: qsTr("Close")
                         onClicked: dialog.dismiss()
 

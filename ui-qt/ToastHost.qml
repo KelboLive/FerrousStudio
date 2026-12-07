@@ -196,13 +196,12 @@ Item {
                         Layout.preferredWidth: Theme.scaled(22)
                         Layout.preferredHeight: Theme.scaled(22)
 
-                        Text {
+                        Icon {
                             anchors.centerIn: parent
-                            text: "\uE711"
+                            name: "close"
+                            size: Theme.iconSm
                             color: dismissHover.hovered ? Theme.text : Theme.faint
-                            font.family: Theme.iconFont
-                            font.pixelSize: Theme.iconSm
-                            Accessible.ignored: true
+                            tinted: true
                         }
 
                         HoverHandler { id: dismissHover }

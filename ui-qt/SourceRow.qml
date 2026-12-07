@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import QtQuick.Shapes
 
 // One row in the Sources list, on the dock's single column grid
 // (docs/mockups/ui-studio-v4.html and ui-vertical-studio.html):
@@ -18,11 +17,12 @@ import QtQuick.Shapes
 // builds the multi-selection Group selected acts on, right-click asks the panel
 // for the row menu.
 //
-// The eye is the MDL2 eye in muted/faint, never the accent: in Broadcast six
+// The eye is the sheet's eye in muted/faint, never the accent: in Broadcast six
 // saturated red eyes drowned the tally light (docs/UI-REFRESH.md §3.9), and the
 // icon sheet says icons never carry a colour of their own (ui-chrome.html §05).
-// The lock is the sheet's stroked key, not an MDL2 character, and it shares the
-// 24 viewBox / 1.7 stroke / round caps of every other glyph in that set.
+// Every mark in the row — the kind, the group chevron, the lock and the eye — is
+// a sheet icon (ui-qt/icons via Icon.qml) at the dense rung, tinted from a Theme
+// token so the tint has a generated variant to load.
 //
 // A row that is hidden - itself, or through a group - fades as a block, the
 // mockup's `.row.dim > *`; the selection fill behind it keeps its strength so
@@ -78,27 +78,27 @@ Item {
     readonly property bool dimmed: row.sourceVisible && !row.effectiveVisible
     readonly property bool faded: !row.sourceVisible || row.dimmed
 
-    // Kind mark for the leading slot (MDL2, the shell's one icon face). Capture kinds share the
-    // monitor, a camera the camera, audio the microphone, a browser the globe, Ferrous Link the
-    // link; anything else gets the generic source glyph the panel's empty state also uses. The
+    // Kind mark for the leading slot: a sheet icon name (ui-qt/icons). Capture kinds share the
+    // monitor, a camera the camera, audio the microphone, a browser the cloud, Ferrous Link the
+    // link; anything else gets the generic file the sheet keeps for an unclassified source. The
     // full kind label stays in the accessible name and in the meta column.
-    function kindGlyphFor(kind) {
+    function kindIconFor(kind) {
         const text = String(kind).toLowerCase()
         if (text.indexOf("video") >= 0 || text.indexOf("camera") >= 0)
-            return "\uE722"                 // MDL2: Camera
+            return "camera"
         if (text.indexOf("audio") >= 0 || text.indexOf("microphone") >= 0)
-            return "\uE720"                 // MDL2: Microphone
+            return "microphone"
         if (text.indexOf("browser") >= 0)
-            return "\uE774"                 // MDL2: Globe
+            return "cloud"
         if (text.indexOf("link") >= 0)
-            return "\uE71B"                 // MDL2: Link
+            return "link"
         if (text.indexOf("display") >= 0 || text.indexOf("window") >= 0
                 || text.indexOf("game") >= 0 || text.indexOf("scene") >= 0
                 || text.indexOf("clone") >= 0 || text.indexOf("capture") >= 0)
-            return "\uE7F4"                 // MDL2: TVMonitor
-        return "\uE8B7"                     // the generic source glyph
+            return "display"
+        return "file"                       // the generic source mark
     }
-    readonly property string kindGlyph: row.kindGlyphFor(row.kindLabel)
+    readonly property string kindIcon: row.kindIconFor(row.kindLabel)
 
     // Owner readability pass: one hue per source kind so the tree scans by
     // colour, instead of every 12 px glyph dissolving into the text at the same
@@ -229,7 +229,7 @@ Item {
         // still shows its selection and its drop target.
         opacity: row.faded ? Theme.disabledOpacity : 1
 
-        // Leading slot: the group chevron (its own click target) or the kind glyph.
+        // Leading slot: the group chevron (its own click target) or the kind icon.
         Item {
             id: glyphSlot
             Layout.preferredWidth: Theme.iconDense
@@ -237,25 +237,23 @@ Item {
             Layout.maximumWidth: Theme.iconDense
             Layout.fillHeight: true
 
-            Text {
+            // Disclosure: the sheet's chevron, decorative (the slot's MouseArea names the action).
+            Icon {
                 anchors.centerIn: parent
                 visible: row.isGroup
-                // E76C ChevronRight / E70D ChevronDown from Segoe MDL2 Assets.
-                text: row.collapsed ? "\uE76C" : "\uE70D"
+                name: row.collapsed ? "chevron-right" : "chevron-down"
+                size: Theme.iconDense
                 color: Theme.muted
-                font.family: Theme.iconFont
-                font.pixelSize: Theme.iconDense
-                Accessible.ignored: true
+                tinted: true
             }
 
-            Text {
+            Icon {
                 anchors.centerIn: parent
                 visible: !row.isGroup
-                text: row.kindGlyph
+                name: row.kindIcon
+                size: Theme.iconDense
                 color: row.kindColor
-                font.family: Theme.iconFont
-                font.pixelSize: Theme.iconDense
-                Accessible.ignored: true
+                tinted: true
             }
 
             MouseArea {
@@ -306,11 +304,9 @@ Item {
             HoverHandler { id: stateHover }
         }
 
-        // Lock slot: the kit's key, drawn as a stroke (ui-chrome.html §05: 24 viewBox, 1.7,
-        // round cap and join, fill none) so it matches the rest of the icon vocabulary instead of
-        // being an MDL2 character. The slot is always there; the key itself is only painted when
-        // the row is locked, or while the pointer is over the slot, so a free row keeps the
-        // mockup's empty 12 px column.
+        // Lock slot: the sheet's lock/unlock at the dense rung. The slot is always there; the
+        // key itself is only painted when the row is locked, or while the pointer is over the
+        // slot, so a free row keeps the mockup's empty 12 px column.
         Item {
             id: lockKey
             Layout.preferredWidth: Theme.iconDense
@@ -318,31 +314,14 @@ Item {
             Layout.maximumWidth: Theme.iconDense
             Layout.fillHeight: true
 
-            Shape {
+            Icon {
                 anchors.centerIn: parent
-                // The sheet's 24 x 24 viewBox, drawn at 12 px. The path keeps the sheet's 1.7
-                // stroke, so the key lands on a 0.85 px stroke (the sheet: the stroke does not get
-                // thicker at 12 px to fake weight).
-                width: 24
-                height: 24
-                // Drawn at iconDense (14 px at 100 %): the sheet's 24-unit geometry
-                // while following the text-size slider.
-                scale: Theme.iconDense / 24
+                name: row.locked ? "lock" : "unlock"
+                size: Theme.iconDense
+                // .row .lock{color:#5d6779}, .lock.on{color:#9db4ff} (:80-81).
+                color: row.locked ? Theme.lockOn : Theme.lockOff
+                tinted: true
                 opacity: row.locked || lockHover.hovered ? 1 : 0
-
-                ShapePath {
-                    fillColor: "transparent"
-                    // .row .lock{color:#5d6779}, .lock.on{color:#9db4ff} (:80-81).
-                    strokeColor: row.locked ? Theme.lockOn : Theme.lockOff
-                    strokeWidth: 1.7
-                    capStyle: ShapePath.RoundCap
-                    joinStyle: ShapePath.RoundJoin
-                    PathSvg {
-                        // Shackle + body of the sheet's `lock`, in its own coordinates.
-                        path: "M8.5 10.5V8a3.5 3.5 0 017 0v2.5 "
-                              + "M7 10.5h10a2 2 0 012 2v5.5a2 2 0 01-2 2H7a2 2 0 01-2-2v-5.5a2 2 0 012-2z"
-                    }
-                }
             }
 
             HoverHandler { id: lockHover }
@@ -362,9 +341,8 @@ Item {
             }
         }
 
-        // Eye / visibility toggle, in its own click target. MDL2 View/Hide at the same 12 px as
-        // the lock slot. Owner pass: 14 px (it was a 12 px glyph that dissolved),
-        // a hover lift to the row ink, and a visible 16 px hit target.
+        // Eye / visibility toggle, in its own click target: the sheet's eye/eye-off at the dense
+        // rung (14 px; a 12 px glyph dissolved). The click target keeps its 16 px hover margin.
         Item {
             id: eyeSlot
             Layout.preferredWidth: Theme.iconDense
@@ -374,18 +352,15 @@ Item {
 
             HoverHandler { id: eyeHover }
 
-            Text {
+            Icon {
                 anchors.centerIn: parent
-                // E7B3 "View" / E7B4 "Hide" from Segoe MDL2 Assets.
-                text: row.sourceVisible ? "\uE7B3" : "\uE7B4"
+                name: row.sourceVisible ? "eye" : "eye-off"
+                size: Theme.iconDense
                 // Visible = the mockup's accent2; hidden = its #3f4859 slash-eye;
                 // hovering either says "this is the control".
                 color: eyeHover.hovered ? Theme.text
                        : row.sourceVisible ? Theme.accent2 : Theme.mockTrOff
-                font.family: Theme.iconFont
-                font.pixelSize: Theme.iconDense
-                // Decorative: the name lives on the click target below.
-                Accessible.ignored: true
+                tinted: true
             }
 
             MouseArea {

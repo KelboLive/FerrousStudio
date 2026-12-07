@@ -417,7 +417,8 @@ Rectangle {
                                     }
 
                                     FerrousButton {
-                                        text: "×"
+                                        iconName: "close"
+                                        iconOnly: true
                                         compact: true
                                         implicitWidth: 24
                                         implicitHeight: Theme.controlSm

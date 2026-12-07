@@ -16,6 +16,9 @@ Rectangle {
     id: key
 
     property string glyph: ""
+    // A sheet icon (ui-qt/icons, name from manifest.json). When set it draws
+    // through Icon.qml and `glyph` is ignored; call sites migrate to this.
+    property string iconName: ""
     property string label: ""
     // Optional hover explanation (the same text a menu row would carry); empty
     // hides the tooltip. Used by header keys whose meaning needs a sentence.
@@ -39,11 +42,21 @@ Rectangle {
 
     Text {
         anchors.centerIn: parent
+        visible: key.iconName === ""
         text: key.glyph
         color: keyMouse.containsMouse ? Theme.text : Theme.muted
         font.family: Theme.iconFont
         font.pixelSize: Theme.iconSm
         Accessible.ignored: true
+    }
+
+    Icon {
+        anchors.centerIn: parent
+        visible: key.iconName !== ""
+        name: key.iconName
+        size: Theme.iconMd
+        color: keyMouse.containsMouse ? Theme.text : Theme.muted
+        tinted: true
     }
 
     // Focus ring: drawn over the key, never changes layout (a click does not take focus).

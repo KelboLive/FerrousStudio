@@ -694,6 +694,14 @@ void MixerBridge::pollState()
     setMasterVolumeFromState(
         object.value(QStringLiteral("master_volume")).toDouble(1.0));
 
+    // Post-mix master mute. Read like the fader: the engine is the source of
+    // truth, and a runtime toggle is echoed back on the next state tick.
+    const bool mutedNow = object.value(QStringLiteral("master_muted")).toBool(false);
+    if (mutedNow != m_masterMuted) {
+        m_masterMuted = mutedNow;
+        emit masterMuteChanged();
+    }
+
     bool soloChangedNow = false;
     const QJsonArray channels = object.value(QStringLiteral("channels")).toArray();
     for (const auto &value : channels) {
@@ -1153,6 +1161,23 @@ void MixerBridge::commitMasterVolume()
     if (!m_masterVolumeOverride)
         return;
     flushVolumes();
+}
+
+void MixerBridge::setMasterMuted(bool muted)
+{
+    if (m_engine == nullptr || !m_engine->audioMasterMuteFfiAvailable())
+        return;
+    const qint32 code = m_engine->audioSetMasterMute(muted);
+    if (code != FERROUS_OK) {
+        setLastError(QStringLiteral("audio_set_master_mute: %1 - %2")
+                         .arg(EngineBridge::codeName(code), m_engine->ffiError()));
+        return;
+    }
+    // Optimistic: the next state tick confirms it. The fader is untouched.
+    if (m_masterMuted != muted) {
+        m_masterMuted = muted;
+        emit masterMuteChanged();
+    }
 }
 
 void MixerBridge::resetLoudness()

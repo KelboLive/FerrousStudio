@@ -362,13 +362,13 @@ Rectangle {
             spacing: Theme.space1
 
             DockHeaderKey {
-                glyph: "\uE710"                     // Segoe MDL2 Add
+                iconName: "plus"
                 label: qsTr("Add scene")
                 onTriggered: root.addSceneNow()
             }
 
             DockHeaderKey {
-                glyph: "\uE721"                     // Segoe MDL2 Search
+                iconName: "search"
                 label: qsTr("Search scenes")
                 onTriggered: root.paletteRequested()
             }
@@ -428,6 +428,7 @@ Rectangle {
                                           : ((modelData.sourceCount || 0) + " src")
                     sourceCount: modelData.sourceCount || 0
                     canvasTag: root.canvasTagFor(index)
+                    variant: index % 3
                     live: modelData.active === true
                     selected: index === root.selectedIndex
                     // 2 px ring only for keyboard focus: a mouse selection keeps
@@ -488,12 +489,14 @@ Rectangle {
 
                         HoverHandler { id: addHover }
 
-                        Text {
+                        // The "+" is a sheet icon now; the tile's MouseArea below
+                        // carries the name, so the glyph stays decorative.
+                        Icon {
                             anchors.centerIn: parent
-                            text: "\uE710"          // Segoe MDL2 add
+                            name: "plus"
+                            size: Theme.iconMd
                             color: addHover.hovered ? Theme.text : Theme.faint
-                            font.family: Theme.iconFont
-                            font.pixelSize: Theme.iconMd
+                            tinted: true
                         }
 
                         Accessible.role: Accessible.Button
@@ -516,6 +519,8 @@ Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 visible: engineBridge.scenes.length === 0
+                // The public argument stays a glyph; FerrousEmptyState maps this
+                // code point to the sheet's "scene" icon internally.
                 glyph: "\uE8A5"
                 busy: engineBridge.busy
                 title: engineBridge.busy ? qsTr("Starting the engine…")

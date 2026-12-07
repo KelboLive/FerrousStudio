@@ -114,21 +114,21 @@ TitleBarBase {
 
         DockHeaderKey {
             visible: root.minimizeButtonVisible
-            glyph: "\uE921"
+            iconName: "minimize"
             label: qsTr("Minimize %1").arg(root.title)
             onTriggered: root.minimizeButtonClicked()
         }
 
         DockHeaderKey {
             visible: root.floatButtonVisible
-            glyph: "\uE8A7"
+            iconName: "float"
             label: qsTr("Float %1").arg(root.title)
             onTriggered: root.floatButtonClicked()
         }
 
         DockHeaderKey {
             visible: root.maximizeButtonVisible
-            glyph: root.maximizeUsesRestoreIcon ? "\uE923" : "\uE922"
+            iconName: root.maximizeUsesRestoreIcon ? "restore" : "maximize"
             label: root.maximizeUsesRestoreIcon ? qsTr("Restore %1").arg(root.title)
                                                 : qsTr("Maximize %1").arg(root.title)
             onTriggered: root.maximizeButtonClicked()
@@ -136,7 +136,7 @@ TitleBarBase {
 
         DockHeaderKey {
             enabled: root.closeButtonEnabled
-            glyph: "\uE711"
+            iconName: "close"
             label: qsTr("Close %1").arg(root.title)
             onTriggered: root.closeButtonClicked()
         }

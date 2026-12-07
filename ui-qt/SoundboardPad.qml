@@ -341,12 +341,12 @@ Rectangle {
         radius: Theme.radiusXs
         color: Qt.rgba(0, 0, 0, 0.28)
 
-        Text {
+        Icon {
             anchors.centerIn: parent
-            text: "\uE70F"                        // Segoe MDL2 Assets: Edit
+            name: "edit"
+            size: Theme.iconSm
             color: Theme.text
-            font.family: Theme.iconFont
-            font.pixelSize: Theme.fontMicro
+            tinted: true
         }
     }
 

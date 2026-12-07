@@ -422,69 +422,40 @@ Item {
                 Layout.preferredHeight: Theme.iconSm
                 Layout.alignment: Qt.AlignVCenter
 
-                // Drawn marks rather than an icon font: a wrong MDL2 codepoint
-                // is a tofu box, and the wave-1 icon set (Icon.qml) does not
-                // exist yet. When it lands this becomes Icon { name: kindName }.
-                Rectangle {
+                // Kind marks are sheet icons (ui-qt/icons via Icon.qml), one
+                // 12 px mark per engine kind. They are decorative: the row's
+                // name, tooltip and accessible description carry the kind.
+                Icon {
+                    anchors.centerIn: parent
                     visible: root.master
-                    x: 1; y: 4; width: 2; height: 8
-                    color: Theme.faint
-                }
-                Rectangle {
-                    visible: root.master
-                    x: 4; y: 1; width: 2; height: 11
+                    name: "sliders"
+                    size: Theme.iconSm
                     color: Theme.muted
-                }
-                Rectangle {
-                    visible: root.master
-                    x: 7; y: 6; width: 2; height: 6
-                    color: Theme.faint
-                }
-                Rectangle {
-                    visible: root.master
-                    x: 10; y: 2; width: 2; height: 10
-                    color: Theme.muted
+                    tinted: true
                 }
 
-                // Desktop: a screen on a stand.
-                Rectangle {
+                // Desktop capture.
+                Icon {
+                    anchors.centerIn: parent
                     visible: !root.master && root.kindLabel === "DESKTOP"
-                    x: 0; y: 1; width: 12; height: 8
-                    radius: 1
-                    color: "transparent"
-                    border.width: Theme.dividerWidth
-                    border.color: Theme.muted
-                }
-                Rectangle {
-                    visible: !root.master && root.kindLabel === "DESKTOP"
-                    x: 5; y: 9; width: 2; height: 2
+                    name: "display"
+                    size: Theme.iconSm
                     color: Theme.muted
-                }
-                Rectangle {
-                    visible: !root.master && root.kindLabel === "DESKTOP"
-                    x: 3; y: 11; width: 6; height: 1
-                    color: Theme.muted
+                    tinted: true
                 }
 
-                // Mic: capsule, stem, base.
-                Rectangle {
+                // Microphone / aux input.
+                Icon {
+                    anchors.centerIn: parent
                     visible: !root.master && root.kindLabel === "MIC/AUX"
-                    x: 4; y: 0; width: 4; height: 7
-                    radius: 2
+                    name: "microphone"
+                    size: Theme.iconSm
                     color: Theme.muted
-                }
-                Rectangle {
-                    visible: !root.master && root.kindLabel === "MIC/AUX"
-                    x: 5; y: 7; width: 2; height: 3
-                    color: Theme.muted
-                }
-                Rectangle {
-                    visible: !root.master && root.kindLabel === "MIC/AUX"
-                    x: 3; y: 10; width: 6; height: 1
-                    color: Theme.muted
+                    tinted: true
                 }
 
-                // Soundboard: a 2 x 2 pad grid.
+                // Soundboard: the sheet has no pad-grid glyph yet, so the drawn
+                // 2 x 2 stays ("more" would name a menu, not a source).
                 Repeater {
                     model: 4
                     Rectangle {
@@ -498,24 +469,16 @@ Item {
                     }
                 }
 
-                // Device and everything else: a jacked box.
-                Rectangle {
+                // Audio device, and any kind the bridge adds later: the speaker.
+                Icon {
+                    anchors.centerIn: parent
                     visible: !root.master && root.kindLabel !== "DESKTOP"
                              && root.kindLabel !== "MIC/AUX"
                              && root.kindLabel !== "SOUNDBOARD"
-                    x: 1; y: 2; width: 10; height: 8
-                    radius: 1
-                    color: "transparent"
-                    border.width: Theme.dividerWidth
-                    border.color: root.kindLabel === "DEVICE" ? Theme.muted : Theme.faint
-                }
-                Rectangle {
-                    visible: !root.master && root.kindLabel !== "DESKTOP"
-                             && root.kindLabel !== "MIC/AUX"
-                             && root.kindLabel !== "SOUNDBOARD"
-                    x: 4; y: 5; width: 4; height: 2
-                    radius: 1
-                    color: Theme.faint
+                    name: "speaker"
+                    size: Theme.iconSm
+                    color: root.kindLabel === "DEVICE" ? Theme.muted : Theme.faint
+                    tinted: true
                 }
             }
 

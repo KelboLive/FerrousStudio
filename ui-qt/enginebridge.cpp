@@ -693,6 +693,7 @@ void EngineBridge::reset()
     m_audioSetDevice = nullptr;
     m_audioSetSolo = nullptr;
     m_audioSetMasterVolume = nullptr;
+    m_audioSetMasterMute = nullptr;
     m_audioLoudness = nullptr;
     m_audioMasterLoudness = nullptr;
     m_audioLoudnessReset = nullptr;
@@ -1045,6 +1046,8 @@ void EngineBridge::probe()
         m_library->resolve("ferrous_audio_set_solo"));
     m_audioSetMasterVolume = reinterpret_cast<AudioSetMasterVolumeFn>(
         m_library->resolve("ferrous_audio_set_master_volume"));
+    m_audioSetMasterMute = reinterpret_cast<AudioSetMasterMuteFn>(
+        m_library->resolve("ferrous_audio_set_master_mute"));
     m_audioLoudness = reinterpret_cast<AudioLoudnessFn>(
         m_library->resolve("ferrous_audio_loudness"));
     m_audioMasterLoudness = reinterpret_cast<AudioMasterLoudnessFn>(
@@ -1132,6 +1135,7 @@ void EngineBridge::probe()
         {"ferrous_audio_set_device", m_audioSetDevice != nullptr, false},
         {"ferrous_audio_set_solo", m_audioSetSolo != nullptr, false},
         {"ferrous_audio_set_master_volume", m_audioSetMasterVolume != nullptr, false},
+        {"ferrous_audio_set_master_mute", m_audioSetMasterMute != nullptr, false},
         {"ferrous_audio_loudness", m_audioLoudness != nullptr, false},
         {"ferrous_audio_master_loudness", m_audioMasterLoudness != nullptr, false},
         {"ferrous_audio_loudness_reset", m_audioLoudnessReset != nullptr, false},
@@ -1745,6 +1749,13 @@ qint32 EngineBridge::audioSetMasterVolume(float volume)
     if (m_engine == nullptr || m_audioSetMasterVolume == nullptr)
         return FERROUS_E_NOT_RUNNING;
     return m_audioSetMasterVolume(m_engine, volume);
+}
+
+qint32 EngineBridge::audioSetMasterMute(bool muted)
+{
+    if (m_engine == nullptr || m_audioSetMasterMute == nullptr)
+        return FERROUS_E_NOT_RUNNING;
+    return m_audioSetMasterMute(m_engine, muted);
 }
 
 bool EngineBridge::loudnessFfiAvailable() const

@@ -238,16 +238,16 @@ Rectangle {
             border.color: entry.activeFocus ? Theme.focusRing : Theme.border
         }
 
-        Text {
+        // The lens is a sheet icon, decorative: the entry carries the name.
+        Icon {
             id: entryLens
             anchors.left: parent.left
             anchors.leftMargin: Theme.space3
             anchors.verticalCenter: parent.verticalCenter
-            text: "\uE721"
+            name: "search"
+            size: Theme.iconSm
             color: Theme.faint
-            font.family: Theme.iconFont
-            font.pixelSize: Theme.iconSm
-            Accessible.ignored: true
+            tinted: true
         }
 
         Text {
@@ -446,7 +446,7 @@ Rectangle {
         FerrousButton {
             id: viewButton
             iconOnly: true
-            glyph: "\uE712"
+            iconName: "more"
             implicitHeight: Theme.scaled(26)
             implicitWidth: Theme.scaled(26)
             radius: Theme.radius6
@@ -459,262 +459,16 @@ Rectangle {
             onClicked: viewMenu.opened ? viewMenu.close() : viewMenu.open()
         }
 
-        FerrousMenu {
+        ViewMenu {
             id: viewMenu
             parent: viewButton
             x: viewButton.width - width
             y: viewButton.height + Theme.space1
-            width: Theme.scaled(260)
-            // Clicking the `⋯` again must close it. KDDW/Qt would otherwise close
-            // the popup on the press (outside-press policy) and the click would
-            // reopen it on the release: ignore presses on the parent and toggle.
-            closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
-
-            // Inline disclosure state (owner: no flyout submenus — a nested Menu
-            // is a separate native popup on Windows and flashed white before it
-            // painted; inline rows cannot).
-            property bool panelsOpen: false
-            property bool layoutOpen: false
-            property bool sessionOpen: false
-
-            FerrousMenuItem {
-                text: qsTr("Command palette…")
-                hint: "Ctrl+K"
-                onTriggered: root.paletteRequested()
-            }
-
-            FerrousMenuItem {
-                text: qsTr("Appearance…")
-                hint: "1 2 3"
-                onTriggered: appearanceOpener.start()
-            }
-
-            FerrousMenuRule { }
-
-            // Grouped sections (owner pick): the flat 20-row wall became 8 rows.
-            // Each section expands in place; every handler, signal and binding
-            // below is the same as the flat menu.
-            FerrousMenuItem {
-                text: qsTr("Panels")
-                disclosure: true
-                expanded: viewMenu.panelsOpen
-                onClicked: viewMenu.panelsOpen = !viewMenu.panelsOpen
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.panelsOpen
-                leftPadding: Theme.space6
-                text: qsTr("Browser")
-                checkable: true
-                checked: root.browserOpen
-                onTriggered: root.browserToggleRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.panelsOpen
-                leftPadding: Theme.space6
-                text: qsTr("Soundboard")
-                checkable: true
-                checked: root.soundboardOpen
-                onTriggered: root.soundboardToggleRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.panelsOpen
-                leftPadding: Theme.space6
-                text: qsTr("TikTok LIVE")
-                checkable: true
-                checked: root.tiktokOpen
-                onTriggered: root.tiktokToggleRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.panelsOpen
-                leftPadding: Theme.space6
-                text: qsTr("TikTok LIVE Chat")
-                checkable: true
-                checked: root.tiktokChatOpen
-                onTriggered: root.tiktokChatToggleRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.panelsOpen
-                leftPadding: Theme.space6
-                text: qsTr("VST3 plugins")
-                checkable: true
-                checked: root.vst3Open
-                onTriggered: root.vst3ToggleRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.panelsOpen
-                leftPadding: Theme.space6
-                text: qsTr("Filters")
-                checkable: true
-                checked: root.filtersOpen
-                onTriggered: root.filtersToggleRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.panelsOpen
-                leftPadding: Theme.space6
-                text: qsTr("Multiview / projectors")
-                checkable: true
-                checked: root.multiviewOpen
-                onTriggered: root.multiviewToggleRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.panelsOpen
-                leftPadding: Theme.space6
-                text: qsTr("Vertical canvas")
-                checkable: true
-                checked: root.verticalOpen
-                onTriggered: root.verticalToggleRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.panelsOpen
-                leftPadding: Theme.space6
-                text: qsTr("Ferrous Link")
-                checkable: true
-                checked: root.linkOpen
-                onTriggered: root.linkToggleRequested()
-            }
-
-            // KDDW 2.5.1 title-bar buttons are Rectangle+MouseArea (no Tab
-            // stop), so the dock commands live here and on the shortcuts.
-            FerrousMenuItem {
-                visible: viewMenu.panelsOpen
-                leftPadding: Theme.space6
-                text: qsTr("Close focused dock")
-                hint: "Ctrl+W"
-                onTriggered: root.closeDockRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.panelsOpen
-                leftPadding: Theme.space6
-                text: qsTr("Float focused dock")
-                hint: "Ctrl+Shift+W"
-                onTriggered: root.floatDockRequested()
-            }
-
-            FerrousMenuItem {
-                text: qsTr("Layout")
-                disclosure: true
-                expanded: viewMenu.layoutOpen
-                onClicked: viewMenu.layoutOpen = !viewMenu.layoutOpen
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.layoutOpen
-                leftPadding: Theme.space6
-                text: qsTr("Save layout")
-                onTriggered: root.saveLayoutRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.layoutOpen
-                leftPadding: Theme.space6
-                text: qsTr("Restore layout")
-                onTriggered: root.restoreLayoutRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.layoutOpen
-                leftPadding: Theme.space6
-                text: qsTr("Reset to default")
-                onTriggered: root.resetLayoutRequested()
-            }
-
-            FerrousMenuItem {
-                text: qsTr("Session")
-                disclosure: true
-                expanded: viewMenu.sessionOpen
-                onClicked: viewMenu.sessionOpen = !viewMenu.sessionOpen
-            }
-
-            // The stream is armed from the Controls dock; this is the same
-            // call, kept reachable from the bar. Disabled rows say why.
-            FerrousMenuItem {
-                visible: viewMenu.sessionOpen
-                leftPadding: Theme.space6
-                text: controlsBridge.stream.state === "running" ? qsTr("End stream")
-                      : controlsBridge.stream.pending ? qsTr("Stream is starting…")
-                      : !controlsBridge.available ? qsTr("Start stream (engine not ready)")
-                                                  : qsTr("Start stream")
-                enabled: controlsBridge.available && !controlsBridge.stream.pending
-                onTriggered: controlsBridge.stream.state === "running"
-                             ? controlsBridge.stopStream()
-                             : controlsBridge.startStream("{}")
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.sessionOpen
-                leftPadding: Theme.space6
-                text: qsTr("Save diagnostics…")
-                onTriggered: root.diagnosticsRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.sessionOpen
-                leftPadding: Theme.space6
-                text: qsTr("Diagnostics overlay")
-                hint: "Ctrl+Shift+D"
-                checkable: true
-                checked: root.diagnosticsMode
-                onTriggered: root.diagnosticsModeToggled(checked)
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.sessionOpen
-                leftPadding: Theme.space6
-                text: qsTr("Native child preview (fallback)")
-                checkable: true
-                checked: root.nativeFallback
-                onTriggered: root.nativeFallbackToggled(checked)
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.sessionOpen
-                leftPadding: Theme.space6
-                text: qsTr("Setup & Benchmark…")
-                onTriggered: root.setupRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.sessionOpen
-                leftPadding: Theme.space6
-                text: qsTr("Pre-flight checks…")
-                onTriggered: root.preflightRequested()
-            }
-
-            FerrousMenuItem {
-                visible: viewMenu.sessionOpen
-                leftPadding: Theme.space6
-                text: qsTr("Import from OBS…")
-                onTriggered: root.obsImportRequested()
-            }
-
-            FerrousMenuRule { }
-
-            FerrousMenuItem {
-                text: qsTr("Settings…")
-                hint: "Ctrl+,"
-                onTriggered: root.settingsRequested()
-            }
-
-            // Identity and licences. The dialog never checks for updates.
-            FerrousMenuItem {
-                text: qsTr("About Ferrous Studio…")
-                onTriggered: root.aboutRequested()
-            }
-
+            host: root
+            onAppearanceRequested: appearanceOpener.start()
             onOpened: root.menuOpenChanged(true)
             onClosed: root.menuOpenChanged(false)
         }
-
         // The Menu closes on the same tick that its item fires, and a Popup opened inside that
         // tick can be dismissed by the Menu's own outside-press handling. One zero-delay
         // single shot lets the Menu finish closing first. It runs once per click, never idle.
