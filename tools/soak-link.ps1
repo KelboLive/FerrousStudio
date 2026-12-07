@@ -20,13 +20,27 @@
 #
 # Not measured, by construction (see docs/wip/link-soak/REPORT.md):
 #   - the true A/V offset: the receiver's audio sink gets PCM with no timestamp and no presentation
-#     instant, so the example reports only the pacer hold as a labelled proxy and this script prints
-#     the criterion as UNMEASURED instead of passing it;
-#   - per-client queue depth in bytes: `SenderStats` does not expose it, so boundedness is enforced
-#     through "no budget-cut disconnect" plus the latency bound.
+#     instant, so the example reports only the pacer hold as a labelled proxy (now in ms) and this
+#     script prints the criterion as UNMEASURED instead of passing it;
+#   - whether a backlog is sender- or receiver-side on a *network*: the loopback has one clock and
+#     no NIC, so the send-queue gauge (C2) and per-picture hand-off latency (C3) are bounded here
+#     but their networked behaviour still needs the two-PC checklist.
+#
+# The audio denominator is the summed connected span from the receiver's event lines, not wall time
+# since the first connection: `audio_samples` only advances inside a session, so the forced-kill and
+# reconnect gap must not be counted against it (C1). The latency criterion is enforced on the
+# receiver's per-picture hand-off series (`handoff_ms_*`); the old 1 Hz `latency_ms` snapshot of the
+# pacer's scheduled time is still printed for comparison, but it under-reads by up to one consumer
+# tick.
 #
 # It never reads or writes a Ferrous profile: both processes are told where to write their state
 # and log files, and nothing else. The default work folder is a fresh one under %TEMP%.
+#
+# Output:
+#   - <Output>\report.txt: the human report (checks, thresholds, RESULT=), unchanged.
+#   - <Output>\report.json (-Json moves it): the same checks as objects, the numbers behind each
+#     one and RESULT. Both paths are printed when the run starts, so a caller never has to guess
+#     where the evidence landed.
 #
 # Usage:
 #   pwsh -File tools/soak-link.ps1
@@ -61,6 +75,10 @@ param(
     # Artifact folder. Empty = a fresh folder under %TEMP%. report.txt always lands here.
     [string]$Output = "",
 
+    # Machine-readable verdict: every check's status, the key numbers behind it and RESULT.
+    # Empty = report.json beside report.txt. The human report is unchanged either way.
+    [string]$Json = "",
+
     # Keep the per-second JSONL and the process logs after a passing run. A failing run always
     # keeps them as evidence. report.txt is always kept.
     [switch]$Keep,
@@ -94,6 +112,10 @@ param(
     [ValidateRange(0.5, 60)][double]$MaxReconnectPictureSec = 5.0,
     [ValidateRange(0.5, 60)][double]$MaxStaticEncodesPerSec = 2.0,
     [ValidateRange(0.0, 1.0)][double]$MinAnimatedFpsRatio = 0.5,
+    # Fraction of nominal PCM that must reach the audio sink over the summed *connected* span.
+    # Nominal is 1.0; the playout queue (<= 0.4 s per session) and the first chunk are discarded by
+    # design at a session boundary, so a clean run lands just under 1.0 and 0.99 is a real gate.
+    [ValidateRange(0.1, 1.0)][double]$MinAudioRatio = 0.99,
     [ValidateRange(1, 5000)][int]$MaxLatencyP95Ms = 250,
     [ValidateRange(1, 20000)][int]$MaxLatencyMs = 500,
     [ValidateRange(0.1, 200)][double]$MaxMemorySlopeMbPerMin = 3.0,
@@ -108,6 +130,29 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $script:Checks = [System.Collections.Generic.List[object]]::new()
 $script:Report = [System.Collections.Generic.List[string]]::new()
+# Key numbers behind each check, in JSON order. A null means "not measured" (the matching check
+# is UNMEASURED or never ran), never a fabricated zero.
+$script:Numbers = [ordered]@{
+    connectSec              = $null
+    pictureMeanBgra         = $null
+    disconnectClearSec      = $null
+    reconnectSec            = $null
+    pictureAfterReconnectSec = $null
+    silentDropClearSec      = $null
+    silentDropResumeSec     = $null
+    staleFramePolls         = $null
+    staticRate              = $null
+    animatedRate            = $null
+    senderStaticSkips       = $null
+    handoff                 = $null
+    scheduledLatency        = $null
+    queue                   = $null
+    unexpectedDisconnects   = $null
+    memory                  = $null
+    audio                   = $null
+    avProxyP95Ms            = $null
+}
+$script:RunInfo = [ordered]@{}
 $script:Fail = 0
 $script:Receiver = $null
 $script:Sender = $null
@@ -149,6 +194,11 @@ function Format-Num($Value, [string]$Format = "{0:F2}") {
     return ($Format -f [double]$Value)
 }
 
+function Round-Num($Value, [int]$Digits = 3) {
+    if ($null -eq $Value) { return $null }
+    return [Math]::Round([double]$Value, $Digits)
+}
+
 function Add-Check([string]$Name, [string]$Status, [string]$Detail, [int]$Code = 0) {
     $line = "{0,-10} {1,-42} {2}" -f $Status, $Name, $Detail
     $script:Checks.Add([pscustomobject]@{
@@ -165,6 +215,62 @@ function Add-Check([string]$Name, [string]$Status, [string]$Detail, [int]$Code =
 
 function Unmeasured([string]$Name, [string]$Detail) {
     Add-Check $Name "UNMEASURED" $Detail 0
+}
+
+# The machine-readable verdict, written beside the human report. Same checks, same gate numbers:
+# nothing here re-derives a pass/fail, it records what Add-Check decided and the values behind it.
+function Write-ResultJson([string]$Path, [string]$Verdict, [int]$ExitCode) {
+    if (-not $Path) { return }
+    $parent = Split-Path -Parent $Path
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $checks = @(foreach ($check in $script:Checks) {
+            [ordered]@{ name = $check.Name; status = $check.Status; detail = $check.Detail }
+        })
+    $doc = [ordered]@{
+        schema     = 'ferrous.soak-link'
+        version    = 1
+        capturedAt = (Get-Date).ToString('o')
+        binary     = $ExePath
+        workDir    = $WorkDir
+        report     = $reportPath
+        run        = [ordered]@{
+            minutes         = [Math]::Round($Minutes, 3)
+            seconds         = $totalSec
+            width           = $Width
+            height          = $Height
+            fps             = $Fps
+            codec           = $Codec
+            pin             = (-not [string]::IsNullOrEmpty($Pin))
+            killAtSec       = [Math]::Round($KillAtSec, 3)
+            suspendSec      = $SuspendSec
+            receiverSamples = $script:RunInfo.receiverSamples
+            senderSamples   = $script:RunInfo.senderSamples
+            memorySamples   = $script:RunInfo.memorySamples
+            senderRuns      = $script:RunInfo.senderRuns
+        }
+        thresholds = [ordered]@{
+            maxDisconnectSec       = $MaxDisconnectSec
+            maxReconnectSec        = $MaxReconnectSec
+            maxReconnectPictureSec = $MaxReconnectPictureSec
+            maxStaticEncodesPerSec = $MaxStaticEncodesPerSec
+            minAnimatedFpsRatio    = $MinAnimatedFpsRatio
+            minAudioRatio          = $MinAudioRatio
+            maxLatencyP95Ms        = $MaxLatencyP95Ms
+            maxLatencyMs           = $MaxLatencyMs
+            maxMemorySlopeMbPerMin = $MaxMemorySlopeMbPerMin
+        }
+        checks   = $checks
+        numbers  = $script:Numbers
+        verdict  = $Verdict
+        exitCode = $ExitCode
+    }
+    try {
+        [System.IO.File]::WriteAllText($Path, (($doc | ConvertTo-Json -Depth 8) + "`n"), $Utf8NoBom)
+    } catch {
+        Write-Host ("warning: could not write {0}: {1}" -f $Path, $_.Exception.Message)
+    }
 }
 
 # --- State-file helpers -----------------------------------------------------
@@ -382,6 +488,41 @@ function Get-SenderPhaseRates($SenderLines, [string]$Phase, [string]$Field) {
     }
 }
 
+# Contiguous connected spans, from the receiver's own `connected`/`disconnected` event lines. This is
+# the audio criterion's denominator (C1): `audio_samples` only advances while a session is live, so
+# wall time across the forced-kill/reconnect gap would count time that cannot produce samples.
+# A session still open on the last line is closed there (a `-Minutes` run ends the receiver while the
+# sender may still be alive); `Samples0`/`Samples1` bracket its part of the sink counter.
+function Get-ConnectedSessions($ReceiverLines) {
+    $sessions = [System.Collections.Generic.List[object]]::new()
+    $sorted = @($ReceiverLines | Sort-Object { [double]$_.wall_ms })
+    $open = $null
+    foreach ($line in $sorted) {
+        $w = [double]$line.wall_ms
+        $samples = if ($null -ne $line.audio_samples) { [double]$line.audio_samples } else { 0.0 }
+        if ($line.event -eq "connected") {
+            if ($null -ne $open) {
+                $open.End = $w
+                $open.Samples1 = $samples
+                $sessions.Add($open)
+            }
+            $open = [pscustomobject]@{ Start = $w; End = $w; Samples0 = $samples; Samples1 = $samples }
+        } elseif ($line.event -eq "disconnected" -and $null -ne $open) {
+            $open.End = $w
+            $open.Samples1 = $samples
+            $sessions.Add($open)
+            $open = $null
+        }
+    }
+    if ($null -ne $open -and $sorted.Count -gt 0) {
+        $last = $sorted[$sorted.Count - 1]
+        $open.End = [double]$last.wall_ms
+        if ($null -ne $last.audio_samples) { $open.Samples1 = [double]$last.audio_samples }
+        $sessions.Add($open)
+    }
+    return @($sessions)
+}
+
 # Least-squares slope of the receiver's working set, MB per minute, after a warm-up.
 function Get-MemorySlope($Samples, [double]$WarmupSec = 20.0, [double]$MinRunSec = 120.0) {
     if ($Samples.Count -lt 10) { return $null }
@@ -438,6 +579,12 @@ $recvState = Join-Path $WorkDir "receiver.jsonl"
 $senderStates = [System.Collections.Generic.List[string]]::new()
 $logFiles = [System.Collections.Generic.List[string]]::new()
 $reportPath = Join-Path $WorkDir "report.txt"
+if (-not $Json) { $Json = Join-Path $WorkDir "report.json" }
+$resultPath = Get-FullPath $Json $RepoRoot
+# The report and result paths are printed up front: the report is written even when the analysis
+# throws, and the JSON always sits beside it unless -Json moves it.
+Write-Step ("report: {0}" -f $reportPath)
+Write-Step ("result: {0}" -f $resultPath)
 
 $receiverArgs = @("--role", "receiver", "--target", "127.0.0.1:$Port",
     "--seconds", ($totalSec + 3.0).ToString($inv),
@@ -487,6 +634,7 @@ try {
             $ConnectTimeoutSec, $(if ($err) { $err } else { "no error reported" })) 1
     } else {
         $connectSec = ([double]$firstConnect.wall_ms - $startWall) / 1000.0
+        $script:Numbers.connectSec = Round-Num ([Math]::Max(0, $connectSec))
         Add-Check "connect" "PASS" ("connected after {0}" -f (Format-Sec ([Math]::Max(0, $connectSec)))) 0
     }
 
@@ -504,6 +652,7 @@ try {
             if ($mean -lt 8.0) {
                 Add-Check "decoded picture" "FAIL" ("the decoded picture is blank (mean {0:F1})" -f $mean) 1
             } else {
+                $script:Numbers.pictureMeanBgra = Round-Num $mean
                 Add-Check "decoded picture" "PASS" ("mean BGRA {0:F1}" -f $mean) 0
             }
         }
@@ -573,6 +722,7 @@ try {
                     (Format-Sec $MaxDisconnectSec)) 2
             } else {
                 $cleared = ([double]$drop.wall_ms - $killWall) / 1000.0
+                $script:Numbers.disconnectClearSec = Round-Num $cleared
                 $status = if ($cleared -le $MaxDisconnectSec) { "PASS" } else { "FAIL" }
                 Add-Check "disconnect clears" $status ("cleared after {0} (limit {1})" -f
                     (Format-Sec $cleared), (Format-Sec $MaxDisconnectSec)) $(if ($status -eq "FAIL") { 2 } else { 0 })
@@ -597,6 +747,7 @@ try {
                         (Format-Sec $MaxReconnectSec)) 2
                 } else {
                     $delay = ([double]$reconnect.wall_ms - $listenWall) / 1000.0
+                    $script:Numbers.reconnectSec = Round-Num $delay
                     $status = if ($delay -le $MaxReconnectSec) { "PASS" } else { "FAIL" }
                     Add-Check "reconnect" $status ("reconnected after {0} (limit {1})" -f
                         (Format-Sec $delay), (Format-Sec $MaxReconnectSec)) $(if ($status -eq "FAIL") { 2 } else { 0 })
@@ -611,6 +762,7 @@ try {
                             (Format-Sec $MaxReconnectPictureSec)) 2
                     } else {
                         $pictureDelay = ([double]$shown.wall_ms - $listenWall) / 1000.0
+                        $script:Numbers.pictureAfterReconnectSec = Round-Num ([Math]::Max(0, $pictureDelay))
                         Add-Check "picture after reconnect" "PASS" ("first new picture {0} after the restart" -f
                             (Format-Sec ([Math]::Max(0, $pictureDelay)))) 0
                     }
@@ -654,6 +806,7 @@ public static class FerrousLinkSoakNative
                 } else {
                     $silentDropped = $true
                     $cleared = ([double]$drop.wall_ms - $suspendStart) / 1000.0
+                    $script:Numbers.silentDropClearSec = Round-Num $cleared
                     $status = if ($cleared -le $MaxDisconnectSec) { "PASS" } else { "FAIL" }
                     Add-Check "silent drop clears" $status ("cleared after {0} (limit {1}, no FIN/RST)" -f
                         (Format-Sec $cleared), (Format-Sec $MaxDisconnectSec)) $(if ($status -eq "FAIL") { 2 } else { 0 })
@@ -673,6 +826,7 @@ public static class FerrousLinkSoakNative
                         Add-Check "silent drop resumes" "FAIL" "the link did not come back within 10 s of resuming the sender" 2
                     } else {
                         $backSec = ([double]$back.wall_ms - $resumeWall) / 1000.0
+                        $script:Numbers.silentDropResumeSec = Round-Num $backSec
                         Add-Check "silent drop resumes" "PASS" ("reconnected after {0}" -f (Format-Sec $backSec)) 0
                     }
                 }
@@ -705,6 +859,11 @@ public static class FerrousLinkSoakNative
     }
     $senderLines = @($senderLines | Sort-Object { [double]$_.wall_ms })
 
+    $script:RunInfo.receiverSamples = $recvLines.Count
+    $script:RunInfo.senderSamples = $senderLines.Count
+    $script:RunInfo.memorySamples = $memSamples.Count
+    $script:RunInfo.senderRuns = $senderStates.Count
+
     if ($recvLines.Count -lt 10 -or $senderLines.Count -lt 10) {
         Add-Check "state series" "FAIL" ("too few state lines (receiver {0}, sender {1}); the harness did not run" -f
             $recvLines.Count, $senderLines.Count) 1
@@ -718,6 +877,7 @@ public static class FerrousLinkSoakNative
         Unmeasured "stale frame after disconnect" "no connected state samples"
     } else {
         $stale = if ($null -ne $lastState.stale_frame_polls) { [double]$lastState.stale_frame_polls } else { 0.0 }
+        $script:Numbers.staleFramePolls = [int]$stale
         $status = if ($stale -eq 0) { "PASS" } else { "FAIL" }
         Add-Check "stale frame after disconnect" $status ("{0:F0} poll(s) returned a picture while disconnected" -f $stale) `
             $(if ($status -eq "FAIL") { 2 } else { 0 })
@@ -727,6 +887,13 @@ public static class FerrousLinkSoakNative
     # reach a decoder, so this is real encodes, not the sender's frame cadence).
     $static = Get-ReceiverPhaseRates $senderLines $recvLines "static"
     $animated = Get-ReceiverPhaseRates $senderLines $recvLines "animated"
+    $script:Numbers.staticRate = [ordered]@{
+        samples     = [int]$static.Samples
+        meanPerSec  = Round-Num $static.Mean
+        maxPerSec   = Round-Num $static.Max
+        p95PerSec   = Round-Num $static.P95
+        limitPerSec = $MaxStaticEncodesPerSec
+    }
     if ($static.Samples -lt 5) {
         Unmeasured "static encode rate" ("only {0} static window(s) measured; run at least 2 minutes" -f $static.Samples)
     } else {
@@ -736,6 +903,12 @@ public static class FerrousLinkSoakNative
             $static.Samples, (Format-Num $MaxStaticEncodesPerSec)) $(if ($status -eq "FAIL") { 3 } else { 0 })
     }
     $animatedFloor = $Fps * $MinAnimatedFpsRatio
+    $script:Numbers.animatedRate = [ordered]@{
+        samples     = [int]$animated.Samples
+        meanPerSec  = Round-Num $animated.Mean
+        floorPerSec = [Math]::Round($animatedFloor, 3)
+        fps         = $Fps
+    }
     if ($animated.Samples -lt 5) {
         Unmeasured "animated encode rate" ("only {0} animated window(s) measured; the harness cannot be validated" -f $animated.Samples)
     } else {
@@ -747,10 +920,16 @@ public static class FerrousLinkSoakNative
     # The FFmpeg Hardware path is the one that has `frames_static_skipped`; JPEG/Lossless use REPEAT.
     if ($Codec -match '^(x264|nvenc|h264|hevc|av1)') {
         $skipped = Get-SenderPhaseRates $senderLines "static" "frames_static_skipped"
+        $skipFloor = $Fps * 0.5
+        $script:Numbers.senderStaticSkips = [ordered]@{
+            samples     = [int]$skipped.Samples
+            meanPerSec  = Round-Num $skipped.Mean
+            floorPerSec = [Math]::Round($skipFloor, 3)
+        }
         if ($skipped.Samples -lt 3) {
             Unmeasured "sender static skips" "no static sender windows; is this the FFmpeg Hardware path?"
         } else {
-            $floor = $Fps * 0.5
+            $floor = $skipFloor
             $status = if ($skipped.Mean -ge $floor) { "PASS" } else { "FAIL" }
             Add-Check "sender static skips" $status ("mean {0}/s skipped (floor {1}/s of {2} fps)" -f
                 (Format-Num $skipped.Mean), (Format-Num $floor), $Fps) $(if ($status -eq "FAIL") { 3 } else { 0 })
@@ -759,13 +938,19 @@ public static class FerrousLinkSoakNative
         Add-Check "sender static skips" "N/A" "JPEG/Lossless use REPEAT; the receiver decode rate is the metric" 0
     }
 
-    # Picture latency: the enforced proxy for a bounded send/receive queue. Zero values are "no
-    # sample yet", and the first 3 s after every connect are the pacer settling.
+    # Picture latency (C3). Two series, both skipping the first 3 s after every connect (the pacer
+    # settling):
+    #   * `handoff_*` is sampled per picture on the receiver: the pacer's scheduled latency plus how
+    #     much later the consumer actually took the picture. Each 1 Hz line carries the p50/p95/max
+    #     of the newest 512-picture window, so the worst window is enforced and `handoff_samples`
+    #     says how many pictures the series covers. This is the criterion.
+    #   * `latency_ms` is the old 1 Hz snapshot of the *scheduled* time; it under-reads by up to one
+    #     consumer tick (~8 ms at 60 Hz) and is kept as a comparison, still bounded.
     $firstConnectWall = [double]$startWall
     $connectEvents = @($recvLines | Where-Object { $_.event -eq "connected" })
     if ($connectEvents.Count -gt 0) { $firstConnectWall = [double]$connectEvents[0].wall_ms }
-    $latencies = @()
-    foreach ($line in $connectedLines) {
+    $settled = @()
+    foreach ($line in @($recvLines | Where-Object { $_.connected -eq $true })) {
         $w = [double]$line.wall_ms
         if (($w - $firstConnectWall) -lt 3000) { continue }
         $settling = $false
@@ -773,19 +958,102 @@ public static class FerrousLinkSoakNative
             $ew = [double]$ev.wall_ms
             if ($w -ge $ew -and ($w - $ew) -lt 3000) { $settling = $true; break }
         }
-        if ($settling) { continue }
-        $latencies += [double]$line.latency_ms
+        if (-not $settling) { $settled += $line }
     }
+
+    $handoffLines = @($settled | Where-Object { $null -ne $_.handoff_samples -and [double]$_.handoff_samples -gt 0 })
+    if ($handoffLines.Count -lt 10) {
+        Unmeasured "picture hand-off latency" "the harness reports no per-picture hand-off samples; rebuild link_soak"
+    } else {
+        $p50s = @($handoffLines | ForEach-Object { [double]$_.handoff_ms_p50 })
+        $p95s = @($handoffLines | ForEach-Object { [double]$_.handoff_ms_p95 })
+        $maxs = @($handoffLines | ForEach-Object { [double]$_.handoff_ms_max })
+        $p95 = ($p95s | Measure-Object -Maximum).Maximum
+        $max = ($maxs | Measure-Object -Maximum).Maximum
+        $samples = [double]$handoffLines[$handoffLines.Count - 1].handoff_samples
+        $ok = ($p95 -le $MaxLatencyP95Ms) -and ($max -le $MaxLatencyMs)
+        $script:Numbers.handoff = [ordered]@{
+            p50Ms      = Round-Num (Get-Percentile ([double[]]$p50s) 0.5)
+            p95Ms      = Round-Num $p95
+            maxMs      = Round-Num $max
+            samples    = $samples
+            limitP95Ms = $MaxLatencyP95Ms
+            limitMaxMs = $MaxLatencyMs
+        }
+        Add-Check "picture hand-off latency" $(if ($ok) { "PASS" } else { "FAIL" }) `
+            ("p50 {0} ms, worst 512-picture p95 {1} ms, max {2} ms over {3:F0} picture(s) (limits p95 {4}, max {5})" -f
+            (Format-Num (Get-Percentile ([double[]]$p50s) 0.5) "{0:F0}"), (Format-Num $p95 "{0:F0}"),
+            (Format-Num $max "{0:F0}"), $samples, $MaxLatencyP95Ms, $MaxLatencyMs) $(if ($ok) { 0 } else { 5 })
+    }
+
+    $latencies = @($settled | Where-Object { [double]$_.latency_ms -gt 0 } | ForEach-Object { [double]$_.latency_ms })
     if ($latencies.Count -lt 10) {
-        Unmeasured "picture latency" "fewer than 10 connected samples"
+        Unmeasured "picture latency (scheduled)" "fewer than 10 connected 1 Hz samples"
     } else {
         $p95 = Get-Percentile $latencies 0.95
         $max = ($latencies | Measure-Object -Maximum).Maximum
         $ok = ($p95 -le $MaxLatencyP95Ms) -and ($max -le $MaxLatencyMs)
-        Add-Check "picture latency bounded" $(if ($ok) { "PASS" } else { "FAIL" }) `
-            ("p50 {0} ms, p95 {1} ms, max {2} ms (limits p95 {3}, max {4})" -f
+        $script:Numbers.scheduledLatency = [ordered]@{
+            p50Ms      = Round-Num (Get-Percentile $latencies 0.5)
+            p95Ms      = Round-Num $p95
+            maxMs      = Round-Num $max
+            samples    = $latencies.Count
+            limitP95Ms = $MaxLatencyP95Ms
+            limitMaxMs = $MaxLatencyMs
+        }
+        Add-Check "picture latency (scheduled)" $(if ($ok) { "PASS" } else { "FAIL" }) `
+            ("p50 {0} ms, p95 {1} ms, max {2} ms over {3} 1 Hz sample(s); the pacer's due time, under-reads the hand-off (limits p95 {4}, max {5})" -f
             (Format-Num (Get-Percentile $latencies 0.5) "{0:F0}"), (Format-Num $p95 "{0:F0}"),
-            (Format-Num $max "{0:F0}"), $MaxLatencyP95Ms, $MaxLatencyMs) $(if ($ok) { 0 } else { 5 })
+            (Format-Num $max "{0:F0}"), $latencies.Count, $MaxLatencyP95Ms, $MaxLatencyMs) $(if ($ok) { 0 } else { 5 })
+    }
+
+    # Send-queue depth (C2): the sender samples each client's ordered-queue bytes and video deque once
+    # a second. The bound is the sender's own ordered-queue budget (JPEG/Lossless: 2 s of PCM;
+    # Hardware: 2 s of video at `-Codec`'s kbps + 1 s of PCM; see `queue_budget` in sender.rs) plus
+    # one 64 KB stream chunk: the sender cuts a client above the budget, so a sample above
+    # budget + one message means the gauge and the bound disagree. The video deques hold at most
+    # VIDEO_QUEUE (3) per client. A budget cut is already a disconnect; its count is printed here so
+    # the two are attributed the same way.
+    $queueLines = @($senderLines | Where-Object { $null -ne $_.queue_bytes })
+    if ($queueLines.Count -lt 10) {
+        Unmeasured "send-queue depth" "the harness reports no queue gauge; rebuild link_soak"
+    } else {
+        $pcmBytes = 48000.0 * 2.0 * 2.0                 # 48 kHz, stereo, 16-bit: 192,000 B/s
+        $queueBudget = 2.0 * $pcmBytes                  # JPEG/Lossless: 2 s of PCM
+        if ($Codec -match '^[A-Za-z0-9_]+:([0-9]+)$') {
+            # Hardware: 2 s of video at the configured bitrate + 1 s of PCM (sender `queue_budget`).
+            $queueBudget = [double]$Matches[1] * 1000.0 / 8.0 * 2.0 + $pcmBytes
+        }
+        $queueBudget = [Math]::Max(64.0 * 1024.0, $queueBudget)
+        $perClientLimit = $queueBudget + 64.0 * 1024.0   # the budget plus one stream chunk
+        $qbytes = [double[]]@($queueLines | ForEach-Object { [double]$_.queue_bytes })
+        $qmaxBytes = [double]($queueLines | Measure-Object -Property queue_bytes_max -Maximum).Maximum
+        $qmaxFrames = [double]($queueLines | Measure-Object -Property queue_frames_max -Maximum).Maximum
+        $maxClients = [Math]::Max(1.0, [double]($queueLines | Measure-Object -Property clients -Maximum).Maximum)
+        $p95 = [double](Get-Percentile $qbytes 0.95)
+        $lastQueue = $queueLines[$queueLines.Count - 1]
+        $cuts = [double]$lastQueue.queue_cuts
+        # `queue_bytes` is the sum over clients, `queue_bytes_max` the deepest single client.
+        $ok = ($p95 -le ($perClientLimit * $maxClients)) -and ($qmaxBytes -le $perClientLimit) -and
+              ($qmaxFrames -le (3.0 * $maxClients))
+        $script:Numbers.queue = [ordered]@{
+            p95KB            = [Math]::Round($p95 / 1024)
+            clients          = $maxClients
+            maxClientKB      = [Math]::Round($qmaxBytes / 1024)
+            limitKB          = [Math]::Round($perClientLimit / 1024)
+            budgetKB         = [Math]::Round($queueBudget / 1024)
+            videoMaxFrames   = $qmaxFrames
+            videoLimitFrames = [Math]::Round(3.0 * $maxClients, 3)
+            nowKB            = [Math]::Round([double]$lastQueue.queue_bytes / 1024)
+            nowFrames        = [double]$lastQueue.queue_frames
+            cuts             = $cuts
+        }
+        Add-Check "send-queue depth" $(if ($ok) { "PASS" } else { "FAIL" }) `
+            ("ordered p95 {0} KB over {1:F0} client(s), max/client {2} KB (limit {3} KB/client = app budget {4} KB + one chunk); video max {5:F0} of {6:F0} frames/client; now {7} KB / {8:F0} frames; {9:F0} budget cut(s)" -f
+            [Math]::Round($p95 / 1024), $maxClients, [Math]::Round($qmaxBytes / 1024), [Math]::Round($perClientLimit / 1024),
+            [Math]::Round($queueBudget / 1024), $qmaxFrames, (3.0 * $maxClients),
+            [Math]::Round([double]$lastQueue.queue_bytes / 1024), [double]$lastQueue.queue_frames,
+            $cuts) $(if ($ok) { 0 } else { 5 })
     }
 
     # Unexpected disconnects: the scheduled kill, the final stop, and the silent-drop phase are
@@ -803,6 +1071,10 @@ public static class FerrousLinkSoakNative
         if (-not $expected) { $unexpected += 1 }
     }
     $status = if ($unexpected -eq 0) { "PASS" } else { "FAIL" }
+    $script:Numbers.unexpectedDisconnects = [ordered]@{
+        unexpected = $unexpected
+        lastError  = $lastError
+    }
     Add-Check "no unexpected disconnect" $status ("{0} unexpected drop(s){1}" -f $unexpected,
         $(if ($lastError) { ": $lastError" } else { "" })) $(if ($status -eq "FAIL") { 5 } else { 0 })
 
@@ -815,30 +1087,54 @@ public static class FerrousLinkSoakNative
         $lastMb = [double]$memSamples[$memSamples.Count - 1].mb
         $maxMb = ($memSamples | Measure-Object -Property mb -Maximum).Maximum
         $ok = $slope -le $MaxMemorySlopeMbPerMin
+        $script:Numbers.memory = [ordered]@{
+            startMB        = [Math]::Round($firstMb, 3)
+            endMB          = [Math]::Round($lastMb, 3)
+            maxMB          = [Math]::Round([double]$maxMb, 3)
+            slopeMBPerMin  = Round-Num $slope
+            limitMBPerMin  = $MaxMemorySlopeMbPerMin
+        }
         Add-Check "receiver memory" $(if ($ok) { "PASS" } else { "FAIL" }) `
             ("{0:F1} -> {1:F1} MB (max {2:F1}), slope {3} MB/min (limit {4})" -f
             $firstMb, $lastMb, $maxMb, (Format-Num $slope "{0:F2}"), $MaxMemorySlopeMbPerMin) $(if ($ok) { 0 } else { 4 })
     }
 
-    # Audio reached the sink. Not one of the task's criteria, but the A/V proxy and the audio
-    # delay line are only meaningful if audio actually flowed; a low ratio is a finding.
-    $audioFirst = @($recvLines | Where-Object { $_.event -eq "connected" } | Select-Object -First 1)
-    if ($audioFirst.Count -eq 0) {
-        Unmeasured "audio reached the sink" "no connected event"
+    # Audio reached the sink (C1). The denominator is the *summed connected span*: `audio_samples`
+    # only advances inside a session, so the forced-kill/reconnect gap (and any time the receiver is
+    # between sessions at the end of a run) must not count against it. Wall time since the first
+    # connection is still printed so the exclusion is visible.
+    $sessions = @(Get-ConnectedSessions $recvLines)
+    if ($sessions.Count -eq 0) {
+        Unmeasured "audio reached the sink" "no connected -> disconnected interval"
     } else {
-        $a0 = [double]$audioFirst[0].audio_samples
-        $a1 = [double]$lastState.audio_samples
-        $spanSec = ([double]$lastState.wall_ms - [double]$audioFirst[0].wall_ms) / 1000.0
-        $expectedSamples = $spanSec * 48000.0 * 2.0
-        $ratio = if ($expectedSamples -gt 0) { ($a1 - $a0) / $expectedSamples } else { 0.0 }
-        $ok = $ratio -ge 0.3
+        $audioSec = 0.0
+        $delivered = 0.0
+        foreach ($session in $sessions) {
+            $audioSec += ($session.End - $session.Start) / 1000.0
+            $delivered += [double]$session.Samples1 - [double]$session.Samples0
+        }
+        $wallSec = if ($null -ne $lastState) { ([double]$lastState.wall_ms - [double]$sessions[0].Start) / 1000.0 } else { $audioSec }
+        $downSec = [Math]::Max(0.0, $wallSec - $audioSec)
+        $expectedSamples = $audioSec * 48000.0 * 2.0
+        $ratio = if ($expectedSamples -gt 0) { $delivered / $expectedSamples } else { 0.0 }
+        $ok = $ratio -ge $MinAudioRatio
+        $script:Numbers.audio = [ordered]@{
+            ratio         = Round-Num $ratio 4
+            connectedSec  = Round-Num $audioSec
+            downSec       = Round-Num $downSec
+            wallSec       = Round-Num $wallSec
+            sessions      = $sessions.Count
+            requiredRatio = $MinAudioRatio
+        }
         Add-Check "audio reached the sink" $(if ($ok) { "PASS" } else { "FAIL" }) `
-            ("{0:F2} x nominal PCM over {1} (need >= 0.3)" -f $ratio, (Format-Sec $spanSec)) $(if ($ok) { 0 } else { 5 })
+            ("{0:F3} x nominal PCM over {1} connected (corrected denominator; {2} down time excluded from {3} wall; {4} session(s); need >= {5:F3})" -f `
+            $ratio, (Format-Sec $audioSec), (Format-Sec $downSec), (Format-Sec $wallSec), $sessions.Count, $MinAudioRatio) `
+            $(if ($ok) { 0 } else { 5 })
     }
 
+    $script:Numbers.avProxyP95Ms = Round-Num $lastState.av_proxy_ms_p95
     Unmeasured "A/V offset (p95, +/-40 ms)" ("audio sink carries no timestamp; proxy (video pacer hold) p95 {0} ms" -f
         (Format-Num $(if ($null -ne $lastState.av_proxy_ms_p95) { $lastState.av_proxy_ms_p95 } else { $null }) "{0:F0}"))
-    Unmeasured "send-queue depth (bytes)" "SenderStats has no queue-depth counter; enforced via latency bound + no budget-cut disconnect"
 
     # --- Report --------------------------------------------------------------
     $verdict = if ($script:Fail -eq 0) { "PASS" } else { "FAIL" }
@@ -860,10 +1156,13 @@ public static class FerrousLinkSoakNative
         Add-Report ("exit code: {0}" -f $script:Fail)
     }
     Add-Report ("artifacts:  {0}" -f $WorkDir)
+    Add-Report ("json:       {0}" -f $resultPath)
 
     $script:Report | Set-Content -LiteralPath $reportPath -Encoding utf8
+    Write-ResultJson $resultPath $verdict $script:Fail
     Write-Host ""
     Write-Host ("Report: {0}" -f $reportPath)
+    Write-Host ("Result: {0}" -f $resultPath)
 
     # Raw per-second series are evidence; keep them on a failure, and on -Keep.
     if ($verdict -eq "PASS" -and -not $Keep) {
@@ -879,6 +1178,7 @@ public static class FerrousLinkSoakNative
     Add-Report ("RESULT=FAIL (internal error: {0})" -f $_.Exception.Message)
     $script:Fail = 7
     $script:Report | Set-Content -LiteralPath $reportPath -Encoding utf8 -ErrorAction SilentlyContinue
+    Write-ResultJson $resultPath "FAIL" 7
 } finally {
     foreach ($process in @($script:Sender, $script:Receiver)) {
         if ($null -ne $process) {

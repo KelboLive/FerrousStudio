@@ -826,9 +826,20 @@ fn sender_link_json(
         "frames_sent": stats.frames_sent.load(Ordering::Relaxed),
         "frames_dropped": stats.frames_dropped.load(Ordering::Relaxed),
         "frames_skipped": stats.frames_skipped.load(Ordering::Relaxed),
+        "frames_static_skipped": stats.frames_static_skipped.load(Ordering::Relaxed),
+        "frames_from_gpu_yuv": stats.frames_from_gpu_yuv.load(Ordering::Relaxed),
         "bytes_sent": stats.bytes_sent.load(Ordering::Relaxed),
         "kbps": stats.kbps.load(Ordering::Relaxed),
         "quality": stats.quality.load(Ordering::Relaxed),
+        // Send-queue depth (docs/wip/perf/AUDIT-LINK.md C2): current and high-water, sampled once a
+        // second by the bandwidth meter. `queue_bytes` is the ordered (non-video) queue sum over
+        // clients, `queue_bytes_max` the deepest single client; `queue_frames` counts pictures in
+        // the drop-newest video deques. Additive keys: older consumers ignore them.
+        "queue_bytes": stats.queue_bytes.load(Ordering::Relaxed),
+        "queue_bytes_max": stats.queue_bytes_max.load(Ordering::Relaxed),
+        "queue_frames": stats.queue_frames.load(Ordering::Relaxed),
+        "queue_frames_max": stats.queue_frames_max.load(Ordering::Relaxed),
+        "queue_cuts": stats.queue_cuts.load(Ordering::Relaxed),
     })
 }
 

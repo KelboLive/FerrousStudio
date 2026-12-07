@@ -52,6 +52,24 @@ pub struct SenderStats {
     pub kbps: AtomicU32,
     /// JPEGs made straight from the GPU's YCbCr (no BGRA read-back, no colour conversion).
     pub frames_from_gpu_yuv: AtomicU64,
+
+    /// Bytes waiting for each client's writer in the ordered queue (audio, the Hardware codec's
+    /// MPEG-TS, PONGs), summed over clients. **Sampled once a second** by the bandwidth meter
+    /// (see `sample_queues`), so it is a gauge, not a per-message counter; the depth that bounds a
+    /// slow receiver is still the client's own `queued` atomic. Lets the soak/UI tell a sender
+    /// backlog from a receiver backlog. Unit: bytes.
+    pub queue_bytes: AtomicU64,
+    /// Highest depth one client's ordered queue reached in a sample, in bytes (the max the audit
+    /// asks for alongside the sum). Unit: bytes.
+    pub queue_bytes_max: AtomicU64,
+    /// Video pictures waiting in the per-client drop-newest deques (at most [`VIDEO_QUEUE`] each),
+    /// summed over clients. Sampled as above. Unit: frames.
+    pub queue_frames: AtomicU32,
+    /// Highest summed video-deque depth seen in a sample. Unit: frames.
+    pub queue_frames_max: AtomicU32,
+    /// Clients cut because their ordered queue passed [`queue_budget`] (each cut is a disconnect
+    /// the receiver sees). Counts alongside [`SenderStats::frames_dropped`].
+    pub queue_cuts: AtomicU64,
 }
 
 impl SenderStats {
@@ -59,7 +77,7 @@ impl SenderStats {
     /// for the `FERROUS_PERF_LOG` timer. Formats (allocates) only when called.
     pub fn stats_line(&self) -> String {
         format!(
-            "clients {} | sent {} dropped {} skipped {} static {} | {} kbps | quality {}",
+            "clients {} | sent {} dropped {} skipped {} static {} | {} kbps | quality {} | queue {} KB (max/client {} KB) / {} video (max {})",
             self.clients.load(Ordering::Relaxed),
             self.frames_sent.load(Ordering::Relaxed),
             self.frames_dropped.load(Ordering::Relaxed),
@@ -67,6 +85,10 @@ impl SenderStats {
             self.frames_static_skipped.load(Ordering::Relaxed),
             self.kbps.load(Ordering::Relaxed),
             self.quality.load(Ordering::Relaxed),
+            self.queue_bytes.load(Ordering::Relaxed) / 1024,
+            self.queue_bytes_max.load(Ordering::Relaxed) / 1024,
+            self.queue_frames.load(Ordering::Relaxed),
+            self.queue_frames_max.load(Ordering::Relaxed),
         )
     }
 }
@@ -129,6 +151,51 @@ const STATIC_REFRESH: Duration = Duration::from_secs(1);
 /// A momentary network hiccup is absorbed without losing a frame; a
 /// receiver further behind sheds its oldest frames instead of piling up lag.
 const VIDEO_QUEUE: usize = 3;
+
+/// JPEG pictures that may wait for an encoder worker: two frames (about 33 ms at 60 fps).
+///
+/// The old `workers * 2` jobs (32 on a 16-worker box) meant that once the workers were permanently
+/// slower than the source the queue sat full and every picture waited behind up to `2 × workers`
+/// others: the delay through the encoder settled at `2 × workers ÷ achieved fps` (~1 s at 30 fps)
+/// while nothing dropped the stale jobs. Two queued frames bound that wait to a couple of encode
+/// periods; the queue drops the oldest picture instead of growing. JPEG frames are independent, so
+/// this is safe for the codec; `link-order` keeps the wire order (see [`push_jpeg_job`]).
+const JPEG_JOB_QUEUE: usize = 2;
+
+/// One picture waiting to be JPEG-encoded.
+struct JpegJob {
+    seq: u64,
+    ts: u64,
+    frame: VideoFrame,
+    quality: u8,
+    /// A client joined (or the encoder restarted): this picture is the refresh that client needs to
+    /// see, so the trimmer never drops it. (Dropping it would leave a new receiver waiting for the
+    /// static refresh's next real picture, up to a second.)
+    must_send: bool,
+}
+
+/// Queues `job` for an encoder worker, dropping the **oldest droppable** picture when more than
+/// [`JPEG_JOB_QUEUE`] are waiting. Returns the dropped job, whose sequence still has to be answered
+/// with an empty entry (`link-order` skips it) so `next` advances.
+///
+/// Why this cannot reorder: each job keeps the sequence it was dispatched with, the orderer emits
+/// strictly by sequence from its `BTreeMap`, and a dropped job is answered rather than removed
+/// silently. Why it cannot freeze a receiver: JPEG pictures are independent, the newest two are
+/// kept, and the join refresh is protected by `must_send`.
+///
+/// One corner is deliberate: when every waiting job older than the new one is a `must_send`
+/// refresh (a burst of clients joining), the new picture is the only droppable job and is the one
+/// dropped. The refresh wins over a picture nobody has asked for yet; the queue may exceed the cap
+/// while all waiting jobs are protected instead of dropping a refresh.
+fn push_jpeg_job(queue: &mut std::collections::VecDeque<JpegJob>, job: JpegJob) -> Option<JpegJob> {
+    queue.push_back(job);
+    if queue.len() <= JPEG_JOB_QUEUE {
+        return None;
+    }
+    // The oldest non-protected job is the stalest picture; keep the newer ones.
+    let at = queue.iter().position(|j| !j.must_send)?;
+    queue.remove(at)
+}
 
 /// How a video message may be treated when a receiver is behind.
 #[derive(Clone, Copy, PartialEq)]
@@ -217,6 +284,7 @@ fn broadcast(clients: &Clients, stats: &SenderStats, budget: u64, body: Vec<u8>)
                 behind / 1024,
                 budget / 1024
             );
+            stats.queue_cuts.fetch_add(1, Ordering::Relaxed);
             let _ = c.stream.shutdown(Shutdown::Both);
             return false;
         }
@@ -256,6 +324,7 @@ fn broadcast_stream(
                 behind / 1024,
                 budget / 1024
             );
+            stats.queue_cuts.fetch_add(1, Ordering::Relaxed);
             let _ = c.stream.shutdown(Shutdown::Both);
             return false;
         }
@@ -322,6 +391,31 @@ fn broadcast_video(clients: &Clients, stats: &SenderStats, body: Vec<u8>, kind: 
     });
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
     want_key
+}
+
+/// Samples each client's live queue depth into [`SenderStats`] (C2).
+///
+/// The authoritative depths already exist per client: `queued` is the bytes in the ordered queue,
+/// decremented by the client's writer as it takes messages, and `video` is the drop-newest deque of
+/// pictures. Reading them once a second costs one lock of a list that holds at most [`MAX_CLIENTS`]
+/// entries; it is not on the send path, allocates nothing per message, and cannot drift when a
+/// client dies with messages still queued (a removed client simply stops being counted).
+fn sample_queues(clients: &Clients, stats: &SenderStats) {
+    let mut bytes = 0u64;
+    let mut frames = 0u32;
+    let mut max_bytes = 0u64;
+    for c in clients.lock().iter() {
+        let queued = c.queued.load(Ordering::Relaxed);
+        bytes += queued;
+        max_bytes = max_bytes.max(queued);
+        frames += c.video.lock().len() as u32;
+    }
+    stats.queue_bytes.store(bytes, Ordering::Relaxed);
+    stats.queue_frames.store(frames, Ordering::Relaxed);
+    stats
+        .queue_bytes_max
+        .fetch_max(max_bytes, Ordering::Relaxed);
+    stats.queue_frames_max.fetch_max(frames, Ordering::Relaxed);
 }
 
 /// Ports senders have just released (see [`LinkSender::start`]).
@@ -542,23 +636,36 @@ impl LinkSender {
                 // obs-teleport's design: several workers each encode a whole
                 // frame, so throughput scales with cores while every frame
                 // is one simple JPEG; an orderer sends them strictly in order.
-                // Like obs-teleport (a goroutine per frame on every core): all cores but one, and room for a
-                // short burst to queue instead of frames being skipped while every worker is busy.
+                // Like obs-teleport (a goroutine per frame on every core): all cores but one.
+                // The wait queue is small and newest-wins ([`JPEG_JOB_QUEUE`]): a burst is absorbed,
+                // an encoder that is slower than the source sheds old pictures instead of parking
+                // them (and `frames_skipped` shows it).
                 let workers = ferrous_core::cpu::software_worker_count(16);
-                let (job_tx, job_rx) =
-                    crossbeam_channel::bounded::<(u64, u64, VideoFrame, u8)>(workers * 2);
+                let jobs: Arc<Mutex<std::collections::VecDeque<JpegJob>>> = Arc::default();
+                // One token per submitted job. Bounded so an overloaded encoder cannot accumulate
+                // them without limit; a worker that finds the queue empty just loops.
+                let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(workers * 2);
                 let (done_tx, done_rx) = crossbeam_channel::unbounded::<(u64, Vec<u8>, Video)>();
                 let (w, h) = (cfg.width, cfg.height);
                 for i in 0..workers {
-                    let (job_rx, done_tx, wstats) =
-                        (job_rx.clone(), done_tx.clone(), stats.clone());
+                    let (jobs, wake_rx, done_tx, wstats) = (
+                        jobs.clone(),
+                        wake_rx.clone(),
+                        done_tx.clone(),
+                        stats.clone(),
+                    );
                     threads.push(thread::Builder::new().name(format!("link-jpeg-{i}")).spawn(move || {
                         ferrous_core::cpu::background_thread_priority();
                         let mut enc = match codec::JpegEncoder::with_chroma(full_chroma) {
                             Ok(e) => e,
                             Err(e) => return log::error!("Ferrous Link: JPEG encoder: {e}"),
                         };
-                        for (seq, ts, f, q) in job_rx {
+                        // Pop the oldest waiting picture (the queue itself drops stale ones).
+                        while wake_rx.recv().is_ok() {
+                            let Some(job) = jobs.lock().pop_front() else {
+                                continue;
+                            };
+                            let (seq, ts, f, q) = (job.seq, job.ts, job.frame, job.quality);
                             // The GPU already made JPEG's YCbCr at this size (as OBS hands obs-teleport
                             // its I420): compress that, no BGRA involved.
                             let r = match f.nv12.as_ref() {
@@ -634,11 +741,32 @@ impl LinkSender {
                                 ));
                             } else {
                                 last = Some(pixels);
-                                // Blocks while every worker is busy; meanwhile new
-                                // frames are skipped at push_frame (and counted).
-                                if job_tx.send((seq, ts, f, q)).is_err() {
-                                    break;
+                                // Never blocks (the old `job_tx.send` parked the dispatcher while
+                                // every worker was busy, which is what let the backlog age): the
+                                // queue is bounded and the oldest picture is dropped instead.
+                                let dropped = {
+                                    let mut queue = jobs.lock();
+                                    push_jpeg_job(
+                                        &mut queue,
+                                        JpegJob {
+                                            seq,
+                                            ts,
+                                            frame: f,
+                                            quality: q,
+                                            must_send: joined,
+                                        },
+                                    )
+                                };
+                                if let Some(dropped) = dropped {
+                                    // Answer the dropped sequence so `link-order` advances and the
+                                    // pictures after it stay in order; an empty body is skipped.
+                                    let _ =
+                                        done_tx.send((dropped.seq, Vec::new(), Video::Independent));
+                                    stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
                                 }
+                                // If this fails the channel is full, i.e. there are already more
+                                // pending tokens than queued jobs, so a worker will take this one.
+                                let _ = wake_tx.try_send(());
                             }
                         }
                     },
@@ -957,7 +1085,7 @@ impl LinkSender {
 
         // Bandwidth meter.
         {
-            let (stats, stop) = (stats.clone(), stop.clone());
+            let (stats, stop, queue_clients) = (stats.clone(), stop.clone(), clients.clone());
             threads.push(thread::spawn(move || {
                 // Mirrors the receiver's opt-in perf line. `frames_static_skipped` is the number
                 // that shows the FFmpeg Hardware path is now skipping a still picture.
@@ -967,6 +1095,8 @@ impl LinkSender {
                 let mut last = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_secs(1));
+                    // C2: the send-queue gauge shares this tick (it is already a 1 Hz sample).
+                    sample_queues(&queue_clients, &stats);
                     let now = stats.bytes_sent.load(Ordering::Relaxed);
                     stats
                         .kbps
@@ -1271,4 +1401,165 @@ fn add_client(
     });
     stats.clients.store(cs.len() as u32, Ordering::Relaxed);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `Client` over a real loopback socket pair, with its writer/reader threads not started: the
+    /// test drives the depths exactly as an enqueue and a slow-then-caught-up writer would.
+    #[allow(clippy::type_complexity)]
+    fn test_client() -> (
+        Client,
+        crossbeam_channel::Receiver<Arc<Vec<u8>>>,
+        crossbeam_channel::Receiver<()>,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let stream = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let _peer = listener.accept().expect("accept").0;
+        let (tx, rx) = crossbeam_channel::unbounded::<Arc<Vec<u8>>>();
+        let (wake, woken) = crossbeam_channel::bounded::<()>(1);
+        (
+            Client {
+                tx,
+                queued: Arc::new(AtomicU64::new(0)),
+                video: Arc::default(),
+                wake,
+                alive: Arc::new(AtomicBool::new(true)),
+                needs_key: false,
+                stream_wait: false,
+                stream,
+            },
+            rx,
+            woken,
+        )
+    }
+
+    /// C2: the gauge rises while a receiver is not taking messages and falls back when its writer
+    /// drains them, keeping the high-water mark. `queue_bytes` is the sum over clients and
+    /// `queue_bytes_max` the deepest single client, which is what the soak reports.
+    #[test]
+    fn queue_depth_gauge_rises_for_a_slow_client_and_drains() {
+        let stats = SenderStats::default();
+        let (slow, _slow_rx, _slow_wake) = test_client();
+        let (fast, _fast_rx, _fast_wake) = test_client();
+        let (slow_queued, slow_video) = (slow.queued.clone(), slow.video.clone());
+        let fast_queued = fast.queued.clone();
+        let clients: Clients = Arc::new(Mutex::new(vec![slow, fast]));
+
+        // The writers are not taking messages: one client's ordered queue holds audio plus a stream
+        // chunk, the other a PONG, and the slow one also has three pictures waiting in its deque
+        // (exactly what `broadcast`/`broadcast_video` leave behind for a stalled receiver).
+        slow_queued.store(192 * 1024, Ordering::Relaxed);
+        fast_queued.store(64 * 1024, Ordering::Relaxed);
+        for _ in 0..VIDEO_QUEUE {
+            slow_video.lock().push_back(Arc::new(vec![0u8; 150 * 1024]));
+        }
+        sample_queues(&clients, &stats);
+
+        assert_eq!(
+            stats.queue_bytes.load(Ordering::Relaxed),
+            256 * 1024,
+            "the sum over clients"
+        );
+        assert_eq!(
+            stats.queue_bytes_max.load(Ordering::Relaxed),
+            192 * 1024,
+            "the deepest single client"
+        );
+        assert_eq!(stats.queue_frames.load(Ordering::Relaxed), 3);
+        assert_eq!(stats.queue_frames_max.load(Ordering::Relaxed), 3);
+        assert!(
+            stats
+                .stats_line()
+                .contains("queue 256 KB (max/client 192 KB)"),
+            "{}",
+            stats.stats_line()
+        );
+
+        // Their writers catch up and drain both queues. The current depth falls to zero; the
+        // high-water marks are kept so a report can still see the peak.
+        slow_queued.store(0, Ordering::Relaxed);
+        fast_queued.store(0, Ordering::Relaxed);
+        slow_video.lock().clear();
+        sample_queues(&clients, &stats);
+        assert_eq!(stats.queue_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.queue_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.queue_bytes_max.load(Ordering::Relaxed), 192 * 1024);
+        assert_eq!(stats.queue_frames_max.load(Ordering::Relaxed), 3);
+    }
+
+    fn jpeg_job(seq: u64, must_send: bool) -> JpegJob {
+        JpegJob {
+            seq,
+            ts: seq * 16_666,
+            frame: VideoFrame::new(2, 2, vec![17u8; 2 * 2 * 4]),
+            quality: 85,
+            must_send,
+        }
+    }
+
+    /// C4: a backed-up JPEG queue keeps the newest couple of pictures and reports the stale ones as
+    /// dropped, instead of growing to `workers * 2` and parking every picture a second late.
+    #[test]
+    fn a_backed_up_jpeg_queue_drops_the_oldest_pictures() {
+        let mut queue = std::collections::VecDeque::new();
+        let mut dropped = Vec::new();
+        // Ten pictures arrive while no worker takes one.
+        for seq in 0..10 {
+            if let Some(job) = push_jpeg_job(&mut queue, jpeg_job(seq, false)) {
+                dropped.push(job.seq);
+            }
+        }
+        assert_eq!(
+            dropped,
+            (0..8).collect::<Vec<_>>(),
+            "the eight oldest are shed"
+        );
+        assert_eq!(
+            queue.iter().map(|j| j.seq).collect::<Vec<_>>(),
+            vec![8, 9],
+            "the newest two wait, in order"
+        );
+        assert!(queue.len() <= JPEG_JOB_QUEUE);
+        // A worker drains what is left in order; every remaining picture is still encoded.
+        assert_eq!(queue.pop_front().map(|j| j.seq), Some(8));
+        assert_eq!(queue.pop_front().map(|j| j.seq), Some(9));
+        assert!(queue.is_empty());
+    }
+
+    /// C4: at nominal load the workers keep up, nothing is dropped, and the order is the source's.
+    #[test]
+    fn a_normal_jpeg_stream_sends_every_picture_in_order() {
+        let mut queue = std::collections::VecDeque::new();
+        for seq in 0..100 {
+            assert!(
+                push_jpeg_job(&mut queue, jpeg_job(seq, false)).is_none(),
+                "nothing may be dropped while a worker takes each picture"
+            );
+            assert_eq!(queue.pop_front().map(|j| j.seq), Some(seq));
+        }
+        assert!(queue.is_empty());
+    }
+
+    /// C4: the refresh a just-joined client needs is never the picture that is dropped.
+    #[test]
+    fn a_join_refresh_is_never_dropped() {
+        let mut queue = std::collections::VecDeque::new();
+        assert!(push_jpeg_job(&mut queue, jpeg_job(0, true)).is_none());
+        assert!(push_jpeg_job(&mut queue, jpeg_job(1, false)).is_none());
+        // Over the cap: the normal picture is dropped, not the protected refresh at the front.
+        let dropped = push_jpeg_job(&mut queue, jpeg_job(2, false)).expect("one drop");
+        assert_eq!(dropped.seq, 1);
+        assert_eq!(queue.iter().map(|j| j.seq).collect::<Vec<_>>(), vec![0, 2]);
+        // If every waiting picture is a refresh, nothing is shed (the queue may exceed the cap until
+        // a worker takes one): the join invariant wins over the length bound.
+        let dropped = push_jpeg_job(&mut queue, jpeg_job(3, true)).expect("the remaining normal");
+        assert_eq!(dropped.seq, 2);
+        assert!(push_jpeg_job(&mut queue, jpeg_job(4, true)).is_none());
+        assert!(push_jpeg_job(&mut queue, jpeg_job(5, true)).is_none());
+        assert_eq!(queue.len(), 4, "join refreshes are never shed");
+        assert!(queue.iter().all(|j| j.must_send));
+    }
 }

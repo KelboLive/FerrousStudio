@@ -19,7 +19,7 @@ use crate::discovery;
 use crate::native;
 use crate::protocol::{self, kind, Cipher, CodecKind, Hello};
 use crate::quality::{LinkQuality, QualityWindow};
-use crate::timing::{Clock, FrameStamp, LatencyWindow, DISPLAY_LATE_US};
+use crate::timing::{Clock, FrameStamp, LatencySummary, LatencyWindow, DISPLAY_LATE_US};
 
 pub type AudioSink = Arc<dyn Fn(&[f32]) + Send + Sync>;
 
@@ -36,8 +36,10 @@ pub type AudioSink = Arc<dyn Fn(&[f32]) + Send + Sync>;
 /// the sender's wall-clock timestamps are never subtracted from them (see `timing.rs` for the
 /// clock-domain rules).
 ///
-/// The counters are `frames_received`, `frames_decoded`, `frames_displayed`, `frames_dropped` and
-/// `frames_late`; [`ReceiverStats::stats_line`] formats them with p50/p95. Timing is on by default;
+/// The counters are `frames_received`, `frames_decoded`, `frames_displayed`, `frames_dropped`,
+/// `frames_late` and `frames_idle_skipped` (pictures not decoded because nothing was drawing the
+/// source, C5); [`ReceiverStats::stats_line`] formats them with p50/p95. [`AudioSink`] chunks the
+/// playout line had to drop are counted in `audio_chunks_dropped` (C9). Timing is on by default;
 /// `FERROUS_LINK_STATS=0` disables it for zero-cost operation, and `FERROUS_PERF_LOG=1` logs the
 /// summary every five seconds through the usual perf-log mechanism.
 ///
@@ -63,8 +65,11 @@ pub struct ReceiverStats {
     pub kbps: AtomicU32,
     pub fps: AtomicU32,
     /// One-way latency estimate in ms (sender capture timestamp to decoded/displayed, using the
-    /// PING/PONG clock offset). The B11 receive-path timings below use a local monotonic clock
-    /// instead and never mix clock domains.
+    /// PING/PONG clock offset). This is the pacer's *scheduled* number, refreshed when a picture is
+    /// queued and sampled by callers at their own rate (the soak reads it at 1 Hz), so it under-reads
+    /// the real hand-off by up to one consumer tick. [`ReceiverStats::handoff_latency`] samples the
+    /// same estimate per picture, at the moment the consumer actually takes it. The B11
+    /// receive-path timings below use a local monotonic clock instead and never mix clock domains.
     pub latency_ms: AtomicU32,
     pub rtt_ms: AtomicU32,
     /// Video frames accepted for presentation (kept for the UI and older consumers). This includes
@@ -87,6 +92,14 @@ pub struct ReceiverStats {
     /// Pictures that missed their due time (pacer moved them forward, or the consumer handed them
     /// out more than 5 ms after they were due).
     pub frames_late: AtomicU64,
+    /// Pictures the receiver did not decode because nothing asked for a picture for a second (C5):
+    /// the source is configured but not being drawn. They are also counted in `frames_dropped`;
+    /// this counter attributes the subset that skipped the decoder entirely.
+    pub frames_idle_skipped: AtomicU64,
+    /// Audio chunks the playout line discarded to keep A/V latency bounded (the 0.4 s / 64 000
+    /// sample queue caps, or a due time too far in the future). Cumulative across sessions; the
+    /// counter C9 was missing, so an audio gap can be explained instead of guessed at.
+    pub audio_chunks_dropped: AtomicU64,
 
     /// Most recent receive-stage stamp (receiver monotonic clock, µs).
     pub last_received_us: AtomicU64,
@@ -105,6 +118,11 @@ pub struct ReceiverStats {
     recv_to_decode: LatencyWindow,
     recv_to_display: LatencyWindow,
     decode_to_display: LatencyWindow,
+    /// End-to-end picture latency at the actual hand-off: the pacer's scheduled latency plus how
+    /// much later the consumer took the picture. Per picture, not the 1 Hz `latency_ms` snapshot.
+    handoff: LatencyWindow,
+    /// How much later than its pacer due time each picture was handed to the consumer.
+    handoff_age: LatencyWindow,
     quality: QualityWindow,
 }
 
@@ -126,6 +144,8 @@ impl Default for ReceiverStats {
             frames_displayed: AtomicU64::new(0),
             frames_dropped: AtomicU64::new(0),
             frames_late: AtomicU64::new(0),
+            frames_idle_skipped: AtomicU64::new(0),
+            audio_chunks_dropped: AtomicU64::new(0),
             last_received_us: AtomicU64::new(0),
             last_decoded_us: AtomicU64::new(0),
             last_displayed_us: AtomicU64::new(0),
@@ -137,6 +157,8 @@ impl Default for ReceiverStats {
             recv_to_decode: LatencyWindow::default(),
             recv_to_display: LatencyWindow::default(),
             decode_to_display: LatencyWindow::default(),
+            handoff: LatencyWindow::default(),
+            handoff_age: LatencyWindow::default(),
             quality: QualityWindow::default(),
         }
     }
@@ -217,6 +239,17 @@ impl ReceiverStats {
         self.frames_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// One picture was not decoded because nothing was drawing the source (C5). It is dropped like
+    /// any other unshown picture, and attributed separately so an idle source is not read as errors.
+    #[inline]
+    pub(crate) fn record_idle_skip(&self) {
+        if !self.timing_enabled() {
+            return;
+        }
+        self.frames_dropped.fetch_add(1, Ordering::Relaxed);
+        self.frames_idle_skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A new picture was handed to the consumer at `displayed_us`. Called from `Timeline`, never
     /// from the socket/decode hot loop. Allocation-free.
     #[inline]
@@ -243,7 +276,14 @@ impl ReceiverStats {
             self.decode_to_display
                 .record(displayed_us.saturating_sub(stamp.decoded_us));
         }
-        let late = stamp.late || displayed_us.saturating_sub(stamp.due_us) > DISPLAY_LATE_US;
+        // The pacer's scheduled latency is measured to the *due* time; the consumer takes the
+        // picture on its next tick, so this is how late it actually was handed over. Both series
+        // are per picture, which is what the soak enforces on.
+        let age_us = displayed_us.saturating_sub(stamp.due_us);
+        self.handoff_age.record(age_us);
+        self.handoff
+            .record(stamp.sched_lat_us.saturating_add(age_us));
+        let late = stamp.late || age_us > DISPLAY_LATE_US;
         if late {
             self.frames_late.fetch_add(1, Ordering::Relaxed);
         }
@@ -266,22 +306,48 @@ impl ReceiverStats {
         self.decode_to_display.percentiles()
     }
 
+    /// End-to-end picture latency at the moment the consumer actually took the picture.
+    ///
+    /// `latency_ms` is a caller-sampled snapshot of the pacer's *scheduled* time, so it under-reads
+    /// the real hand-off by however long the consumer took to poll (0…1 tick, ~8 ms mean at 60 Hz).
+    /// This window samples every displayed picture instead: the pacer's scheduled latency plus that
+    /// lateness. `p50_us`/`p95_us`/`max_us` cover the newest 512 pictures (so a startup transient
+    /// rolls out); `samples` is the lifetime count. On the FFmpeg stream path (no per-frame sender
+    /// timestamp) the scheduled part is 0, so it is the poll lateness only; use `recv_to_display`
+    /// there.
+    pub fn handoff_latency(&self) -> Option<LatencySummary> {
+        self.handoff.summary()
+    }
+
+    /// How much later than its pacer due time each picture was handed to the consumer (µs,
+    /// per picture). This is the part `recv_to_display` adds on top of the pacer's schedule.
+    pub fn handoff_age(&self) -> Option<LatencySummary> {
+        self.handoff_age.summary()
+    }
+
     /// One line with the receive-path counters, p50/p95 timings and the quality window. Formats
     /// (allocates) only when called, e.g. from the perf-log timer or the UI.
     pub fn stats_line(&self) -> String {
         let (d50, d95) = self.recv_to_decode_percentiles().unwrap_or((0, 0));
         let (p50, p95) = self.recv_to_display_percentiles().unwrap_or((0, 0));
+        let handoff = self.handoff_latency().unwrap_or_default();
         format!(
-            "frames recv {} dec {} disp {} drop {} late {} | recv->decode p50 {:.2} ms / p95 {:.2} ms | recv->display p50 {:.2} ms / p95 {:.2} ms | {}",
+            "frames recv {} dec {} disp {} drop {} late {} idle {} | recv->decode p50 {:.2} ms / p95 {:.2} ms | recv->display p50 {:.2} ms / p95 {:.2} ms | handoff p50 {:.2} ms / p95 {:.2} ms / max {:.2} ms ({} samples) | audio dropped {} | {}",
             self.frames_received.load(Ordering::Relaxed),
             self.frames_decoded.load(Ordering::Relaxed),
             self.frames_displayed.load(Ordering::Relaxed),
             self.frames_dropped.load(Ordering::Relaxed),
             self.frames_late.load(Ordering::Relaxed),
+            self.frames_idle_skipped.load(Ordering::Relaxed),
             d50 as f64 / 1000.0,
             d95 as f64 / 1000.0,
             p50 as f64 / 1000.0,
             p95 as f64 / 1000.0,
+            handoff.p50_us as f64 / 1000.0,
+            handoff.p95_us as f64 / 1000.0,
+            handoff.max_us as f64 / 1000.0,
+            handoff.samples,
+            self.audio_chunks_dropped.load(Ordering::Relaxed),
             self.quality.snapshot().summary(),
         )
     }
@@ -331,6 +397,10 @@ pub(crate) struct Timeline {
     /// in and drops pictures once it belongs to an older one: a decoder thread that outlives its
     /// session (see `StreamSink`) must not repaint the next session's timeline with stale frames.
     session: u64,
+    /// When a consumer last asked for a picture (`take_due`), on the local clock; `None` until the
+    /// first ask. The source being drawn is the only thing that keeps decoding worth doing, so this
+    /// is the idle state: see [`Timeline::trim_idle`] and [`IDLE_AFTER_US`].
+    last_take_us: Option<u64>,
 }
 
 /// More waiting than this means nobody is taking frames (the source isn't
@@ -338,6 +408,11 @@ pub(crate) struct Timeline {
 /// (9 to 22 frames at 60 to 144 fps), so 32 never costs a live picture, and a 1080p picture is 3 MB (NV12)
 /// to 8 MB (BGRA): the old 240 held up to 2 GB when a Link source was running but not drawn.
 const TIMELINE_MAX: usize = 32;
+
+/// A consumer that has not asked for a picture for this long has stopped drawing the source. At that
+/// point the ring is trimmed to one picture and the JPEG receive path skips the decode entirely (C5):
+/// an un-drawn 1080p Link source used to hold ~265 MB and decode 60 pictures a second for nobody.
+const IDLE_AFTER_US: u64 = 1_000_000;
 
 impl Timeline {
     #[cfg(test)]
@@ -355,6 +430,7 @@ impl Timeline {
             next_seq: 0,
             handed_seq: None,
             session: 0,
+            last_take_us: None,
         }
     }
 
@@ -363,12 +439,58 @@ impl Timeline {
         self.clock.now_us()
     }
 
+    /// Nobody has asked for a picture for [`IDLE_AFTER_US`]: the source is not being drawn.
+    fn idle(&self, now: u64) -> bool {
+        self.last_take_us
+            .is_none_or(|t| now.saturating_sub(t) > IDLE_AFTER_US)
+    }
+
+    /// Releases all but the picture a resume poll would show, when nobody is drawing the source.
+    /// Returns true while idle, so the receive loop can also skip decoding.
+    ///
+    /// The newest waiting picture is kept as `current` (one full frame), every older one is counted
+    /// in `frames_dropped`, and the retained picture it replaces is counted only if it was never
+    /// handed to the consumer (the last displayed picture is not a drop). A consumer that comes back
+    /// gets that picture on its next tick and the normal cadence from the next decoded frame, so
+    /// nothing goes permanently black.
+    pub(crate) fn trim_idle(&mut self) -> bool {
+        if !self.idle(self.now_us()) {
+            return false;
+        }
+        let mut newest: Option<(VideoFrame, FrameStamp)> = None;
+        while let Some((_, frame, stamp)) = self.queue.pop_front() {
+            let Some(f) = frame else { continue };
+            if newest.replace((f, stamp)).is_some() {
+                if let Some(stats) = &self.stats {
+                    stats.record_dropped();
+                }
+            }
+        }
+        if let Some(newest) = newest {
+            if let Some((_, old)) = self.current.take() {
+                if self.handed_seq != Some(old.seq) {
+                    if let Some(stats) = &self.stats {
+                        stats.record_dropped();
+                    }
+                }
+            }
+            self.current = Some(newest);
+        }
+        true
+    }
+
     /// `frame: None` repeats the picture already showing.
     fn push(&mut self, due: u64, frame: Option<VideoFrame>, mut stamp: FrameStamp) {
         stamp.due_us = due;
         stamp.seq = self.next_seq;
         self.next_seq += 1;
         self.queue.push_back((due, frame, stamp));
+        if self.idle(self.now_us()) {
+            // Nobody is drawing the source (C5): keep only the picture the next poll shows and
+            // count the rest as dropped. The ring never grows past that while idle.
+            self.trim_idle();
+            return;
+        }
         // Too much waiting means nobody is taking frames: keep the newest old picture as the
         // fallback "current" (as before) and count the ones it superseded as dropped.
         let mut fallback: Option<(VideoFrame, FrameStamp)> = None;
@@ -403,6 +525,13 @@ impl Timeline {
 
     fn take_due(&mut self, nv12_only: bool) -> Option<VideoFrame> {
         let now = self.now_us();
+        // A poll arriving after the idle window is a resume: the retained picture is shown now, so
+        // its old due time must not be counted as hand-off age (it would report the whole idle gap
+        // as latency and trip the soak's max hand-off gate).
+        let resumed = self.idle(now);
+        // The consumer is drawing this source (even when it gets nothing yet): this is what keeps
+        // the ring and the decoders running (see `trim_idle`).
+        self.last_take_us = Some(now);
         let mut fresh = 0u32;
         while self.queue.front().is_some_and(|(due, _, _)| *due <= now) {
             let (_, frame, stamp) = self.queue.pop_front().expect("front exists");
@@ -417,7 +546,10 @@ impl Timeline {
                 fresh += 1;
             }
         }
-        let (frame, stamp) = self.current.as_ref()?;
+        let (frame, stamp) = self.current.as_mut()?;
+        if resumed {
+            stamp.due_us = now;
+        }
         if !nv12_only || frame.src_nv12.is_some() || frame.gpu.is_some() {
             if self.handed_seq != Some(stamp.seq) {
                 self.handed_seq = Some(stamp.seq);
@@ -736,6 +868,11 @@ fn audio_pcm(p: &[u8]) -> &[u8] {
     p.get(8..).unwrap_or(&[])
 }
 
+/// No PING/PONG round trip has completed yet in this session: the sender's wall clock and the
+/// receiver's monotonic clock have no known offset, so a sender timestamp cannot be turned into a
+/// local instant yet.
+const NO_OFFSET: i64 = i64::MIN;
+
 /// The sender-clock → local-clock mapping the video pacer is currently using, published so the audio
 /// delay line can put audio on the same clock.
 ///
@@ -812,7 +949,8 @@ struct AudioLine {
     /// One frame: the hold used before the pacer has published a mapping (the hardware stream's
     /// pacer never runs) and for a chunk that arrived without a timestamp.
     period_us: u64,
-    dropped: AtomicU64,
+    /// Shared with [`ReceiverStats`]: every discarded chunk is visible in the UI and the soak (C9).
+    stats: Arc<ReceiverStats>,
 }
 
 impl AudioDelay {
@@ -822,6 +960,7 @@ impl AudioDelay {
         fps: u32,
         pace: Arc<PaceClock>,
         stop: Arc<AtomicBool>,
+        stats: Arc<ReceiverStats>,
     ) -> Self {
         let line = Arc::new(AudioLine {
             queue: Mutex::new(AudioQueue {
@@ -833,7 +972,7 @@ impl AudioDelay {
             clock,
             pace,
             period_us: 1_000_000 / u64::from(fps.max(1)),
-            dropped: AtomicU64::new(0),
+            stats,
         });
         let (line2, stop2) = (line.clone(), stop.clone());
         let thread = match thread::Builder::new()
@@ -895,7 +1034,10 @@ impl AudioDelay {
         // step the pacer has not re-anchored yet: drop it rather than park the queue behind it (and
         // rather than play it at an unrelated moment).
         if due_us > now.saturating_add(AUDIO_QUEUE_MAX_SPAN_US) {
-            self.line.dropped.fetch_add(1, Ordering::Relaxed);
+            self.line
+                .stats
+                .audio_chunks_dropped
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
         let mut q = self.line.queue.lock();
@@ -911,7 +1053,10 @@ impl AudioDelay {
             }
             let old = q.chunks.pop_front().expect("len > 1");
             q.samples -= old.samples.len();
-            self.line.dropped.fetch_add(1, Ordering::Relaxed);
+            self.line
+                .stats
+                .audio_chunks_dropped
+                .fetch_add(1, Ordering::Relaxed);
         }
         drop(q);
         self.line.ready.notify_one();
@@ -925,10 +1070,12 @@ impl Drop for AudioDelay {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        let dropped = self.line.dropped.load(Ordering::Relaxed);
+        // The counter lives in `ReceiverStats` (C9), so it is visible in the UI/soak; this line just
+        // explains a session-end total that includes any earlier session.
+        let dropped = self.line.stats.audio_chunks_dropped.load(Ordering::Relaxed);
         if dropped > 0 {
             log::debug!(
-                "Ferrous Link: dropped {dropped} audio chunks to keep A/V latency bounded ({} ms of queue)",
+                "Ferrous Link: dropped {dropped} audio chunk(s) so far to keep A/V latency bounded ({} ms of queue)",
                 AUDIO_QUEUE_MAX_SPAN_US / 1000
             );
         }
@@ -1034,6 +1181,9 @@ impl PlayOut {
                 received_us,
                 decoded_us: ready,
                 due_us: due,
+                // The transport stream carries no per-frame sender stamp (the pacer's `due` is
+                // local), so only the hand-off age can be measured on this path.
+                sched_lat_us: 0,
                 late: false,
                 seq: 0,
             },
@@ -1546,8 +1696,10 @@ fn session(
     // it so a chunk is played against the picture, not on arrival (A/V sync).
     let pace = Arc::new(PaceClock::default());
 
-    // Pinger: one round trip per second for RTT and clock offset (µs).
-    let offset = Arc::new(Mutex::new(0i64));
+    // Pinger: one round trip per second for RTT and clock offset (µs). [`NO_OFFSET`] until the first
+    // PONG: the two PCs' wall clocks are unrelated, so a picture processed before it has no usable
+    // sender→local mapping (the scheduled-latency estimate would be off by the clock difference).
+    let offset = Arc::new(Mutex::new(NO_OFFSET));
     let alive = Arc::new(AtomicBool::new(true));
     let _alive_guard = StopOnDrop(alive.clone());
     {
@@ -1594,6 +1746,7 @@ fn session(
             hello.fps,
             pace.clone(),
             Arc::new(AtomicBool::new(false)),
+            stats.clone(),
         )
     });
     let mut decoders = Vec::new();
@@ -1679,22 +1832,33 @@ fn session(
                         if d.repeat && t.current.is_none() && t.queue.is_empty() {
                             continue;
                         }
+                        // Capture to on-screen: network + decode + jitter delay. The consumer takes
+                        // the picture on its next tick, so this is the *scheduled* latency; the real
+                        // hand-off is stamped by `record_displayed` (see `handoff_latency`).
+                        let shown_wall = protocol::now_us() as i64 + (due as i64 - ready as i64);
+                        let off = *offset.lock();
+                        // Before the first PONG there is no sender→local clock mapping: keep the old
+                        // `latency_ms` behaviour (offset 0) but do not put a clock-difference-sized
+                        // sample into the hand-off window, which would poison its max.
+                        let known_clock = off != NO_OFFSET;
+                        let lat = shown_wall + (if known_clock { off } else { 0 }) - d.ts as i64;
+                        let lat_us = lat.max(0) as u64;
+                        let sched_lat_us = if d.ts == 0 || !known_clock { 0 } else { lat_us };
+                        stats.latency_ms.store(
+                            (lat_us / 1000).min(u64::from(u32::MAX)) as u32,
+                            Ordering::Relaxed,
+                        );
                         let stamp = FrameStamp {
                             received_us: d.arrived,
                             decoded_us: d.decoded_us,
                             due_us: due,
+                            sched_lat_us,
                             late,
                             seq: 0,
                         };
                         t.push(due, d.frame, stamp);
                         drop(t);
                         stats.frames.fetch_add(1, Ordering::Relaxed);
-                        // Capture to on-screen: network + decode + jitter delay.
-                        let shown_wall = protocol::now_us() as i64 + (due as i64 - ready as i64);
-                        let lat = shown_wall + *offset.lock() - d.ts as i64;
-                        stats
-                            .latency_ms
-                            .store((lat.max(0) / 1000) as u32, Ordering::Relaxed);
                     }
                 }
             })?
@@ -1772,6 +1936,15 @@ fn session(
                     }
                     stats.record_arrival(ts, arrived);
                 }
+                // C5: nothing has asked for a picture for a second (an un-drawn Link source).
+                // Release the ring and skip the decode. A JPEG is independent, so the next frame
+                // resumes normally. Lossless deltas and the hardware stream must keep decoding (a
+                // missed delta breaks the chain and the receiver cannot request a keyframe from
+                // here); for those only the ring is capped, by `trim_idle`/`push`.
+                if hello.codec == CodecKind::Jpeg && timeline.lock().trim_idle() {
+                    stats.record_idle_skip();
+                    continue;
+                }
                 let job = (seq, arrived, p.to_vec());
                 if hello.codec == CodecKind::Lossless {
                     // Deltas can't be skipped.
@@ -1802,6 +1975,9 @@ fn session(
                     stats.reset_quality();
                 }
                 stats.record_arrival(ts, arrived);
+                // C5: a static scene sends only repeats, so release the ring here too when nobody
+                // is drawing the source (the animated path does it on each `VIDEO`).
+                let _ = timeline.lock().trim_idle();
                 if done_tx
                     .send(Decoded {
                         seq,
@@ -2007,6 +2183,7 @@ mod receive_timing_tests {
             received_us: 0,
             decoded_us: 0,
             due_us: 0,
+            sched_lat_us: 0,
             late: false,
             seq: 0,
         };
@@ -2036,6 +2213,7 @@ mod receive_timing_tests {
                 received_us: i * 10_000,
                 decoded_us: i * 10_000 + 400,
                 due_us: i * 10_000 + 30_000,
+                sched_lat_us: 0,
                 late: false,
                 seq: i,
             };
@@ -2051,10 +2229,146 @@ mod receive_timing_tests {
         assert!(line.contains("recv->display p50 20.00 ms"), "{line}");
     }
 
+    /// C3: the enforced latency used to be the pacer's *scheduled* number, sampled once a second.
+    /// The hand-off window measures every picture: scheduled latency + how late the consumer was.
+    #[test]
+    fn handoff_latency_is_scheduled_plus_the_consumers_lateness() {
+        let stats = ReceiverStats::default();
+        // Scheduled 25 ms; the consumer took the picture 8 ms after its due time (one tick at 60 Hz).
+        let stamp = FrameStamp {
+            received_us: 10_000,
+            decoded_us: 12_000,
+            due_us: 40_000,
+            sched_lat_us: 25_000,
+            late: false,
+            seq: 1,
+        };
+        stats.record_displayed(&stamp, 48_000);
+        let handoff = stats.handoff_latency().expect("one hand-off sample");
+        assert_eq!(
+            (
+                handoff.p50_us,
+                handoff.p95_us,
+                handoff.max_us,
+                handoff.samples
+            ),
+            (33_000, 33_000, 33_000, 1),
+            "25 ms scheduled + 8 ms late"
+        );
+        let age = stats.handoff_age().expect("one age sample");
+        assert_eq!((age.p50_us, age.max_us), (8_000, 8_000));
+        assert!(
+            stats.stats_line().contains("handoff p50 33.00 ms"),
+            "{}",
+            stats.stats_line()
+        );
+
+        // A message with no sender timestamp (the stream path) leaves the scheduled part at 0: the
+        // window must report the age, not a wall-clock difference.
+        let stream = FrameStamp {
+            received_us: 50_000,
+            decoded_us: 51_000,
+            due_us: 60_000,
+            sched_lat_us: 0,
+            late: false,
+            seq: 2,
+        };
+        stats.record_displayed(&stream, 63_000);
+        let handoff = stats.handoff_latency().unwrap();
+        assert_eq!(handoff.max_us, 33_000, "the worse of the two samples");
+        assert_eq!(handoff.samples, 2);
+        assert_eq!(stats.handoff_age().unwrap().max_us, 8_000);
+    }
+
+    /// C5: a source nobody draws holds one picture instead of 32, and the first poll after the
+    /// source is drawn again gets that picture (no permanent gap).
+    #[test]
+    fn an_un_drawn_source_releases_the_ring_and_resumes_on_the_next_poll() {
+        let stats = Arc::new(ReceiverStats::default());
+        let mut timeline = Timeline::with_stats(Some(stats.clone()));
+        let base = timeline.now_us();
+        let push = |timeline: &mut Timeline, due: u64| {
+            timeline.push(
+                due,
+                Some(frame()),
+                FrameStamp {
+                    received_us: base,
+                    decoded_us: base,
+                    due_us: due,
+                    sched_lat_us: 0,
+                    late: false,
+                    seq: 0,
+                },
+            )
+        };
+        // No `take_due` yet: nobody draws the source. Forty pictures arrive.
+        for i in 0..40u64 {
+            push(&mut timeline, base + i * 16_666);
+        }
+        let retained = timeline.queue.len() + if timeline.current.is_some() { 1 } else { 0 };
+        assert!(
+            retained <= 2,
+            "an un-drawn source retained {retained} pictures"
+        );
+        assert!(
+            stats.frames_dropped.load(Ordering::Relaxed) == 39,
+            "39 of the 40 un-drawn pictures are counted as dropped: {}",
+            stats.frames_dropped.load(Ordering::Relaxed)
+        );
+
+        // The first poll resumes the source and shows the kept picture immediately.
+        assert!(
+            timeline.take_due(false).is_some(),
+            "a resumed source has a picture for its first poll"
+        );
+        assert!(!timeline.idle(timeline.now_us()));
+
+        // While drawn, pictures queue normally again (no drops at five waiting frames).
+        let dropped_before = stats.frames_dropped.load(Ordering::Relaxed);
+        let queued_before = timeline.queue.len();
+        for i in 0..5u64 {
+            push(&mut timeline, base + 1_000_000 + i * 16_666);
+        }
+        assert_eq!(
+            timeline.queue.len(),
+            queued_before + 5,
+            "a drawn source queues pictures instead of shedding them"
+        );
+        assert_eq!(
+            stats.frames_dropped.load(Ordering::Relaxed),
+            dropped_before,
+            "nothing is dropped while the source is drawn and the ring is under its cap"
+        );
+        assert!(!timeline.trim_idle(), "a drawn source is not trimmed");
+
+        // The consumer stops again: the ring is released, one picture is kept, and a poll after
+        // that still gets a picture (the source never goes permanently black).
+        timeline.last_take_us = None;
+        assert!(timeline.trim_idle(), "the stale source is trimmed");
+        assert!(timeline.queue.is_empty(), "the waiting ring is released");
+        assert!(
+            timeline.current.is_some(),
+            "one picture is kept for the resume poll"
+        );
+        // What the receive loop does for a JPEG while idle (C5): no decode, and the skip is counted
+        // once in `frames_dropped` and attributed in `frames_idle_skipped`.
+        let dropped_before_skip = stats.frames_dropped.load(Ordering::Relaxed);
+        stats.record_idle_skip();
+        assert_eq!(stats.frames_idle_skipped.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            stats.frames_dropped.load(Ordering::Relaxed),
+            dropped_before_skip + 1
+        );
+        assert!(timeline.take_due(false).is_some());
+    }
+
     #[test]
     fn timeline_counts_new_pictures_dropped_and_late() {
         let stats = Arc::new(ReceiverStats::default());
         let mut timeline = Timeline::with_stats(Some(stats.clone()));
+        // A consumer exists (the source is drawn): without this first poll the timeline is idle
+        // from the start and would cap the ring at one picture (C5).
+        assert!(timeline.take_due(false).is_none());
         let base = timeline.now_us();
         std::thread::sleep(Duration::from_millis(2));
         // Three pictures are due in one tick: the consumer only ever gets the newest.
@@ -2066,6 +2380,7 @@ mod receive_timing_tests {
                     received_us: base.saturating_sub(1_000 + i),
                     decoded_us: base.saturating_sub(500),
                     due_us: base,
+                    sched_lat_us: 0,
                     late: i == 2,
                     seq: 0,
                 },
@@ -2101,6 +2416,7 @@ mod receive_timing_tests {
                 received_us: 1,
                 decoded_us: 2,
                 due_us: 0,
+                sched_lat_us: 0,
                 late: true,
                 seq: 0,
             },
@@ -2137,6 +2453,7 @@ mod receive_timing_tests {
                 received_us: base + i * 10_000,
                 decoded_us: base + i * 10_000 + 400,
                 due_us: base + i * 10_000 + 9_000,
+                sched_lat_us: 0,
                 late: i < 2,
                 seq: i,
             };
@@ -2175,6 +2492,7 @@ mod receive_timing_tests {
                 received_us: 1,
                 decoded_us: 2,
                 due_us: 0,
+                sched_lat_us: 0,
                 late: false,
                 seq: 0,
             },
@@ -2309,7 +2627,14 @@ mod audio_delay_tests {
         // the 400 ms bound, so the chunk is schedulable).
         pace.base_us.store(0, Ordering::Relaxed);
         pace.delay_us.store(300_000, Ordering::Relaxed);
-        let delay = AudioDelay::start(sink, clock, 60, pace, Arc::new(AtomicBool::new(false)));
+        let delay = AudioDelay::start(
+            sink,
+            clock,
+            60,
+            pace,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(ReceiverStats::default()),
+        );
         let now = clock.now_us();
         delay.push(&audio_payload(now, 960, 0.5), now);
         std::thread::sleep(Duration::from_millis(100));
@@ -2337,7 +2662,15 @@ mod audio_delay_tests {
         let pace = Arc::new(PaceClock::default());
         pace.base_us.store(0, Ordering::Relaxed);
         pace.delay_us.store(0, Ordering::Relaxed);
-        let delay = AudioDelay::start(sink, clock, 60, pace, Arc::new(AtomicBool::new(false)));
+        let stats = Arc::new(ReceiverStats::default());
+        let delay = AudioDelay::start(
+            sink,
+            clock,
+            60,
+            pace,
+            Arc::new(AtomicBool::new(false)),
+            stats.clone(),
+        );
         let now = clock.now_us();
         // Let the release thread take, and park on, the first chunk.
         delay.push(&audio_payload(now, 960, 0.25), now);
@@ -2354,8 +2687,8 @@ mod audio_delay_tests {
         );
         drop(queued);
         assert!(
-            delay.line.dropped.load(Ordering::Relaxed) > 0,
-            "the cap must drop the oldest whole chunks"
+            stats.audio_chunks_dropped.load(Ordering::Relaxed) > 0,
+            "the cap must drop the oldest whole chunks, visible in ReceiverStats (C9)"
         );
         // Let the release thread finish, so dropping the delay joins promptly.
         open.store(true, Ordering::Relaxed);
@@ -2370,12 +2703,20 @@ mod audio_delay_tests {
         let pace = Arc::new(PaceClock::default());
         pace.base_us.store(0, Ordering::Relaxed);
         pace.delay_us.store(0, Ordering::Relaxed);
-        let delay = AudioDelay::start(sink, clock, 60, pace, Arc::new(AtomicBool::new(false)));
+        let stats = Arc::new(ReceiverStats::default());
+        let delay = AudioDelay::start(
+            sink,
+            clock,
+            60,
+            pace,
+            Arc::new(AtomicBool::new(false)),
+            stats.clone(),
+        );
         let now = clock.now_us();
         // A minute in the future cannot be played inside the latency bound: drop, do not park the
         // queue behind it (a corrupt timestamp must not silence the link for the session).
         delay.push(&audio_payload(now + 60_000_000, 960, 0.5), now);
-        assert_eq!(delay.line.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.audio_chunks_dropped.load(Ordering::Relaxed), 1);
         assert!(delay.line.queue.lock().chunks.is_empty());
         assert!(heard.lock().is_empty());
     }

@@ -96,10 +96,31 @@ pub(crate) struct FrameStamp {
     pub(crate) decoded_us: u64,
     /// When the pacer wanted this picture shown (µs since the receiver clock's epoch).
     pub(crate) due_us: u64,
+    /// The pacer's end-to-end *scheduled* latency for this picture (µs): sender dispatch stamp →
+    /// its due time, measured with the PING/PONG clock offset. The consumer takes the picture on a
+    /// later tick, so adding `displayed_us - due_us` in
+    /// [`crate::ReceiverStats::record_displayed`] turns this into the real hand-off latency.
+    /// 0 when the message carried no sender timestamp (the FFmpeg stream path, a corrupt repeat),
+    /// where only the pacer age can be measured.
+    pub(crate) sched_lat_us: u64,
     /// The pacer had to move the frame's due time forward because it arrived decoded after it.
     pub(crate) late: bool,
     /// Assigned by `Timeline`.
     pub(crate) seq: u64,
+}
+
+/// p50/p95 of the rolling window, plus its maximum and the lifetime sample count (microseconds).
+///
+/// `p50_us`/`p95_us`/`max_us` all describe the most recent 512 samples, i.e. the steady state, so a
+/// one-off startup transient rolls out instead of poisoning the series forever. `samples` is how
+/// many samples were recorded, so a report can say what its percentiles cover instead of implying a
+/// 1 Hz series is a per-frame distribution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LatencySummary {
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub max_us: u64,
+    pub samples: u64,
 }
 
 /// Fixed-size rolling window of microsecond samples with p50/p95.
@@ -157,6 +178,25 @@ impl LatencyWindow {
         Some((at(0.50), at(0.95)))
     }
 
+    /// p50/p95/max of the rolling window plus the lifetime sample count, or `None` before the first
+    /// sample. Same cost as [`LatencyWindow::percentiles`] (one stack copy; the max reuses the ring
+    /// without a second sort): call it from a timer/UI path, never per frame.
+    pub(crate) fn summary(&self) -> Option<LatencySummary> {
+        let (p50_us, p95_us) = self.percentiles()?;
+        let count = self.count.load(Ordering::Relaxed);
+        let n = count.min(WINDOW as u64) as usize;
+        let max_us = (0..n)
+            .map(|i| self.samples[i].load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0);
+        Some(LatencySummary {
+            p50_us,
+            p95_us,
+            max_us,
+            samples: count,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn avg_us(&self) -> Option<u64> {
         let count = self.count.load(Ordering::Relaxed);
@@ -205,6 +245,31 @@ mod tests {
         assert!(p50 > 500, "p50 {p50} should come from the later half");
         assert!(p95 > 900, "p95 {p95}");
         assert_eq!(w.max_us(), WINDOW as u64 * 2 + 6);
+    }
+
+    #[test]
+    fn summary_reports_the_window_max_and_the_lifetime_sample_count() {
+        let w = LatencyWindow::default();
+        assert_eq!(w.summary(), None);
+        w.record(9_000);
+        for _ in 0..10 {
+            w.record(1_000);
+        }
+        let s = w.summary().unwrap();
+        assert_eq!(s.p50_us, 1_000);
+        // Nearest-rank p95 with 11 samples is the 11th value: the spike is still inside the
+        // window, so p95 is the spike rather than the common value.
+        assert_eq!(s.p95_us, 9_000, "p95 is the spike at 11 samples");
+        assert_eq!(s.max_us, 9_000, "the spike is still inside the window");
+        assert_eq!(s.samples, 11);
+        // Far more than one window: the spike rolls out of the percentiles *and* the max, while the
+        // sample count keeps counting.
+        for _ in 0..(WINDOW as u64 * 2) {
+            w.record(2_000);
+        }
+        let s = w.summary().unwrap();
+        assert_eq!((s.p50_us, s.p95_us, s.max_us), (2_000, 2_000, 2_000));
+        assert_eq!(s.samples, 11 + WINDOW as u64 * 2);
     }
 
     #[test]

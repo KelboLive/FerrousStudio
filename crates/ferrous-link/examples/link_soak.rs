@@ -35,10 +35,22 @@
 //!   handed PCM with no timestamp and no presentation instant (`receiver::AudioSink`), and the video
 //!   side's sender→local mapping is private. This example reports the pacer's hold
 //!   (`last_frame_due_us - last_frame_received_us`) as an explicitly labelled **proxy** of the video
-//!   half of the skew; the orchestrator prints the A/V criterion as `unmeasured` and never passes it
-//!   on the proxy. `docs/wip/link-soak/REPORT.md` says what a real measurement would need.
-//! * **Not measurable from `SenderStats`**: per-client queue depth in bytes. The enforced proxies are
-//!   "no budget-cut disconnect" and a picture-latency bound; see the report.
+//!   half of the skew, in milliseconds; the orchestrator prints the A/V criterion as `unmeasured`
+//!   and never passes it on the proxy. `docs/wip/link-soak/REPORT.md` says what a real measurement
+//!   would need.
+//! * **Send-queue depth** comes from `SenderStats`' 1 Hz sample of the per-client queues
+//!   (`queue_bytes`, its per-client max, the video-deque depth and the budget-cut count). The
+//!   receiver's per-picture hand-off latency (`handoff_ms_*`, `handoff_samples`) is the other new
+//!   series: it is sampled per picture, unlike the 1 Hz `latency_ms` snapshot of the pacer's
+//!   scheduled time.
+//! * **C4** (stale JPEG encode jobs) is measured by running the sender faster than the encoder can
+//!   keep up and watching `frames_skipped` rise while the picture latency stays bounded.
+//! * **C5** (an un-drawn Link source) needs a consumer that stops polling. The receiver's
+//!   `--pause-poll-at <sec> --pause-poll-for <sec>` does that: for that window nothing calls
+//!   `latest_frame`, so the timeline's idle path releases the ring and the decoder skips JPEG
+//!   pictures. The state lines carry `frames_idle_skipped` and `audio_chunks_dropped` (C9), plus
+//!   `poll_paused`/`poll_resumed` events, so the transition and the resume picture are evidence.
+//!   The soak script does not pass these flags, so its behaviour is unchanged.
 
 use std::fs::File;
 use std::io::Write;
@@ -99,6 +111,11 @@ struct Opts {
     display_fps: u32,
     static_secs: f64,
     animated_secs: f64,
+    /// C5: stop polling for pictures at this many seconds (0 = never), for `pause_poll_for`
+    /// seconds. The soak script never sets it; it simulates a Link source that is configured but
+    /// not drawn, so the idle ring release and decode skip can be measured on one machine.
+    pause_poll_at: f64,
+    pause_poll_for: f64,
 }
 
 impl Default for Opts {
@@ -122,6 +139,8 @@ impl Default for Opts {
             display_fps: 60,
             static_secs: 5.0,
             animated_secs: 5.0,
+            pause_poll_at: 0.0,
+            pause_poll_for: 10.0,
         }
     }
 }
@@ -248,6 +267,18 @@ impl Opts {
                     o.animated_secs = needs(i + 1)?
                         .parse()
                         .map_err(|_| anyhow::anyhow!("--animated-secs must be a number"))?;
+                    i += 2;
+                }
+                "--pause-poll-at" => {
+                    o.pause_poll_at = needs(i + 1)?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--pause-poll-at must be a number"))?;
+                    i += 2;
+                }
+                "--pause-poll-for" => {
+                    o.pause_poll_for = needs(i + 1)?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--pause-poll-for must be a number"))?;
                     i += 2;
                 }
                 other => anyhow::bail!("unknown argument {other}"),
@@ -574,6 +605,15 @@ fn sender_line(
         "bytes_sent": s.bytes_sent.load(Ordering::Relaxed),
         "kbps": s.kbps.load(Ordering::Relaxed),
         "quality": s.quality.load(Ordering::Relaxed),
+        // C2: 1 Hz sample of the per-client send queues. Bytes for the ordered queue (audio / the
+        // Hardware stream), frames for the drop-newest video deques; `queue_bytes_max` is the
+        // deepest single client, `queue_frames_max` the deepest sum; `queue_cuts` counts clients
+        // disconnected for passing the queue budget.
+        "queue_bytes": s.queue_bytes.load(Ordering::Relaxed),
+        "queue_bytes_max": s.queue_bytes_max.load(Ordering::Relaxed),
+        "queue_frames": s.queue_frames.load(Ordering::Relaxed),
+        "queue_frames_max": s.queue_frames_max.load(Ordering::Relaxed),
+        "queue_cuts": s.queue_cuts.load(Ordering::Relaxed),
         "pushes": pushes,
         "audio_pushes": audio_pushes,
         "static_refresh_pushes": static_refresh_pushes,
@@ -622,6 +662,9 @@ fn run_receiver(o: &Opts) -> anyhow::Result<()> {
     let mut av: Vec<u32> = Vec::new();
     let mut disconnected_since: Option<Instant> = Some(Instant::now());
     let mut was_connected = false;
+    // C5: a receiver that stops polling (an un-drawn source). The default (0) keeps polling every
+    // tick, so the soak script's behaviour is unchanged.
+    let mut poll_paused = false;
 
     let sample = |counters: &mut Counters| {
         counters.audio_chunks = chunks.load(Ordering::Relaxed);
@@ -634,11 +677,35 @@ fn run_receiver(o: &Opts) -> anyhow::Result<()> {
         if o.seconds > 0.0 && elapsed_ms as f64 / 1000.0 >= o.seconds {
             break;
         }
+        let elapsed = elapsed_ms as f64 / 1000.0;
+        let should_pause = o.pause_poll_at > 0.0
+            && elapsed >= o.pause_poll_at
+            && elapsed < o.pause_poll_at + o.pause_poll_for;
+        if should_pause != poll_paused {
+            poll_paused = should_pause;
+            sample(&mut counters);
+            log.line(receiver_line(
+                o,
+                &rx,
+                &counters,
+                &av,
+                probe,
+                elapsed_ms,
+                if poll_paused {
+                    "poll_paused"
+                } else {
+                    "poll_resumed"
+                },
+            ));
+        }
         // What the engine's render loop does: ask for the picture due now, every tick, whatever the
-        // link state. Asking while disconnected is exactly the T1 assertion.
+        // link state. Asking while disconnected is exactly the T1 assertion. While paused nothing
+        // asks, which is the C5 idle state (the receiver must release the ring and stop decoding).
         let connected = rx.stats.connected.load(Ordering::Relaxed);
-        let frame = rx.latest_frame();
-        counters.polls += 1;
+        let frame = if poll_paused { None } else { rx.latest_frame() };
+        if !poll_paused {
+            counters.polls += 1;
+        }
         if let Some(f) = &frame {
             if !last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.data)) {
                 counters.new_pictures += 1;
@@ -647,11 +714,13 @@ fn run_receiver(o: &Opts) -> anyhow::Result<()> {
                 }
                 if last.is_some() {
                     // Pacer hold of a newly shown picture: the part of the receive delay that the
-                    // audio delay line now mirrors. A proxy, never the A/V criterion itself.
+                    // audio delay line now mirrors. A proxy, never the A/V criterion itself. `due`
+                    // and `recv` are microseconds on the receiver's timeline clock, so convert to
+                    // the ms the field name and the report promise (the old code reported µs as ms).
                     let due = rx.stats.last_frame_due_us.load(Ordering::Relaxed);
                     let recv = rx.stats.last_frame_received_us.load(Ordering::Relaxed);
                     if due > recv {
-                        av.push((due - recv).min(1_000_000) as u32);
+                        av.push(((due - recv).min(1_000_000) / 1000) as u32);
                     }
                 }
                 last = Some(f.data.clone());
@@ -745,6 +814,12 @@ fn receiver_line(
     let st = &rx.stats;
     let quality = serde_json::to_value(rx.quality()).unwrap_or(Value::Null);
     let (av50, av95) = p50_p95(av);
+    // C3: per-picture hand-off latency (scheduled latency + the consumer's actual poll lateness).
+    // p50/p95/max cover the newest 512 pictures; `handoff_samples` is the lifetime count, so the
+    // last line says how many pictures the run sampled. The age series is the poll lateness alone
+    // (µs on the timeline clock).
+    let handoff = st.handoff_latency().unwrap_or_default();
+    let handoff_age = st.handoff_age().unwrap_or_default();
     let event = if event == "tick" {
         Value::Null
     } else {
@@ -769,6 +844,10 @@ fn receiver_line(
         "frames_displayed": st.frames_displayed.load(Ordering::Relaxed),
         "frames_dropped": st.frames_dropped.load(Ordering::Relaxed),
         "frames_late": st.frames_late.load(Ordering::Relaxed),
+        // C5/C9 visibility: pictures skipped because nothing polled for a second, and audio chunks
+        // the playout line discarded to stay inside its latency bound.
+        "frames_idle_skipped": st.frames_idle_skipped.load(Ordering::Relaxed),
+        "audio_chunks_dropped": st.audio_chunks_dropped.load(Ordering::Relaxed),
         "decode_errors": st.decode_errors.load(Ordering::Relaxed),
         "quality": quality,
         "display_fps": o.display_fps,
@@ -779,6 +858,13 @@ fn receiver_line(
         "audio_samples": counters.audio_samples,
         "av_proxy_ms_p50": av50,
         "av_proxy_ms_p95": av95,
+        "handoff_ms_p50": handoff.p50_us as f64 / 1000.0,
+        "handoff_ms_p95": handoff.p95_us as f64 / 1000.0,
+        "handoff_ms_max": handoff.max_us as f64 / 1000.0,
+        "handoff_samples": handoff.samples,
+        "handoff_age_ms_p50": handoff_age.p50_us as f64 / 1000.0,
+        "handoff_age_ms_p95": handoff_age.p95_us as f64 / 1000.0,
+        "handoff_age_ms_max": handoff_age.max_us as f64 / 1000.0,
         "picture_probe": probe,
         "stats_line": st.stats_line(),
     })
