@@ -163,3 +163,19 @@ second and a short run can finish before its first progress line).
 - Numbers: `Engine::status().streaming` (`OutputStatus`): `frames_written`, `bytes_written`,
   `bitrate_kbps`, plus `Engine::is_streaming()` for the started state and `pipeline_frames` for the
   warm-up.
+
+## Measured 2026-12-07 (local listener)
+
+`ffmpeg -listen 1 -i rtmp://127.0.0.1:1935/live/test -c copy ferrous-listen.flv` and
+`stream_probe --url rtmp://127.0.0.1:1935/live/test --seconds 10 --encoder libx264
+--width 1280 --height 720 --fps 30` produced:
+
+- probe: `started=true first_frame_ms=83 seconds_streamed=10.010 frames=295
+  bytes=407808000 kbps=5913.0 stop_result=ok reconnects=0` -> **PASS**;
+- listener: exit 0, `ferrous-listen.flv` **7,446,738 bytes**, ffprobe duration **10.136 s**,
+  **h264 1280x720, avg_frame_rate 30/1**, plus one AAC track.
+
+That proves the RTMP handshake, FLV muxing, H.264 encode and the start/stop/flush path end to end on
+loopback. It does not prove internet transport, a service's auth/key rules, or that a real CDN
+accepted the stream; a real service key is the next step. The raw `bytes` figure is engine-to-FFmpeg
+frame bytes (NV12), not wire bytes; the FLV size is the wire/delivery evidence.

@@ -197,6 +197,7 @@ fn split_destination(url: &str) -> (String, String) {
             match part.strip_prefix("streamid=") {
                 Some(v) => key = v.to_string(),
                 None if !part.is_empty() => kept.push(part),
+                None => {}
             }
         }
         if key.is_empty() {
