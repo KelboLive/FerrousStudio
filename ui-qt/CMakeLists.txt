@@ -198,6 +198,7 @@ set(FERROUS_QML_FILES
     PerformancePanel.qml
     ChannelStrip.qml
     StatusBar.qml
+    StreamHealth.qml
     FerrousButton.qml
     FerrousDockWidgetView.qml
     FerrousSeparator.qml

@@ -21,6 +21,12 @@ Rectangle {
     property bool diagnostics: false
 
     signal diagnosticsRequested()
+    // The stream-health row's one action (open Stats). Forwarded to Main.qml the
+    // same way the diagnostics toggle is, so the bar stays a passive view.
+    signal statsRequested()
+
+    // The row itself, so the evidence harness can assert on the real item.
+    readonly property alias healthRow: streamHealth
 
     // One status bar for the whole window: the name is the product line, so a
     // screen reader can ask "where am I" and get the engine state, not silence.
@@ -168,6 +174,19 @@ Rectangle {
         }
 
         Item { Layout.fillWidth: true }
+
+        // Stream health glance (docs/wip/ui-parity/STREAM-HEALTH.md): loudness,
+        // dropped frames, stream bitrate/state and the active encoder in the
+        // trailing group, next to the engine/fps chips rather than replacing
+        // them. One Tab stop; activating it opens Stats. The row hides below
+        // 900 px so the bar's existing items keep their room instead of clipping.
+        StreamHealth {
+            id: streamHealth
+            visible: Window.width >= Theme.scaled(900)
+            Layout.maximumWidth: Theme.scaled(250)
+            Layout.minimumWidth: Theme.scaled(150)
+            onActivated: root.statsRequested()
+        }
 
         // Last engine action: faint, fades 5 s after it arrives.
         Text {

@@ -2029,6 +2029,14 @@ ApplicationWindow {
             nativeFallback: root.nativeFallback
             diagnostics: root.diagnosticsMode
             onDiagnosticsRequested: root.toggleDiagnostics()
+            // The health row's activation: Stats carries the figures behind the
+            // glance. activatePanel() opens a closed dock and raises a tabbed one;
+            // a layout without Stats falls back to the Mixer, where the loudness
+            // verdict is computed.
+            onStatsRequested: {
+                if (!dockLayout.activatePanel("stats"))
+                    dockLayout.activatePanel("mixer")
+            }
         }
     }
 

@@ -6557,14 +6557,131 @@ Item {
                                   !SourceProjectorController.active)
                 break
             case 448:
-                // Toast row (owner pass): the chip family at 100 % — ok, a long
-                // warn, and an UNDO. Shown here, captured on the next tick, so
-                // the delegates have laid out before the grab.
+                // Stream health row (docs/wip/ui-parity/STREAM-HEALTH.md): the
+                // status bar's four-item glance. Assert the row exists, that all
+                // four items are named, and that each reading follows its bridge
+                // (the active output's dropped count, the idle encoder/stream
+                // state and the verdict the loudness lane computes; "—" if this
+                // bridge predates that lane).
+                {
+                    const health = ctx.statusBar.healthRow
+                    verifyAssert("stream health: the status bar owns the health row",
+                                      health !== undefined && health !== null)
+                    if (health !== undefined && health !== null) {
+                        const items = health.healthItems()
+                        verifyAssert("stream health: four items (" + items.length + ")", items.length === 4)
+                        let ids = ""
+                        let named = 0
+                        for (let i = 0; i < items.length; ++i) {
+                            ids += (i > 0 ? "," : "") + String(items[i].id)
+                            if (String(items[i].name).length > 0
+                                    && String(items[i].description).length > 0)
+                                named += 1
+                        }
+                        verifyAssert("stream health: item ids loudness,dropped,network,encoder (" + ids + ")",
+                                          ids === "loudness,dropped,network,encoder")
+                        verifyAssert("stream health: every item has a name and a description ("
+                                          + named + "/4)", named === 4)
+                        verifyAssert("stream health: the row is one Tab stop",
+                                          health.activeFocusOnTab === true
+                                          && String(health.summaryText).length > 0)
+
+                        let dropped = 0
+                        if (controlsBridge.stream.state === "running")
+                            dropped = controlsBridge.stream.framesSkipped
+                        else if (controlsBridge.record.state === "running")
+                            dropped = controlsBridge.record.framesSkipped
+                        else if (controlsBridge.replay.state === "running")
+                            dropped = controlsBridge.replay.framesSkipped
+                        else if (controlsBridge.vcam.state === "running")
+                            dropped = controlsBridge.vcam.framesSkipped
+                        verifyAssert("stream health: dropped follows the active output ("
+                                          + health.droppedText + ")",
+                                          health.droppedText === Math.round(dropped) + " dropped")
+
+                        const outActive = controlsBridge.stream.state === "running"
+                                || controlsBridge.stream.pending
+                                || controlsBridge.record.state === "running"
+                                || controlsBridge.record.pending
+                        verifyAssert("stream health: encoder reads "
+                                          + (outActive ? "the active encoder" : "no output")
+                                          + " (" + health.encoderText + ")",
+                                          outActive ? health.encoderText !== "no output"
+                                                    : health.encoderText === "no output")
+                        if (outActive && health.activeEncoderId !== "")
+                            verifyAssert("stream health: encoder label follows the saved encoder ("
+                                              + health.activeEncoderId + " -> " + health.encoderText + ")",
+                                              health.encoderText === health.encoderName(health.activeEncoderId))
+
+                        const streaming = controlsBridge.stream.state === "running"
+                        verifyAssert("stream health: network is "
+                                          + (streaming ? "live" : "idle")
+                                          + " (" + health.networkText + ")",
+                                          streaming ? (health.networkText === "reconnecting"
+                                                       || health.networkText.indexOf("kbps") >= 0)
+                                                    : health.networkText === "idle")
+
+                        // The loudness lane owns the verdict; this case only proves the
+                        // row reads it (and that the "—" fallback is honest before it
+                        // lands, with no invented state colour).
+                        let wantLoudness = "—"
+                        if (mixerBridge.loudnessAvailable) {
+                            try {
+                                const verdict = mixerBridge.loudnessVerdictText
+                                if (typeof verdict === "string" && verdict !== "")
+                                    wantLoudness = verdict
+                            } catch (e) {
+                                wantLoudness = "—"
+                            }
+                        }
+                        verifyAssert("stream health: loudness uses the mixer verdict ("
+                                          + health.loudnessVerdict + ")", health.loudnessVerdict === wantLoudness)
+                        verifyAssert("stream health: the row does not repeat its own label ("
+                                          + health.loudnessText + ")",
+                                          String(health.loudnessText).indexOf("Loudness:") < 0)
+                        verifyAssert("stream health: the loudness tone is a known state ("
+                                          + health.loudnessTone + ")",
+                                          ["onTarget", "quiet", "loud", "clip", "unknown"]
+                                          .indexOf(health.loudnessTone) >= 0)
+                        verifyAssert("stream health: no state colour without a verdict",
+                                          health.loudnessVerdict !== "—"
+                                          || health.loudnessTone === "unknown")
+                        console.log("[verify] stream health:", health.summaryText,
+                                    "| compact:", health.compact,
+                                    "| items:", ids,
+                                    "|", health.tooltipText)
+                        dockLayout.captureRoot(verifyDir + "/stream-health.png")
+                    }
+                }
+                break
+            case 449:
+                // The row's one action: close Stats, tab to the row, activate it.
+                {
+                    if (ctx.statsDw.isOpen)
+                        ctx.statsDw.close()
+                    const health = ctx.statusBar.healthRow
+                    if (health !== undefined && health !== null) {
+                        root.requestActivate()
+                        health.forceActiveFocus(Qt.TabFocusReason)
+                        console.log("[verify] stream health activation: focus:", health.activeFocus,
+                                    "| stats open before:", ctx.statsDw.isOpen)
+                        health.activate()
+                    }
+                }
+                break
+            case 450:
+                // Activation must open the Stats dock, not merely log a click. The
+                // dock is closed again straight after the assert so the toast
+                // capture on the next tick is the same workspace as before; the
+                // toast row then shows here so its delegates have laid out.
+                verifyAssert("stream health: activation opens the Stats dock", ctx.statsDw.isOpen)
+                if (ctx.statsDw.isOpen)
+                    ctx.statsDw.close()
                 ctx.toasts.show("Settings applied", "ok")
                 ctx.toasts.show("Display capture lost: display FIXTURE-GONE is gone", "warn")
                 ctx.toasts.show("Microphone removed", "ok", "undo:sources")
                 break
-            case 449:
+            case 451:
                 verifyAssert("toasts: three chip rows are visible", ctx.toasts.count === 3)
                 dockLayout.captureRoot(verifyDir + "/toast-chips.png")
                 ctx.toasts.dismissAll()
