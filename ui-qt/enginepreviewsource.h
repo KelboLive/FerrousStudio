@@ -69,13 +69,30 @@ public:
     // and the newest ring is re-acquired as soon as the engine has published
     // it. While `recovering` is true nothing is acquired (the rebuild has not
     // finished) and the last engine texture stays on screen.
+    //
+    // The re-open itself belongs to the scene-graph render thread, which is the
+    // only side that may take a lease: a probe acquire here used to take a
+    // consumer index of its own and release it without raising the slot's
+    // fence, leaving that slot's producer wait unsignalled forever (see
+    // docs/wip/perf/PREVIEW-CADENCE-ATTEMPT.md, attempt 3). noteFrame clears
+    // the pending flag when the pane draws a frame after the epoch change;
+    // poll() ends the wait early only for a definitive "no ring" answer.
     void noteGpuState(quint64 epoch, bool recovering);
+    // The rebuild reported the CPU compositor (`gpu.cpu_fallback`): there is no ring behind this
+    // epoch, so the pending re-open ends without an acquire. Called from the stats fold.
+    void noteNoRing(const QString &reason);
     bool recovering() const { return m_recovering; }
-    bool reopenPending() const { return m_reopenPending; }
+    bool reopenPending() const { return m_reopenPending.load(std::memory_order_acquire); }
     int reopenCount() const { return m_reopenCount; }
-    quint64 reopenedGeneration() const { return m_reopenedGeneration; }
-    quint64 reopenFromGeneration() const { return m_reopenFromGeneration; }
-    quint64 gpuEpoch() const { return m_gpuEpoch; }
+    quint64 reopenedGeneration() const
+    {
+        return m_reopenedGeneration.load(std::memory_order_acquire);
+    }
+    quint64 reopenFromGeneration() const
+    {
+        return m_reopenFromGeneration.load(std::memory_order_relaxed);
+    }
+    quint64 gpuEpoch() const { return m_gpuEpoch.load(std::memory_order_relaxed); }
     // One-line state for the verify log.
     QString reopenText() const;
 
@@ -96,7 +113,6 @@ private slots:
 private:
     void probeAndEnable();
     void updateStatus();
-    void tryReopenGeneration();
     static qint64 nowMs();
 
     EngineBridge *m_bridge = nullptr;
@@ -113,14 +129,16 @@ private:
     int m_reenableAttempts = 0;
 
     // M2 stage 5: the device epoch the preview follows and the re-open of the
-    // ring it was drawing before the reset. GUI-thread state only.
-    quint64 m_gpuEpoch = 0;
+    // ring it was drawing before the reset. `m_reopenPending` and the two
+    // generations are touched by noteFrame on the scene-graph render thread as
+    // well, so they are atomics (the rest is GUI-thread only).
+    std::atomic<quint64> m_gpuEpoch{0};
     bool m_recovering = false;
-    bool m_reopenPending = false;
+    std::atomic<bool> m_reopenPending{false};
     int m_reopenCount = 0;
-    int m_reopenAttempts = 0;
-    quint64 m_reopenFromGeneration = 0;
-    quint64 m_reopenedGeneration = 0;
+    int m_reopenAttempts = 0; // 250 ms poll ticks the re-open has been pending
+    std::atomic<quint64> m_reopenFromGeneration{0};
+    std::atomic<quint64> m_reopenedGeneration{0};
 
     std::atomic<quint64> m_serial{0};
     std::atomic<quint64> m_frames{0};

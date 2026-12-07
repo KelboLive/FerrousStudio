@@ -6,7 +6,9 @@
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QMutexLocker>
 #include <QQuickWindow>
+#include <QSet>
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
 #include <QtQuick/qsgtexture_platform.h>
@@ -19,6 +21,7 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -32,6 +35,12 @@ namespace {
 // meant several items fired at different phases and the window presented two to four times per
 // 16 ms period (measured 155-199 fps while the engine ran at 60). This collects every live item
 // into one tick: it dirties them all and requests the window frame once, in the same callback.
+//
+// The tick stays at 16 ms, because it is also the polling period of every pane; what it does per
+// item is paced by that item's interval. An item whose ring publishes at 30 fps is only dirtied
+// every ~29 ms, so the window is not asked for a frame that would show an unchanged picture - while
+// a pane whose ring has nothing to show keeps its ~4 Hz heartbeat and is dirtied on it
+// (docs/wip/perf/AUDIT-PREVIEW.md C2).
 class PreviewFrameDriver : public QObject
 {
 public:
@@ -43,11 +52,14 @@ public:
             const qint64 now = m_clock.elapsed();
             for (auto it = m_items.begin(); it != m_items.end();) {
                 PreviewRequest &req = it.value();
-                if (!req.window || now - req.lastAsk > 250) {
+                if (!req.window || now - req.lastReport > 250) {
                     it = m_items.erase(it);
                     continue;
                 }
-                it.key()->update();
+                if (now >= req.nextDue) {
+                    it.key()->update();
+                    req.nextDue = now + req.intervalMs;
+                }
                 ++it;
             }
             if (m_items.isEmpty())
@@ -56,27 +68,60 @@ public:
         m_clock.start();
     }
 
-    void request(QQuickItem *item)
+    // Reports that the item is live and wants a frame every `intervalMs` (0 = every tick). The item
+    // reports on every one of its own 16 ms ticks, so a request that has not been served yet is
+    // never withdrawn - the driver is what decides when it is served.
+    void request(QQuickItem *item, int intervalMs)
     {
         QQuickWindow *w = item->window();
         if (!w)
             return;
-        if (!m_items.contains(item)) {
-            // A destroyed item/window inside the 250 ms window must not be dereferenced.
-            connect(item, &QObject::destroyed, this, [this, item] { m_items.remove(item); });
+        if (!m_watched.contains(item)) {
+            // A destroyed item/window inside the 250 ms window must not be dereferenced. Watched
+            // once per item (not once per request) so an idle item that withdraws and comes back
+            // does not accumulate connections.
+            m_watched.insert(item);
+            connect(item, &QObject::destroyed, this, [this, item] {
+                m_watched.remove(item);
+                m_items.remove(item);
+            });
         }
-        m_items.insert(item, PreviewRequest{w, m_clock.elapsed()});
-        if (!m_timer.isActive())
-            m_timer.start();
+        const qint64 now = m_clock.elapsed();
+        auto existing = m_items.find(item);
+        if (existing == m_items.end()) {
+            // First report: due at once, so a pane that opens presents immediately.
+            m_items.insert(item, PreviewRequest{w, now, now, std::max(0, intervalMs)});
+            if (!m_timer.isActive())
+                m_timer.start();
+            return;
+        }
+        existing->window = w;
+        existing->lastReport = now;
+        existing->intervalMs = std::max(0, intervalMs);
+        // A pane whose ring started delivering asks for a faster cadence: pull the next frame in so
+        // a recovery is not served an idle heartbeat later.
+        existing->nextDue = std::min(existing->nextDue, now + existing->intervalMs);
+    }
+
+    // The item has nothing to draw (hidden, minimised, no producer): stop dirtying it until it
+    // reports again.
+    void cancel(QQuickItem *item)
+    {
+        m_items.remove(item);
+        if (m_items.isEmpty())
+            m_timer.stop();
     }
 
 private:
     struct PreviewRequest
     {
         QQuickWindow *window = nullptr;
-        qint64 lastAsk = 0;
+        qint64 lastReport = 0;
+        qint64 nextDue = 0;
+        int intervalMs = 0;
     };
     QHash<QQuickItem *, PreviewRequest> m_items;
+    QSet<QQuickItem *> m_watched;
     QElapsedTimer m_clock;
     QTimer m_timer;
 };
@@ -89,10 +134,82 @@ PreviewFrameDriver &previewDriver()
 }
 } // namespace
 
-void requestPreviewFrame(QQuickItem *item)
+void requestPreviewFrame(QQuickItem *item, int intervalMs)
 {
     if (item)
-        previewDriver().request(item);
+        previewDriver().request(item, intervalMs);
+}
+
+void cancelPreviewFrame(QQuickItem *item)
+{
+    if (item)
+        previewDriver().cancel(item);
+}
+
+int programRingFps()
+{
+    // What EngineBridge sets as the program ring's max_fps: 0 means "every composited frame", i.e.
+    // the program rate, so the pre-measurement fallback is 60. Honours the measurement hook so a
+    // pane paced from it follows a 30 fps measurement run.
+    static const int fps = [] {
+        bool ok = false;
+        const int parsed = qEnvironmentVariableIntValue("FERROUS_PREVIEW_RING_FPS", &ok);
+        if (ok && parsed >= 1 && parsed <= 240)
+            return parsed;
+        return 60;
+    }();
+    return fps;
+}
+
+int previewRingGapMs(int fps)
+{
+    return std::max(8, 1000 / std::max(1, fps) - 4);
+}
+
+int previewRingCadenceFps(double measuredFps, int configuredFps)
+{
+    // Round, not floor: 29.97 fps must stay a 30 fps cadence. Clamped to the range the ring config
+    // accepts so a burst cannot turn the pane into a spin.
+    const int measured = int(measuredFps + 0.5);
+    if (measured < 1)
+        return configuredFps;
+    return std::clamp(measured, 1, 240);
+}
+
+namespace {
+// The claim runs with the gate locked; the public wrapper below takes the lock.
+PreviewLeaseClaim claimPreviewLeaseLocked(PreviewLease *lease)
+{
+    PreviewLeaseClaim claim;
+    if (!lease || lease->token == 0)
+        return claim;
+    claim.generation = lease->generation;
+    claim.sinceMs = lease->sinceMs;
+    claim.fenceHandle = lease->fenceHandle;
+    claim.freeValue = lease->freeValue;
+    claim.consumerIndex = lease->consumerIndex;
+    claim.adapterLuid = lease->adapterLuid;
+    claim.paintsAtAcquire = lease->paintsAtAcquire;
+    claim.fromAfterFrameEnd = lease->fromAfterFrameEnd;
+    lease->token = 0;
+    lease->generation = 0;
+    lease->sinceMs = 0;
+    lease->fenceHandle = 0;
+    lease->freeValue = 0;
+    lease->consumerIndex = 0;
+    lease->adapterLuid = 0;
+    lease->paintsAtAcquire = 0;
+    lease->fromAfterFrameEnd = false;
+    return claim;
+}
+} // namespace
+
+PreviewLeaseClaim claimPreviewLease(PreviewLease *lease)
+{
+    if (!lease)
+        return {};
+    QMutexLocker lock(&lease->mutex);
+    return claimPreviewLeaseLocked(lease);
 }
 
 namespace {
@@ -131,6 +248,135 @@ qint64 steadyNowMs()
 {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// Raises a shared-preview slot's free value from the GUI thread. The item tick is the only caller:
+// when a prefetched lease is abandoned nothing will present the frame that was supposed to sample
+// the slot, so someone has to raise the fence or the engine's producer stages a GPU wait on that
+// slot that never completes - and the frame carrying the wait, plus every frame queued behind it,
+// never finishes (the GPU-reset verify wedge: the engine's publish stopped and the pane's D3D11
+// Wait never completed).
+//
+// The ring's fences are D3D12 fences exported as NT handles. Any device on the producing adapter can
+// open one (ID3D11Device5::OpenSharedFence) and raise it (ID3D11DeviceContext4::Signal + Flush), so
+// the tick does not need the render thread's device. This device is created on first use and kept:
+// the path only runs when a lease is abandoned, and creating a device per event would cost more
+// than the idle handle. It never touches the render thread's device or context.
+class PreviewFenceSignaller
+{
+public:
+    bool signal(quintptr fenceHandle, quint64 value, qint64 adapterLuid, QString *error);
+
+private:
+    bool ensureDevice(qint64 adapterLuid, QString *error);
+
+    ComPtr<ID3D11Device> m_device;
+    ComPtr<ID3D11Device5> m_device5;
+    ComPtr<ID3D11DeviceContext4> m_context;
+    qint64 m_luid = 0;
+};
+
+bool PreviewFenceSignaller::ensureDevice(qint64 adapterLuid, QString *error)
+{
+    if (m_context && m_device5 && m_luid == adapterLuid)
+        return true;
+    m_context.Reset();
+    m_device5.Reset();
+    m_device.Reset();
+    m_luid = 0;
+
+    // Find the adapter the fence was created on. Signalling on another adapter would not reach the
+    // engine's device (and OpenSharedFence would refuse the handle).
+    ComPtr<IDXGIFactory1> factory;
+    HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()));
+    if (FAILED(hr)) {
+        *error = QStringLiteral("CreateDXGIFactory1 failed (0x%1)")
+                     .arg(quint32(hr), 8, 16, QLatin1Char('0'));
+        return false;
+    }
+    ComPtr<IDXGIAdapter1> adapter;
+    for (UINT index = 0;; ++index) {
+        ComPtr<IDXGIAdapter1> candidate;
+        if (factory->EnumAdapters1(index, candidate.GetAddressOf()) == DXGI_ERROR_NOT_FOUND)
+            break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (candidate && SUCCEEDED(candidate->GetDesc1(&desc))
+            && luidValue(desc.AdapterLuid) == adapterLuid) {
+            adapter = candidate;
+            break;
+        }
+    }
+    if (!adapter) {
+        *error = QStringLiteral("no adapter with LUID %1").arg(adapterLuid, 0, 16);
+        return false;
+    }
+
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    // D3D_DRIVER_TYPE_UNKNOWN is required when the adapter is given explicitly.
+    hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+                           D3D11_SDK_VERSION, device.GetAddressOf(), nullptr,
+                           context.GetAddressOf());
+    if (FAILED(hr) || !device || !context) {
+        *error = QStringLiteral("D3D11CreateDevice failed (0x%1)")
+                     .arg(quint32(hr), 8, 16, QLatin1Char('0'));
+        return false;
+    }
+    ComPtr<ID3D11Device5> device5;
+    hr = device.As(&device5);
+    if (FAILED(hr)) {
+        *error = QStringLiteral("ID3D11Device5 unavailable (0x%1)")
+                     .arg(quint32(hr), 8, 16, QLatin1Char('0'));
+        return false;
+    }
+    ComPtr<ID3D11DeviceContext4> context4;
+    hr = context.As(&context4);
+    if (FAILED(hr)) {
+        *error = QStringLiteral("ID3D11DeviceContext4 unavailable (0x%1)")
+                     .arg(quint32(hr), 8, 16, QLatin1Char('0'));
+        return false;
+    }
+    m_device = device;
+    m_device5 = device5;
+    m_context = context4;
+    m_luid = adapterLuid;
+    return true;
+}
+
+bool PreviewFenceSignaller::signal(quintptr fenceHandle, quint64 value, qint64 adapterLuid,
+                                   QString *error)
+{
+    if (fenceHandle == 0 || value == 0) {
+        *error = QStringLiteral("the lease has no fence to signal");
+        return false;
+    }
+    if (!ensureDevice(adapterLuid, error))
+        return false;
+    ComPtr<ID3D11Fence> fence;
+    HRESULT hr = m_device5->OpenSharedFence(reinterpret_cast<HANDLE>(fenceHandle),
+                                            IID_PPV_ARGS(fence.GetAddressOf()));
+    if (FAILED(hr)) {
+        *error = QStringLiteral("OpenSharedFence failed (0x%1)")
+                     .arg(quint32(hr), 8, 16, QLatin1Char('0'));
+        return false;
+    }
+    hr = m_context->Signal(fence.Get(), value);
+    if (FAILED(hr)) {
+        *error = QStringLiteral("D3D11 Signal failed (0x%1)")
+                     .arg(quint32(hr), 8, 16, QLatin1Char('0'));
+        return false;
+    }
+    // Signal is queued on the immediate context; without the Flush the GPU may not see it until
+    // the context is used for something else, which is exactly what never happens after a stall.
+    m_context->Flush();
+    return true;
+}
+
+// GUI thread only, intentionally never destroyed (it outlives QCoreApplication at exit).
+PreviewFenceSignaller &previewFenceSignaller()
+{
+    static PreviewFenceSignaller *signaller = new PreviewFenceSignaller;
+    return *signaller;
 }
 
 } // namespace
@@ -178,6 +424,7 @@ public:
     explicit TextureNode(TextureItem *owner, QQuickWindow *window)
         : m_owner(owner)
         , m_window(window)
+        , m_leaseGate(owner ? owner->leaseGate() : nullptr)
     {
     }
 
@@ -198,6 +445,9 @@ public:
                           << "native=" << m_native.Get();
         if (m_owner) {
             m_owner->onNodeDestroyed(this);
+        } else {
+            // The item is gone, so its gate is gone with it: nothing left to claim against.
+            m_leaseGate = nullptr;
         }
         // If releaseResources()/sceneGraphInvalidated() did not run, the RHI
         // may already be gone. Detach without deleting the QSGTexture (leak at
@@ -238,6 +488,8 @@ public:
         m_retired.clear();
         m_acquired = false;
         m_kind = Kind::None;
+        // No texture is bound any more, so nothing on screen can be a ring frame.
+        m_engineLastSuccessMs = 0;
         m_producerToken = nullptr;
     }
 
@@ -250,6 +502,9 @@ public:
     }
     void noteEngineFrame() { m_engineLastSuccessMs = steadyNowMs(); }
     quint64 localSerial() const { return m_localSerial; }
+    // A prefetched frame is bound and its lease must still be signalled free at the next
+    // afterFrameEnd. The item uses this to close the lease before it drops the wrapper.
+    bool leaseHeld() const { return m_engineLeaseHeld; }
 
     // --------------------------------------------------------------- local
 
@@ -516,6 +771,118 @@ public:
         m_kind = Kind::Engine;
     }
 
+    // Acquire the next published slot and bind its QSGTexture at the *end* of the frame that
+    // displayed the previous one, from afterFrameEnd.
+    //
+    // Why here: `setTexture()` marks this node DirtyMaterial, and on the engine path the bound
+    // QSGTexture is a different slot wrapper every frame, so the same-pointer guard can never
+    // match. Bound from updatePaintNode (the sync phase) the mark costs a second full-window
+    // composite per painted frame (measured 126-129 presents/s for 63 paints). Bound from here the
+    // mark lands after this frame's draw state was gathered and before the next sync, so the paint
+    // the driver already asked for consumes it.
+    //
+    // The protocol is unchanged: the lease taken here is waited on with the GPU-side
+    // ID3D11DeviceContext4::Wait in beforeRendering (never on the GUI thread), signalled with
+    // free_value from the next afterFrameEnd - after the frame that sampled it was submitted - and
+    // released with the generation. What changes is its lifetime: it now spans a frame boundary
+    // (taken at the end of one frame, sampled by the next), so the ring has to serve this pane two
+    // consumers (EngineBridge::kPreviewPaneConsumers) - at one, an acquire that lands while this
+    // lease is open (a projector's, or this pane's own next prefetch) answers FERROUS_E_AGAIN.
+    // `fromAfterFrameEnd` is where the acquire happened: the end-of-frame prefetch (the lease is
+    // sampled by the next present, so a sync that has not run yet proves it unsampled) or the sync
+    // itself (the frame that is being synced samples it). The tick's watchdog needs the difference.
+    bool acquireEngineFrame(bool fromAfterFrameEnd)
+    {
+        QQuickWindow *window = m_window;
+        EnginePreviewSource *source = m_engineSource;
+        if (!window || !source || !source->enabled() || source->luidMismatch())
+            return false;
+        // One lease at a time: the engine hands out the consumer index from the live lease count
+        // (ferrous-engine `acquire_shared_target`), so a second lease taken here would move this
+        // item's consumer index under it and its slot cache would key a fence it does not own.
+        // The prefetched lease is only closed by finishEngineFrame() or releasePendingLease().
+        if (m_engineLeaseHeld)
+            return false;
+
+        EngineBridge *bridge = m_bridge;
+        QRhi *rhi = window->rhi();
+        if (!bridge || !bridge->previewSharedResolved() || !rhi
+            || rhi->backend() != QRhi::D3D11) {
+            return false;
+        }
+
+        QString error;
+        if (!ensureEngineDevice(window, &error)) {
+            static bool warnedDevice = false;
+            if (!warnedDevice) {
+                warnedDevice = true;
+                qWarning().noquote() << "[texture] engine consumer unavailable:" << error;
+            }
+            return false;
+        }
+
+        FerrousSharedPreview preview{};
+        const qint32 code = bridge->previewSharedAcquire(&preview);
+        if (code != FERROUS_OK) {
+            if (code != FERROUS_E_AGAIN)
+                source->noteAcquireFailure(code);
+            // No picture this frame: the pane keeps the texture it is already sampling (and the
+            // local gradient takes over once the last ring frame is no longer fresh).
+            return false;
+        }
+
+        if (preview.generation == 0 || preview.texture_handle == nullptr
+            || preview.fence_handle == nullptr) {
+            bridge->previewSharedRelease(preview.generation);
+            return false;
+        }
+        if (!luidMatches(preview.adapter_luid)) {
+            source->noteLuidMismatch(preview.adapter_luid, qtLuid());
+            bridge->previewSharedRelease(preview.generation);
+            return false;
+        }
+
+        EngineSlot *slot = ensureEngineSlot(preview, window, rhi, &error);
+        if (!slot) {
+            qWarning().noquote() << "[texture] engine slot import failed:" << error;
+            source->noteAcquireFailure(FERROUS_E_ENGINE);
+            bridge->previewSharedRelease(preview.generation);
+            return false;
+        }
+
+        beginEngineFrame(preview, slot);
+        noteEngineFrame();
+        source->noteFrame(preview.serial, int(preview.width), int(preview.height),
+                          preview.slot, preview.generation);
+        // Opens the item's lease gate in the same step as the lease itself: the tick's watchdog has
+        // to see a lease that no present closed, and it must never see one the node has not taken.
+        // The fence and the free value travel with it so the tick can finish the release properly
+        // when no present ever comes (see onTick and PreviewLease).
+        if (m_leaseGate) {
+            QMutexLocker lock(&m_leaseGate->mutex);
+            m_leaseGate->generation = preview.generation;
+            m_leaseGate->sinceMs = steadyNowMs();
+            m_leaseGate->fenceHandle = reinterpret_cast<quintptr>(preview.fence_handle);
+            m_leaseGate->freeValue = preview.free_value;
+            m_leaseGate->consumerIndex = preview.consumer_index;
+            m_leaseGate->adapterLuid = preview.adapter_luid;
+            m_leaseGate->paintsAtAcquire = m_owner ? m_owner->paintCount() : 0;
+            m_leaseGate->fromAfterFrameEnd = fromAfterFrameEnd;
+            m_leaseGate->token = ++m_leaseTokenSeed;
+        }
+
+        // Per node, not a process-wide static, so a re-created dock logs its own generation.
+        if (m_loggedGeneration != preview.generation) {
+            m_loggedGeneration = preview.generation;
+            qInfo().noquote() << "[texture] engine shared frame" << preview.width << "x"
+                              << preview.height << "BGRA8 gen" << preview.generation << "slot"
+                              << preview.slot << "consumer" << preview.consumer_index << "/"
+                              << preview.consumers << "signal" << preview.signal_value
+                              << "qtTexture" << static_cast<const void *>(texture());
+        }
+        return true;
+    }
+
     void waitEngineFrame()
     {
         if (m_kind != Kind::Engine || m_engineWaited || !m_enginePendingFence)
@@ -576,7 +943,7 @@ public:
             m_enginePendingFence.Reset();
         }
         if (m_engineLeaseHeld) {
-            if (m_bridge)
+            if (m_bridge && claimCpuLease())
                 m_bridge->previewSharedRelease(m_enginePendingGeneration);
             m_engineLeaseHeld = false;
         }
@@ -606,7 +973,7 @@ public:
             m_enginePendingFence.Reset();
         }
         if (m_engineLeaseHeld) {
-            if (m_bridge)
+            if (m_bridge && claimCpuLease())
                 m_bridge->previewSharedRelease(m_enginePendingGeneration);
             m_engineLeaseHeld = false;
         }
@@ -615,6 +982,17 @@ public:
     }
 
 private:
+    // Exactly one side may release a generation lease (the engine's release is generation-scoped,
+    // so a second release frees another consumer's lease). Claiming goes through the item's lease
+    // gate; whoever loses only signals the fence, which is still exactly once.
+    bool claimCpuLease()
+    {
+        // The item is gone: no watchdog exists to compete with, so this release is the only one.
+        if (m_leaseGate == nullptr)
+            return true;
+        return claimPreviewLease(m_leaseGate).valid();
+    }
+
     struct RetiredQgs
     {
         QSGTexture *texture = nullptr;
@@ -697,6 +1075,7 @@ private:
         m_retired.clear();
         m_acquired = false;
         m_kind = Kind::None;
+        m_engineLastSuccessMs = 0;
     }
 
     struct Retired
@@ -707,6 +1086,11 @@ private:
 
     QPointer<TextureItem> m_owner;
     QQuickWindow *m_window = nullptr;
+    // The item's lease gate (see claimPreviewLease). Cleared if the item is gone.
+    PreviewLease *m_leaseGate = nullptr;
+    // Lease serial, so a gate entry can never be confused with a later lease of the same generation
+    // (the generation id is stable for the ring's whole life). Render thread only.
+    quint64 m_leaseTokenSeed = 0;
     QObject *m_producerToken = nullptr;
     QSGTexture *m_qsg = nullptr;
     ComPtr<ID3D11Texture2D> m_native;
@@ -731,6 +1115,7 @@ private:
     std::vector<RetiredEngine> m_engineRetired;
     std::vector<RetiredQgs> m_orphaned;
     quint64 m_engineGeneration = 0;
+    quint64 m_loggedGeneration = 0;
     quint32 m_engineSlot = 0;
     quint64 m_engineSignal = 0;
     ComPtr<ID3D11Fence> m_enginePendingFence;
@@ -761,6 +1146,24 @@ TextureItem::TextureItem(QQuickItem *parent)
                           << (window ? window->title() : QStringLiteral("<null>"));
         m_connectedRenderSignals.store(false);
         ensureRequestedSize(true);
+        // The new wrapper has no texture: arm the end-of-frame prefetch with this paint so the pane
+        // recovers from a float/undock in one frame instead of two.
+        m_wantFrame.store(true, std::memory_order_relaxed);
+        update();
+    });
+
+    // Back on screen (a tab switch returns the pane): paint at once instead of waiting out the
+    // cadence or the idle floor. Paint requests only, the fence Wait stays on the render thread.
+    connect(this, &QQuickItem::visibleChanged, this, [this] {
+        if (!isVisible()) {
+            // Off screen: never arm a prefetch that nothing will present (its lease would then wait
+            // for the wrapper to come back). A lease already taken is closed by the next present,
+            // by the tick's watchdog, or by releaseResources().
+            m_wantFrame.store(false, std::memory_order_relaxed);
+            return;
+        }
+        m_lastAskMs = 0;
+        m_wantFrame.store(true, std::memory_order_relaxed);
         update();
     });
 }
@@ -807,6 +1210,7 @@ void TextureItem::setEngineProducer(QObject *engineProducer)
                 return;
             qInfo().noquote() << "[texture] engine producer armed after construction";
             m_tick.start();
+            m_wantFrame.store(true, std::memory_order_relaxed);
             update();
         }, Qt::QueuedConnection);
     }
@@ -833,15 +1237,26 @@ void TextureItem::setProducer(QObject *producer)
     if (m_producer) {
         connect(m_producer, &VideoProducer::infoChanged, this,
                 &TextureItem::updateMappingText, Qt::QueuedConnection);
-        m_lastSerial = m_producer->frameSerial();
     }
 
     if (m_producer || m_engineSource) {
         m_tick.start();
         ensureRequestedSize(true);
+        m_wantFrame.store(true, std::memory_order_relaxed);
         update();
     } else {
-        m_tick.stop();
+        // Nothing left to draw. Keep the tick alive while a lease is still open: the tick's
+        // watchdog is what releases a lease no present closed, and it stops the tick itself once
+        // the gate is clear and no engine release is outstanding (see onTick).
+        bool leaseOpen = false;
+        {
+            QMutexLocker lock(&m_lease.mutex);
+            leaseOpen = m_lease.token != 0;
+        }
+        if (!leaseOpen && m_releasePending == 0)
+            m_tick.stop();
+        m_wantFrame.store(false, std::memory_order_relaxed);
+        cancelPreviewFrame(this);
         setHasFrame(false);
     }
 
@@ -856,6 +1271,9 @@ void TextureItem::geometryChange(const QRectF &newGeometry, const QRectF &oldGeo
     QQuickItem::geometryChange(newGeometry, oldGeometry);
     if (newGeometry.size() != oldGeometry.size()) {
         ensureRequestedSize(true);
+        // The node keeps its texture across a resize, so the ring frame has to be re-fetched for
+        // the new rect: arm the end-of-frame prefetch with the same paint.
+        m_wantFrame.store(true, std::memory_order_relaxed);
         update();
     }
 }
@@ -888,7 +1306,89 @@ void TextureItem::ensureRequestedSize(bool force)
 
 void TextureItem::onTick()
 {
+    const qint64 now = steadyNowMs();
+
+    // A lease taken over from the render thread during a previous tick whose CPU release ran into
+    // the engine mutex deadline. The fence was already raised, so only the engine's lease count is
+    // outstanding: retry without waiting.
+    if (m_releasePending != 0) {
+        EngineBridge *bridge = m_engineSource ? m_engineSource->bridge() : nullptr;
+        if (!bridge || bridge->previewSharedReleaseBounded(m_releasePending, 0) != FERROUS_E_BUSY)
+            m_releasePending = 0;
+    }
+
+    // A prefetched lease must be closed by the afterFrameEnd of the frame that samples it. If no
+    // present closed it in a second the wrapper cannot present any more (a hidden pane, a dock
+    // float, a minimised window, a stopped render thread), and nothing else will: take it over
+    // here. Both halves matter, and the fence is the one that keeps the engine alive - a lease
+    // released without its free value leaves the producer staging a GPU wait on that slot forever,
+    // and the frame carrying the wait plus every frame behind it never finishes. That is what
+    // wedged the GPU-reset verify block (the pane's own D3D11 Wait then never completed either).
+    //
+    // The signal's safety point: the end-of-frame lease is opened in afterFrameEnd, after the
+    // frame that showed the previous picture was submitted and its slot signalled, and the bound
+    // texture only enters a draw through the *next* updatePaintNode. So for that lease a paint
+    // count that has not moved since the acquire proves no sync has gathered the texture for a
+    // draw, and the previous sampling of that slot was already signalled free (that is what let the
+    // producer publish this frame into it). A lease opened inside the sync is sampled by the frame
+    // that is being synced, so it is never proven by the counter: the node raises the fence from
+    // its own afterFrameEnd, and this only steps in after kLeaseSignalDeadlineMs with no present at
+    // all (raising a fence twice is harmless - it is monotonic).
+    PreviewLeaseClaim stale;
+    bool provedUnsampled = false;
+    {
+        QMutexLocker lock(&m_lease.mutex);
+        if (m_lease.token != 0 && m_lease.sinceMs > 0
+            && now - m_lease.sinceMs > kLeaseWatchdogMs) {
+            provedUnsampled =
+                m_lease.fromAfterFrameEnd
+                && m_paintCount.load(std::memory_order_acquire) == m_lease.paintsAtAcquire;
+            const bool overdue = now - m_lease.sinceMs > kLeaseSignalDeadlineMs;
+            if (provedUnsampled || overdue)
+                stale = claimPreviewLeaseLocked(&m_lease);
+        }
+    }
+    if (stale.valid()) {
+        // Signal before releasing: the generation (and with it the fence handle) is kept alive by
+        // this lease, and the producer may only reuse the slot after the signal. Doing it the other
+        // way round could signal a fence the ring has already freed.
+        QString error;
+        if (!previewFenceSignaller().signal(stale.fenceHandle, stale.freeValue, stale.adapterLuid,
+                                            &error)) {
+            qWarning().noquote() << "[texture] abandoned lease: could not signal the slot free |"
+                                 << error << "| gen" << stale.generation << "slot fence value"
+                                 << stale.freeValue;
+        }
+        EngineBridge *bridge = m_engineSource ? m_engineSource->bridge() : nullptr;
+        if (bridge) {
+            // Bounded: the GUI thread must never wait on the engine's mutex without a deadline. A
+            // busy answer is retried on the next tick; the lease is already closed on this side.
+            const qint32 code = bridge->previewSharedReleaseBounded(stale.generation, 0);
+            if (code == FERROUS_E_BUSY)
+                m_releasePending = stale.generation;
+        }
+        if (now - m_lastLeaseWarnMs > 2000) {
+            m_lastLeaseWarnMs = now;
+            qWarning().noquote()
+                << "[texture] prefetched lease held for" << (now - stale.sinceMs)
+                << "ms with no present; released gen" << stale.generation
+                << "and signalled the slot free | value" << stale.freeValue << "|"
+                << (provedUnsampled ? "no draw referenced the texture"
+                                    : "the sampling frame never completed");
+        }
+    }
+
     if (!m_producer && !m_engineSource) {
+        // Nothing to draw, and (after the watchdog above) nothing leased: this item is done until a
+        // producer is set again. setProducer keeps the tick alive while a lease or a release is
+        // still outstanding.
+        bool leaseOpen = false;
+        {
+            QMutexLocker lock(&m_lease.mutex);
+            leaseOpen = m_lease.token != 0;
+        }
+        if (!leaseOpen && m_releasePending == 0)
+            m_tick.stop();
         return;
     }
 
@@ -899,24 +1399,44 @@ void TextureItem::onTick()
     if (m_producer)
         m_producer->setPaused(!visible);
     if (!visible) {
+        // Nothing draws this item, so it must not keep asking for window frames (and must not leave
+        // a prefetch armed for a frame nobody will show).
+        m_wantFrame.store(false, std::memory_order_relaxed);
+        cancelPreviewFrame(this);
         return;
     }
 
     ensureRequestedSize(false);
 
-    const quint64 serial = m_engineSource ? m_engineSource->serial()
-                                          : m_producer->frameSerial();
-    // The engine ring publishes with its own serial; serial is only refreshed
-    // inside updatePaintNode, so an unchanged serial must not stop the poll.
-    // Re-poll every tick while the engine preview is enabled so a slow or
-    // stalled engine cannot break the acquire -> Wait -> draw -> signal loop.
-    const bool engineLive = m_engineSource && m_engineSource->enabled();
-    if (serial != m_lastSerial || engineLive)
-        m_lastSerial = serial;
+    // The driver has to keep this pane live (so a stall or a generation change is still polled for)
+    // but it must not be dirtied more often than the ring publishes, or the whole window composites
+    // 62.5 times a second for a picture that did not change. The local gradient is the exception:
+    // it redraws ONE texture in place under its keyed mutex, so its frameSerial() only moves when
+    // the texture is recreated and the paint request is what animates it - never pace that path.
+    int intervalMs = 0;
+    if (m_engineSource && m_enginePainted.load(std::memory_order_relaxed)) {
+        // "Delivering" is the pane's own liveness, refreshed by real acquires: enabled, supported,
+        // a frame within 3 s, no LUID mismatch, not in a GPU-reset recovery. While it is false the
+        // pane still asks on a 4 Hz floor - the acquire loop is what re-opens a generation, and
+        // stopping it permanently would never recover a stalled ring.
+        const bool delivering = m_engineSource->active() && !m_engineSource->recovering();
+        // Paint at the rate the ring actually publishes (the stats fps is the engine's publish
+        // sequence delta, so a 30 fps program ring is not painted at 60 for half a picture's worth
+        // of presents). The configured rate is the pre-measurement fallback.
+        const int cadence = previewRingCadenceFps(m_engineSource->fps(), programRingFps());
+        intervalMs = int(delivering ? std::min<qint64>(previewRingGapMs(cadence),
+                                                       kPreviewIdleHeartbeatMs)
+                                    : kPreviewIdleHeartbeatMs);
+    }
 
-    // Report liveness only. The shared driver marks every live item dirty and requests one window
-    // frame per 16 ms, so several preview items cannot present several times per period.
-    requestPreviewFrame(this);
+    // Asks are the frames this pane asked the driver for: counted on the item's own clock so the
+    // self-check compares them with the paints they produced, not with the driver's 16 ms period.
+    if (intervalMs <= 0 || now - m_lastAskMs >= intervalMs) {
+        m_lastAskMs = now;
+        ++m_asksSinceLog;
+    }
+    m_wantFrame.store(true, std::memory_order_relaxed);
+    requestPreviewFrame(this, intervalMs);
 
     // 1 Hz is plenty for a diagnostic overlay; refreshing it every tick made the text itself a
     // second reason to repaint.
@@ -924,6 +1444,61 @@ void TextureItem::onTick()
         m_mappingClock.restart();
         updateMappingText();
     }
+
+    reportCadence(now);
+}
+
+// Self-check for the C2 cadence, printed once a second under FERROUS_PERF_LOG: asks are the frames
+// the pane requested, paints are the updatePaintNode calls they produced, and the ring serial must
+// keep advancing for the whole run. A pane that asks but whose serial stops is the stall that used
+// to end in a frozen local fallback.
+void TextureItem::reportCadence(qint64 now)
+{
+    static const bool perfLog = qEnvironmentVariableIsSet("FERROUS_PERF_LOG");
+    const quint32 paints = m_paintCount.load(std::memory_order_relaxed);
+    const quint64 serial = m_engineSource ? m_engineSource->serial() : 0;
+    if (serial != m_serialSeen) {
+        m_serialSeen = serial;
+        m_serialSeenMs = now;
+    }
+    if (now - m_cadenceLogMs < 1000)
+        return;
+    const quint32 asks = m_asksSinceLog - m_asksAtLog;
+
+    if (perfLog) {
+        const char *path = !m_engineSource ? "local"
+                           : (m_enginePainted.load(std::memory_order_relaxed) ? "ring"
+                                                                            : "ring->local");
+        qint64 lease = 0;
+        {
+            QMutexLocker lock(&m_lease.mutex);
+            lease = m_lease.sinceMs;
+        }
+        qInfo().noquote() << "[texture] cadence | asks" << asks << "paints"
+                          << (paints - m_paintsAtLog) << "| ring frames" << serial
+                          << (serial > m_serialAtLog ? "(advancing)" : "(STALLED)")
+                          << "| path" << path
+                          << "| gen" << (m_engineSource ? m_engineSource->generation() : 0)
+                          << "| ring fps" << (m_engineSource ? m_engineSource->fps() : 0.0)
+                          << "| leaseMs" << (lease > 0 ? now - lease : 0);
+    }
+
+    // Acceptance canary: a pane that keeps asking while the ring serial stands still for 2 s is the
+    // freeze this fix is about, and it names the refusal so the next run cannot be ambiguous.
+    if (m_engineSource && m_engineSource->enabled()
+        && m_enginePainted.load(std::memory_order_relaxed) && asks > 0
+        && serial != 0 && now - m_serialSeenMs > 2000
+        && now - m_lastStallWarnMs > 5000) {
+        m_lastStallWarnMs = now;
+        qWarning().noquote() << "[texture] preview ring not advancing (" << serial
+                             << ") while the pane keeps asking |"
+                             << m_engineSource->statusText();
+    }
+
+    m_asksAtLog = m_asksSinceLog;
+    m_paintsAtLog = paints;
+    m_serialAtLog = serial;
+    m_cadenceLogMs = now;
 }
 
 void TextureItem::updateMappingText()
@@ -976,6 +1551,14 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
     auto *node = static_cast<TextureNode *>(oldNode);
     QQuickWindow *w = window();
 
+    // Render-thread reporting for the tick's cadence gate and self-check.
+    m_paintCount.fetch_add(1, std::memory_order_relaxed);
+    // Undo the previous frame's claims: only the code below that reaches the picture marks this
+    // frame as one that drew the item, and afterFrameEnd of this same frame reads it (a present
+    // that did not reach the picture must not close a prefetched lease nothing sampled).
+    m_framePainted = false;
+    m_acquireAttempted = false;
+
     // KDDW reparents the guest item into a floating QQuickWindow when the dock
     // floats. The scene-graph wrapper belongs to the old window's RHI, so it
     // cannot be reused across windows. Drop the old pointer (the old scene
@@ -983,6 +1566,10 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
     if (node && node->window() != w) {
         qInfo().noquote() << "[texture] preview window changed; recreating QSG wrapper"
                           << static_cast<const void *>(node) << "->" << static_cast<const void *>(w);
+        // Close a prefetched lease BEFORE abandoning the wrapper: the old node may never present
+        // again (it belongs to the old window's scene graph), and the engine refuses every later
+        // acquire of a generation while one of its leases is still held.
+        node->releasePendingLease();
         node = nullptr;
     }
 
@@ -991,8 +1578,14 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         node->setOwnsTexture(false);
         node->setFiltering(QSGTexture::Linear);
         node->setProducerToken(m_producerObject.data());
+        // A fresh wrapper has no picture yet: the tick must not pace it until something is drawn.
+        m_enginePainted.store(false, std::memory_order_relaxed);
     }
     m_node = node;
+    // The engine source went away (the pane switched to the pure local path): the old bridge is the
+    // only one that can close a pending lease, so do it before the context is cleared.
+    if (!m_engineSource && node->leaseHeld())
+        node->releasePendingLease();
     node->setEngineContext(m_engineSource,
                            m_engineSource ? m_engineSource->bridge() : nullptr);
 
@@ -1003,6 +1596,7 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         qInfo().noquote() << "[texture] producer changed; resetting scene-graph resources";
         node->reset();
         node->setProducerToken(m_producerObject.data());
+        m_enginePainted.store(false, std::memory_order_relaxed);
     }
 
     if (w && !m_connectedRenderSignals.exchange(true)) {
@@ -1020,10 +1614,28 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
                 Qt::DirectConnection);
         connect(w, &QQuickWindow::afterFrameEnd, this,
                 [this, w] {
-                    if (m_node && m_node->window() == w) {
-                        m_node->releaseAfterFrame();
-                        m_node->finishEngineFrame();
-                    }
+                    if (!m_node || m_node->window() != w)
+                        return;
+                    // The keyed mutex of the local fallback is released on every present: the
+                    // acquire in beforeRendering takes it whether or not this item was painted.
+                    m_node->releaseAfterFrame();
+                    const bool painted = m_framePainted;
+                    m_framePainted = false;
+                    const bool askedInSync = m_acquireAttempted;
+                    m_acquireAttempted = false;
+                    if (!painted)
+                        return; // this present did not draw the pane: keep the prefetched lease
+                    // Closes the lease of the frame that was just submitted (the fence is signalled
+                    // after submission) and, below, opens the next one at the same point.
+                    m_node->finishEngineFrame();
+                    // Prefetch AFTER the lease of the frame just submitted was signalled and
+                    // released: acquire the newest published slot, bind its QSGTexture and hold
+                    // that lease for the next paint (waited on in beforeRendering). Only while the
+                    // pane is on screen - a present that reaches a hidden pane must not pull a
+                    // preview frame or keep the ring held - and not when this frame's sync already
+                    // asked the ring.
+                    if (!askedInSync && m_wantFrame.load(std::memory_order_relaxed))
+                        m_node->acquireEngineFrame(true);
                 },
                 Qt::DirectConnection);
         connect(w, &QQuickWindow::sceneGraphInvalidated, this,
@@ -1043,80 +1655,64 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         return node;
     }
 
+    // From here the node is this frame's picture: whichever branch below decides what it samples,
+    // the prefetched lease (if one is open) is displayed by this frame and is only finished by the
+    // afterFrameEnd that follows its submission. A present that never reached this point did not
+    // resync the item, so it keeps the lease rather than guessing that no draw sampled it.
+    m_framePainted = true;
+
     // ------------------------------------------------- engine shared preview
+    //
+    // The ring frame is acquired and its QSGTexture bound in TextureNode::acquireEngineFrame(),
+    // called from afterFrameEnd of the previous frame: the bind marks the node DirtyMaterial, and
+    // doing that here (in the sync) is what cost a second full-window composite per painted frame
+    // (docs/wip/perf/AUDIT-PREVIEW.md C1). This branch therefore only answers "is a ring frame the
+    // picture on screen?" - if it is not, the pane keeps/falls back to the local gradient below,
+    // exactly as before.
     if (m_engineSource && m_engineSource->enabled()
         && !m_engineSource->luidMismatch()) {
         EngineBridge *bridge = m_engineSource->bridge();
         QRhi *rhi = w->rhi();
-        // While the engine reports a GPU reset the ring has no frames for the
-        // duration of the rebuild; keep the last engine texture on screen for
-        // the recovery window instead of dropping to the local gradient.
+        // While the engine reports a GPU reset the ring has no frames for the duration of the
+        // rebuild; keep the last engine texture on screen for the recovery window instead of
+        // dropping to the local gradient.
         const qint64 freshWindow = m_engineSource->recovering() ? 5000 : 1500;
         if (bridge && bridge->previewSharedResolved() && rhi
-            && rhi->backend() == QRhi::D3D11) {
-            QString error;
-            if (!node->ensureEngineDevice(w, &error)) {
-                static bool warnedDevice = false;
-                if (!warnedDevice) {
-                    warnedDevice = true;
-                    qWarning().noquote() << "[texture] engine consumer unavailable:"
-                                         << error;
-                }
-                // fall through to the local producer
-            } else {
-                FerrousSharedPreview preview{};
-                const qint32 code = bridge->previewSharedAcquire(&preview);
-                if (code != FERROUS_OK) {
-                    if (code != FERROUS_E_AGAIN)
-                        m_engineSource->noteAcquireFailure(code);
-                    // Keep the last engine texture through a short stall or a
-                    // generation change; otherwise use the local gradient.
-                    if (node->engineFresh(freshWindow))
-                        return node;
-                } else if (preview.generation == 0
-                           || preview.texture_handle == nullptr
-                           || preview.fence_handle == nullptr) {
-                    bridge->previewSharedRelease(preview.generation);
-                } else if (!node->luidMatches(preview.adapter_luid)) {
-                    m_engineSource->noteLuidMismatch(preview.adapter_luid,
-                                                     node->qtLuid());
-                    bridge->previewSharedRelease(preview.generation);
-                } else {
-                    TextureNode::EngineSlot *slot =
-                        node->ensureEngineSlot(preview, w, rhi, &error);
-                    if (!slot) {
-                        qWarning().noquote() << "[texture] engine slot import failed:"
-                                             << error;
-                        m_engineSource->noteAcquireFailure(FERROUS_E_ENGINE);
-                        bridge->previewSharedRelease(preview.generation);
-                        if (node->engineFresh(freshWindow))
-                            return node;
-                    } else {
-                        node->beginEngineFrame(preview, slot);
-                        node->noteEngineFrame();
-                        m_engineSource->noteFrame(preview.serial,
-                                                  int(preview.width),
-                                                  int(preview.height),
-                                                  preview.slot,
-                                                  preview.generation);
-                        setHasFrame(true);
-                        static quint64 loggedGeneration = 0;
-                        if (loggedGeneration != preview.generation) {
-                            loggedGeneration = preview.generation;
-                            qInfo().noquote()
-                                << "[texture] engine shared frame"
-                                << preview.width << "x" << preview.height
-                                << "BGRA8 gen" << preview.generation << "slot"
-                                << preview.slot << "signal"
-                                << preview.signal_value << "qtTexture"
-                                << static_cast<const void *>(node->texture());
-                        }
-                        return node;
-                    }
-                }
-            }
+            && rhi->backend() == QRhi::D3D11 && node->engineFresh(freshWindow)) {
+            m_enginePainted.store(true, std::memory_order_relaxed);
+            setHasFrame(true);
+            return node;
         }
+        // No ring frame on screen yet (first paint, a dock open or float, a new generation, a
+        // stall): fetch one here, in the sync, so the first picture is drawn by this very frame
+        // instead of one present later. Only cold paints bind during the sync; the steady state
+        // prefetches above.
+        if (bridge && bridge->previewSharedResolved() && rhi
+            && rhi->backend() == QRhi::D3D11
+            && !m_enginePainted.load(std::memory_order_relaxed)) {
+            if (node->acquireEngineFrame(false)) {
+                m_enginePainted.store(true, std::memory_order_relaxed);
+                setHasFrame(true);
+                return node;
+            }
+            // The ring refused this paint (no generation published yet, or every consumer of it
+            // leased): afterFrameEnd must not ask again for the same frame, or a stalled ring pays
+            // two acquires per painted frame.
+            m_acquireAttempted = true;
+        }
+        // No fresh ring frame (a stall, a generation change, a recovery): the local gradient is
+        // what the pane shows, so the tick must not pace it.
+        m_enginePainted.store(false, std::memory_order_relaxed);
+    } else {
+        // The ring is not the source at all (disabled, or the adapters disagree): the local
+        // gradient is what this item draws, so the tick has to keep asking every 16 ms.
+        m_enginePainted.store(false, std::memory_order_relaxed);
     }
+
+    // The ring is not the picture this frame. Its prefetched lease (if any) is finished by the next
+    // afterFrameEnd, which is after this frame's submission - never here: the bound texture may
+    // still be the one the render is about to sample, and signalling its fence free from the sync
+    // would let the producer overwrite a slot the GPU has not read yet.
 
     // ------------------------------------------------- local gradient fallback
     if (!m_producer)
@@ -1178,6 +1774,9 @@ QSGNode *TextureItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
     }
 
     setHasFrame(true);
+    // The local gradient is what the pane now shows: its picture is redrawn in place under the
+    // keyed mutex, so the tick must keep requesting a frame every 16 ms (never pace it).
+    m_enginePainted.store(false, std::memory_order_relaxed);
     qInfo().noquote() << "[texture] imported" << frame.width << "x" << frame.height
                       << VideoProducer::formatName(frame.format) << "via"
                       << node->path() << "gen" << frame.generation
@@ -1190,6 +1789,10 @@ void TextureItem::onNodeDestroyed(TextureNode *node)
     if (m_node == node) {
         m_node = nullptr;
     }
+    m_enginePainted.store(false, std::memory_order_relaxed);
+    m_wantFrame.store(false, std::memory_order_relaxed);
+    // The lease gate is deliberately NOT touched here: ~TextureNode calls this before it releases
+    // the CPU lease, and that release has to be the one that claims the gate or the lease leaks.
 }
 
 void TextureItem::releaseResources()

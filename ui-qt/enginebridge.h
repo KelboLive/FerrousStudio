@@ -371,6 +371,12 @@ public:
     int previewSharedDisable();
     int previewSharedAcquire(FerrousSharedPreview *out);
     int previewSharedRelease(quint64 generation);
+    // The GUI tick's release: the same call, but it never waits longer than `timeoutMs` for
+    // m_engineMutex and answers FERROUS_E_BUSY instead of queueing behind another thread (0 =
+    // do not wait at all). The tick retries on its next 16 ms pass, so a busy answer is never a
+    // lost release. The scene-graph render thread keeps the unbounded call: it is the side the
+    // engine is waiting on, and it must not give up.
+    int previewSharedReleaseBounded(quint64 generation, int timeoutMs);
 
     // ---- Target-named shared preview (docs/PLAN-STUDIO-RENDER.md §5) --------
     // The calls above stay "program". These name the target and are what the
@@ -392,16 +398,32 @@ public:
     // a set of consumers: the first owner enables the ring, the last one disables it, and an owner
     // that stops drawing withdraws only its own interest. Without this, closing a projector would
     // turn off the ring the Preview dock is still drawing (and a hidden pane would starve a
-    // projector). `consumers` deliberately stays 1: the engine hands the consumer index out by
-    // the number of leases currently held (ferrous-engine `acquire_shared_target`), so two
-    // per-frame consumers on one target cannot hold stable indices; the second one gets
-    // FERROUS_E_AGAIN and paints again on its next tick. The projector controller asks for one
-    // lease per open window (plus the Preview dock when it holds the same ring); the engine
-    // serves up to four, and the acquire result carries each lessor's consumer index.
+    // projector).
+    //
+    // The ring's `consumers` is a property of the *ring*: every window that may hold a lease at
+    // the same time needs a fence of its own, or two windows share one (the engine hands out the
+    // consumer index from the live lease count, `acquire_shared_target`, and a generation whose N
+    // consumers are all leased refuses the N+1th with FERROUS_E_AGAIN). So an owner asks for the
+    // count it needs: the projector controller for its open windows plus this dock, and the
+    // Preview pane for its painting + prefetched lease (kPreviewPaneConsumers, AUDIT-PREVIEW C1).
+    // A join never lowers the count; a join that needs more reshapes the generation once.
     enum ProgramRingOwner {
         PreviewPaneRing = 0,
         ProjectorRing = 1,
     };
+
+    // The engine's cap on leases per generation (ferrous-render `MAX_CONSUMERS`). The shell must
+    // never ask for more: the acquire that finds all of them leased answers FERROUS_E_AGAIN.
+    static constexpr quint32 kMaxConsumers = 4;
+
+    // What the Preview pane needs while it draws the program ring: its lease now spans a frame
+    // boundary (the prefetched frame is taken at afterFrameEnd and sampled by the next present), so
+    // an acquire can land while that one is still open - this pane's own next prefetch after a
+    // stall or a skipped present, or a projector sharing the ring. At one consumer those answer
+    // FERROUS_E_AGAIN and the picture stops advancing (PREVIEW-CADENCE-ATTEMPT.md, attempt 2).
+    // `textureitem.cpp` `acquireEngineFrame` is where that lifetime comes from.
+    static constexpr quint32 kPreviewPaneConsumers = 2;
+
     int previewSharedEnableFor(ProgramRingOwner owner, quint32 width, quint32 height,
                                quint32 format, quint32 consumers = 1);
     int previewSharedDisableFor(ProgramRingOwner owner);
@@ -412,6 +434,10 @@ public:
     // Whether any shell consumer wants the program ring, and how many do (diagnostics/verify).
     Q_INVOKABLE bool programRingWanted();
     Q_INVOKABLE int programRingOwnerCount();
+    // The count an owner's request is actually made with: its own ask, raised to that owner's
+    // requirement (the Preview pane cannot prefetch without its second lease) and clamped to the
+    // engine's cap. Never lower than 1, so a stale ask cannot withdraw the ring's fence set.
+    static quint32 ringConsumersFor(ProgramRingOwner owner, quint32 asked);
 
     // Tells the engine which CPU preview canvases the shell still reads.
     // `ferrous_preview_set_config` runs the 1280-px compose pass, the BGRA
@@ -864,7 +890,10 @@ private:
     // Serialises engine-handle use against destroy()/probe() on the GUI thread.
     mutable QMutex m_engineMutex;
     // True while reset() holds m_engineMutex and m_destroy joins the render thread.
-    // previewSharedAcquire/Release refuse instead of blocking on the held mutex.
+    // previewSharedAcquire/Release refuse instead of blocking on the held mutex. The longest hold
+    // is a preview FFI call, which itself never waits on the engine (the FFI answers FERROUS_E_BUSY
+    // from a try_lock); the GUI tick still uses previewSharedReleaseBounded so a future long hold
+    // there cannot freeze the window.
     std::atomic<bool> m_engineDestroying{false};
     quint64 m_engineEpoch = 0;
     // Bit per ProgramRingOwner; reset with the engine handle (a new handle has no ring).
@@ -880,6 +909,9 @@ private:
         bool valid = false;
     };
     ProgramRingShape m_programRingShape;
+    // The consumer count the last "program ring" evidence line reported, so the idempotent enable
+    // (and the stall recovery) does not log the same shape every retry.
+    quint32 m_programRingLoggedConsumers = 0;
     // Worker body of previewSharedEnableFor/previewSharedReRequestFor, called with the mutex held.
     int enableProgramRingLocked(quint32 width, quint32 height, quint32 format, quint32 consumers);
 

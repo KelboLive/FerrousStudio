@@ -108,6 +108,15 @@ texture imports/s, memory, resize time, idle cost.
   cadence-per-target, not serial-only).
 - **Class:** throughput (UI) + idle.
 
+**Status 2026-12-07 (C1 and C2 landed together, attempt 3):** the pane now holds two leases on the
+programme ring (`EngineBridge::ringConsumersFor`: pane 2, projectors add their count, clamp 4, a join
+never lowers), prefetches the next slot in `afterFrameEnd`, and paces the driver at the ring's
+measured fps. Measured `--bench`: **compositor 95–98 → 35–37 fps** at a 30 fps ring (95–98 was 3.2×),
+`asks 31–32 = paints 31–32` against 29–31 ring frames/s, presents per paint **2.0 → 1.16**, ring
+advancing, no stall, `leaseMs 1–34`, engine line `consumer 0 / 2`. With the mixer dock hidden the
+window tracks the ring ~1:1 (26–35 vs 27–31), so the remaining frames are other UI repaints. Measurement
+detail and the attempt-1/2 post-mortems: `PREVIEW-CADENCE-ATTEMPT.md`.
+
 ---
 
 ### C3 — The program picture is composited through an offscreen layer with a mask, once per present

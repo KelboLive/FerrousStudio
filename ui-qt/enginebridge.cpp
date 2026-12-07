@@ -610,6 +610,7 @@ void EngineBridge::reset()
             // A new handle starts with no ring. The consumers re-request on the epoch change; a
             // stale owner bit here would tell them the ring was already on.
             m_programRingOwners = 0;
+            m_programRingLoggedConsumers = 0;
         }
         if (engineHandle != nullptr && m_destroy != nullptr) {
             QElapsedTimer joinClock;
@@ -5135,7 +5136,7 @@ int EngineBridge::enableProgramRingLocked(quint32 width, quint32 height, quint32
     config.max_fps = ringFps;
     // One fence (and one lease) per concurrent consumer. The engine reshapes the generation when
     // this changes; every holder re-opens the new generation by id.
-    const quint32 clamped = std::clamp(consumers, quint32(1), quint32(4));
+    const quint32 clamped = std::clamp(consumers, quint32(1), kMaxConsumers);
     config.consumers = clamped;
     const qint32 code = m_previewEnable(m_engine, &config);
     if (code == FERROUS_OK || code == FERROUS_E_AGAIN) {
@@ -5144,8 +5145,30 @@ int EngineBridge::enableProgramRingLocked(quint32 width, quint32 height, quint32
         m_programRingShape.format = format;
         m_programRingShape.consumers = clamped;
         m_programRingShape.valid = true;
+        // Evidence for the consumer arithmetic: one line per shape, not per retry (the enable is
+        // idempotent and the stall recovery can call it several times a second).
+        if (m_programRingLoggedConsumers != clamped) {
+            m_programRingLoggedConsumers = clamped;
+            const QString size = (width == 0 || height == 0)
+                                     ? QStringLiteral("compositor canvas")
+                                     : QStringLiteral("%1x%2").arg(width).arg(height);
+            qInfo().noquote() << "[engine-preview] program ring" << size
+                              << "BGRA8 | consumers" << clamped << "| max_fps"
+                              << (ringFps == 0 ? QStringLiteral("engine default")
+                                               : QString::number(ringFps));
+        }
     }
     return code;
+}
+
+quint32 EngineBridge::ringConsumersFor(ProgramRingOwner owner, quint32 asked)
+{
+    // The Preview pane's own requirement is a floor rather than a value it passes: its enable call
+    // lives in EnginePreviewSource, which has no lease of its own to count, while the pane holds a
+    // painting lease and a prefetched one at the same time (textureitem.cpp
+    // `acquireEngineFrame`).
+    const quint32 floor = owner == PreviewPaneRing ? kPreviewPaneConsumers : 1u;
+    return std::clamp(std::max(asked, floor), quint32(1), kMaxConsumers);
 }
 
 int EngineBridge::previewSharedEnableFor(ProgramRingOwner owner, quint32 width, quint32 height,
@@ -5157,7 +5180,7 @@ int EngineBridge::previewSharedEnableFor(ProgramRingOwner owner, quint32 width, 
     // that owner), so this one joins rather than re-enabling and publishing a new generation.
     const bool others = (m_programRingOwners & ~bit) != 0;
     m_programRingOwners |= bit;
-    const quint32 wanted = std::clamp(consumers, quint32(1), quint32(4));
+    const quint32 wanted = ringConsumersFor(owner, consumers);
     if (others) {
         // Join when the live generation already serves enough leases and the shape matches. A
         // larger consumer count is the one join that has to reshape: the engine rebuilds the
@@ -5202,7 +5225,7 @@ int EngineBridge::previewSharedReRequestFor(ProgramRingOwner owner, quint32 widt
     if (disabled != FERROUS_OK && disabled != FERROUS_E_NOT_RUNNING)
         qInfo().noquote() << "[engine-preview] re-request: disable ->"
                           << codeName(disabled);
-    return enableProgramRingLocked(width, height, format, consumers);
+    return enableProgramRingLocked(width, height, format, ringConsumersFor(owner, consumers));
 }
 
 bool EngineBridge::programRingWanted()
@@ -5267,6 +5290,21 @@ int EngineBridge::previewSharedRelease(quint64 generation)
     return m_previewRelease(m_engine, generation);
 }
 
+int EngineBridge::previewSharedReleaseBounded(quint64 generation, int timeoutMs)
+{
+    // Same contract as previewSharedRelease, with the one difference the GUI tick needs: it gives
+    // up on the mutex instead of waiting for it. Nothing is called into the engine on a busy answer.
+    if (m_engineDestroying.load(std::memory_order_acquire))
+        return FERROUS_E_NOT_RUNNING;
+    if (!m_engineMutex.tryLock(timeoutMs))
+        return FERROUS_E_BUSY;
+    const qint32 code = (m_engine == nullptr || m_previewRelease == nullptr)
+                            ? FERROUS_E_UNSUPPORTED
+                            : m_previewRelease(m_engine, generation);
+    m_engineMutex.unlock();
+    return code;
+}
+
 bool EngineBridge::previewSharedTargetResolved() const
 {
     return previewSharedResolved() && m_previewEnableTarget != nullptr
@@ -5298,6 +5336,11 @@ int EngineBridge::previewSharedEnableTarget(const QString &target, quint32 width
         return (ok && parsed <= 240) ? quint32(parsed) : quint32(30);
     }();
     config.max_fps = ringFps;
+    // One lease per target: the studio and vertical items acquire inside their paint and hold the
+    // lease only until that frame's afterFrameEnd, so there is never a second concurrent lease to
+    // give a fence to (docs/wip/perf/PREVIEW-CADENCE-ATTEMPT.md: a prefetch lease on a
+    // one-consumer ring starves every later acquire of the generation). They stay single-lease
+    // until those rings are raised and their slot caches are keyed by consumer index.
     config.consumers = 1;
     return m_previewEnableTarget(m_engine, name.constData(), &config);
 }

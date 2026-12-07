@@ -42,23 +42,23 @@ struct FerrousSharedPreview;
 // per slot (crates/ferrous-render/src/shared.rs, `SharedSlot::fences`): consumer k waits for
 // `signal_value` on *its* fence and signals `free_value` on that same fence, and the producer only
 // waits on the fences of consumers that actually acquired the slot. Every open projector window is
-// one consumer, so the controller asks for `desiredConsumers()` (one per open window, plus the
-// Preview dock when it draws the same ring, clamped to [1, kMaxOpen]) and, once the ring serves N,
-// N windows draw concurrently instead of time-sharing.
+// one consumer; the Preview dock is asked for as two (its lease spans a frame boundary, so an
+// acquire can land while it is open - EngineBridge::kPreviewPaneConsumers), so the controller asks
+// for `desiredConsumers()` (one per open window, plus two for the dock when it draws the same ring,
+// clamped to the engine's MAX_CONSUMERS) and, once the ring serves N, N windows draw concurrently
+// instead of time-sharing.
 // `acquire_shared_target` names the index per lease (`FerrousSharedPreview::consumer_index`, which
 // is the number of leases held on the generation at that instant), so the Qt-side cache key is the
 // whole lease identity: (generation, ring slot, consumer_index). A window that is handed a
 // different index than last frame opens that index's fence as a new cache entry rather than
 // waiting on a value another consumer owns.
 //
-// Until EngineBridge passes the count (its `enableProgramRingLocked` still sets
-// `config.consumers = 1`), the ring serves one lease: the second window's acquire answers
-// FERROUS_E_AGAIN for the frames it collides on, which is safe - it keeps its last picture and
-// paints again on its next tick, and the card says the ring is shared. PROJECTOR-OUTPUT.md §2/§7
-// records that gap. Raising the count also needs the Preview dock's node (`textureitem.cpp`) to key
-// its fence/QSGTexture cache by consumer index: at more than one consumer the dock can be handed
-// consumer 1 while its cache still holds consumer 0's fence. Projector windows are already correct
-// (the key below), so that is the only other consumer to move.
+// When the generated count is short of what the shell asked for (a dock joining after the windows
+// raised nothing, or more than four windows' worth of leases), the acquire answers FERROUS_E_AGAIN
+// for the frames it collides on, which is safe - the window keeps its last picture and paints again
+// on its next tick, and the card says the ring is shared. PROJECTOR-OUTPUT.md §2/§7 records the
+// gap. The Preview dock keys its fence/QSGTexture cache by consumer index too, so a lease handed to
+// consumer 1 does not reuse consumer 0's fence.
 //
 // Targets: `program` is projected from the engine's program ring. `scene` and `multiview` need an
 // engine target and a grid compose that this engine does not publish (there is no `scene:{name}`
@@ -195,10 +195,11 @@ public:
     Q_INVOKABLE void noteProjectorRemoved(int index);
     Q_INVOKABLE bool isIndexOpen(int index) const;
     Q_INVOKABLE int slotForIndex(int index) const;
-    // How many consumer leases the windows need: one per open projector window, plus the Preview
-    // dock when it draws the same program ring; clamped to [1, kMaxOpen] (kMaxOpen is the engine's
-    // MAX_CONSUMERS). This is what the ring is requested with, and what `ringConsumers()` is
-    // compared against for the per-window state text and the evidence report.
+    // How many consumer leases the windows need: one per open projector window, plus what the
+    // Preview dock needs for the same program ring (two: it paints one lease and prefetches the
+    // next); clamped to [1, EngineBridge::kMaxConsumers] (the engine's MAX_CONSUMERS). This is what
+    // the ring is requested with, and what `ringConsumers()` is compared against for the per-window
+    // state text and the evidence report.
     Q_INVOKABLE int desiredConsumers() const;
     // How many consumers the ring's current generation actually serves, as reported by the last
     // successful acquire (0 until one answered, i.e. "not known yet").

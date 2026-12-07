@@ -188,3 +188,13 @@ Still open (needs a QSG change, not a timer): rebind the slot texture during syn
 `beforeRendering`, or wrap the shared texture in one `QSGDynamicTexture` whose update does not mark
 the node dirty. Until then the UI composites each preview frame twice. Measure with `nvidia-smi`
 GPU-busy before/after; the app's fps readout counts swaps, not painted frames.
+
+**Resolved 2026-12-07 (C1 + C2, `PREVIEW-CADENCE-ATTEMPT.md` attempt 3).** The bind moved out of the
+paint: the pane holds two leases (painting + prefetched) and `setTexture` for the next slot lands in
+`afterFrameEnd`, before the next sync, so it no longer schedules a second composite. The driver also
+paints at the ring's measured rate instead of 60 Hz. Measured `--bench` at a 30 fps ring: window
+**95–98 → 35–37 fps** with the default composition, `asks 31–32 = paints 31–32` vs 29–31 ring
+frames/s, presents per paint **2.0 → 1.16**, no stall or keyed-mutex timeout (one cold-start
+`AcquireSync` before the first shared frame). With the mixer dock hidden the window tracks the ring
+1:1 (26–35 vs 27–31), so the leftover frames are other UI repaints, not the preview. The `nvidia-smi`
+GPU-busy delta this section asked for is still owed; the swap count is the app-side evidence.

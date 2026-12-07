@@ -565,13 +565,18 @@ int ProjectorOutputController::slotForIndex(int index) const
 
 int ProjectorOutputController::desiredConsumers() const
 {
-    // One consumer lease per open window: a second window needs its own fence, or it can only
-    // time-share the first one's. The Preview dock is one more when it owns the same ring - the
-    // consumer count is a property of the ring, not of this controller, so sizing it for the
-    // projectors alone would leave the dock sharing a lease with a projector.
-    // kMaxOpen is the engine's MAX_CONSUMERS (4); with the dock drawing the ring too, four
-    // projectors plus the dock is one more consumer than the engine can serve, and the extra one
-    // falls back to FERROUS_E_AGAIN (safe, but a reason to keep the shell's cap in mind).
+    // Every window that may hold a lease at the same time needs its own fence: one per open
+    // projector window, plus what the Preview dock needs for the same ring - two, because its lease
+    // now spans a frame boundary and a second acquire can land while it is open (see
+    // EngineBridge::kPreviewPaneConsumers and docs/wip/perf/AUDIT-PREVIEW.md C1). The count is a
+    // property of the ring, not of this controller, so sizing it for the projectors alone would
+    // leave the dock sharing a fence with a projector, and at one consumer the dock's own next
+    // acquire answers FERROUS_E_AGAIN and its picture stops advancing.
+    //
+    // Clamped to the engine's MAX_CONSUMERS (EngineBridge::kMaxConsumers). Four projectors plus the
+    // dock's two leases are six consumers' worth of leases for four fences: the acquires past the
+    // fourth answer FERROUS_E_AGAIN, which is safe - that window keeps its last picture and asks
+    // again on its next tick - and the ring never serves fewer than it should.
     int consumers = openCount();
     if (m_bridge != nullptr) {
         const int owners = m_bridge->programRingOwnerCount();
@@ -580,9 +585,9 @@ int ProjectorOutputController::desiredConsumers() const
         // is drawing the same ring.
         const bool dockOwnsRing = m_ringRequested ? owners > 1 : owners > 0;
         if (dockOwnsRing)
-            ++consumers;
+            consumers += int(EngineBridge::kPreviewPaneConsumers);
     }
-    return std::clamp(consumers, 1, kMaxOpen);
+    return std::clamp(consumers, 1, int(EngineBridge::kMaxConsumers));
 }
 
 int ProjectorOutputController::ringConsumers() const
@@ -833,6 +838,15 @@ void ProjectorOutputController::poll()
     refreshScreens();
 
     if (openCount() > 0 && !m_ringRequested && !m_ringFailed)
+        requestRing();
+
+    // A join by the Preview dock raises the count this ring has to serve (see desiredConsumers):
+    // the dock's own enable only reshapes the generation to *its* requirement, so the window set
+    // asks for the raised count here, once. Without this the dock's painting + prefetched lease
+    // would take both fences of a two-consumer ring and every window's acquire would answer
+    // FERROUS_E_AGAIN until the dock stopped drawing.
+    if (m_ringRequested && !m_ringFailed && openCount() > 0
+        && desiredConsumers() > m_consumersRequested)
         requestRing();
 
     // Stall recovery, the same rule as the Preview dock: a requested ring that never delivers (or

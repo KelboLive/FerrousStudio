@@ -274,6 +274,11 @@ void SharedPreviewController::foldGpuState()
     // has published. While recovering it only keeps the last frame.
     if (m_engine)
         m_engine->noteGpuState(epoch, recovering);
+    if (m_engine && cpuFallback)
+        // The rebuild itself says there is no ring behind this epoch (compositor creation failed):
+        // nothing to re-open, so the banner can clear at once instead of waiting for an acquire
+        // that can only answer unsupported.
+        m_engine->noteNoRing(reason);
 
     const bool reopen = m_engine != nullptr && m_engine->reopenPending();
     const bool bannerVisible = available && (recovering || reopen);
