@@ -52,9 +52,9 @@ payload: ferrous_qt.exe 15,189,504 bytes, SHA-256 2B0D0049D4B848602F6D549BC94849
          1,445 files / 390.27 MB (including vc_redist.x64.exe, 17.99 MB)
 ```
 
-That hash is a local sample of one build, not a release checksum. The Setup is
-unsigned (`docs/BETA-RELEASE.md` §4): publish its SHA-256 next to the download
-instead of adding a certificate.
+That hash is a local sample of one build, not a release checksum. The Setup is self-signed by the
+owner decision of 2026-12-07 ([`SIGNING.md`](SIGNING.md), `PRODUCT-DECISIONS.md` #1); publish its
+SHA-256 next to the download as well, because a self-signed certificate still warns on SmartScreen.
 
 ## The installer script, and what changed
 
@@ -66,7 +66,7 @@ every FFI/runtime the package stages is installed by construction.
 
 What the compile-time guard adds is proof the payload is actually complete
 before a Setup is produced. `installer/payload.files.iss` is generated from
-`installer/payload.manifest.json` (52 entries: `ferrous_qt.exe`, all fifteen
+`installer/payload.manifest.json` (54 entries: `ferrous_qt.exe`, all sixteen
 `ferrous_*_ffi.dll`, `ffmpeg.exe`, `ferrous_vcam.dll`, `ferrous-obs-host.exe`,
 `WebView2Loader.dll`, `kddockwidgets-qt62.dll`, the `com\kdab\dockwidgets` QML
 module, the test VST3 bundle, `web\browser-home.html`, the Qt runtime/QML
@@ -78,8 +78,8 @@ Changes made while validating this payload:
 - `installer/payload.files.iss` was **stale** versus the manifest (one
   `Qt6QuickEffects.dll` note still mentioned a removed `MultiEffect` use). It was
   regenerated with `pwsh -NoProfile -File tools/update-payload-files.ps1`;
-  `tools/check-payload-parity.ps1` now passes (`52 files, 15 FFI DLLs,
-  13 licences`, installer guard current, cmake/CI crate lists 15/15).
+  `tools/check-payload-parity.ps1` now passes (`54 files, 16 FFI DLLs,
+  14 licences`, installer guard current, cmake/CI crate lists 16/16).
 - No functional `.iss` change was needed. The install/uninstall paths, the vcam
   registration/unregistration, the shortcuts and the uninstall entry all match
   the current payload and shell code (checked against `ui-qt/main.cpp`,
@@ -223,8 +223,10 @@ This is the same machine-wide registration the classic app makes from
 `ShellExecuteW("runas", "regsvr32")`).
 
 The installer offers the registration as a task (`Register the virtual
-camera`, default on, hidden on Windows 10 because `MFCreateVirtualCamera` needs
-build 22000). After the files are copied it runs
+camera`, currently default on, hidden on Windows 10 because `MFCreateVirtualCamera` needs
+build 22000). Owner decision 2026-12-07 (`PRODUCT-DECISIONS.md` #7): the task becomes **opt-in**
+(`unchecked`), because registration is machine-wide and needs elevation; the `.iss` change is on the
+lane's patch list and is not applied in this tree yet. After the files are copied it runs
 `regsvr32 /s "<app>\ferrous_vcam.dll"`; declining the elevation prompt leaves
 the rest of the install complete with a message. The uninstaller unregisters at
 `usUninstall` (before the DLL is deleted) and only when the CLSID points at
@@ -368,7 +370,10 @@ must still show:
 8. **Running guard**: install and uninstall must refuse while either shell runs.
 9. **Coexistence**: install both shells, run both, uninstall each and confirm
    the other is unaffected (including the `%APPDATA%\Ferrous` caveat above).
-10. **Unsigned Setup**: SmartScreen "unknown publisher"; publish the SHA-256.
+10. **Self-signed Setup**: before the certificate is trusted, SmartScreen warns and
+    the publisher is unknown; after trusting the published `.cer`, Properties
+    reads `Valid` with `CN=Ferrous Studio (Kelbo Live)`, and SmartScreen may still
+    warn. Publish the SHA-256 either way (`docs/SIGNING.md`).
 
 ## Remaining CI and signing work
 
@@ -380,11 +385,17 @@ Not done here, and required before this can be a published preview:
    Keep this job separate from the egui `Package`/release job. Use the absolute
    ISCC path or add its directory to the job's `PATH` (the installer itself
    never edits the machine's `PATH`).
-2. **Signing:** Authenticode-sign `ferrous_qt.exe`, `ferrous_ffi.dll` and the
-   installer. Sign the payload before compiling the installer so the embedded
-   files are signed. Leave Qt/KDDockWidgets DLLs as shipped (or sign them in a
-   separate policy step); never hash-lock or anti-tamper them. Publish SHA-256
-   for the installer and zip rather than signing the zip itself.
+2. **Signing: implemented, opt-in** (`docs/SIGNING.md`). `pwsh -File
+   tools/package-qt.ps1 -Sign` signs `ferrous_qt.exe`, all fifteen
+   `ferrous_*_ffi.dll`, `ferrous_vcam.dll` and `ferrous-obs-host.exe` before the
+   zip; compile the Setup from that payload, then sign it **after** ISCC with
+   `pwsh -File tools/ferrous-sign.ps1 Sign -SetupOnly`. The script deliberately
+   has no `SignTool=` directive (an undefined sign tool aborts an unsigned
+   compile, measured ISCC exit 2) and does not sign the uninstaller Inno
+   generates. Leave Qt/KDDockWidgets/WebView2Loader DLLs as shipped; never
+   hash-lock or anti-tamper them. Publish SHA-256 for the installer and zip
+   rather than signing the zip itself. A self-signed certificate still warns on
+   SmartScreen: do not describe the build as reputation-signed.
 3. **Clean-machine run** of the checklist above.
 4. **Qt pin/SBOM/source offer:** pin the Qt version and package hash, publish the
    SBOM and the Qt corresponding-source offer (see `docs/QT-LICENSING.md`).

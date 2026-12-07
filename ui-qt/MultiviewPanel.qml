@@ -4,19 +4,27 @@ import QtQuick.Layouts
 
 // Multiview / projector panel (`multiview` dock).
 //
-// The canvas preview is drawn **only** from `multiviewBridge.tiles`, which is a
-// projection of `ferrous.multiview.geometry/1`. No cell, gap, margin or tile
-// size is recomputed here: the same config JSON and geometry JSON are what the
-// future P1-6 auxiliary renderer will consume, so the preview cannot disagree
-// with the output.
+// The canvas is drawn from `multiviewBridge.tiles`, which is a projection of
+// `ferrous.multiview.geometry/1`. No cell, gap, margin or tile size is recomputed
+// here: the same config JSON and geometry JSON are what the auxiliary renderer
+// consumes, so the preview cannot disagree with the output.
 //
-// This panel edits and previews configuration. The P1-6 *grid* renderer that draws real scene
-// textures into these rectangles still does not exist (no engine grid compose), so the canvas
-// remains a geometry schematic. Projectors are real: a projector card opens a
-// ProjectorWindow (ProjectorWindow.qml) that draws the engine's program shared ring — the same
-// BGRA8 texture the Preview dock samples — through ProjectorOutputController. A scene or multiview
-// projector is refused with the engine reason instead of faked. See
-// docs/wip/ui-parity/PROJECTOR-OUTPUT.md.
+// The grid is **live**, and since tier (b) each tile shows its own picture
+// (docs/wip/perf/MULTIVIEW-DESIGN.md §4.3). `MultiviewTextureItem` leases the engine's **tile
+// sheet**: one ring at `columns * tile_w` by `rows * tile_h`, in which the engine composes the
+// source named for each tile alone, at tile size, into that tile's cell. Every tile samples its own
+// cell (the geometry's `dest_rect`/`uv`, remapped into the cell) — so N tiles can show N different
+// sources while the programme compose is untouched: the sheet is not a canvas target and never
+// joins `force_base`. When the shell or the adapter cannot serve the sheet the item falls back to
+// T0 (§4.1: the shared programme ring in every tile) and the chip says so — it never labels the
+// programme picture as per-scene.
+//
+// The geometry/schematic tiles remain the honest fallback for every state a ring cannot serve
+// (FFI or engine absent, a CPU compositor, an adapter mismatch, a stalled ring): the picture is
+// only hidden by the live item while `hasFrame` is true, and the chip carries the item's own state
+// text. Projectors stay real: a projector card opens a ProjectorWindow (ProjectorWindow.qml) that
+// draws the same ring through ProjectorOutputController. A scene or multiview projector is refused
+// with the engine reason instead of faked. See docs/wip/ui-parity/PROJECTOR-OUTPUT.md.
 //
 // The preview keeps a 16:9 canvas at every dock size (the grid is a projection
 // of the output canvas, not of the panel's shape). A wide dock puts the tile
@@ -60,6 +68,62 @@ Rectangle {
     // Preset chips and the grid preset need room; below this the header folds
     // them into one menu so the 30 px row never wraps.
     readonly property bool chipsFit: root.width >= 420
+
+    // ---- live grid (T0, docs/wip/perf/MULTIVIEW-DESIGN.md §4.1) ------------------
+    // The programme picture itself: the grid samples the shared D3D12 ring the compositor is
+    // already publishing, one texture with one quad per tile at the geometry's dest_rect/uv. No
+    // engine compose, no copy and no read-back runs for this dock, and the ring ownership is
+    // withdrawn the moment the dock closes, another tab becomes current, or the window is
+    // minimised (the item watches its own effective visibility and the window's).
+    //
+    // The item is C++ (`MultiviewTextureItem`): QML cannot name an item this build registers no
+    // module type for, so the engine bridge hands one over. `hasFrame` is the item's own report of
+    // the last ring lease, never a promise: until it is true the schematic below is what is drawn,
+    // and the chip says why it is not.
+    property var liveGrid: null
+    readonly property bool livePicture: root.liveGrid !== null
+                                        && root.liveGrid.hasFrame === true
+    readonly property string liveGridState: root.liveGrid !== null
+                                            ? String(root.liveGrid.stateText) : ""
+
+    function ensureLiveGrid() {
+        if (root.liveGrid === null && engineBridge !== null)
+            root.liveGrid = engineBridge.createMultiviewGridItem(previewCanvas)
+        root.syncLiveGrid()
+    }
+
+    // The tile rows the panel already draws are the geometry's, and their destX/destY/destWidth/
+    // destHeight plus u0..v1 are exactly the `dest_rect`/`uv` of the sheet document for the same
+    // config and sheet: crates/ferrous-multiview/src/sheet.rs re-projects the geometry and its
+    // tests pin the equality. One placement source, no second grid implementation.
+    function syncLiveGrid() {
+        if (root.liveGrid === null)
+            return
+        root.liveGrid.tiles = multiviewBridge.tiles
+        root.liveGrid.sheetWidth = multiviewBridge.canvasWidth
+        root.liveGrid.sheetHeight = multiviewBridge.canvasHeight
+        // Tier (b): one picture per tile at tile size, composed into one sheet. The item samples
+        // each tile's own cell, so it needs the resolved grid (the geometry's, which is what the
+        // engine places the cells with: `index % columns`, `index / columns`; the config's
+        // `columns` is 0 while Auto grid derives it). While the bridge cannot serve a sheet the
+        // item stays on T0's programme ring and says so (`live programme (no tile sheet)`).
+        const cells = multiviewBridge.grid
+        const columns = (cells && cells.columns !== undefined && cells.columns > 0)
+                        ? cells.columns : multiviewBridge.columns
+        const rows = (cells && cells.rows !== undefined && cells.rows > 0)
+                     ? cells.rows : multiviewBridge.rows
+        root.liveGrid.tileColumns = columns
+        root.liveGrid.tileRows = rows
+        root.liveGrid.tileSheet = true
+    }
+
+    Connections {
+        target: multiviewBridge
+
+        // Re-arms the item if construction could not create it (no bridge yet) and feeds it the
+        // new geometry rows. Cheap: assignment, no geometry is derived here.
+        function onGeometryChanged() { root.ensureLiveGrid() }
+    }
 
     // The last tile row whose menu is open.
     property int selectedTile: -1
@@ -120,6 +184,9 @@ Rectangle {
     Component.onCompleted: {
         SourceProjectorController.engineObject = engineBridge
         SourceProjectorController.setWindowFactory(sourceProjectorComponent)
+        // The live grid item needs the preview canvas, which exists by now (children complete
+        // before their parent). Its ring stays off until the dock is actually visible.
+        root.ensureLiveGrid()
     }
 
     // The controller's own state for one multiview projector row, or null when it is closed.
@@ -393,10 +460,22 @@ Rectangle {
 
                 StatusChip {
                     Layout.alignment: Qt.AlignVCenter
-                    // The canvas below is a geometry schematic, not a rendered grid (the engine has
-                    // no grid compose); projectors, by contrast, are real program windows.
-                    text: qsTr("grid schematic")
-                    tone: Theme.warn
+                    // Tier (b): every tile samples its own picture (the engine composes one per
+                    // tile at tile size into the grid's sheet). Until the bridge can serve that
+                    // sheet the item keeps T0 - the programme canvas in every tile - and the chip
+                    // names which one is actually on screen, never the one that is not.
+                    text: root.livePicture ? root.liveGridState
+                                           : (root.liveGridState !== "" ? root.liveGridState
+                                                                        : qsTr("grid schematic"))
+                    tone: root.livePicture ? Theme.ok : Theme.warn
+                    Accessible.description: root.livePicture
+                                           ? (root.liveGridState === qsTr("live tile sheet")
+                                              ? qsTr("Every tile samples its own source, composed at "
+                                                     + "tile size by the engine's grid.")
+                                              : qsTr("Every tile samples the on-air programme ring; "
+                                                     + "per-scene tiles need the engine's tile sheet."))
+                                           : qsTr("Geometry schematic: no shared ring is being "
+                                                  + "drawn into this canvas.")
                 }
 
                 StatusChip {
@@ -592,14 +671,85 @@ Rectangle {
                         }
                     }
 
-                    // One delegate per geometry tile. `clip: true` makes a `cover`
-                    // fit overflow exactly as the renderer will clip it.
+                    // ---- tile cards (below the live picture) -------------------
+                    // One card per geometry tile: the fill only, so a live picture above it is not
+                    // covered. In `contain` the card shows through as the letterbox bars, exactly
+                    // as the output canvas will show its background.
                     Repeater {
                         model: multiviewBridge.tiles
 
                         Rectangle {
-                            id: tileCell
+                            x: modelData.x
+                            y: modelData.y
+                            width: modelData.width
+                            height: modelData.height
+                            color: Theme.shade(Theme.surface,
+                                               modelData.index % 2 === 0 ? 1.0 : 0.84)
+                            radius: root.tileRadius
+                        }
+                    }
 
+                    // ---- schematic picture (fallback, below the live grid) ------
+                    // The `dest_rect` wash plus the scene/fit text: what the panel drew before the
+                    // grid was live. Hidden only while the live picture covers the same rect, and
+                    // kept for every state the ring cannot serve (no shared ring, an adapter
+                    // mismatch, a CPU compositor). No cell, gap, margin or tile size is recomputed:
+                    // every rect here is the geometry's.
+                    Repeater {
+                        model: multiviewBridge.tiles
+
+                        Rectangle {
+                            x: modelData.destX
+                            y: modelData.destY
+                            width: modelData.destWidth
+                            height: modelData.destHeight
+                            visible: !root.livePicture
+                            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.10)
+                            border.width: 1
+                            border.color: Qt.rgba(Theme.accent.r, Theme.accent.g,
+                                                  Theme.accent.b, 0.40)
+
+                            Column {
+                                anchors.centerIn: parent
+                                spacing: 0
+
+                                Text {
+                                    text: modelData.scene
+                                    color: Theme.text
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: Theme.fontTable
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
+                                    width: Math.max(20, modelData.destWidth - 16)
+                                    horizontalAlignment: Text.AlignHCenter
+                                }
+
+                                Text {
+                                    text: modelData.fit
+                                    color: Theme.faint
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontMicro
+                                    elide: Text.ElideRight
+                                    width: Math.max(20, modelData.destWidth - 16)
+                                    horizontalAlignment: Text.AlignHCenter
+                                }
+                            }
+                        }
+                    }
+
+                    // The live grid itself (T0) is a C++ item created by
+                    // `engineBridge.createMultiviewGridItem(previewCanvas)`: one ring texture, one
+                    // quad per tile at the geometry's dest_rect/uv, z 1 (above the cards and the
+                    // schematic, below the overlays).
+
+                    // ---- overlays (above the live picture) ----------------------
+                    // The tile border, titlesafe guide, label box, badges and index stay QML: the
+                    // engine has no text renderer (MULTIVIEW-DESIGN.md §6 item 6), and a badge that
+                    // the picture can cover is not a badge.
+                    Repeater {
+                        model: multiviewBridge.tiles
+
+                        Item {
                             readonly property bool program: modelData.scene !== ""
                                                            && modelData.scene === root.programScene
                                                            && !modelData.muted
@@ -608,53 +758,17 @@ Rectangle {
                             y: modelData.y
                             width: modelData.width
                             height: modelData.height
-                            color: Theme.shade(Theme.surface,
-                                               modelData.index % 2 === 0 ? 1.0 : 0.84)
-                            radius: root.tileRadius
-                            border.width: tileCell.program ? 2 : 1
-                            border.color: tileCell.program
-                                          ? Qt.rgba(root.tallyRed.r, root.tallyRed.g,
-                                                    root.tallyRed.b, 0.85)
-                                          : (modelData.muted ? Theme.lineSoft : Theme.border)
-                            clip: true
+                            z: 2
 
-                            // The painted picture rect (`dest_rect`). For cover it is the
-                            // clipped tile; for contain it is letterboxed inside it.
                             Rectangle {
-                                x: modelData.destX - modelData.x
-                                y: modelData.destY - modelData.y
-                                width: modelData.destWidth
-                                height: modelData.destHeight
-                                color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.10)
-                                border.width: 1
-                                border.color: Qt.rgba(Theme.accent.r, Theme.accent.g,
-                                                      Theme.accent.b, 0.40)
-
-                                Column {
-                                    anchors.centerIn: parent
-                                    spacing: 0
-
-                                    Text {
-                                        text: modelData.scene
-                                        color: Theme.text
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.fontTable
-                                        font.weight: Font.DemiBold
-                                        elide: Text.ElideRight
-                                        width: Math.max(20, tileCell.width - 16)
-                                        horizontalAlignment: Text.AlignHCenter
-                                    }
-
-                                    Text {
-                                        text: modelData.fit
-                                        color: Theme.faint
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
-                                        elide: Text.ElideRight
-                                        width: Math.max(20, tileCell.width - 16)
-                                        horizontalAlignment: Text.AlignHCenter
-                                    }
-                                }
+                                anchors.fill: parent
+                                color: "transparent"
+                                radius: root.tileRadius
+                                border.width: parent.program ? 2 : 1
+                                border.color: parent.program
+                                              ? Qt.rgba(root.tallyRed.r, root.tallyRed.g,
+                                                        root.tallyRed.b, 0.85)
+                                              : (modelData.muted ? Theme.lineSoft : Theme.border)
                             }
 
                             // Tile safe guide (`safe_rect`, 5 % inset).
@@ -697,7 +811,7 @@ Rectangle {
                             // Badges: PGM is on air (the only red on this
                             // panel); MUTED is a state, not an alarm.
                             Rectangle {
-                                visible: tileCell.program
+                                visible: parent.program
                                 anchors.right: parent.right
                                 anchors.top: parent.top
                                 anchors.margins: 3

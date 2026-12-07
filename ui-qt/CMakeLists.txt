@@ -313,6 +313,16 @@ qt_add_qml_module(ferrous_qt
         # instantiates the texture item.
         projectorwindow.h
         projectorwindow.cpp
+        # MultiviewTextureItem: the T0 live grid (docs/wip/perf/MULTIVIEW-DESIGN.md §4.1). Not a
+        # QML_ELEMENT: MultiviewPanel.qml gets one instance from
+        # EngineBridge::createMultiviewGridItem() (no new QML module type for one dock).
+        multiviewtextureitem.h
+        multiviewtextureitem.cpp
+        # FilterPreviewItem: the filters A/B pane's picture from the "preview" shared ring
+        # (docs/wip/ui-parity/FILTERS-AB.md §5 step 6). Same rule as the grid: not a QML_ELEMENT,
+        # FiltersPanel.qml gets one instance from EngineBridge::createFilterPreviewItem().
+        filterpreviewitem.h
+        filterpreviewitem.cpp
     QML_FILES
         ${FERROUS_QML_FILES}
     RESOURCES
@@ -722,6 +732,25 @@ else()
         "ferrous_remote_dispatch_ffi.dll not built: remote control will report "
         "'remote control unavailable'. Run cargo build --release "
         "-p ferrous-remote-dispatch-ffi.")
+endif()
+
+# Update-manifest verifier (ferrous_update_ffi.dll). UpdateBridge loads it with
+# QLibrary on the first "Check for updates"; the check reports "verifier
+# unavailable" if the DLL is missing. Staged in the payload too.
+set(FERROUS_UPDATE_FFI_DLL
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/ferrous_update_ffi.dll")
+if(EXISTS "${FERROUS_UPDATE_FFI_DLL}")
+    add_custom_command(TARGET ferrous_qt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FERROUS_UPDATE_FFI_DLL}"
+            "$<TARGET_FILE_DIR:ferrous_qt>/ferrous_update_ffi.dll"
+        COMMENT "Copying ferrous_update_ffi.dll next to ferrous_qt.exe"
+        VERBATIM
+    )
+else()
+    message(WARNING
+        "ferrous_update_ffi.dll not built: Check for updates will report "
+        "'update verifier unavailable'. Run cargo build --release -p ferrous-update-ffi.")
 endif()
 
 # VST3 test bundle: the workspace's test effect is built by

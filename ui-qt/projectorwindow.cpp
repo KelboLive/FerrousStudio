@@ -429,6 +429,7 @@ int ProjectorOutputController::openProjector(int index, const QString &id, const
     SlotState &state = m_slots[size_t(slot)];
     state.open.store(true, std::memory_order_relaxed);
     state.demand.store(false, std::memory_order_relaxed);
+    state.exposed.store(true, std::memory_order_relaxed);
     state.showing.store(false, std::memory_order_relaxed);
     state.serial.store(0, std::memory_order_relaxed);
     state.frames.store(0, std::memory_order_relaxed);
@@ -466,6 +467,7 @@ void ProjectorOutputController::resetSlot(int slot)
         return;
     SlotState &state = m_slots[size_t(slot)];
     state.demand.store(false, std::memory_order_relaxed);
+    state.exposed.store(true, std::memory_order_relaxed);
     state.showing.store(false, std::memory_order_relaxed);
     state.open.store(false, std::memory_order_relaxed);
     state.frames.store(0, std::memory_order_relaxed);
@@ -631,8 +633,45 @@ void ProjectorOutputController::setWindowVisible(int slot, bool visible)
         // poll: the 4 s stall clock starts now, not when the ring was enabled.
         m_requestedAtMs = steadyNowMs();
     }
+    if (!visible && m_ringRequested && !anyWindowDemand())
+        withdrawRing();
+    else if (visible && !m_ringRequested && !m_ringFailed && openCount() > 0
+             && anyWindowDemand())
+        requestRing();
     updateStates();
     emit stateChanged();
+}
+
+void ProjectorOutputController::noteWindowExposed(int slot, bool exposed)
+{
+    if (slot < 0 || slot >= kMaxOpen)
+        return;
+    SlotState &state = m_slots[size_t(slot)];
+    if (!state.open.load(std::memory_order_relaxed))
+        return;
+    if (state.exposed.exchange(exposed, std::memory_order_relaxed) == exposed)
+        return;
+    // Each projector window is independent of the main window's exposure (AUDIT-PREVIEW C5). A loss
+    // stops the window's acquires immediately (`demandSignal` is demand && exposed); the ring itself
+    // is withdrawn by the 250 ms poll once no open window still demands it - that backstop also
+    // absorbs the first tick of a window that is visible but not exposed yet. A re-expose re-joins
+    // at once, exactly as the first open does.
+    if (exposed && !m_ringRequested && !m_ringFailed && openCount() > 0 && anyWindowDemand())
+        requestRing();
+    updateStates();
+    emit stateChanged();
+}
+
+bool ProjectorOutputController::anyWindowDemand() const
+{
+    for (int slot = 0; slot < kMaxOpen; ++slot) {
+        const SlotState &state = m_slots[size_t(slot)];
+        if (state.open.load(std::memory_order_relaxed)
+            && state.demand.load(std::memory_order_relaxed)
+            && state.exposed.load(std::memory_order_relaxed))
+            return true;
+    }
+    return false;
 }
 
 void ProjectorOutputController::noteWindowGeometry(int slot, int x, int y, int width, int height)
@@ -837,8 +876,11 @@ void ProjectorOutputController::poll()
 
     refreshScreens();
 
-    if (openCount() > 0 && !m_ringRequested && !m_ringFailed)
+    if (openCount() > 0 && !m_ringRequested && !m_ringFailed && anyWindowDemand())
         requestRing();
+    else if (m_ringRequested && !anyWindowDemand()
+             && (m_requestedAtMs == 0 || steadyNowMs() - m_requestedAtMs > 1000))
+        withdrawRing(); // backstop; the window/item transitions withdraw immediately
 
     // A join by the Preview dock raises the count this ring has to serve (see desiredConsumers):
     // the dock's own enable only reshapes the generation to *its* requirement, so the window set
@@ -1136,7 +1178,12 @@ bool ProjectorOutputController::demandSignal(int slot) const
 {
     if (slot < 0 || slot >= kMaxOpen)
         return false;
-    return m_slots[size_t(slot)].demand.load(std::memory_order_relaxed);
+    // The QML-side `visible` and the window's exposure are different states: a minimised window
+    // stays visible. The render thread may only acquire while both are true, so an occluded
+    // projector never takes a lease nothing can show.
+    const SlotState &state = m_slots[size_t(slot)];
+    return state.demand.load(std::memory_order_relaxed)
+           && state.exposed.load(std::memory_order_relaxed);
 }
 
 bool ProjectorOutputController::showing(int slot) const
@@ -1821,12 +1868,23 @@ void ProjectorTextureItem::onTick()
         return;
 
     QQuickWindow *w = window();
-    const bool visible = w && w->isVisible() && isVisible()
-                         && w->visibility() != QWindow::Minimized
-                         && w->visibility() != QWindow::Hidden;
+    // Qt's exposure state is part of "on screen": a minimised/hidden project window keeps
+    // `visible == true`, and this is also what withdraws its ring while nothing can show it.
+    bool exposed = w && w->isVisible() && isVisible()
+                   && w->visibility() != QWindow::Minimized
+                   && w->visibility() != QWindow::Hidden;
+    if (exposed) {
+        if (w->isExposed())
+            m_sawExposed = true;
+        else
+            exposed = !m_sawExposed; // first paint of a fresh window: not an occlusion
+    }
+    // Report at the projector's own cadence (30 Hz) so the controller can withdraw or re-request
+    // the shared ring on the transition; it is an atomic store unless the state changed.
+    controller->noteWindowExposed(m_slot, exposed);
     // Demand (the window is on screen and not minimised) comes from the controller's atomic; the
     // item's own visibility is the same condition one level down.
-    if (!visible || !controller->demandSignal(m_slot))
+    if (!exposed || !controller->demandSignal(m_slot))
         return;
 
     // The controller sets `showing` from the frame counter (and at once from noteFrame), so a

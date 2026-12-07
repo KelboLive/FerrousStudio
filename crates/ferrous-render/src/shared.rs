@@ -598,6 +598,18 @@ mod dx12 {
             })
         }
 
+        /// The slot index [`Self::prepare`] will try first.
+        pub fn next_index(&self) -> usize {
+            self.next
+        }
+
+        /// Whether that slot can be written without waiting for a consumer (the condition
+        /// `choose_slot` needs for it to pick `next`).
+        pub fn next_is_free(&self) -> bool {
+            let slot = &self.slots[self.next];
+            slot.signal == 0 || !slot.held()
+        }
+
         pub fn vram_bytes(&self) -> u64 {
             u64::from(self.width)
                 * u64::from(self.height)

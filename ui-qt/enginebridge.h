@@ -14,6 +14,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 #include <QVector>
+#include <QWindow>
 
 #include <ferrous.h>
 
@@ -84,6 +85,16 @@ class EngineBridge final : public QObject
     Q_PROPERTY(bool gpuRecovering READ gpuRecovering NOTIFY gpuChanged)
     Q_PROPERTY(bool gpuCpuFallback READ gpuCpuFallback NOTIFY gpuChanged)
     Q_PROPERTY(QString gpuReason READ gpuReason NOTIFY gpuChanged)
+
+    // ---- Window exposure gating (docs/wip/perf/AUDIT-PREVIEW.md C5) -------------
+    // Whether the shell's main window is actually on screen. A ring is a request, and a requested
+    // ring makes the engine keep composing; nothing may keep that request while no window can draw
+    // the picture. This is Qt's exposure state (isExposed/visibility) plus DWM's cloaked flag
+    // (another virtual desktop, a host-cloaked window). *Coverage by another window is not
+    // detectable* and is not claimed here - see the doc for what the platform does and does not
+    // report. `previewExposureChanged` is the one signal every preview consumer follows: withdraw
+    // the ring request while false, re-request on the transition exactly as on show.
+    Q_PROPERTY(bool previewExposed READ previewExposed NOTIFY previewExposureChanged)
 
     // Engine scene collection, parsed from ferrous_engine_collection_json().
     // `scenes` is the whole list (each entry carries index/id/name/active/
@@ -207,6 +218,10 @@ public:
     bool gpuRecovering() const { return m_gpuRecovering; }
     bool gpuCpuFallback() const { return m_gpuCpuFallback; }
     QString gpuReason() const { return m_gpuReason; }
+
+    bool previewExposed() const { return m_previewExposed; }
+    // One line for evidence runs: the last exposure evaluation and the owners that asked.
+    Q_INVOKABLE QString occlusionReport();
 
     // Re-read ferrous_engine_collection_json() and rebuild `scenes`/`sources`.
     // Called on engine events and after every successful mutation; also exposed
@@ -394,26 +409,37 @@ public:
 
     // ---- Program ring ownership (projector output, docs/wip/ui-parity/PROJECTOR-OUTPUT.md) ----
     // The engine serves one ring per target, and more than one shell window can draw the program
-    // ring (the Preview dock and every open program projector). The request is therefore owned by
-    // a set of consumers: the first owner enables the ring, the last one disables it, and an owner
-    // that stops drawing withdraws only its own interest. Without this, closing a projector would
-    // turn off the ring the Preview dock is still drawing (and a hidden pane would starve a
-    // projector).
+    // ring (the Preview dock, every open program projector, and the Multiview dock's live grid).
+    // The request is therefore owned by a set of consumers: the first owner enables the ring, the
+    // last one disables it, and an owner that stops drawing withdraws only its own interest.
+    // Without this, closing a projector would turn off the ring the Preview dock is still drawing
+    // (and a hidden pane would starve a projector).
     //
     // The ring's `consumers` is a property of the *ring*: every window that may hold a lease at
     // the same time needs a fence of its own, or two windows share one (the engine hands out the
     // consumer index from the live lease count, `acquire_shared_target`, and a generation whose N
     // consumers are all leased refuses the N+1th with FERROUS_E_AGAIN). So an owner asks for the
-    // count it needs: the projector controller for its open windows plus this dock, and the
-    // Preview pane for its painting + prefetched lease (kPreviewPaneConsumers, AUDIT-PREVIEW C1).
-    // A join never lowers the count; a join that needs more reshapes the generation once.
+    // count it needs: the projector controller for its open windows plus this dock, the Preview
+    // pane for its painting + prefetched lease (kPreviewPaneConsumers, AUDIT-PREVIEW C1), and the
+    // multiview grid for its single lease (kMultiviewConsumers). A join adds the joining owner's
+    // requirement to what the live generation already serves and never lowers it; a join that
+    // needs more reshapes the generation once.
     enum ProgramRingOwner {
         PreviewPaneRing = 0,
         ProjectorRing = 1,
+        // The multiview dock's live grid (T0, docs/wip/perf/MULTIVIEW-DESIGN.md §4.1): the dock
+        // draws the programme picture per tile straight from this ring, one texture with one quad
+        // per tile, so it holds exactly ONE lease. It is a third owner, not a second Preview pane:
+        // it must never inherit the pane's two-consumer floor (its lease does not span a frame
+        // boundary - it is taken in the sync and closed by that frame's afterFrameEnd).
+        MultiviewRing = 2,
     };
 
     // The engine's cap on leases per generation (ferrous-render `MAX_CONSUMERS`). The shell must
-    // never ask for more: the acquire that finds all of them leased answers FERROUS_E_AGAIN.
+    // never ask for more: the acquire that finds all of them leased answers FERROUS_E_AGAIN. One
+    // Preview pane (2) + projectors (N) + the multiview grid (1) can exceed it; this cap is the
+    // design constraint (MULTIVIEW-DESIGN.md §4.1) and the excess acquire is answered E_AGAIN,
+    // which every consumer already treats as "keep the last picture, ask again next tick".
     static constexpr quint32 kMaxConsumers = 4;
 
     // What the Preview pane needs while it draws the program ring: its lease now spans a frame
@@ -423,6 +449,12 @@ public:
     // FERROUS_E_AGAIN and the picture stops advancing (PREVIEW-CADENCE-ATTEMPT.md, attempt 2).
     // `textureitem.cpp` `acquireEngineFrame` is where that lifetime comes from.
     static constexpr quint32 kPreviewPaneConsumers = 2;
+
+    // What the multiview grid needs: one lease for the whole dock. The grid is one texture with N
+    // quads, acquired once per painted frame in the scene-graph sync and finished by that frame's
+    // afterFrameEnd, so no second lease can ever be open beside it (the pane's prefetch is what
+    // makes *its* floor two). Asking for more here would shrink the pool the projectors draw from.
+    static constexpr quint32 kMultiviewConsumers = 1;
 
     int previewSharedEnableFor(ProgramRingOwner owner, quint32 width, quint32 height,
                                quint32 format, quint32 consumers = 1);
@@ -438,6 +470,54 @@ public:
     // requirement (the Preview pane cannot prefetch without its second lease) and clamped to the
     // engine's cap. Never lower than 1, so a stale ask cannot withdraw the ring's fence set.
     static quint32 ringConsumersFor(ProgramRingOwner owner, quint32 asked);
+
+    // ---- Multiview grid ownership (T0, docs/wip/perf/MULTIVIEW-DESIGN.md §4.1) ------------
+    // The Multiview dock samples the programme ring the compositor is *already* publishing: no new
+    // target, no compose, no copy, no read-back. These two calls are the whole engine surface the
+    // grid needs. `enable` joins the owner set (the first owner enables the ring) and raises the
+    // generation's fence count by the one lease the grid holds; `disable` withdraws only that
+    // interest, leaving a ring the Preview dock or a projector still draws untouched. Both are
+    // idempotent; the grid calls them on a visibility transition, never per frame.
+    Q_INVOKABLE int previewSharedEnableMultiview();
+    Q_INVOKABLE int previewSharedDisableMultiview();
+
+    // ---- Filters A/B preview target (FILTERS-AB §5 step 6, §10) --------------------------------
+    // The A/B pane draws the engine's `preview` shared-ring target (the engine composes the
+    // compared item alone there), not the program ring. One item, one lease per painted frame taken
+    // in the scene-graph sync and closed by that frame's afterFrameEnd, so the target needs exactly
+    // ONE consumer - the studio/vertical panes' rule, not the Preview dock's two-lease prefetch.
+    //
+    // The owner bit is a set of its own, not ProgramRingOwner: the program ring's owner count is
+    // evidence for *that* ring's consumers and an input to the multiview stall path, so a
+    // preview-ring owner must not appear in it. Studio mode's Preview dock is the target's other
+    // shell owner; it still enables/withdraws through previewSharedEnableTarget/DisableTarget
+    // (StudioBridge), so this registry counts what this lane registers. The first owner enables the
+    // target at 30 fps with one fence, a repeat join is idempotent, and a withdraw disables it when
+    // this registry is empty - whichever side still wants the ring re-enables it from its own tick.
+    enum PreviewTargetOwner {
+        FilterAbPane = 0,
+    };
+    static constexpr quint32 kFilterPreviewConsumers = 1;
+    Q_INVOKABLE int previewSharedEnableFilterPreview();
+    Q_INVOKABLE int previewSharedDisableFilterPreview();
+    // How many shell owners this registry knows on the "preview" target (0 or 1 today).
+    Q_INVOKABLE int filterPreviewRingOwnerCount();
+    // Creates the A/B picture item (ui-qt/filterpreviewitem.h) for the filters panel's frame,
+    // parented to `parent` and kept at its size. The panel drives it with `visible` (comparison
+    // live and dock on screen) and `expectedGeneration`
+    // (FiltersBridge::filterPreviewRingGeneration) and reads `active` / `hasFrame` / `stateText` /
+    // `frameSize` / `ringGeneration`. Not a QML type, so no QML module registration is added for
+    // one dock (the multiview grid's rule). Null when `parent` is not a QQuickItem.
+    Q_INVOKABLE QObject *createFilterPreviewItem(QObject *parent);
+
+    // Creates the live grid item for the Multiview dock (ui-qt/multiviewtextureitem.h), parented
+    // to `parent` (the dock's preview canvas) and kept at its size. QML cannot instantiate a C++
+    // QQuickItem that has no QML module registration, and this change registers no new QML type
+    // for one dock, so the panel gets its item from here. The caller drives it with `tiles`
+    // (the geometry rows: x/y/width/height, destX/destY/destWidth/destHeight, u0..v1),
+    // `sheetWidth`/`sheetHeight` (the coordinate space of those rects) and reads `hasFrame` /
+    // `stateText`. Returns null when `parent` is not a QQuickItem.
+    Q_INVOKABLE QObject *createMultiviewGridItem(QObject *parent);
 
     // Tells the engine which CPU preview canvases the shell still reads.
     // `ferrous_preview_set_config` runs the 1280-px compose pass, the BGRA
@@ -626,6 +706,9 @@ signals:
     void obsPropertiesLoaded(qulonglong id, const QString &json, bool clicked);
     // The folded `gpu` state moved (epoch, recovering, cpu_fallback, reason).
     void gpuChanged();
+    // The main window's exposure changed (see previewExposed). Consumers withdraw their ring
+    // request while false and re-request on true; emitted on the GUI thread.
+    void previewExposureChanged(bool exposed);
     void eventLogged(const QString &kind, const QString &message, bool error);
     // FERROUS_EV_OUTPUT_STARTED / _STOPPED / _FAILED with subject_id ==
     // FERROUS_OUTPUT_STREAM.
@@ -898,6 +981,16 @@ private:
     quint64 m_engineEpoch = 0;
     // Bit per ProgramRingOwner; reset with the engine handle (a new handle has no ring).
     unsigned m_programRingOwners = 0;
+    // Bit per PreviewTargetOwner (the "preview" target, whose own ring studio mode and the A/B pane
+    // share). Reset with the engine handle like the program-ring set, and deliberately separate:
+    // programRingOwnerCount() must not see a ring the program does not draw.
+    unsigned m_filterPreviewOwners = 0;
+    // Every owner's own peak lease count (its `ask`), so the ring can be sized to the sum of the
+    // owners currently on it instead of the old max(one ask). Zeroed when an owner withdraws; the
+    // served count is deliberately not shrunk (a reshape on every close would rebuild the
+    // generation for the windows that stay).
+    static constexpr unsigned kProgramRingOwnerCount = 3;
+    quint32 m_programRingAsks[kProgramRingOwnerCount] = {};
     // What the current generation was enabled with. A later owner that needs more concurrent
     // leases raises the count once (the engine reshapes the generation); a join that needs no more
     // than the shape already serves returns without touching it.
@@ -912,8 +1005,37 @@ private:
     // The consumer count the last "program ring" evidence line reported, so the idempotent enable
     // (and the stall recovery) does not log the same shape every retry.
     quint32 m_programRingLoggedConsumers = 0;
+
+    // Window exposure (AUDIT-PREVIEW C5). Declared beside the owner registries it feeds: the poll
+    // runs only while one of them has asked for a ring.
+    QTimer m_exposureTimer;
+    QPointer<QWindow> m_mainWindow;
+    bool m_previewExposed = true;
+    bool m_previewCloaked = false;
+    bool m_mainWindowEverExposed = false;
+    bool m_filterPreviewOccluded = false;
+    qint64 m_occlusionLogMs = 0;
     // Worker body of previewSharedEnableFor/previewSharedReRequestFor, called with the mutex held.
     int enableProgramRingLocked(quint32 width, quint32 height, quint32 format, quint32 consumers);
+
+    // ---- window exposure (docs/wip/perf/AUDIT-PREVIEW.md C5) --------------------
+    // One monitor for the main window: Qt's expose/visibility transitions arrive through the event
+    // filter, DWM's cloaked flag is folded in by a 2 Hz poll that only runs while an owner has
+    // asked for a ring. Nothing here claims to detect a window merely covered by another window.
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    void adoptMainWindow();
+    void updateExposureState(const char *why, bool pollDwm);
+    // The A/B preview target's owner bit is kept while the window is away (the request is deferred,
+    // not cancelled); these two move the engine target only.
+    void withdrawFilterPreviewForOcclusion();
+    void restoreFilterPreviewForExposure();
+    int enableFilterPreviewTargetLocked();
+    int disableFilterPreviewTargetLocked();
+    // Start/stop the exposure poll from the owner registries; called with m_engineMutex held.
+    void updateExposurePollLocked();
+    QString programRingOwnerNames();
+    bool anyRingRequested();
+    void logOcclusion(const char *action);
 
     // Declared before the engine handle: the store flushes before probe() can
     // destroy the engine that produced the pending documents.

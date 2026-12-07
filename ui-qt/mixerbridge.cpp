@@ -397,11 +397,22 @@ QString MixerBridge::loudnessStatus() const
         .arg(masterIntegratedText(), masterTruePeakText(), masterLraText());
 }
 
-// True only when there is a current integrated reading to judge. A silent window, a stale one
-// (older than kLoudnessStaleMs) or a DLL without loudness all read "unknown", never "on target".
+bool MixerBridge::loudnessLive() const
+{
+    // A verdict is live only while the one loudness poll is running AND the engine's own reading
+    // timestamp is inside kLoudnessStaleMs. Stopping the poll (engine gone, both consumers hidden)
+    // is an immediate withdrawal, not a frozen verdict: updateTimers() marks the reading stale and
+    // emits loudnessChanged on that transition. This is the status-bar health row's freshness
+    // gate; no UI timer is involved.
+    return loudnessAvailable() && m_loudnessTimer.isActive() && !m_loudnessStale;
+}
+
+// True only when there is a current live integrated reading to judge. A silent window, a stale one
+// (older than kLoudnessStaleMs), a stopped poll or a DLL without loudness all read "unknown",
+// never "on target".
 bool MixerBridge::loudnessMeasured() const
 {
-    return loudnessAvailable() && masterIntegratedValid() && !m_loudnessStale;
+    return loudnessLive() && masterIntegratedValid();
 }
 
 QString MixerBridge::loudnessTargetLabel() const
@@ -491,13 +502,12 @@ QString MixerBridge::loudnessHint() const
 
 bool MixerBridge::peaksClipping() const
 {
-    return loudnessAvailable() && masterTruePeakValid() && !m_loudnessStale
-           && m_masterTruePeak > kPeaksClipDbtp;
+    return loudnessLive() && masterTruePeakValid() && m_masterTruePeak > kPeaksClipDbtp;
 }
 
 QString MixerBridge::loudnessDetailsText() const
 {
-    const bool fresh = !m_loudnessStale;
+    const bool fresh = loudnessLive();
     const bool integratedOk = masterIntegratedValid() && fresh;
     const bool truePeakOk = masterTruePeakValid() && fresh;
     const bool lraOk = masterLraValid() && fresh;
@@ -673,28 +683,97 @@ void MixerBridge::setDockVisible(bool visible)
     m_dockVisible = visible;
     updateTimers();
     qInfo().noquote() << "[mixer] dock" << (visible ? "visible" : "hidden")
-                      << "| sampling" << (visible ? "on" : "off");
+                      << "| sampling" << (visible ? "on" : "off")
+                      << "| loudness poll" << (m_loudnessTimer.isActive() ? "on" : "off")
+                      << "| health row demand" << (m_healthRowDemand ? "on" : "off");
 }
 
-/// Starts or stops the mixer polls from the two gates that matter: the engine is ready and the dock
-/// is actually on screen. The 30 Hz snapshot and the loudness poll are the expensive ones.
+void MixerBridge::setHealthRowVisible(bool visible)
+{
+    if (m_healthRowVisible == visible)
+        return;
+    const bool wasPolling = m_loudnessTimer.isActive();
+    m_healthRowVisible = visible;
+    updateTimers();
+    // When the row becomes the poll's only consumer, read once immediately: the reading the timer
+    // stopped with can be minutes old, and the row's first paint must not show it as a verdict.
+    // This is the same poll function and the same FFI entry points, called on a transition - the
+    // steady-state rate stays 4 Hz.
+    if (visible && !wasPolling && m_loudnessTimer.isActive())
+        pollLoudness();
+    qInfo().noquote() << "[mixer] health row" << (visible ? "visible" : "hidden")
+                      << "| demand" << (m_healthRowDemand ? "on" : "off")
+                      << "| loudness poll" << (m_loudnessTimer.isActive() ? "on" : "off")
+                      << "| dock" << (m_dockVisible ? "visible" : "hidden");
+}
+
+bool MixerBridge::meterPollWanted(bool engineReady, bool dockVisible)
+{
+    // Meters, faders and the 2 Hz state have exactly one consumer: the Mixer dock.
+    return engineReady && dockVisible;
+}
+
+bool MixerBridge::loudnessPollWanted(bool engineReady, bool loudnessFfi, bool dockVisible,
+                                     bool healthRowVisible)
+{
+    // One poll, two consumers: either visible surface is enough, but only with a ready engine and
+    // the loudness export. The meter/state predicate is deliberately NOT part of this one.
+    return engineReady && loudnessFfi && (dockVisible || healthRowVisible);
+}
+
+void MixerBridge::refreshHealthRowDemand()
+{
+    // Exactly the loudness timer's own predicate with the row as the visible surface, so the
+    // reported demand cannot claim more than the poll is actually doing.
+    const bool ready = m_engine != nullptr && m_engine->ready() && available();
+    const bool demand = m_healthRowVisible && ready && loudnessAvailable();
+    if (demand == m_healthRowDemand)
+        return;
+    m_healthRowDemand = demand;
+    emit healthRowDemandChanged();
+}
+
+/// Starts or stops the mixer polls from the two gates that matter: the engine is ready and a
+/// consumer is actually on screen. The 30 Hz snapshot and the 2 Hz state are dock-only; the
+/// loudness poll is shared by the dock and the status-bar health row (same 4 Hz cadence).
 void MixerBridge::updateTimers()
 {
     const bool ready = m_engine != nullptr && m_engine->ready() && available();
-    if (!ready || !m_dockVisible) {
+
+    if (meterPollWanted(ready, m_dockVisible)) {
+        updateMeterInterval();
+        if (!m_meterTimer.isActive())
+            m_meterTimer.start();
+        if (!m_stateTimer.isActive())
+            m_stateTimer.start();
+    } else {
         m_meterTimer.stop();
         m_stateTimer.stop();
-        m_loudnessTimer.stop();
-        return;
     }
-    updateMeterInterval();
-    if (!m_meterTimer.isActive())
-        m_meterTimer.start();
-    if (!m_stateTimer.isActive())
-        m_stateTimer.start();
-    if (loudnessAvailable() && !m_loudnessTimer.isActive())
-        m_loudnessTimer.start();
+
+    const bool loudnessWanted =
+        loudnessPollWanted(ready, loudnessAvailable(), m_dockVisible, m_healthRowVisible);
+    const bool wasPolling = m_loudnessTimer.isActive();
+    bool liveChanged = false;
+    if (loudnessWanted) {
+        if (!wasPolling)
+            m_loudnessTimer.start();
+    } else {
+        m_loudnessTimer.stop();
+        // Withdraw the last verdict the moment its poll stops being demanded (engine stopped,
+        // both consumers hidden). A frozen "on target" is worse than "no reading yet".
+        if (!m_loudnessStale || m_loudnessAgeMs != -1) {
+            m_loudnessStale = true;
+            m_loudnessAgeMs = -1;
+            liveChanged = true;
+        }
+    }
+    liveChanged = liveChanged || (wasPolling != m_loudnessTimer.isActive());
+    refreshHealthRowDemand();
+    if (liveChanged)
+        emit loudnessChanged();
 }
+
 void MixerBridge::updateMeterInterval()
 {
     const int hz = m_windowActive ? 30 : 10;
@@ -1123,6 +1202,12 @@ void MixerBridge::pollLoudness()
 {
     if (m_engine == nullptr || !available() || !loudnessAvailable()) {
         m_loudnessTimer.stop();
+        if (!m_loudnessStale || m_loudnessAgeMs != -1) {
+            m_loudnessStale = true;
+            m_loudnessAgeMs = -1;
+            emit loudnessChanged();
+        }
+        refreshHealthRowDemand();
         return;
     }
 
@@ -1469,8 +1554,45 @@ QString MixerBridge::loudnessReport()
         { "deltaLu", loudnessDelta() },
         { "verdict", loudnessVerdictText() },
         { "peaksClipping", peaksClipping() },
+        // The status-bar health row's shared poll and its freshness gate.
+        { "live", loudnessLive() },
+        { "healthRowDemand", m_healthRowDemand },
         { "master", master },
         { "strips", strips },
+    };
+    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
+}
+
+QString MixerBridge::healthRowReport() const
+{
+    // Unit-style check for the demand policy: 16 combinations of (engine ready, loudness FFI,
+    // dock visible, health row visible). The loudness poll must be the OR of the two surfaces
+    // behind the readiness gates; the meter/state poll must never be started by the row alone.
+    bool gateOk = true;
+    for (int mask = 0; mask < 16; ++mask) {
+        const bool ready = (mask & 1) != 0;
+        const bool ffi = (mask & 2) != 0;
+        const bool dock = (mask & 4) != 0;
+        const bool row = (mask & 8) != 0;
+        const bool meters = meterPollWanted(ready, dock);
+        const bool loudness = loudnessPollWanted(ready, ffi, dock, row);
+        const bool meterOk = (meters == (ready && dock)) && (!meters || dock);
+        const bool loudnessOk = (loudness == (ready && ffi && (dock || row)))
+                                && (!loudness || ready) && (!loudness || ffi);
+        gateOk = gateOk && meterOk && loudnessOk;
+    }
+    const QJsonObject root{
+        { "dockVisible", m_dockVisible },
+        { "healthRowVisible", m_healthRowVisible },
+        { "healthRowDemand", m_healthRowDemand },
+        { "loudnessFfi", loudnessAvailable() },
+        { "loudnessPollActive", m_loudnessTimer.isActive() },
+        { "loudnessHz", m_loudnessHz },
+        { "freshMs", static_cast<double>(kLoudnessStaleMs) },
+        { "ageMs", m_loudnessAgeMs },
+        { "stale", m_loudnessStale },
+        { "live", loudnessLive() },
+        { "gateSelfCheck", gateOk ? QStringLiteral("PASS") : QStringLiteral("FAIL") },
     };
     return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
 }

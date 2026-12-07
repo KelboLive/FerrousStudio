@@ -173,7 +173,8 @@ layout, alongside the main canvas.
 - The **Vertical Canvas** dock (View → Docks) shows the 9:16 layout while you edit.
 - Stream or record it alongside the main canvas; the vertical replay option saves a ready-to-post
   clip.
-- The TikTok preset in **Settings → Stream** prompts for the session key when you go live.
+- TikTok is not a preset in **Settings → Stream**: the **TikTok LIVE** dock (below) fills the
+  per-session server and key, or you can paste TikTok's server and your own key there.
 
 ### Video and advanced rendering
 
@@ -257,6 +258,18 @@ Open the **TikTok LIVE** dock from View → Docks. It signs in to Streamlabs, cr
 this session (title, category, mature flag), hands its server and key to Start Streaming, and ends
 the room when the stream stops. The **TikTok LIVE Chat** dock shows chat, gifts, follows and the live
 numbers. The stream key is per session, so let the dock fill it rather than pasting an old one.
+
+**What is available, and what is provider-limited.** The account is linked through Streamlabs in your
+browser (you need a Streamlabs account); the room is created and ended through Streamlabs' TikTok
+integration. What you get from the dock is the title, category, mature flag, Go Live, Cancel and End
+Live, plus the read-only chat feed.
+
+There is **no in-app 6-digit sign-in code** in this build. TikTok's "enter this code at this link" flow
+needs a device-authorisation grant on a registered TikTok developer application, which Ferrous does
+not have, so no code can be issued from our side. Design mockups that show a code field describe a
+screen this build does not implement; that is a provider limit, not a bug. If you already have a
+stream key from a TikTok LIVE or Streamlabs dashboard, paste TikTok's server and that key under
+**Settings → Stream** and go live without the dock.
 
 A room ends durably: the room id is kept until Streamlabs confirms the end (404 means done), with
 retries and backoff, and an unfinished end is retried on the next launch. A room that is still being
@@ -360,7 +373,10 @@ tell a network problem from an encoder problem.
   release and sends only the standard request headers plus the app version as the user agent.
   The diagnostics zip is created only when you ask for it, and secrets are removed.
 - Updates are installed by running the newer installer over the current one; settings, profiles,
-  scenes and plugins are kept.
+  scenes and plugins are kept. In the beta, **Check for updates** only reports that a newer release
+  exists and links to its page: it never downloads or installs anything. Automatic download stays off
+  until the update manifest is signed with a key separate from the code-signing certificate and its
+  public key ships inside the app (see [`UPDATE-CHANNEL.md`](UPDATE-CHANNEL.md)).
 
 For the security model of Ferrous Link, see [`LINK_THREAT_MODEL.md`](LINK_THREAT_MODEL.md) and
 [`LINK_PROTOCOL_V4.md`](LINK_PROTOCOL_V4.md). For the measured performance and profiling procedure,

@@ -54,9 +54,57 @@ Rectangle {
     property bool dockActive: false
     signal dockCommand(string command)
 
+    // FILTERS-AB: the comparison is a *request* to the engine, not a filter
+    // edit. It is live while the toggle is on and this dock is on screen, and
+    // withdrawn on toggle-off, dock close or item change (§4.5). The bridge
+    // gates its 4 Hz status poll on the same visibility, so a closed dock has
+    // no timer and the engine composes nothing for it.
+    //
+    // `compareOn` is the user's intent (the toggle); `filtersBridge.
+    // filterPreviewRequested` is what the engine accepted. They differ only
+    // while a request is refused, which the status line explains.
+    property bool compareOn: false
+
+    // The side the comparison asks for: 1 = the staged (filtered) picture B, 0 = the original A.
+    // §4.1 wants one control, so the side flips on the same pill (secondary click) instead of a
+    // second button; the caption names whichever side is on the screen.
+    property int compareSide: 1
+
+    function setCompare(on) {
+        // Nothing to compare without a source: keep the toggle off instead of requesting an item
+        // the bridge cannot name.
+        if (on && filtersBridge.sourceId <= 0)
+            on = false
+        root.compareOn = on
+        if (on)
+            filtersBridge.setFilterPreview(Number(filtersBridge.sourceId), root.compareSide,
+                                           filtersBridge.filterPreviewEditSerial)
+        else
+            filtersBridge.clearFilterPreview()
+    }
+
+    function flipCompareSide() {
+        root.compareSide = root.compareSide === 1 ? 0 : 1
+        // A side change applies at once (§10.4), so a live comparison re-sends the same edit serial
+        // with the other side; the caption follows the bridge's own side.
+        if (filtersBridge.filterPreviewRequested)
+            filtersBridge.setFilterPreview(Number(filtersBridge.sourceId), root.compareSide,
+                                           filtersBridge.filterPreviewEditSerial)
+    }
+
     function syncSelection() {
         const id = Number(root.selectedSourceId)
         filtersBridge.setSourceId(id > 0 ? id : 0)
+    }
+
+    // FILTERS-AB §10.7: Main.qml is the single writer of the demand flag
+    // (`filtersBridge.setPreviewPaneVisible`); this panel no longer reports its own visibility,
+    // it only supplies the toggle. When the pane comes back on screen (restored from minimise,
+    // studio mode's pane closed, the dock re-shown) Main asks for a re-arm, because its `false`
+    // withdrew the request and the bridge does not re-send a withdrawn one by itself.
+    function rearmCompare() {
+        if (root.compareOn && filtersBridge.sourceId > 0)
+            root.setCompare(true)
     }
 
     function selectedPreset() {
@@ -156,9 +204,33 @@ Rectangle {
 
     onSelectedSourceIdChanged: {
         root.selectedIndex = -1
+        // A different item is a different picture: the toggle goes off, which withdraws the
+        // request (the bridge withdraws it in setSourceId too), and the side returns to B (§4.5).
+        root.compareOn = false
+        root.compareSide = 1
+        root.setCompare(false)
         syncSelection()
     }
     Component.onCompleted: syncSelection()
+
+    // Dock close: the request is withdrawn by the demand flag Main.qml owns (§10.7: the single
+    // writer of `setPreviewPaneVisible`; this panel's visibility is one of its inputs), but the
+    // toggle survives, so reopening returns to the same comparison - Main re-arms it through
+    // `rearmCompare()`. The side resets to B (§4.5: the pane shows the effect being edited by
+    // default).
+    onVisibleChanged: {
+        if (!visible)
+            root.compareSide = 1
+    }
+
+    // Collapsing the block hides the only comparison control, so the request goes with it (§4.5:
+    // "row collapsed" is not on screen).
+    onSelectedIndexChanged: {
+        if (root.selectedIndex < 0 && root.compareOn) {
+            root.compareOn = false
+            root.setCompare(false)
+        }
+    }
 
     Connections {
         target: filtersBridge
@@ -170,6 +242,11 @@ Rectangle {
         }
         function onMediaChanged() {
             root.selectedIndex = -1
+            // Audio filters have no picture: the comparison is a video-only request.
+            if (filtersBridge.media === "audio") {
+                root.compareOn = false
+                root.setCompare(false)
+            }
         }
     }
 
@@ -234,6 +311,105 @@ Rectangle {
                     key.forceActiveFocus()
                     key.toggled()
                 }
+            }
+        }
+    }
+
+    // FILTERS-AB's single comparison control (§4.1/§4.2): one checkable stop in the expanded
+    // block's header, the enable key's shape so the block keeps one control row. Checked = the
+    // comparison is on. It is the only A/B control — no second button, no divider drag — and the
+    // picture's side is named by the caption under the frame.
+    //
+    // Primary (click, Space, Return) turns the comparison on/off; secondary click flips the side
+    // (A ⇄ B) on the *same* stop, so the pane still has exactly one Tab stop and one accessible
+    // name. While comparing, the pill's label is the side on screen (A or B); off it reads "A/B".
+    component CompareKey: Item {
+        id: compare
+
+        // The user's intent; the engine's acceptance is `filterPreviewRequested` on the bridge.
+        // A programmatic write (the harness) or a click/keypress flips it; `toggled` carries the
+        // intent to the root, which talks to the bridge.
+        property bool checked: false
+        // The side the comparison asks for (1 = filtered/B, 0 = original/A): the pill shows it.
+        property int side: 1
+
+        signal toggled()
+        signal flipped()
+
+        implicitWidth: Math.max(30, compareLabel.implicitWidth + Theme.space3)
+        implicitHeight: 20
+        activeFocusOnTab: true
+        Accessible.role: Accessible.CheckBox
+        Accessible.name: qsTr("Compare the original and the filtered picture")
+        Accessible.checked: compare.checked
+        Accessible.description: (compare.checked
+                                 ? (compare.side === 0 ? qsTr("Showing the original (A).")
+                                                       : qsTr("Showing the filtered picture (B)."))
+                                 : qsTr("The comparison is off."))
+                                + qsTr(" Right-click or Shift+Space flips between A and B.")
+
+        // Space/Return turn the comparison on/off; Shift+Space flips the side, so the whole control
+        // is keyboard-reachable on the one stop (the flip is also the pill's secondary click).
+        Keys.onSpacePressed: function (event) {
+            if (event.modifiers & Qt.ShiftModifier)
+                compare.flipped()
+            else
+                compare.toggled()
+        }
+        Keys.onReturnPressed: compare.toggled()
+        Keys.onEnterPressed: compare.toggled()
+
+        Rectangle {
+            anchors.fill: parent
+            radius: Theme.radius6
+            color: compare.checked ? Theme.accentSoft
+                                   : (compareHover.hovered ? Theme.hover : Theme.panel)
+            border.width: compare.activeFocus ? Theme.focusWidth : Theme.borderWidth
+            border.color: compare.checked ? Theme.accentDim
+                                          : (compare.activeFocus ? Theme.accent : Theme.border)
+
+            Text {
+                id: compareLabel
+                anchors.centerIn: parent
+                text: compare.checked ? (compare.side === 0 ? qsTr("A") : qsTr("B"))
+                                      : qsTr("A/B")
+                color: compare.checked ? Theme.accent : Theme.faint
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontMicro
+                font.letterSpacing: 0.5
+            }
+
+            HoverHandler {
+                id: compareHover
+                cursorShape: Qt.PointingHandCursor
+            }
+
+            TapHandler {
+                acceptedButtons: Qt.LeftButton
+                onTapped: {
+                    compare.forceActiveFocus()
+                    compare.toggled()
+                }
+            }
+
+            // A ⇄ B on the same stop (no second control, no second Tab stop). Only meaningful while
+            // comparing; off, the flip still chooses the side the next activation asks for.
+            TapHandler {
+                acceptedButtons: Qt.RightButton
+                onTapped: {
+                    compare.forceActiveFocus()
+                    compare.flipped()
+                }
+            }
+
+            FerrousToolTip {
+                text: compare.checked
+                      ? qsTr("Showing %1 · right-click or Shift+Space flips the side")
+                            .arg(compare.side === 0 ? qsTr("the original (A)")
+                                                    : qsTr("the filtered picture (B)"))
+                      : qsTr("Compare the original and the filtered picture · right-click or "
+                             + "Shift+Space flips the side")
+                shown: compareHover.hovered
             }
         }
     }
@@ -774,6 +950,14 @@ Rectangle {
                                         }
                                     }
 
+                                    CompareKey {
+                                        objectName: "filterCompareKey"
+                                        checked: root.compareOn
+                                        side: root.compareSide
+                                        onToggled: root.setCompare(!root.compareOn)
+                                        onFlipped: root.flipCompareSide()
+                                    }
+
                                     FerrousButton {
                                         text: qsTr("Reset")
                                         compact: true
@@ -814,10 +998,12 @@ Rectangle {
                                     }
                                 }
 
-                                // ---- A/B: the filter's real output, split.
-                                // The bridge exposes no before/after frames to
-                                // the dock, so the split draws its structure and
-                                // says so instead of inventing a picture.
+                                // ---- A/B: the compared picture (FILTERS-AB §5 step 6).
+                                // The picture is the engine's `preview` ring, drawn by a C++
+                                // QQuickItem created here (QML cannot declare a type that has no
+                                // module registration): one lease per painted frame, letterboxed
+                                // into this frame. The caption names the side; the status line is
+                                // the bridge's (live / not composed yet / the engine's reason).
                                 Rectangle {
                                     id: abFrame
                                     Layout.fillWidth: true
@@ -828,47 +1014,78 @@ Rectangle {
                                     border.color: Theme.lineSoft
                                     clip: true
 
+                                    property Item previewItem: null
+
+                                    Component.onCompleted: {
+                                        if (engineBridge === null)
+                                            return
+                                        const created = engineBridge.createFilterPreviewItem(abFrame)
+                                        if (!created)
+                                            return
+                                        abFrame.previewItem = created
+                                        created.objectName = "filterAbPicture"
+                                        // Live only while the comparison is on and the pane is on
+                                        // screen (the dock/block visibility is the item's own
+                                        // `visible`): off = no tick, no owner bit, no compose.
+                                        created.visible = Qt.binding(function () {
+                                            return root.compareOn
+                                                   && filtersBridge.filterPreviewRequested
+                                        })
+                                        // The bridge's ring generation: a rebuild, resize or
+                                        // device loss clears the old picture instead of stretching
+                                        // it into the new generation.
+                                        created.expectedGeneration = Qt.binding(function () {
+                                            return filtersBridge.filterPreviewRingGeneration
+                                        })
+                                    }
+
+                                    // One caption, never two: the side the engine composed.
                                     Text {
                                         anchors.left: parent.left
                                         anchors.top: parent.top
                                         anchors.margins: Theme.space2
-                                        text: qsTr("A \u00b7 ORIGINAL")
-                                        color: Theme.faint
+                                        z: 1
+                                        visible: filtersBridge.filterPreviewRequested
+                                        text: filtersBridge.filterPreviewCaption
+                                        color: Theme.text
                                         font.family: Theme.monoFont
                                         font.pixelSize: Theme.fontMicro
                                         font.letterSpacing: 0.4
-                                    }
-
-                                    Text {
-                                        anchors.right: parent.right
-                                        anchors.top: parent.top
-                                        anchors.margins: Theme.space2
-                                        text: qsTr("B \u00b7 FILTERED")
-                                        color: Theme.faint
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: Theme.fontMicro
-                                        font.letterSpacing: 0.4
-                                    }
-
-                                    Rectangle {
-                                        x: Math.round(abFrame.width * 0.52)
-                                        y: 0
-                                        width: Theme.dividerWidth
-                                        height: abFrame.height
-                                        color: Theme.lineSoft
+                                        elide: Text.ElideRight
+                                        width: parent.width - 2 * Theme.space2
                                     }
 
                                     Text {
                                         anchors.centerIn: parent
+                                        z: 1
                                         width: parent.width - 2 * Theme.space4
-                                        text: qsTr("No preview frame for this chain yet.")
-                                        color: Theme.faint
+                                        // A refused request says why (the bridge's last error);
+                                        // otherwise the engine's own status line.
+                                        text: filtersBridge.filterPreviewLastCode < 0
+                                              ? filtersBridge.lastError
+                                              : filtersBridge.filterPreviewStateText
+                                        color: filtersBridge.filterPreviewStale
+                                               || filtersBridge.filterPreviewLastCode < 0
+                                               ? Theme.warn : Theme.faint
                                         font.family: Theme.uiFont
                                         font.pixelSize: Theme.fontMeta
                                         horizontalAlignment: Text.AlignHCenter
                                         wrapMode: Text.WordWrap
                                         lineHeight: Theme.leadingMeta
                                         lineHeightMode: Text.FixedHeight
+                                    }
+
+                                    // The honesty note §6.6 asks for: the comparison is the item
+                                    // alone on black, not the item in its scene.
+                                    HoverHandler {
+                                        id: frameHover
+                                    }
+
+                                    FerrousToolTip {
+                                        text: qsTr("The compared item is drawn alone, scaled to "
+                                                   + "fit the canvas from its top-left corner on "
+                                                   + "black - not in its place in the scene.")
+                                        shown: frameHover.hovered
                                     }
                                 }
 

@@ -141,6 +141,11 @@ FiltersBridge::FiltersBridge(EngineBridge *engine, QObject *parent)
         connect(m_engine, &EngineBridge::collectionChanged, this,
                 &FiltersBridge::onCollectionChanged);
     }
+    // FILTERS-AB: the status is a 4 Hz poll, and only while the pane is on screen with a live
+    // request (`updatePreviewTimer`); with the comparison off this timer never runs.
+    m_previewTimer.setInterval(250);
+    m_previewTimer.setTimerType(Qt::CoarseTimer);
+    connect(&m_previewTimer, &QTimer::timeout, this, &FiltersBridge::pollFilterPreview);
 }
 
 FiltersBridge::~FiltersBridge() = default;
@@ -518,6 +523,10 @@ void FiltersBridge::setSourceId(qulonglong id)
         refresh();
         return;
     }
+    // FILTERS-AB: a different item is a different picture. The request names the old item, so it
+    // is withdrawn before the selection moves (the pane also unchecks its toggle).
+    if (m_previewRequested)
+        clearFilterPreview();
     m_sourceId = id;
     m_sourceName.clear();
     m_videoChain = QJsonArray();
@@ -893,6 +902,11 @@ bool FiltersBridge::applyLocal(const QString &what, qint32 code, char *out)
                 currentChain() = document.array();
                 m_stringFree(out);
                 rebuildRows();
+                // FILTERS-AB: this is where an edit is **accepted** — the crate returned a chain
+                // that parsed, the local chain now holds it and `dirty` compares it against the
+                // engine. Every refused edit returns above with the chain unchanged, so it can
+                // never bump the preview serial and can never make a stale picture look new.
+                stagedChainChanged();
                 return true;
             }
             message = QStringLiteral("the filter service returned an invalid chain: %1")
@@ -1087,6 +1101,8 @@ bool FiltersBridge::revert()
     m_advanced.clear();
     setStatus(QStringLiteral("reverted to the chain in the scene item"));
     rebuildRows();
+    // The staged document changed (to the applied one): an accepted change like any other.
+    stagedChainChanged();
     return true;
 }
 
@@ -1172,6 +1188,10 @@ bool FiltersBridge::apply()
                   .arg(m_videoChain.size())
                   .arg(m_audioChain.size()));
     rebuildRows();
+    // FILTERS-AB §4.3: Apply bumps the serial once more even when the plan is identical, so the
+    // pane re-reads the applied document's picture instead of keeping the staged one. The engine's
+    // memo serves the same slot for an equal plan, so nothing flickers.
+    stagedChainChanged();
     return true;
 }
 
@@ -1311,6 +1331,8 @@ bool FiltersBridge::loadPreset(const QString &name)
     setStatus(QStringLiteral("loaded preset '%1' into the local chain; press Apply to use it")
                   .arg(name));
     rebuildRows();
+    // A preset load replaces the staged chain: an accepted change to the compared document.
+    stagedChainChanged();
     // A preset from another machine may point at a LUT that is not here. That
     // is a warning, not a refusal (validate stays authoritative).
     if (m_checkPaths) {
@@ -1479,5 +1501,360 @@ QString FiltersBridge::report() const
     report[QStringLiteral("presets")] = presets;
     report[QStringLiteral("status")] = m_status;
     report[QStringLiteral("lastError")] = m_lastError;
+
+    // FILTERS-AB: the A/B request and the last status document, so one report() read tells the
+    // verify case (and a support bundle) what the pane was told.
+    QJsonObject preview;
+    preview[QStringLiteral("requested")] = m_previewRequested;
+    preview[QStringLiteral("paneVisible")] = m_previewPaneVisible;
+    preview[QStringLiteral("polling")] = m_previewTimer.isActive();
+    preview[QStringLiteral("active")] = m_previewActive;
+    preview[QStringLiteral("stale")] = m_previewStale;
+    preview[QStringLiteral("reason")] = m_previewReason;
+    preview[QStringLiteral("side")] = m_previewSide;
+    preview[QStringLiteral("serial")] = static_cast<double>(m_previewSerial);
+    preview[QStringLiteral("editSerial")] = static_cast<double>(m_previewEditSerial);
+    preview[QStringLiteral("itemId")] = static_cast<double>(m_previewItemId);
+    preview[QStringLiteral("shownItemId")] = static_cast<double>(m_previewShownItemId);
+    preview[QStringLiteral("lastCode")] = m_previewLastCode;
+    preview[QStringLiteral("caption")] = filterPreviewCaption();
+    preview[QStringLiteral("stateText")] = filterPreviewStateText();
+    QJsonObject ring;
+    ring[QStringLiteral("enabled")] = m_ringEnabled;
+    ring[QStringLiteral("supported")] = m_ringSupported;
+    ring[QStringLiteral("reason")] = m_ringReason;
+    ring[QStringLiteral("generation")] = static_cast<double>(m_ringGeneration);
+    ring[QStringLiteral("serial")] = static_cast<double>(m_ringSerial);
+    ring[QStringLiteral("consumers")] = m_ringConsumers;
+    ring[QStringLiteral("width")] = m_ringWidth;
+    ring[QStringLiteral("height")] = m_ringHeight;
+    preview[QStringLiteral("ring")] = ring;
+    report[QStringLiteral("filterPreview")] = preview;
     return QString::fromUtf8(QJsonDocument(report).toJson(QJsonDocument::Compact));
+}
+
+// ---------------------------------------------------------------------------------------------
+// FILTERS-AB: the before/after request and its status (docs/wip/ui-parity/FILTERS-AB.md §10)
+// ---------------------------------------------------------------------------------------------
+
+void FiltersBridge::resolvePreviewFfi()
+{
+    if (m_previewResolved || m_engine == nullptr)
+        return;
+    // The engine DLL is loaded by EngineBridge with PreventUnloadHint; reopening the same path only
+    // bumps its refcount, so this can never unload the module the engine runs in (the same rule
+    // MixerBridge's extras follow).
+    const QString path = m_engine->libraryPath();
+    if (path.isEmpty())
+        return;
+    if (m_previewLibrary == nullptr) {
+        auto *library = new QLibrary(path, this);
+        library->setLoadHints(QLibrary::PreventUnloadHint);
+        m_previewLibrary = library;
+    }
+    m_previewSet = resolveAs<PreviewSetFn>(m_previewLibrary, "ferrous_engine_filter_preview_set");
+    m_previewStatusFn =
+        resolveAs<PreviewStatusFn>(m_previewLibrary, "ferrous_engine_filter_preview_status");
+    m_previewStringFree = resolveAs<PreviewStringFreeFn>(m_previewLibrary, "ferrous_string_free");
+    m_previewLastError =
+        resolveAs<PreviewLastErrorFn>(m_previewLibrary, "ferrous_engine_last_error");
+    m_previewResolved = true;
+    qInfo().noquote() << "[filters] A/B preview FFI:"
+                      << (m_previewSet != nullptr && m_previewStatusFn != nullptr ? "present"
+                                                                                  : "missing")
+                      << "|" << shortPath(path);
+}
+
+bool FiltersBridge::previewFfiReady() const
+{
+    return m_previewResolved && m_previewSet != nullptr && m_previewStatusFn != nullptr
+        && m_previewStringFree != nullptr && m_engine != nullptr && m_engine->running();
+}
+
+QString FiltersBridge::previewEngineError() const
+{
+    if (m_previewLastError == nullptr || m_previewStringFree == nullptr || m_engine == nullptr)
+        return QString();
+    char *out = nullptr;
+    // `ferrous_engine_last_error` answers 1 with a string when the handle has one.
+    if (m_previewLastError(m_engine->audioHandle(), &out) != 1 || out == nullptr) {
+        if (out != nullptr)
+            m_previewStringFree(out);
+        return QString();
+    }
+    const QString message = clip(QString::fromUtf8(out));
+    m_previewStringFree(out);
+    return message;
+}
+
+void FiltersBridge::stagedChainChanged()
+{
+    // Only the video chain is compared: an audio edit must not force a picture. The counter is the
+    // *accepted*-edit serial FILTERS-AB's memo keys on; every call site is a path where the crate
+    // returned a chain (applyLocal), or where the staged document was replaced (Apply, Revert,
+    // preset load). A refused edit never reaches here.
+    if (m_media != QStringLiteral("video"))
+        return;
+    ++m_previewEditSerial;
+    emit filterPreviewChanged();
+    if (!m_previewRequested || m_previewItemId != m_sourceId)
+        return;
+    // Live comparison: follow the edit. The engine coalesces this to one update per 100 ms and the
+    // status reports the serial it actually composed (§10.4), so this is a request, not a promise.
+    setFilterPreview(m_sourceId, m_previewSide, m_previewEditSerial);
+}
+
+int FiltersBridge::setFilterPreview(qulonglong itemId, int side, qulonglong serial)
+{
+    if (itemId == 0)
+        return clearFilterPreview();
+    const auto refuse = [this](qint32 code, const QString &message) {
+        m_previewLastCode = code;
+        setStatus(QStringLiteral("compare failed"), message);
+        emit filterPreviewChanged();
+        return code;
+    };
+    if (side != 0 && side != 1)
+        return refuse(FERROUS_E_INVALID,
+                      QStringLiteral("the compared side must be 0 (original) or 1 (filtered)"));
+    if (m_engine == nullptr || !m_engine->running())
+        return refuse(FERROUS_E_NOT_RUNNING, QStringLiteral("the engine is not running"));
+    resolvePreviewFfi();
+    if (!previewFfiReady())
+        return refuse(FERROUS_E_UNSUPPORTED,
+                      QStringLiteral("the engine DLL has no filter-preview ABI (it predates "
+                                     "FERROUS_ABI_VERSION 1.0.0)"));
+    // The staged chain is the loaded source's: comparing some other id would send the wrong chain.
+    if (!hasSource())
+        return refuse(FERROUS_E_INVALID, QStringLiteral("select a source first"));
+    if (itemId != m_sourceId)
+        return refuse(FERROUS_E_INVALID,
+                      QStringLiteral("the staged chain belongs to source %1, not %2")
+                          .arg(m_sourceId)
+                          .arg(itemId));
+
+    // The serial never goes backwards: QML passes this bridge's counter, but a caller may pass a
+    // smaller one and the engine's memo must still see a monotonic edit counter.
+    const qulonglong edit = qMax(serial, m_previewEditSerial);
+    m_previewEditSerial = edit;
+
+    QJsonObject request;
+    request[QStringLiteral("itemId")] = static_cast<double>(itemId);
+    request[QStringLiteral("side")] = side;
+    request[QStringLiteral("serial")] = static_cast<double>(edit);
+    // The same chain schema `ferrous_source_update_json` takes under `video_filters` (§10.1): the
+    // staged video chain verbatim. There is no second chain format.
+    request[QStringLiteral("videoFilters")] = m_videoChain;
+    const QByteArray text = QJsonDocument(request).toJson(QJsonDocument::Compact);
+    const qint32 code = m_previewSet(m_engine->audioHandle(), text.constData());
+    m_previewLastCode = code;
+    if (code != FERROUS_OK) {
+        // Nothing was accepted: the previous request (if any) stays live, exactly as the engine
+        // leaves it. The message is the engine's own ("source id N was not found", the support
+        // reason, ...).
+        QString message = previewEngineError();
+        if (message.isEmpty())
+            message = EngineBridge::codeName(code);
+        setStatus(QStringLiteral("compare failed"), message);
+        emit filterPreviewChanged();
+        return code;
+    }
+
+    m_previewRequested = true;
+    m_previewItemId = itemId;
+    m_previewSide = side;
+    updatePreviewTimer();
+    // One immediate read: the pane's status line does not wait a quarter of a second for it.
+    pollFilterPreview();
+    emit filterPreviewChanged();
+    return code;
+}
+
+int FiltersBridge::clearFilterPreview()
+{
+    const bool wasRequested = m_previewRequested;
+    m_previewRequested = false;
+    m_previewItemId = 0;
+    m_previewActive = false;
+    m_previewStale = false;
+    m_previewReason.clear();
+    m_previewSerial = 0;
+    updatePreviewTimer();
+
+    qint32 code = FERROUS_OK;
+    m_previewLastCode = code;
+    resolvePreviewFfi();
+    if (previewFfiReady()) {
+        // The ABI's clear is a null document (§10.1). Sent even when the bridge believed nothing
+        // was requested, so a request left by an earlier pane instance cannot survive.
+        code = m_previewSet(m_engine->audioHandle(), nullptr);
+        m_previewLastCode = code;
+        if (code != FERROUS_OK) {
+            QString message = previewEngineError();
+            if (message.isEmpty())
+                message = EngineBridge::codeName(code);
+            setStatus(QStringLiteral("compare failed"), message);
+        }
+    }
+    if (wasRequested || code != FERROUS_OK)
+        emit filterPreviewChanged();
+    return code;
+}
+
+void FiltersBridge::setPreviewPaneVisible(bool visible)
+{
+    if (visible == m_previewPaneVisible)
+        return;
+    m_previewPaneVisible = visible;
+    if (!visible && m_previewRequested) {
+        // FILTERS-AB §4.5: an off-screen pane drops its picture, and the engine must not compose
+        // for nobody. The QML withdraws on close too; doing it here as well makes the demand rule
+        // a property of the bridge rather than a promise about one panel.
+        clearFilterPreview();
+    }
+    updatePreviewTimer();
+    emit filterPreviewChanged();
+}
+
+void FiltersBridge::updatePreviewTimer()
+{
+    // 4 Hz, and only while there is a request on screen: no request, or a hidden pane, means no
+    // timer at all (the design's "idle stays idle" demand rule).
+    if (m_previewRequested && m_previewPaneVisible)
+        m_previewTimer.start();
+    else
+        m_previewTimer.stop();
+}
+
+void FiltersBridge::pollFilterPreview()
+{
+    // The 4 Hz *timer* is gated on (request, pane visible) — see updatePreviewTimer — but an
+    // explicit poll (a request's first read, the verify case) has nothing to gain from waiting.
+    if (!m_previewRequested) {
+        m_previewTimer.stop();
+        return;
+    }
+    QString error;
+    if (readPreviewStatus(&error))
+        return;
+    if (error.isEmpty())
+        return;
+    m_previewStale = true;
+    m_previewReason = error;
+    emit filterPreviewChanged();
+    // A missing engine or export is not worth 4 Hz of failing calls: the next request re-arms it.
+    m_previewTimer.stop();
+}
+
+bool FiltersBridge::readPreviewStatus(QString *error)
+{
+    resolvePreviewFfi();
+    if (!previewFfiReady()) {
+        if (error != nullptr)
+            *error = QStringLiteral("the engine is not running");
+        return false;
+    }
+    char *out = nullptr;
+    const qint32 code = m_previewStatusFn(m_engine->audioHandle(), &out);
+    if (code != FERROUS_OK || out == nullptr) {
+        if (out != nullptr)
+            m_previewStringFree(out);
+        if (error != nullptr) {
+            *error = previewEngineError();
+            if (error->isEmpty())
+                *error = EngineBridge::codeName(code);
+        }
+        return false;
+    }
+    const QByteArray text(out);
+    m_previewStringFree(out);
+    QJsonParseError parse {};
+    const QJsonDocument document = QJsonDocument::fromJson(text, &parse);
+    if (!document.isObject()) {
+        if (error != nullptr)
+            *error = QStringLiteral("the filter-preview status is not JSON: %1")
+                         .arg(parse.errorString());
+        return false;
+    }
+    applyPreviewStatus(document.object());
+    return true;
+}
+
+void FiltersBridge::applyPreviewStatus(const QJsonObject &status)
+{
+    // The status document (§10.2). Numbers arrive as JSON doubles; the ids/serials are reported
+    // through qulonglong properties, so they are narrowed here once.
+    const auto whole = [](const QJsonValue &value) {
+        return value.isDouble() && value.toDouble() > 0.0
+            ? static_cast<qulonglong>(value.toDouble())
+            : 0ULL;
+    };
+    const qulonglong shownItem = whole(status.value(QStringLiteral("itemId")));
+    const qulonglong serial = whole(status.value(QStringLiteral("serial")));
+    const bool active = status.value(QStringLiteral("active")).toBool(false);
+    const bool stale = status.value(QStringLiteral("stale")).toBool(false);
+    const QString reason = status.value(QStringLiteral("reason")).toString();
+    const QJsonObject target = status.value(QStringLiteral("target")).toObject();
+    const bool ringEnabled = target.value(QStringLiteral("enabled")).toBool(false);
+    const bool ringSupported = target.value(QStringLiteral("supported")).toBool(false);
+    const QString ringReason = target.value(QStringLiteral("supportReason")).toString();
+    const qulonglong generation = whole(target.value(QStringLiteral("generation")));
+    const qulonglong ringSerial = whole(target.value(QStringLiteral("serial")));
+    const int consumers = target.value(QStringLiteral("consumers")).toInt(0);
+    const int width = target.value(QStringLiteral("width")).toInt(0);
+    const int height = target.value(QStringLiteral("height")).toInt(0);
+
+    const bool changed = shownItem != m_previewShownItemId || serial != m_previewSerial
+        || active != m_previewActive || stale != m_previewStale || reason != m_previewReason
+        || ringEnabled != m_ringEnabled || ringSupported != m_ringSupported
+        || ringReason != m_ringReason || generation != m_ringGeneration
+        || ringSerial != m_ringSerial || consumers != m_ringConsumers || width != m_ringWidth
+        || height != m_ringHeight;
+    m_previewShownItemId = shownItem;
+    m_previewSerial = serial;
+    m_previewActive = active;
+    m_previewStale = stale;
+    m_previewReason = reason;
+    m_ringEnabled = ringEnabled;
+    m_ringSupported = ringSupported;
+    m_ringReason = ringReason;
+    m_ringGeneration = generation;
+    m_ringSerial = ringSerial;
+    m_ringConsumers = consumers;
+    m_ringWidth = width;
+    m_ringHeight = height;
+    if (changed)
+        emit filterPreviewChanged();
+}
+
+QString FiltersBridge::filterPreviewCaption() const
+{
+    // FILTERS-AB §4.1: one caption naming the picture on screen, never two labels at once.
+    if (m_previewSide == 0) {
+        const QString source = m_sourceName.isEmpty() ? tr("the selected source") : m_sourceName;
+        return QStringLiteral("A · ORIGINAL — %1").arg(source);
+    }
+    int enabled = 0;
+    for (const QJsonValue &value : m_videoChain) {
+        if (value.toObject().value(QStringLiteral("enabled")).toBool(true))
+            ++enabled;
+    }
+    // An all-disabled/all-identity chain is a real state: A and B are the same picture.
+    if (enabled == 0)
+        return QStringLiteral("B · FILTERED — no visible change");
+    return QStringLiteral("B · FILTERED — %1")
+        .arg(enabled == 1 ? tr("1 filter") : tr("%1 filters").arg(enabled));
+}
+
+QString FiltersBridge::filterPreviewStateText() const
+{
+    // The pane's one status line, in the order the design states it: a reason wins (the picture is
+    // not the chain's result), then "live", then "not composed yet".
+    if (!m_previewRequested)
+        return tr("Comparison off");
+    if (!m_previewReason.isEmpty())
+        return m_previewReason;
+    if (m_previewActive)
+        return tr("Live comparison, edit %1").arg(m_previewSerial);
+    return tr("Not composed yet");
 }

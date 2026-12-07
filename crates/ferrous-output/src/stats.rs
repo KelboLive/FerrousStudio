@@ -62,6 +62,17 @@ pub struct OutputStats {
     pub frames_skipped: AtomicU64,
     /// Bytes of video handed to FFmpeg.
     pub bytes_piped: AtomicU64,
+    /// Bytes the muxer has produced, from FFmpeg's `size=` progress field. Monotonic; 0 until
+    /// FFmpeg prints its first progress line. For a stream this is what actually went out on the
+    /// wire; for a file it is the container size (within one progress period of the final size).
+    muxer_bytes: AtomicU64,
+    /// Display PTS (frame index) of the first and last compressed packet written; `u64::MAX` until
+    /// the first packet. Used for the A/V drift at stop (see [`Self::av_drift_ms`]).
+    first_video_pts: AtomicU64,
+    last_video_pts: AtomicU64,
+    /// Sample frames (per channel) of the first audio track actually written to FFmpeg. 48 kHz, so
+    /// this is also the muxed audio position in 1/48000 s.
+    audio_frames: AtomicU64,
     bitrate_kbps_bits: AtomicU32,
     speed_bits: AtomicU32,
     error: Mutex<Option<String>>,
@@ -95,6 +106,10 @@ impl Default for OutputStats {
             frames_written: AtomicU64::new(0),
             frames_skipped: AtomicU64::new(0),
             bytes_piped: AtomicU64::new(0),
+            muxer_bytes: AtomicU64::new(0),
+            first_video_pts: AtomicU64::new(u64::MAX),
+            last_video_pts: AtomicU64::new(0),
+            audio_frames: AtomicU64::new(0),
             bitrate_kbps_bits: AtomicU32::new(0),
             speed_bits: AtomicU32::new(0),
             error: Mutex::new(None),
@@ -133,6 +148,54 @@ impl OutputStats {
 
     pub fn bitrate_kbps(&self) -> f32 {
         f32::from_bits(self.bitrate_kbps_bits.load(Ordering::Relaxed))
+    }
+
+    /// Bytes the muxer has produced so far (FFmpeg's `size=`), monotonic.
+    ///
+    /// This is the shell's "bytes written": for a stream it is what went out, for a file it is the
+    /// container size. It stays 0 until FFmpeg's first progress line (about a second), so a caller
+    /// that needs the exact final size should read a [`StopReport`](crate::StopReport) instead.
+    pub fn muxer_bytes(&self) -> u64 {
+        self.muxer_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Records one compressed packet's display PTS (a frame index, see `es_mux`). The first and the
+    /// highest are kept, which is the display span regardless of decode order (B-frames).
+    pub(crate) fn record_video_pts(&self, pts: u64) {
+        self.first_video_pts.fetch_min(pts, Ordering::Relaxed);
+        self.last_video_pts.fetch_max(pts, Ordering::Relaxed);
+    }
+
+    /// Records `frames` stereo sample frames handed to FFmpeg's audio input. Called by the first
+    /// audio track only (every track carries the same mixer timeline).
+    pub(crate) fn record_audio_frames(&self, frames: u64) {
+        self.audio_frames.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    /// A/V drift at this instant, in milliseconds: video timeline minus audio timeline.
+    ///
+    /// * Video is the last-frame display position: `(last_pts - first_pts) / fps` for compressed
+    ///   packets, or `frames_written / fps` for raw frames (which have no PTS of their own; FFmpeg
+    ///   timestamps them from the frame count).
+    /// * Audio is `audio_frames / 48_000`: the 48 kHz f32 input FFmpeg reads.
+    ///
+    /// Positive means video is ahead of audio. `None` until both a video frame and an audio sample
+    /// have reached FFmpeg, so a video-only output does not report its duration as "drift". Read at
+    /// stop (after the writer threads joined); cheap enough to call at control rate while running.
+    pub fn av_drift_ms(&self, fps: u32) -> Option<f32> {
+        let fps = f64::from(fps.max(1));
+        let audio = self.audio_frames.load(Ordering::Relaxed) as f64 / 48_000.0;
+        let first = self.first_video_pts.load(Ordering::Relaxed);
+        let video = if first == u64::MAX {
+            self.frames_written.load(Ordering::Relaxed) as f64 / fps
+        } else {
+            let last = self.last_video_pts.load(Ordering::Relaxed);
+            last.saturating_sub(first) as f64 / fps
+        };
+        if audio <= 0.0 || video <= 0.0 {
+            return None;
+        }
+        Some(((video - audio) * 1000.0) as f32)
     }
 
     /// Encoder speed relative to real time; below ~0.98 means overloaded.
@@ -336,6 +399,13 @@ impl OutputStats {
                         .store(kbps.to_bits(), Ordering::Relaxed);
                 }
             }
+            if let Some(v) = field(line, "size=") {
+                if let Some(bytes) = size_bytes(v) {
+                    // `size=` is cumulative, but a final `Lsize=` or a restarted muxer can repeat
+                    // an earlier figure: keep the high-water mark so the counter never goes back.
+                    self.muxer_bytes.fetch_max(bytes, Ordering::Relaxed);
+                }
+            }
             if let Some(v) = field(line, "speed=") {
                 if let Ok(s) = v.trim_end_matches('x').parse::<f32>() {
                     self.speed_bits.store(s.to_bits(), Ordering::Relaxed);
@@ -345,7 +415,30 @@ impl OutputStats {
         }
         let line = self.scrub(line);
         log::warn!("ffmpeg: {line}");
-        *self.last_line.lock() = line;
+        *self.last_line.lock() = line.clone();
+        self.upgrade_unknown_failure(&line);
+    }
+
+    /// A writer can record a failure before FFmpeg's own line arrives (the input pipe breaks while
+    /// FFmpeg is still printing why). When the class is only `Unknown`, that next real line is the
+    /// cause: append it and re-classify, so a full disk becomes `Disk` (permanent, not retried)
+    /// instead of staying an unexplained exit. A failure already classified keeps its first class
+    /// and detail, as [`Self::fail_classified`] promises.
+    fn upgrade_unknown_failure(&self, line: &str) {
+        let mut error = self.error.lock();
+        let Some(message) = error.as_mut() else {
+            return;
+        };
+        let mut class = self.failure_class.lock();
+        if class.as_ref() != Some(&FailureClass::Unknown) || message.contains(line) {
+            return;
+        }
+        let combined = format!("{message}: {line}");
+        let detected = classify_failure(&combined);
+        if detected != FailureClass::Unknown {
+            *message = combined;
+            *class = Some(detected);
+        }
     }
 }
 
@@ -494,6 +587,32 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     rest.split_whitespace().next()
 }
 
+/// FFmpeg's `size=` value (`1234KiB`, `12.5MiB`, `N/A`) in bytes. Binary units: FFmpeg prints KiB.
+fn size_bytes(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value == "N/A" {
+        return None;
+    }
+    const UNITS: [(&str, u64); 6] = [
+        ("KiB", 1024),
+        ("MiB", 1024 * 1024),
+        ("GiB", 1024 * 1024 * 1024),
+        ("kB", 1000),
+        ("MB", 1000 * 1000),
+        ("GB", 1000 * 1000 * 1000),
+    ];
+    for (suffix, scale) in UNITS {
+        if let Some(number) = value.strip_suffix(suffix) {
+            return number
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|n| (n * scale as f64).max(0.0) as u64);
+        }
+    }
+    value.parse::<u64>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +632,78 @@ mod tests {
         let s = OutputStats::default();
         s.ingest_line("frame=1 fps=0.0 q=0.0 size=0KiB time=00:00:00.00 bitrate=N/A speed=   1x");
         assert!((s.speed() - 1.0).abs() < 0.001);
+    }
+
+    /// The muxer byte counter comes from FFmpeg's `size=`/`Lsize=` field, is monotonic, and an
+    /// `N/A` (before the first packet) is not read as zero bytes.
+    #[test]
+    fn muxer_bytes_are_parsed_and_monotonic() {
+        let s = OutputStats::default();
+        assert_eq!(s.muxer_bytes(), 0);
+        s.ingest_line(
+            "frame=  600 fps= 60 q=23.0 Lsize=    4352KiB time=00:00:10.00 bitrate=3565.1kbits/s speed=1.01x",
+        );
+        assert_eq!(s.muxer_bytes(), 4352 * 1024);
+        // A final 10.5 MiB summary wins; a later, smaller `size=` (a restarted muxer) does not.
+        s.ingest_line("frame=1 size=10.5MiB bitrate=1.0kbits/s speed=1x");
+        assert_eq!(s.muxer_bytes(), (10.5 * 1024.0 * 1024.0) as u64);
+        s.ingest_line("frame=1 size=1KiB bitrate=1.0kbits/s speed=1x");
+        assert_eq!(s.muxer_bytes(), (10.5 * 1024.0 * 1024.0) as u64);
+        s.ingest_line("frame=0 size=N/A bitrate=N/A speed=N/A");
+        assert_eq!(s.muxer_bytes(), (10.5 * 1024.0 * 1024.0) as u64);
+    }
+
+    /// A/V drift: written frames (raw video) or the PTS span (compressed packets) against the
+    /// 48 kHz audio samples actually handed to FFmpeg. `None` until both sides have data.
+    #[test]
+    fn av_drift_compares_the_video_timeline_with_the_audio_position() {
+        let raw = OutputStats::default();
+        assert_eq!(raw.av_drift_ms(30), None, "nothing written yet");
+        raw.frames_written.store(30, Ordering::Relaxed); // 1 s at 30 fps
+        assert_eq!(raw.av_drift_ms(30), None, "video only is not drift");
+        raw.record_audio_frames(44_000); // 916.7 ms
+        let drift = raw.av_drift_ms(30).unwrap();
+        assert!((drift - 83.33).abs() < 1.0, "{drift}");
+
+        // Packets: the display span wins over the frame count, including B-frame decode order.
+        let packets = OutputStats::default();
+        for pts in [0u64, 3, 1, 2] {
+            packets.record_video_pts(pts);
+        }
+        packets.record_audio_frames(4_800); // 100 ms, matching the 3-frame span at 30 fps
+        let drift = packets.av_drift_ms(30).unwrap();
+        assert!(drift.abs() < 1.0, "{drift}");
+
+        // A two-hour soak: video at 7200 s, audio 500 ms behind it.
+        let soak = OutputStats::default();
+        soak.record_video_pts(0);
+        soak.record_video_pts(30 * 7_200);
+        soak.record_audio_frames(7_200 * 48_000 - 24_000);
+        let drift = soak.av_drift_ms(30).unwrap();
+        assert!((drift - 500.0).abs() < 1.0, "{drift}");
+    }
+
+    /// The writer can see the pipe break before FFmpeg prints why (a full disk is the common
+    /// case). The first failure is then `Unknown`; the next real FFmpeg line must upgrade it so a
+    /// full disk is `Disk` and M3 does not retry it. A known class is never rewritten.
+    #[test]
+    fn a_late_ffmpeg_line_upgrades_an_unknown_failure() {
+        let s = OutputStats::default();
+        s.set_secrets(Vec::new());
+        s.fail_classified(FailureClass::Unknown, "FFmpeg stopped accepting video");
+        assert_eq!(s.failure_class(), Some(FailureClass::Unknown));
+        s.ingest_line("av_interleaved_write_frame(): No space left on device");
+        let failure = s.failure().unwrap();
+        assert_eq!(failure.class, FailureClass::Disk);
+        assert!(failure.message.contains("No space left"), "{failure:?}");
+        assert!(
+            !crate::recovery::is_recoverable(&failure),
+            "a full disk must not be retried: {failure:?}"
+        );
+        // A later, different line leaves the now-known failure alone.
+        let before = s.failure().unwrap();
+        s.ingest_line("Connection reset by peer");
+        assert_eq!(s.failure().unwrap(), before);
     }
 
     #[test]

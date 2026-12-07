@@ -7,12 +7,14 @@ and the application never uploads your recordings, scenes, settings, microphone 
 
 These are the only connections the application makes without you starting an output:
 
-- **Update check** (on by default). Shortly after startup, Ferrous Studio asks GitHub for the latest
+- **Update check** (on by default; the Qt shell has **no** startup check and runs it only when you
+  press **Check for updates** in About). Shortly after startup, Ferrous Studio asks GitHub for the latest
   release at `https://api.github.com/repos/KelboLive/FerrousStudio/releases/latest`. The request
   carries a user agent of the form `FerrousStudio/1.0.2` and nothing else: no identifiers, settings,
   scene names or footage. GitHub receives your IP address, as with any web request, and answers with
   the public release information. Turn it off with **Settings → General → Check for updates at
-  startup**; **Help → Check for updates…** then runs it only when you ask.
+  startup**; **Help → Check for updates…** then runs it only when you ask. It never downloads or
+  installs anything (see `docs/UPDATE-CHANNEL.md`).
 - **Setup benchmark** (first run, or Tools → Setup & Benchmark). It measures upload speed by posting
   pseudo-random bytes to `https://speed.cloudflare.com/__up`, and fetches Twitch's public ingest
   list from `https://ingest.twitch.tv/ingests` to rank stream servers. Neither request carries

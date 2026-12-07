@@ -1336,9 +1336,70 @@ impl SceneCollection {
     /// Copies a scene with its layout. Captures (screens, cameras, browsers,
     /// plugins) become clones of the originals so nothing is opened twice;
     /// images, colours, text and the like are copied outright.
+    ///
+    /// The copy is named `"<name> copy"`, or `"<name> copy 2"`, `"<name> copy 3"`, … when that
+    /// name is already taken (scene names stay unique: nested scenes are referenced by name).
+    /// It is inserted directly after the original, whose index and active state are unchanged.
+    /// Returns the copy's index.
     pub fn duplicate_scene(&mut self, index: usize) -> Option<usize> {
-        let mut copy = self.scenes.get(index)?.clone();
-        copy.name = format!("{} copy", copy.name);
+        self.duplicate_scene_as(index, None).ok()
+    }
+
+    /// [`Self::duplicate_scene`] under a caller-chosen name.
+    ///
+    /// `None` (or an empty name) uses the default `"<name> copy"` rule. An explicit name must be
+    /// free: scene names are unique because nested scenes are referenced by name, so a duplicate
+    /// reusing one would be ambiguous to the renderer and to [`Self::rename_scene`]. Everything
+    /// else is copied exactly as [`Self::duplicate_scene`] documents: fresh item ids (so item
+    /// state — transform, filters, visibility, audio, transitions — is independent), vertical
+    /// placements and group members remapped to those ids, and live captures turned into
+    /// [`SourceConfig::Clone`] items of the originals (muted, so the same audio is not mixed
+    /// twice) instead of opening a second capture session. The original is untouched.
+    pub fn duplicate_scene_as(
+        &mut self,
+        index: usize,
+        name: Option<&str>,
+    ) -> Result<usize, String> {
+        let count = self.scenes.len();
+        let mut copy = self
+            .scenes
+            .get(index)
+            .ok_or_else(|| format!("scene index {index} is out of range ({count} scenes)"))?
+            .clone();
+        let name = match name.filter(|name| !name.is_empty()) {
+            Some(name) => {
+                if self.scenes.iter().any(|scene| scene.name == name) {
+                    return Err(format!(
+                        "another scene is already named \"{name}\"; scene names are unique"
+                    ));
+                }
+                name.to_string()
+            }
+            None => {
+                let stem = format!("{} copy", copy.name);
+                let mut candidate = stem.clone();
+                let mut n = 2;
+                while self.scenes.iter().any(|scene| scene.name == candidate) {
+                    candidate = format!("{stem} {n}");
+                    n += 1;
+                }
+                candidate
+            }
+        };
+        copy.name = name;
+        // `next_id` can be stale in a collection deserialised from a shell document (the field is
+        // private and defaults to 0 when the document omits it). Lift it above every existing item
+        // id so the fresh ids below can never collide with an id already in use; the FFI's
+        // `alloc_unique_id` exists for the same reason when adding a source.
+        let max_id = self
+            .scenes
+            .iter()
+            .flat_map(|scene| scene.items.iter().map(|item| item.id))
+            .max()
+            .unwrap_or(0);
+        if self.next_id <= max_id {
+            self.next_id = max_id + 1;
+        }
         let mut remap = Vec::new();
         for item in &mut copy.items {
             let old = item.id;
@@ -1377,7 +1438,7 @@ impl SceneCollection {
         if self.current >= at {
             self.current += 1;
         }
-        Some(at)
+        Ok(at)
     }
 
     /// Moves a scene up (-1) or down (+1) the list; returns its new index.
@@ -2012,6 +2073,49 @@ mod rotation_tests {
             SourceConfig::Clone { source: disp }
         );
         let _ = color;
+    }
+
+    #[test]
+    fn duplicate_scene_names_stay_unique_and_the_copy_is_independent() {
+        let mut c = SceneCollection::default();
+        c.scenes[0].items[0].visible = false;
+        c.current = 0;
+        let first = c.duplicate_scene(0).unwrap();
+        let second = c.duplicate_scene(0).unwrap();
+        assert_eq!(first, 1);
+        // The second copy also lands directly after the original, pushing the first copy down.
+        assert_eq!(second, 1);
+        assert_eq!(c.scenes[first].name, "Scene copy 2");
+        assert_eq!(c.scenes[2].name, "Scene copy");
+        // Duplicating the active scene leaves it active (the copies are not selected).
+        assert_eq!(c.current, 0);
+        // The copy is a deep item copy: editing it does not touch the original.
+        let copied = 2;
+        let id = c.scenes[copied].items[0].id;
+        assert_ne!(id, c.scenes[0].items[0].id);
+        let item = c.scenes[copied]
+            .items
+            .iter_mut()
+            .find(|i| i.id == id)
+            .unwrap();
+        item.visible = true;
+        item.transform.x = 42.0;
+        assert!(!c.scenes[0].items[0].visible);
+        assert_eq!(c.scenes[0].items[0].transform.x, 0.0);
+        // An explicit name must be free; an empty one falls back to the default rule.
+        assert!(c.duplicate_scene_as(0, Some("Scene copy")).is_err());
+        let third = c.duplicate_scene_as(0, Some("")).unwrap();
+        assert_eq!(c.scenes[third].name, "Scene copy 3");
+    }
+
+    #[test]
+    fn duplicate_scene_repairs_a_stale_id_counter() {
+        let mut c = SceneCollection::default();
+        let existing = c.scenes[0].items[0].id;
+        c.next_id = 0; // a document that omitted the private counter
+        let at = c.duplicate_scene(0).unwrap();
+        assert_ne!(c.scenes[at].items[0].id, existing);
+        assert!(c.scenes[at].items[0].id > existing);
     }
 
     #[test]

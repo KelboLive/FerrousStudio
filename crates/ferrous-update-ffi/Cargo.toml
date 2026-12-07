@@ -22,3 +22,16 @@ sha2.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Only for the offline signing tool below (src/bin/ferrous-update-tool.rs): the OS CSPRNG that
+# creates the Ed25519 seed. Not compiled into the shell's verifier DLL unless `tooling` is enabled.
+getrandom = { version = "0.3", optional = true }
+
+[features]
+# `ferrous-update-tool` and the `tooling` module. The shipped cdylib does not need it;
+# tools/update-manifest.ps1 builds the bin with `--features tooling`.
+tooling = ["dep:getrandom"]
+
+[[bin]]
+name = "ferrous-update-tool"
+path = "src/bin/ferrous-update-tool.rs"
+required-features = ["tooling"]

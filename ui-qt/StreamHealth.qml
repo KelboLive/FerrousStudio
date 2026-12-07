@@ -12,9 +12,12 @@ import QtQuick.Layouts
 // and a screen-reader user get the same four facts.
 //
 // Data comes only from bridges that already poll:
-//   * loudness - MixerBridge's 4 Hz loudness reading (loudnessState /
-//     loudnessVerdictText / loudnessHint / loudnessTarget / peaksClipping). The
-//     loudness lane owns the calculation; the reads here are defensive, so a
+//   * loudness - MixerBridge's 4 Hz loudness reading (loudnessLive /
+//     loudnessState / loudnessVerdictText / loudnessHint / loudnessTarget /
+//     peaksClipping). The row itself asks the bridge to keep that one poll
+//     running while it is visible (StatusBar -> setHealthRowVisible), so the
+//     verdict is live with the Mixer dock closed. The loudness lane owns the
+//     calculation and the freshness rule; the reads here are defensive, so a
 //     bridge without them shows "—" with no state colour instead of breaking.
 //   * dropped  - ControlsBridge's live output skip count (the same 4 Hz snapshot
 //     the Session cards read), 0 while nothing runs.
@@ -57,21 +60,38 @@ Item {
         return typeof value === "number" ? String(value) : ""
     }
 
-    readonly property bool loudnessClipping: {
+    // The bridge's freshness gate: true only while its ONE loudness poll is running and the
+    // engine's own reading timestamp is younger than the bridge's stale bound (5 s). The poll
+    // keeps running for this row while the Mixer dock is closed; when both are hidden, or the
+    // engine stops, the bridge withdraws the verdict (loudnessVerdictText reads "no reading
+    // yet") instead of freezing the last one. No timer here: the bridge re-emits on every poll
+    // and on the poll's start/stop transition, so this binding follows its reading timestamp.
+    readonly property bool loudnessLive: {
         if (!mixerBridge.loudnessAvailable)
+            return false
+        const live = health.laneValue("loudnessLive")
+        if (typeof live === "boolean")
+            return live
+        // A bridge without the property can still report the same bound directly.
+        return health.laneValue("loudnessStale") !== true
+    }
+
+    readonly property bool loudnessClipping: {
+        if (!health.loudnessLive)
             return false
         return health.laneValue("peaksClipping") === true
     }
 
     readonly property string loudnessState: {
-        if (!mixerBridge.loudnessAvailable)
+        if (!health.loudnessLive)
             return "unknown"
         const value = health.laneValue("loudnessState")
         return typeof value === "string" ? value.toLowerCase() : "unknown"
     }
 
-    // `loudnessAvailable` notifies on the bridge's loudnessChanged, so the
-    // verdict follows every 4 Hz reading.
+    // `loudnessLive` notifies through the bridge's loudnessChanged, and the bridge's verdict
+    // itself reads "Loudness: no reading yet" when the poll is not live, so the row follows every
+    // 4 Hz reading and withdraws a stopped one.
     readonly property string loudnessVerdict: {
         if (!mixerBridge.loudnessAvailable)
             return "—"

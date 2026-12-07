@@ -44,9 +44,12 @@ Not in this build — plainly:
 | Uninstall | own uninstaller; asks whether to remove user data | delete the folder |
 | Runs beside the egui app | yes, separate files and registration | yes |
 
-Both payloads are built by `tools/package-qt.ps1`; neither is signed or published yet. The
-installer is x64 only and needs Windows 10 version 1809 (build 17763) or newer. It does not add a
-firewall rule, a service, a file association, or a machine-wide Qt runtime.
+Both payloads are built by `tools/package-qt.ps1`; neither is published yet. The installer is not
+signed until the self-signing step in [`SIGNING.md`](SIGNING.md) is run on the build, and a self-signed
+build still warns on a clean machine. The installer is x64 only and needs Windows 10 version 1903
+(build 18362) or newer — Windows Graphics Capture, the capture path, starts there; the installer's own
+minimum is being raised to match (`PRODUCT-DECISIONS.md` #10). It does not add a firewall rule, a
+service, a file association, or a machine-wide Qt runtime.
 
 1. Run the installer (or extract the zip to any folder, for example `D:\Apps\FerrousQt`).
 2. Keep the folder together. Qt DLLs, the KDDockWidgets runtime (`kddockwidgets-qt62.dll` and

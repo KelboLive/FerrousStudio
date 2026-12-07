@@ -21,9 +21,12 @@
 //! # Completion
 //!
 //! A stop is queued on the handle's worker and the worker waits for the engine's finaliser before
-//! it publishes `FERROUS_EV_OUTPUT_STOPPED`: FFmpeg closes the file/connection (up to 15 s, then it
-//! is killed), and the event carries the final `bytes` and, when finalising failed, `error`. The
-//! GUI thread only watches the slot move to `stopping` and then to `stopped`.
+//! it publishes `FERROUS_EV_OUTPUT_STOPPED`: FFmpeg closes the file/connection (bounded by the
+//! engine's `STOP_BOUND`, exposed as `stop_bound_secs` in the status JSON — 17 s in a release
+//! build), and the event carries the final `bytes` and, when finalising failed, `error`. The
+//! GUI thread only watches the slot move to `stopping` and then to `stopped`; the next status
+//! snapshot carries the terminal `phase`, the `last_stop` report (final bytes, status, A/V drift)
+//! and a `stop_seq` the shell uses to raise one completion notification per stop.
 //!
 //! # State machine
 //!
@@ -62,7 +65,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ferrous_engine::{
-    Control, Engine, EngineStatus, OutputStatus, StartCancel, StopCompletion, StreamStartReport,
+    Control, Engine, EngineStatus, OutputStatus, StartCancel, StopCompletion, StopReport,
+    StopStatus, StreamStartReport,
 };
 use serde::Deserialize;
 
@@ -184,6 +188,15 @@ pub(crate) struct OutputSlot {
     cancel: Option<StartCancel>,
     /// Bumped on every phase change; lets the status poll detect that it raced a worker.
     generation: u64,
+    /// The terminal stop report the engine produced (or one synthesized here when the engine has
+    /// none, e.g. a cancelled start). `None` until the output stops and for a start that failed.
+    last_stop: Option<StopReport>,
+    /// Bumped once per completed stop; a second stop on an already-stopped slot does not change
+    /// it. The shell uses it to raise one completion notification per stop.
+    stop_seq: u64,
+    /// The stop cancelled a start that was still in flight, so the terminal status is `cancelled`
+    /// rather than `stopped` when the engine has no report of its own.
+    cancelled_start: bool,
 }
 
 impl Default for OutputSlot {
@@ -199,6 +212,9 @@ impl Default for OutputSlot {
             stop_pending: false,
             cancel: None,
             generation: 0,
+            last_stop: None,
+            stop_seq: 0,
+            cancelled_start: false,
         }
     }
 }
@@ -222,6 +238,45 @@ impl OutputSlot {
         self.ended_at = Some(now);
         self.stop_from = None;
         self.stop_pending = false;
+        self.cancelled_start = false;
+    }
+
+    /// Completes a stop: freezes the span, stores the terminal report (the engine's, or a
+    /// synthesized one when the engine has none), and bumps `stop_seq` once.
+    ///
+    /// This is the only place that writes `last_stop`, so a second stop on an already-stopped slot
+    /// (which never reaches here) cannot change the report the shell already saw.
+    fn finish_stop(
+        &mut self,
+        now: Instant,
+        report: Option<StopReport>,
+        error: Option<String>,
+        cancelled_start: bool,
+    ) {
+        self.transition(OutputPhase::Stopped);
+        self.ended_at = Some(now);
+        self.stop_from = None;
+        self.stop_pending = false;
+        self.cancelled_start = cancelled_start;
+        self.stop_seq = self.stop_seq.wrapping_add(1);
+        let bytes = self.path.as_deref().and_then(file_size).unwrap_or(0);
+        let report = report.unwrap_or_else(|| StopReport {
+            status: if cancelled_start {
+                StopStatus::Cancelled
+            } else if error.is_some() {
+                StopStatus::StoppedWithError
+            } else {
+                StopStatus::Stopped
+            },
+            bytes_written: bytes,
+            bytes_piped: 0,
+            frames_written: 0,
+            elapsed: Duration::from_secs_f64(self.elapsed_secs()),
+            drift_ms: None,
+            error: error.clone(),
+        });
+        self.error = error.or_else(|| report.error.clone());
+        self.last_stop = Some(report);
     }
 }
 
@@ -294,6 +349,8 @@ fn start_output(
                 slot.error = None;
                 slot.stop_from = None;
                 slot.stop_pending = false;
+                slot.last_stop = None;
+                slot.cancelled_start = false;
                 // A token the caller's Stop can cancel while this start is still in flight.
                 slot.cancel = Some(StartCancel::new());
                 previous
@@ -325,33 +382,60 @@ fn start_output(
     }
 }
 
+/// What [`stop_output`] should do with a slot, decided under the outputs lock.
+#[derive(Debug)]
+enum StopAction {
+    /// Nothing runs (a second stop, or a stop while still stopping): no event, no report change.
+    AlreadyStopped,
+    AlreadyStopping,
+    /// A failed slot the user cleared: the failure was already announced by `OUTPUT_FAILED`; the
+    /// slot goes idle and its error clears, without a stop report or a completion notification.
+    ClearFailed(Box<OutputSlot>),
+    /// A live/starting output: the caller queues the engine stop.
+    Stop(Box<OutputSlot>),
+}
+
+/// Reserves a stop on `slot`. Pure slot state, so the idempotency rule is unit-testable: a second
+/// stop on an already-stopped slot leaves `last_stop` and `stop_seq` untouched.
+fn reserve_stop(slot: &mut OutputSlot) -> StopAction {
+    match slot.phase {
+        OutputPhase::Stopped => StopAction::AlreadyStopped,
+        OutputPhase::Stopping => StopAction::AlreadyStopping,
+        OutputPhase::Failed => {
+            // The user dismisses a failure: the slot goes back to idle and the error clears. The
+            // failure was already announced by OUTPUT_FAILED; this is not a stop completion, so
+            // `last_stop`/`stop_seq` are left alone (the next successful start clears them).
+            let previous = Box::new(slot.clone());
+            slot.clear_activity(OutputPhase::Stopped, Instant::now());
+            slot.error = None;
+            StopAction::ClearFailed(previous)
+        }
+        OutputPhase::Running | OutputPhase::Starting => {
+            let previous = Box::new(slot.clone());
+            // A start still waiting for the render thread (up to 3 s) is aborted now: the
+            // engine checks the token inside its waits, so the stop lands instead of queueing
+            // behind a start that would then be torn down anyway.
+            if let Some(cancel) = slot.cancel.take() {
+                cancel.cancel();
+            }
+            slot.stop_from = Some(slot.phase);
+            slot.stop_pending = true;
+            slot.cancelled_start = slot.phase == OutputPhase::Starting;
+            slot.transition(OutputPhase::Stopping);
+            StopAction::Stop(previous)
+        }
+    }
+}
+
 /// Requests a stop and queues the engine call on the worker.
 fn stop_output(handle: &FerrousEngine, kind: OutputKind) -> FerrousCode {
     let (previous, complete_without_job) = {
         let mut outputs = handle.inner.outputs.lock();
         let slot = outputs.slot_mut(kind);
-        match slot.phase {
-            OutputPhase::Stopped => return FERROUS_OK,
-            OutputPhase::Failed => {
-                let previous = slot.clone();
-                slot.clear_activity(OutputPhase::Stopped, Instant::now());
-                slot.error = None;
-                (previous, true)
-            }
-            OutputPhase::Running | OutputPhase::Starting => {
-                let previous = slot.clone();
-                // A start still waiting for the render thread (up to 3 s) is aborted now: the
-                // engine checks the token inside its waits, so the stop lands instead of queueing
-                // behind a start that would then be torn down anyway.
-                if let Some(cancel) = slot.cancel.take() {
-                    cancel.cancel();
-                }
-                slot.stop_from = Some(slot.phase);
-                slot.stop_pending = true;
-                slot.transition(OutputPhase::Stopping);
-                (previous, false)
-            }
-            OutputPhase::Stopping => return FERROUS_OK,
+        match reserve_stop(slot) {
+            StopAction::AlreadyStopped | StopAction::AlreadyStopping => return FERROUS_OK,
+            StopAction::ClearFailed(previous) => (previous, true),
+            StopAction::Stop(previous) => (previous, false),
         }
     };
 
@@ -367,7 +451,7 @@ fn stop_output(handle: &FerrousEngine, kind: OutputKind) -> FerrousCode {
             let error = {
                 let mut outputs = handle.inner.outputs.lock();
                 let slot = outputs.slot_mut(kind);
-                *slot = previous;
+                *slot = *previous;
                 format!("could not queue the stop: {code}")
             };
             remember_error(handle, format!("could not stop {}: {error}", kind.as_str()));
@@ -445,7 +529,15 @@ pub(crate) fn run_stop_output(inner: &EngineInner, kind: OutputKind) {
         }
     };
 
+    let was_starting = inner.outputs.lock().slot(kind).stop_from == Some(OutputPhase::Starting);
     let stop = wait_for_stop(stop_with_control(&control, kind));
+    // A stop that cancelled a start is reported as cancelled and never reuses a previous
+    // session's report; a stop of a running output takes the engine's fresh report.
+    let report = if was_starting {
+        None
+    } else {
+        engine_last_stop(inner, kind)
+    };
     let (elapsed, error) = {
         let mut outputs = inner.outputs.lock();
         let slot = outputs.slot_mut(kind);
@@ -453,12 +545,10 @@ pub(crate) fn run_stop_output(inner: &EngineInner, kind: OutputKind) {
             // The start job completed the stop while we were waiting for the engine.
             return;
         }
-        slot.clear_activity(OutputPhase::Stopped, Instant::now());
-        // A finalise failure leaves the output stopped but tells the caller the file may be short;
-        // the STOPPED event carries the same message.
-        slot.error = stop
+        let stop_error = stop
             .err()
             .map(|error| format!("finalising failed: {error}"));
+        slot.finish_stop(Instant::now(), report, stop_error, was_starting);
         (slot.elapsed_secs(), slot.error.clone())
     };
     push_stopped_elapsed_report(inner, kind, elapsed, error.as_deref());
@@ -577,6 +667,19 @@ fn finish_start(
         let stop_error = control
             .map(|control| wait_for_stop(stop_with_control(control, kind)))
             .and_then(Result::err);
+        let cancelled_start = inner
+            .outputs
+            .lock()
+            .slot(kind)
+            .stop_from
+            .is_some_and(|from| from == OutputPhase::Starting);
+        // Only a start that returned an output can have a fresh engine report; a cancelled start
+        // that never created one is synthesized as `cancelled` below.
+        let report = if started_snapshot.is_some() {
+            engine_last_stop(inner, kind)
+        } else {
+            None
+        };
         let now = Instant::now();
         let (target, path, elapsed, bytes, error) = {
             let mut outputs = inner.outputs.lock();
@@ -585,25 +688,18 @@ fn finish_start(
                 // Another transition won the race; leave its state alone.
                 return;
             }
-            slot.clear_activity(OutputPhase::Stopped, now);
             slot.cancel = None;
-            slot.error = None;
-            if let Some((target, path, warning)) = started_snapshot {
+            if let Some((target, path, _warning)) = started_snapshot {
                 slot.target = Some(target);
                 slot.path = path;
                 slot.started_at = Some(now);
-                slot.error = warning;
             }
-            // Keep the stop's own failure even if the start had a warning.
-            if stop_error.is_some() {
-                slot.error = stop_error.clone();
-            }
-            let bytes = slot.path.as_deref().and_then(file_size);
+            slot.finish_stop(now, report, stop_error, cancelled_start);
             (
                 slot.target.clone(),
                 slot.path.clone(),
                 slot.elapsed_secs(),
-                bytes,
+                slot.last_stop.as_ref().map(|report| report.bytes_written),
                 slot.error.clone(),
             )
         };
@@ -682,6 +778,25 @@ fn stop_with_control(control: &Control, kind: OutputKind) -> StopCompletion {
         OutputKind::Stream => control.stop_streaming(),
         OutputKind::Replay => control.stop_replay(),
         OutputKind::Vcam => control.stop_virtual_camera(),
+    }
+}
+
+/// The engine's terminal report for this output, read after its stop completion fired.
+///
+/// The engine stores `last_stop` before it sends the completion, so this is the authoritative
+/// bytes/status/drift. A handle without a running engine, or an output the engine never had,
+/// returns `None`; callers then synthesize a report from the FFI slot.
+fn engine_last_stop(inner: &EngineInner, kind: OutputKind) -> Option<StopReport> {
+    let mut slot = inner.engine.lock();
+    let EngineSlot::Running(engine) = &mut *slot else {
+        return None;
+    };
+    let status = engine.status();
+    match kind {
+        OutputKind::Record => status.recording.last_stop,
+        OutputKind::Stream => status.streaming.last_stop,
+        OutputKind::Replay => status.replay.last_stop,
+        OutputKind::Vcam => status.vcam.last_stop,
     }
 }
 
@@ -943,6 +1058,42 @@ fn reconcile_dead_outputs(inner: &EngineInner, view: &EngineView) {
     }
 }
 
+/// The lifecycle phase the shell should show, from the engine's own `OutputPhase`.
+///
+/// The FFI slot adds the `starting`/`stopping` bookkeeping it owns; a stopped slot uses the
+/// terminal stop report (`stopped`/`failed`/`cancelled`), so a stopped-with-error is not hidden
+/// behind a bare `stopped`.
+fn output_phase(slot: &OutputSlot, live: Option<&OutputStatus>) -> &'static str {
+    if let Some(status) = live {
+        if status.active {
+            return status.phase.as_str();
+        }
+        if let Some(report) = &status.last_stop {
+            return report.phase().as_str();
+        }
+    }
+    if slot.phase != OutputPhase::Stopped {
+        return slot.phase.as_str();
+    }
+    slot.last_stop
+        .as_ref()
+        .map(|report| report.phase().as_str())
+        .unwrap_or("stopped")
+}
+
+/// One terminal stop report. `drift_ms` is null until both an audio and a video timeline reached
+/// the muxer (a video-only or audio-only output cannot have a meaningful drift).
+fn stop_json(report: &StopReport) -> serde_json::Value {
+    serde_json::json!({
+        "status": report.status.as_str(),
+        "bytes": report.bytes_written,
+        "frames": report.frames_written,
+        "elapsed_secs": report.elapsed.as_secs_f64(),
+        "drift_ms": report.drift_ms.map(f64::from),
+        "error": report.error,
+    })
+}
+
 /// Builds one output's status object from the engine's live counters.
 ///
 /// `live` is the engine's own [`OutputStatus`] for this output (record, stream, replay or vcam), so
@@ -955,7 +1106,7 @@ fn slot_json(
     vcam: Option<(bool, u64)>,
     bytes: Option<u64>,
 ) -> serde_json::Value {
-    let (frames, skipped, bitrate, speed, reconnecting, written) = match live {
+    let (frames, skipped, bitrate, speed, reconnecting, written, recorded) = match live {
         Some(status) => (
             status.frames_written,
             status.frames_skipped,
@@ -963,8 +1114,9 @@ fn slot_json(
             status.speed,
             status.reconnecting,
             status.bytes_written,
+            status.bytes_output,
         ),
-        None => (0, 0, 0.0, 0.0, false, 0),
+        None => (0, 0, 0.0, 0.0, false, 0, 0),
     };
     let connected = vcam.is_some_and(|(connected, _)| connected);
     // The engine measures elapsed from the output's own start while it runs; a stopped slot keeps
@@ -973,21 +1125,51 @@ fn slot_json(
         .filter(|status| status.active)
         .map(|status| status.elapsed.as_secs_f64())
         .unwrap_or_else(|| slot.elapsed_secs());
+    // The engine's report is authoritative after a stop; the slot's own synthesized report covers
+    // a cancelled start (where the engine may never have had an output) and older engines.
+    let stop = live
+        .and_then(|status| status.last_stop.as_ref())
+        .or(slot.last_stop.as_ref());
+    // While running, `bytes` stays the counter it always was (the recording's file size / the
+    // piped input counter / the camera's NV12 bytes); `bytes_output` is the muxer's figure from
+    // FFmpeg's `size=` progress. After a stop both settle on the final report size.
+    let bytes = bytes
+        .or_else(|| stop.map(|report| report.bytes_written))
+        .unwrap_or(written);
+    let bytes_output = live
+        .filter(|status| status.active)
+        .map(|status| status.bytes_output)
+        .or_else(|| stop.map(|report| report.bytes_written))
+        .unwrap_or(recorded);
+    // Only a live replay output has a ring: stopping removes it, so the field is null afterwards.
+    let replay = live.and_then(|status| status.replay.as_ref()).map(|ring| {
+        serde_json::json!({
+            "segments": ring.segments,
+            "segments_retained": ring.segments_retained,
+            "segment_secs": ring.segment_secs,
+            "bytes": ring.bytes,
+            "seconds": ring.seconds,
+        })
+    });
     serde_json::json!({
         "state": slot.phase.as_str(),
+        "phase": output_phase(slot, live),
         "active": slot.phase == OutputPhase::Running,
         "target": slot.target,
         "path": slot.path.as_ref().map(|path| path.display().to_string()),
         "elapsed_secs": elapsed,
         "frames": frames,
         "frames_skipped": skipped,
-        // Every output reports a byte count: the file size for a recording that finished, the
-        // engine's own counter otherwise, 0 before anything was written.
-        "bytes": bytes.unwrap_or(written),
+        // `bytes` is the historical counter (see above); `bytes_output` is the muxer's bytes.
+        "bytes": bytes,
+        "bytes_output": bytes_output,
         "bitrate_kbps": bitrate,
         "speed": speed,
         "reconnecting": reconnecting,
         "connected": connected,
+        "replay": replay,
+        "last_stop": stop.map(stop_json),
+        "stop_seq": slot.stop_seq,
         "error": slot.error,
     })
 }
@@ -1013,12 +1195,15 @@ fn record_vertical_json(status: &OutputStatus, path: Option<&PathBuf>) -> serde_
     };
     serde_json::json!({
         "state": if status.active { "running" } else { "stopped" },
+        "phase": status.phase.as_str(),
         "active": status.active,
         "path": path.map(|p| p.display().to_string()),
         "elapsed_secs": status.elapsed.as_secs_f64(),
         "frames": status.frames_written,
         "frames_skipped": status.frames_skipped,
         "bytes": bytes,
+        "bytes_output": status.bytes_output,
+        "last_stop": status.last_stop.as_ref().map(stop_json),
     })
 }
 
@@ -1231,18 +1416,38 @@ pub unsafe extern "C" fn ferrous_vcam_stop(handle: *mut FerrousEngine) {
 
 /// Copies a snapshot of all outputs to `*out_json`.
 ///
-/// The object has `engine_state` plus `record`, `record_vertical`, `stream`, `replay`, `vcam` and
-/// `link` entries. `record`/`stream`/`replay`/`vcam` each have `state`
-/// (`stopped`/`starting`/`running`/`stopping`/`failed`), `active`, `target`, `path`,
-/// `elapsed_secs`, `frames`, `frames_skipped`, `bytes`, `bitrate_kbps`, `speed`, `reconnecting`,
-/// `connected` and `error`. `elapsed_secs`, `frames` and `bytes` come from the engine for every
-/// output while it runs (the engine's own clock and counters, not the FFI's); `bytes` is the file
-/// size on disk for a recording whose path is known. `record_vertical`
-/// (`RecordSettings::vertical_too`) is additive and simpler: `state` (`running`/`stopped` only),
-/// `active`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes` — no `target`,
-/// `reconnecting`, `connected` or `error` (see `record_vertical_json`'s doc comment for why; a
-/// vertical-only failure still reaches the client as a generic `FERROUS_EV_ERROR`). `link` is an
-/// array of
+/// The top level has `engine_state`, `stop_bound_secs` (the worst case for a queued stop; 17 s in a
+/// release build) plus `record`, `record_vertical`, `stream`, `replay`, `vcam` and `link` entries.
+///
+/// `record`/`stream`/`replay`/`vcam` each have:
+/// * `state` — the FFI slot state (`stopped`/`starting`/`running`/`stopping`/`failed`);
+/// * `phase` — the engine's output lifecycle (`starting`/`running`/`stopping`/`stopped`/`failed`/
+///   `cancelled`), which adds `cancelled` and keeps a stopped-with-error visible as `failed`;
+/// * `active`, `target`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bitrate_kbps`,
+///   `speed`, `reconnecting`, `connected`, `error`;
+/// * `bytes` — the historical counter, kept for compatibility: for a recording whose path is known
+///   it is the current file size on disk (checked each poll); otherwise it is the engine's input
+///   counter (bytes handed to FFmpeg's pipe, or the camera's NV12 bytes); after a stop it is the
+///   final report size;
+/// * `bytes_output` — bytes the muxer produced (FFmpeg's `size=`), monotonic, 0 until its first
+///   progress line. This is the number to show as "written"; `bytes` is the file-size/input side;
+/// * `replay` — `null` unless this is a running replay output; then
+///   `{segments, segments_retained, segment_secs, bytes, seconds}` (whole seconds of held history);
+/// * `last_stop` — `null` until the output stops, then
+///   `{status, bytes, frames, elapsed_secs, drift_ms, error}`. `status` is `stopped`,
+///   `stopped-with-error` or `cancelled`; `drift_ms` is `null` until both an audio and a video
+///   timeline reached the muxer, positive when video runs ahead of audio. A full disk is
+///   `status: "stopped-with-error"` with the disk text in `error` (the engine does not retry it);
+/// * `stop_seq` — increments once per completed stop. It is unchanged by a second stop on an
+///   already-stopped output, so a shell can raise exactly one completion notification per stop.
+///
+/// `elapsed_secs`, `frames` and `bytes` come from the engine for every output while it runs (the
+/// engine's own clock and counters, not the FFI's). `record_vertical` (`RecordSettings::vertical_too`)
+/// is additive and simpler: `state` (`running`/`stopped` only), `phase`, `active`, `path`,
+/// `elapsed_secs`, `frames`, `frames_skipped`, `bytes`, `bytes_output`, `last_stop` — no `target`,
+/// `reconnecting`, `connected`, `replay` or `error` (see `record_vertical_json`'s doc comment for
+/// why; a vertical-only failure still reaches the client as a generic `FERROUS_EV_ERROR`). `link` is
+/// an array of
 /// running Ferrous Link entries: senders keep their keys (`name`, `port`, `clients`, `frames_sent`,
 /// `frames_dropped`, `frames_skipped`, `bytes_sent`, `kbps`, `quality`), and each running receiver
 /// adds an entry with `"role": "receiver"`, `source_id`, `sender` and `receiver_quality` (the
@@ -1303,6 +1508,9 @@ pub unsafe extern "C" fn ferrous_outputs_get_json(
 
         let json = serde_json::json!({
             "engine_state": view.state,
+            // The worst case a queued stop takes (FFmpeg's flush grace + the writer join grace).
+            // The shell shows it in the "stopping…" tooltip and uses it for its own timeout.
+            "stop_bound_secs": ferrous_engine::STOP_BOUND.as_secs_f64(),
             "record": record,
             "record_vertical": record_vertical,
             "stream": stream,
@@ -1459,6 +1667,7 @@ mod tests {
         let value = slot_json(&slot, Some(&status), None, Some(1024));
         for key in [
             "state",
+            "phase",
             "active",
             "target",
             "path",
@@ -1466,10 +1675,14 @@ mod tests {
             "frames",
             "frames_skipped",
             "bytes",
+            "bytes_output",
             "bitrate_kbps",
             "speed",
             "reconnecting",
             "connected",
+            "replay",
+            "last_stop",
+            "stop_seq",
             "error",
         ] {
             assert!(value.get(key).is_some(), "missing {key}");
@@ -1492,12 +1705,15 @@ mod tests {
         let value = record_vertical_json(&status, Some(&path));
         for key in [
             "state",
+            "phase",
             "active",
             "path",
             "elapsed_secs",
             "frames",
             "frames_skipped",
             "bytes",
+            "bytes_output",
+            "last_stop",
         ] {
             assert!(value.get(key).is_some(), "missing {key}");
         }
@@ -1509,6 +1725,8 @@ mod tests {
             "error",
             "bitrate_kbps",
             "speed",
+            "replay",
+            "stop_seq",
         ] {
             assert!(value.get(key).is_none(), "unexpected {key}");
         }
@@ -1545,6 +1763,7 @@ mod tests {
             bitrate_kbps: 6_000.0,
             speed: 1.0,
             reconnecting: false,
+            ..OutputStatus::default()
         };
         let value = slot_json(&slot, Some(&status), None, None);
         assert_eq!(value["elapsed_secs"], 7.5);
@@ -1567,6 +1786,175 @@ mod tests {
         assert_eq!(value["bytes"], 0);
         assert_eq!(value["frames"], 0);
         assert_eq!(value["state"], "stopped");
+    }
+
+    fn stop_report(
+        status: StopStatus,
+        bytes: u64,
+        frames: u64,
+        drift_ms: Option<f32>,
+        error: Option<&str>,
+    ) -> StopReport {
+        StopReport {
+            status,
+            bytes_written: bytes,
+            bytes_piped: 0,
+            frames_written: frames,
+            elapsed: Duration::from_secs(3),
+            drift_ms,
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn stopped_slot(report: StopReport) -> OutputSlot {
+        let mut slot = OutputSlot::default();
+        slot.transition(OutputPhase::Running);
+        slot.started_at = Some(Instant::now() - Duration::from_secs(3));
+        slot.finish_stop(Instant::now(), Some(report), None, false);
+        slot
+    }
+
+    /// The terminal snapshot carries the stop report the shell shows: final bytes, status, frames
+    /// and the engine's phase (a stop keeps the session's bytes even though the slot has no engine
+    /// status any more, because the report is stored on the slot).
+    #[test]
+    fn a_stopped_output_reports_the_final_bytes_and_a_terminal_phase() {
+        let slot = stopped_slot(stop_report(StopStatus::Stopped, 2048, 90, Some(1.5), None));
+        let value = slot_json(&slot, Some(&OutputStatus::default()), None, None);
+        assert_eq!(value["state"], "stopped");
+        assert_eq!(value["phase"], "stopped");
+        assert_eq!(value["bytes"], 2048);
+        assert_eq!(value["bytes_output"], 2048);
+        assert_eq!(value["frames"], 0, "no live engine status after the stop");
+        assert_eq!(value["last_stop"]["status"], "stopped");
+        assert_eq!(value["last_stop"]["bytes"], 2048);
+        assert_eq!(value["last_stop"]["frames"], 90);
+        assert_eq!(value["last_stop"]["elapsed_secs"], 3.0);
+        assert_eq!(value["last_stop"]["drift_ms"], 1.5);
+        assert!(value["last_stop"]["error"].is_null());
+        assert_eq!(value["stop_seq"], 1);
+    }
+
+    /// A second stop on an already-stopped slot is a no-op: `stop_seq` and the report the shell
+    /// already saw are unchanged, so it raises no second completion notification.
+    #[test]
+    fn a_second_stop_returns_the_same_report() {
+        let mut slot = stopped_slot(stop_report(StopStatus::Stopped, 2048, 90, Some(1.5), None));
+        let before = slot_json(&slot, Some(&OutputStatus::default()), None, None);
+        let seq = slot.stop_seq;
+        assert!(matches!(
+            reserve_stop(&mut slot),
+            StopAction::AlreadyStopped
+        ));
+        assert_eq!(slot.stop_seq, seq);
+        assert_eq!(
+            slot_json(&slot, Some(&OutputStatus::default()), None, None),
+            before
+        );
+    }
+
+    /// A start that failed is `failed` with no stop report; a start cancelled by a stop is
+    /// `cancelled` with a synthesized report (the engine may never have had an output to report).
+    #[test]
+    fn a_failed_or_cancelled_start_reports_the_right_status() {
+        let mut failed = OutputSlot::default();
+        failed.transition(OutputPhase::Starting);
+        failed.clear_activity(OutputPhase::Failed, Instant::now());
+        let value = slot_json(&failed, Some(&OutputStatus::default()), None, None);
+        assert_eq!(value["phase"], "failed");
+        assert_eq!(value["state"], "failed");
+        assert!(value["last_stop"].is_null());
+
+        let mut cancelled = OutputSlot::default();
+        cancelled.transition(OutputPhase::Starting);
+        cancelled.finish_stop(Instant::now(), None, None, true);
+        let value = slot_json(&cancelled, Some(&OutputStatus::default()), None, None);
+        assert_eq!(value["phase"], "cancelled");
+        assert_eq!(value["state"], "stopped");
+        assert_eq!(value["last_stop"]["status"], "cancelled");
+        assert!(value["last_stop"]["error"].is_null());
+    }
+
+    /// Drift is null while the engine has no report and when only one timeline exists; it is a
+    /// number once both audio and video reached the muxer.
+    #[test]
+    fn drift_is_null_until_both_streams_exist() {
+        let mut slot = stopped_slot(stop_report(StopStatus::Stopped, 10, 1, None, None));
+        let value = slot_json(&slot, Some(&OutputStatus::default()), None, None);
+        assert!(value["last_stop"]["drift_ms"].is_null());
+
+        slot.last_stop = Some(stop_report(StopStatus::Stopped, 10, 1, Some(7.5), None));
+        let value = slot_json(&slot, Some(&OutputStatus::default()), None, None);
+        assert_eq!(value["last_stop"]["drift_ms"], 7.5);
+    }
+
+    /// `bytes` stays the piped/input counter while running and `bytes_output` is the muxer's; a
+    /// replay output carries its ring facts, which are null for a non-replay output.
+    #[test]
+    fn live_bytes_are_split_and_a_replay_reports_its_ring() {
+        let status = OutputStatus {
+            active: true,
+            phase: ferrous_engine::OutputPhase::Running,
+            bytes_written: 100,
+            bytes_output: 40,
+            replay: Some(ferrous_engine::ReplayBuffer {
+                segment_secs: 2,
+                segments_retained: 30,
+                segments: 5,
+                bytes: 9_000,
+                seconds: 10,
+            }),
+            ..OutputStatus::default()
+        };
+        let mut slot = OutputSlot::default();
+        slot.transition(OutputPhase::Running);
+        let value = slot_json(&slot, Some(&status), None, None);
+        assert_eq!(value["phase"], "running");
+        assert_eq!(value["bytes"], 100, "the piped counter is unchanged");
+        assert_eq!(value["bytes_output"], 40, "the muxed counter");
+        assert_eq!(value["replay"]["segments"], 5);
+        assert_eq!(value["replay"]["segments_retained"], 30);
+        assert_eq!(value["replay"]["segment_secs"], 2);
+        assert_eq!(value["replay"]["bytes"], 9_000);
+        assert_eq!(value["replay"]["seconds"], 10);
+
+        let other = slot_json(&slot, Some(&OutputStatus::default()), None, None);
+        assert!(other["replay"].is_null());
+    }
+
+    /// A disk-full stop is distinguishable from a clean one by status + error (so a shell does not
+    /// offer a retry), and its phase is the engine's `failed`.
+    #[test]
+    fn a_disk_full_stop_is_distinguishable_and_not_a_clean_stop() {
+        let slot = stopped_slot(stop_report(
+            StopStatus::StoppedWithError,
+            2048,
+            90,
+            None,
+            Some("FFmpeg exited with exit status: 1: No space left on device"),
+        ));
+        let value = slot_json(&slot, Some(&OutputStatus::default()), None, None);
+        assert_eq!(value["last_stop"]["status"], "stopped-with-error");
+        assert_eq!(value["phase"], "failed");
+        assert!(
+            value["last_stop"]["error"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("no space"),
+            "{value}"
+        );
+        assert_eq!(
+            value["last_stop"]["bytes"], 2048,
+            "the partial file's bytes"
+        );
+    }
+
+    /// The status JSON names the stop bound the shell shows in its "stopping…" tooltip. The engine
+    /// compiles as a dependency here, so this is the release value (15 s flush + 2 s join).
+    #[test]
+    fn the_stop_bound_is_the_documented_seventeen_seconds() {
+        assert_eq!(ferrous_engine::STOP_BOUND.as_secs(), 17);
     }
 
     /// The stream report keeps a partial session `running`, names the destination that failed in the

@@ -522,6 +522,24 @@ ApplicationWindow {
                && root.visible && root.visibility !== Window.Minimized
     }
 
+    // Filters A/B demand (FILTERS-AB §10.7): **this is the only writer** of the comparison's
+    // on-screen answer. The panel keeps its toggle; it no longer reports its own visibility, so
+    // the panel's `visible` (a closed dock and a non-current tab both report false) is read here,
+    // the window terms cover minimise/hide — the ring item checks them too, but only a withdrawn
+    // request stops the engine composing and the 4 Hz poll — and studio mode's pane owns the
+    // `preview` target, so the A/B withdraws instead of holding a ring for a picture it cannot
+    // show (the engine's status says so as a fallback).
+    readonly property bool filterAbOnScreen:
+        filtersPanel.visible && root.visible && root.visibility !== Window.Minimized
+        && !(previewPanel.visible && previewPanel.studioPaneVisible)
+    onFilterAbOnScreenChanged: {
+        filtersBridge.setPreviewPaneVisible(filterAbOnScreen)
+        // `false` withdrew the request; `true` re-arms it from the panel's toggle (minimise and
+        // restore, leaving studio mode) — the toggle itself is never touched here.
+        if (filterAbOnScreen)
+            filtersPanel.rearmCompare()
+    }
+
     onNativeFallbackChanged: {
         sharedPreview.enabled = !nativeFallback
         previewBridge.enabled = nativeFallback
@@ -881,16 +899,39 @@ ApplicationWindow {
     }
 
     // Engine event toast: the bounded log lives in EngineBridge; this is the visible "last
-    // event" acknowledgement. The event key stays in the log and the status bar — the toast
+    // event" acknowledgement. The event key stays in the log and the status bar - the toast
     // shows the message as a sentence (owner toast pass, chip row). Errors persist until
     // dismissed (a `warn` toast does not time out); successes auto-dismiss after 4 s.
     Connections {
         target: engineBridge
         function onEventLogged(kind, message, error) {
+            // A terminal output stop gets the richer completion toast below (final size, drift,
+            // or the error and "not retried" for a full disk); the engine's generic success line
+            // and stop-finalise error would stack a second, less useful toast. Without the output
+            // ABI there is no completion toast, so the generic line stays.
+            if (controlsBridge.available
+                && !error
+                && (message.indexOf("Recording saved") === 0
+                    || message === "Stream ended"))
+                return
+            if (controlsBridge.available && error
+                && message.indexOf("Recording failed") === 0)
+                return
             const sentence = message !== "" ? message : kind
             // Errors are translated to a sentence with a next step; successes
             // are shown as the engine wrote them.
             toasts.show(error ? ErrorText.human(sentence) : sentence, error ? "warn" : "ok")
+        }
+    }
+
+    // One toast per completed stop, with what the file/connection finally did: final size and A/V
+    // drift, or the error (a disk/permission failure is labelled "not retried"). `stop_seq` on the
+    // slot guarantees this fires once even though the status is polled at 4 Hz.
+    Connections {
+        target: controlsBridge
+        function onOutputStopped(id, summary, ok) {
+            if (summary !== "")
+                toasts.show(summary, ok ? "ok" : "warn")
         }
     }
 
@@ -2174,6 +2215,11 @@ ApplicationWindow {
     Component.onCompleted: {
         root.maybeStartStudio()
         buildDefaultLayout()
+
+        // Publish the starting filters A/B demand answer: `onFilterAbOnScreenChanged` only runs on
+        // a change, and the bridge defaults to "not on screen", so an already-open Filters dock
+        // would otherwise never tell it the truth (FILTERS-AB §10.7, Main.qml is the only writer).
+        filtersBridge.setPreviewPaneVisible(root.filterAbOnScreen)
 
         // Attach the optional native fallback once the QML tree (and
         // previewArea) exists. It starts disabled: the shared texture is the

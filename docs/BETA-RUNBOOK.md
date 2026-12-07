@@ -113,11 +113,13 @@ stays authoritative for every uninstall path. Record pass/fail per line, with th
    ```
    Compare case-insensitively with `SHA256SUMS` and the published values (step 12/13). Mismatch:
    stop, do not run it.
-2. **SmartScreen.** The Setup is unsigned on purpose (`BETA-RELEASE.md` §4, `KNOWN-ISSUES.md`
-   KI-25), so Windows shows “Windows protected your PC” / “Unknown publisher”. Choose
-   **More info → Run anyway** only after the hash matches. Never disable SmartScreen or add a folder
-   exclusion. Files Setup writes into `{app}` do not carry the download mark, so the installed exe
-   normally starts without a warning; an exe extracted from the zip does keep it and may warn once.
+2. **SmartScreen.** The Setup is self-signed, not CA-signed (`docs/SIGNING.md`, `BETA-RELEASE.md` §4,
+   `KNOWN-ISSUES.md` KI-25), so a clean machine shows “Windows protected your PC” / “Unknown
+   publisher”. Choose **More info → Run anyway** only after the hash matches. Testers may trust the
+   published `.cer` first to see the publisher name; that does **not** remove SmartScreen. Never
+   disable SmartScreen or add a folder exclusion. Files Setup writes into `{app}` do not carry the
+   download mark, so the installed exe normally starts without a warning; an exe extracted from the
+   zip does keep it and may warn once.
 3. **Install with the defaults** (per user, no elevation). Expect exactly one UAC prompt from
    `regsvr32.exe` if **Register the virtual camera** is left ticked **and this is Windows 11**; on
    Windows 10 the task is not offered (the camera API does not exist there). Declining that prompt,
@@ -185,9 +187,11 @@ stays authoritative for every uninstall path. Record pass/fail per line, with th
     Get-ChildItem target\qt-package -File | Where-Object { $_.Extension -in '.zip','.exe' } | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } | Set-Content target\qt-package\SHA256SUMS; Get-FileHash target\qt-package\FerrousStudio-Qt\ferrous_qt.exe -Algorithm SHA256
     ```
     Pass: two lowercase-hex lines (zip, Setup) plus the exe hash. `SHA256SUMS` is what testers
-    compare (10a step 1); publish it next to the download with the exact file names. Nothing here
-    signs: the Setup, the exe and `ffmpeg.exe` all ship unsigned, and the hash is the substitute
-    (`BETA-RELEASE.md` §4.1).
+    compare (10a step 1); publish it next to the download with the exact file names. Run this
+    **after** signing (`package-qt.ps1 -Sign`, then `ferrous-sign.ps1 Sign -SetupOnly`): the hash of an
+    unsigned build does not match the signed file. `ffmpeg.exe` stays unsigned (third-party GPLv3) and
+    its own hash is published. Signing is tamper evidence only; the hash is still the clean-machine
+    check (`docs/SIGNING.md`).
 13. **Hand over:** zip, Setup, `SHA256SUMS`, exe and `ffmpeg.exe` hashes,
     `target\qt-package\verify\` (`launch-summary.txt`, `launch-stderr.log`), `ui-qt\build\verify\`
     (`gate-*.log`, `size-*.png`), soak report + recording.
@@ -211,6 +215,7 @@ stays authoritative for every uninstall path. Record pass/fail per line, with th
 ## 8. Owner-only
 
 16. **Publish:** no Qt publish path exists (host, folder, uploader, hashes: owner).
-    **Sign:** blocked, no certificate; ships unsigned. **Tag:** a `v*` tag publishes the egui build.
-    **Hardware day:** validation blocks 1–8, clean-VM install/uninstall, coexistence. Record in
-    BETA-RELEASE §5.2.
+    **Sign:** decided and implemented - self-signed for now (`PRODUCT-DECISIONS.md` #1,
+    `docs/SIGNING.md`); no CI signing, and it does not remove SmartScreen. **Tag:** a `v*` tag
+    publishes the egui build. **Hardware day:** validation blocks 1–8, clean-VM install/uninstall,
+    coexistence. Record in BETA-RELEASE §5.2.

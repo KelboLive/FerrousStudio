@@ -9,9 +9,9 @@ just the 16:9 program. This closes the egui parity item "drag/resize/8 handles/r
 | Surface | Today | Target |
 |---|---|---|
 | Program preview (`PreviewPanel.qml`) | read-only picture; transform is numeric in Properties | selection rectangle over the program picture, drag move, 8 resize handles, rotation handle, crop mode, snapping guides, keyboard nudge |
-| Vertical canvas (`VerticalPanel.qml`) | boxes select and drag-move; the 8 handles are drawn but inert; resize/rotate/crop are numeric fields | the same gestures against the scene's vertical placements, staged in the plan like every other vertical edit |
+| Vertical canvas (both the Preview dock's Vertical mode and the Vertical dock) | boxes select and drag-move in the dock only; the Preview's Vertical mode showed the ring with no editor, so a drag there did nothing; the 8 handles are drawn but inert; resize/rotate/crop are numeric fields | the same gestures against the scene's vertical placements, staged in the plan like every other vertical edit |
 
-One shared component, `ui-qt/CanvasEditor.qml`, drives both overlays: it owns hit-testing, handles,
+One shared component, `ui-qt/CanvasEditor.qml`, drives every overlay: it owns hit-testing, handles,
 snapping and guide drawing, and emits committed values through callbacks. The surfaces own their
 model and their write path, because they differ:
 
@@ -21,7 +21,17 @@ model and their write path, because they differ:
   patch and leaves missing fields unchanged (`crates/ferrous-ffi/src/scenes.rs:42`). One queued
   mutation per gesture end, never per mouse move.
 - **Vertical**: `verticalBridge.setPlacementPosition/Scale/Rotation/Crop`, which stage the plan and
-  keep the existing Apply/Revert contract. No live engine write until Apply.
+  keep the existing Apply/Revert contract. No live engine write until Apply. The Preview's Vertical
+  mode and the Vertical dock are two views of this one write path and of one selection contract
+  (a local placement id; Esc or a click on empty canvas clears it, and the first faithful box is the
+  fallback so one Tab-reachable selection always exists); the Preview adds no ring lease of its own -
+  it draws over the ring it already shows.
+
+When the plan has nothing to draw, the Preview's Vertical mode shows the Vertical dock's reasons
+instead of a blank pane: "No placement to draw. The scene has no source with a picture.", "Waiting
+for the engine and the scene plan." with the bridge status, and the ring's own reason - which is
+where "the vertical canvas is off" (Settings > Video) lives. A bridge that never loaded names its
+`detail`.
 
 ## Gestures
 
@@ -78,8 +88,11 @@ hidden, as the vertical canvas does today).
 ## Implemented (2026-12-07)
 
 `ui-qt/CanvasEditor.qml` is the shared overlay; `PreviewPanel` feeds it the active scene's composed
-items and `VerticalPanel` feeds it the plan's placements. Surfaces map a commit back through
-`programParentMap()` (program, member-relative) or the vertical setters (staged until Apply).
+items, and both the Preview's Vertical mode and `VerticalPanel` feed it the plan's placements.
+Surfaces map a commit back through `programParentMap()` (program, member-relative) or the vertical
+setters (staged until Apply). The Preview's copy of the placements->items mapping is deliberate (the
+plan rows' lock flags come from `engineBridge.sources`, and a shared QML type would need a
+`ui-qt/CMakeLists.txt` registration); the write path is still the bridge's staged setters.
 
 API as shipped: inputs `canvasWidth/Height`, `items`, `selectedId`, `editable`, `cropMode`,
 `integerPixels`, `snapping`, `minScale/maxScale`; outputs `moveCommitted`, `resizeCommitted`,
@@ -103,7 +116,9 @@ Deviations from the plan above, deliberate:
 
 Evidence (`--verify-smoke 438..447`, 11 ticks / 0 failures / 14.4 s): a program source resized to
 0.55 through the editor's commit path reads back `0,0 @0.55x0.55`, and a vertical placement move sets
-the plan dirty without an engine write. Captures: `canvas-edit-program.png` (selection border, eight
-handles and rotate dot over the program picture), `canvas-edit-vertical.png` (the same overlay over
-the live vertical canvas, placement selected). The right-click tree selection and the collapsed-group
-highlight remain the stated gaps.
+the plan dirty without an engine write. The vertical editor case (185) also enters the Preview's
+Vertical mode and asserts the hosted overlay carries one box per plan row and that the committed move
+is the row it edits (with no plan, the empty-state reason is asserted non-empty). Captures:
+`canvas-edit-program.png` (selection border, eight handles and rotate dot over the program picture),
+`canvas-edit-vertical.png` (the same overlay over the live vertical canvas, placement selected). The
+right-click tree selection and the collapsed-group highlight remain the stated gaps.

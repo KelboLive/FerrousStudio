@@ -29,6 +29,7 @@ on:
       - "crates/ferrous-hotkeys-ffi/**"
       - "crates/ferrous-remote-ffi/**"
       - "crates/ferrous-remote-dispatch-ffi/**"
+      - "crates/ferrous-update-ffi/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -235,7 +236,8 @@ jobs:
             -p ferrous-vertical-ffi `
             -p ferrous-hotkeys-ffi `
             -p ferrous-remote-ffi `
-            -p ferrous-remote-dispatch-ffi
+            -p ferrous-remote-dispatch-ffi `
+            -p ferrous-update-ffi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $expected = @(
@@ -253,7 +255,8 @@ jobs:
             'ferrous_vertical_ffi.dll',
             'ferrous_hotkeys_ffi.dll',
             'ferrous_remote_ffi.dll',
-            'ferrous_remote_dispatch_ffi.dll'
+            'ferrous_remote_dispatch_ffi.dll',
+            'ferrous_update_ffi.dll'
           )
           $missing = @($expected | Where-Object {
             -not (Test-Path -LiteralPath (Join-Path 'target/release' $_))
@@ -286,7 +289,8 @@ jobs:
             -p ferrous-vertical-ffi `
             -p ferrous-hotkeys-ffi `
             -p ferrous-remote-ffi `
-            -p ferrous-remote-dispatch-ffi
+            -p ferrous-remote-dispatch-ffi `
+            -p ferrous-update-ffi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache WebView2 SDK

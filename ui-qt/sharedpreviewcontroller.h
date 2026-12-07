@@ -30,6 +30,10 @@ class SharedPreviewController : public QObject
     // requested ring keeps the program canvas composing; it may only be open while something draws
     // it, or an empty layout burns the GPU on a preview nobody sees (docs/GPU-BUDGET.md).
     Q_PROPERTY(bool paneVisible READ paneVisible WRITE setPaneVisible NOTIFY paneVisibleChanged)
+    // Whether the shell's main window is exposed (AUDIT-PREVIEW C5). The ring request is withdrawn
+    // while this is false and re-issued on the transition; `paneVisible` stays the dock's own state,
+    // so an occluded pane that is shown again restores exactly the request it had.
+    Q_PROPERTY(bool windowExposed READ windowExposed NOTIFY windowExposedChanged)
     Q_PROPERTY(bool active READ active NOTIFY statsChanged)
     Q_PROPERTY(bool enginePath READ enginePath NOTIFY statsChanged)
     Q_PROPERTY(double fps READ fps NOTIFY statsChanged)
@@ -68,6 +72,7 @@ public:
 
     bool enabled() const { return m_enabled; }
     bool paneVisible() const { return m_paneVisible; }
+    bool windowExposed() const { return m_windowExposed; }
     bool active() const { return m_active; }
     bool enginePath() const { return m_enginePath; }
     double fps() const { return m_fps; }
@@ -115,6 +120,9 @@ public:
 
     void setEnabled(bool enabled);
     void setPaneVisible(bool visible);
+    // The shell window's exposure (EngineBridge::previewExposureChanged). Withdraws/re-requests the
+    // ring through the same path setPaneVisible uses; the dock's own visibility is untouched.
+    void setWindowExposed(bool exposed);
 
     // Diagnostic: switch the local producer format without restarting the
     // shell. Accepted: "bgra8" (default), "rgba16f", "rgba8". The engine path
@@ -124,6 +132,7 @@ public:
 signals:
     void enabledChanged();
     void paneVisibleChanged();
+    void windowExposedChanged();
     void statsChanged();
     void producerChanged();
     // The GPU epoch/recovery state or the banner text moved.
@@ -144,6 +153,11 @@ private:
     // child-HWND fallback, a disabled preview, or an unsupported ring).
     void applyCpuPreview(bool wanted, bool force = false);
     bool ringIsSource() const;
+    // The pane is both docked and on a window that can draw. Every request decision uses this,
+    // never `m_paneVisible` alone: an exposed-again pane must re-issue exactly the show request.
+    bool paneShown() const { return m_paneVisible && m_windowExposed; }
+    // One place for "withdraw/restore the ring and the local producer for the current pane state".
+    void applyPaneState();
 
     EngineBridge *m_bridge = nullptr;
     VideoProducer *m_local = nullptr;
@@ -155,6 +169,9 @@ private:
     // Default true so behaviour matches a shell that never sets it; Main.qml binds it to the Preview
     // dock's effective visibility and pushes false as soon as the pane is closed.
     bool m_paneVisible = true;
+    // Default true for the same reason: EngineBridge pushes the real state on the first exposure
+    // evaluation, and a shell without the signal keeps the old behaviour.
+    bool m_windowExposed = true;
     bool m_active = false;
     bool m_enginePath = false;
     bool m_nativeRequested = false;

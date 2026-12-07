@@ -14,6 +14,13 @@ install or build it. The documents here go deeper.
 | [LINK_PROTOCOL_V4.md](LINK_PROTOCOL_V4.md) | Protocol v4: the SPAKE2 PIN handshake, its wire flow and migration. |
 | [RELEASING.md](RELEASING.md) | Cutting a release: versioning, the tag workflow, checksums, provenance and the winget package. |
 | [BETA-RELEASE.md](BETA-RELEASE.md) | Shipping the Qt beta: scope, the pre-flight order, versioning and artifacts, signing/SmartScreen, RC gate, rollback, release note and the first 48 hours. |
+| [BETA-SCOPE.md](BETA-SCOPE.md) | The reconciled beta scope: every owner scope item, post-beta feature and evidence-only item with its state, evidence file and what is still owed, plus the definition of done and the owner decisions the scope still needs. |
+| [RELEASE-MECHANICS.md](RELEASE-MECHANICS.md) | The mechanics behind the release: the GPL-3.0 source offer and what must be published, what may not be redistributed (WebView2, VST3, fonts/icons, FFmpeg, the Streamlabs client), the owner-gated upload set and order, and the egui-retirement preconditions. |
+| [RELEASE-NOTES-1.2.0-beta.1.md](RELEASE-NOTES-1.2.0-beta.1.md) | The release note draft for the first beta: what it is, what you can do, what is new since 1.1.6, the known limitations, install/verify and how to report a problem. |
+| [PRODUCT-DECISIONS.md](PRODUCT-DECISIONS.md) | The decisions of record (#1-12: signing, publishing, version, TikTok, services, GPU tiers, installer defaults, updates, telemetry, minimum target, two-machine Link, stream proof) with the rationale, what each changes, and the evidence that would reopen it. |
+| [SUPPORTED-CONFIGURATIONS.md](SUPPORTED-CONFIGURATIONS.md) | The minimum/recommended OS and hardware matrix, and what is tested, claimed or untested on the single machine that has run this build. |
+| [UPDATE-CHANNEL.md](UPDATE-CHANNEL.md) | The read-only GitHub release check as shipped, the planned signed (Ed25519) manifest, the trust model, and the rule that auto-download waits for it. |
+| [SIGNING.md](SIGNING.md) | Self-signed Authenticode: key custody, the sign/verify order, what it proves to a tester and the one-path swap to a CA certificate. |
 | [PROGRESS.md](PROGRESS.md) | The detailed work log: what was built, how it was verified and what was deferred. |
 | [PERFORMANCE-AUDIT.md](PERFORMANCE-AUDIT.md) | Measured before/after costs and the open performance items, by area. |
 | [PIPELINE-REBUILD-BRIEF.md](PIPELINE-REBUILD-BRIEF.md) | What an OBS pipeline audit found, how it maps to Ferrous, and the rebuild backlog with acceptance criteria. |

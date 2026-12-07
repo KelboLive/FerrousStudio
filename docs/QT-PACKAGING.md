@@ -28,6 +28,21 @@ pwsh -File tools/package-qt.ps1 -SkipBuild
 on demand when `target\release` lacks them, so a `-SkipBuild` run still produces
 a complete payload; the FFI DLLs are never built here.
 
+Signing is **opt-in** (default off, so unsigned dogfood builds keep working):
+
+```powershell
+pwsh -File tools/package-qt.ps1 -SkipBuild -Sign
+```
+
+`-Sign` signs the staged `ferrous_qt.exe`, every `ferrous_*.dll` (the FFI DLLs
+and `ferrous_vcam.dll`) and `ferrous-obs-host.exe` after `windeployqt` and
+**before** the zip, then verifies each one. The Setup is signed separately,
+after ISCC. This is the self-signed certificate from `tools/ferrous-sign.ps1`;
+it is tamper evidence and gives a publisher name on machines that trust the
+certificate, but it does **not** remove SmartScreen. Read
+[`SIGNING.md`](SIGNING.md) before enabling it, and do not enable it on a build
+machine that cannot answer the certificate store's confirmation dialogs.
+
 Before zipping, the script runs `tools/check-payload.ps1` against the staged
 folder. Run that audit alone against any payload with:
 
@@ -47,6 +62,10 @@ Defaults:
 | `-KddwBuildPrefix` | `D:\build\kddw` |
 | `-Configuration` | `Release` |
 | `-SkipBuild` | off |
+| `-Sign` | off (unsigned dogfood build) |
+| `-SignThumbprint` | the thumbprint in the metadata beside the self-signed PFX |
+| `-TimestampUrl` | `http://timestamp.digicert.com` |
+| `-SignAllowUntrusted` | off (strict: every signed file must verify `Valid`) |
 
 Optional: `-QtLicenseDir` (local Qt licence texts), `-KddwSourceDir` (defaults
 to `D:\KDDockWidgets` when present) and `-VcVars` (otherwise auto-detected with
@@ -503,4 +522,37 @@ one PowerShell session open, because the later steps reuse `$rec`.
   reused by this script.
 - Pin the Qt version and package hash in CI, cache the Qt install, and publish
   the Qt SBOM / source offer (`docs/QT-LICENSING.md`).
-- Sign the exe/zip/installer as today; this script does not sign anything.
+- **Signing is opt-in and local** (`-Sign`, `docs/SIGNING.md`). The zip must be
+  built after signing, which is what `-Sign` does; the Setup is signed after
+  ISCC (`pwsh -File tools/ferrous-sign.ps1 Sign -SetupOnly`), never inside the
+  installer script. CI does not sign: no PFX in the tree, and an undefined
+  `SignTool=` in `FerrousQt.iss` aborts even an unsigned compile.
+
+## Signing (opt-in)
+
+The packaging step and the certificate tool are separate on purpose:
+
+```powershell
+pwsh -File tools/package-qt.ps1 -SkipBuild -Sign   # staged exe/DLLs, before the zip
+ISCC /DAppVersion=1.1.6 installer/FerrousQt.iss    # embeds the signed copies
+pwsh -File tools/ferrous-sign.ps1 Sign -SetupOnly   # the Setup, after ISCC
+pwsh -File tools/ferrous-sign.ps1 Verify            # per-file status; exit 1 on failure
+```
+
+What `-Sign` covers: `ferrous_qt.exe`, `ferrous_ffi.dll`, the fourteen feature
+`ferrous_*_ffi.dll`, `ferrous_vcam.dll` and `ferrous-obs-host.exe`. Not covered:
+Qt/KDDockWidgets/WebView2Loader (upstream; LGPLv3 replaceability), `ffmpeg.exe`
+(third-party GPLv3, hash published), and the zip itself (not
+Authenticode-signable). The uninstaller Inno generates is also unsigned: signing
+the Setup does not sign `unins000.exe`.
+
+Verification is strict by default: every file must read `Valid` with
+`Get-AuthenticodeSignature`, which requires the self-signed certificate to be
+trusted on the build machine (`tools/ferrous-sign.ps1 Trust`). A build PC that
+has not trusted it can pass `-SignAllowUntrusted` (signed by the expected
+certificate, untrusted chain; an unsigned or tampered file still fails).
+
+Self-signing does not remove SmartScreen: the warning is reputation-based and a
+self-signed certificate has none. The published SHA-256 remains the tester's
+check. Full decision, limits, rotation and the tester trust one-liner:
+[`SIGNING.md`](SIGNING.md).

@@ -16,3 +16,8 @@
 *.aotstats
 # generated icon tints (ui-qt/icons/generate-tinted.ps1 at configure time)
 /ui-qt/icons/variants/
+# code-signing material: a PFX/PVK holds the private key, the CER is public but
+# still belongs next to the key, never in the tree (docs/SIGNING.md)
+*.pfx
+*.pvk
+*.cer

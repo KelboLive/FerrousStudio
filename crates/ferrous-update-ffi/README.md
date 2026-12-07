@@ -10,7 +10,8 @@ The shell downloads; this crate decides whether the bytes are trustworthy. It de
 - **install**: no extraction, no copying, no registry or file writes (a test snapshots the folder around every call).
 
 It builds and tests on Linux (no `ferrous-core`, no Windows API). Dependencies: `ed25519-dalek` 3, `sha2`, `semver`,
-`base64`, `serde`, `serde_json`, `log`.
+`base64`, `serde`, `serde_json`, `log`; `getrandom` only for the `tooling` feature (the offline signer's seed
+generation), never in the shipped verifier DLL.
 
 ## Exports
 
@@ -98,6 +99,24 @@ Tests flip every bit of every byte, re-serialise the same document, and rewrite 
 
 Keep the private key off the CI runner's disk and off the shell; sign only after the zip and installer are final
 (their sizes and hashes go into the manifest first).
+
+**With the repository's tool** (recommended; it uses this crate's verifier and ed25519-dalek, so the
+two cannot drift):
+
+```powershell
+# once: creates D:\FerrousStudio-Pins\signing\update-ed25519.key (raw 32-byte seed) + metadata,
+# restricts the key ACL to the current user, prints the public key hex and key id.
+pwsh -File tools/update-manifest.ps1 New-Key
+
+# every release: signs the manifest's exact bytes -> update.json.sig, then verifies it.
+pwsh -File tools/update-manifest.ps1 Sign -ManifestPath D:\FerrousStudio-Pins\update\beta\update.json
+pwsh -File tools/update-manifest.ps1 Verify -ManifestPath D:\FerrousStudio-Pins\update\beta\update.json
+```
+
+The tool is the `ferrous-update-tool` bin in this crate, built with `--features tooling` (the feature
+adds `getrandom` for seed generation and the `tooling` module; it is not compiled into the shipped
+verifier DLL). `Sign` refuses a malformed manifest and never rewrites the manifest; edit it only
+before signing. PowerShell is only the wrapper: no key or signature is handled by PowerShell.
 
 **With OpenSSL 3** (a test runs exactly this and verifies the result with this crate):
 
@@ -193,7 +212,8 @@ runs them; `tests/header/check.bat` does the same with MSVC.
 
 ```
 cargo test -p ferrous-update-ffi
-cargo clippy -p ferrous-update-ffi --all-targets
+cargo test -p ferrous-update-ffi --features tooling
+cargo clippy -p ferrous-update-ffi --all-targets --features tooling -- -D warnings
 cargo fmt -p ferrous-update-ffi -- --check
 crates\ferrous-update-ffi\tests\header\check.bat
 ```

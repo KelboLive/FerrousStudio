@@ -11,18 +11,23 @@ profile and collection; the dock layout, TikTok/VST3/browser state and presets p
 ## 2. Install and first run
 
 Install with **`FerrousStudio-Qt-<version>-Setup.exe`**: per user, no elevation, into
-`%LOCALAPPDATA%\Programs\Ferrous Studio Qt Preview`, with a Start menu folder (the app, **Third-Party
-Notices**, and the uninstaller) and an optional desktop icon. `/ALLUSERS` installs for everyone under
-`Program Files`. Or extract **`FerrousStudio-Qt-<version>-win64.zip`** and run `ferrous_qt.exe`; the
-zip installs nothing and registers nothing, so on Windows 11 the virtual camera needs
+`%LOCALAPPDATA%\Programs\Ferrous Studio Beta` (the Beta identity is deliberate: the classic app keeps
+`{autopf}\Ferrous Studio`, and the uninstaller deletes its own `{app}` folder, so the two must not
+share one), with a Start menu folder (the app, **Third-Party Notices**, and the uninstaller) and an
+optional desktop icon. `/ALLUSERS` installs for everyone under `Program Files`. Or extract
+**`FerrousStudio-Qt-<version>-win64.zip`** and run `ferrous_qt.exe`; the zip installs nothing and
+registers nothing, so on Windows 11 the virtual camera needs
 `regsvr32 /s "<folder>\ferrous_vcam.dll"` once, elevated.
 
-**The build is unsigned, on purpose.** SmartScreen will warn on the Setup you downloaded (and on a
-`ferrous_qt.exe` extracted from the zip) and the file will read "Unknown publisher": compare its
-SHA-256 with the hash published next to the download (`Get-FileHash <file> -Algorithm SHA256`), then
-choose **More info → Run anyway**. Never disable SmartScreen or add an exclusion, and if the hash does
-not match, do not run the file. The copy Setup writes into the install folder does not carry the
-download mark, so the installed app normally starts without a warning.
+**The build is self-signed, on purpose.** SmartScreen will warn on the Setup you downloaded (and on a
+`ferrous_qt.exe` extracted from the zip) and the file will read "Unknown publisher" until you trust
+the certificate published with the download: compare its SHA-256 with the hash published next to the
+download (`Get-FileHash <file> -Algorithm SHA256`), then choose **More info → Run anyway**. Trusting
+the `.cer` (`docs/SIGNING.md`) makes Properties show **Ferrous Studio (Kelbo Live)** and the
+signature read **Valid**; it does **not** remove SmartScreen, because a self-signed certificate has no
+reputation. Never disable SmartScreen or add an exclusion, and if the hash does not match, do not run
+the file. The copy Setup writes into the install folder does not carry the download mark, so the
+installed app normally starts without a warning.
 
 A clean Windows 10/11 machine may be missing two runtimes. When the **Visual C++ 2015-2022 x64
 runtime** is missing, an all-users install offers it as a task; a per-user install cannot elevate, so
@@ -184,8 +189,9 @@ yet.
   frame (plus one overlay for a stinger or matte), replacing the CPU blend that read back both frames
   and re-composed the result; a cut stays single-compose. Evidence:
   `docs/wip/ui-parity/TRANSITIONS-GPU.md` and its unit tests. Still owed: the live four-state
-  `gpu-probe` series and the owner's GPU-budget product decision (`GPU-BUDGET.md` classifies the pass
-  as needs-proof).
+  `gpu-probe` series and the owner's GPU-budget product decision (`GPU-BUDGET.md` lists P1-7 as
+  rejected; it was recorded 2026-12-07 as implemented with the reclassification pending, because the
+  counters show fewer read-backs and no CPU round-trip but no per-engine series exists yet).
 - **Canvas editing implemented on both canvases** (select, drag + snapping, eight handles, rotate, crop,
   keyboard nudges). Groups are move-only on canvas; the vertical surface stages behind Apply. Evidence:
   `docs/wip/ui-parity/CANVAS-EDITING.md`, captures `canvas-edit-program.png`,

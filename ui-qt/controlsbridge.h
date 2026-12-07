@@ -5,6 +5,8 @@
 #include <QObject>
 #include <QString>
 #include <QTimer>
+#include <QVariant>
+#include <QVariantMap>
 
 class EngineBridge;
 class PreflightBridge;
@@ -37,6 +39,29 @@ class OutputState final : public QObject
     Q_PROPERTY(double bitrateKbps READ bitrateKbps NOTIFY changed)
     Q_PROPERTY(double speed READ speed NOTIFY changed)
     Q_PROPERTY(qlonglong bytes READ bytes NOTIFY changed)
+    // The engine's output lifecycle: starting/running/stopping/stopped/failed/cancelled. `state`
+    // stays the FFI slot vocabulary for compatibility; `phase` adds `cancelled` and keeps a
+    // stopped-with-error visible as failed instead of a bare stopped.
+    Q_PROPERTY(QString phase READ phase NOTIFY changed)
+    // Bytes the muxer produced (FFmpeg size=), monotonic; 0 until its first progress line.
+    // `bytes` is the historical piped/input counter (or the final file size after a stop).
+    Q_PROPERTY(qlonglong bytesOutput READ bytesOutput NOTIFY changed)
+    // A/V drift of the last stop in ms; invalid (undefined in QML) until both audio and video
+    // reached the muxer, so a video-only output does not report its duration as drift.
+    Q_PROPERTY(QVariant driftMs READ driftMs NOTIFY changed)
+    // The terminal stop report: {status, bytes, frames, elapsed_secs, drift_ms, error}. Empty until
+    // the output stops; a second stop does not change it (see `stopSeq`).
+    Q_PROPERTY(QVariantMap lastStop READ lastStop NOTIFY changed)
+    Q_PROPERTY(bool hasLastStop READ hasLastStop NOTIFY changed)
+    // Display-ready one-liner for the stop completion toast (size + drift, or the error and
+    // "not retried" when it looks permanent, such as a full disk).
+    Q_PROPERTY(QString lastStopText READ lastStopText NOTIFY changed)
+    // Replay only: the ring's facts while it runs; zero when there is no ring.
+    Q_PROPERTY(int replaySegments READ replaySegments NOTIFY changed)
+    Q_PROPERTY(int replaySegmentsRetained READ replaySegmentsRetained NOTIFY changed)
+    Q_PROPERTY(int replaySegmentSecs READ replaySegmentSecs NOTIFY changed)
+    Q_PROPERTY(qlonglong replayBytes READ replayBytes NOTIFY changed)
+    Q_PROPERTY(int replaySeconds READ replaySeconds NOTIFY changed)
     Q_PROPERTY(bool reconnecting READ reconnecting NOTIFY changed)
     Q_PROPERTY(bool connected READ connected NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY changed)
@@ -64,6 +89,17 @@ public:
     double bitrateKbps() const { return m_bitrateKbps; }
     double speed() const { return m_speed; }
     qlonglong bytes() const { return m_bytes; }
+    QString phase() const { return m_phase; }
+    qlonglong bytesOutput() const { return m_bytesOutput; }
+    QVariant driftMs() const { return m_driftMs; }
+    QVariantMap lastStop() const { return m_lastStop; }
+    bool hasLastStop() const { return !m_lastStop.isEmpty(); }
+    QString lastStopText() const { return m_lastStopText; }
+    int replaySegments() const { return m_replaySegments; }
+    int replaySegmentsRetained() const { return m_replaySegmentsRetained; }
+    int replaySegmentSecs() const { return m_replaySegmentSecs; }
+    qlonglong replayBytes() const { return m_replayBytes; }
+    int replaySeconds() const { return m_replaySeconds; }
     bool reconnecting() const { return m_reconnecting; }
     bool connected() const { return m_connected; }
     QString error() const { return m_error; }
@@ -86,9 +122,15 @@ public:
 
 signals:
     void changed();
+    // A stop reached its terminal report. `summary` is display-ready (the slot title, final size,
+    // drift or error) and `ok` is false for a stopped-with-error; the shell raises one toast per
+    // stop (a second stop on a stopped slot emits nothing).
+    void stopCompleted(const QString &summary, bool ok);
 
 private:
     void emitChanged();
+    void updateLastStop(const QJsonObject &stop);
+    void updateReplay(const QJsonObject &replay);
 
     QString m_id;
     QString m_title;
@@ -103,6 +145,18 @@ private:
     double m_bitrateKbps = 0.0;
     double m_speed = 0.0;
     qlonglong m_bytes = -1;
+    QString m_phase = QStringLiteral("stopped");
+    qlonglong m_bytesOutput = -1;
+    QVariant m_driftMs;
+    QVariantMap m_lastStop;
+    QString m_lastStopText;
+    quint64 m_stopSeq = 0;
+    bool m_stopSeqSeen = false;
+    int m_replaySegments = 0;
+    int m_replaySegmentsRetained = 0;
+    int m_replaySegmentSecs = 0;
+    qlonglong m_replayBytes = 0;
+    int m_replaySeconds = 0;
     bool m_reconnecting = false;
     bool m_connected = false;
     QString m_error;
@@ -138,6 +192,10 @@ class ControlsBridge final : public QObject
     Q_PROPERTY(QString engineState READ engineState NOTIFY statusChanged)
     Q_PROPERTY(int pendingCount READ pendingCount NOTIFY statusChanged)
     Q_PROPERTY(int pollHz READ pollHz CONSTANT)
+    // The worst case a queued stop takes (the engine's STOP_BOUND, from the status JSON; 17 s in a
+    // release build). The "stopping…" tooltip and the shell's own timeout read this rather than
+    // hardcoding it.
+    Q_PROPERTY(double stopBoundSecs READ stopBoundSecs NOTIFY statusChanged)
     Q_PROPERTY(QString snapshotText READ snapshotText NOTIFY statusChanged)
     Q_PROPERTY(QObject *record READ record CONSTANT)
     // RecordSettings::vertical_too's companion file: no start/stop of its own (it starts and stops
@@ -199,6 +257,7 @@ public:
     QString engineState() const { return m_engineState; }
     int pendingCount() const;
     int pollHz() const { return 4; }
+    double stopBoundSecs() const { return m_stopBoundSecs; }
     QString snapshotText() const { return m_snapshotText; }
 
     OutputState *record() const { return m_record; }
@@ -223,6 +282,10 @@ signals:
     void statusChanged();
     // Fired whenever any slot changed (used by the toolbar record chip).
     void outputsChanged();
+    // One terminal stop, for the completion toast: `id` is the slot id (record/stream/replay/
+    // vcam), `summary` is display-ready and `ok` is false for a stopped-with-error. Emitted once
+    // per stop (the slot's stop_seq must advance), so a second stop cannot duplicate it.
+    void outputStopped(const QString &id, const QString &summary, bool ok);
     // The cached media verdict or its banner state changed.
     void mediaChanged();
     // A start was refused before it reached the engine. `operation` is
@@ -260,6 +323,7 @@ private:
     QString m_lastError;
     QString m_engineState;
     QString m_snapshotText;
+    double m_stopBoundSecs = 17.0;
     quint64 m_engineEpoch = 0;
     bool m_mediaStartupRequested = false;
     int m_dismissedMediaCheckId = -1;

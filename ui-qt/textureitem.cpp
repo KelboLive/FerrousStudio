@@ -381,6 +381,12 @@ PreviewFenceSignaller &previewFenceSignaller()
 
 } // namespace
 
+bool signalPreviewFenceFree(quintptr fenceHandle, quint64 freeValue, qint64 adapterLuid,
+                            QString *error)
+{
+    return previewFenceSignaller().signal(fenceHandle, freeValue, adapterLuid, error);
+}
+
 // ---------------------------------------------------------------------------
 // QSG node: owns the QSGTexture wrapper and the opened native resources.
 //
@@ -1145,11 +1151,18 @@ TextureItem::TextureItem(QQuickItem *parent)
         qInfo().noquote() << "[texture] item windowChanged to"
                           << (window ? window->title() : QStringLiteral("<null>"));
         m_connectedRenderSignals.store(false);
+        // Move the exposure watch with the item: a dock float reparents it into a new window, and
+        // that window is the one whose Expose state decides whether the ring stays requested.
+        if (m_filteredWindow != nullptr)
+            m_filteredWindow->removeEventFilter(this);
+        m_filteredWindow = window;
+        if (m_filteredWindow != nullptr)
+            m_filteredWindow->installEventFilter(this);
         ensureRequestedSize(true);
         // The new wrapper has no texture: arm the end-of-frame prefetch with this paint so the pane
         // recovers from a float/undock in one frame instead of two.
         m_wantFrame.store(true, std::memory_order_relaxed);
-        update();
+        syncActivity();
     });
 
     // Back on screen (a tab switch returns the pane): paint at once instead of waiting out the
@@ -1160,12 +1173,15 @@ TextureItem::TextureItem(QQuickItem *parent)
             // for the wrapper to come back). A lease already taken is closed by the next present,
             // by the tick's watchdog, or by releaseResources().
             m_wantFrame.store(false, std::memory_order_relaxed);
-            return;
+            cancelPreviewFrame(this);
         }
-        m_lastAskMs = 0;
-        m_wantFrame.store(true, std::memory_order_relaxed);
-        update();
+        syncActivity();
     });
+
+    if (QQuickWindow *window = this->window()) {
+        m_filteredWindow = window;
+        window->installEventFilter(this);
+    }
 }
 
 TextureItem::~TextureItem()
@@ -1200,6 +1216,18 @@ void TextureItem::setEngineProducer(QObject *engineProducer)
     if (m_engineSource) {
         connect(m_engineSource, &EnginePreviewSource::statsChanged, this,
                 &TextureItem::updateMappingText, Qt::QueuedConnection);
+        // Follow the shell's exposure signal too: a DWM-cloaked window still reports exposed, so the
+        // window's Expose event alone would leave this tick running on a virtual desktop.
+        EngineBridge *bridge = m_engineSource->bridge();
+        if (m_exposureBridge != bridge) {
+            if (m_exposureBridge != nullptr)
+                disconnect(m_exposureBridge, &EngineBridge::previewExposureChanged, this, nullptr);
+            m_exposureBridge = bridge;
+            if (m_exposureBridge != nullptr) {
+                connect(m_exposureBridge, &EngineBridge::previewExposureChanged, this,
+                        [this] { syncActivity(); });
+            }
+        }
         // Do not schedule a scene-graph sync from inside QML construction: KDDW re-parents this dock
         // in the same event-loop turn, and updatePaintNode racing that invalidation is where the
         // first-run access violation (0xC0000005 at instruction pointer 0) lived. One turn later the
@@ -1209,10 +1237,12 @@ void TextureItem::setEngineProducer(QObject *engineProducer)
             if (m_engineSource != armed)
                 return;
             qInfo().noquote() << "[texture] engine producer armed after construction";
-            m_tick.start();
             m_wantFrame.store(true, std::memory_order_relaxed);
-            update();
+            syncActivity();
         }, Qt::QueuedConnection);
+    } else if (m_exposureBridge != nullptr) {
+        disconnect(m_exposureBridge, &EngineBridge::previewExposureChanged, this, nullptr);
+        m_exposureBridge = nullptr;
     }
     qInfo().noquote() << "[texture] engine producer ->"
                       << (m_engineSource ? QStringLiteral("shared D3D12 ring")
@@ -1240,10 +1270,9 @@ void TextureItem::setProducer(QObject *producer)
     }
 
     if (m_producer || m_engineSource) {
-        m_tick.start();
         ensureRequestedSize(true);
         m_wantFrame.store(true, std::memory_order_relaxed);
-        update();
+        syncActivity();
     } else {
         // Nothing left to draw. Keep the tick alive while a lease is still open: the tick's
         // watchdog is what releases a lease no present closed, and it stops the tick itself once
@@ -1302,6 +1331,94 @@ void TextureItem::ensureRequestedSize(bool force)
                               << "for item" << size() << "DPR" << dpr;
         }
     }
+}
+
+bool TextureItem::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::Expose && watched == window()) {
+        // The platform's exposure transition is the only signal that the pane can be drawn again;
+        // syncActivity restarts the tick and asks for one frame when it is.
+        syncActivity();
+    }
+    return QQuickItem::eventFilter(watched, event);
+}
+
+// The item's own request state (AUDIT-PREVIEW C5). The pane may only ask for window frames while it
+// is on screen; the 16 ms tick exists only then, except while the abandoned-lease watchdog still
+// has a lease or a deferred release to close. No new timer: the window's Expose event and the item's
+// visible/window signals call back in.
+void TextureItem::syncActivity()
+{
+    const bool live = m_producer != nullptr || m_engineSource != nullptr;
+    bool leaseOpen = false;
+    {
+        QMutexLocker lock(&m_lease.mutex);
+        leaseOpen = m_lease.token != 0;
+    }
+    const bool outstanding = leaseOpen || m_releasePending != 0;
+
+    QQuickWindow *w = window();
+    // The shell's exposure signal is part of "on screen" beside the item's own window: Qt reports a
+    // DWM-cloaked window as exposed, and the main window is what the controller follows.
+    const bool shellExposed =
+        m_exposureBridge == nullptr || m_exposureBridge->previewExposed();
+    const bool onScreen = live && shellExposed && w != nullptr && isVisible() && w->isVisible()
+                          && w->visibility() != QWindow::Minimized
+                          && w->visibility() != QWindow::Hidden && w->isExposed();
+
+    if (onScreen) {
+        m_offScreenSinceMs = 0;
+        if (!m_tick.isActive()) {
+            m_lastAskMs = 0;
+            m_tick.start();
+        }
+        m_wantFrame.store(true, std::memory_order_relaxed);
+        update();
+    } else {
+        const qint64 now = steadyNowMs();
+        if (m_offScreenSinceMs == 0)
+            m_offScreenSinceMs = now;
+        // Keep the tick for the bounded tail even while hidden: a prefetch the render thread
+        // opened just before the window went away can only be closed by this tick's watchdog. A
+        // tick that was not running had no frame in flight, so it is not restarted here.
+        const bool tailDone =
+            !outstanding && (now - m_offScreenSinceMs) > kOffScreenTailMs;
+        if (tailDone && m_tick.isActive())
+            stopOffScreenTick();
+        m_wantFrame.store(false, std::memory_order_relaxed);
+        cancelPreviewFrame(this);
+    }
+
+    noteSurfaceExposure(w == nullptr || onScreen);
+}
+
+void TextureItem::stopOffScreenTick()
+{
+    m_tick.stop();
+    if (!qEnvironmentVariableIsSet("FERROUS_OCCLUSION_LOG")
+        && !qEnvironmentVariableIsSet("FERROUS_PERF_LOG"))
+        return;
+    qInfo().noquote() << "[occlusion] pane tick stopped | window not exposed | ring"
+                      << ((m_engineSource && m_engineSource->enabled()) ? "requested"
+                                                                        : "withdrawn");
+}
+
+void TextureItem::noteSurfaceExposure(bool exposed)
+{
+    if (exposed == m_lastSurfaceExposed)
+        return;
+    m_lastSurfaceExposed = exposed;
+    if (!qEnvironmentVariableIsSet("FERROUS_OCCLUSION_LOG")
+        && !qEnvironmentVariableIsSet("FERROUS_PERF_LOG"))
+        return;
+    // Transition-only evidence from the item that owns the tick: the `[occlusion]` 1 Hz line in
+    // EngineBridge names the rings; this line proves the pane's own driver stopped/restarted.
+    qInfo().noquote() << "[occlusion] pane window" << (exposed ? "exposed" : "not exposed")
+                      << "| tick" << (m_tick.isActive() ? "running" : "stopped")
+                      << "| want" << (m_wantFrame.load(std::memory_order_relaxed) ? 1 : 0)
+                      << "| ring"
+                      << ((m_engineSource && m_engineSource->enabled()) ? "requested"
+                                                                        : "withdrawn");
 }
 
 void TextureItem::onTick()
@@ -1393,9 +1510,16 @@ void TextureItem::onTick()
     }
 
     QQuickWindow *w = window();
-    const bool visible = w && w->isVisible() && isVisible() &&
+    // On screen means the pane is visible *and* the window it draws in is exposed. `isExposed()` is
+    // Qt's exposure state, not a coverage test: a window fully behind another window still reports
+    // exposed on Windows, and nothing here pretends otherwise (docs/wip/perf/AUDIT-PREVIEW.md C5).
+    // The shell's signal is required as well; it is the only one that knows about a DWM cloaking.
+    const bool shellExposed =
+        m_exposureBridge == nullptr || m_exposureBridge->previewExposed();
+    const bool visible = shellExposed && w && w->isVisible() && isVisible() &&
                          w->visibility() != QWindow::Minimized &&
-                         w->visibility() != QWindow::Hidden;
+                         w->visibility() != QWindow::Hidden &&
+                         w->isExposed();
     if (m_producer)
         m_producer->setPaused(!visible);
     if (!visible) {
@@ -1403,8 +1527,25 @@ void TextureItem::onTick()
         // a prefetch armed for a frame nobody will show).
         m_wantFrame.store(false, std::memory_order_relaxed);
         cancelPreviewFrame(this);
+        // Stop the 16 ms timer once the bounded off-screen tail is over: an occluded or hidden pane
+        // must not tick. The tail exists for a prefetch the render thread opened just before the
+        // window went away (only this watchdog can close it); the window's Expose event (and
+        // visibleChanged) restart the tick when the pane is back.
+        if (m_offScreenSinceMs == 0)
+            m_offScreenSinceMs = now;
+        bool leaseOpen = false;
+        {
+            QMutexLocker lock(&m_lease.mutex);
+            leaseOpen = m_lease.token != 0;
+        }
+        if (!leaseOpen && m_releasePending == 0 && now - m_offScreenSinceMs > kOffScreenTailMs)
+            stopOffScreenTick();
+        if (w != nullptr)
+            noteSurfaceExposure(false);
         return;
     }
+    m_offScreenSinceMs = 0;
+    noteSurfaceExposure(true);
 
     ensureRequestedSize(false);
 
@@ -1427,6 +1568,9 @@ void TextureItem::onTick()
         intervalMs = int(delivering ? std::min<qint64>(previewRingGapMs(cadence),
                                                        kPreviewIdleHeartbeatMs)
                                     : kPreviewIdleHeartbeatMs);
+        m_lastIntervalMs = intervalMs;
+        m_lastCadenceFps = cadence;
+        m_lastDelivering = delivering;
     }
 
     // Asks are the frames this pane asked the driver for: counted on the item's own clock so the
@@ -1480,7 +1624,13 @@ void TextureItem::reportCadence(qint64 now)
                           << "| path" << path
                           << "| gen" << (m_engineSource ? m_engineSource->generation() : 0)
                           << "| ring fps" << (m_engineSource ? m_engineSource->fps() : 0.0)
-                          << "| leaseMs" << (lease > 0 ? now - lease : 0);
+                          << "| leaseMs" << (lease > 0 ? now - lease : 0)
+                          << "| enabled" << (m_engineSource && m_engineSource->enabled())
+                          << "supported" << (m_engineSource && m_engineSource->supported())
+                          << "active" << (m_engineSource && m_engineSource->active())
+                          << "recovering" << (m_engineSource && m_engineSource->recovering())
+                          << "| interval" << m_lastIntervalMs << "cadence" << m_lastCadenceFps
+                          << "delivering" << m_lastDelivering;
     }
 
     // Acceptance canary: a pane that keeps asking while the ring serial stands still for 2 s is the

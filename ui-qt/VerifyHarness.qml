@@ -2246,7 +2246,190 @@ Item {
                                 "| presets:", filtersBridge.presetCount)
                     console.log("[verify] filters preset report:",
                                 JSON.parse(filtersBridge.report()).presets.join(", ") || "none")
+                    // FILTERS-AB's case is numbered 456 (after the existing filters cases) so no
+                    // existing case had to be renumbered, but it belongs *here*, inside the
+                    // filters block: the suite's own jump idiom (set the step to one below the
+                    // target, `advanceVerify` adds the one). Only when this run actually reaches
+                    // 456 — unbounded, or a range that extends past it; a range that ends earlier
+                    // must not be diverted past its own `--verify-to`.
+                    // It must be 456 directly: 455 is the loudness case that finishes the run, so
+                    // jumping there would end the suite at 165 and silently skip 166-454.
+                    if (root.verifyTo <= 0 || root.verifyTo > 456)
+                        root.verifyStep = 455
                 }
+                break
+            case 456:
+                {
+                    // ---- FILTERS-AB: the compare toggle, its request, its picture and its status --
+                    // Reached from case 165's jump (see the comment there). The fixture owns no
+                    // preview ring of its own: the pane's item asks for the engine's `preview`
+                    // target, so this case proves the toggle and the picture item exist, that the
+                    // owner bit + ring facts go live while the comparison is on, and that the pane's
+                    // labels are the bridge's. A fixture that cannot host a ring passes on the
+                    // engine's own reason (non-empty) instead of failing.
+                    if (!ctx.filtersDw.isOpen)
+                        ctx.filtersDw.open()
+                    dockLayout.activatePanel("filters")
+                    filtersBridge.setMedia("video")
+                    // A source is what makes the request nameable; the boot prelude adds one, but a
+                    // `--verify-from 456` run starts here, so fall back to the first item.
+                    if (root.selectedSourceId <= 0) {
+                        const collection = JSON.parse(engineBridge.collectionJson)
+                        for (let s = 0; s < collection.scenes.length
+                                        && root.selectedSourceId <= 0; ++s) {
+                            const items = collection.scenes[s].items
+                            for (let i = 0; i < items.length; ++i) {
+                                if (Number(items[i].id) > 0) {
+                                    root.selectedSourceId = Number(items[i].id)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if (filtersBridge.sourceId <= 0 && root.selectedSourceId > 0)
+                        filtersBridge.setSourceId(root.selectedSourceId)
+                    if (filtersBridge.filterCount === 0)
+                        filtersBridge.add("color_correction")
+                    ctx.filtersPanel.selectedIndex = 0
+
+                    // The compare stop and the ring picture: both are plain Items created without
+                    // a QML registration (the control inline, the picture from EngineBridge), so
+                    // they are found by walking the panel's declared children here.
+                    let compareToggle = null
+                    let compareStops = 0
+                    let pictureItem = null
+                    let pictureItems = 0
+                    const visitChildren = function (o) {
+                        if (!o || !o.data)
+                            return
+                        for (let i = 0; i < o.data.length; ++i) {
+                            const child = o.data[i]
+                            if (child && child.objectName === "filterCompareKey") {
+                                compareStops += 1
+                                compareToggle = child
+                            }
+                            if (child && child.objectName === "filterAbPicture") {
+                                pictureItems += 1
+                                pictureItem = child
+                            }
+                            visitChildren(child)
+                        }
+                    }
+                    visitChildren(ctx.filtersPanel)
+                    verifyAssert("filters A/B: the compare toggle exists",
+                                 compareToggle !== null && compareStops === 1)
+                    verifyAssert("filters A/B: the toggle is one named focus stop",
+                                 compareToggle !== null
+                                 && compareToggle.activeFocusOnTab === true
+                                 && String(compareToggle.Accessible.name) !== "")
+                    verifyAssert("filters A/B: the ring picture item exists",
+                                 pictureItem !== null && pictureItems === 1)
+                    console.log("[verify] filters A/B toggle:", compareToggle === null
+                                ? "missing" : String(compareToggle.Accessible.name),
+                                "| stops:", compareStops, "| pictures:", pictureItems)
+
+                    // Off: no request, no owner, the picture item inactive. On: a request for the
+                    // staged chain (or the engine's own refusal), the pane's owner bit registered
+                    // and the picture item asking for the ring.
+                    ctx.filtersPanel.compareOn = false
+                    ctx.filtersPanel.setCompare(false)
+                    verifyAssert("filters A/B: off withdraws the request",
+                                 filtersBridge.filterPreviewRequested === false)
+                    ctx.filtersPanel.setCompare(true)
+                    const requested = filtersBridge.filterPreviewRequested
+                    verifyAssert("filters A/B: on sets a request or names why not",
+                                 requested === true
+                                 || (filtersBridge.filterPreviewLastCode < 0
+                                     && filtersBridge.lastError !== ""))
+                    verifyAssert("filters A/B: the toggle shows the request",
+                                 compareToggle !== null && compareToggle.checked === true)
+                    verifyAssert("filters A/B: the pane asks for the ring while comparing",
+                                 pictureItem !== null
+                                 && (pictureItem.active === true
+                                     || String(filtersBridge.filterPreviewReason) !== ""))
+                    verifyAssert("filters A/B: the pane registers its own ring owner",
+                                 requested === false
+                                 || engineBridge.filterPreviewRingOwnerCount() >= 1)
+                    console.log("[verify] filters A/B request:", requested,
+                                "| item:", filtersBridge.filterPreviewItemId,
+                                "| side:", filtersBridge.filterPreviewSide,
+                                "| edit serial:", filtersBridge.filterPreviewEditSerial,
+                                "| owners:", engineBridge.filterPreviewRingOwnerCount(),
+                                "| code:", filtersBridge.filterPreviewLastCode,
+                                "| error:", filtersBridge.lastError)
+
+                    // The status relay: one poll (the bridge also does one on set), then the two
+                    // labels the pane draws and the fields it switches on.
+                    filtersBridge.pollFilterPreview()
+                    const preview = JSON.parse(filtersBridge.report()).filterPreview
+                    console.log("[verify] filters A/B status:", JSON.stringify(preview))
+                    verifyAssert("filters A/B: the status line is the bridge's",
+                                 String(filtersBridge.filterPreviewStateText) !== "")
+                    verifyAssert("filters A/B: the caption names the side composed",
+                                 Number(filtersBridge.filterPreviewSide) === 0
+                                 ? String(filtersBridge.filterPreviewCaption).indexOf("A") === 0
+                                 : String(filtersBridge.filterPreviewCaption).indexOf("B") === 0)
+                    verifyAssert("filters A/B: active and stale are the engine's own answers",
+                                 preview.active === filtersBridge.filterPreviewActive
+                                 && preview.stale === filtersBridge.filterPreviewStale)
+                    verifyAssert("filters A/B: the picture or the engine's reason",
+                                 filtersBridge.filterPreviewActive === true
+                                 || String(filtersBridge.filterPreviewReason) !== "")
+                    verifyAssert("filters A/B: a composed serial never runs ahead of the edit",
+                                 Number(preview.serial) <= Number(preview.editSerial))
+
+                    // The ring facts the pane's item opens its texture from: a live ring has a
+                    // generation, one consumer and a real size; a fixture that cannot host one must
+                    // carry the engine's reason instead (both are passes; a silent blank is not).
+                    const ringLive = filtersBridge.filterPreviewRingEnabled === true
+                                     && Number(filtersBridge.filterPreviewRingGeneration) > 0
+                                     && Number(filtersBridge.filterPreviewRingConsumers) === 1
+                                     && Number(filtersBridge.filterPreviewRingWidth) > 0
+                                     && Number(filtersBridge.filterPreviewRingHeight) > 0
+                    verifyAssert("filters A/B: ring facts live or the engine's reason",
+                                 ringLive || String(filtersBridge.filterPreviewReason) !== "")
+                    console.log("[verify] filters A/B composed:", filtersBridge.filterPreviewActive,
+                                "| stale:", filtersBridge.filterPreviewStale,
+                                "| reason:", filtersBridge.filterPreviewReason,
+                                "| ring live:", ringLive,
+                                "| enabled:", filtersBridge.filterPreviewRingEnabled,
+                                "| gen:", filtersBridge.filterPreviewRingGeneration,
+                                "| consumers:", filtersBridge.filterPreviewRingConsumers,
+                                "| size:", filtersBridge.filterPreviewRingWidth + "x"
+                                + filtersBridge.filterPreviewRingHeight,
+                                "| item active:", pictureItem !== null && pictureItem.active,
+                                "| hasFrame:", pictureItem !== null && pictureItem.hasFrame,
+                                "| state:", pictureItem !== null ? pictureItem.stateText : "")
+
+                    // A ⇄ B rides on the same stop (secondary click): the side changes, the request
+                    // follows with the same edit serial, and the caption names the new side.
+                    const sideBefore = Number(filtersBridge.filterPreviewSide)
+                    ctx.filtersPanel.flipCompareSide()
+                    filtersBridge.pollFilterPreview()
+                    verifyAssert("filters A/B: the flip changes the requested side",
+                                 Number(ctx.filtersPanel.compareSide) === (sideBefore === 1 ? 0 : 1)
+                                 && (filtersBridge.filterPreviewRequested === false
+                                     || Number(filtersBridge.filterPreviewSide)
+                                            === Number(ctx.filtersPanel.compareSide)
+                                     || String(filtersBridge.filterPreviewReason) !== ""))
+                    ctx.filtersPanel.flipCompareSide()
+
+                    // The demand rule the poll timer hangs on: hiding the pane withdraws the
+                    // request (and stops the 4 Hz poll), whatever the toggle says.
+                    filtersBridge.setPreviewPaneVisible(false)
+                    verifyAssert("filters A/B: hiding the pane withdraws the request",
+                                 filtersBridge.filterPreviewRequested === false)
+                    filtersBridge.setPreviewPaneVisible(ctx.filtersPanel.visible)
+
+                    ctx.filtersPanel.compareOn = false
+                    ctx.filtersPanel.setCompare(false)
+                    verifyAssert("filters A/B: off clears the request",
+                                 filtersBridge.filterPreviewRequested === false
+                                 && filtersBridge.filterPreviewLastCode === 0)
+                }
+                // Back into the sequence right after the filters block: case 165's step plus one
+                // is 166 (multiview), exactly where this case was inserted from.
+                root.verifyStep = 165
                 break
             case 166:
                 // ---- Multiview/projector: config + geometry evidence --------
@@ -2919,6 +3102,36 @@ Item {
                                 "| canApply:", verticalBridge.canApply)
                     console.log("[verify] vertical moved placement:",
                                 verticalBridge.placementJson(root.verifyVerticalId))
+
+                    // The Preview's Vertical mode must be the same editable
+                    // surface the dock uses, not a read-only ring: entering it
+                    // hosts one CanvasEditor fed by the plan's mapping (one box
+                    // per row) and the move above is visible in that model. With
+                    // no plan there is no editor, and the empty-state reason is
+                    // what the owner reads instead of a blank pane. Setting the
+                    // panel's own mode flag avoids a settings apply here; the
+                    // ring-demand path is exercised by the vertical preview
+                    // cases (438-441).
+                    ctx.previewPanel.verticalCanvas = true
+                    if (verticalBridge.placementCount === 0) {
+                        verifyAssert("preview vertical mode: no plan shows the empty-state reason",
+                                          ctx.previewPanel.verticalEditorReason() !== ""
+                                          && !ctx.previewPanel.verticalEditorActive())
+                    } else {
+                        const box = ctx.previewPanel.verticalEditorItem(root.verifyVerticalId)
+                        verifyAssert("preview vertical mode: the canvas editor hosts one box per "
+                                     + "plan row (" + ctx.previewPanel.verticalEditorItemCount()
+                                     + "/" + verticalBridge.placementCount + ", active: "
+                                     + ctx.previewPanel.verticalEditorActive() + ")",
+                                          ctx.previewPanel.verticalEditorActive()
+                                          && ctx.previewPanel.verticalEditorItemCount()
+                                             === verticalBridge.placementCount)
+                        verifyAssert("preview vertical mode: the committed move is the plan row "
+                                     + "the overlay edits",
+                                          box !== null && Number(box.x) === 80
+                                          && Number(box.y) === 240)
+                    }
+                    ctx.previewPanel.verticalCanvas = false
                 }
                 break
             case 186:
@@ -4194,6 +4407,105 @@ Item {
                 ctx.scenesPanel.closeRename()
                 Theme.style = Theme.Style.Graphite
                 Theme.glassLevel = 2
+                // The duplicate case is numbered 457 (after the whole suite, so no case moved);
+                // jump there only when this run actually reaches it. Case 457 then re-enters the
+                // sequence at 277 (Link).
+                if (root.verifyTo <= 0 || root.verifyTo >= 457)
+                    root.verifyStep = 456
+                break
+            case 457:
+                {
+                    // ---- Scenes: duplicate (self-contained, so --verify-from 457 works) ----
+                    // A fixture scene of its own with two cheap sources; duplicate it, then
+                    // prove the copy is independent and is the program scene.
+                    const previousScene = engineBridge.activeScene
+                    engineBridge.addScene("Duplicate Verify")
+                    const originalIndex = engineBridge.scenes.length - 1
+                    engineBridge.setActiveScene(originalIndex)
+                    engineBridge.addSourceKind("test_pattern", "Dup-A")
+                    engineBridge.addSourceKind("test_pattern", "Dup-B")
+                    const sceneCountBefore = engineBridge.scenes.length
+                    const sourceCountBefore = engineBridge.sources.length
+                    const originalA = verifyRowByName("Dup-A")
+                    if (originalA !== null)
+                        engineBridge.setSourceTransform(Number(originalA.id), 123, 45, 1.5, 0.8)
+
+                    const copyIndex = ctx.scenesPanel.duplicateSceneAt(originalIndex)
+                    const copied = copyIndex === originalIndex + 1
+                              && copyIndex < engineBridge.scenes.length
+                    verifyAssert("duplicate scene: the copy is inserted directly after the original",
+                                 copied)
+                    const copyName = copied ? String(engineBridge.scenes[copyIndex].name) : ""
+                    verifyAssert("duplicate scene: the default name is \"<name> copy\"",
+                                 copyName === "Duplicate Verify copy")
+                    verifyAssert("duplicate scene: the scene count grew by one",
+                                 engineBridge.scenes.length === sceneCountBefore + 1)
+                    verifyAssert("duplicate scene: the copy is the program scene",
+                                 copied && engineBridge.activeScene === copyIndex
+                                 && engineBridge.activeSceneName === copyName)
+
+                    const doc = JSON.parse(engineBridge.collectionJson)
+                    const original = doc.scenes[originalIndex]
+                    const copy = copied ? doc.scenes[copyIndex] : null
+                    verifyAssert("duplicate scene: the copy has the original's source count",
+                                 copy !== null && copy.items.length === sourceCountBefore
+                                 && original.items.length === sourceCountBefore)
+
+                    // Hiding one item in the copy must leave the original's item visible: the
+                    // copy's items are fresh ids, not the originals' rows.
+                    let copyA = null
+                    if (copy !== null) {
+                        for (let i = 0; i < copy.items.length; ++i) {
+                            if (copy.items[i].name === "Dup-A")
+                                copyA = copy.items[i]
+                        }
+                    }
+                    verifyAssert("duplicate scene: the copy's items have fresh ids",
+                                 copyA !== null && originalA !== null
+                                 && Number(copyA.id) !== Number(originalA.id))
+                    verifyAssert("duplicate scene: the copy keeps the item's transform",
+                                 copyA !== null && copyA.transform !== undefined
+                                 && Math.abs(Number(copyA.transform.x) - 123) < 0.01
+                                 && Math.abs(Number(copyA.transform.y) - 45) < 0.01)
+                    const hidden = copyA !== null
+                            && engineBridge.setSourceVisible(Number(copyA.id), false)
+                    engineBridge.refreshCollection()
+                    const after = JSON.parse(engineBridge.collectionJson)
+                    let originalVisible = null
+                    let copyVisible = null
+                    for (let i = 0; i < after.scenes[originalIndex].items.length; ++i) {
+                        if (after.scenes[originalIndex].items[i].name === "Dup-A")
+                            originalVisible = after.scenes[originalIndex].items[i].visible
+                    }
+                    for (let i = 0; i < after.scenes[copyIndex].items.length; ++i) {
+                        if (after.scenes[copyIndex].items[i].name === "Dup-A")
+                            copyVisible = after.scenes[copyIndex].items[i].visible
+                    }
+                    verifyAssert("duplicate scene: hiding a source in the copy leaves the original visible",
+                                 hidden && originalVisible === true && copyVisible === false)
+
+                    // Remove the copy: the original scene and its count are back.
+                    if (engineBridge.setActiveScene(copyIndex))
+                        engineBridge.removeScene(copyIndex)
+                    engineBridge.refreshCollection()
+                    verifyAssert("duplicate scene: removing the copy restores the scene count",
+                                 engineBridge.scenes.length === sceneCountBefore)
+                    verifyAssert("duplicate scene: the original is the program scene again",
+                                 engineBridge.activeScene === originalIndex)
+
+                    // Drop the fixture scene and give the suite its previous program scene back.
+                    if (engineBridge.setActiveScene(originalIndex))
+                        engineBridge.removeScene(originalIndex)
+                    engineBridge.setActiveScene(Math.max(0, Math.min(
+                        previousScene, engineBridge.scenes.length - 1)))
+                    engineBridge.refreshCollection()
+                    verifyAssert("duplicate scene: the fixture scene is removed",
+                                 engineBridge.scenes.length === sceneCountBefore - 1)
+                    root.selectedIndex = engineBridge.activeScene
+                    root.selectedScene = engineBridge.activeSceneName
+                    if (root.verifyTo <= 0 || root.verifyTo > 457)
+                        root.verifyStep = 276 // advanceVerify then enters 277 (Link)
+                }
                 break
             case 277:
                 // ---- Ferrous Link panel: a fixture goes through the same

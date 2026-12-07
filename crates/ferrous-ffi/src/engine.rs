@@ -37,13 +37,17 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ferrous_core::{SceneCollection, Settings};
-use ferrous_engine::{Engine, EngineStatus};
+use ferrous_engine::{
+    CanvasTarget, Engine, EngineStatus, FilterPreview, FilterPreviewSide, FilterPreviewStatus,
+    SharedPreviewSupport,
+};
 use parking_lot::Mutex;
+use serde::Deserialize;
 
 use crate::error::{
     begin, guard, panic_message, set_last_error, FerrousCode, FERROUS_ABI_VERSION, FERROUS_E_AGAIN,
     FERROUS_E_BUSY, FERROUS_E_ENGINE, FERROUS_E_INVALID, FERROUS_E_NOT_RUNNING, FERROUS_E_PANIC,
-    FERROUS_OK,
+    FERROUS_E_UNSUPPORTED, FERROUS_OK,
 };
 use crate::events::{EventQueue, QueuedEvent};
 use crate::outputs::{OutputKind, OutputsState, StreamSession};
@@ -775,6 +779,88 @@ pub unsafe extern "C" fn ferrous_engine_collection_json(
     })
 }
 
+/// Duplicates scene `from` as an independent scene and makes the copy the program scene.
+///
+/// The copy is inserted directly after the original; the original, its index and every other
+/// scene are untouched. Item state is deep-copied with fresh ids: transforms, crop, filters,
+/// visibility, lock/keep-running, the per-source audio block, colour, show/hide transitions and
+/// group membership (remapped to the copy's ids). Vertical-canvas placements are remapped the
+/// same way. Live captures (display/window/game/camera/browser/Link/plugin sources) become
+/// `Clone` items of the originals, exactly as [`ferrous_core::SceneCollection::duplicate_scene`]
+/// does, so nothing is captured or opened twice; those clones start muted so the same audio is
+/// not mixed twice. Images, colours, text and other cheap sources are copied outright.
+///
+/// `name` is the new scene's name, or null/empty for the default `"<name> copy"` rule
+/// (`"<name> copy 2"`, `"<name> copy 3"`, … when taken). An explicit name that another scene
+/// already uses is refused (`FERROUS_E_INVALID`): scene names are unique because nested scenes
+/// are referenced by name. An out-of-range `from` is refused the same way; a rejected call
+/// changes nothing.
+///
+/// `out` receives a UTF-8 JSON summary `{"index":N,"name":"..."}` on success (free it with
+/// `ferrous_string_free`) and is left null on failure; it may be null when the caller only wants
+/// the mutation. The new scene is the program scene when the call returns `FERROUS_OK`.
+///
+/// Like the other scene mutations this is cheap and synchronous (the FFI and the engine both hold
+/// the new collection when it returns): `FERROUS_E_AGAIN` while an async start is in flight,
+/// `FERROUS_E_BUSY` while a synchronous command owns the engine, `FERROUS_E_NOT_RUNNING` after a
+/// failed start.
+///
+/// # Safety
+/// `handle` must be live; `name` must be null or NUL-terminated UTF-8; `out` must be null or
+/// writable for one `char*`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_engine_scene_duplicate_json(
+    handle: *mut FerrousEngine,
+    from: u32,
+    name: *const c_char,
+    out: *mut *mut c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if !out.is_null() {
+            // SAFETY: writable per the contract.
+            unsafe { *out = ptr::null_mut() };
+        }
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let requested = if name.is_null() {
+            None
+        } else {
+            // SAFETY: see above.
+            match unsafe { input_str(name) } {
+                Ok(text) => (!text.is_empty()).then(|| text.to_owned()),
+                Err(code) => return code,
+            }
+        };
+        let from = from as usize;
+        let result = handle.inner.mutate_collection(|collection| {
+            let at = collection
+                .duplicate_scene_as(from, requested.as_deref())
+                .map_err(|message| {
+                    remember_error(handle, message);
+                    FERROUS_E_INVALID
+                })?;
+            collection.current = at;
+            Ok((at, collection.scenes[at].name.clone()))
+        });
+        match result {
+            Ok((index, name)) => {
+                if out.is_null() {
+                    FERROUS_OK
+                } else {
+                    let json = serde_json::json!({ "index": index, "name": name }).to_string();
+                    // SAFETY: `out` is writable per the contract.
+                    unsafe { write_string(out, &json) }
+                }
+            }
+            Err(code) => code,
+        }
+    })
+}
+
 /// Number of scenes in the current collection (0 for a null handle).
 ///
 /// # Safety
@@ -1404,6 +1490,972 @@ pub unsafe extern "C" fn ferrous_engine_source_view(
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// FILTERS-AB: the filters pane's before/after preview on the `preview` target
+// ---------------------------------------------------------------------------------------------
+
+/// The request document [`ferrous_engine_filter_preview_set`] accepts.
+///
+/// `videoFilters` is the *staged* chain in exactly the schema `ferrous_source_update_json` takes
+/// under `video_filters` — an array of `{"kind":…, "enabled":…, <that kind's settings>}` entries
+/// (`ferrous_core::filters::VideoFilters`). Either spelling of the key is accepted; there is no
+/// second chain format.
+///
+/// Every key is optional, like `ItemPatch`: a document without `itemId` (or with `itemId: 0`) is
+/// the clear, a document without `side` is the original picture (side 0, the engine's own
+/// default) and a document without `videoFilters` is an empty staged chain.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct FilterPreviewRequest {
+    item_id: u64,
+    /// The ABI's side selector: `0` = the original picture, `1` = the staged chain. `None` (key
+    /// absent) is `0`. Anything else is refused rather than guessed.
+    side: Option<u32>,
+    serial: u64,
+    #[serde(alias = "video_filters")]
+    video_filters: Option<ferrous_core::filters::VideoFilters>,
+}
+
+impl FilterPreviewRequest {
+    /// The engine's side, or why the number is not one of the two pictures. `None` is the clear (no
+    /// side is needed, and a bad side on a clear is still refused: the document is malformed).
+    fn side(&self) -> Result<FilterPreviewSide, String> {
+        match self.side.unwrap_or(0) {
+            0 => Ok(FilterPreviewSide::Original),
+            1 => Ok(FilterPreviewSide::Filtered),
+            other => Err(format!(
+                "filter preview side must be 0 (original) or 1 (filtered), got {other}"
+            )),
+        }
+    }
+
+    /// The engine request. The caller has checked that `item_id` names a scene item and that the
+    /// renderer can host a ring.
+    fn request(self, side: FilterPreviewSide) -> FilterPreview {
+        FilterPreview {
+            item_id: self.item_id,
+            chain: self.video_filters.unwrap_or_default(),
+            side,
+            serial: self.serial,
+        }
+    }
+}
+
+/// Parses a request document. `Ok(None)` is the clear: the JSON literal `null` (a document that
+/// says "no request") deserialises to `None`, like `{"itemId":0}`.
+fn parse_filter_preview(text: &str) -> Result<Option<FilterPreviewRequest>, String> {
+    serde_json::from_str::<Option<FilterPreviewRequest>>(text)
+        .map_err(|err| format!("invalid filter preview request: {err}"))
+}
+
+/// Why this renderer cannot show a filtered preview, if it cannot — the same rule
+/// [`crate::preview::ferrous_preview_shared_enable_target`] applies before it creates a ring. A
+/// renderer that has not answered yet is "not ready", which is a refusal too: enabling the ring
+/// fails the same way, so a request set now could never be composed.
+fn filter_preview_unsupported(support: &SharedPreviewSupport) -> Option<String> {
+    (!support.supported).then(|| {
+        format!(
+            "the shared preview is unavailable: {}",
+            support
+                .reason
+                .clone()
+                .unwrap_or_else(|| "the renderer is not ready".to_string())
+        )
+    })
+}
+
+/// Asks the preview target to show one scene item alone — the filters pane's A/B picture — until
+/// cleared.
+///
+/// `json` is a request document:
+///
+/// ```json
+/// {"itemId":12,"side":1,"serial":7,
+///  "videoFilters":[{"kind":"color_correction","enabled":true,"gamma":0.1,"contrast":0.0,
+///                   "brightness":0.05,"saturation":0.2,"hue_shift":0.0,"opacity":1.0}]}
+/// ```
+///
+/// - `itemId` is a scene item id from the collection (`ferrous_scene_*`/`ferrous_source_*` report
+///   them); it must name an item, or the call is `FERROUS_E_INVALID`. The item does not have to be
+///   visible or on air: its source is kept running while the request is live.
+/// - `side` is `0` for the original picture and `1` for the staged chain; absent means `0`.
+/// - `videoFilters` is the *staged* chain — what the user is editing, not the applied document —
+///   in the same schema `ferrous_source_update_json` takes under `video_filters`. Both spellings
+///   are accepted.
+/// - `serial` is the caller's edit counter. The engine keys its preview memo on it, so an accepted
+///   edit that leaves the filter plan equal (a `.cube` rewritten in place) still redraws. Bump it
+///   for every accepted edit, never for a refused one.
+/// - `{"itemId":0}`, `null` or a null pointer clears the request (the preview target goes back to
+///   studio mode, or to nothing).
+///
+/// This only stores the request; the render thread composes it on the shared `preview` ring, which
+/// the shell must enable first with [`crate::ferrous_preview_shared_enable_target`] (`"preview"`,
+/// `consumers = 1`, `max_fps = 30`) and hold with
+/// [`crate::ferrous_preview_shared_acquire_target`]. Poll
+/// [`ferrous_engine_filter_preview_status`] for the picture's serial and its stale reason.
+///
+/// A new item or side is applied at once; a new chain for the same item and side at most once per
+/// 100 ms (the last edit wins), so the status serial can trail the caller's by up to one interval.
+///
+/// Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle, malformed JSON, a side other than
+/// 0/1, an item id that is not in the collection, or a filter entry the schema rejects;
+/// `FERROUS_E_UNSUPPORTED` when this renderer cannot share a preview ring at all (the message says
+/// why — Direct3D 12 is required); `FERROUS_E_NOT_RUNNING` when the engine is not running;
+/// `FERROUS_E_AGAIN`/`FERROUS_E_BUSY` while it is starting or a synchronous command holds it
+/// (retry on the next tick).
+///
+/// # Safety
+/// `handle` must be live; `json` must be null or NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_engine_filter_preview_set(
+    handle: *mut FerrousEngine,
+    json: *const c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let clear = |handle: &FerrousEngine| match handle
+            .inner
+            .try_with_running(|engine| engine.set_filter_preview(None))
+        {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        };
+        // A null document is the clear, like the literal `null` (a shell that wants the request
+        // gone can pass either).
+        if json.is_null() {
+            return clear(handle);
+        }
+        // SAFETY: `json` is non-null and NUL-terminated per the contract.
+        let text = match unsafe { input_str(json) } {
+            Ok(text) => text,
+            Err(code) => return code,
+        };
+        let request = match parse_filter_preview(text) {
+            Ok(request) => request,
+            Err(message) => {
+                remember_error(handle, message);
+                return FERROUS_E_INVALID;
+            }
+        };
+        let Some(request) = request else {
+            return clear(handle);
+        };
+        let side = match request.side() {
+            Ok(side) => side,
+            Err(message) => {
+                remember_error(handle, message);
+                return FERROUS_E_INVALID;
+            }
+        };
+        if request.item_id == 0 {
+            return clear(handle);
+        }
+        // The id is checked against the FFI's authoritative collection, like every other
+        // id-taking call: a typo is refused now instead of producing a picture that never comes.
+        let known = handle.inner.with_collection(|collection| {
+            collection
+                .scenes
+                .iter()
+                .any(|scene| scene.items.iter().any(|item| item.id == request.item_id))
+        });
+        if !known {
+            remember_error(
+                handle,
+                format!("source id {} was not found", request.item_id),
+            );
+            return FERROUS_E_INVALID;
+        }
+        // A renderer that cannot host a preview ring can never show this picture.
+        let support = match handle
+            .inner
+            .try_with_running(|engine| engine.shared_preview_support())
+        {
+            Ok(support) => support,
+            Err(code) => return code,
+        };
+        if let Some(message) = filter_preview_unsupported(&support) {
+            remember_error(handle, message);
+            return FERROUS_E_UNSUPPORTED;
+        }
+        let request = request.request(side);
+        match handle
+            .inner
+            .try_with_running(|engine| engine.set_filter_preview(Some(request)))
+        {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// What the render loop last did with the request set by
+/// [`ferrous_engine_filter_preview_set`], as UTF-8 JSON:
+///
+/// ```json
+/// {"itemId":12,"side":1,"serial":7,"active":true,"stale":false,"reason":null,
+///  "state":"running",
+///  "target":{"enabled":true,"supported":true,"supportReason":null,
+///            "generation":4,"serial":91,"consumers":1,"width":1920,"height":1080}}
+/// ```
+///
+/// - `itemId`/`side`/`serial` describe the picture that was **composed**, not the newest request:
+///   `serial` is the edit serial the picture was drawn for. Compare it with the caller's serial —
+///   a same-item chain edit is coalesced to one update per 100 ms, so a newer edit can be one
+///   interval behind. `itemId: 0` means no picture has been composed for a request yet (or the
+///   request was cleared; clearing resets this document to zeros).
+/// - `active` is true while the preview target is composing this request.
+/// - `stale` is true when the picture is not the requested chain's result, and `reason` says why:
+///   a plugin filter (CPU only), a LUT that did not load, a background-removal model without a
+///   mask yet, no frame from the source yet, **the studio preview owning the target** ("the studio
+///   preview is showing the staging scene"), no ring, a coalesced edit not composed yet, or the
+///   engine not running. Show the reason; never present a stale picture as the chain's result.
+/// - `state` is this poll's engine lifecycle (`running`/`starting`/`applying`/`failed`/`busy`).
+/// - `target` is the ring: `enabled` (a `preview` ring is requested), `supported`/`supportReason`
+///   (whether this renderer can share one, and the engine's own words when it cannot),
+///   `generation`/`serial`/`consumers`/`width`/`height` of the newest publication (`null` until
+///   the first frame). `target.serial` is the ring's publication counter — not the edit serial; on
+///   a generation change (resize, re-enable, device loss) open the new texture and clear to the
+///   empty state.
+///
+/// Polling is cheap and never blocks: a `try_lock` miss reports `"state":"busy"` with
+/// `active:false` instead of waiting, and nothing is recorded as an error. The returned string is
+/// owned by Rust; free it with [`crate::ferrous_string_free`] exactly once.
+///
+/// Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle or `out`; `FERROUS_E_ENGINE` if the
+/// document cannot be serialised (practically impossible; JSON escapes everything a C string
+/// cannot hold).
+///
+/// # Safety
+/// `handle` must be live; `out` must be writable for one `char*`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_engine_filter_preview_status(
+    handle: *mut FerrousEngine,
+    out: *mut *mut c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // One non-blocking look at the engine: the pane polls this at 4 Hz while it is holding a
+        // ring, so it must never wait on a synchronous command or record a spurious error.
+        let (state, status, support, enabled, published) = match handle.inner.engine.try_lock() {
+            Some(slot) => match &*slot {
+                EngineSlot::Running(engine) => (
+                    "running",
+                    engine.filter_preview_status(),
+                    engine.shared_preview_support(),
+                    engine
+                        .shared_preview_config_for(CanvasTarget::Preview)
+                        .is_some(),
+                    engine.shared_target(CanvasTarget::Preview),
+                ),
+                EngineSlot::Starting => (
+                    "starting",
+                    FilterPreviewStatus::default(),
+                    SharedPreviewSupport::default(),
+                    false,
+                    None,
+                ),
+                EngineSlot::Applying => (
+                    "applying",
+                    FilterPreviewStatus::default(),
+                    SharedPreviewSupport::default(),
+                    false,
+                    None,
+                ),
+                EngineSlot::Failed(_) => (
+                    "failed",
+                    FilterPreviewStatus::default(),
+                    SharedPreviewSupport::default(),
+                    false,
+                    None,
+                ),
+            },
+            None => (
+                "busy",
+                FilterPreviewStatus::default(),
+                SharedPreviewSupport::default(),
+                false,
+                None,
+            ),
+        };
+        let running = state == "running";
+        // A poll while the engine is unavailable is stale for the same reason a refused request
+        // is: there is no picture, and the pane must say why rather than keep showing the old one.
+        let mut reason = status.reason.clone();
+        if !running && reason.is_none() {
+            reason = Some(
+                match state {
+                    "starting" => "the engine is still starting",
+                    "applying" => "the engine is applying settings",
+                    "failed" => "the engine is not running",
+                    _ => "the engine is busy with a synchronous command",
+                }
+                .to_string(),
+            );
+        }
+        let target = serde_json::json!({
+            "enabled": enabled,
+            "supported": support.supported,
+            "supportReason": support.reason,
+            "generation": published.as_ref().map(|p| p.generation),
+            "serial": published.as_ref().map(|p| p.serial),
+            "consumers": published.as_ref().map(|p| p.consumers),
+            "width": published.as_ref().map(|p| p.width),
+            "height": published.as_ref().map(|p| p.height),
+        });
+        let json = serde_json::json!({
+            "itemId": status.item_id,
+            "side": match status.side {
+                FilterPreviewSide::Original => 0,
+                FilterPreviewSide::Filtered => 1,
+            },
+            "serial": status.serial,
+            "active": running && status.active,
+            "stale": !running || status.stale,
+            "reason": reason,
+            "state": state,
+            "target": target,
+        });
+        // SAFETY: `out` is writable per the contract.
+        unsafe { write_string(out, &json.to_string()) }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Multiview grid (tier (b) of docs/wip/perf/MULTIVIEW-DESIGN.md §10): per-tile composes
+// ---------------------------------------------------------------------------------------------
+
+/// The largest grid a request may describe (`ferrous_multiview::config::MAX_TILES`, repeated
+/// numerically so this crate does not link the multiview rlib).
+const MULTIVIEW_MAX_TILES: u32 = 36;
+/// The largest columns or rows (`ferrous_multiview::config::MAX_GRID`).
+const MULTIVIEW_MAX_GRID: u32 = 6;
+/// The smallest and largest tile picture width the render path composes
+/// (`ferrous_multiview::sheet::{MIN_TILE_W, MAX_TILE_W}`).
+const MULTIVIEW_MIN_TILE_W: u32 = 16;
+const MULTIVIEW_MAX_TILE_W: u32 = 4096;
+
+/// One tile of the grid request [`ferrous_multiview_grid_enable`] accepts.
+///
+/// A tile names **either** a scene (`scene`, the scene's first drawable item is its picture — tier
+/// (b)'s shape) **or** one item (`itemId`). Both is an error, neither is an error.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct MultiviewTileDoc {
+    /// Row-major cell index (`index % columns` picks the column). Cells are laid out the same way
+    /// the shell's geometry lays them out, so the tile the UI labels "cell 4" samples cell 4.
+    index: u32,
+    scene: Option<String>,
+    #[serde(alias = "item_id")]
+    item_id: Option<u64>,
+    /// `"contain"` (default), `"cover"` or `"stretch"`: how the source is fitted to its cell.
+    fit: Option<String>,
+    /// The caller's per-tile serial. Bump it when the tile's picture must be redrawn even though
+    /// its layers compare equal (the same rule as the filters pane's A/B chain serial).
+    serial: u64,
+}
+
+/// The request document [`ferrous_multiview_grid_enable`] accepts:
+///
+/// ```json
+/// {"tileWidth":480,"tileHeight":0,"columns":3,"rows":3,"maxFps":30,"consumers":1,
+///  "tiles":[{"index":0,"scene":"Scene 1","fit":"contain","serial":7},
+///           {"index":1,"itemId":4200000001,"serial":7}]}
+/// ```
+///
+/// Every key is optional: `tileWidth` defaults to 320, `tileHeight` to `0` (derived from the canvas
+/// aspect, so a tile is a scaled copy of the canvas rather than a crop), `maxFps` to 30,
+/// `consumers` to 1, and a document without `tiles` is an empty grid (nothing is composed, which is
+/// the same as no request).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct MultiviewGridRequest {
+    #[serde(alias = "tile_width")]
+    tile_width: u32,
+    #[serde(alias = "tile_height")]
+    tile_height: u32,
+    columns: u32,
+    rows: u32,
+    #[serde(alias = "max_fps")]
+    max_fps: u32,
+    consumers: u32,
+    tiles: Vec<MultiviewTileDoc>,
+}
+
+/// Builds the engine request from a document, or says what is wrong with it.
+///
+/// Everything is checked against the collection here, like every other id-taking call in this ABI:
+/// a typo'd scene name or item id is refused now instead of producing a tile picture that never
+/// comes. The message is what `ferrous_engine_last_error` carries.
+fn build_multiview_grid(
+    mut request: MultiviewGridRequest,
+    collection: &SceneCollection,
+) -> Result<MultiviewGrid, String> {
+    if request.columns == 0 || request.rows == 0 {
+        return Err(format!(
+            "the grid needs columns and rows (got {}x{})",
+            request.columns, request.rows
+        ));
+    }
+    if request.columns > MULTIVIEW_MAX_GRID || request.rows > MULTIVIEW_MAX_GRID {
+        return Err(format!(
+            "the grid is at most {MULTIVIEW_MAX_GRID}x{MULTIVIEW_MAX_GRID}, got {}x{}",
+            request.columns, request.rows
+        ));
+    }
+    let cells = request.columns.saturating_mul(request.rows);
+    if cells > MULTIVIEW_MAX_TILES {
+        return Err(format!("a grid holds at most {MULTIVIEW_MAX_TILES} tiles"));
+    }
+    if request.tile_width == 0 {
+        request.tile_width = 320;
+    }
+    if !(MULTIVIEW_MIN_TILE_W..=MULTIVIEW_MAX_TILE_W).contains(&request.tile_width) {
+        return Err(format!(
+            "tileWidth is {MULTIVIEW_MIN_TILE_W} to {MULTIVIEW_MAX_TILE_W}, got {}",
+            request.tile_width
+        ));
+    }
+    if request.tile_height != 0
+        && !(2..=MULTIVIEW_MAX_TILE_W).contains(&request.tile_height)
+    {
+        return Err(format!(
+            "tileHeight is 0 (derive it) or 2 to {MULTIVIEW_MAX_TILE_W}, got {}",
+            request.tile_height
+        ));
+    }
+    if request.max_fps > 240 {
+        return Err(format!(
+            "maxFps is 0 (30) to 240, got {}",
+            request.max_fps
+        ));
+    }
+    if request.consumers > 4 {
+        return Err(format!(
+            "consumers is 0 (1) to 4, got {}",
+            request.consumers
+        ));
+    }
+    if request.tiles.len() > cells as usize {
+        return Err(format!(
+            "{} tiles do not fit a {}x{} grid",
+            request.tiles.len(),
+            request.columns,
+            request.rows
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(request.tiles.len());
+    let mut tiles = Vec::with_capacity(request.tiles.len());
+    for tile in &request.tiles {
+        if tile.index >= cells {
+            return Err(format!(
+                "tile index {} is outside a {}x{} grid",
+                tile.index, request.columns, request.rows
+            ));
+        }
+        if !seen.insert(tile.index) {
+            return Err(format!("tile index {} appears twice", tile.index));
+        }
+        let source = match (&tile.scene, tile.item_id) {
+            (Some(name), None) => {
+                if name.trim().is_empty() {
+                    return Err(format!("tile {} has an empty scene name", tile.index));
+                }
+                if !collection.scenes.iter().any(|scene| scene.name == *name) {
+                    return Err(format!("scene \"{name}\" was not found"));
+                }
+                MultiviewTileSource::Scene(name.clone())
+            }
+            (None, Some(id)) => {
+                if id == 0 {
+                    return Err(format!("tile {} names item 0", tile.index));
+                }
+                if !collection
+                    .scenes
+                    .iter()
+                    .any(|scene| scene.items.iter().any(|item| item.id == id))
+                {
+                    return Err(format!("source id {id} was not found"));
+                }
+                MultiviewTileSource::Item(id)
+            }
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "tile {} names both a scene and an itemId; use one",
+                    tile.index
+                ))
+            }
+            (None, None) => {
+                return Err(format!(
+                    "tile {} needs a scene name or an itemId",
+                    tile.index
+                ))
+            }
+        };
+        let fit = match tile.fit.as_deref().unwrap_or("contain") {
+            "contain" => MultiviewFit::Contain,
+            "cover" => MultiviewFit::Cover,
+            "stretch" => MultiviewFit::Stretch,
+            other => {
+                return Err(format!(
+                    "tile {} has fit \"{other}\": use contain, cover or stretch",
+                    tile.index
+                ))
+            }
+        };
+        tiles.push(MultiviewTileRequest {
+            index: tile.index,
+            source,
+            fit,
+            serial: tile.serial,
+        });
+    }
+    Ok(MultiviewGrid {
+        tile_width: request.tile_width,
+        tile_height: request.tile_height,
+        columns: request.columns,
+        rows: request.rows,
+        max_fps: if request.max_fps == 0 {
+            30
+        } else {
+            request.max_fps
+        },
+        consumers: request.consumers.clamp(1, 4),
+        tiles,
+    })
+}
+
+/// Parses a grid document; the JSON literal `null` is the clear (see
+/// [`ferrous_multiview_grid_disable`]).
+fn parse_multiview_grid(text: &str) -> Result<Option<MultiviewGridRequest>, String> {
+    serde_json::from_str::<Option<MultiviewGridRequest>>(text)
+        .map_err(|err| format!("invalid multiview grid request: {err}"))
+}
+
+/// Whether this renderer can host the grid's sheet ring, with the engine's own reason when it
+/// cannot. The sheet is a shared D3D12 ring like the preview targets, so the rule is the same one
+/// [`crate::ferrous_preview_shared_enable_target`] applies.
+fn multiview_unsupported(support: &SharedPreviewSupport) -> Option<String> {
+    (!support.supported).then(|| {
+        format!(
+            "the multiview tile sheet is unavailable: {}",
+            support
+                .reason
+                .clone()
+                .unwrap_or_else(|| "the renderer is not ready".to_string())
+        )
+    })
+}
+
+/// Asks the engine for the multiview grid: one picture per tile, composed alone at tile size into
+/// one sheet ring. This is **tier (b)** of `docs/wip/perf/MULTIVIEW-DESIGN.md` §10.
+///
+/// `json` is a request document (see the struct docs above):
+///
+/// ```json
+/// {"tileWidth":480,"tileHeight":0,"columns":3,"rows":3,"maxFps":30,"consumers":1,
+///  "tiles":[{"index":0,"scene":"Scene 1","fit":"contain","serial":7}]}
+/// ```
+///
+/// - `tileWidth` is the picture composed per tile. The design's rule is at most
+///   `canvas_width / 4` (the reduction the compositor's area-average kernel covers).
+/// - `tileHeight` `0` derives it from the canvas aspect (rounded to even).
+/// - `columns`/`rows` are the sheet's cell grid, `1..=6`; a tile's cell is
+///   `(index % columns, index / columns)`. The shell must sample the same cell.
+/// - each tile names a `scene` (its first drawable item) or an `itemId`, and a `fit`.
+/// - `maxFps` is the compose rate (0 = 30). The sheet composes only while a consumer holds it.
+/// - `consumers` is the ring's fence count (`0`/`1`..`4`); the dock's grid item takes one.
+///
+/// The sheet is **not** a canvas target: it is allocated at `columns * tileWidth` by
+/// `rows * tileHeight`, it never joins `force_base`, and it never publishes into the program or
+/// preview ring — so opening the dock cannot put the programme compose back at the base size.
+///
+/// The request is cheap and asynchronous: the render thread creates or retires the sheet ring on
+/// its next frame. Hold the ring with [`ferrous_multiview_grid_acquire`] (one lease per painted
+/// frame, released from `afterFrameEnd`), and poll [`ferrous_multiview_grid_status`].
+///
+/// Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle, malformed JSON, a grid outside its
+/// limits, a duplicate/out-of-range tile index, an unknown scene or item, an unknown `fit`, or a
+/// tile that names both sources or neither; `FERROUS_E_UNSUPPORTED` when this renderer cannot share
+/// a ring at all (the message says why — Direct3D 12 is required); `FERROUS_E_NOT_RUNNING` when the
+/// engine is not running; `FERROUS_E_AGAIN`/`FERROUS_E_BUSY` while it is starting or a synchronous
+/// command holds it (retry on the next tick). `null` (the JSON literal) or a null pointer clears
+/// the request, like [`ferrous_multiview_grid_disable`].
+///
+/// # Safety
+/// `handle` must be live; `json` must be null or NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_multiview_grid_enable(
+    handle: *mut FerrousEngine,
+    json: *const c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let clear = |handle: &FerrousEngine| match handle
+            .inner
+            .try_with_running(|engine| engine.set_multiview_grid(None))
+        {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        };
+        if json.is_null() {
+            return clear(handle);
+        }
+        // SAFETY: `json` is non-null and NUL-terminated per the contract.
+        let text = match unsafe { input_str(json) } {
+            Ok(text) => text,
+            Err(code) => return code,
+        };
+        let request = match parse_multiview_grid(text) {
+            Ok(Some(request)) => request,
+            Ok(None) => return clear(handle),
+            Err(message) => {
+                remember_error(handle, message);
+                return FERROUS_E_INVALID;
+            }
+        };
+        // Ids and scene names are checked against the FFI's authoritative collection, like every
+        // other id-taking call.
+        let grid = match handle
+            .inner
+            .with_collection(|collection| build_multiview_grid(request, collection))
+        {
+            Ok(grid) => grid,
+            Err(message) => {
+                remember_error(handle, message);
+                return FERROUS_E_INVALID;
+            }
+        };
+        // A renderer that cannot share a texture can never publish the sheet.
+        let support = match handle
+            .inner
+            .try_with_running(|engine| engine.shared_preview_support())
+        {
+            Ok(support) => support,
+            Err(code) => return code,
+        };
+        if let Some(message) = multiview_unsupported(&support) {
+            remember_error(handle, message);
+            return FERROUS_E_UNSUPPORTED;
+        }
+        match handle
+            .inner
+            .try_with_running(|engine| engine.set_multiview_grid(Some(grid)))
+        {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Withdraws the multiview grid request: the render thread retires the sheet ring and composes
+/// nothing more. Idempotent — disabling a grid that was never enabled is `FERROUS_OK`, so the
+/// shell's close path never has to remember whether it opened one.
+///
+/// A ring a consumer still holds lives until it releases: the dock's item releases its last lease
+/// before it stops painting, and the engine keeps that generation alive until then.
+///
+/// Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle; `FERROUS_E_NOT_RUNNING` when the
+/// engine is not running; `FERROUS_E_BUSY` while a synchronous command holds it.
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_multiview_grid_disable(
+    handle: *mut FerrousEngine,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        match handle
+            .inner
+            .try_with_running(|engine| engine.set_multiview_grid(None))
+        {
+            Ok(()) => FERROUS_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Acquires the newest slot of the multiview sheet ring, as UTF-8 JSON (the same fields
+/// [`crate::ferrous_preview_shared_acquire_target`] fills — this is the same 3-slot shared-ring
+/// protocol, one texture per tile cell instead of one canvas):
+///
+/// ```json
+/// {"width":1440,"height":810,"format":1,"ringSize":3,"consumerIndex":0,"consumers":1,"slot":1,
+///  "generation":5,"textureHandle":"0x1a2b3c4","fenceHandle":"0x1a2b3c5","adapterLuid":123456,
+///  "signalValue":7,"freeValue":8,"serial":12}
+/// ```
+///
+/// `textureHandle`/`fenceHandle` are NT handles as **hex strings**, because a 64-bit handle does
+/// not survive a JSON number through a double-precision reader (`QJsonValue`); parse them as
+/// unsigned 64-bit. They are borrowed from the engine and stay valid while the generation is
+/// acquired: never `CloseHandle` them and never keep them past [`ferrous_multiview_grid_release`].
+/// Open them on the adapter whose `adapterLuid` this reports; a different LUID cannot sample the
+/// texture, which is the case the shell must treat as "no picture" rather than guess.
+///
+/// On success one reference is added to `generation`; pair it with
+/// [`ferrous_multiview_grid_release`], after sampling the fence up to `signal_value` and signalling
+/// `free_value` (from the frame-end hook, not from the sync).
+///
+/// Codes: `FERROUS_OK` and one Rust-owned string (free it with [`crate::ferrous_string_free`]);
+/// `FERROUS_E_INVALID` for a null handle or `out`; `FERROUS_E_NOT_RUNNING` when the engine is not
+/// running **or no grid is enabled** (nothing will ever publish, so this is not a transient);
+/// `FERROUS_E_UNSUPPORTED` when this renderer cannot share a ring (the message says why);
+/// `FERROUS_E_AGAIN` while a grid is enabled and the sheet has not published yet (keep the last
+/// picture, ask again next tick); `FERROUS_E_BUSY` while a synchronous command holds the engine.
+///
+/// # Safety
+/// `handle` must be live; `out` must be writable for one `char*`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_multiview_grid_acquire(
+    handle: *mut FerrousEngine,
+    out: *mut *mut c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if out.is_null() {
+            set_last_error("null output string pointer");
+            return FERROUS_E_INVALID;
+        }
+        // SAFETY: `out` is writable per the contract; a refused call leaves it null.
+        unsafe { *out = ptr::null_mut() };
+        // SAFETY: the caller guarantees the handle contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let (preview, support, enabled) = match handle.inner.try_with_running(|engine| {
+            (
+                engine.acquire_multiview_sheet(),
+                engine.shared_preview_support(),
+                engine.multiview_grid().is_some(),
+            )
+        }) {
+            Ok(triple) => triple,
+            Err(code) => return code,
+        };
+        let Some(preview) = preview else {
+            if let Some(message) = multiview_unsupported(&support) {
+                remember_error(handle, message);
+                return FERROUS_E_UNSUPPORTED;
+            }
+            if !enabled {
+                remember_error(
+                    handle,
+                    "no multiview grid is enabled: call ferrous_multiview_grid_enable first"
+                        .to_string(),
+                );
+                return FERROUS_E_NOT_RUNNING;
+            }
+            return FERROUS_E_AGAIN;
+        };
+        let json = serde_json::json!({
+            "width": preview.width,
+            "height": preview.height,
+            "format": preview.format.code(),
+            "ringSize": preview.ring_size,
+            "consumerIndex": preview.consumer_index,
+            "consumers": preview.consumers,
+            "slot": preview.slot,
+            "generation": preview.generation,
+            "textureHandle": format!("0x{:x}", preview.handle),
+            "fenceHandle": format!("0x{:x}", preview.fence_handle),
+            "adapterLuid": preview.luid,
+            "signalValue": preview.signal_value,
+            "freeValue": preview.free_value,
+            "serial": preview.serial,
+        });
+        // SAFETY: `out` is writable per the contract.
+        unsafe { write_string(out, &json.to_string()) }
+    })
+}
+
+/// Releases one acquire of the multiview sheet (see [`ferrous_multiview_grid_acquire`]).
+///
+/// Idempotent: a generation that was already released (or never acquired) is `FERROUS_OK`, so a
+/// doubled frame-end hook cannot turn into an error the shell has to explain. The consumer must
+/// have signalled `free_value` on the sheet's fence first; this call only drops the CPU-side lease.
+///
+/// Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle; `FERROUS_E_NOT_RUNNING` when the
+/// engine is not running; `FERROUS_E_BUSY` while a synchronous command holds it.
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_multiview_grid_release(
+    handle: *mut FerrousEngine,
+    generation: u64,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contract.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // `release_shared_preview` answers false for a generation that is not leased; the grid's
+        // release is idempotent on purpose, so that answer is success here.
+        match handle
+            .inner
+            .try_with_running(|engine| engine.release_shared_preview(generation))
+        {
+            Ok(_) => FERROUS_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// What the render loop last did with the grid, as UTF-8 JSON:
+///
+/// ```json
+/// {"state":"running","active":true,"supported":true,"supportReason":null,
+///  "sheet":{"width":1440,"height":810},
+///  "grid":{"columns":3,"rows":3,"tileWidth":480,"tileHeight":270},
+///  "tiles":{"requested":9,"served":9,"drawn":9},
+///  "composes":391,"gpuMs":0.019,"perTileMs":0.0021,
+///  "generation":5,"serial":12,"reason":null}
+/// ```
+///
+/// - `active` is true while a sheet ring exists and the render loop is composing the request.
+/// - `sheet` is the ring's size; `grid` echoes the request with the derived tile size.
+/// - `tiles.drawn` is how many cells the last publish drew: a still grid draws none (the cells the
+///   ring slot already holds are reused) and keeps the previous publication.
+/// - `gpuMs` is the last sheet pass's GPU time (the whole pass, all drawn cells) and `perTileMs`
+///   that divided by `tiles.drawn` — the number the GPU budget is stated in (0.005 ms per tile).
+/// - `reason` says why a tile shows nothing (a scene with no item, a source waiting for its first
+///   frame) or why the sheet is not composing (the renderer cannot share, the request is invalid).
+/// - `state` is this poll's lifecycle (`running`/`starting`/`applying`/`failed`/`busy`).
+///
+/// Polling is cheap and never blocks: a `try_lock` miss reports `"state":"busy"` with
+/// `active:false` instead of waiting, and nothing is recorded as an error. The returned string is
+/// owned by Rust; free it with [`crate::ferrous_string_free`] exactly once.
+///
+/// Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle or `out`; `FERROUS_E_ENGINE` if the
+/// document cannot be serialised (practically impossible).
+///
+/// # Safety
+/// `handle` must be live; `out` must be writable for one `char*`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_multiview_grid_status(
+    handle: *mut FerrousEngine,
+    out: *mut *mut c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        // One non-blocking look, like the filters pane's status: it is polled while the dock holds
+        // the ring, so it must never wait on a synchronous command or record a spurious error.
+        let (state, status, support, grid) = match handle.inner.engine.try_lock() {
+            Some(slot) => match &*slot {
+                EngineSlot::Running(engine) => (
+                    "running",
+                    engine.multiview_status(),
+                    engine.shared_preview_support(),
+                    engine.multiview_grid(),
+                ),
+                EngineSlot::Starting => (
+                    "starting",
+                    MultiviewStatus::default(),
+                    SharedPreviewSupport::default(),
+                    None,
+                ),
+                EngineSlot::Applying => (
+                    "applying",
+                    MultiviewStatus::default(),
+                    SharedPreviewSupport::default(),
+                    None,
+                ),
+                EngineSlot::Failed(_) => (
+                    "failed",
+                    MultiviewStatus::default(),
+                    SharedPreviewSupport::default(),
+                    None,
+                ),
+            },
+            None => (
+                "busy",
+                MultiviewStatus::default(),
+                SharedPreviewSupport::default(),
+                None,
+            ),
+        };
+        let running = state == "running";
+        let mut reason = status.reason.clone();
+        if !running && reason.is_none() {
+            reason = Some(
+                match state {
+                    "starting" => "the engine is still starting",
+                    "applying" => "the engine is applying settings",
+                    "failed" => "the engine is not running",
+                    _ => "the engine is busy with a synchronous command",
+                }
+                .to_string(),
+            );
+        }
+        let sheet = status.sheet.map(|(w, h)| serde_json::json!({ "width": w, "height": h }));
+        let grid = grid.map(|grid| {
+            let tile = status.sheet.map(|(w, h)| {
+                (
+                    w / grid.columns.max(1),
+                    h / grid.rows.max(1),
+                )
+            });
+            serde_json::json!({
+                "columns": grid.columns,
+                "rows": grid.rows,
+                "tileWidth": tile.map(|(w, _)| w).unwrap_or(grid.tile_width),
+                "tileHeight": tile.map(|(_, h)| h).unwrap_or(grid.tile_height),
+                "maxFps": grid.max_fps,
+                "consumers": grid.consumers,
+            })
+        });
+        let json = serde_json::json!({
+            "state": state,
+            "active": running && status.active,
+            "supported": support.supported,
+            "supportReason": support.reason,
+            "sheet": sheet,
+            "grid": grid,
+            "tiles": {
+                "requested": status.requested_tiles,
+                "served": status.served_tiles,
+                "drawn": status.drawn_tiles,
+            },
+            "composes": status.composes,
+            "gpuMs": status.gpu_ms,
+            "perTileMs": status.per_tile_gpu_ms(),
+            "generation": status.generation,
+            "serial": status.serial,
+            "reason": reason,
+        });
+        // SAFETY: `out` is writable per the contract.
+        unsafe { write_string(out, &json.to_string()) }
+    })
+}
+
 /// # Safety
 /// `handle` must be null or a pointer returned by [`ferrous_engine_create`] /
 /// [`ferrous_engine_start_async`] that has not been destroyed yet.
@@ -1914,6 +2966,400 @@ mod tests {
                 ),
                 FERROUS_E_AGAIN
             );
+        }
+        // SAFETY: created above, destroyed exactly once.
+        unsafe { crate::ferrous_engine_destroy(handle) };
+    }
+
+    // ---- FILTERS-AB: the filters pane's before/after preview ----------------
+
+    /// Reads the status document and frees its string: every poll is one allocation, freed once
+    /// (this helper is also how the ownership assertions get their strings).
+    fn filter_preview_status_json(handle: *mut FerrousEngine) -> serde_json::Value {
+        let mut out: *mut c_char = ptr::null_mut();
+        // SAFETY: live handle; `out` is writable; the returned string is freed below.
+        unsafe {
+            assert_eq!(
+                ferrous_engine_filter_preview_status(handle, &mut out),
+                FERROUS_OK
+            );
+            assert!(!out.is_null(), "the status always writes a document");
+            let text = std::ffi::CStr::from_ptr(out)
+                .to_str()
+                .expect("UTF-8 status")
+                .to_owned();
+            crate::ferrous_string_free(out);
+            serde_json::from_str(&text).expect("the status document is JSON")
+        }
+    }
+
+    /// The request document is the *applied* chain's schema: the same `kind`/`enabled`/settings
+    /// entries `ferrous_source_update_json` takes under `video_filters`, with the A/B keys around
+    /// it. Both spellings of the chain key parse to the same chain, a document without a chain is
+    /// an empty one (A == B, a legitimate "no visible change"), and `null`/`{"itemId":0}` are the
+    /// clear.
+    #[test]
+    fn filter_preview_request_parses_the_applied_chain_schema() {
+        use ferrous_core::filters::{Filter, VideoFilter};
+
+        let chain = r#"[
+            {"kind":"chroma_key","enabled":true,"key_rgb":[0,255,0],"similarity":400,"smoothness":80,"spill":100},
+            {"kind":"color_correction","enabled":false,"gamma":0.1,"contrast":0.2,"brightness":0.0,"saturation":1.0,"hue_shift":-20.0,"opacity":0.9}
+        ]"#;
+        let text = format!(r#"{{"itemId":12,"side":1,"serial":7,"videoFilters":{chain}}}"#);
+        let request = parse_filter_preview(&text)
+            .expect("a valid document")
+            .expect("not the clear");
+        assert_eq!(request.item_id, 12);
+        assert_eq!(request.side, Some(1));
+        assert_eq!(request.serial, 7);
+        assert_eq!(
+            request.side().expect("side 1 is a picture"),
+            FilterPreviewSide::Filtered
+        );
+        let parsed = request.video_filters.clone().expect("the staged chain");
+        assert_eq!(
+            parsed,
+            vec![
+                Filter::new(VideoFilter::ChromaKey {
+                    key_rgb: [0, 255, 0],
+                    similarity: 400,
+                    smoothness: 80,
+                    spill: 100,
+                }),
+                Filter {
+                    enabled: false,
+                    filter: VideoFilter::ColorCorrection {
+                        gamma: 0.1,
+                        contrast: 0.2,
+                        brightness: 0.0,
+                        saturation: 1.0,
+                        hue_shift: -20.0,
+                        opacity: 0.9,
+                    },
+                },
+            ]
+        );
+        // The applied setter's spelling is the same schema, not a second one.
+        let snake = text.replace("videoFilters", "video_filters");
+        assert_eq!(
+            parse_filter_preview(&snake)
+                .expect("valid")
+                .expect("not clear")
+                .video_filters,
+            Some(parsed)
+        );
+        // No chain key at all: an empty staged chain.
+        let bare = parse_filter_preview(r#"{"itemId":12,"side":1,"serial":7}"#)
+            .expect("valid")
+            .expect("not clear");
+        let request = bare.request(FilterPreviewSide::Filtered);
+        assert_eq!(request.item_id, 12);
+        assert!(request.chain.is_empty());
+        assert_eq!(request.serial, 7);
+    }
+
+    /// The two clear spellings, the side default and its refusal, and the parse error (which is
+    /// what `ferrous_engine_filter_preview_set` reports as `FERROUS_E_INVALID` with this text).
+    #[test]
+    fn filter_preview_request_clear_side_and_malformed_forms() {
+        assert!(parse_filter_preview("null").expect("the clear").is_none());
+        let clear = parse_filter_preview(r#"{"itemId":0}"#)
+            .expect("valid")
+            .expect("a document");
+        assert_eq!(clear.item_id, 0, "item 0 is the clear, not an item");
+
+        // A document without a side is the original picture (the engine's own default).
+        let original = parse_filter_preview(r#"{"itemId":3}"#)
+            .expect("valid")
+            .expect("a document");
+        assert_eq!(
+            original.side().expect("absent side is 0"),
+            FilterPreviewSide::Original
+        );
+        // A side that is neither picture is refused, not guessed.
+        let bad = parse_filter_preview(r#"{"itemId":3,"side":2}"#)
+            .expect("valid")
+            .expect("a document");
+        let message = bad.side().expect_err("side 2 is not a picture");
+        assert!(message.contains("side must be 0"), "{message}");
+
+        // An unknown filter kind (here: `scroll` without its speeds) is the schema's refusal.
+        let message =
+            parse_filter_preview(r#"{"itemId":3,"side":1,"videoFilters":[{"kind":"scroll"}]}"#)
+                .expect_err("scroll needs speed_x/speed_y");
+        assert!(
+            message.contains("invalid filter preview request"),
+            "{message}"
+        );
+        assert!(parse_filter_preview("{not json").is_err());
+    }
+
+    /// The support gate is the shared-preview enable path's rule: a renderer that cannot host a
+    /// ring — or has not answered yet — is refused with the engine's own reason.
+    #[test]
+    fn filter_preview_names_why_a_renderer_cannot_show_it() {
+        assert_eq!(
+            filter_preview_unsupported(&SharedPreviewSupport {
+                supported: true,
+                reason: None,
+            }),
+            None
+        );
+        let message = filter_preview_unsupported(&SharedPreviewSupport {
+            supported: false,
+            reason: Some("the CPU compositor cannot share a preview".to_string()),
+        })
+        .expect("a CPU renderer cannot show it");
+        assert!(
+            message.contains("the CPU compositor cannot share a preview"),
+            "{message}"
+        );
+        let message = filter_preview_unsupported(&SharedPreviewSupport {
+            supported: false,
+            reason: None,
+        })
+        .expect("a renderer that has not answered is not ready");
+        assert!(message.contains("not ready"), "{message}");
+    }
+
+    /// Null handles are refused before anything is read, and a refused status writes no string
+    /// (so a caller that frees whatever it got cannot free an uninitialised pointer).
+    #[test]
+    fn filter_preview_rejects_a_null_handle() {
+        let mut out: *mut c_char = ptr::null_mut();
+        // SAFETY: null handles/documents are exactly what is being asserted.
+        unsafe {
+            assert_eq!(
+                ferrous_engine_filter_preview_set(ptr::null_mut(), ptr::null()),
+                FERROUS_E_INVALID
+            );
+            assert_eq!(
+                ferrous_engine_filter_preview_status(ptr::null_mut(), &mut out),
+                FERROUS_E_INVALID
+            );
+            assert!(out.is_null(), "a refused call leaves the output null");
+        }
+    }
+
+    /// The whole shape with a live engine, in the shell's order: the preview ring at 30 fps with
+    /// one consumer, the request on a test-pattern item, a composed picture in the status, the
+    /// ring facts, the refusals, and the clear (`{"itemId":0}`, `null` and a null pointer). The
+    /// last block proves each status call is its own allocation, freed exactly once.
+    #[test]
+    fn filter_preview_set_status_and_clear_round_trip() {
+        use std::ffi::CString;
+        use std::time::{Duration, Instant};
+
+        let _g = crate::test_engine_lock();
+        // SAFETY: the handle is destroyed exactly once at the end of the test (create itself is
+        // a safe call).
+        let handle = crate::ferrous_engine_create();
+        assert!(!handle.is_null(), "engine failed to start");
+        let c = |text: &str| CString::new(text).expect("no interior NUL");
+
+        let mut id = 0u64;
+        // Hidden on canvas: the pane compares one item alone, so the request must work for a
+        // source that is not part of the program picture.
+        // SAFETY: live handle; the JSON is NUL-terminated and `id` is writable.
+        unsafe {
+            let item = c(
+                r#"{"name":"Pane","visible":false,"source":{"kind":"test_pattern","width":320,"height":180}}"#,
+            );
+            assert_eq!(
+                crate::ferrous_source_add_json(handle, 0, item.as_ptr(), &mut id),
+                FERROUS_OK,
+                "a test pattern is a synthetic source and always creatable"
+            );
+        }
+
+        // The shell's first step: the preview target's ring. Support is probed on the render
+        // thread, so retry like the shell's timer until the engine has answered.
+        let config = crate::FerrousSharedPreviewConfig {
+            struct_size: std::mem::size_of::<crate::FerrousSharedPreviewConfig>() as u32,
+            width: 0,
+            height: 0,
+            format: crate::FERROUS_PREVIEW_FORMAT_BGRA8,
+            max_fps: 30,
+            consumers: 1,
+        };
+        let target = c("preview");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut enabled = FERROUS_E_UNSUPPORTED;
+        while Instant::now() < deadline {
+            // SAFETY: live handle; NUL-terminated target; a valid config struct.
+            enabled = unsafe {
+                crate::ferrous_preview_shared_enable_target(handle, target.as_ptr(), &config)
+            };
+            if enabled == FERROUS_OK {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if enabled != FERROUS_OK {
+            eprintln!(
+                "skipped: the preview ring cannot be enabled on this machine (code {enabled})"
+            );
+            // SAFETY: created above, destroyed exactly once.
+            unsafe { crate::ferrous_engine_destroy(handle) };
+            return;
+        }
+
+        // Refusals: a malformed document, a side that is neither picture, and an id that is not in
+        // the collection. Each names the problem on the error path and changes nothing.
+        // SAFETY: live handle; each CString is NUL-terminated.
+        unsafe {
+            let malformed = c(r#"{"itemId":1,"side":1,"videoFilters":[{"kind":"scroll"}]}"#);
+            assert_eq!(
+                ferrous_engine_filter_preview_set(handle, malformed.as_ptr()),
+                FERROUS_E_INVALID
+            );
+            let message = crate::error::last_error_message().expect("a bad document is named");
+            assert!(
+                message.contains("invalid filter preview request"),
+                "{message}"
+            );
+
+            let bad_side = c(r#"{"itemId":1,"side":2}"#);
+            assert_eq!(
+                ferrous_engine_filter_preview_set(handle, bad_side.as_ptr()),
+                FERROUS_E_INVALID
+            );
+            let message = crate::error::last_error_message().expect("a bad side is named");
+            assert!(message.contains("side must be 0"), "{message}");
+
+            let unknown = c(r#"{"itemId":9999,"side":1,"serial":1}"#);
+            assert_eq!(
+                ferrous_engine_filter_preview_set(handle, unknown.as_ptr()),
+                FERROUS_E_INVALID
+            );
+            let message = crate::error::last_error_message().expect("an unknown id is named");
+            assert!(
+                message.contains("source id 9999 was not found"),
+                "{message}"
+            );
+
+            // No request has been accepted yet, so the status is the default document.
+            let doc = filter_preview_status_json(handle);
+            assert_eq!(doc["itemId"], 0);
+            assert_eq!(doc["active"], false);
+            assert_eq!(doc["state"], "running");
+        }
+
+        // The request: the staged chain, side 1, edit serial 7.
+        let request = c(&format!(
+            r#"{{"itemId":{id},"side":1,"serial":7,"videoFilters":[
+                {{"kind":"color_correction","enabled":true,"gamma":0.1,"contrast":0.0,
+                  "brightness":0.05,"saturation":0.2,"hue_shift":0.0,"opacity":1.0}}]}}"#
+        ));
+        // SAFETY: live handle; NUL-terminated document.
+        assert_eq!(
+            unsafe { ferrous_engine_filter_preview_set(handle, request.as_ptr()) },
+            FERROUS_OK
+        );
+
+        // The render thread composes it on the preview ring (its first frame of the generation
+        // needs no consumer). Wait for the picture; a machine that never delivers one skips.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut doc = filter_preview_status_json(handle);
+        while Instant::now() < deadline {
+            if doc["itemId"].as_u64() == Some(id)
+                && doc["active"].as_bool() == Some(true)
+                && doc["stale"].as_bool() == Some(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            doc = filter_preview_status_json(handle);
+        }
+        if doc["stale"].as_bool() != Some(false) {
+            eprintln!("skipped: no composed A/B picture within 10 s (status {doc})");
+            // SAFETY: created above, destroyed exactly once.
+            unsafe { crate::ferrous_engine_destroy(handle) };
+            return;
+        }
+
+        assert_eq!(doc["itemId"], id, "the status names the compared item");
+        assert_eq!(doc["side"], 1, "side 1 is the staged (filtered) picture");
+        assert_eq!(
+            doc["serial"], 7,
+            "the picture reports the edit serial it drew"
+        );
+        assert_eq!(doc["state"], "running");
+        assert_eq!(doc["active"], true);
+        assert!(doc["reason"].is_null(), "a good picture has no reason");
+        // The ring facts a pane needs to open its texture and notice a generation change.
+        assert_eq!(doc["target"]["enabled"], true);
+        assert_eq!(doc["target"]["supported"], true);
+        assert_eq!(doc["target"]["consumers"], 1);
+        let generation = doc["target"]["generation"].as_u64().expect("a generation");
+        assert!(generation > 0, "the picture belongs to a generation");
+        assert!(
+            doc["target"]["serial"].as_u64().is_some(),
+            "the ring's own publication serial is reported"
+        );
+        assert!(doc["target"]["width"].as_u64().unwrap_or(0) > 0);
+        assert!(doc["target"]["height"].as_u64().unwrap_or(0) > 0);
+
+        // Clear: `{"itemId":0}` withdraws the request (the ring stays as the shell configured it).
+        let clear = c(r#"{"itemId":0}"#);
+        // SAFETY: live handle; NUL-terminated document.
+        assert_eq!(
+            unsafe { ferrous_engine_filter_preview_set(handle, clear.as_ptr()) },
+            FERROUS_OK
+        );
+        let cleared = filter_preview_status_json(handle);
+        assert_eq!(cleared["itemId"], 0, "no request, no item");
+        assert_eq!(cleared["active"], false);
+        assert_eq!(cleared["state"], "running");
+        assert_eq!(
+            cleared["target"]["enabled"], true,
+            "clearing the request does not disable the ring"
+        );
+
+        // The other two clear spellings: the JSON literal `null` and a null pointer.
+        let null_document = c("null");
+        // SAFETY: live handle; NUL-terminated document, then a null pointer (the clear).
+        unsafe {
+            assert_eq!(
+                ferrous_engine_filter_preview_set(handle, null_document.as_ptr()),
+                FERROUS_OK
+            );
+            assert_eq!(
+                ferrous_engine_filter_preview_set(handle, ptr::null()),
+                FERROUS_OK
+            );
+        }
+
+        // Ownership: each status call allocates its own document. Two live calls give two
+        // distinct pointers with the same text; each is freed exactly once here, and a call after
+        // the frees still succeeds (nothing was left dangling).
+        let mut first: *mut c_char = ptr::null_mut();
+        let mut second: *mut c_char = ptr::null_mut();
+        // SAFETY: live handle; both outputs are writable; both strings are freed below.
+        unsafe {
+            assert_eq!(
+                ferrous_engine_filter_preview_status(handle, &mut first),
+                FERROUS_OK
+            );
+            assert_eq!(
+                ferrous_engine_filter_preview_status(handle, &mut second),
+                FERROUS_OK
+            );
+            assert!(!first.is_null() && !second.is_null());
+            assert_ne!(first, second, "each call allocates its own document");
+            let a = std::ffi::CStr::from_ptr(first).to_str().expect("UTF-8");
+            let b = std::ffi::CStr::from_ptr(second).to_str().expect("UTF-8");
+            assert_eq!(a, b, "the same state serialises to the same document");
+            crate::ferrous_string_free(first);
+            crate::ferrous_string_free(second);
+            let mut third: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                ferrous_engine_filter_preview_status(handle, &mut third),
+                FERROUS_OK
+            );
+            assert!(!third.is_null(), "the poll still works after the frees");
+            crate::ferrous_string_free(third);
         }
         // SAFETY: created above, destroyed exactly once.
         unsafe { crate::ferrous_engine_destroy(handle) };

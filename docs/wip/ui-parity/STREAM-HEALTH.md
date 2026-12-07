@@ -1,8 +1,13 @@
 # Status-bar stream health glance (lane: stream health)
 
 Written 2026-12-07 on `ui/modern-shell`. Nothing here was built or run from the authoring session
-(no `cargo`, `cmake` or `ferrous_qt.exe`); the QML parses under `qmlformat` and that is the only
-mechanical check this lane ran. The main session integrates and runs the gates.
+(no `cargo`, `cmake` or `ferrous_qt.exe`); the QML parses under `qmlformat`/`qmllint` and that is
+the only mechanical check this lane ran. The main session integrates and runs the gates.
+
+**Update 2026-12-07 (follow-up closed):** the loudness timer now also runs for this row while the
+Mixer dock is closed — one poll, two consumers, same 4 Hz cadence — and the row reads a freshness
+gate (`loudnessLive`) so a stopped poll or engine reads "no reading yet" instead of a stale verdict.
+See §7 and the evidence steps in §5.
 
 Files: new `ui-qt/StreamHealth.qml`; wiring in `ui-qt/StatusBar.qml` and `ui-qt/Main.qml`; QML
 module entry in `ui-qt/CMakeLists.txt`; verify cases 448-451 in `ui-qt/VerifyHarness.qml`.
@@ -15,7 +20,7 @@ opening a dock:
 
 | Item | Body copy | Means | Source |
 |---|---|---|---|
-| Loudness | dot + verdict (`12 too quiet`, `On target`, `no reading yet`) | the mixer's judgement of the programme loudness against the user's target, in words | `mixerBridge.loudnessState` / `loudnessVerdictText` / `loudnessHint` / `loudnessTarget` / `peaksClipping` (the loudness lane's 4 Hz reading) |
+| Loudness | dot + verdict (`12 too quiet`, `On target`, `no reading yet`) | the mixer's judgement of the programme loudness against the user's target, in words | `mixerBridge.loudnessLive` / `loudnessState` / `loudnessVerdictText` / `loudnessHint` / `loudnessTarget` / `peaksClipping` (the loudness lane's 4 Hz reading, kept running by the row's demand while the Mixer dock is closed) |
 | Dropped | `<n> dropped` (`0 dropped`) | frames the **active output's** encoder could not keep up with since that output started; 0 while nothing runs | `controlsBridge.stream` / `.record` / `.replay` / `.vcam` `framesSkipped` (the 4 Hz outputs snapshot) |
 | Network | `4000 kbps`, `starting…`, `stopping…`, `reconnecting`, `failed`, `idle` | the live stream bitrate, or why there is no number | `controlsBridge.stream` `state` / `pending` / `reconnecting` / `bitrateKbps` |
 | Encoder | `NVENC`, `x264`, `QSV`, … or `no output` | which encoder the running output uses | the saved `stream.encoder.encoder` (or `record.encoder.encoder` when `record.same_as_stream` is false), read through `engineBridge.settingsJson()` when the engine first reports ready and again after every applied settings document |
@@ -23,7 +28,9 @@ opening a dock:
 The row never calculates a loudness verdict and never adds sampling: every value comes from a bridge
 that already polls (MixerBridge's 4 Hz loudness timer, ControlsBridge's 4 Hz outputs timer) or from a
 settings read at engine-ready and after each applied settings document. No new timer, no FFI call per
-frame, no GPU work.
+frame, no GPU work. For the loudness reading the row is the second consumer of the existing poll: it
+asks `MixerBridge` to keep that one timer running while it is visible (`setHealthRowVisible`), so the
+Mixer dock can stay closed without freezing the verdict. See §7.
 
 ### Why "dropped" is the output counter, not the app-bar chip
 
@@ -45,7 +52,8 @@ Root: `Item` (`id: health`), 232 × 20 px preferred, no background of its own.
 | `activate()` | function | the row's one action; does not touch docks itself |
 | `compact` | bool | `width < Theme.scaled(208)`; true when the bar squeezes the row |
 | `narrowAt` | int | the collapse threshold (`Theme.scaled(208)`) |
-| `loudnessVerdict` | string | the mixer verdict verbatim, or `"—"` when the bridge has no loudness export |
+| `loudnessLive` | bool | the bridge's freshness gate: its one 4 Hz loudness poll is running and the engine's reading is ≤ 5 s old (§7); false also when there is no loudness export |
+| `loudnessVerdict` | string | the mixer verdict verbatim (already `"Loudness: no reading yet"` when `loudnessLive` is false), or `"—"` when the bridge has no loudness export |
 | `loudnessValueText` | string | the verdict with the bridge's own `Loudness:` prefix removed |
 | `loudnessText` | string | `loudnessValueText`, shortened to 18 characters for the row |
 | `loudnessTone` | string | `onTarget`, `quiet`, `loud`, `clip` or `unknown` (the mixer's vocabulary plus peaks clipping) |
@@ -115,6 +123,47 @@ bar keeps it in diagnostics mode, unlike the product line's error/last-action it
 replaces). Read the chain total from the suite's own `[verify] a11y focus chain:` line instead of
 hardcoding one.
 
+### Demand + freshness evidence (follow-up closure; `VerifyHarness.qml` is not in this lane)
+
+`mixerBridge.healthRowReport()` is the small unit-style check. It returns
+
+```json
+{"dockVisible":…,"healthRowVisible":…,"healthRowDemand":…,"loudnessFfi":…,
+ "loudnessPollActive":…,"loudnessHz":4,"freshMs":5000,"ageMs":…,"stale":…,
+ "live":…,"gateSelfCheck":"PASS"}
+```
+
+`gateSelfCheck` evaluates all 16 combinations of (engine ready, loudness FFI, dock visible, row
+visible) against the policy: loudness wanted = `ready && ffi && (dock || row)`; meters/state wanted =
+`ready && dock`. The main session can add these calls to case 448 (or run them from a QML console):
+
+1. Mixer dock closed, health row visible, engine ready and playing: `healthRowReport()` has
+   `healthRowDemand == true`, `loudnessPollActive == true`, `gateSelfCheck == "PASS"`;
+   `JSON.parse(mixerBridge.loudnessReport()).live` is true and `ageMs` stays below `freshMs`
+   (5000). Then call `mixerBridge.setHealthRowVisible(false)` last and assert
+   `healthRowDemand == false` and `loudnessPollActive == false` **with the Mixer still closed**;
+   call it with `true` again to restore.
+2. Manual: close the Mixer dock and play loud then quiet material — the status-bar verdict and tone
+   follow a poll or two later (250-500 ms). Shrink the window below 900 px: the log gains
+   `[mixer] health row hidden | demand off | loudness poll off` and the poll stops. Widen it:
+   `health row visible | demand on | loudness poll on`, and the bridge reads once immediately so a
+   verdict cached from the last dock session is not painted. Stop the engine: within the engine's
+   1 Hz status tick the poll stops and the row reads "Loudness: no reading yet" (the bridge marks
+   the reading stale on the stop transition), not the last verdict.
+3. Case 448 is unchanged: `health.loudnessVerdict` still equals `mixerBridge.loudnessVerdictText`;
+   when the reading is not live both are the bridge's no-reading text.
+4. `VerifyHarness.qml`'s `verifyLoudnessState()` / `verifyPeaksClip()` (cases 452-455) derive
+   freshness from `report.master.stale`. The bridge sets that same flag (and clears the age) when
+   the shared poll stops, so the harness's expectation still matches even in a run where the row is
+   hidden and the Mixer is closed; the existing cases need no change. `report.live`
+   (`poll active && !stale`) is there if a later case wants the explicit gate.
+
+`stdout` markers to look for: `[mixer] health row visible | demand on | loudness poll on` and
+`[mixer] health row hidden | demand off | loudness poll off`. The verify path's isolated INI is not
+affected: `main.cpp` already points `mixer.setStoragePath()` at
+`<verifyDir>/mixer-settings.ini` in restore/verify/bench mode, and the demand wire reads and writes
+no settings.
+
 ## 6. Wiring
 
 ```qml
@@ -129,6 +178,24 @@ StreamHealth {
     Layout.minimumWidth: Theme.scaled(150)
     onActivated: root.statsRequested()
 }
+
+// The row's loudness demand (see §7). StatusBar is the ONLY writer of this flag.
+function updateHealthDemand() {
+    mixerBridge.setHealthRowVisible(streamHealth.visible
+                                    && Window.visibility !== Window.Minimized)
+}
+
+Component.onCompleted: {
+    ...
+    root.updateHealthDemand()
+}
+
+Connections {
+    target: streamHealth
+    function onVisibleChanged() { root.updateHealthDemand() }
+}
+
+Window.onVisibilityChanged: root.updateHealthDemand()
 ```
 
 It sits after the `Item { Layout.fillWidth: true }` spacer and before the fading last-action text; the
@@ -158,10 +225,46 @@ context properties, so the component takes no injected bridge arguments.
   the value, `loudnessHint` for the description, `loudnessState`/`peaksClipping` for the tone, and
   never re-derives any of them. Every read is still guarded (`try` + `typeof`), so a build whose
   `ferrous_ffi.dll` predates the lane shows `—` with no colour rather than a broken binding.
-- **Loudness freshness follows the Mixer dock.** `MixerBridge` starts its loudness timer only while
-  the Mixer dock is visible (`setDockVisible`), so with the dock closed the row shows the last
-  verdict. Making the 4 Hz poll run for the status row would be a `MixerBridge` change (the loudness
-  lane's file), and is deliberately not done here: this lane adds no timer of its own.
+- **Loudness freshness follows the Mixer dock — CLOSED 2026-12-07.** The original limitation was
+  real: `MixerBridge` started its 4 Hz loudness timer only while the Mixer dock was visible
+  (`setDockVisible`), so with the dock closed the row kept the last verdict indefinitely. The fix
+  lives in the bridge (not a new timer in this file):
+
+  - **One poll, two consumers.** `setHealthRowVisible(bool)` is a demand input;
+    `healthRowDemand` is its effective value (row visible + engine ready + loudness FFI). The
+    existing single `m_loudnessTimer` starts when `dockVisible || healthRowVisible`, with the
+    **unchanged 4 Hz / 250 ms** cadence. The 30 Hz meter snapshot and the 2 Hz state poll remain
+    dock-only; the row never starts them. With **both** surfaces hidden the poll stops exactly as
+    before. There is no second timer, no second read and no second FFI rate.
+  - **Single writer.** `ui-qt/StatusBar.qml` is the only caller: it writes
+    `streamHealth.visible && Window.visibility !== Window.Minimized` on load, on the row's
+    `visibleChanged` and on the window's `visibilityChanged`. Hiding the row (narrower than 900 px
+    or minimised) withdraws the demand. `Main.qml` is untouched — `setDockVisible` stays the
+    dock's own writer, so neither file is a co-writer of the health-row flag.
+  - **Freshness: N = 5 s, the bridge's existing `kLoudnessStaleMs`.** `loudnessLive` is true only
+    while that poll is active **and** the engine's `updated_ms` is at most 5 s behind
+    `ferrous_audio_loudness_clock_ms()`. The row reads `loudnessLive` for its tone; the wording
+    stays the bridge's (`loudnessVerdictText` / `loudnessState` / `peaksClipping` already collapse
+    to "no reading yet" / `unknown` when stale). The bridge now also marks the reading stale and
+    emits `loudnessChanged` when the poll stops, so a stopped engine or a withdrawn demand
+    withdraws the verdict (within the engine's 1 Hz status tick) instead of freezing it. No UI
+    timer: the bridge uses the timestamp it already reads and notifies on its own poll/stop. On
+    demand gain with the timer stopped it reads once immediately, so the first paint cannot show a
+    verdict cached from the last dock session.
+    - Why not 2 × the poll period (500 ms)? The engine publishes the integrated reading at 4 Hz
+      only while the programme is short; `crates/ferrous-audio/src/loudness.rs` scales the publish
+      interval with programme length (250 ms, then proportionally, capped at 4 s), so a 500 ms
+      bound would mark a multi-hour stream stale. 5 s is also the bound the Mixer dock uses, so
+      the row and dock cannot disagree, and it tolerates normal speech pauses without withdrawing
+      an integrated verdict on every breath. A live-but-silent reading (valid bit clear) is still
+      "no reading yet", never a fabricated state.
+  - **Verify path.** The demand wire has no `QSettings` side effects. `main.cpp` already calls
+    `mixer.setStoragePath(<verifyDir>/mixer-settings.ini)` for restore/verify/bench runs, so the
+    isolated INI and target are unchanged (this also closes the `QSettings` isolation follow-up
+    noted in `AUDIO-MASTER-LIMITER.md` §5).
+  - **Check.** `mixerBridge.healthRowReport()` returns the runtime state plus `gateSelfCheck`
+    (`PASS` over the 16 readiness/visibility combinations); `loudnessReport()` now carries
+    `live` and `healthRowDemand`. Steps in §5.
 - **Encoder is a setting, not a measurement.** The outputs JSON has no encoder name and there is no
   per-output encoder getter in the FFI, so the row reads the saved encoder on the first engine-ready
   status and after each `settings_applied` event (never on the 50 Hz event pump, never on a scene or

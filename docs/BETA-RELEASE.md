@@ -42,7 +42,7 @@ merged and re-verified; the release must name the commit it was built from.
 | Hotkeys | record-a-chord, conflicts, retry, one-shot global Hold | committed |
 | UI | design tokens, dock rails, grouped toolbar, Phase 2 Settings/dialogs, dev chrome behind diagnostics | committed (`b47f2af`, `6e0ae14`) |
 | Docks and themes | 16 docks, save/restore/reset layout, three themes | committed |
-| Link | sender/receiver panel with quality and reset | in flight |
+| Link | sender/receiver panel with quality and reset | committed (`53a2aea`, `64dce9a`); one-host C4/C5 measured, two-machine pair owed |
 
 The known gaps inside those areas belong in the release note and
 [KNOWN-ISSUES.md](KNOWN-ISSUES.md); see §6.
@@ -423,58 +423,69 @@ Never without the owner's written approval:
 
 - tag or push a `v*` tag for a Qt build;
 - upload the zip, Setup or hashes anywhere public (releases, website, Discord, winget);
-- sign anything or add a signing step: this release ships unsigned by decision (§4);
+- sign for distribution or add a CI signing step. Local self-signing is decided and implemented
+  (`tools/ferrous-sign.ps1`, §4, `PRODUCT-DECISIONS.md` #1); it authorises no upload and does not
+  remove SmartScreen;
 - edit or replace the previous build's artifacts in place;
 - touch `release/` or `dist/` from the Qt packaging step.
 
 ## 4. Signing and SmartScreen
 
-**Decided: the preview ships unsigned.** The owner has no code-signing certificate, and the free
-signing programs require an established user base, so there is nothing to sign with and no signing
-step will be added for this release. Nothing in the tree signs: `package-qt.ps1` stages, launches and
-zips unsigned binaries, `installer/FerrousQt.iss` only installs, and `qt.yml` has `contents: read`.
+**Superseded 2026-12-07.** The owner accepted **self-signing** (`PRODUCT-DECISIONS.md` #1,
+[`SIGNING.md`](SIGNING.md)): `tools/ferrous-sign.ps1` signs the staged payload and Setup with a
+self-signed certificate held outside the repository. The build still has no CA reputation, so
+SmartScreen still warns on a clean machine and the published SHA-256 is still the tester's check. What
+changed is that a tampered file is detectable and testers can opt into a publisher name. This does not
+authorise publication (`PRODUCT-DECISIONS.md` #2). §4.2 is the one-path swap to a CA certificate.
 
-The consequence is expected and must be stated to testers: Windows SmartScreen warns on first run
-and Properties shows "Unknown publisher". The mitigation is a published SHA-256, not a signature.
-Do not disable SmartScreen, add folder exclusions, or tell testers to; the warning is correct for an
-unsigned build.
+**Decided: the preview is self-signed.** The certificate is created by
+`tools/ferrous-sign.ps1 New-Cert` and lives outside the repository; `pwsh -File
+tools/package-qt.ps1 -Sign` signs the staged exe/FFI DLLs/virtual-camera DLL/OBS host before the zip,
+and `pwsh -File tools/ferrous-sign.ps1 Sign -SetupOnly` signs the Setup after ISCC. Nothing signs in
+CI (`qt.yml` has `contents: read`), `installer/FerrousQt.iss` still only installs, and no PFX, PVK or
+CER is in the tree.
 
-### 4.1 Unsigned preview - what replaces signing
+The consequence is expected and must be stated to testers: on a clean machine SmartScreen warns on
+first run and Properties shows "Unknown publisher". Trusting the published `.cer` makes the signature
+read `Valid` and shows `CN=Ferrous Studio (Kelbo Live)`, but **does not remove SmartScreen**; a
+self-signed certificate has no reputation. The published SHA-256 remains the check that works
+everywhere. Do not disable SmartScreen, add folder exclusions, or tell testers to; the warning is
+correct for this build.
 
-- [ ] Publish SHA-256 for the installer, the portable zip, `ferrous_qt.exe`, and the bundled
-      `ffmpeg.exe` (it is a third-party GPLv3 binary and ships unsigned with the rest).
+### 4.1 Self-signed preview - what the tester still gets
+
+- [ ] Publish SHA-256 for the installer, the portable zip, `ferrous_qt.exe`, the `.cer` and the
+      bundled `ffmpeg.exe` (third-party GPLv3; it stays unsigned and its own hash is published).
 - [ ] Put the exact file names and hashes in the release note, next to one line saying the build is
-      unsigned on purpose.
+      **self-signed**: tamper evidence and a publisher name once the certificate is trusted, but
+      **SmartScreen still warns on a clean machine**.
 - [ ] Tell testers how to proceed safely: download from the published URL, compare the hash,
-      **More info -> Run anyway**; never disable SmartScreen or add an exclusion.
-- [ ] Keep `KNOWN-ISSUES.md` KI-25 in the tester notes; it already describes the warning.
+      **More info -> Run anyway**; never disable SmartScreen or add an exclusion. Optionally trust
+      the published `.cer` (`SIGNING.md`), which makes Properties read `Valid` and show
+      `CN=Ferrous Studio (Kelbo Live)`; it does not remove the SmartScreen warning.
+- [ ] Keep `KNOWN-ISSUES.md` KI-25 in the tester notes; it describes the warning and the trust step.
 
-### 4.2 If a certificate is ever acquired (future work, not this release)
+### 4.2 CA certificate later (the one-path swap)
 
-The steps below are kept so the knowledge is not lost; they are **not** part of this release.
+Self-signing is in place (`SIGNING.md`). If an OV/EV CA certificate is acquired, only the signing
+certificate changes: import its PFX (or a hardware-token CSP certificate) into `CurrentUser\My`, then
+pass its thumbprint (`ferrous-sign.ps1 -Thumbprint`, `package-qt.ps1 -SignThumbprint`) and every
+command below stays the same. No CA account, no code change.
 
-- [ ] **BLOCKED - no certificate.** Record the certificate subject as `<CERT_SUBJECT>` (for example
-      `CN=KelboLive, O=..., C=...`), its SHA-1 thumbprint `<THUMBPRINT>`, the timestamp server
-      `<TIMESTAMP_URL>`, and the expiry date. Prefer a hardware token or a managed signing service;
-      keep the key off the build machine's disk.
-- [ ] **BLOCKED - no sign hook in `package-qt.ps1`.** The script zips before anything could be
-      signed, so the zip it writes holds unsigned binaries. Add a post-stage signing step to the
-      script (preferred), or sign the staged folder and recreate the zip with `Compress-Archive`.
+- [ ] Record the certificate subject as `<CERT_SUBJECT>`, its SHA-1 thumbprint `<THUMBPRINT>`, the
+      timestamp server `<TIMESTAMP_URL>`, and the expiry date. Prefer a hardware token or a managed
+      signing service; keep the key off the build machine's disk.
 - [ ] Sign the payload **before** compiling the installer, so the copies inside Setup are signed:
       the exe and all fifteen `ferrous*_ffi.dll` files. Leave Qt, KDDockWidgets and
       `WebView2Loader.dll` alone. `ffmpeg.exe` stays unsigned: it is a third-party GPLv3 binary,
-      signing it would not make it first-party, and the decision for this release is to publish its
-      hash instead.
+      signing it would not make it first-party.
       ```powershell
-      signtool sign /sha1 <THUMBPRINT> /fd SHA256 /tr <TIMESTAMP_URL> /td SHA256 `
-        target\qt-package\FerrousStudio-Qt\ferrous_qt.exe `
-        target\qt-package\FerrousStudio-Qt\ferrous*.dll
+      pwsh -File tools/package-qt.ps1 -SkipBuild -Sign -SignThumbprint <THUMBPRINT>
       ```
-- [ ] Recreate the portable zip after signing, then confirm the exe inside it verifies.
-- [ ] Compile the installer, then sign it:
+- [ ] The zip is built by that run, after signing; confirm the exe inside it verifies.
+- [ ] Compile the installer, then sign it (after ISCC, never inside it):
       ```powershell
-      signtool sign /sha1 <THUMBPRINT> /fd SHA256 /tr <TIMESTAMP_URL> /td SHA256 `
-        target\qt-package\FerrousStudio-Qt-<version>-Setup.exe
+      pwsh -File tools/ferrous-sign.ps1 Sign -SetupOnly -Thumbprint <THUMBPRINT>
       ```
 - [ ] Do **not** sign the zip; publish its SHA-256 and the hashes of the signed exe (and of
       `ffmpeg.exe`, signed or not) instead.
@@ -547,7 +558,8 @@ All must be yes. The owner signs this list before anything is uploaded.
       `N-129398-gbfce5ca571`, its SHA-256 is recorded, and `licenses/ffmpeg-LICENSE.txt` is
       present. The signing choice for `ffmpeg.exe` is recorded (§4.1). The launch/Start gap is still
       listed as KI-15, not claimed fixed.
-- [ ] Signing decision recorded: shipped signed, or shipped unsigned with the warning text (§4.2).
+- [ ] Signing decision recorded: **self-signed** (`SIGNING.md`); the certificate thumbprint, expiry
+      and the SmartScreen warning text (still shown on a clean machine) are in the release note (§4.2).
 - [ ] Rollback artifacts from the previous build kept and hashed.
 - [ ] Owner approval recorded for the exact file list being published.
 
@@ -662,14 +674,19 @@ the two disagree, fix both in the same commit. A report that matches a fixed row
 
 ## 8. Decisions the owner must make before an RC
 
+**Answered 2026-12-07:** items 1 (version), 2 (publish path) and 3 (certificate) are recorded in
+[`PRODUCT-DECISIONS.md`](PRODUCT-DECISIONS.md) as #3, #2 and #1. Item 4 was decided 2026-12-04. Items
+5 (freeze commit) and 7 (licence source offer) are still open and are still the owner's.
+
 1. **Version scheme.** The workspace version is currently 1.1.6 and is shared with the egui
    release; it also names the zip. Tagging it publishes the egui build, not this one. Does the beta
    carry its own version, and does `release.py prepare` run for it (it edits the egui release notes
    too)?
 2. **Publish path.** There is none for Qt (§3.3). Decide the host, the folder, who uploads, and
    whether a Qt release workflow is written before the beta or the upload stays manual.
-3. **Certificate.** Signing is fully blocked (§4). Buy/borrow a certificate and a timestamp URL, or
-   ship unsigned with the §4.2 wording. This decides what the download page says.
+3. **Certificate - answered 2026-12-07: self-signed** (§4, `PRODUCT-DECISIONS.md` #1). A CA
+   certificate is a one-path swap later; until then the download page says "self-signed, SmartScreen
+   warns on a clean machine, compare the SHA-256".
 4. **FFmpeg — decided; one open sub-choice.** The owner accepted option A on 2026-12-04: bundle
    the pinned `ffmpeg.exe` from [FFMPEG-STRATEGY.md](FFMPEG-STRATEGY.md). Packaging, the installer
    guard, the licence staging and the parity check implement it; the binary is 165.0 MiB, the zip

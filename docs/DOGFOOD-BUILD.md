@@ -39,7 +39,9 @@ call (`BETA-RELEASE.md` §8).
 | Exe SHA-256 | `FD0B9E1271EC35EF9F0C65AACB8A2351F64ABFFB595869475BF21FDDAFAFB82A` |
 | Checksum file | `target\qt-package\FerrousStudio-Qt-1.1.6-win64.zip.sha256` |
 
-The zip is unsigned (owner decision); SmartScreen may warn on first run. Package check:
+That pin predates self-signing (decision 2026-12-07, `docs/SIGNING.md`): its zip and exe are
+unsigned, so SmartScreen may warn on first run. A new pin made with `package-qt.ps1 -Sign` is
+self-signed but still warns on a clean machine. Package check:
 `ui-qt\build\verify\package-dogfood.log` (payload audit passed, staged launch from a clean profile
 stayed alive). The installer was **not** rebuilt — Inno Setup is not installed; the stale
 `FerrousStudio-Qt-1.1.6-Setup.exe` that used to sit in `target\qt-package` was deleted during the

@@ -9,6 +9,7 @@
 #include <QJsonParseError>
 #include <QJsonValue>
 #include <QLocale>
+#include <QStringList>
 
 namespace {
 
@@ -41,6 +42,63 @@ QJsonObject parseObject(const QString &json)
     return document.isObject() ? document.object() : QJsonObject();
 }
 
+// A full disk/permission/quota failure is permanent: the engine's recovery policy will not retry
+// it, so the shell says so instead of implying a retry is available. This mirrors the engine's
+// `is_recoverable` vocabulary; it only labels the toast, never decides anything.
+bool looksPermanent(const QString &error)
+{
+    const QString text = error.toLower();
+    return text.contains(QLatin1String("no space")) || text.contains(QLatin1String("not enough space"))
+           || text.contains(QLatin1String("disk full")) || text.contains(QLatin1String("quota"))
+           || text.contains(QLatin1String("permission denied"))
+           || text.contains(QLatin1String("access is denied"))
+           || text.contains(QLatin1String("read-only"))
+           || text.contains(QLatin1String("read only"));
+}
+
+QString formatBytes(qint64 bytes)
+{
+    if (bytes < 0)
+        return QString();
+    return QLocale::system().formattedDataSize(bytes, 1, QLocale::DataSizeTraditionalFormat);
+}
+
+// One display-ready stop line for the completion toast. The structured `lastStop` map stays
+// available for a panel that wants the raw fields.
+QString stopSummary(const QString &title, const QJsonObject &stop)
+{
+    if (stop.isEmpty())
+        return QString();
+    const QString status = stop.value(QStringLiteral("status")).toString();
+    const qint64 bytes = static_cast<qint64>(stop.value(QStringLiteral("bytes")).toDouble(0));
+    const QString error = stop.value(QStringLiteral("error")).toString().trimmed();
+    QStringList parts;
+    QString state = QStringLiteral("stopped");
+    if (status == QLatin1String("cancelled"))
+        state = QStringLiteral("cancelled");
+    else if (status == QLatin1String("stopped-with-error"))
+        state = QStringLiteral("stopped with error");
+    parts << state;
+    const QString size = formatBytes(bytes);
+    if (!size.isEmpty() && bytes > 0)
+        parts << size;
+    else if (status == QLatin1String("cancelled"))
+        parts << QStringLiteral("nothing written");
+    const QJsonValue drift = stop.value(QStringLiteral("drift_ms"));
+    if (drift.isDouble()) {
+        const double ms = drift.toDouble();
+        parts << QStringLiteral("drift %1%2 ms")
+                     .arg(ms >= 0.0 ? QStringLiteral("+") : QString())
+                     .arg(ms, 0, 'f', 1);
+    }
+    if (!error.isEmpty()) {
+        parts << error;
+        if (looksPermanent(error))
+            parts << QStringLiteral("not retried");
+    }
+    return QStringLiteral("%1 %2").arg(title, parts.join(QStringLiteral(" \u00b7 ")));
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -57,6 +115,29 @@ void OutputState::emitChanged()
     emit changed();
 }
 
+void OutputState::updateLastStop(const QJsonObject &stop)
+{
+    if (stop.isEmpty()) {
+        m_lastStop.clear();
+        m_driftMs = QVariant();
+        m_lastStopText.clear();
+        return;
+    }
+    m_lastStop = stop.toVariantMap();
+    const QJsonValue drift = stop.value(QStringLiteral("drift_ms"));
+    m_driftMs = drift.isDouble() ? QVariant(drift.toDouble()) : QVariant();
+    m_lastStopText = stopSummary(m_title, stop);
+}
+
+void OutputState::updateReplay(const QJsonObject &replay)
+{
+    m_replaySegments = replay.value(QStringLiteral("segments")).toInt(0);
+    m_replaySegmentsRetained = replay.value(QStringLiteral("segments_retained")).toInt(0);
+    m_replaySegmentSecs = replay.value(QStringLiteral("segment_secs")).toInt(0);
+    m_replayBytes = static_cast<qlonglong>(replay.value(QStringLiteral("bytes")).toDouble(0));
+    m_replaySeconds = replay.value(QStringLiteral("seconds")).toInt(0);
+}
+
 QString OutputState::stateLabel() const
 {
     if (m_pending) {
@@ -70,7 +151,9 @@ QString OutputState::stateLabel() const
         return QStringLiteral("STARTING");
     if (m_state == QLatin1String("stopping"))
         return QStringLiteral("STOPPING");
-    if (m_state == QLatin1String("failed"))
+    if (m_phase == QLatin1String("cancelled"))
+        return QStringLiteral("CANCELLED");
+    if (m_state == QLatin1String("failed") || m_phase == QLatin1String("failed"))
         return QStringLiteral("FAILED");
     return QStringLiteral("IDLE");
 }
@@ -123,6 +206,16 @@ bool OutputState::updateFromJson(const QJsonObject &object)
     const double beforeBitrate = m_bitrateKbps;
     const double beforeSpeed = m_speed;
     const qlonglong beforeBytes = m_bytes;
+    const QString beforePhase = m_phase;
+    const qlonglong beforeBytesOutput = m_bytesOutput;
+    const QVariant beforeDrift = m_driftMs;
+    const QVariantMap beforeLastStop = m_lastStop;
+    const QString beforeLastStopText = m_lastStopText;
+    const int beforeReplaySegments = m_replaySegments;
+    const int beforeReplayRetained = m_replaySegmentsRetained;
+    const int beforeReplaySegmentSecs = m_replaySegmentSecs;
+    const qlonglong beforeReplayBytes = m_replayBytes;
+    const int beforeReplaySeconds = m_replaySeconds;
     const bool beforeReconnecting = m_reconnecting;
     const bool beforeConnected = m_connected;
     const QString beforeError = m_error;
@@ -163,6 +256,15 @@ bool OutputState::updateFromJson(const QJsonObject &object)
         m_state = reported;
     }
 
+    // The engine's phase adds `cancelled` and keeps a stopped-with-error visible as `failed`.
+    // An older DLL has no phase: fall back to the slot vocabulary.
+    QString phase = object.value(QStringLiteral("phase")).toString();
+    if (phase.isEmpty())
+        phase = m_state;
+    if (m_pending && (phase == QLatin1String("running") || phase == QLatin1String("starting")))
+        phase = m_state; // a pending start/stop owns the visible word until the engine agrees
+    m_phase = phase;
+
     m_active = object.value(QStringLiteral("active")).toBool(m_active);
     const QString path = object.value(QStringLiteral("path")).toString();
     if (!path.isEmpty())
@@ -183,20 +285,52 @@ bool OutputState::updateFromJson(const QJsonObject &object)
     const QJsonValue bytesValue = object.value(QStringLiteral("bytes"));
     m_bytes = bytesValue.isNull() ? -1
                                    : static_cast<qlonglong>(bytesValue.toDouble(0.0));
+    if (object.contains(QStringLiteral("bytes_output"))) {
+        m_bytesOutput = static_cast<qlonglong>(
+            object.value(QStringLiteral("bytes_output")).toDouble(static_cast<double>(m_bytesOutput)));
+    }
+    updateReplay(object.value(QStringLiteral("replay")).toObject());
+    const QJsonValue stopValue = object.value(QStringLiteral("last_stop"));
+    updateLastStop(stopValue.isObject() ? stopValue.toObject() : QJsonObject());
     m_reconnecting = object.value(QStringLiteral("reconnecting")).toBool(m_reconnecting);
     m_connected = object.value(QStringLiteral("connected")).toBool(m_connected);
     const QJsonValue errorValue = object.value(QStringLiteral("error"));
     m_error = errorValue.isNull() ? QString() : errorValue.toString();
+
+    // One completion notification per stop: `stop_seq` changes exactly once per stop and a second
+    // stop on a stopped slot leaves it untouched. The first snapshot only records the sequence, so
+    // attaching the panel after a stop does not replay an old toast.
+    const quint64 seq = static_cast<quint64>(object.value(QStringLiteral("stop_seq")).toDouble(0));
+    bool stoppedNow = false;
+    if (!m_stopSeqSeen) {
+        m_stopSeq = seq;
+        m_stopSeqSeen = true;
+    } else if (seq > m_stopSeq) {
+        m_stopSeq = seq;
+        stoppedNow = true;
+    }
 
     const bool changed = m_state != beforeState || m_pending != beforePending
                          || m_active != beforeActive || m_path != beforePath
                          || m_target != beforeTarget || m_elapsedSecs != beforeElapsed
                          || m_frames != beforeFrames || m_framesSkipped != beforeSkipped
                          || m_bitrateKbps != beforeBitrate || m_speed != beforeSpeed
-                         || m_bytes != beforeBytes || m_reconnecting != beforeReconnecting
+                         || m_bytes != beforeBytes || m_phase != beforePhase
+                         || m_bytesOutput != beforeBytesOutput || m_driftMs != beforeDrift
+                         || m_lastStop != beforeLastStop || m_lastStopText != beforeLastStopText
+                         || m_replaySegments != beforeReplaySegments
+                         || m_replaySegmentsRetained != beforeReplayRetained
+                         || m_replaySegmentSecs != beforeReplaySegmentSecs
+                         || m_replayBytes != beforeReplayBytes
+                         || m_replaySeconds != beforeReplaySeconds
+                         || m_reconnecting != beforeReconnecting
                          || m_connected != beforeConnected || m_error != beforeError;
     if (changed)
         emitChanged();
+    if (stoppedNow && hasLastStop()) {
+        const QString status = m_lastStop.value(QStringLiteral("status")).toString();
+        emit stopCompleted(m_lastStopText, status != QLatin1String("stopped-with-error"));
+    }
     return changed;
 }
 
@@ -208,9 +342,11 @@ bool OutputState::applyEvent(int kind, const QJsonObject &payload)
     const QString beforePath = m_path;
     const QString beforeError = m_error;
     const double beforeElapsed = m_elapsedSecs;
+    const QString beforePhase = m_phase;
 
     if (kind == FERROUS_EV_OUTPUT_STARTED) {
         m_state = QStringLiteral("running");
+        m_phase = QStringLiteral("running");
         m_active = true;
         m_pending = false;
         const QString path = payload.value(QStringLiteral("path")).toString();
@@ -223,6 +359,7 @@ bool OutputState::applyEvent(int kind, const QJsonObject &payload)
         m_error = warning.isNull() ? QString() : warning.toString();
     } else if (kind == FERROUS_EV_OUTPUT_STOPPED) {
         m_state = QStringLiteral("stopped");
+        m_phase = QStringLiteral("stopped");
         m_active = false;
         m_pending = false;
         const QString path = payload.value(QStringLiteral("path")).toString();
@@ -232,6 +369,7 @@ bool OutputState::applyEvent(int kind, const QJsonObject &payload)
             m_elapsedSecs = payload.value(QStringLiteral("elapsed_secs")).toDouble(m_elapsedSecs);
     } else if (kind == FERROUS_EV_OUTPUT_FAILED) {
         m_state = QStringLiteral("failed");
+        m_phase = QStringLiteral("failed");
         m_active = false;
         m_pending = false;
         const QString message = payload.value(QStringLiteral("message")).toString();
@@ -243,7 +381,8 @@ bool OutputState::applyEvent(int kind, const QJsonObject &payload)
 
     const bool changed = m_state != beforeState || m_pending != beforePending
                          || m_active != beforeActive || m_path != beforePath
-                         || m_error != beforeError || m_elapsedSecs != beforeElapsed;
+                         || m_error != beforeError || m_elapsedSecs != beforeElapsed
+                         || m_phase != beforePhase;
     if (changed)
         emitChanged();
     return changed;
@@ -299,6 +438,18 @@ void OutputState::reset()
     m_bitrateKbps = 0.0;
     m_speed = 0.0;
     m_bytes = -1;
+    m_phase = QStringLiteral("stopped");
+    m_bytesOutput = -1;
+    m_driftMs = QVariant();
+    m_lastStop.clear();
+    m_lastStopText.clear();
+    m_stopSeq = 0;
+    m_stopSeqSeen = false;
+    m_replaySegments = 0;
+    m_replaySegmentsRetained = 0;
+    m_replaySegmentSecs = 0;
+    m_replayBytes = 0;
+    m_replaySeconds = 0;
     m_reconnecting = false;
     m_connected = false;
     m_error.clear();
@@ -336,6 +487,10 @@ ControlsBridge::ControlsBridge(EngineBridge *engine, QObject *parent)
 
     for (OutputState *slot : {m_record, m_recordVertical, m_stream, m_replay, m_vcam}) {
         connect(slot, &OutputState::changed, this, &ControlsBridge::outputsChanged);
+        connect(slot, &OutputState::stopCompleted, this,
+                [this, slot](const QString &summary, bool ok) {
+                    emit outputStopped(slot->id(), summary, ok);
+                });
     }
 
     onEngineStatusChanged();
@@ -617,6 +772,17 @@ void ControlsBridge::refreshOutputs()
     if (engineState != m_engineState) {
         m_engineState = engineState;
         emit statusChanged();
+    }
+
+    // The engine publishes its stop bound with the snapshot; keep the tooltip honest if a build
+    // changes it (the default is the release value for a DLL without the key).
+    const QJsonValue bound = object.value(QStringLiteral("stop_bound_secs"));
+    if (bound.isDouble()) {
+        const double seconds = bound.toDouble();
+        if (seconds > 0.0 && seconds != m_stopBoundSecs) {
+            m_stopBoundSecs = seconds;
+            emit statusChanged();
+        }
     }
 
     m_record->updateFromJson(object.value(QStringLiteral("record")).toObject());

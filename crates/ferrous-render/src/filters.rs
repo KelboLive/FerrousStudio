@@ -1,10 +1,13 @@
 //! Video filters, applied to a source's frame before compositing.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use ferrous_core::filters::{VideoFilter, VideoFilters};
 use ferrous_core::VideoFrame;
+use parking_lot::Mutex;
 use rayon::prelude::*;
 
 /// A parsed `.cube` 3D LUT (RGB in, RGB out, 0..1).
@@ -423,18 +426,103 @@ type FilterMemo = (
     Option<String>,
 );
 
+/// The background-removal model, as every chain on one item sees it.
+///
+/// Background removal is an ONNX model on its own thread, and it belongs to the *item*, not to a
+/// chain. One item can run two chains while the filters pane compares the original and the filtered
+/// picture (FILTERS-AB): a second chain that started its own worker would run a second model — tens
+/// of MB and a second inference thread for one comparison — and its mask would drift from the one
+/// the program shows. [`VideoFilterChain::matte_share`] hands the one worker to the second chain, so
+/// both plan against the same mask (and the same `mask.version`), which is also what the preview
+/// target's memo keys on.
+///
+/// The model thread lives while at least one chain has the filter on: the first chain to plan with
+/// it starts it, the last one to stop (or to be dropped) joins it.
+#[derive(Clone, Default)]
+pub struct MatteShare(Arc<MatteShared>);
+
+#[derive(Default)]
+struct MatteShared {
+    /// The model thread, started on first use and joined by the last user.
+    worker: Mutex<Option<crate::matte::MatteWorker>>,
+    /// Chains that currently have background removal enabled.
+    users: AtomicUsize,
+    /// Model threads started through this handle (never more than one: the whole point).
+    starts: AtomicUsize,
+}
+
+impl MatteShare {
+    /// Counts one chain as a user, starting the model on the first one.
+    fn acquire(&self) {
+        let mut worker = self.worker_lock();
+        if worker.is_none() {
+            *worker = Some(crate::matte::MatteWorker::start());
+            self.0.starts.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(worker);
+        self.0.users.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one chain out; the model thread stops with the last user.
+    fn release(&self) {
+        // Only called for a chain that acquired, so this cannot underflow; the guard covers a
+        // caller that got the pairing wrong rather than wrapping the count to usize::MAX.
+        if self.0.users.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if self.0.users.fetch_sub(1, Ordering::Relaxed) <= 1 {
+            // The last user: stop the model (its drop joins the inference thread).
+            let stopped = self.worker_lock().take();
+            drop(stopped);
+        }
+    }
+
+    /// Offers `frame` to the model and returns the newest mask (`None` until it has produced one)
+    /// plus the model's own error, if it has one.
+    fn mask(
+        &self,
+        frame: &VideoFrame,
+        max_fps: u32,
+        smoothing: f32,
+    ) -> (Option<Arc<crate::matte::Mask>>, Option<String>) {
+        let mut worker = self.worker_lock();
+        let Some(worker) = worker.as_mut() else {
+            return (None, None);
+        };
+        worker.submit(frame, max_fps, smoothing);
+        (worker.mask(), worker.error())
+    }
+
+    fn worker_lock(&self) -> parking_lot::MutexGuard<'_, Option<crate::matte::MatteWorker>> {
+        self.0.worker.lock()
+    }
+
+    /// Whether both handles are the one model (two chains on one item).
+    pub fn same_model(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Model threads started through this handle. One per item, however many chains use it.
+    #[cfg(test)]
+    fn starts(&self) -> usize {
+        self.0.starts.load(Ordering::Relaxed)
+    }
+}
+
 /// A source's video filters plus the state they need (scroll clock, LUTs).
 pub struct VideoFilterChain {
     start: Instant,
-    lut: Option<(PathBuf, Result<std::sync::Arc<Lut3d>, String>)>,
+    lut: Option<(PathBuf, Result<Arc<Lut3d>, String>)>,
     /// Plugin instances by (plugin id, settings), recreated when settings change.
     plugins: Vec<((String, String), Result<ferrous_plugins::Instance, String>)>,
     /// Last input buffer, filter settings and result, for chains that are a
     /// pure function of their input (no scroll clock, no plugins).
     memo: Option<FilterMemo>,
-    /// Background removal: the model thread (alive only while the filter is
-    /// on) and the last masked result, keyed by input pixels, mask and settings.
-    matte: Option<crate::matte::MatteWorker>,
+    /// Background removal: the model this chain plans against (its own, or one shared with another
+    /// chain on the same item) and the last masked result, keyed by input pixels, mask and settings.
+    matte: MatteShare,
+    /// Whether this chain currently counts as a user of `matte`.
+    matte_entered: bool,
     matte_memo: Option<MatteMemo>,
 }
 
@@ -448,13 +536,65 @@ impl Default for VideoFilterChain {
             lut: None,
             plugins: Vec::new(),
             memo: None,
-            matte: None,
+            matte: MatteShare::default(),
+            matte_entered: false,
             matte_memo: None,
         }
     }
 }
 
+impl Drop for VideoFilterChain {
+    fn drop(&mut self) {
+        // A chain dropped while the filter was on stops counting as a user, so a shared model is
+        // joined when its last chain goes (the engine drops retired chains off the render thread).
+        if self.matte_entered {
+            self.matte_entered = false;
+            self.matte.release();
+        }
+    }
+}
+
 impl VideoFilterChain {
+    /// A handle on this chain's background-removal model, to hand to a second chain on the same item
+    /// ([`Self::set_matte_share`]). Both then plan against the same mask: one model, one thread.
+    pub fn matte_share(&self) -> MatteShare {
+        self.matte.clone()
+    }
+
+    /// Whether this chain and `other` plan against one background-removal model.
+    pub fn shares_matte_with(&self, other: &Self) -> bool {
+        self.matte.same_model(&other.matte)
+    }
+
+    /// Plans and runs against `share`'s model instead of a private one.
+    ///
+    /// For an item's second chain (the staged chain the filters pane compares): background removal
+    /// is per item, so the second chain must not start a second model. The mask memo is cleared —
+    /// a mask belongs to the model, not to the chain.
+    pub fn set_matte_share(&mut self, share: MatteShare) {
+        if self.matte_entered {
+            self.matte_entered = false;
+            self.matte.release();
+        }
+        self.matte = share;
+        self.matte_memo = None;
+    }
+
+    /// Marks whether this chain has background removal on. The first chain of a share starts the
+    /// model, the last one to stop joins it.
+    fn set_matte_use(&mut self, used: bool) {
+        if used == self.matte_entered {
+            return;
+        }
+        self.matte_entered = used;
+        if used {
+            self.matte.acquire();
+        } else {
+            self.matte.release();
+            self.matte_memo = None;
+        }
+    }
+
     /// Applies the enabled filters in order. Returns the first error (e.g.
     /// a LUT that won't load) alongside the best-effort frame.
     pub fn apply(
@@ -500,12 +640,11 @@ impl VideoFilterChain {
         }
         let mut err = None;
         let mut plan = Vec::new();
-        if !filters
-            .iter()
-            .any(|fl| fl.enabled && matches!(fl.filter, VideoFilter::BackgroundRemoval { .. }))
-        {
-            self.matte = None;
-        }
+        self.set_matte_use(
+            filters
+                .iter()
+                .any(|fl| fl.enabled && matches!(fl.filter, VideoFilter::BackgroundRemoval { .. })),
+        );
         for filter in filters.iter().filter(|f| f.enabled) {
             match &filter.filter {
                 VideoFilter::BackgroundRemoval {
@@ -514,15 +653,12 @@ impl VideoFilterChain {
                     smoothing,
                     max_fps,
                 } => {
-                    let worker = self
-                        .matte
-                        .get_or_insert_with(crate::matte::MatteWorker::start);
-                    worker.submit(frame, *max_fps, *smoothing);
-                    if let Some(e) = worker.error() {
+                    let (mask, error) = self.matte.mask(frame, *max_fps, *smoothing);
+                    if let Some(e) = error {
                         err.get_or_insert(e);
                     }
                     // No mask yet (model still loading): show the picture as it is.
-                    if let Some(mask) = worker.mask() {
+                    if let Some(mask) = mask {
                         plan.push(GpuFilter::Matte {
                             mask,
                             threshold: *threshold,
@@ -597,14 +733,13 @@ impl VideoFilterChain {
         self.plugins.retain(|(k, _)| {
             filters.iter().any(|fl| fl.enabled && matches!(&fl.filter, VideoFilter::Plugin { plugin, settings } if (plugin, settings) == (&k.0, &k.1)))
         });
-        // The model thread only lives while a Background Removal filter is on.
-        if !filters
-            .iter()
-            .any(|fl| fl.enabled && matches!(fl.filter, VideoFilter::BackgroundRemoval { .. }))
-        {
-            self.matte = None;
-            self.matte_memo = None;
-        }
+        // The model thread only lives while a Background Removal filter is on (across every chain
+        // sharing it: an item's applied and staged chains count as one user each).
+        self.set_matte_use(
+            filters
+                .iter()
+                .any(|fl| fl.enabled && matches!(fl.filter, VideoFilter::BackgroundRemoval { .. })),
+        );
         for filter in filters.iter().filter(|f| f.enabled) {
             f = match &filter.filter {
                 VideoFilter::BackgroundRemoval {
@@ -613,14 +748,11 @@ impl VideoFilterChain {
                     smoothing,
                     max_fps,
                 } => {
-                    let worker = self
-                        .matte
-                        .get_or_insert_with(crate::matte::MatteWorker::start);
-                    worker.submit(&f, *max_fps, *smoothing);
-                    if let Some(e) = worker.error() {
+                    let (mask, error) = self.matte.mask(&f, *max_fps, *smoothing);
+                    if let Some(e) = error {
                         err.get_or_insert(e);
                     }
-                    match worker.mask() {
+                    match mask {
                         // No mask yet (model still loading): show the picture as it is.
                         None => f,
                         Some(mask) => match &self.matte_memo {
@@ -807,5 +939,107 @@ mod tests {
         let neg = apply_lut(&f, &Lut3d::parse(&inv).unwrap(), 1.0);
         assert_eq!(px(&neg, 0), [235, 155, 55, 255]);
         assert!(Lut3d::parse("LUT_3D_SIZE 2\n0 0 0\n").is_err());
+    }
+
+    fn write_cube(path: &Path, invert: bool) {
+        let mut text = String::from("LUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    let v = |c: i32| if invert { 1 - c } else { c };
+                    text.push_str(&format!("{} {} {}\n", v(r), v(g), v(b)));
+                }
+            }
+        }
+        std::fs::write(path, text).expect("write the test LUT");
+    }
+
+    fn lut_of(plan: &[GpuFilter]) -> Arc<Lut3d> {
+        match plan {
+            [GpuFilter::Lut { lut, .. }] => lut.clone(),
+            _ => panic!("expected exactly one LUT step, got {}", plan.len()),
+        }
+    }
+
+    /// FILTERS-AB finding 3: the compared chain is a *second* chain, so it has its own one-entry LUT
+    /// cache. Planning the applied and the staged chain alternately (the program at 60 fps, the pane
+    /// at 30) must not reload either file each frame: a reload builds a new `Lut3d` behind a new
+    /// Arc, so the same Arc across plans is the proof. One chain holding both paths would reload
+    /// both files on every plan call.
+    #[test]
+    fn two_chains_with_different_luts_keep_their_own_loaded_lut() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrous-filter-ab-lut-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (a, b) = (dir.join("applied.cube"), dir.join("staged.cube"));
+        write_cube(&a, false);
+        write_cube(&b, true);
+        let chain_a = vec![ferrous_core::filters::Filter::new(VideoFilter::Lut {
+            path: a,
+            amount: 1.0,
+        })];
+        let chain_b = vec![ferrous_core::filters::Filter::new(VideoFilter::Lut {
+            path: b,
+            amount: 1.0,
+        })];
+        let f = VideoFrame::solid(4, 4, [20, 40, 60, 255]);
+        let mut applied = VideoFilterChain::default();
+        let mut staged = VideoFilterChain::default();
+        staged.set_matte_share(applied.matte_share());
+        let first_a = lut_of(&applied.plan(&f, &chain_a).expect("no plugin step").0);
+        let first_b = lut_of(&staged.plan(&f, &chain_b).expect("no plugin step").0);
+        assert!(
+            !Arc::ptr_eq(&first_a, &first_b),
+            "the two chains loaded their own LUT"
+        );
+        for round in 0..4 {
+            let again_a = lut_of(&applied.plan(&f, &chain_a).expect("no plugin step").0);
+            let again_b = lut_of(&staged.plan(&f, &chain_b).expect("no plugin step").0);
+            assert!(
+                Arc::ptr_eq(&first_a, &again_a),
+                "round {round}: the applied chain re-read its LUT"
+            );
+            assert!(
+                Arc::ptr_eq(&first_b, &again_b),
+                "round {round}: the staged chain re-read its LUT"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FILTERS-AB finding 4: background removal is one model per *item*. Two chains that share the
+    /// handle start exactly one model thread, and a chain left without a share keeps its own.
+    #[test]
+    fn two_chains_on_one_item_start_one_background_removal_model() {
+        let mut applied = VideoFilterChain::default();
+        let mut staged = VideoFilterChain::default();
+        staged.set_matte_share(applied.matte_share());
+        assert!(applied.shares_matte_with(&staged));
+        assert!(
+            !applied.shares_matte_with(&VideoFilterChain::default()),
+            "a chain that was never handed a share keeps a model of its own"
+        );
+        let chain = vec![ferrous_core::filters::Filter::new(
+            VideoFilter::BackgroundRemoval {
+                threshold: 0.5,
+                softness: 0.12,
+                smoothing: 0.0,
+                max_fps: 1,
+            },
+        )];
+        let f = VideoFrame::solid(64, 48, [60, 60, 60, 255]);
+        // The first plan starts the model; the second chain's plan reuses it (no mask yet on
+        // either, which is the "A and B are identical for now" state).
+        let _ = applied.plan(&f, &chain);
+        assert_eq!(applied.matte.starts(), 1);
+        let _ = staged.plan(&f, &chain);
+        assert_eq!(
+            applied.matte.starts(),
+            1,
+            "the staged chain started a second background-removal model"
+        );
+        // Dropping both ends the share and joins the model thread exactly once.
+        drop(staged);
+        drop(applied);
     }
 }

@@ -8,6 +8,7 @@ pub mod convert;
 pub mod es_mux;
 mod join;
 mod keyframe;
+mod lifecycle;
 pub mod recovery;
 mod stats;
 
@@ -31,6 +32,10 @@ pub use join::{
     join_recording_segments, joined_recording_path, recording_segments, JoinError, JoinOutcome,
 };
 pub use keyframe::{KeyframeControl, KeyframeOutcome};
+pub use lifecycle::{
+    OutputEvent, OutputHandle, OutputPhase, OutputState, ReplayBuffer, StartCancel, StopReport,
+    StopStatus,
+};
 pub use recovery::{
     is_recoverable, recovered_recording_path, recovery_delay, replay_generation_dir,
     MAX_OUTPUT_RECOVERIES, RECOVERY_DELAYS_SECS,
@@ -523,6 +528,27 @@ const STOP_GRACE: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const STOP_GRACE: Duration = Duration::from_millis(1500);
 
+/// How long Stop then waits for its writer threads to notice a killed FFmpeg before detaching
+/// them. A thread stuck inside an OS call the kill did not unblock must not make Stop unbounded.
+#[cfg(not(test))]
+const STOP_JOIN_GRACE: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const STOP_JOIN_GRACE: Duration = Duration::from_millis(500);
+
+/// How long the audio writer keeps trying to connect once a stop arrived before FFmpeg opened its
+/// audio input. FFmpeg opens `tcp://…?listen=1` by blocking in accept; connecting and closing at
+/// once releases it, so the muxer can see EOF and finalise instead of waiting for a client that
+/// will never come. Bounded so a muxer that never listens cannot delay the stop.
+const CONNECT_ON_STOP: Duration = Duration::from_millis(1000);
+
+/// The worst case a stop can take: FFmpeg's flush grace plus the thread join grace. A caller that
+/// needs a hard deadline (a UI progress dialog, an ABI worker) may block slightly longer for the
+/// final `wait`, but not by a meaningful amount.
+#[cfg(not(test))]
+pub const STOP_BOUND: Duration = Duration::from_secs(17);
+#[cfg(test)]
+pub const STOP_BOUND: Duration = Duration::from_secs(2);
+
 /// What the output's video thread writes to FFmpeg.
 enum VideoIn {
     Frame(VideoFrame),
@@ -608,11 +634,18 @@ pub struct Output {
     needs_base_frames: bool,
     owed_frames: Arc<AtomicU64>,
     pub stats: Arc<OutputStats>,
+    /// Frame rate the video input is timestamped at (A/V drift uses it for raw frames).
+    fps: u32,
+    /// Phase, event channel and the terminal stop report. Cheap to clone; survives a stop.
+    handle: OutputHandle,
+    /// Serialises concurrent stops; the first one finalises, later ones read the cached report.
+    stop_lock: Mutex<()>,
+    /// The writer/log/audio threads, taken by the first stop. `None` once finalised.
+    threads: Mutex<Option<Vec<JoinHandle<()>>>>,
     /// Delegates keyframe requests to an external encoder (zero-copy NVENC).
     keyframes: Arc<keyframe::KeyframeSlot>,
     child: Arc<Mutex<Child>>,
     audio_stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
     pub target: Target,
     started: Instant,
 }
@@ -620,7 +653,20 @@ pub struct Output {
 impl Output {
     /// `audio` holds one receiver per entry in `cfg.tracks()`.
     pub fn start(cfg: OutputConfig, audio: Vec<Receiver<AudioChunk>>) -> anyhow::Result<Self> {
-        Self::start_with(cfg, audio, None)
+        Self::start_with(cfg, audio, None, None)
+    }
+
+    /// [`start`](Self::start) with a token that aborts a start still preparing.
+    ///
+    /// The token is checked before FFmpeg is probed, before it is spawned and once more immediately
+    /// after: a cancellation after the spawn kills the muxer, waits for it and removes the partial
+    /// recording, so the caller can treat `Err` as "nothing was left behind".
+    pub fn start_cancellable(
+        cfg: OutputConfig,
+        audio: Vec<Receiver<AudioChunk>>,
+        cancel: &StartCancel,
+    ) -> anyhow::Result<Self> {
+        Self::start_with(cfg, audio, None, Some(cancel))
     }
 
     /// An output whose video is compressed by Ferrous itself (`format`: `h264`, `hevc` or `obu`);
@@ -648,6 +694,17 @@ impl Output {
         format: &str,
         keyframe: Option<Arc<dyn KeyframeControl>>,
     ) -> anyhow::Result<(Self, PacketSink)> {
+        Self::start_encoded_with_keyframe_cancellable(cfg, audio, format, keyframe, None)
+    }
+
+    /// [`start_encoded_with_keyframe`](Self::start_encoded_with_keyframe) with a start token.
+    pub fn start_encoded_with_keyframe_cancellable(
+        cfg: OutputConfig,
+        audio: Vec<Receiver<AudioChunk>>,
+        format: &str,
+        keyframe: Option<Arc<dyn KeyframeControl>>,
+        cancel: Option<&StartCancel>,
+    ) -> anyhow::Result<(Self, PacketSink)> {
         let live = matches!(cfg.target, Target::Stream { .. });
         let stalled = if live {
             FailureClass::Network
@@ -658,7 +715,7 @@ impl Output {
             // stays Unknown, which M3 may retry.
             FailureClass::Unknown
         };
-        let out = Self::start_with(cfg, audio, Some(format))?;
+        let out = Self::start_with(cfg, audio, Some(format), cancel)?;
         if let Some(keyframe) = keyframe {
             out.set_keyframe_control(keyframe);
         }
@@ -684,16 +741,34 @@ impl Output {
         cfg: OutputConfig,
         audio: Vec<Receiver<AudioChunk>>,
         encoded: Option<&str>,
+        cancel: Option<&StartCancel>,
     ) -> anyhow::Result<Self> {
+        let cancelled = |cancel: Option<&StartCancel>| cancel.is_some_and(|c| c.is_cancelled());
+        if cancelled(cancel) {
+            anyhow::bail!("the start was cancelled");
+        }
         let mut ports = Vec::new();
         for _ in 0..audio.len() {
             let l = TcpListener::bind("127.0.0.1:0")?;
             ports.push(l.local_addr()?.port());
         }
         probe_input_queue_option(&cfg.ffmpeg);
+        if cancelled(cancel) {
+            anyhow::bail!("the start was cancelled");
+        }
         let argv = build_args_for(&cfg, &ports, encoded);
         log::info!("ffmpeg {}", redact(&argv).join(" "));
 
+        // Only what this call creates may be removed on cancellation: `-y` overwrites an existing
+        // path, and a cancelled start must not delete a file or a replay segment it did not write.
+        let file_existed = match &cfg.target {
+            Target::File { path, .. } => path.exists(),
+            _ => true,
+        };
+        let replay_existing = match &cfg.target {
+            Target::Replay { dir, .. } => segment_files(dir),
+            _ => Vec::new(),
+        };
         let mut child = ffmpeg::command(&cfg.ffmpeg)
             .args(&argv)
             .stdin(Stdio::piped())
@@ -703,6 +778,25 @@ impl Output {
             .map_err(|e| {
                 anyhow::anyhow!("couldn't launch FFmpeg ({}): {e}", cfg.ffmpeg.display())
             })?;
+        if cancelled(cancel) {
+            // The muxer may already have opened the file. Kill it, wait for it (so no thread or
+            // child outlives this call) and remove the partial recording.
+            let _ = child.kill();
+            let _ = child.wait();
+            if !file_existed {
+                if let Target::File { path, .. } = &cfg.target {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            if let Target::Replay { dir, .. } = &cfg.target {
+                for segment in segment_files(dir) {
+                    if !replay_existing.contains(&segment) {
+                        let _ = std::fs::remove_file(segment);
+                    }
+                }
+            }
+            anyhow::bail!("the start was cancelled");
+        }
         let mut stdin = child.stdin.take().expect("stdin piped");
         let stderr = child.stderr.take().expect("stderr piped");
         let child = Arc::new(Mutex::new(child));
@@ -710,6 +804,10 @@ impl Output {
         let stats = Arc::new(OutputStats::default());
         stats.set_secrets(secrets_in(&argv));
         stats.running.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        // The lifecycle handle exists before any writer thread so a failure it reports is observed
+        // by a stop that races the start.
+        let handle = OutputHandle::new(stats.clone(), cfg.target.clone(), started);
         let keyframes = Arc::new(keyframe::KeyframeSlot::new(
             stats.clone(),
             encoded.is_some(),
@@ -756,6 +854,7 @@ impl Output {
 
         let video_thread = {
             let (stats, owed) = (stats.clone(), owed.clone());
+            let life = handle.clone();
             thread::Builder::new().name("output-video".into()).spawn(move || {
                 let mut yuv = Vec::new();
                 let mut converted: Option<Arc<Vec<u8>>> = None;
@@ -788,11 +887,14 @@ impl Output {
                                     stalled,
                                     "FFmpeg stopped accepting video",
                                 );
+                                life.failed();
                                 break;
                             }
                             stats.record_mux_wait(ready.elapsed());
+                            stats.record_video_pts(p.pts);
                             stats.frames_written.fetch_add(1, Ordering::Relaxed);
                             stats.bytes_piped.fetch_add(p.data.len() as u64, Ordering::Relaxed);
+                            life.started();
                             if perf_log && last_perf.elapsed() >= Duration::from_secs(5) {
                                 last_perf = Instant::now();
                                 stats.log_mux_wait(&label);
@@ -869,10 +971,12 @@ impl Output {
                     stats.record_encode_submit(submitting.elapsed());
                     if written.is_err() {
                         stats.fail_classified(stalled, "FFmpeg stopped accepting video");
+                        life.failed();
                         break;
                     }
                     stats.frames_written.fetch_add(1, Ordering::Relaxed);
                     stats.bytes_piped.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    life.started();
                     // Repay frames skipped while the encoder was backed up, so
                     // video duration keeps tracking wall-clock (and audio).
                     while video_rx.is_empty() && owed.load(Ordering::Relaxed) > 0 {
@@ -889,8 +993,12 @@ impl Output {
         // One writer per track: FFmpeg probes input N (reading data) before it
         // listens on input N+1, so tracks must connect and send independently.
         let mut audio_threads = Vec::new();
-        for (port, rx) in ports.iter().copied().zip(audio) {
+        for (index, (port, rx)) in ports.iter().copied().zip(audio).enumerate() {
             let (stop, stats) = (audio_stop.clone(), stats.clone());
+            let life = handle.clone();
+            let child = child.clone();
+            // Every track carries the same mixer timeline; one of them is enough for A/V drift.
+            let drift_track = index == 0;
             audio_threads.push(thread::Builder::new().name("output-audio".into()).spawn(
                 move || {
                     let deadline = Instant::now() + Duration::from_secs(15);
@@ -898,25 +1006,47 @@ impl Output {
                     // seconds. Keep the audio from that wait (instead of letting the mixer drop it) so the
                     // sound starts with the first picture rather than seconds ahead of it.
                     let mut early: Vec<AudioChunk> = Vec::new();
+                    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                    let mut give_up_at: Option<Instant> = None;
                     let mut sock = loop {
                         while let Ok(chunk) = rx.try_recv() {
                             early.push(chunk);
                         }
-                        match TcpStream::connect(("127.0.0.1", port)) {
+                        let stopping = stop.load(Ordering::Relaxed);
+                        let retry = if stopping {
+                            // The stop arrived before FFmpeg opened this input. Keep trying for a
+                            // short window: FFmpeg may be blocked accepting it right now, and the
+                            // connection below is what releases that accept. Once the child has
+                            // exited there is nothing left to release.
+                            let give_up =
+                                *give_up_at.get_or_insert_with(|| Instant::now() + CONNECT_ON_STOP);
+                            let alive =
+                                child.lock().try_wait().is_ok_and(|status| status.is_none());
+                            alive && Instant::now() < give_up
+                        } else {
+                            Instant::now() < deadline
+                        };
+                        // A bounded connect: a port in a transitional state (after a resume, or a
+                        // listener that has just gone) can otherwise block inside the OS for many
+                        // seconds, well past Stop's grace.
+                        match TcpStream::connect_timeout(&address, Duration::from_millis(250)) {
                             Ok(s) => break s,
-                            Err(_)
-                                if Instant::now() < deadline && !stop.load(Ordering::Relaxed) =>
-                            {
-                                thread::sleep(Duration::from_millis(20))
-                            }
+                            Err(_) if retry => thread::sleep(Duration::from_millis(20)),
                             Err(e) => {
-                                if !stop.load(Ordering::Relaxed) {
+                                if !stopping {
                                     stats.fail(&format!("FFmpeg audio input never opened: {e}"));
+                                    life.failed();
                                 }
                                 return;
                             }
                         }
                     };
+                    if stop.load(Ordering::Relaxed) {
+                        // Connect-and-close: FFmpeg was waiting for this client. The shut socket
+                        // gives it an immediate EOF, so the finalise proceeds instead of waiting.
+                        let _ = sock.shutdown(Shutdown::Both);
+                        return;
+                    }
                     let _ = sock.set_nodelay(true);
                     let mut bytes = Vec::with_capacity(480 * 2 * 4);
                     for chunk in early.drain(..) {
@@ -926,6 +1056,9 @@ impl Output {
                         }
                         if sock.write_all(&bytes).is_err() {
                             return;
+                        }
+                        if drift_track {
+                            stats.record_audio_frames((chunk.len() / 2) as u64);
                         }
                     }
                     while !stop.load(Ordering::Relaxed) {
@@ -938,6 +1071,9 @@ impl Output {
                         }
                         if sock.write_all(&bytes).is_err() {
                             break;
+                        }
+                        if drift_track {
+                            stats.record_audio_frames((chunk.len() / 2) as u64);
                         }
                     }
                     let _ = sock.shutdown(Shutdown::Both);
@@ -988,16 +1124,19 @@ impl Output {
             video_closed,
             owed_frames: owed,
             stats,
+            fps: cfg.video.fps.max(1),
+            handle,
+            stop_lock: Mutex::new(()),
             keyframes,
             child,
             audio_stop,
-            threads: {
+            threads: Mutex::new(Some({
                 let mut t = vec![video_thread, log_thread];
                 t.extend(audio_threads);
                 t
-            },
+            })),
             target: cfg.target,
-            started: Instant::now(),
+            started,
         })
     }
 
@@ -1045,14 +1184,45 @@ impl Output {
             Ok(Some(status)) => {
                 if !status.success() {
                     self.stats.fail(&format!("FFmpeg exited with {status}"));
+                    self.handle.failed();
                 } else {
                     self.stats.running.store(false, Ordering::Relaxed);
+                    self.handle.stopped();
                 }
                 false
             }
             Ok(None) => true,
             Err(_) => false,
         }
+    }
+
+    /// A cheap handle to this output's phase, counters and terminal report. It survives the output
+    /// being stopped and dropped, so a shell can read the final bytes after `stop` returned.
+    pub fn handle(&self) -> OutputHandle {
+        self.handle.clone()
+    }
+
+    /// The output's phase and live counters (see [`OutputHandle::state`]).
+    pub fn state(&self) -> OutputState {
+        self.handle.state()
+    }
+
+    /// Bytes the muxer has produced so far (FFmpeg's `size=`, monotonic). 0 until FFmpeg reports
+    /// its first progress line; the raw bytes handed to FFmpeg's input are `stats.bytes_piped`.
+    pub fn bytes_written(&self) -> u64 {
+        self.stats.muxer_bytes()
+    }
+
+    /// The muxer's current bitrate (kbit/s), as FFmpeg reports it. 0 until the first line.
+    pub fn bitrate_kbps(&self) -> f32 {
+        self.stats.bitrate_kbps()
+    }
+
+    /// Current A/V drift in milliseconds (video timeline minus audio), or `None` until both have
+    /// reached FFmpeg. See [`OutputStats::av_drift_ms`]; the final figure is in
+    /// [`StopReport::drift_ms`].
+    pub fn av_drift_ms(&self) -> Option<f32> {
+        self.stats.av_drift_ms(self.fps)
     }
 
     /// True when the video arrives already compressed (Ferrous's own GPU encoder).
@@ -1141,64 +1311,125 @@ impl Output {
     }
 
     /// Stops gracefully: closes both inputs so FFmpeg flushes and finalises,
-    /// then waits up to 15 s before killing it.
-    pub fn stop(mut self) -> anyhow::Result<()> {
-        self.shutdown()
+    /// then waits up to 15 s before killing it. The `anyhow` result is the same
+    /// shape it has always had; [`stop_report`](Self::stop_report) carries the
+    /// final byte count and terminal status.
+    ///
+    /// Idempotent: a second call returns the first call's outcome without
+    /// touching FFmpeg again, so an explicit stop followed by a `Drop` (or two
+    /// control paths racing) finalises once.
+    pub fn stop(&self) -> anyhow::Result<()> {
+        self.stop_report().result()
     }
 
-    fn shutdown(&mut self) -> anyhow::Result<()> {
-        self.video_tx.take();
+    /// Stops the output and reports what the stop finally did: the terminal
+    /// [`StopStatus`], the final bytes on disk / muxed for a stream, and the
+    /// error if finalising failed.
+    pub fn stop_report(&self) -> StopReport {
+        let _serial = self.stop_lock.lock();
+        if let Some(report) = self.handle.stop_report() {
+            return report;
+        }
+        self.handle.stopping();
         self.video_closed.store(true, Ordering::Relaxed);
         self.audio_stop.store(true, Ordering::Relaxed);
+        let threads = self.threads.lock().take().unwrap_or_default();
         let deadline = Instant::now() + STOP_GRACE;
+        let hard_deadline = deadline + STOP_JOIN_GRACE;
         // The writer threads can be stuck in a pipe write if FFmpeg has stopped reading (a stalled
         // network stream, say). Waiting for them with no limit would freeze whoever pressed Stop,
         // so past the deadline FFmpeg is killed, which fails the writes and lets the threads end.
+        // Threads that still do not end are detached after the join grace: Stop stays bounded even
+        // if an OS call never returns.
         let mut killed = false;
-        while self.threads.iter().any(|t| !t.is_finished()) {
-            if !killed && Instant::now() > deadline {
+        while threads.iter().any(|t| !t.is_finished()) {
+            let now = Instant::now();
+            if !killed && now >= deadline {
                 let _ = self.child.lock().kill();
                 killed = true;
             }
+            if now >= hard_deadline {
+                break;
+            }
             thread::sleep(Duration::from_millis(20));
         }
-        for t in self.threads.drain(..) {
-            let _ = t.join();
+        for t in threads {
+            if t.is_finished() {
+                let _ = t.join();
+            } else {
+                // Its `Arc`s keep the stats alive; the child is already gone.
+                log::warn!("output stop: a writer thread did not finish; detaching it");
+            }
         }
+        let mut error: Option<String> = None;
         if killed {
             let _ = self.child.lock().wait();
-            self.stats.running.store(false, Ordering::Relaxed);
-            anyhow::bail!("FFmpeg didn't finish in time and was killed");
-        }
-        loop {
-            let mut child = self.child.lock();
-            match child.try_wait()? {
-                Some(status) => {
-                    self.stats.running.store(false, Ordering::Relaxed);
-                    if status.success() {
-                        return Ok(());
+            error = Some("FFmpeg didn't finish in time and was killed".to_string());
+        } else {
+            loop {
+                let mut child = self.child.lock();
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if !status.success() {
+                            error = Some(format!(
+                                "FFmpeg exited with {status}: {}",
+                                self.stats.last_error()
+                            ));
+                        }
+                        break;
                     }
-                    anyhow::bail!("FFmpeg exited with {status}: {}", self.stats.last_error());
+                    Ok(None) if Instant::now() > deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        error = Some("FFmpeg didn't finish in time and was killed".to_string());
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        error = Some(format!("waiting for FFmpeg failed: {e}"));
+                        break;
+                    }
                 }
-                None if Instant::now() > deadline => {
-                    let _ = child.kill();
-                    self.stats.running.store(false, Ordering::Relaxed);
-                    anyhow::bail!("FFmpeg didn't finish in time and was killed");
-                }
-                None => {}
+                drop(child);
+                thread::sleep(Duration::from_millis(50));
             }
-            drop(child);
-            thread::sleep(Duration::from_millis(50));
         }
+        self.stats.running.store(false, Ordering::Relaxed);
+        // A failure a writer thread recorded (a pipe that broke mid-recording) still makes the
+        // finalise a failure even when FFmpeg itself then exited cleanly.
+        if error.is_none() {
+            error = self.stats.failure().map(|failure| failure.message);
+        }
+        let frames_written = self.stats.frames_written.load(Ordering::Relaxed);
+        let status = if error.is_some() {
+            StopStatus::StoppedWithError
+        } else if frames_written == 0 {
+            // Nothing reached the muxer: there is no recording to speak of, so this is a cancelled
+            // start rather than a stopped output.
+            StopStatus::Cancelled
+        } else {
+            StopStatus::Stopped
+        };
+        let report = StopReport {
+            status,
+            bytes_written: self.handle.final_bytes(),
+            bytes_piped: self.stats.bytes_piped.load(Ordering::Relaxed),
+            frames_written,
+            elapsed: self.started.elapsed(),
+            drift_ms: self.stats.av_drift_ms(self.fps),
+            error,
+        };
+        self.handle.finished(&report);
+        report
     }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
-        if !self.threads.is_empty() {
-            if let Err(e) = self.shutdown() {
-                log::warn!("output stop: {e}");
-            }
+        // `stop_report` is idempotent and cheap once the output was stopped explicitly.
+        let report = self.stop_report();
+        if let Some(error) = &report.error {
+            log::warn!("output stop: {error}");
         }
     }
 }
@@ -1316,6 +1547,19 @@ fn redact(argv: &[String]) -> Vec<String> {
                 a.clone()
             }
         })
+        .collect()
+}
+
+/// The MPEG-TS segment files already in a replay directory, so a cancelled start removes only the
+/// segments it created.
+fn segment_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "ts"))
         .collect()
 }
 
@@ -1779,5 +2023,372 @@ mod tests {
     fn redacts_keys() {
         let r = redact(&["rtmp://live.twitch.tv/app/live_123_secret".into()]);
         assert_eq!(r[0], "rtmp://live.twitch.tv/app/****");
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrous-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn small_config(path: PathBuf) -> OutputConfig {
+        let mut c = cfg("libx264", ConversionMode::Ferrous);
+        c.ffmpeg = "ffmpeg".into();
+        c.video = VideoSettings {
+            base_width: 320,
+            base_height: 180,
+            output_width: 320,
+            output_height: 180,
+            fps: 30,
+            conversion: ConversionMode::Ferrous,
+            ..Default::default()
+        };
+        c.target = Target::File {
+            path,
+            format: RecordingFormat::Mkv,
+        };
+        c
+    }
+
+    fn feed(out: &Output, tx: &crossbeam_channel::Sender<AudioChunk>, frames: u32) {
+        for _ in 0..frames {
+            for _ in 0..2 {
+                let _ = tx.send(Arc::new(vec![0f32; 480 * 2]));
+            }
+            out.push_frame(&VideoFrame::solid(320, 180, [1, 2, 3, 255]));
+            std::thread::sleep(Duration::from_millis(33));
+        }
+    }
+
+    /// The stop report is the completion signal: by the time it exists FFmpeg has flushed, the
+    /// bytes are the file's final size, and a second stop returns the same report without touching
+    /// the file again.
+    #[test]
+    fn stop_report_carries_the_final_bytes_and_is_idempotent() {
+        if ffmpeg::command(Path::new("ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = test_dir("stop-report");
+        let path = dir.join("clip.mkv");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let out = Output::start(small_config(path.clone()), vec![rx]).unwrap();
+        let events = out.handle().events();
+        feed(&out, &tx, 8);
+        let report = out.stop_report();
+        assert_eq!(report.status, StopStatus::Stopped, "{report:?}");
+        assert!(report.frames_written > 0);
+        let on_disk = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(report.bytes_written, on_disk);
+        assert_eq!(out.handle().state().phase, OutputPhase::Stopped);
+
+        // Idempotent: no second finalise, the cached report comes back unchanged.
+        let again = out.stop();
+        assert!(again.is_ok());
+        let again = out.stop_report();
+        assert_eq!(again.status, report.status);
+        assert_eq!(again.bytes_written, report.bytes_written);
+        assert_eq!(again.frames_written, report.frames_written);
+
+        // The terminal event carries the same report the caller got.
+        let seen: Vec<_> = events.try_iter().collect();
+        assert!(
+            seen.iter().any(|e| e.phase == OutputPhase::Running),
+            "{seen:?}"
+        );
+        let terminal = seen.iter().rev().find(|e| e.stop.is_some()).unwrap();
+        assert_eq!(terminal.phase, OutputPhase::Stopped);
+        assert_eq!(terminal.bytes_written, report.bytes_written);
+        drop(out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A start cancelled before it spawns leaves no child, no thread and no file.
+    #[test]
+    fn a_cancelled_start_creates_nothing() {
+        if ffmpeg::command(Path::new("ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = test_dir("cancel-start");
+        let path = dir.join("never.mkv");
+        let cancel = StartCancel::new();
+        cancel.cancel();
+        let started = Output::start_cancellable(small_config(path.clone()), vec![], &cancel);
+        match started {
+            Ok(out) => {
+                let _ = out.stop();
+                panic!("a cancelled start must not return an output");
+            }
+            Err(error) => assert!(format!("{error}").contains("cancelled"), "{error}"),
+        }
+        assert!(!path.exists(), "a cancelled start left a file behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The replay status reports the ring's contents from the directory it already writes, without
+    /// a timer: segments appear as FFmpeg cuts them.
+    #[test]
+    fn replay_status_reports_the_held_segments() {
+        if ffmpeg::command(Path::new("ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = test_dir("replay-status");
+        let ring = dir.join("ring");
+        std::fs::create_dir_all(&ring).unwrap();
+        let mut c = small_config(dir.join("unused.mkv"));
+        c.target = Target::Replay {
+            dir: ring.clone(),
+            segment_secs: 1,
+            count: 8,
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let out = Output::start(c, vec![rx]).unwrap();
+        feed(&out, &tx, 45);
+        std::thread::sleep(Duration::from_millis(400));
+        let held = out.handle().replay().expect("a replay output has a ring");
+        assert_eq!(held.segment_secs, 1);
+        assert_eq!(held.segments_retained, 8);
+        assert!(held.segments >= 1, "{held:?}");
+        assert_eq!(out.state().phase, OutputPhase::Running);
+        let report = out.stop_report();
+        assert_eq!(report.status, StopStatus::Stopped, "{report:?}");
+        assert!(report.bytes_written > 0);
+        // Stopped, the segments are closed and their sizes are final: the ring can report them
+        // exactly (while it runs, FFmpeg's AVIO buffer may still hold a small segment).
+        let held = out.handle().replay().unwrap();
+        assert!(held.bytes > 0, "{held:?}");
+        assert_eq!(held.bytes, report.bytes_written);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    fn fake_muxer(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("fake-ffmpeg.cmd");
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn fake_muxer(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-ffmpeg.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// ENOSPC at the muxer: the writer's pipe breaks and FFmpeg's "No space left on device" line
+    /// arrives about then. The stop must be `StoppedWithError` naming the disk, classified `Disk`
+    /// (which `is_recoverable` refuses, so M3 does not spin), and the writer must not keep trying.
+    #[test]
+    fn a_full_disk_muxer_stops_with_the_disk_error_and_is_not_retried() {
+        let dir = test_dir("enospc");
+        #[cfg(windows)]
+        let fake = fake_muxer(
+            &dir,
+            "@echo off\r\necho No space left on device 1>&2\r\nexit /b 1\r\n",
+        );
+        #[cfg(unix)]
+        let fake = fake_muxer(&dir, "echo 'No space left on device' >&2\nexit 1\n");
+        let mut c = small_config(dir.join("clip.mkv"));
+        c.ffmpeg = fake;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let out = match Output::start(c, vec![rx]) {
+            Ok(out) => out,
+            Err(error) => {
+                eprintln!("skipping: cannot spawn the fake muxer: {error}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        feed(&out, &tx, 4);
+        let report = out.stop_report();
+        assert_eq!(report.status, StopStatus::StoppedWithError, "{report:?}");
+        let error = report.error.as_deref().unwrap_or_default();
+        assert!(
+            error.to_ascii_lowercase().contains("no space left"),
+            "the stop must name the disk: {error}"
+        );
+        let failure = out.failure().expect("the writer recorded a failure");
+        assert_eq!(failure.class, FailureClass::Disk, "{failure:?}");
+        assert!(
+            !crate::recovery::is_recoverable(&failure),
+            "a full disk must not be retried: {failure:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A device loss is injected at the exact seam the engine's M2 rebuild uses (`stats`
+    /// failure), and separately the writer path is taken through a real FFmpeg. The output must
+    /// stop with `Failed` (naming the cause), keep every byte it wrote, leave a decodable partial
+    /// file, and start again afterwards.
+    #[test]
+    fn an_injected_device_loss_keeps_the_bytes_and_the_output_starts_again() {
+        if ffmpeg::command(Path::new("ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = test_dir("write-failure");
+        let path = dir.join("first.mkv");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let out = Output::start(small_config(path.clone()), vec![rx]).unwrap();
+        feed(&out, &tx, 12);
+        // The engine's device-loss/rebuild seam: an external component names the failure. The
+        // writer must not hang and the report must carry it.
+        out.stats.fail_classified(
+            FailureClass::Device,
+            "injected device loss at the writer seam",
+        );
+        assert!(!out.is_running(), "a failed output reports not running");
+        let report = out.stop_report();
+        assert_eq!(report.status, StopStatus::StoppedWithError, "{report:?}");
+        let error = report.error.as_deref().unwrap_or_default();
+        assert!(error.contains("injected device loss"), "{error}");
+        let on_disk = std::fs::metadata(&path).unwrap().len();
+        assert!(on_disk > 0, "the partial recording was kept");
+        assert_eq!(report.bytes_written, on_disk);
+        assert!(report.frames_written > 0);
+        // The part written before the failure still decodes: the header was not truncated.
+        let decoded = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-frames:v", "1", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "partial file did not decode: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        // Startable again: a new output records normally after the failure.
+        let second = dir.join("second.mkv");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let again = Output::start(small_config(second.clone()), vec![rx]).unwrap();
+        feed(&again, &tx, 6);
+        let clean = again.stop_report();
+        assert_eq!(clean.status, StopStatus::Stopped, "{clean:?}");
+        assert!(clean.bytes_written > 0);
+        assert_eq!(
+            clean.bytes_written,
+            std::fs::metadata(&second).unwrap().len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stop report carries the A/V drift a soak can assert: 3 s of 30 fps video with exactly
+    /// 1/30 s of audio per frame must stay within a few frames of zero.
+    #[test]
+    fn stop_report_reports_av_drift() {
+        if ffmpeg::command(Path::new("ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = test_dir("av-drift");
+        let path = dir.join("drift.mkv");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let out = Output::start(small_config(path), vec![rx]).unwrap();
+        let frames = 90;
+        for _ in 0..frames {
+            // 1600 stereo sample frames is exactly 1/30 s at 48 kHz.
+            let _ = tx.send(Arc::new(vec![0f32; 1600 * 2]));
+            out.push_frame(&VideoFrame::solid(320, 180, [1, 2, 3, 255]));
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        // A full queue repays skipped frames; wait for the video timeline to catch up before stop
+        // so the test measures drift, not a queue backlog.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while out.stats.frames_written.load(Ordering::Relaxed) < frames && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let report = out.stop_report();
+        let drift = report.drift_ms.expect("audio and video both ran");
+        println!("A/V drift over 3 s at 30 fps: {drift:.1} ms");
+        assert!(drift.abs() < 100.0, "A/V drift {drift:.1} ms");
+        assert!(report.frames_written >= frames);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stop is bounded even when the muxer never exits on its own: FFmpeg is killed after
+    /// `STOP_GRACE`, and the writer threads are detached after `STOP_JOIN_GRACE`. The fake muxer
+    /// ignores stdin and spins in one process, so the pipe write really is stuck.
+    #[test]
+    fn stop_is_bounded_when_the_muxer_never_exits() {
+        let dir = test_dir("stop-bound");
+        #[cfg(windows)]
+        let fake = fake_muxer(
+            &dir,
+            "@echo off\r\necho %* | findstr /c:nullsrc >nul\r\nif not errorlevel 1 exit /b 0\r\n:loop\r\nfor /l %%i in (1,1,2000000) do set \"x=%%i\"\r\ngoto loop\r\n",
+        );
+        #[cfg(unix)]
+        let fake = fake_muxer(
+            &dir,
+            "case \"$*\" in *nullsrc*) exit 0;; esac\nexec sleep 60\n",
+        );
+        let mut c = small_config(dir.join("wedged.mkv"));
+        c.ffmpeg = fake;
+        // Bigger frames so the pipe fills and the writer blocks in write_all.
+        c.video = VideoSettings {
+            base_width: 1280,
+            base_height: 720,
+            output_width: 1280,
+            output_height: 720,
+            fps: 30,
+            conversion: ConversionMode::Ffmpeg,
+            ..Default::default()
+        };
+        let out = match Output::start(c, vec![]) {
+            Ok(out) => out,
+            Err(error) => {
+                eprintln!("skipping: cannot spawn the fake muxer: {error}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        let frame = VideoFrame::solid(1280, 720, [1, 2, 3, 255]);
+        for _ in 0..40 {
+            out.push_frame(&frame);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = Instant::now();
+        let report = out.stop_report();
+        let took = started.elapsed();
+        assert!(
+            took <= STOP_BOUND + Duration::from_secs(1),
+            "stop took {took:?}, bound {STOP_BOUND:?}"
+        );
+        assert_eq!(report.status, StopStatus::StoppedWithError, "{report:?}");
+        assert!(
+            report
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("killed"),
+            "{:?}",
+            report.error
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

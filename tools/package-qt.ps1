@@ -20,8 +20,10 @@
     and a resolver here only if its source is not already expressible.
 
     The Rust FFI DLLs are not built here. Run
-    `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi -p ferrous-migrate-ffi -p ferrous-filters-ffi -p ferrous-multiview-ffi -p ferrous-vertical-ffi -p ferrous-hotkeys-ffi -p ferrous-remote-ffi -p ferrous-remote-dispatch-ffi`
-    (or use -SkipBuild with an existing ui-qt build) before packaging.
+    `cargo build --release -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi -p ferrous-migrate-ffi -p ferrous-filters-ffi -p ferrous-multiview-ffi -p ferrous-vertical-ffi -p ferrous-hotkeys-ffi -p ferrous-remote-ffi -p ferrous-remote-dispatch-ffi -p ferrous-update-ffi`
+    (or use -SkipBuild with an existing ui-qt build) before packaging. The update
+    verifier (ferrous_update_ffi.dll) is staged like the others but loaded
+    lazily on the first "Check for updates", not at launch.
     The virtual camera source and the OBS plugin host are small helper builds
     that no list above covers, so they are built on demand when
     target\release lacks them.
@@ -63,6 +65,26 @@
 
 .PARAMETER VcVars
     Optional explicit path to vcvars64.bat. Auto-detected with vswhere otherwise.
+
+.PARAMETER Sign
+    Sign the staged ferrous_qt.exe, ferrous_*.dll (the FFI DLLs plus
+    ferrous_vcam.dll) and ferrous-obs-host.exe with the self-signed certificate
+    from tools/ferrous-sign.ps1 after windeployqt and before the zip. Off by
+    default: an unsigned dogfood build still packages. The Setup is signed
+    separately, after ISCC (tools/ferrous-sign.ps1 Sign -SetupOnly). See
+    docs/SIGNING.md; self-signing does not remove SmartScreen.
+
+.PARAMETER SignThumbprint
+    Certificate thumbprint to sign with. Default: the thumbprint in the metadata
+    file tools/ferrous-sign.ps1 New-Cert writes beside its PFX.
+
+.PARAMETER TimestampUrl
+    RFC 3161 timestamp server for -Sign. Default http://timestamp.digicert.com.
+
+.PARAMETER SignAllowUntrusted
+    Accept a signature by the expected certificate whose chain is not trusted on
+    this machine (a build PC that has not run Trust). An unsigned, tampered or
+    wrong-certificate file still fails.
 #>
 [CmdletBinding()]
 param(
@@ -80,7 +102,19 @@ param(
     # ffmpeg.exe to bundle. Defaults to $env:FFMPEG_BIN (CI's pinned action), then
     # dist\ffmpeg.exe, then PATH. The Qt payload must ship it: without FFmpeg the
     # installed shell can record nothing (docs/FFMPEG-STRATEGY.md, option A).
-    [string]$FfmpegPath
+    [string]$FfmpegPath,
+    # Opt-in self-signed Authenticode signing of the staged exe + ferrous DLLs,
+    # after windeployqt and before the zip. Off by default so unsigned dogfood
+    # builds keep working; see docs/SIGNING.md. This does not remove SmartScreen.
+    [switch]$Sign,
+    # Certificate thumbprint; default is the thumbprint recorded in the metadata
+    # beside the PFX (tools/ferrous-sign.ps1 New-Cert writes it).
+    [string]$SignThumbprint,
+    [string]$TimestampUrl = 'http://timestamp.digicert.com',
+    # Accept "signed by the expected certificate, chain not trusted on this
+    # machine" as a pass. Never accepts an unsigned or tampered file. Run
+    # tools/ferrous-sign.ps1 Trust on the build machine to avoid needing this.
+    [switch]$SignAllowUntrusted
 )
 
 $ErrorActionPreference = 'Stop'
@@ -1222,6 +1256,43 @@ Copy-KddwLicenses -StagingDir $Staging -InstallPrefix $KddwInstallPrefix `
     -BuildPrefix $KddwBuildPrefix -SourceDir $KddwSourceDir
 
 # ---------------------------------------------------------------------------
+# Optional self-signed signing (docs/SIGNING.md)
+# ---------------------------------------------------------------------------
+
+$signSummary = 'no (unsigned build)'
+if ($Sign) {
+    Write-Step 'Signing the staged payload (self-signed Authenticode)'
+    $signScript = Join-Path $PSScriptRoot 'ferrous-sign.ps1'
+    Assert-PathExists $signScript 'tools/ferrous-sign.ps1'
+
+    # Exactly what ships first-party: the shell, every ferrous_*.dll (the FFI
+    # DLLs and ferrous_vcam.dll) and the OBS plugin host. Qt, KDDockWidgets,
+    # WebView2Loader.dll and ffmpeg.exe stay as upstream produced them.
+    $signTargets = @(
+        (Join-Path $Staging 'ferrous_qt.exe')
+        (Join-Path $Staging 'ferrous-obs-host.exe')
+    ) + @(Get-ChildItem -LiteralPath $Staging -File -Filter 'ferrous_*.dll' |
+            Sort-Object Name | ForEach-Object { $_.FullName })
+
+    $signParams = @{
+        Mode         = 'Sign'
+        Path         = $signTargets
+        TimestampUrl = $TimestampUrl
+    }
+    if ($SignThumbprint) { $signParams.Thumbprint = $SignThumbprint }
+    if ($SignAllowUntrusted) { $signParams.AllowUntrustedChain = $true }
+
+    & $signScript @signParams
+    if ($LASTEXITCODE -ne 0) {
+        throw ("Signing the staged payload failed (exit $LASTEXITCODE). " +
+            'Run tools\ferrous-sign.ps1 Verify for the per-file reason; on a build ' +
+            'machine that has not trusted the certificate, run Trust once or pass ' +
+            '-SignAllowUntrusted. See docs/SIGNING.md.')
+    }
+    $signSummary = 'yes (self-signed; docs/SIGNING.md)'
+}
+
+# ---------------------------------------------------------------------------
 # Post-deploy checks
 # ---------------------------------------------------------------------------
 
@@ -1271,6 +1342,7 @@ Write-Host "  Migration   : staged with the FFI payload"
 Write-Host "  Virtual cam : ferrous_vcam.dll staged (needs regsvr32, see installer)"
 Write-Host "  OBS host    : ferrous-obs-host.exe staged beside the shell"
 Write-Host "  Remote      : staged with the FFI payload"
+Write-Host "  Update FFI  : ferrous_update_ffi.dll staged (lazy-loaded verifier)"
 Write-Host "  KDDW qmldir : $($evidence.KddwQmlFrom)"
 if ($evidence.KddwQmlFrom -ne 'staging') {
     Write-Host ('  note: this dev build still resolves com.kdab.dockwidgets ' +
@@ -1315,4 +1387,9 @@ Write-Host "  folder size: $folderSizeMb MB"
 Write-Host "  zip    : $zipPath"
 Write-Host "  zip size   : $zipSizeMb MB"
 Write-Host "  verify : $evidenceDir"
+Write-Host "  signed : $signSummary"
 Write-Host "  deploy log: $windeployLog"
+if ($Sign) {
+    Write-Host '  note   : self-signed Authenticode is tamper evidence, not SmartScreen reputation.'
+    Write-Host '           Sign the Setup after ISCC: tools\ferrous-sign.ps1 Sign -SetupOnly'
+}

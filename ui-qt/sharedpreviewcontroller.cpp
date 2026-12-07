@@ -31,6 +31,12 @@ SharedPreviewController::SharedPreviewController(EngineBridge *bridge, QObject *
     if (m_bridge) {
         connect(m_bridge, &EngineBridge::gpuChanged, this,
                 &SharedPreviewController::foldGpuState);
+        // The shell's one exposure signal (AUDIT-PREVIEW C5): the ring is a request, and a request
+        // nothing can show keeps the engine composing. Withdraw it while the window is not exposed
+        // and re-issue the show request on the transition.
+        connect(m_bridge, &EngineBridge::previewExposureChanged, this,
+                [this](bool exposed) { setWindowExposed(exposed); });
+        setWindowExposed(m_bridge->previewExposed());
     }
     foldGpuState();
 
@@ -87,6 +93,10 @@ int SharedPreviewController::height() const
 QString SharedPreviewController::pathText() const
 {    if (!m_enabled)
         return QStringLiteral("preview disabled");
+    // The stats line is the manual test's evidence: name the exposure pause instead of reporting a
+    // fallback the pane was told to stop.
+    if (!m_windowExposed)
+        return QStringLiteral("paused (window not exposed)");
     if (m_enginePath)
         return QStringLiteral("engine shared texture");
     if (m_engine) {
@@ -107,20 +117,23 @@ void SharedPreviewController::setEnabled(bool enabled)
         return;
     m_enabled = enabled;
 
+    // The feature switch is ANDed with what the pane can actually show: enabling the preview while
+    // the window is not exposed must not start a producer nothing can display.
+    const bool request = enabled && paneShown();
     if (m_engine)
-        m_engine->setEnabled(enabled);
+        m_engine->setEnabled(request);
 
     // The engine's CPU preview is work, not a safety net. Only a pane that is on screen may ask for
     // it, and only when the shared ring is not the source; a disabled feature means the native
     // child-HWND fallback draws, and that path does read CPU frames.
-    applyCpuPreview(m_paneVisible && !ringIsSource(), true);
+    applyCpuPreview(paneShown() && !ringIsSource(), true);
 
     if (!m_local) {
         emit enabledChanged();
         return;
     }
 
-    if (enabled) {
+    if (request) {
         if (!m_local->isRunning()) {
             const int w = m_local->width() > 0 ? m_local->width() : 960;
             const int h = m_local->height() > 0 ? m_local->height() : 540;
@@ -149,18 +162,48 @@ void SharedPreviewController::setPaneVisible(bool visible)
     if (m_paneVisible == visible)
         return;
     m_paneVisible = visible;
+    applyPaneState();
 
-    // The ring is a request, not a subscription: withdraw it while nothing draws it, or the engine
-    // keeps composing the program canvas for a preview that is not on screen.
-    // Evidence hook (FERROUS_KEEP_RING=1): keep the ring requested while the pane is hidden, so the
-    // unheld-ring cost can be measured. Never set in normal use.
+    qInfo().noquote() << "[shared-preview] pane" << (visible ? "shown" : "hidden")
+                      << "| ring"
+                      << ((m_engine && m_engine->enabled()) ? "requested" : "withdrawn")
+                      << "| window" << (m_windowExposed ? "exposed" : "occluded");
+    emit paneVisibleChanged();
+}
+
+void SharedPreviewController::setWindowExposed(bool exposed)
+{
+    if (m_windowExposed == exposed)
+        return;
+    m_windowExposed = exposed;
+    applyPaneState();
+
+    qInfo().noquote() << "[shared-preview] window" << (exposed ? "exposed" : "not exposed")
+                      << "| pane" << (m_paneVisible ? "shown" : "hidden")
+                      << "| ring"
+                      << ((m_engine && m_engine->enabled()) ? "requested" : "withdrawn");
+    emit windowExposedChanged();
+}
+
+// One place for the pane's request state. `paneShown()` is the dock's visibility *and* the window's
+// exposure: while either is false the ring is withdrawn and the local 60 Hz producer is paused, and
+// when both are true again the same setEnabled(true) path runs that a freshly shown dock runs, so
+// the engine publishes a new generation and the pane paints it.
+void SharedPreviewController::applyPaneState()
+{
+    const bool shown = paneShown();
+
+    // Evidence hook (FERROUS_KEEP_RING=1): keep the ring requested while nothing can show it, so
+    // the unheld-ring cost can be measured. Never set in normal use; it deliberately also bypasses
+    // the exposure gate.
     static const bool keepRing = qEnvironmentVariableIsSet("FERROUS_KEEP_RING");
+    const bool request = m_enabled && (shown || keepRing);
     if (m_engine)
-        m_engine->setEnabled(m_enabled && (visible || keepRing));
+        m_engine->setEnabled(request);
 
-    // The local gradient is a 60 Hz D3D11 producer; it must not run for a hidden pane either.
+    // The local gradient is a 60 Hz D3D11 producer; it must not run for a pane nobody can see.
     if (m_local) {
-        if (m_enabled && visible) {
+        if (request) {
             if (!m_local->isRunning()) {
                 const int w = m_local->width() > 0 ? m_local->width() : 960;
                 const int h = m_local->height() > 0 ? m_local->height() : 540;
@@ -173,20 +216,18 @@ void SharedPreviewController::setPaneVisible(bool visible)
         }
     }
 
-    applyCpuPreview(m_paneVisible && !ringIsSource(), true);
+    applyCpuPreview(shown && !ringIsSource(), true);
 
-    if (visible) {
+    if (shown) {
         m_statusText = QStringLiteral("shared texture starting");
     } else {
         m_active = false;
         m_enginePath = false;
-        m_statusText = QStringLiteral("shared texture paused");
+        m_statusText = m_windowExposed
+                           ? QStringLiteral("shared texture paused")
+                           : QStringLiteral("preview paused (window not exposed)");
     }
 
-    qInfo().noquote() << "[shared-preview] pane" << (visible ? "shown" : "hidden")
-                      << "| ring"
-                      << ((m_engine && m_engine->enabled()) ? "requested" : "withdrawn");
-    emit paneVisibleChanged();
     emit producerChanged();
     emit statsChanged();
 }
@@ -432,17 +473,23 @@ void SharedPreviewController::onStatsTick()
 
     // The pane draws exactly one producer. While the engine ring is the source, the local BGRA
     // gradient is not on screen: pausing it stops a 60 Hz D3D11 render for a texture nobody samples.
-    // It is resumed the moment the path falls back (engine stalled/unsupported/disabled), so the
-    // fallback still has frames.
+    // It is resumed the moment the path falls back (engine stalled/unsupported/disabled) and the
+    // pane can be seen, so the fallback still has frames.
     if (pathChanged && m_local) {
-        if (m_enginePath) {
+        if (m_enginePath || !paneShown()) {
             m_local->setPaused(true);
         } else if (m_enabled) {
             m_local->setPaused(false);
         }
     }
 
-    if (m_enginePath) {
+    if (!m_windowExposed) {
+        // Nothing can show the picture: the producer was withdrawn by applyPaneState, so the readout
+        // is the paused state rather than a stalled fallback.
+        m_fps = 0.0;
+        m_active = false;
+        m_statusText = QStringLiteral("preview paused (window not exposed)");
+    } else if (m_enginePath) {
         m_fps = m_engine->fps();
         m_producerInfo = m_engine->detail();
         m_active = true;
@@ -484,8 +531,9 @@ void SharedPreviewController::onStatsTick()
     }
 
     // Last-resort fallback: neither the engine ring nor the local D3D11
-    // producer has produced a frame. The child-HWND path still works.
-    if (!m_nativeRequested && m_enabled && m_started.elapsed() > 6000
+    // producer has produced a frame. The child-HWND path still works. Never while nothing can show
+    // it: an occluded/hidden pane must not open the native fallback either.
+    if (paneShown() && !m_nativeRequested && m_enabled && m_started.elapsed() > 6000
         && !m_enginePath && m_local->frames() == 0
         && (!m_engine || !m_engine->supported())) {
         m_nativeRequested = true;
@@ -498,8 +546,8 @@ void SharedPreviewController::onStatsTick()
     // gradient, native child fallback, disabled pane, unsupported/LUID-mismatch
     // ring) may need the engine's CPU frames, so they are on before use.
     // Only the shared ring avoids the CPU preview, and only while the pane is on screen: a hidden
-    // pane wants neither path.
-    applyCpuPreview(m_paneVisible && !ringIsSource());
+    // or occluded pane wants neither path.
+    applyCpuPreview(paneShown() && !ringIsSource());
 
     qInfo().noquote()
         << QStringLiteral("[shared-preview-stats] path=%1 fps=%2 frames=%3 size=%4x%5 "

@@ -14,7 +14,9 @@ does not replace the binding documents it cites:
 - [QT-LICENSING.md](QT-LICENSING.md), [FFMPEG_SOURCE.md](FFMPEG_SOURCE.md) — licence obligations.
 
 Branch `ui/modern-shell`. The Qt shell is **not** the `dist` payload. Nothing in this list publishes,
-tags, signs or uploads anything, and no step writes `release/`, `dist/` or `dist-redist/`.
+tags or uploads anything, and no step writes `release/`, `dist/` or `dist-redist/`. Local self-signing
+is the opt-in packaging step in `docs/SIGNING.md`; it is not distribution signing and it does not
+remove SmartScreen.
 
 ## How to read the status tags
 
@@ -80,6 +82,17 @@ problem, drop, clipboard) and `80d439b` (dogfood manifest). Its gate: full `--ve
 0 failures / 643.2 s, 223 assertions, RESULT=PASS** (`ui-qt\build\verify\verify-batch4.err.log`), on
 the build-tree exe.
 
+The **finish batch** is the post-beta feature lanes L1–L14 (`docs/wip/ui-parity/FINISH-QUEUE.md`):
+Studio Mode, projector output (programme, source, concurrent consumers), the transitions GPU mix,
+direct canvas editing on both canvases, soundboard playback, the OBS plugin UI, the accessibility/DPI
+pass, Stats ENCODE, the master monitor/limiter, the GitHub update check, the snapshot/vertical PVW and
+the read-only pipeline audits. Committed lanes name their commits in their docs (`10c2ca2` Studio Mode
+and projectors, `1661e7a` transitions GPU mix); the lane record's own gate is **677 ticks / 0
+failures / 850.4 s**, a11y 140 stops / 0 unnamed, 0 contrast failures, `pipeline-budget` PASS. Before
+the freeze, record the commit that contains each lane — the worktree still carries uncommitted
+`ui-qt/` and `crates/` changes — and keep the post-beta ones out of the gates per §0.5 and
+`BETA-SCOPE.md`.
+
 The preview C1/C2 experiment **is** part of the second batch (`c30bf9b`); the earlier attempts are
 kept with their measurements in `docs/wip/perf/PREVIEW-CADENCE-ATTEMPT.md` and must not be
 resurrected from those notes.
@@ -104,6 +117,40 @@ previously built zip is never "the same" after a rebuild.
 
 **Never:** push a `v*` tag (it publishes the egui release), add a signing step, upload anything, or
 edit/replace a previous build's artifacts in place.
+
+## 0.5 Scope freeze — the post-beta features must not gate
+
+`docs/BETA-SCOPE.md` is the scope authority for this cut. Read it before freezing and reconcile the
+release note against it (§9.1–9.3).
+
+The owner's 2026-12-04 note (`BETA-RELEASE.md` §1.2) puts **projector output targets, the transitions
+GPU mix pass, scene groups, and Studio Mode's render half** outside the beta. They must not gate the
+release: no phase below may be marked red because one of them is incomplete, unmeasured or excluded,
+and none belongs in the sign-off list. If one is present in the build, `BETA-SCOPE.md` records its
+state; if it is absent, nothing in the note may promise it.
+
+- **Do not block** on the per-scene/multiview-grid projector targets, the transitions GPU mix, scene
+  groups or the studio render half. "Not in this cut" is the answer, not a delay.
+- **Do not claim** a post-beta feature in the release note unless `BETA-SCOPE.md` marks it implemented
+  and the packaged build was re-verified with it (Phase 2.1/6.2). The scope label is the owner's; the
+  note follows the label.
+- **Do not reclassify** a GPU-busier feature here. The transitions GPU mix is listed as *rejected* in
+  `GPU-BUDGET.md` P1-7; an owner decision (with the measured before/after) is required before it can
+  be described or gated.
+- **Mechanics are in [`RELEASE-MECHANICS.md`](RELEASE-MECHANICS.md):** the GPL source offer and what
+  must be published (§1), what may not be redistributed (§2), the upload set/order and GitHub release
+  fields (§3), and the egui-retirement preconditions (§4). Phases 4/7/8 check the result; this
+  section only freezes scope.
+
+- **Status: OWED** - the label on Studio Mode, the projector windows and the GPU mix is stale versus
+  the tree, and the note depends on the owner lifting or keeping it (`BETA-SCOPE.md`, "Owner decisions
+  this reconciliation needs").
+
+**Freeze evidence bundle:** run `pwsh -File tools/acceptance.ps1 -Mode Full` on the frozen commit and
+keep the bundle; see [`wip/perf/ACCEPTANCE.md`](wip/perf/ACCEPTANCE.md). It records the commit, the
+stage logs, the artifact hashes, the full-verify / pipeline-budget / soak gates, and it keeps the
+two-machine and clean-VM items marked OWED rather than PASS.
+
 
 ---
 
@@ -402,8 +449,8 @@ cargo build --release --locked `
 pwsh -NoProfile -File tools/check-payload-parity.ps1
 ```
 
-- **Pass:** exit 0; summary reads `manifest : 52 files, 15 FFI DLLs, 13 licences` and
-  `derived : installer guard current, cmake 15/15, ci crates 15/15`.
+- **Pass:** exit 0; summary reads `manifest : 54 files, 16 FFI DLLs, 14 licences` and
+  `derived : installer guard current, cmake 16/16, ci crates 16/16`.
 - **Fail means drift:** fix the generated guard with `pwsh -File tools/update-payload-files.ps1`, or the
   manifest/CMake/CI list. Never add a broad allowed-DLL rule to silence it.
 - **Status: OWED.**
@@ -476,8 +523,9 @@ ISCC /DAppVersion=<version> installer/FerrousQt.iss
   no warnings, `target\qt-package\FerrousStudio-Qt-1.1.6-Setup.exe` 124,273,163 bytes, SHA-256
   `45A23CB39498F28F1D86DE2C8A8729B41AD0E3439CBA6198F5D0658A7392739B`, against the 2026-12-08 payload
   (390.27 MB, 1,445 files, exe `2B0D0049…`). The generated guard `installer/payload.files.iss` was
-  regenerated (stale `Qt6QuickEffects` note) and `tools/check-payload-parity.ps1` passes: 52 files,
-  15 FFI DLLs, 13 licences. Silently installed to a temp dir (1,446 files / 377.0 MB, shortcuts and
+  regenerated (stale `Qt6QuickEffects` note) and `tools/check-payload-parity.ps1` passes: 54 files,
+  16 FFI DLLs, 14 licences (the install below ran on the 52-file payload, before the update verifier
+  and the Ferrous source offer were added). Silently installed to a temp dir (1,446 files / 377.0 MB, shortcuts and
   the HKCU uninstall entry correct, no `vc_redist` because the runtime is present), launched from the
   install dir with a throwaway profile (496 frames, exit 0 through `--quit-after`), uninstalled
   silently with the directory, uninstall key, Start-menu group, desktop icon and the vcam CLSID all
@@ -755,6 +803,11 @@ bound on latency, not the pair's result.
 
 ## 7.1 Decide the version scheme before the RC
 
+**Decided 2026-12-07: `1.2.0-beta.1`** ([`PRODUCT-DECISIONS.md`](PRODUCT-DECISIONS.md) #3). `Cargo.toml`
+first, then the same string to `ISCC /DAppVersion`, and the zip and Setup names carry it; "Preview"
+appears only in the installer's display name. Do **not** run `release.py prepare` for the beta (it
+edits the egui notes) and do **not** push a `v1.2.0-beta.1` tag: `v*` publishes the egui build.
+
 `BETA-RELEASE.md` §8.1: the workspace version (`1.1.6`) is shared with the egui release and names the
 zip; tagging `v*` publishes the **egui** build. Decide whether the beta carries its own version and
 whether `tools/release.py prepare X.Y.Z` runs for it (it also edits the egui release notes). Record the
@@ -769,8 +822,9 @@ Get-ChildItem target\qt-package -Filter 'FerrousStudio-Qt-*'
 ```
 
 - **Pass:** the zip and Setup names both read `FerrousStudio-Qt-<version>-…`; the Add/Remove entry reads
-  `Ferrous Studio Qt Preview <version> (Preview Build)`; `ISCC /DAppVersion=<version>` used the same
-  string as `Cargo.toml`.
+  `Ferrous Studio <version> (Preview Build)` (decision #3: "Preview" only in the display name, and the
+  install directory/Start-menu identity keeps a distinct suffix while the egui app can be installed
+  beside it); `ISCC /DAppVersion=<version>` used the same string as `Cargo.toml`.
 - `ui-qt/CMakeLists.txt` `project(ferrous_qt VERSION 0.2.0)` is internal only and names no artifact.
 - **Status: OWED** — there is no Setup in `target\qt-package` at all now (the stale `1.1.6` one was
   deleted in the 2026-12-07 cleanup), so only the zip half of this item can be checked.
@@ -796,17 +850,27 @@ Get-FileHash target\qt-package\FerrousStudio-Qt\ffmpeg.exe -Algorithm SHA256
   (`docs/DOGFOOD-BUILD.md`). They belong to `f7effb6`, not to a frozen release commit, and there is no
   Setup hash. Recompute after Phase 4.
 
-## 7.4 Unsigned build and SmartScreen (decision already made)
+## 7.4 Self-signed build and SmartScreen (decision recorded)
 
-The preview ships **unsigned** (`BETA-RELEASE.md` §4). `package-qt.ps1` stages, launches and zips
-unsigned binaries; `FerrousQt.iss` only installs; `qt.yml` has `contents: read`. Do not add a signing
-step or tell testers to disable SmartScreen.
+**Superseded 2026-12-07:** the build is **self-signed** (`PRODUCT-DECISIONS.md` #1,
+[`SIGNING.md`](SIGNING.md)) — the payload and Setup are signed with a certificate held outside the
+repository, and SmartScreen still warns because a self-signed certificate has no reputation. Publish
+the SHA-256 either way, and say "self-signed, SmartScreen warned on a clean machine" rather than
+"unsigned". The checklist below still applies, in addition to `SIGNING.md`'s verify steps.
 
-- [ ] Publish SHA-256 for the installer, the portable zip, `ferrous_qt.exe` and `ffmpeg.exe`.
+The preview is **self-signed** (`docs/SIGNING.md`, `BETA-RELEASE.md` §4). Signing is opt-in
+(`package-qt.ps1 -Sign` signs the payload before the zip; `ferrous-sign.ps1 Sign -SetupOnly` signs the
+Setup after ISCC); `FerrousQt.iss` and `qt.yml` still do not sign anything. Do not add a **CI** signing
+step, and never tell testers to disable SmartScreen - a self-signed certificate does not remove it.
+
+- [ ] Publish SHA-256 for the installer, the portable zip, `ferrous_qt.exe`, the `.cer` and
+      `ffmpeg.exe` (recompute **after** signing; the signed bytes differ).
 - [ ] Put the exact file names and hashes in the release note, next to one line saying the build is
-      unsigned on purpose.
+      self-signed: tamper evidence and a publisher name once trusted, but SmartScreen still warns.
 - [ ] Tell testers: download from the published URL, compare the hash, **More info → Run anyway**;
-      never disable SmartScreen or add an exclusion. Keep KI-25 in the tester notes.
+      optionally trust the `.cer` (Properties then reads `Valid` and shows the publisher, but the
+      SmartScreen warning remains); never disable SmartScreen or add an exclusion. Keep KI-25 in the
+      tester notes.
 - **Status: OWED.**
 
 ---
@@ -822,17 +886,20 @@ Test-Path target\qt-package\FerrousStudio-Qt\THIRD-PARTY-NOTICES.md
 Select-String -Path target\qt-package\FerrousStudio-Qt\licenses\COMPONENTS.md -Pattern 'Qt 6|KDDockWidgets|FFmpeg|WebView2'
 ```
 
-- **Pass:** 13 declared licences staged; `licenses/COMPONENTS.md` names Qt 6 (LGPL-3.0-only, dynamic,
-  app-local, replaceable), KDDockWidgets (GPL-2.0-or-later or GPL-3.0-only, recipient's choice), FFmpeg
+- **Pass:** every declared licence staged (the payload's `licences` list — 13 at the 2026-12-07 pin,
+  14 once `licenses/Ferrous-SOURCE.md` joins the manifest); `licenses/COMPONENTS.md` names Qt 6
+  (LGPL-3.0-only, dynamic, app-local, replaceable), KDDockWidgets (GPL-2.0-only OR GPL-3.0-only,
+  recipient's choice, this build uses v3), FFmpeg
   (GPL-3.0-only, separate executable), WebView2 SDK, VST3 test bundle, VC++ redistributable; Qt
   LGPL/GPL texts + `Qt-SOURCE.md`; `ffmpeg-LICENSE.txt` + `FFmpeg-SOURCE.txt`; KDDW's GPL texts (not only
   the 411-byte pointer); `THIRD-PARTY-NOTICES.md`; `LICENSE`.
 - **Audit covers:** a missing/truncated licence, a GPL-only Qt module (Charts, Quick 3D, Graphs, Virtual
   Keyboard, Timeline, Lottie), an undeclared DLL. The audit passing is not a legal review.
-- **Notices file:** `THIRD-PARTY-NOTICES.md` now carries Qt 6, KDDockWidgets, WebView2 and FFmpeg
-  sections to match `licenses/COMPONENTS.md`. Its three "Release owner must confirm" blocks (Qt offer
-  contact, KDDW SPDX expression, WebView2 runtime terms, FFmpeg §6 offer form) must be answered before
-  publication.
+- **Notices file:** `THIRD-PARTY-NOTICES.md` carries Qt 6, KDDockWidgets, the Streamlabs/TikTok
+  derivation, WebView2, FFmpeg and the original sounds to match `licenses/COMPONENTS.md`. Its
+  remaining "Release owner must confirm" blocks (Qt offer contact, WebView2 runtime terms, FFmpeg §6
+  offer form, the Streamlabs upstream SPDX) must be answered before publication; the KDDW SPDX block
+  was resolved on 2026-12-07 (`GPL-2.0-only OR GPL-3.0-only`).
 - **Status: PARTIAL** (payload files and notices present; owner confirmations and the source-offer
   decisions in 8.2 still open).
 
@@ -980,8 +1047,9 @@ Owner decisions:    version scheme (BETA-RELEASE §8.1) = ______ ; publish path 
 **Owner sign-off**
 
 ```text
-I approve the exact file list above for distribution, the stated scope and the unsigned-build
-wording. Nothing is tagged, signed or uploaded without a separate instruction.
+I approve the exact file list above for distribution, the stated scope and the self-signed
+build/SmartScreen wording. Nothing is tagged or uploaded without a separate instruction; local
+self-signing is a build step, not a publication.
 
 Name:        ____________________     Date: ______________
 Signature:   ____________________

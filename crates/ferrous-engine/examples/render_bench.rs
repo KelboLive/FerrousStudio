@@ -26,6 +26,14 @@
 //!        chroma key, LUT) on the moving box, so `filter passes` is a steady 3 per frame.
 //!        A filtered dynamic layer is deliberately not damage-tile safe, so this scene
 //!        full-composes each frame (the filters are the point here, not the tiles).
+//! filters-ab: FILTERS-AB's row. The `light` program layout, plus one filtered item in a second
+//!        scene that only the preview target composes: the item alone, through the pane's staged
+//!        chain (`B`) or with no chain at all (`A`), at 30 fps into the preview ring with one
+//!        consumer held. `FERROUS_BENCH_AB=off|original|filtered` picks the state (default
+//!        `filtered`); `FERROUS_BENCH_AB_HOLD=0` enables the ring and the request but holds no
+//!        consumer (the "enabled, not displayed" shape). The row prints the compose/filter passes,
+//!        read-backs (bgra), ring MiB and the side compose's own GPU time, so the A/B cost is
+//!        measured against `filters` and `studio` instead of assumed.
 //! encode: the static layout + an in-process NVENC recording (`zero_copy_encoding`), i.e. the
 //!        real encoder fabric: one canvas -> slot copy per frame, one VideoProcessorBlt per
 //!        submitted picture, one session. If NVENC cannot start it says so and the scene keeps
@@ -44,8 +52,13 @@
 //!        `modeled=m unavailable=n` so a partial run is never read as the cost of N. Replace the
 //!        `Preview` target in the projector setup block when the projector FFI lands; the rows keep
 //!        their meaning (N distinct scene composes at the same rate).
-//! multiview: the grid compose is not in this build either; the row runs the light layout and
-//!        reports `modeled=0 unavailable=1` rather than faking a compose.
+//! multiview: the live grid (tier (b) of `docs/wip/perf/MULTIVIEW-DESIGN.md`). Nine distinct scenes
+//! as nine tiles, each composed **alone** at tile size (480 wide on a 1080p canvas) into one sheet
+//! ring at 30 fps, one consumer held for the whole run. The row prints `compose passes/frame`,
+//! the sheet's own compose GPU (and per tile), `read-backs/frame`, the preview's GPU time and the
+//! programme compose width, so the grid's cost is measured against `light` instead of assumed.
+//! `FERROUS_BENCH_MV=off` runs the same layout with the dock closed (no request, no ring, no
+//! composes): every number in the row must then return to `light`'s.
 //! projector-idle: the projector set is configured but **no consumer holds it**, and no ring is
 //!        requested (a shell with no projector window open must not request one: `any_shared_wanted`
 //!        forces the program compose to the base size). This is the row that must stay flat, so it
@@ -64,7 +77,8 @@ use ferrous_core::{
     SourceConfig, TextAlign, Transform, VideoSettings,
 };
 use ferrous_engine::{
-    CanvasTarget, Engine, PreviewConfig, SharedPreviewConfig, SharedPreviewFormat, FRAME_STAGES,
+    CanvasTarget, Engine, FilterPreview, FilterPreviewSide, PreviewConfig, SharedPreviewConfig,
+    SharedPreviewFormat, FRAME_STAGES,
 };
 use serde_json::{json, Map, Value};
 
@@ -98,7 +112,7 @@ fn print_usage() {
         "usage: render_bench [secs] [cpu|gpu] [scene] [--warmup <sec>] [--json <path>]\n\
          \n\
          scenes: light static filters heavy 4k encode studio projector1 projector2 projector3\n\
-         \x20       projector-idle multiview (default light)\n\
+         \x20       projector-idle multiview filters-ab (default light)\n\
          --warmup <sec>  seconds slept before the counters are read (default 3)\n\
          --json <path>   also write the rows as JSON (ferrous.render-bench v1)"
     );
@@ -217,6 +231,44 @@ fn write_identity_lut(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
+/// The `filters` row's chain, and the A/B item's: two stateless colour steps (fused to one pass) and
+/// a real `.cube` LUT step. `brightness` lets the A/B stage a chain that differs from the item's
+/// applied one, which is what the pane sends while the user edits.
+fn filtered_chain(lut: &std::path::Path, brightness: f32) -> Vec<Filter<VideoFilter>> {
+    let mut filters = vec![
+        Filter {
+            enabled: true,
+            filter: VideoFilter::ColorCorrection {
+                gamma: 0.10,
+                contrast: 0.15,
+                brightness,
+                saturation: 0.25,
+                hue_shift: 15.0,
+                opacity: 1.0,
+            },
+        },
+        Filter {
+            enabled: true,
+            filter: VideoFilter::ChromaKey {
+                key_rgb: [0, 255, 0],
+                similarity: 400,
+                smoothness: 80,
+                spill: 100,
+            },
+        },
+    ];
+    if lut.exists() {
+        filters.push(Filter {
+            enabled: true,
+            filter: VideoFilter::Lut {
+                path: lut.to_path_buf(),
+                amount: 0.8,
+            },
+        });
+    }
+    filters
+}
+
 /// A projector row: how many projectors it describes, whether the set is configured but unheld,
 /// and whether it is the multiview grid target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,6 +346,31 @@ fn ring_vram_mb(previews: impl IntoIterator<Item = Option<ferrous_engine::Shared
         .sum()
 }
 
+/// Samples the multiview sheet's own compose GPU time, once per published slot. The value is the
+/// sheet pass's timestamp (`MultiviewStatus::gpu_ms`); it only exists while a stats consumer is
+/// collecting, which this bench turns on at startup.
+fn sample_multiview_gpu(engine: &Engine, secs: u64) -> Vec<f32> {
+    let mut samples = Vec::new();
+    let start = Instant::now();
+    let mut last_serial = u64::MAX;
+    while start.elapsed() < Duration::from_secs(secs) {
+        if let Some(status) = Some(engine.multiview_status()) {
+            if status.drawn_tiles > 0 {
+                if let Some(serial) = status.serial {
+                    if serial != last_serial {
+                        last_serial = serial;
+                        if let Some(ms) = status.gpu_ms {
+                            samples.push(ms);
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    samples
+}
+
 fn main() {
     let args = parse_args(std::env::args().skip(1));
     let secs = args.secs;
@@ -313,11 +390,34 @@ fn main() {
     // Mostly-static canvases (B4/B3) and the encoder variant, all with one small moving box.
     let static_mix = matches!(scene, "static" | "filters" | "encode");
     let filtered = scene == "filters";
+    // FILTERS-AB's row: one filtered item in its own scene, compared through the preview target.
+    let ab = scene == "filters-ab";
     let encode = scene == "encode";
     // Studio mode's row: the light layout on air, a second scene in the preview pane, held.
     let studio = scene == "studio";
     // Projector rows: N distinct-scene projectors, the idle shape, or the multiview grid.
     let projector = projector_row(scene);
+    // Multiview tier (b): the grid row. `FERROUS_BENCH_MV=off` is the same layout with the dock
+    // closed (no request, no ring, no composes) — the baseline each gate is measured against.
+    let mv = scene == "multiview";
+    let mv_off = std::env::var("FERROUS_BENCH_MV").is_ok_and(|v| v == "off");
+    let mv_tiles: u32 = std::env::var("FERROUS_BENCH_MV_TILES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| (1..=36).contains(v))
+        .unwrap_or(9);
+    let mv_columns: u32 = std::env::var("FERROUS_BENCH_MV_COLUMNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| (1..=6).contains(v))
+        .unwrap_or(3);
+    let mv_rows = mv_tiles.div_ceil(mv_columns);
+    // The design's tile picture: `canvas_width / 4` (the reduction the area-average kernel covers).
+    let mv_tile_w: u32 = std::env::var("FERROUS_BENCH_MV_TILE_W")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &u32| (16..=4096).contains(v))
+        .unwrap_or(if uhd { 960 } else { 480 });
     let (base_w, base_h) = if uhd { (3840, 2160) } else { (1920, 1080) };
     let mut settings = Settings::default();
     settings.video = VideoSettings {
@@ -434,44 +534,13 @@ fn main() {
             if let Err(e) = write_identity_lut(&lut) {
                 eprintln!("filters bench: could not write the LUT ({e}); using two filters");
             }
-            let mut filters = vec![
-                Filter {
-                    enabled: true,
-                    filter: VideoFilter::ColorCorrection {
-                        gamma: 0.10,
-                        contrast: 0.15,
-                        brightness: 0.05,
-                        saturation: 0.25,
-                        hue_shift: 15.0,
-                        opacity: 1.0,
-                    },
-                },
-                Filter {
-                    enabled: true,
-                    filter: VideoFilter::ChromaKey {
-                        key_rgb: [0, 255, 0],
-                        similarity: 400,
-                        smoothness: 80,
-                        spill: 100,
-                    },
-                },
-            ];
-            if lut.exists() {
-                filters.push(Filter {
-                    enabled: true,
-                    filter: VideoFilter::Lut {
-                        path: lut,
-                        amount: 0.8,
-                    },
-                });
-            }
             if let Some(i) = scenes
                 .current_scene_mut()
                 .items
                 .iter_mut()
                 .find(|i| i.id == mov)
             {
-                i.video_filters = filters;
+                i.video_filters = filtered_chain(&lut, 0.05);
             }
         }
     } else {
@@ -545,6 +614,26 @@ fn main() {
             .collect();
         scenes.scenes.push(preview);
         scenes.current = 0;
+    } else if mv {
+        // Multiview tier (b): nine distinct scenes, one item each, at nine different sizes so every
+        // tile's picture is a different picture (a grid where every tile showed the same scene could
+        // not tell tier (b) from tier (a)). The program keeps the `light` layout, so this row's
+        // program columns are comparable with `light`.
+        scenes.current_scene_mut().name = "Program".into();
+        for index in 0..mv_tiles {
+            scenes
+                .scenes
+                .push(ferrous_core::Scene::new(format!("Tile {}", index + 1)));
+            let pane = scenes.scenes.len() - 1;
+            let width = 320 + 32 * index;
+            let height = (width * 9 / 16) & !1;
+            scenes.add_item_to(
+                pane,
+                format!("TileSource {}", index + 1),
+                SourceConfig::TestPattern { width, height },
+            );
+        }
+        scenes.current = 0;
     } else if let Some(row) = projector.filter(|row| !row.multiview) {
         // One distinct scene per requested projector, each a copy of the program's layer set so
         // the compose cost is comparable (DESIGN-PROJECTOR §5: one scene compose at canvas size
@@ -567,6 +656,38 @@ fn main() {
                 .collect();
             scenes.scenes.push(projected);
         }
+        scenes.current = 0;
+    }
+    // FILTERS-AB: the compared item, in a second scene so the program keeps the `light` layout the
+    // other rows are measured against. Its *applied* chain is the document's; the request carries a
+    // slightly different *staged* chain (the pane is editing it), which is what the second filter
+    // chain and the memo serial exist for.
+    let mut ab_item: u64 = 0;
+    let mut ab_staged: Vec<Filter<VideoFilter>> = Vec::new();
+    if ab {
+        let lut = std::env::temp_dir().join("ferrous-render-bench-lut.cube");
+        if let Err(e) = write_identity_lut(&lut) {
+            eprintln!("filters-ab bench: could not write the LUT ({e}); using two filters");
+        }
+        scenes.current_scene_mut().name = "Program".into();
+        scenes.scenes.push(ferrous_core::Scene::new("FilterAb"));
+        let pane = scenes.scenes.len() - 1;
+        ab_item = scenes.add_item_to(
+            pane,
+            "AbSource",
+            SourceConfig::TestPattern {
+                width: 320,
+                height: 180,
+            },
+        );
+        if let Some(item) = scenes.scenes[pane]
+            .items
+            .iter_mut()
+            .find(|i| i.id == ab_item)
+        {
+            item.video_filters = filtered_chain(&lut, 0.05);
+        }
+        ab_staged = filtered_chain(&lut, 0.15);
         scenes.current = 0;
     }
     let engine = Engine::start(settings, scenes.clone());
@@ -649,6 +770,73 @@ fn main() {
     } else {
         None
     };
+    // FILTERS-AB: the preview target at 30 fps, one consumer held, showing the one item — the pane's
+    // shape. `FERROUS_BENCH_AB=off` is the pane closed (no ring, no request), `original` is the A
+    // side, `filtered` (default) the B side. `FERROUS_BENCH_AB_HOLD=0` enables the ring and the
+    // request but holds nothing: the "open, not displayed" state, which must compose nothing.
+    let ab_mode = std::env::var("FERROUS_BENCH_AB").unwrap_or_else(|_| "filtered".to_string());
+    let ab_side = match ab_mode.as_str() {
+        "off" => None,
+        "original" | "a" | "A" => Some(FilterPreviewSide::Original),
+        _ => Some(FilterPreviewSide::Filtered),
+    };
+    let ab_hold = std::env::var_os("FERROUS_BENCH_AB_HOLD").is_none_or(|v| v != "0");
+    let mut ab_lease: Option<ferrous_engine::SharedPreview> = None;
+    if ab {
+        if let Some(side) = ab_side {
+            engine.set_shared_target(
+                CanvasTarget::Preview,
+                Some(SharedPreviewConfig {
+                    width: 0,
+                    height: 0,
+                    format: SharedPreviewFormat::Bgra8,
+                    max_fps: preview_fps,
+                    consumers: 1,
+                }),
+            );
+            engine.set_filter_preview(Some(FilterPreview {
+                item_id: ab_item,
+                chain: ab_staged.clone(),
+                side,
+                serial: 1,
+            }));
+            let wait = Instant::now();
+            if ab_hold {
+                while wait.elapsed() < Duration::from_secs(10) {
+                    if let Some(preview) = engine.acquire_shared_target(CanvasTarget::Preview) {
+                        println!(
+                            "filters-ab bench: preview target generation {} at {}x{}, item {ab_item}, \
+                             side {}, {} fps requested, one consumer",
+                            preview.generation,
+                            preview.width,
+                            preview.height,
+                            if side == FilterPreviewSide::Filtered {
+                                "B (filtered)"
+                            } else {
+                                "A (original)"
+                            },
+                            preview_fps
+                        );
+                        ab_lease = Some(preview);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if ab_lease.is_none() {
+                    eprintln!(
+                        "filters-ab bench: the preview target did not publish a ring; the row \
+                         measures the program only (no ring support or the request was refused)"
+                    );
+                }
+            } else {
+                while wait.elapsed() < Duration::from_secs(10)
+                    && engine.shared_target(CanvasTarget::Preview).is_none()
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
     // Projector rows: the distinct-scene projector is modelled by the preview target today. That
     // is the same compose shape the real target will use (one scene, canvas size, its own ring,
     // composed only while a consumer holds it), so the numbers survive the FFI landing; only the
@@ -670,6 +858,65 @@ fn main() {
         std::env::var_os("FERROUS_BENCH_PROJECTOR_PREWARM").is_some_and(|v| v != "0");
     let mut projector_lease: Option<ferrous_engine::SharedPreview> = None;
     let mut projector_gpu_samples: Vec<f32> = Vec::new();
+    let mut ab_gpu_samples: Vec<f32> = Vec::new();
+    let mut mv_lease: Option<ferrous_engine::SharedPreview> = None;
+    let mut mv_gpu_samples: Vec<f32> = Vec::new();
+    let mut mv_requested = false;
+    let mut mv_sheet: Option<(u32, u32)> = None;
+    let mut mv_reason: Option<String> = None;
+    if mv {
+        // The dock open: one tile per scene, at the tile size the design asks for, at 30 fps, held by
+        // one consumer for the whole run (a target nobody holds is not composed).
+        let mut tiles = Vec::with_capacity(mv_tiles as usize);
+        for index in 0..mv_tiles {
+            tiles.push(ferrous_engine::MultiviewTileRequest {
+                index,
+                source: ferrous_engine::MultiviewTileSource::Scene(format!("Tile {}", index + 1)),
+                fit: ferrous_engine::MultiviewFit::Contain,
+                serial: 0,
+            });
+        }
+        let grid = ferrous_engine::MultiviewGrid {
+            tile_width: mv_tile_w,
+            tile_height: 0,
+            columns: mv_columns,
+            rows: mv_rows,
+            max_fps: 30,
+            consumers: 1,
+            tiles,
+        };
+        mv_sheet = grid.sheet_size((base_w, base_h));
+        if !mv_off {
+            mv_requested = true;
+            engine.set_multiview_grid(Some(grid));
+            let wait = Instant::now();
+            while wait.elapsed() < Duration::from_secs(10) {
+                if let Some(sheet) = engine.acquire_multiview_sheet() {
+                    println!(
+                        "multiview bench: sheet generation {} at {}x{}, {} tiles at {}x{}, {} fps requested, one consumer",
+                        sheet.generation,
+                        sheet.width,
+                        sheet.height,
+                        mv_tiles,
+                        mv_sheet.map_or(0, |s| s.0 / mv_columns),
+                        mv_sheet.map_or(0, |s| s.1 / mv_rows),
+                        30
+                    );
+                    mv_lease = Some(sheet);
+                    break;
+                }
+                mv_reason = engine.multiview_status().reason;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if mv_lease.is_none() {
+                eprintln!(
+                    "multiview bench: the tile sheet did not publish a ring ({}); the row measures \
+                     the program only",
+                    mv_reason.as_deref().unwrap_or("no ring")
+                );
+            }
+        }
+    }
     let mut projector_configured = false;
     if let Some(row) = projector.filter(|row| !row.multiview) {
         let request_ring = !row.idle || projector_prewarm;
@@ -761,6 +1008,12 @@ fn main() {
     } else if projector_lease.is_some() {
         // Sample the side compose's own timestamp once per published slot while the run lasts.
         projector_gpu_samples = sample_side_gpu(&engine, secs);
+    } else if ab_lease.is_some() {
+        // The A/B pane's own compose: sampled per published slot, like a projector's.
+        ab_gpu_samples = sample_side_gpu(&engine, secs);
+    } else if mv_lease.is_some() {
+        // The grid's own compose: sampled per published sheet, with the cells each pass drew.
+        mv_gpu_samples = sample_multiview_gpu(&engine, secs);
     } else {
         std::thread::sleep(Duration::from_secs(secs));
     }
@@ -909,15 +1162,28 @@ fn main() {
     if let Some(row) = projector {
         let preview = engine.shared_target(CanvasTarget::Preview);
         let target_exists = !row.multiview && projector_configured;
-        let modeled = usize::from(target_exists);
+        let modeled = if row.multiview {
+            usize::from(mv_requested && mv_lease.is_some())
+        } else {
+            usize::from(target_exists)
+        };
         let unavailable = row.requested.saturating_sub(modeled);
-        let ring_mb = if preview.is_some() {
+        let ring_mb = if row.multiview {
+            ring_vram_mb([engine.shared_multiview_sheet()])
+        } else if preview.is_some() {
             ring_vram_mb([preview.clone()])
         } else {
             0.0
         };
         let target_text = if row.multiview {
-            "none (multiview grid target not in this build)".to_string()
+            match (mv_sheet, mv_lease.as_ref()) {
+                (Some((w, h)), Some(p)) => format!(
+                    "tile sheet {w}x{h} consumers={} generation={} serial={}",
+                    p.consumers, p.generation, p.serial
+                ),
+                (Some((w, h)), None) => format!("tile sheet {w}x{h} not published"),
+                (None, _) => "tile sheet size unavailable".to_string(),
+            }
         } else if let Some(p) = preview.as_ref() {
             format!(
                 "{}x{} consumers={} generation={} serial={}",
@@ -946,11 +1212,12 @@ fn main() {
             )
         };
         println!(
-            "    projectors: requested={} modeled={modeled} unavailable={unavailable} idle={} held={} prewarm={} | preview target {target_text} | ring vram {ring_mb:.1} MB | preview compose GPU {gpu_text}",
+            "    projectors: requested={} modeled={modeled} unavailable={unavailable} idle={} held={} prewarm={} | {} {target_text} | ring vram {ring_mb:.1} MB | preview compose GPU {gpu_text}",
             row.requested,
             row.idle,
             projector_lease.is_some(),
             projector_prewarm,
+            if row.multiview { "grid target" } else { "preview target" },
         );
         projector_json = json!({
             "requested": row.requested,
@@ -966,7 +1233,7 @@ fn main() {
         });
         if unavailable > 0 {
             let reason = if row.multiview {
-                "the multiview grid compose is not in this build"
+                "the tile sheet did not publish (no ring support, or the grid was withdrawn)"
             } else if row.idle {
                 "the projector config API is not in this build; the idle row requests no ring, so it must equal light"
             } else {
@@ -977,6 +1244,211 @@ fn main() {
                 row.requested
             );
         }
+    }
+    // Multiview tier (b): the row the GPU-budget rule is checked with — compose passes/frame, the
+    // per-tile compose GPU, read-backs, the preview's own GPU time and the programme compose width.
+    let mut multiview_json = Value::Null;
+    if mv {
+        let status = engine.multiview_status();
+        let sheet = engine.shared_multiview_sheet();
+        let frames = pipe_frames.max(1) as f64;
+        let per = |v: u64| (v as f64 / frames * 1000.0).round() / 1000.0;
+        let (compose_passes, readbacks, bgra) = (
+            per(pipe.compose_passes),
+            per(pipe.readbacks),
+            per(pipe.bgra_readbacks),
+        );
+        let mut gpu_stats = Value::Null;
+        let gpu_text = if mv_gpu_samples.is_empty() {
+            "none (no sheet compose sampled)".to_string()
+        } else {
+            let mut v = mv_gpu_samples.clone();
+            let m = mean(&v);
+            let p95 = pct(&mut v, 0.95);
+            let max = v.last().copied().unwrap_or(0.0);
+            let per_tile = if status.drawn_tiles > 0 {
+                m / status.drawn_tiles as f32
+            } else {
+                0.0
+            };
+            gpu_stats = json!({
+                "meanMs": round3(m),
+                "p95Ms": round3(p95),
+                "maxMs": round3(max),
+                "perTileMs": round3(per_tile),
+                "composes": mv_gpu_samples.len(),
+            });
+            format!(
+                "mean {m:.3} p95 {p95:.3} max {max:.3} ms over {} sheets ({} cells each, {per_tile:.4} ms/tile)",
+                mv_gpu_samples.len(),
+                status.drawn_tiles
+            )
+        };
+        let program_compose_gpu = {
+            let v: Vec<f32> = ft.iter().filter_map(|f| f.gpu_ms).collect();
+            if v.is_empty() {
+                "none".to_string()
+            } else {
+                format!("mean {:.3} ms", mean(&v))
+            }
+        };
+        println!(
+            "    multiview: requested={} held={} sheet={} tiles={} columns={} tile={}x{} fps=30 | compose passes/frame {compose_passes:.3} read-backs/frame {readbacks:.3} (bgra {bgra:.3}) | sheet compose GPU {gpu_text} | preview target GPU {} | program compose width {}x{} | compose GPU {program_compose_gpu} | served {} of {} tiles, {} composes{}",
+            mv_requested,
+            mv_lease.is_some(),
+            mv_sheet
+                .map(|(w, h)| format!("{w}x{h}"))
+                .unwrap_or_else(|| "none".to_string()),
+            mv_tiles,
+            mv_columns,
+            mv_sheet.map_or(0, |s| s.0 / mv_columns.max(1)),
+            mv_sheet.map_or(0, |s| s.1 / mv_rows.max(1)),
+            st.preview_gpu_ms
+                .map(|ms| format!("{ms:.3} ms"))
+                .unwrap_or_else(|| "none (this row uses no preview target)".to_string()),
+            pipe.compose_width,
+            pipe.compose_height,
+            status.served_tiles,
+            status.requested_tiles,
+            status.composes,
+            status
+                .reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default(),
+        );
+        multiview_json = json!({
+            "requested": mv_requested,
+            "off": mv_off,
+            "held": mv_lease.is_some(),
+            "sheet": mv_sheet.map(|(w, h)| json!({ "width": w, "height": h })),
+            "tiles": mv_tiles,
+            "columns": mv_columns,
+            "rows": mv_rows,
+            "tileWidth": mv_sheet.map_or(0, |s| s.0 / mv_columns.max(1)),
+            "tileHeight": mv_sheet.map_or(0, |s| s.1 / mv_rows.max(1)),
+            "servedTiles": status.served_tiles,
+            "requestedTiles": status.requested_tiles,
+            "drawnTiles": status.drawn_tiles,
+            "composes": status.composes,
+            "generation": sheet.as_ref().map(|p| p.generation),
+            "serial": sheet.as_ref().map(|p| p.serial),
+            "target": sheet.as_ref().map(|p| json!({
+                "width": p.width,
+                "height": p.height,
+                "consumers": p.consumers,
+            })),
+            "ringMB": round2(ring_vram_mb([sheet.clone()])),
+            "passesPerFrame": { "compose": round3(compose_passes as f32) },
+            "readbacksPerFrame": {
+                "total": round3(readbacks as f32),
+                "bgra": round3(bgra as f32),
+            },
+            "sheetComposeGpuMs": gpu_stats,
+            "previewGpuMs": st.preview_gpu_ms.map(round3),
+            "programComposeWidth": pipe.compose_width,
+            "programComposeHeight": pipe.compose_height,
+            "reason": status.reason,
+        });
+    }
+    let mut ab_json = Value::Null;
+    if ab {
+        // The row the decision table quotes: the same counters the `studio` row reports, for the
+        // one-item shape, plus the state the pane was in (side, held, whether the picture is the
+        // requested chain's result) and the program's compose width — the `any_shared_wanted` clause
+        // of FILTERS-AB §6.7 has to be visible here, not assumed.
+        let preview = engine.shared_target(CanvasTarget::Preview);
+        let status = engine.filter_preview_status();
+        let ring_mb_value = ring_vram_mb([preview.clone()]);
+        let frames = pipe_frames.max(1) as f64;
+        let per = |v: u64| (v as f64 / frames * 1000.0).round() / 1000.0;
+        let (compose_passes, filter_passes) = (per(pipe.compose_passes), per(pipe.filter_passes));
+        let (readbacks, bgra) = (per(pipe.readbacks), per(pipe.bgra_readbacks));
+        let mut gpu_stats = Value::Null;
+        let gpu_text = if ab_gpu_samples.is_empty() {
+            "none (no side compose sampled)".to_string()
+        } else {
+            let mut v = ab_gpu_samples.clone();
+            let m = mean(&v);
+            let p95 = pct(&mut v, 0.95);
+            let max = v.last().copied().unwrap_or(0.0);
+            gpu_stats = json!({
+                "meanMs": round3(m),
+                "p95Ms": round3(p95),
+                "maxMs": round3(max),
+                "composes": ab_gpu_samples.len(),
+            });
+            format!(
+                "mean {m:.3} p95 {p95:.3} max {max:.3} ms over {} composes",
+                ab_gpu_samples.len()
+            )
+        };
+        let program_compose_gpu = {
+            let v: Vec<f32> = ft.iter().filter_map(|f| f.gpu_ms).collect();
+            if v.is_empty() {
+                "none".to_string()
+            } else {
+                format!("mean {:.3} ms", mean(&v))
+            }
+        };
+        let side_text = match (ab_side, status.side) {
+            (None, _) => "off".to_string(),
+            (Some(_), FilterPreviewSide::Original) => "A (original)".to_string(),
+            (Some(_), FilterPreviewSide::Filtered) => "B (filtered)".to_string(),
+        };
+        println!(
+            "    filters-ab: side {side_text} requested={} held={} item={} serial={} stale={}{} | preview target {} | ring vram {ring_mb_value:.1} MB | compose passes/frame {compose_passes:.3} filter passes/frame {filter_passes:.3} read-backs/frame {readbacks:.3} (bgra {bgra:.3}) | preview compose GPU {gpu_text} | program compose width {}x{} | compose GPU {program_compose_gpu}",
+            ab_side.is_some(),
+            ab_lease.is_some(),
+            status.item_id,
+            status.serial,
+            status.stale,
+            status
+                .reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default(),
+            preview.as_ref().map_or_else(
+                || "not published".to_string(),
+                |p| format!(
+                    "{}x{} consumers={} generation={} serial={}",
+                    p.width, p.height, p.consumers, p.generation, p.serial
+                )
+            ),
+            pipe.compose_width,
+            pipe.compose_height,
+        );
+        ab_json = json!({
+            "side": ab_side.map(|s| match s {
+                FilterPreviewSide::Original => "original",
+                FilterPreviewSide::Filtered => "filtered",
+            }),
+            "requested": ab_side.is_some(),
+            "held": ab_lease.is_some(),
+            "item": status.item_id,
+            "serial": status.serial,
+            "active": status.active,
+            "stale": status.stale,
+            "reason": status.reason,
+            "target": preview.as_ref().map(|p| json!({
+                "width": p.width,
+                "height": p.height,
+                "consumers": p.consumers,
+                "generation": p.generation,
+                "serial": p.serial,
+            })),
+            "ringMB": round2(ring_mb_value),
+            "passesPerFrame": {
+                "compose": round3(compose_passes as f32),
+                "filter": round3(filter_passes as f32),
+            },
+            "readbacksPerFrame": {
+                "total": round3(readbacks as f32),
+                "bgra": round3(bgra as f32),
+            },
+            "previewComposeGpuMs": gpu_stats,
+            "programComposeWidth": pipe.compose_width,
+        });
     }
     if let Some(path) = args.json.clone() {
         let unix_time = std::time::SystemTime::now()
@@ -1014,6 +1486,8 @@ fn main() {
             "pipe": pipe_json,
             "studio": studio_json,
             "projector": projector_json,
+            "multiview": multiview_json,
+            "filtersAb": ab_json,
         });
         match serde_json::to_string_pretty(&doc) {
             Ok(text) => {

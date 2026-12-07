@@ -516,3 +516,262 @@ tile/prefix state).
 6. **No new global hotkey**; the toggle is a Tab stop with Space/Return.
 7. **Nothing about the program picture changes**: the A/B never reads back, never touches the
    program's damage/prefix state, and never composes into the program ring.
+
+---
+
+## 10. Status
+
+**2026-12-07 — engine half landed (steps 1–3 and 7's row).** `crates/ferrous-engine` now has the
+`preview` source selector (`Engine::set_filter_preview(Option<FilterPreview>)` →
+`{ item_id, chain, side, serial }`, read back by `Engine::filter_preview_status()`), the one-item
+scene into the existing `preview` ring at the request's serial, an item-level `filters_preview`
+chain that shares the applied chain's `MatteShare` (one ONNX worker per item) with a 100 ms
+same-item chain coalescer, and `SideMemo.serial` (`compose_side_serial`; studio passes 0).
+`render_bench … filters-ab` prints the row (`FERROUS_BENCH_AB=off|original|filtered`,
+`FERROUS_BENCH_AB_HOLD=0`). Not measured here (no release build in this lane); the FFI export, the
+Qt pane and the `--verify` case stay with their own lanes. New tests: a serial-forces-redraw memo
+test, a side-render byte-parity test (both sides, against the same layer composed normally), and
+the LUT/one-model chain tests; `cargo test -p ferrous-render` green (127 lib tests: 118 passed,
+9 ignored/skipped).
+
+**2026-12-07 — Qt bridge, panel control and verify case landed.** `ui-qt/filtersbridge.{h,cpp}`
+carries the request/status relay (properties for active/stale/reason/side/serial, the edit serial and
+the ring facts), a 4 Hz status poll that exists only while a comparison is live and the dock is
+visible, and the caption/state-line text; §10.3 lists what it does and where the serial advances.
+`ui-qt/FiltersPanel.qml` has the single A/B toggle (one named focus stop, Space/Return) in the
+expanded block's header, one caption and one status line; the split labels and the divider are gone.
+`ui-qt/VerifyHarness.qml` gains **case 456** (§10.5).
+
+**2026-12-07 — the pane's picture landed.** `ui-qt/filterpreviewitem.{h,cpp}` is the A/B picture: one
+`QQuickItem` bound to the `preview` target's ring, one lease per painted frame (taken in the
+scene-graph sync, `Wait(signal)` in `beforeRendering`, `Signal(free)` + release in
+`afterFrameEnd`), the shared `PreviewLease` gate and `signalPreviewFenceFree()` watchdog, release
+before abandon, and a `PreviewLease`-driven 16 ms tick that stops when the pane is hidden or the
+comparison is off. `ui-qt/FiltersPanel.qml` hosts it in the A/B frame (letterboxed), and the compare
+pill now flips A ⇄ B on a secondary click — still one Tab stop. `EngineBridge` gains the
+`FilterAbPane` owner bit (`previewSharedEnableFilterPreview`/`…DisableFilterPreview`, the target at
+30 fps with one consumer) and `createFilterPreviewItem()`. §10.6 is the item's protocol, §10.7 the
+remaining gap. **Nothing was built or run in this lane** (another lane's edits are in the tree), so
+this is parse-checked only.
+
+**2026-12-07 — C ABI (step 4) landed.** Two exports in `crates/ferrous-ffi/src/engine.rs`, in the
+header as `FerrousCode ferrous_engine_filter_preview_set(struct FerrousEngine *handle, const char
+*json)` and `FerrousCode ferrous_engine_filter_preview_status(struct FerrousEngine *handle, char
+**out)` (regenerate with `cd crates/ferrous-ffi; cbindgen --config cbindgen.toml --crate ferrous-ffi
+--output include/ferrous.h`; the change is additive, nothing was hand-edited). No new target name, no
+new struct: both documents are JSON, like every other rich value in this ABI.
+
+**2026-12-07 — §10.7 landed: `Main.qml` is the single writer of the demand flag.** The panel's
+interim self-report is gone; §10.7 carries the binding, the `rearmCompare()` hand-off and the
+initial publish. QML parse-checked and linted only; nothing built or run in this lane.
+
+### 10.1 `ferrous_engine_filter_preview_set(handle, json)`
+
+```json
+{"itemId": 12, "side": 1, "serial": 7,
+ "videoFilters": [{"kind":"color_correction","enabled":true,"gamma":0.1,"contrast":0.0,
+                   "brightness":0.05,"saturation":0.2,"hue_shift":0.0,"opacity":1.0}]}
+```
+
+`videoFilters` is the **staged** chain in exactly the schema `ferrous_source_update_json` takes under
+`video_filters` (the same `Vec<Filter<VideoFilter>>`; both key spellings are accepted — there is no
+second chain format). `side`: `0` original, `1` filtered, absent = `0`. `serial`: the caller's edit
+counter, bumped on every **accepted** edit and never on a refused one (it is the preview memo's key,
+so a LUT rewritten in place still redraws). `itemId` must name an item in the collection; the item
+may be hidden or off-air (its source is kept running). Clear with `{"itemId":0}`, the JSON literal
+`null`, or a null pointer.
+
+Codes: `FERROUS_OK`; `FERROUS_E_INVALID` (null handle, malformed JSON, side not 0/1, unknown item
+id, a filter entry the schema rejects — the message names the problem, read it with
+`ferrous_engine_last_error` or `ferrous_last_error`); `FERROUS_E_UNSUPPORTED` when this renderer
+cannot host a preview ring at all (same rule and message as
+`ferrous_preview_shared_enable_target`, i.e. Direct3D 12 required); `FERROUS_E_NOT_RUNNING` when the
+engine is not running; `FERROUS_E_AGAIN`/`FERROUS_E_BUSY` while it is starting or a synchronous
+command holds it (retry on the next tick).
+
+### 10.2 `ferrous_engine_filter_preview_status(handle, &out)`
+
+```json
+{"itemId":12,"side":1,"serial":7,"active":true,"stale":false,"reason":null,"state":"running",
+ "target":{"enabled":true,"supported":true,"supportReason":null,
+           "generation":4,"serial":91,"consumers":1,"width":1920,"height":1080}}
+```
+
+`itemId`/`side`/`serial` describe the picture that was **composed**, not the newest request;
+`serial` is the edit serial that picture was drawn for. `active` is true while the target is
+composing the request. `stale` + `reason` are the pane's badge: a plugin chain (CPU only), a LUT
+that failed to load, a background-removal model without a mask yet, no frame from the source yet, a
+coalesced edit not composed yet, the engine unavailable, or **studio mode owning the target**
+("the studio preview is showing the staging scene"). `state` is the poll's engine lifecycle
+(`running`/`starting`/`applying`/`failed`/`busy`). `target` is the ring: `enabled` (a `preview` ring
+is requested), `supported`/`supportReason`, and the newest publication's
+`generation`/`serial`/`consumers`/`width`/`height` (`null` before the first frame). `target.serial`
+is the ring's publication counter — **not** the edit serial; a generation change (resize, re-enable,
+device loss) means open the new texture and clear to the empty state. Polling never blocks
+(`try_lock`; a miss reports `state:"busy"`, `active:false`) and records no error. Free the string
+with `ferrous_string_free`, exactly once. Codes: `FERROUS_OK`, `FERROUS_E_INVALID` (null handle or
+`out`).
+
+### 10.3 The Qt call sequence, and what `FiltersBridge` actually does
+
+1. **Ring first.** `ferrous_preview_shared_enable_target(handle, "preview", {consumers: 1,
+   max_fps: 30, format: FERROUS_PREVIEW_FORMAT_BGRA8})`; retry on `FERROUS_E_UNSUPPORTED`/`_AGAIN`
+   until the render thread has probed the adapter (the engine answers "the renderer is not ready"
+   first). Then hold a lease with `ferrous_preview_shared_acquire_target(handle, "preview")` for as
+   long as the pane is on screen, and release it on close. *The ring item is the pane's
+   (`ui-qt/filterpreviewitem.*`, §10.6); the bridge relays the request and the status's `target`
+   facts.*
+2. **Set the request** when a video row is expanded: `ferrous_engine_filter_preview_set` with the
+   staged chain, the current side and the bridge's edit serial. Toggle = one set (side flips take
+   effect at once); every accepted edit = one set; Apply = one more.
+3. **Poll at 4 Hz** with `ferrous_engine_filter_preview_status`: draw only while `active`; compare
+   `status.serial` with the local serial (behind is normal, see 10.4); show `reason` while `stale`.
+4. **Clear on close**: `ferrous_engine_filter_preview_set(handle, NULL)` (or `{"itemId":0}`), drop
+   the lease, then disable the target if no other pane wants it. The last picture is dropped, not
+   frozen: reopening enables a new generation and starts from the empty state.
+
+**What the bridge does (`ui-qt/filtersbridge.{h,cpp}`).** It resolves the two exports itself from
+the DLL `EngineBridge` already loaded (the `MixerBridge` extras pattern, `PreventUnloadHint`) and
+calls them with `EngineBridge::audioHandle()` on the GUI thread:
+
+- `setFilterPreview(itemId, side, serial)` sends the staged `videoFilters` chain from
+  `FiltersBridge`'s local chain (the same schema `ferrous_source_update_json` takes), clamps the
+  serial to the bridge's counter, does **one immediate status read** so the pane's first line is not
+  250 ms late, and returns the `FerrousCode`. `clearFilterPreview()` sends the ABI's null document.
+- **The serial advances in the bridge, not in QML**, and only at the *accepted* funnels: `applyLocal`
+  (the single place every crate-returned chain becomes the local chain — Add/Remove/Move/Enable/
+  Param), `apply()` after the collection confirms the write, `revert()` and `loadPreset()`. A refused
+  edit returns before the chain is replaced, so it cannot bump the serial and cannot make a stale
+  picture look new. Audio-chain edits never bump it (only the video chain is compared).
+  `stagedChainChanged()` re-sends the request when the comparison is live, so the picture follows the
+  edit without a second user action.
+- **Poll cadence:** one `QTimer` at 250 ms (4 Hz) that runs **only** while a request is live *and*
+  the demand flag says the pane is on screen (`setPreviewPaneVisible`, written only by `Main.qml`
+  — §10.7). No request or an off-screen pane = the timer is stopped, not idle-firing; hiding the
+  pane also withdraws the request (the design's demand rule), so the engine stops composing for it.
+  A poll that fails because the engine or the export is gone stops the timer and puts the reason
+  in the pane's line.
+- **What the pane shows while stale:** the caption (the side) only while a request is live, and one
+  status line: `Comparison off`, the engine's `reason` (warn colour) while `stale`, `Live comparison,
+  edit N` while `active`, otherwise `Not composed yet`. The A/B frame never paints an invented
+  picture; the ring item fills it.
+
+### 10.4 The two engine behaviours the pane must handle
+
+- **Studio mode owns the target.** `preview` has one source. While studio mode's pane is on screen
+  the engine keeps composing the staging scene; the A/B status is then `active:false, stale:true`
+  with `reason:"the studio preview is showing the staging scene"`. The pane shows that sentence
+  instead of a picture (and the shell should withdraw the request while studio is on).
+- **The serial is coalesced (≤ 100 ms).** A new item or side applies immediately, but a new chain
+  for the same item and side at most once per 100 ms, last edit winning. `status.serial` is the
+  serial actually composed, so it can trail the local one by up to one interval, and the status can
+  briefly read `stale:true` with "the newest edit is not composed yet". Compare serials and show the
+  stale badge; never assume a set is on screen when the set call returns.
+
+### 10.5 Verify case
+
+`--verify` **case 456** (`ui-qt/VerifyHarness.qml`), placed in the filters block. It is numbered
+after the existing filters cases (160–165) so nothing had to be renumbered, and it is reached by a
+jump from the end of case 165 (`verifyStep = 455`, `advanceVerify` adds the one), returning to 165
+so the sequence continues at 166. The jump is taken only when the run actually reaches 456 (an
+unbounded run, or a `--verify-to` past it), so a shorter ranged run is never diverted past its own
+end. Run it alone with `ferrous_qt.exe --verify --verify-from 456 --verify-to 457`.
+
+It asserts: the `A/B` toggle exists exactly once (`objectName: "filterCompareKey"`) and is one named
+focus stop (`activeFocusOnTab`, the accessible name "Compare the original and the filtered
+picture"); the ring picture item exists exactly once (`objectName: "filterAbPicture"`); the toggle
+off leaves no request and no ring owner, and on sends one, registers the pane's own owner bit
+(`EngineBridge::filterPreviewRingOwnerCount() >= 1`) and makes the picture item ask for the ring
+(`active`, or the engine's reason when the fixture cannot host one); the bridge's status line and
+caption are non-empty and the caption names the side; the reported `active`/`stale` are the bridge's
+own fields; the picture is either active or has a reason; a composed serial never runs ahead of the
+edit serial; **the ring facts are live** (`enabled`, `generation > 0`, `consumers == 1`, size > 0)
+**or the engine's reason is non-empty** — a ring-less fixture passes on the second branch, a silent
+blank fails; the A ⇄ B flip on the same stop changes the requested side; and hiding the pane
+withdraws the request.
+
+### 10.6 The pane's picture (`ui-qt/filterpreviewitem.{h,cpp}`)
+
+One `QQuickItem` per expanded block, created by `EngineBridge::createFilterPreviewItem(abFrame)`
+(not a QML type: one dock gets one object, the multiview grid's rule). It reads
+`active`/`hasFrame`/`stateText`/`frameSize`/`ringGeneration` and is driven by its `visible`
+(the panel binds it to "comparison on && the bridge has a live request") and by
+`expectedGeneration` (bound to `FiltersBridge::filterPreviewRingGeneration`).
+
+- **Lease shape:** ONE lease per painted frame, taken in `updatePaintNode` (the scene-graph sync),
+  waited with `ID3D11DeviceContext4::Wait(signal)` in `beforeRendering` (render thread, never a CPU
+  spin), signalled with the frame's `free_value` and released in `afterFrameEnd` after that frame was
+  submitted. The lease never spans a frame boundary - which is why the target's fence count is
+  **one** and not the Preview dock's two (its prefetched lease outlives the frame; FILTERS-AB §5
+  step 6, `AUDIT-PREVIEW.md` C1). The node caches the opened texture/fence/QSGTexture per
+  `(generation, slot, consumer)` and retires a previous generation for 8 frames.
+- **Gate + watchdog:** the open lease is recorded in the shared `PreviewLease` (`textureitem.h`), so
+  a lease whose present never came (a hidden dock, a float, a minimised window, a stopped render
+  thread) is closed by the GUI tick after `kLeaseSignalDeadlineMs`: `signalPreviewFenceFree()` raises
+  the slot first, then the bounded release. Exactly one side releases (the node or the tick), so the
+  engine's generation-scoped release cannot free another consumer's lease.
+- **Release before abandon:** a node dropped by a dock float, a scene-graph reset or destruction
+  closes its lease before it goes; otherwise every later acquire of that generation is refused.
+- **Gating:** `shouldBeActive()` = this item visible, the window present/visible/not minimised, the
+  engine running *and* `ready()`, and the target-named exports resolved. Going inactive withdraws
+  the owner bit, cancels the shared frame driver, clears the picture (the last picture is dropped,
+  not frozen) and stops the 16 ms tick once the watchdog has nothing open - no timer, no FFI call
+  while the comparison is off.
+- **Generation change:** when `expectedGeneration` differs from the painted generation the item
+  clears (empty rect, `hasFrame=false`) and re-opens on the next acquire, so a resized or rebuilt
+  ring never stretches the old picture into the new pane.
+- **The picture:** one quad, letterboxed into the pane's 16:9 frame from the ring's own size
+  (centred, aspect preserved). The engine composed the item alone and scaled it to fit the canvas
+  from the top-left on black (§6.6), which the frame's tooltip states so the pane never promises
+  scene context.
+
+### 10.7 The shell's demand answer (landed — single writer)
+
+The item and the bridge gate on a demand flag plus the comparison toggle. Two demand inputs are
+only visible from `Main.qml`:
+
+- **a minimised/hidden window** — the item does check the window's own visibility, but the shell
+  withdraws the request so the engine stops composing and the 4 Hz poll stops;
+- **studio mode's pane on screen** — `preview` then composes the staging scene; the engine's status
+  says so, but the shell withdraws the A/B request instead of holding the ring for a picture it
+  must not show.
+
+**`Main.qml` is the only writer of that flag** (`filtersBridge.setPreviewPaneVisible`). The panel
+keeps its toggle and no longer reports its own visibility: it exposes `rearmCompare()` for the one
+thing only it can do (re-send the request from the toggle when the pane comes back on screen), and
+`Main.qml` calls it on the false → true edge. The binding, next to the other `paneVisible` rules:
+
+```qml
+readonly property bool filterAbOnScreen:
+    filtersPanel.visible && root.visible && root.visibility !== Window.Minimized
+    && !(previewPanel.visible && previewPanel.studioPaneVisible)
+onFilterAbOnScreenChanged: {
+    filtersBridge.setPreviewPaneVisible(filterAbOnScreen)
+    if (filterAbOnScreen)
+        filtersPanel.rearmCompare()
+}
+```
+
+Rules this fixes:
+
+1. `filtersPanel.visible` is the **guest panel's** item, not the KDDW dock: a closed dock and a
+   non-current tab both report false there (the same signal the Stats/Mixer demand rules use).
+2. Studio mode's pane is `previewPanel.visible && previewPanel.studioPaneVisible`, the exact
+   predicate the studio `paneVisible` binding uses — one definition of "studio owns `preview`".
+3. `setPreviewPaneVisible(false)` withdraws the request (the bridge clears it and stops the poll;
+   the pane's item drops its owner bit and its picture), so the engine disables the target and the
+   ring is freed. `true` restores the timer, and `rearmCompare()` re-sends the request when the
+   toggle is still on (minimise → restore, leaving studio mode, the dock re-shown); the toggle is
+   never flipped by the demand rule.
+4. The starting answer is published once from `Main.qml`'s `Component.onCompleted`: a change
+   handler does not run for the value a binding starts with, and the bridge defaults to "not on
+   screen", so an already-open Filters dock would otherwise never tell it the truth.
+5. The only other call sites are the `--verify` case (456), which forces the flag false to assert
+   that hiding the pane withdraws the request and then restores it to the panel's visibility. That
+   is a test probe, not a second writer; it agrees with `Main.qml`'s answer in a normal window.
+
+Before this landed the panel pushed its own `visible`, so a minimised window or studio's pane kept
+the ring enabled; the pane then showed the engine's reason instead of a picture — honest, but still
+a hold on `preview`.
+
+

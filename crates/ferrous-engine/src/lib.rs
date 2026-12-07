@@ -23,6 +23,7 @@ use ferrous_capture::Source;
 use ferrous_core::{SceneCollection, Settings, SourceConfig, VideoFrame};
 pub use ferrous_link::{LinkQuality, SenderStats};
 use ferrous_output::{Output, OutputConfig, Target};
+pub use ferrous_output::{OutputPhase, ReplayBuffer, StopReport, StopStatus, STOP_BOUND};
 use ferrous_render::{Layer, PipelineCounters, Renderer};
 use parking_lot::Mutex;
 
@@ -222,10 +223,182 @@ pub struct SharedPreviewSupport {
     pub reason: Option<String>,
 }
 
+/// FILTERS-AB: which picture of the selected item the preview target shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilterPreviewSide {
+    /// The item as it is, with no filter chain: the pane's "before" picture. Default, because a
+    /// request that does not name a side must not silently show a chain's result as the original.
+    #[default]
+    Original,
+    /// The item through the requested (staged) chain: the pane's "after" picture.
+    Filtered,
+}
+
+/// FILTERS-AB: the preview target's request to show **one item alone**, instead of studio mode's
+/// staging scene.
+///
+/// The two pictures of the comparison are this one request with two sides: the same item, the same
+/// placement, once with no chain and once with `chain`. The chain is the *staged* one — what the
+/// filters pane is editing — never the applied document, because the picture has to follow the edit.
+///
+/// The engine composes it into the existing `preview` shared ring (route A of the design): no fourth
+/// target, no read-back, and the program and vertical targets are untouched.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FilterPreview {
+    /// The scene item to show. `0` clears the request (the same as passing `None`).
+    pub item_id: u64,
+    /// The staged chain. Ignored on [`FilterPreviewSide::Original`] (A is the item with no plan).
+    ///
+    /// Plans come from the item's second filter chain, which shares the applied chain's
+    /// background-removal model: one model and one mask per item, never two ONNX workers.
+    pub chain: ferrous_core::filters::VideoFilters,
+    pub side: FilterPreviewSide,
+    /// Bumped by the caller for every accepted edit. The preview target's memo keys on it, so an
+    /// edit that leaves every layer input equal — a `.cube` rewritten in place at the same path,
+    /// FILTERS-AB's finding 4 — still forces one compose. An edit the caller refused must not bump
+    /// it: the picture then stays valid.
+    pub serial: u64,
+}
+
+/// What the render loop last did with a [`FilterPreview`] request.
+///
+/// The pane must never present an old picture as the requested chain's result, so the caller
+/// compares [`Self::serial`] with its own and shows a badge while [`Self::stale`] is set.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FilterPreviewStatus {
+    pub item_id: u64,
+    pub side: FilterPreviewSide,
+    /// The request serial the picture in the ring was drawn for (the last accepted edit the engine
+    /// composited; the pane's own serial is newer while a coalesced edit is in flight).
+    pub serial: u64,
+    /// The preview target is composing this request (it is not studio mode's, and a ring exists).
+    pub active: bool,
+    /// The picture is not the requested chain's result: it is missing (no frame yet, no ring) or a
+    /// step could not run (a plugin, a LUT that failed to load, a model without a mask yet).
+    pub stale: bool,
+    pub reason: Option<String>,
+}
+
 /// A generation kept alive by an FFI acquire/release pair.
 struct SharedPreviewLease {
     lifetime: ferrous_render::SharedPreviewLifetime,
     count: usize,
+}
+
+/// Multiview tier (b): how a tile's source is placed inside its cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MultiviewFit {
+    /// The whole source, letterboxed inside the cell (the grid's default).
+    #[default]
+    Contain,
+    /// The source fills the cell, cropped by the cell's edges.
+    Cover,
+    /// The source is stretched to the cell (its aspect is not kept).
+    Stretch,
+}
+
+/// Multiview tier (b): what one tile of the grid shows.
+///
+/// A tile names either a scene item or a scene; a scene means "its first drawable item", which is
+/// tier (b)'s shape (one source per tile, composed alone at tile size). Tier (c) — a whole scene
+/// composed as the projector would show it — is a different tier and is not this request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MultiviewTileSource {
+    /// One scene item, by id (a source projector's identity).
+    Item(u64),
+    /// A scene by name: its first drawable item is the tile's picture.
+    Scene(String),
+}
+
+/// Multiview tier (b): one tile's request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiviewTileRequest {
+    /// Row-major cell index. Cells are laid out `columns` wide; the engine derives the cell's
+    /// rectangle from it, and the shell must sample the same cell (same arithmetic).
+    pub index: u32,
+    pub source: MultiviewTileSource,
+    pub fit: MultiviewFit,
+    /// Per-tile serial: bump it whenever the tile's picture must be redrawn even though its layers
+    /// compare equal (the same rule as the filters pane's A/B chain serial).
+    pub serial: u64,
+}
+
+/// Multiview tier (b): the grid's request — one picture per tile, at tile size, into one sheet ring.
+///
+/// The sheet is `columns * tile_width` by `rows * tile_height` and is **not** a canvas target: it is
+/// allocated at that size, filled only by the tile composes, and it never takes part in
+/// `force_base`, so opening the dock cannot put the programme compose back at the base size (the
+/// trap `docs/wip/perf/MULTIVIEW-DESIGN.md` 1.2 records for the thumbnail carousel).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiviewGrid {
+    /// Tile picture width in pixels. The engine composes each cell at this size; the design's rule
+    /// is `canvas_width / 4` at most (the reduction the compositor's area-average kernel covers).
+    pub tile_width: u32,
+    /// Tile picture height in pixels. `0` derives it from the canvas aspect (rounded to even), so a
+    /// tile is a scaled copy of the canvas rather than a crop.
+    pub tile_height: u32,
+    pub columns: u32,
+    pub rows: u32,
+    /// Compose rate: the sheet is published at most this often, and only while a consumer holds it.
+    pub max_fps: u32,
+    /// Consumers the sheet ring serves per generation (the grid item takes one).
+    pub consumers: u32,
+    pub tiles: Vec<MultiviewTileRequest>,
+}
+
+impl MultiviewGrid {
+    /// The sheet size this request asks for, from `canvas` (the base canvas, for the tile height).
+    pub fn sheet_size(&self, canvas: (u32, u32)) -> Option<(u32, u32)> {
+        let tile_w = self.tile_width & !1;
+        let tile_h = if self.tile_height == 0 {
+            if self.tile_width == 0 || canvas.0 == 0 {
+                return None;
+            }
+            let h = (u64::from(tile_w) * u64::from(canvas.1) + u64::from(canvas.0) / 2)
+                / u64::from(canvas.0);
+            ((h.min(u64::from(u32::MAX)) as u32) & !1).max(2)
+        } else {
+            (self.tile_height & !1).max(2)
+        };
+        if tile_w < 16 || self.columns == 0 || self.rows == 0 {
+            return None;
+        }
+        Some((tile_w * self.columns, tile_h * self.rows))
+    }
+}
+
+/// Multiview tier (b): what the render loop last did with the grid request.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MultiviewStatus {
+    /// The engine has a sheet ring and is composing the request.
+    pub active: bool,
+    /// The sheet's size in pixels (`columns * tile_w` by `rows * tile_h`).
+    pub sheet: Option<(u32, u32)>,
+    /// Tiles the request names.
+    pub requested_tiles: u32,
+    /// Tiles whose source resolved to a picture at the last compose (a tile waiting for its first
+    /// frame is counted out: the cell shows black and the panel must not present it as live).
+    pub served_tiles: u32,
+    /// Cells the last published frame drew (the rest reused the pixels already in the slot).
+    pub drawn_tiles: u32,
+    /// Sheet frames published since the request was applied.
+    pub composes: u64,
+    /// GPU time of the last sheet pass that could be read (the whole pass, all drawn cells).
+    pub gpu_ms: Option<f32>,
+    pub generation: Option<u64>,
+    pub serial: Option<u64>,
+    /// Why the grid is not composing, when it is not.
+    pub reason: Option<String>,
+}
+
+impl MultiviewStatus {
+    /// The last sheet pass's GPU time divided by the cells it drew: the per-tile compose cost the
+    /// budget is stated in (`GPU-BUDGET.md`, `MULTIVIEW-DESIGN.md` 4.3). `None` when nothing was
+    /// measured or nothing was drawn.
+    pub fn per_tile_gpu_ms(&self) -> Option<f32> {
+        let ms = self.gpu_ms?;
+        (self.drawn_tiles > 0).then(|| ms / self.drawn_tiles as f32)
+    }
 }
 
 /// The published metadata plus a lease that keeps its generation alive until it is replaced.
@@ -640,6 +813,11 @@ pub struct StudioSnapshot {
 pub struct OutputStatus {
     pub active: bool,
     pub reconnecting: bool,
+    /// Where the output is in its life (`starting`/`running`/`stopping`/`stopped`/`failed`/
+    /// `cancelled`). For a live output this is the output crate's own phase; a recovery gap reports
+    /// `starting`/`failed` from the retry state; a stopped output keeps its terminal phase until
+    /// the next start.
+    pub phase: OutputPhase,
     pub elapsed: Duration,
     pub bitrate_kbps: f32,
     pub speed: f32,
@@ -648,6 +826,15 @@ pub struct OutputStatus {
     /// Bytes handed to the muxer: video/audio written to FFmpeg's pipe, or NV12 written to the
     /// virtual camera's region. 0 until the output has written something.
     pub bytes_written: u64,
+    /// Bytes the muxer has produced (FFmpeg's `size=`), monotonic — what a shell should show as
+    /// "written". 0 until FFmpeg's first progress line; the exact final size is in
+    /// [`last_stop`](Self::last_stop).
+    pub bytes_output: u64,
+    /// The replay ring's contents, for the replay output.
+    pub replay: Option<ReplayBuffer>,
+    /// The last stop's report, once that output stopped: final bytes, terminal status and error.
+    /// Cleared when the output starts again.
+    pub last_stop: Option<StopReport>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -725,9 +912,13 @@ pub struct EngineStatus {
 /// Completion of an asynchronous stop.
 ///
 /// A stop closes a file/connection on a helper thread (FFmpeg gets 15 s to flush before it is
-/// killed), so the engine hands the caller one message: `Ok` once the file or connection is
-/// finalised, `Err` with the reason when finalising failed. Dropping the receiver never cancels the
-/// stop; it only makes the result unobserved.
+/// killed; even a wedged muxer detaches its writer threads after two more seconds, so the whole
+/// stop is bounded by [`STOP_BOUND`]). The engine hands the caller one message: `Ok` once the file
+/// or connection is finalised, `Err` with the reason when finalising failed. Dropping the receiver
+/// never cancels the stop; it only makes the result unobserved. The final byte count, terminal
+/// status and A/V drift travel in [`OutputStatus::last_stop`] (an [`OutputStatus`] snapshot taken
+/// after the receiver fired carries them), so a caller that needs bytes, not just success, reads
+/// the status rather than the file.
 ///
 /// This is per-call rather than an [`EngineEvent`] because events are shared, unordered with respect
 /// to other callers and carry only text: the shell that asked for a stop needs *its* stop's result,
@@ -737,29 +928,10 @@ pub type StopCompletion = Receiver<anyhow::Result<()>>;
 /// A start's cancellation token.
 ///
 /// Hand the same token to a start and to the control path that accepts a stop: the start checks it
-/// while it waits for the render thread to attach a GPU encoder (up to three seconds), so a stop
-/// accepted during `Starting` aborts the spawn instead of waiting for it and then tearing the fresh
-/// output down. Clones share the flag.
-#[derive(Clone, Debug, Default)]
-pub struct StartCancel {
-    cancelled: Arc<AtomicBool>,
-}
-
-impl StartCancel {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Requests cancellation. Idempotent and safe from any thread.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-}
-
+/// while it waits for the render thread to attach a GPU encoder (up to three seconds) and inside the
+/// output's own FFmpeg spawn, so a stop accepted during `Starting` aborts the spawn instead of
+/// waiting for it and then tearing the fresh output down. Clones share the flag.
+pub use ferrous_output::StartCancel;
 /// How one stream destination started.
 #[derive(Clone, Debug)]
 pub struct DestinationReport {
@@ -818,6 +990,11 @@ struct CachedSource {
     /// channel was released, so the whole block is applied again rather than only what changed.
     audio_applied: Option<AudioBlock>,
     filters: ferrous_render::filters::VideoFilterChain,
+    /// FILTERS-AB: the *staged* chain's own object, so the preview plans a second chain instead of
+    /// planning the applied one (which would reload the LUT cache and flip the model's settings
+    /// every frame). It plans against the same background-removal model as `filters`: one model, one
+    /// thread, one mask per item.
+    filters_preview: ferrous_render::filters::VideoFilterChain,
     filter_error: Option<String>,
     perf: SourcePerf,
     /// This frame's accumulated cost (source, composite, gpu).
@@ -965,9 +1142,12 @@ fn shown_items(
     from: Option<&ferrous_core::Scene>,
     links: &[ferrous_core::LinkSourceTarget],
 ) -> HashSet<u64> {
-    shown_items_for(scenes, program, studio, from, links, CanvasUse::BOTH)
+    shown_items_for(scenes, program, studio, from, links, CanvasUse::BOTH, None)
 }
 
+/// Every item whose source must run (see [`shown_items`]), plus `filter_preview`: FILTERS-AB's
+/// watched item, which may be invisible, off canvas or in a scene that is not on air.
+#[allow(clippy::too_many_arguments)]
 fn shown_items_for(
     scenes: &SceneCollection,
     program: usize,
@@ -975,6 +1155,7 @@ fn shown_items_for(
     from: Option<&ferrous_core::Scene>,
     links: &[ferrous_core::LinkSourceTarget],
     canvases: CanvasUse,
+    filter_preview: Option<u64>,
 ) -> HashSet<u64> {
     // `canvases` is Some for the program scene itself (the one drawn by canvas layout); scenes inside it
     // are drawn with the main layout on both canvases.
@@ -1042,6 +1223,7 @@ fn shown_items_for(
     if let Some(sc) = scenes.scenes.get(program) {
         walk(sc, scenes, &mut Vec::new(), &mut out, Some(canvases));
     }
+    out.extend(filter_preview);
     out
 }
 
@@ -1179,6 +1361,13 @@ struct Outputs {
     record_retry: Option<OutputRecovery>,
     replay_retry: Option<OutputRecovery>,
     replay_vertical_retry: Option<OutputRecovery>,
+    /// The last stop's report per output, kept after the output object is gone so a status
+    /// snapshot can still carry the final bytes and terminal status. Cleared on the next start.
+    record_last_stop: Option<StopReport>,
+    record_vertical_last_stop: Option<StopReport>,
+    stream_last_stop: Option<StopReport>,
+    replay_last_stop: Option<StopReport>,
+    vcam_last_stop: Option<StopReport>,
     /// A Save pressed while the replay buffer restarts (after a rebuild or an error): it runs once the
     /// restarted ring has been filling for [`QUEUED_SAVE_SETTLE`].
     replay_queued_save: Option<QueuedReplaySave>,
@@ -1458,6 +1647,12 @@ struct Shared {
     sysmon: ferrous_sysmon::SystemMonitor,
     /// Studio mode preview scene index, and its rendered frame.
     studio_scene: Mutex<Option<usize>>,
+    /// FILTERS-AB: the preview target's other source — one item alone, the pane's comparison. `None`
+    /// leaves the target to studio mode's staging scene (the only source before the A/B existed).
+    /// Studio mode wins when both are requested: one ring cannot show two pictures.
+    filter_preview: Mutex<Option<FilterPreview>>,
+    /// What the render loop last did with that request (the pane's stale badge reads this).
+    filter_preview_status: Mutex<FilterPreviewStatus>,
     /// The transition the render loop is playing, polled by the shell (never awaited).
     /// Updated once per rendered frame; see `crate::transition`.
     transition: Mutex<TransitionStatus>,
@@ -1507,6 +1702,13 @@ struct Shared {
     /// environment lookup happens per frame.
     gpu_timestamps: AtomicBool,
     multiview_thumbs: Mutex<Vec<Option<Arc<PreviewFrame>>>>,
+    /// Multiview tier (b): the grid's request (`Some` = the dock is open and a visible pane holds
+    /// it), the sheet publication the shell leases, and what the render loop last did with it. The
+    /// sheet is **not** in `shared_preview_cfg`: it is not a canvas target and must not reach
+    /// `force_base`.
+    multiview_grid: Mutex<Option<MultiviewGrid>>,
+    multiview_sheet: Mutex<Option<PublishedSharedPreview>>,
+    multiview_status: Mutex<MultiviewStatus>,
     /// Source projectors and source screenshots: the item being watched, and its picture (filters
     /// applied, at its own size up to the canvas size).
     source_watch: Mutex<Option<u64>>,
@@ -1712,7 +1914,21 @@ fn start_output_on(
     if cancel.is_cancelled() {
         anyhow::bail!("the start was cancelled");
     }
-    Output::start(cfg.clone(), subscribe_all(audio, &cfg))
+    let out = Output::start_cancellable(cfg.clone(), subscribe_all(audio, &cfg), cancel)?;
+    // The token can be set between the crate's last check and this return; finalise such an
+    // output at once so no muxer, thread or file outlives a cancelled start.
+    if cancel.is_cancelled() {
+        let report = out.stop_report();
+        // A file the cancelled start created but never wrote to is removed; a call that passed an
+        // existing path is not the engine's case, so frames written is the ownership guard.
+        if report.frames_written == 0 {
+            if let Target::File { path, .. } = &cfg.target {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        anyhow::bail!("the start was cancelled");
+    }
+    Ok(out)
 }
 
 /// Spawns the thread that drains one output's packet queue into its sink.
@@ -1887,13 +2103,28 @@ fn start_zero_copy(
         drop(lease);
         anyhow::bail!("the start was cancelled");
     }
-    match Output::start_encoded_with_keyframe(
+    match Output::start_encoded_with_keyframe_cancellable(
         cfg.clone(),
         subscribe_all(audio, cfg),
         format,
         Some(keyframes),
+        Some(cancel),
     ) {
         Ok((out, packets)) => {
+            if cancel.is_cancelled() {
+                // The token was set between the crate's last check and this return: detach the
+                // session and finalise the muxer now, so a cancelled start leaves nothing behind.
+                *state.lock() = SinkState::Cancelled;
+                drop(packets);
+                drop(lease);
+                let report = out.stop_report();
+                if report.frames_written == 0 {
+                    if let Target::File { path, .. } = &cfg.target {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                anyhow::bail!("the start was cancelled");
+            }
             let mut st = state.lock();
             if let SinkState::Waiting(early) = std::mem::replace(&mut *st, SinkState::Cancelled) {
                 for p in early {
@@ -2006,6 +2237,8 @@ impl Engine {
             // (`set_system_monitor_active`).
             sysmon: ferrous_sysmon::SystemMonitor::start(),
             studio_scene: Mutex::new(None),
+            filter_preview: Mutex::new(None),
+            filter_preview_status: Mutex::new(FilterPreviewStatus::default()),
             transition: Mutex::new(TransitionStatus::default()),
             transition_abort: AtomicBool::new(false),
             transition_aborted: AtomicBool::new(false),
@@ -2025,6 +2258,9 @@ impl Engine {
             multiview: AtomicBool::new(false),
             gpu_timestamps: AtomicBool::new(gpu_timestamps_from_env()),
             multiview_thumbs: Mutex::new(Vec::new()),
+            multiview_grid: Mutex::new(None),
+            multiview_sheet: Mutex::new(None),
+            multiview_status: Mutex::new(MultiviewStatus::default()),
             source_watch: Mutex::new(None),
             source_view: Mutex::new(None),
             stop: AtomicBool::new(false),
@@ -2363,11 +2599,25 @@ impl Engine {
         // Increment while holding the publish lock: the render thread cannot replace (and then
         // let the compositor drop) this generation before our lease exists.
         let published = self.shared.shared_preview.lock();
-        let current = published[target.index()].as_ref()?;
-        let generation = current.preview.generation;
+        let current = published[target.index()].as_ref()?.preview.clone();
         let mut leases = self.shared.shared_preview_leases.lock();
+        let preview = self.lease_generation_locked(&current, &mut leases)?;
+        drop(leases);
+        drop(published);
+        Some(preview)
+    }
+
+    /// [`Self::acquire_shared_target`]'s bookkeeping, shared with the multiview sheet: take the
+    /// next free consumer index of `current`'s generation and record the lease. The caller holds
+    /// the publication lock (so the generation cannot be replaced under it) and the lease map.
+    fn lease_generation_locked(
+        &self,
+        current: &SharedPreview,
+        leases: &mut HashMap<u64, SharedPreviewLease>,
+    ) -> Option<SharedPreview> {
+        let generation = current.generation;
         let taken = leases.get(&generation).map_or(0, |lease| lease.count);
-        let preview = current.preview.for_consumer(taken as u32)?;
+        let preview = current.for_consumer(taken as u32)?;
         preview.lifetime.consumer_acquire();
         preview
             .slot_acquired
@@ -2379,8 +2629,6 @@ impl Engine {
                 lifetime: preview.lifetime.clone(),
                 count: 1,
             });
-        drop(leases);
-        drop(published);
         Some(preview)
     }
 
@@ -2430,6 +2678,65 @@ impl Engine {
         self.shared.multiview_thumbs.lock().clone()
     }
 
+    /// Multiview tier (b): asks for one picture per tile at tile size, composed into one sheet ring
+    /// (`Some`), or withdraws the grid (`None`).
+    ///
+    /// Cheap and asynchronous, like the shared-target calls: the render thread creates or retires
+    /// the sheet ring on its next frame. Nothing is composed until a consumer holds the ring (the
+    /// first frame of a generation is the exception, so a window can acquire it), so a closed or
+    /// hidden dock costs nothing — the shell must withdraw the request when the dock is not on
+    /// screen, exactly as it does for the preview pane.
+    ///
+    /// This is **not** a canvas target. It is allocated at `columns * tile_width` by
+    /// `rows * tile_height`, it never joins `force_base`, and it never publishes into the
+    /// programme's or the preview's ring: the programme compose width does not move because the
+    /// grid opened.
+    pub fn set_multiview_grid(&self, request: Option<MultiviewGrid>) {
+        let request = request.filter(|g| !g.tiles.is_empty());
+        let mut slot = self.shared.multiview_grid.lock();
+        if *slot == request {
+            return;
+        }
+        if request.is_none() {
+            // Withdrawing drops what the grid reported, so a stale status is never read as the new
+            // request's picture (the same rule as the filter preview).
+            *self.shared.multiview_status.lock() = MultiviewStatus::default();
+        }
+        *slot = request;
+    }
+
+    /// The grid request the render thread is applying, if any.
+    pub fn multiview_grid(&self) -> Option<MultiviewGrid> {
+        self.shared.multiview_grid.lock().clone()
+    }
+
+    /// What the render loop last did with the grid request.
+    pub fn multiview_status(&self) -> MultiviewStatus {
+        self.shared.multiview_status.lock().clone()
+    }
+
+    /// The most recently published sheet slot, without acquiring a lease.
+    pub fn shared_multiview_sheet(&self) -> Option<SharedPreview> {
+        self.shared
+            .multiview_sheet
+            .lock()
+            .as_ref()
+            .map(|published| published.preview.clone())
+    }
+
+    /// Acquires the latest sheet generation for one consumer. Pair it with
+    /// [`Engine::release_shared_preview`] for the returned `generation` (generations are unique
+    /// across every ring, so a release needs no target).
+    pub fn acquire_multiview_sheet(&self) -> Option<SharedPreview> {
+        let published = self.shared.multiview_sheet.lock();
+        let current = published.as_ref()?.preview.clone();
+        let mut leases = self.shared.shared_preview_leases.lock();
+        let preview = self.lease_generation_locked(&current, &mut leases)?;
+        drop(leases);
+        drop(published);
+        Some(preview)
+    }
+
     /// Renders one scene item on its own (for a source projector or screenshot), about 30 times a
     /// second, until set to `None`. It shares the running source: nothing is captured twice.
     pub fn watch_source(&self, id: Option<u64>) {
@@ -2438,6 +2745,45 @@ impl Engine {
             *w = id;
             *self.shared.source_view.lock() = None;
         }
+    }
+
+    /// FILTERS-AB: shows one item alone in the **preview** target instead of studio mode's staging
+    /// scene, through the request's (staged) chain or without one, until set to `None`.
+    ///
+    /// Route A of `docs/wip/ui-parity/FILTERS-AB.md`: the same `preview` shared ring studio mode
+    /// uses, composed by the same side render (no read-back, no fourth target). The requested item is
+    /// held on screen (its source keeps running) while the request is live. Studio mode's pane wins
+    /// when both ask for the target: [`Self::filter_preview_status`] then reports why the picture is
+    /// not being composed.
+    ///
+    /// Cheap and asynchronous: the request is stored and the render thread picks it up on its next
+    /// published frame. **The caller coalesces**: accepted edits are sent at most once per 100 ms,
+    /// and only the last one is kept here (the render loop additionally applies at most one
+    /// same-item chain update per 100 ms, so a burst is one compose, not one per edit).
+    pub fn set_filter_preview(&self, request: Option<FilterPreview>) {
+        // Item id 0 is the ABI's "clear": one spelling of "no request" on every path.
+        let request = request.filter(|r| r.item_id != 0);
+        let mut slot = self.shared.filter_preview.lock();
+        if *slot == request {
+            return;
+        }
+        if request.is_none() {
+            // A withdrawn request drops what it reported: the next request composes a new frame
+            // instead of the pane reading a status that describes a picture it cannot show.
+            *self.shared.filter_preview_status.lock() = FilterPreviewStatus::default();
+        }
+        *slot = request;
+    }
+
+    /// The A/B request the preview target is showing, if any.
+    pub fn filter_preview(&self) -> Option<FilterPreview> {
+        self.shared.filter_preview.lock().clone()
+    }
+
+    /// What the render loop last did with the A/B request: the serial the picture was drawn for and
+    /// whether it is the requested chain's result (the pane's stale badge).
+    pub fn filter_preview_status(&self) -> FilterPreviewStatus {
+        self.shared.filter_preview_status.lock().clone()
     }
 
     /// The watched item's newest picture (RGBA), once one has been rendered.
@@ -2626,17 +2972,31 @@ impl Engine {
         st.recording = output_status(
             outs.record.as_ref(),
             outs.record.is_none() && outs.record_retry.is_some(),
+            outs.record_retry.as_ref().is_some_and(|r| r.starting),
+            outs.record_last_stop.as_ref(),
         );
         st.recording_path = outs.record_path.clone();
         // No retry/reconnecting state: a vertical-file failure drops it rather than restarting it.
-        st.recording_vertical = output_status(outs.record_vertical.as_ref(), false);
+        st.recording_vertical = output_status(
+            outs.record_vertical.as_ref(),
+            false,
+            false,
+            outs.record_vertical_last_stop.as_ref(),
+        );
         st.recording_vertical_path = outs.record_vertical_path.clone();
-        st.streaming = output_status(outs.stream.as_ref(), outs.stream_retry.is_some());
+        st.streaming = output_status(
+            outs.stream.as_ref(),
+            outs.stream_retry.is_some(),
+            outs.stream_retry.as_ref().is_some_and(|r| r.starting),
+            outs.stream_last_stop.as_ref(),
+        );
         st.replay = output_status(
             outs.replay.as_ref().map(|(out, _)| out),
             outs.replay.is_none() && outs.replay_retry.is_some(),
+            outs.replay_retry.as_ref().is_some_and(|r| r.starting),
+            outs.replay_last_stop.as_ref(),
         );
-        st.vcam = vcam_output_status(outs.vcam.as_ref());
+        st.vcam = vcam_output_status(outs.vcam.as_ref(), outs.vcam_last_stop.as_ref());
         // Encode submission: the slowest running encoder, so the readout names the one that would
         // drop a frame first. `None` while nothing runs: the shell shows its dash, never a stale
         // number from a stopped output.
@@ -2911,6 +3271,8 @@ impl Control {
             o.record_cfg = Some(cfg.clone());
             o.record = Some(out);
             o.record_path = Some(path.clone());
+            o.record_last_stop = None;
+            o.record_vertical_last_stop = None;
             o.record_base = Some(RecordJoinTarget {
                 base: path.clone(),
                 ffmpeg,
@@ -2986,8 +3348,11 @@ impl Control {
         // recording failure, req #3).
         if let Some(v_out) = v_out {
             let events = self.shared.events.clone();
+            let shared = self.shared.clone();
             thread::spawn(move || {
-                let result = v_out.stop();
+                let report = v_out.stop_report();
+                shared.outputs.lock().record_vertical_last_stop = Some(report.clone());
+                let result = report.result();
                 match &result {
                     Ok(()) => {
                         let p = v_path.map(|p| p.display().to_string()).unwrap_or_default();
@@ -3015,9 +3380,12 @@ impl Control {
         };
         let (tx, rx) = crossbeam_channel::bounded(1);
         let events = self.shared.events.clone();
+        let shared = self.shared.clone();
         // Finalising can take a few seconds; never block the UI on it.
         thread::spawn(move || {
-            let result = out.stop();
+            let report = out.stop_report();
+            shared.outputs.lock().record_last_stop = Some(report.clone());
+            let result = report.result();
             match &result {
                 Ok(()) => {
                     let p = path.map(|p| p.display().to_string()).unwrap_or_default();
@@ -3200,6 +3568,7 @@ impl Control {
                     let mut o = self.shared.outputs.lock();
                     o.stream = Some(out);
                     o.stream_retry = None;
+                    o.stream_last_stop = None;
                     drop(o);
                     *self.shared.stream_config.lock() = Some(cfg);
                     Ok(())
@@ -3245,7 +3614,8 @@ impl Control {
         };
         match wait_for_vcam_start(&start, cancel) {
             Ok(()) => {
-                self.shared.outputs.lock().vcam = Some(VirtualCamera {
+                let mut o = self.shared.outputs.lock();
+                o.vcam = Some(VirtualCamera {
                     tx,
                     stop,
                     thread: Some(thread),
@@ -3253,6 +3623,8 @@ impl Control {
                     started: Instant::now(),
                     last_sent: Instant::now() - Duration::from_secs(1),
                 });
+                o.vcam_last_stop = None;
+                drop(o);
                 let _ = self
                     .shared
                     .events
@@ -3265,6 +3637,20 @@ impl Control {
                 // retry knowing the previous attempt left no thread or registration.
                 stop.store(true, Ordering::Relaxed);
                 let _ = thread.join();
+                let cancelled = cancel.is_cancelled();
+                self.shared.outputs.lock().vcam_last_stop = Some(StopReport {
+                    status: if cancelled {
+                        StopStatus::Cancelled
+                    } else {
+                        StopStatus::StoppedWithError
+                    },
+                    bytes_written: 0,
+                    bytes_piped: 0,
+                    frames_written: 0,
+                    elapsed: Duration::ZERO,
+                    drift_ms: None,
+                    error: (!cancelled).then(|| format!("{error:#}")),
+                });
                 Err(error)
             }
         }
@@ -3272,9 +3658,24 @@ impl Control {
 
     /// Stops the virtual camera. The camera's worker thread removes the registration from the
     /// system and exits before this returns, so the completion is already satisfied and the camera
-    /// can be started again immediately.
+    /// can be started again immediately. The camera's final counters are kept in the status
+    /// snapshot's [`last_stop`](OutputStatus::last_stop).
     pub fn stop_virtual_camera(&self) -> StopCompletion {
-        let v = self.shared.outputs.lock().vcam.take();
+        let mut o = self.shared.outputs.lock();
+        let v = o.vcam.take();
+        if let Some(v) = &v {
+            let report = StopReport {
+                status: StopStatus::Stopped,
+                bytes_written: v.status.bytes.load(Ordering::Relaxed),
+                bytes_piped: 0,
+                frames_written: v.status.frames.load(Ordering::Relaxed),
+                elapsed: v.started.elapsed(),
+                drift_ms: None,
+                error: None,
+            };
+            o.vcam_last_stop = Some(report);
+        }
+        drop(o);
         drop(v);
         finished(Ok(()))
     }
@@ -3327,12 +3728,21 @@ impl Control {
             audio_bitrate_kbps: s.record.audio_bitrate_kbps,
             audio_tracks: ferrous_output::tracks_from_mask(s.record.audio_tracks),
         };
-        let out = start_output(&self.shared, &self.audio, cfg.clone(), cancel)?;
+        let out = match start_output(&self.shared, &self.audio, cfg.clone(), cancel) {
+            Ok(out) => out,
+            Err(error) => {
+                // A cancelled/failed start must not leave the ring directory (or the segments a
+                // racing FFmpeg wrote into it) behind.
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(error);
+            }
+        };
         {
             let mut o = self.shared.outputs.lock();
             o.replay_retry = None;
             o.replay_cfg = Some(cfg.clone());
             o.replay = Some((out, dir.clone()));
+            o.replay_last_stop = None;
         }
         if let (true, Some((vw, vh))) = (s.replay.vertical_too, s.video.vertical) {
             if cancel.is_cancelled() {
@@ -3357,7 +3767,16 @@ impl Control {
                 },
                 ..cfg
             };
-            let vout = start_output_on(&self.shared, &self.audio, vcfg.clone(), true, cancel)?;
+            let vout = match start_output_on(&self.shared, &self.audio, vcfg.clone(), true, cancel)
+            {
+                Ok(vout) => vout,
+                Err(error) => {
+                    // The main buffer stays live (the caller's stop tears it down); only the
+                    // vertical ring that failed to start is removed.
+                    let _ = std::fs::remove_dir_all(&vdir);
+                    return Err(error);
+                }
+            };
             let mut o = self.shared.outputs.lock();
             o.replay_vertical_retry = None;
             o.replay_vertical_cfg = Some(vcfg);
@@ -3392,12 +3811,20 @@ impl Control {
         }
         let (tx, rx) = crossbeam_channel::bounded(1);
         let finaliser = Arc::new(Finaliser::new(tx, pending));
-        for (out, dir) in [vertical, main].into_iter().flatten() {
+        for (index, slot) in [vertical, main].into_iter().enumerate() {
+            let Some((out, dir)) = slot else { continue };
             let finaliser = finaliser.clone();
+            let shared = self.shared.clone();
+            // Index 1 is the main ring (`[vertical, main]`); the vertical twin has no status slot
+            // of its own (see `EngineStatus::replay`).
+            let is_main = index == 1;
             thread::spawn(move || {
-                let result = out.stop();
+                let report = out.stop_report();
+                if is_main {
+                    shared.outputs.lock().replay_last_stop = Some(report.clone());
+                }
                 let _ = std::fs::remove_dir_all(dir);
-                finaliser.finish(result);
+                finaliser.finish(report.result());
             });
         }
         rx
@@ -3507,7 +3934,7 @@ impl Control {
             let name = e.name;
             thread::spawn(move || {
                 let result = match e.output {
-                    Some(out) => out.stop(),
+                    Some(out) => out.stop_report().result(),
                     None => Ok(()),
                 };
                 if let Err(error) = &result {
@@ -3518,9 +3945,12 @@ impl Control {
         }
         if let Some(out) = main {
             let events = self.shared.events.clone();
+            let shared = self.shared.clone();
             let finaliser = finaliser.clone();
             thread::spawn(move || {
-                let result = out.stop();
+                let report = out.stop_report();
+                shared.outputs.lock().stream_last_stop = Some(report.clone());
+                let result = report.result();
                 if let Err(e) = &result {
                     log::warn!("stream stop: {e}");
                 }
@@ -3627,37 +4057,70 @@ fn audio_devices_changed(a: &Settings, b: &Settings) -> bool {
         || extra_shape(a) != extra_shape(b)
 }
 
-fn output_status(o: Option<&Output>, reconnecting: bool) -> OutputStatus {
+fn output_status(
+    o: Option<&Output>,
+    reconnecting: bool,
+    starting: bool,
+    last_stop: Option<&StopReport>,
+) -> OutputStatus {
     match o {
-        Some(o) => OutputStatus {
-            active: true,
-            reconnecting,
-            elapsed: o.elapsed(),
-            bitrate_kbps: o.stats.bitrate_kbps(),
-            speed: o.stats.speed(),
-            frames_written: o.stats.frames_written.load(Ordering::Relaxed),
-            frames_skipped: o.stats.frames_skipped.load(Ordering::Relaxed),
-            bytes_written: o.stats.bytes_piped.load(Ordering::Relaxed),
-        },
-        None => OutputStatus {
-            reconnecting,
-            ..Default::default()
-        },
+        Some(o) => {
+            let state = o.state();
+            OutputStatus {
+                active: true,
+                reconnecting,
+                phase: state.phase,
+                elapsed: o.elapsed(),
+                bitrate_kbps: state.bitrate_kbps,
+                speed: state.speed,
+                frames_written: state.frames_written,
+                frames_skipped: o.stats.frames_skipped.load(Ordering::Relaxed),
+                bytes_written: state.bytes_piped,
+                bytes_output: state.bytes_written,
+                replay: state.replay,
+                last_stop: state.stop,
+            }
+        }
+        None => {
+            let phase = if reconnecting {
+                if starting {
+                    OutputPhase::Starting
+                } else {
+                    OutputPhase::Failed
+                }
+            } else {
+                last_stop.map(StopReport::phase).unwrap_or_default()
+            };
+            OutputStatus {
+                reconnecting,
+                phase,
+                bytes_output: last_stop.map(|r| r.bytes_written).unwrap_or(0),
+                last_stop: last_stop.cloned(),
+                ..Default::default()
+            }
+        }
     }
 }
 
 /// The virtual camera's numbers in the same shape as the other outputs, so a snapshot has no
 /// clock or counter of its own.
-fn vcam_output_status(v: Option<&VirtualCamera>) -> OutputStatus {
+fn vcam_output_status(v: Option<&VirtualCamera>, last_stop: Option<&StopReport>) -> OutputStatus {
     match v {
         Some(v) => OutputStatus {
             active: true,
+            phase: OutputPhase::Running,
             elapsed: v.started.elapsed(),
             frames_written: v.status.frames.load(Ordering::Relaxed),
             bytes_written: v.status.bytes.load(Ordering::Relaxed),
+            bytes_output: v.status.bytes.load(Ordering::Relaxed),
             ..Default::default()
         },
-        None => OutputStatus::default(),
+        None => OutputStatus {
+            phase: last_stop.map(StopReport::phase).unwrap_or_default(),
+            bytes_output: last_stop.map(|r| r.bytes_written).unwrap_or(0),
+            last_stop: last_stop.cloned(),
+            ..Default::default()
+        },
     }
 }
 
@@ -4007,7 +4470,18 @@ const FRAME_HISTORY: usize = 600;
 /// the ring cannot be dropped while it is the published (but not yet acquired) generation.
 fn publish_shared_preview(shared: &Shared, target: CanvasTarget, preview: SharedPreview) {
     let mut published = shared.shared_preview.lock();
-    let slot = &mut published[target.index()];
+    publish_into_slot(&mut published[target.index()], preview);
+}
+
+/// Multiview tier (b): the same publication rule for the grid's sheet ring, which is not a canvas
+/// target and therefore has its own slot.
+fn publish_shared_sheet(shared: &Shared, preview: SharedPreview) {
+    let mut published = shared.multiview_sheet.lock();
+    publish_into_slot(&mut published, preview);
+}
+
+/// [`publish_shared_preview`]'s body, for one publication slot.
+fn publish_into_slot(slot: &mut Option<PublishedSharedPreview>, preview: SharedPreview) {
     if slot
         .as_ref()
         .is_some_and(|p| p.preview.generation == preview.generation)
@@ -4025,10 +4499,15 @@ fn publish_shared_preview(shared: &Shared, target: CanvasTarget, preview: Shared
         preview,
         _hold: hold,
     });
-    drop(published);
     drop(previous);
     let _ = ferrous_render::prune_retired_shared_rings();
 }
+
+/// FILTERS-AB: the shortest interval between two *chain* updates of the preview target. A new item
+/// or side is applied immediately (a toggle has to feel like a toggle); a new chain for the same
+/// item and side waits for this, so a slider drag sends one compose per interval at most and the
+/// last edit wins. One published frame is 33 ms at the pane's 30 fps, so the delay is one pane tick.
+const FILTER_AB_COALESCE: Duration = Duration::from_millis(100);
 
 /// Whether the studio preview target composes this frame.
 ///
@@ -4176,12 +4655,22 @@ fn render_loop(
     // Whether the program canvas was served from the memo last frame (a still picture).
     let mut program_static_last = false;
     let (mut last_multiview, mut multiview_next) = (Instant::now(), 0usize);
+    // Multiview tier (b): what the sheet ring was made for (sheet size + consumers), the per-tile
+    // source/serial the engine last drew, and the numbers the status reports.
+    let mut applied_sheet: Option<((u32, u32), u32)> = None;
+    let mut tile_serials: HashMap<u32, (MultiviewTileSource, u64)> = HashMap::new();
+    let mut sheet_composes = 0u64;
+    let mut sheet_last_serial: Option<u64> = None;
     let mut last_source_view = Instant::now();
     // Buffers the previews were last made from: an unchanged canvas (a
     // memoised static scene) needs no new preview and no texture upload.
     let mut preview_src: Option<Arc<Vec<u8>>> = None;
     let mut vpreview_src: Option<Arc<Vec<u8>>> = None;
     let mut studio_src: Option<Arc<Vec<u8>>> = None;
+    // FILTERS-AB: the request the preview target is showing and when it last changed (the 100 ms
+    // coalescer above), and the status of the last picture it composed.
+    let mut filter_ab_shown: Option<FilterPreview> = None;
+    let mut filter_ab_shown_at = Instant::now() - FILTER_AB_COALESCE;
     // The last composed picture with CPU pixels: the virtual camera re-publishes it on frames where
     // no BGRA read-back was made (it takes whole frames at 30 fps, not every composed frame).
     let mut vcam_last: Option<VideoFrame> = None;
@@ -4245,6 +4734,8 @@ fn render_loop(
             // The shared-preview rings went to the retired list with the old compositor; the next
             // frame creates new ones (new generations) if they are still wanted.
             applied_shared = [None; CanvasTarget::SLOTS];
+            // The multiview sheet ring went with it too: the next frame makes a new one.
+            applied_sheet = None;
             compositor.force_next_draw();
             if let Some((_, vr)) = vertical.as_mut() {
                 vr.force_next_draw();
@@ -4399,7 +4890,27 @@ fn render_loop(
         // Either main-renderer ring is allocated at the compositor canvas size, so any of them
         // keeps the base size (P0-6 must not shrink the canvas under a live generation). The
         // vertical ring is allocated on the vertical renderer, so it never pins the main canvas.
+        // FILTERS-AB needs no term of its own here: the A/B pane can only show a picture by holding
+        // the preview ring, which is `preview_shared_wanted` above. That is the clause the
+        // `filters-ab` bench row prints (`program compose width`), not an assumption.
         let any_shared_wanted = shared_wanted || preview_shared_wanted;
+
+        // FILTERS-AB: the preview target's other source. A new item or side takes effect at once (a
+        // toggle must not lag); a new chain for the same item and side at most once per
+        // `FILTER_AB_COALESCE`, the last edit winning — the pane publishes at 30 fps, so a slider
+        // drag must not rebuild the plan per mouse move. The *shown* request is what composes and
+        // what its serial reports.
+        let filter_ab_requested = shared.filter_preview.lock().clone();
+        let filter_ab_item_side =
+            |r: &Option<FilterPreview>| r.as_ref().map(|r| (r.item_id, r.side));
+        if filter_ab_requested != filter_ab_shown
+            && (filter_ab_item_side(&filter_ab_requested) != filter_ab_item_side(&filter_ab_shown)
+                || filter_ab_shown_at.elapsed() >= FILTER_AB_COALESCE)
+        {
+            filter_ab_shown = filter_ab_requested.clone();
+            filter_ab_shown_at = Instant::now();
+        }
+        let filter_ab_item = filter_ab_shown.as_ref().map(|r| r.item_id);
 
         let scenes = shared.scenes.lock().clone();
         // Diff sources against the scenes only when they changed, plus a
@@ -4428,14 +4939,21 @@ fn render_loop(
                 }));
             }
             let studio_idx = *shared.studio_scene.lock();
-            let shown = shown_items_for(
+            let mut shown = shown_items_for(
                 &scenes,
                 program_idx,
                 studio_idx,
                 transition.as_ref().map(|t| &t.from),
                 &link_targets,
                 canvas_use,
+                filter_ab_item,
             );
+            // Multiview tier (b): the sources a tile names must run even when their scene is not on
+            // air — the grid is showing them. Only while the grid is requested, so a closed dock
+            // starts nothing (the same rule as the thumbnail carousel, without its 100 ms composes).
+            if let Some(grid) = shared.multiview_grid.lock().as_ref() {
+                shown.extend(tile_item_ids(&scenes, grid));
+            }
             sync_sources(&mut cache, &scenes, &env, &shown);
             last_synced = Some(scenes.clone());
             last_sync = Instant::now();
@@ -5024,6 +5542,7 @@ fn render_loop(
                             0,
                             &mut Vec::new(),
                             &mut nest_warnings,
+                            None,
                         );
                         let to_layers = scene_layers(
                             &scenes.scenes[program],
@@ -5033,6 +5552,7 @@ fn render_loop(
                             0,
                             &mut Vec::new(),
                             &mut nest_warnings,
+                            None,
                         );
                         let from = from_layers.layers();
                         let to = to_layers.layers();
@@ -5629,6 +6149,9 @@ fn render_loop(
         // already holds, and composes nothing, while the staging scene's layers are unchanged, so
         // `compose passes` stays flat for a still scene without missing a pane tick.
         let studio = *shared.studio_scene.lock();
+        // A scene index that is not in the collection is no studio picture at all (an edit removed
+        // it); the A/B may then use the target instead of being refused for a pane that is not there.
+        let studio_shown = studio.filter(|idx| *idx < scenes.scenes.len());
         // The same condition the program's studio penalties are gated on (A1): one definition.
         let preview_ring_ready = preview_ring_serves_pane(
             applied_shared[CanvasTarget::Preview.index()].is_some(),
@@ -5644,8 +6167,8 @@ fn render_loop(
             compositor.shared_target(CanvasTarget::Preview).is_some(),
             target_due(CanvasTarget::Preview),
         );
-        match studio {
-            Some(idx) if idx < scenes.scenes.len() && preview_ring_due => {
+        match studio_shown {
+            Some(idx) if preview_ring_due => {
                 let gathered = scene_layers(
                     &scenes.scenes[idx],
                     Some(&scenes),
@@ -5654,6 +6177,7 @@ fn render_loop(
                     0,
                     &mut Vec::new(),
                     &mut nest_warnings,
+                    None,
                 );
                 let layers = gathered.layers();
                 match compositor.compose_to_target(CanvasTarget::Preview, &layers) {
@@ -5667,7 +6191,7 @@ fn render_loop(
                 studio_src = None;
                 *shared.studio_preview.lock() = None;
             }
-            Some(idx) if !preview_ring_ready && idx < scenes.scenes.len() && preview_due => {
+            Some(idx) if !preview_ring_ready && preview_due => {
                 let f = compose_nested(
                     &scenes.scenes[idx],
                     Some(&scenes),
@@ -5688,6 +6212,175 @@ fn render_loop(
                 *shared.studio_preview.lock() = None;
             }
             _ => {}
+        }
+
+        // FILTERS-AB: the same target, one item alone, only when studio mode's pane does not own it
+        // (one ring cannot show two pictures; the request then reports why it shows nothing). The
+        // compose goes through the side render with the request's serial, so an accepted edit whose
+        // plan compares equal (a LUT rewritten in place) still redraws.
+        if let Some(request) = filter_ab_requested.as_ref() {
+            let update = if studio_shown.is_some() {
+                Some(FilterPreviewStatus {
+                    item_id: request.item_id,
+                    side: request.side,
+                    serial: request.serial,
+                    active: false,
+                    stale: true,
+                    reason: Some("the studio preview is showing the staging scene".to_string()),
+                })
+            } else if !preview_ring_ready {
+                Some(FilterPreviewStatus {
+                    item_id: request.item_id,
+                    side: request.side,
+                    serial: request.serial,
+                    active: false,
+                    stale: true,
+                    reason: Some(format!(
+                        "live comparison needs the shared preview ring ({})",
+                        shared
+                            .shared_preview_support
+                            .lock()
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "it is not enabled".to_string())
+                    )),
+                })
+            } else if filter_ab_shown.as_ref() != Some(request) {
+                // A newer chain is waiting for the coalescer: the ring holds the previous chain's
+                // picture, so it must not be reported under the new serial.
+                Some(FilterPreviewStatus {
+                    item_id: filter_ab_shown
+                        .as_ref()
+                        .map_or(request.item_id, |r| r.item_id),
+                    side: filter_ab_shown.as_ref().map_or(request.side, |r| r.side),
+                    serial: filter_ab_shown.as_ref().map_or(0, |r| r.serial),
+                    active: true,
+                    stale: true,
+                    reason: Some("the newest edit is not composed yet".to_string()),
+                })
+            } else if preview_ring_due {
+                Some(compose_filter_ab(
+                    &shared,
+                    &scenes,
+                    &mut cache,
+                    &mut compositor,
+                    &mut nest_warnings,
+                    request,
+                    (video.base_width, video.base_height),
+                ))
+            } else {
+                // Nobody holds the ring: idle stays idle, and the last picture's status stands.
+                None
+            };
+            if let Some(status) = update {
+                *shared.filter_preview_status.lock() = status;
+            }
+        }
+
+        // Multiview tier (b): one picture per tile at tile size, into one sheet ring. Not a canvas
+        // target: allocated at `columns * tile_w` by `rows * tile_h`, never in `force_base`, never
+        // published into the programme's or the preview's ring.
+        {
+            let grid_requested = shared.multiview_grid.lock().clone();
+            let grid_canvas = (video.base_width, video.base_height);
+            let requested_shape = grid_requested.as_ref().and_then(|g| {
+                g.sheet_size(grid_canvas)
+                    .map(|size| (size, g.consumers.clamp(1, 4)))
+            });
+            // Shape changes (a new tile size, a new grid, the dock closing) recreate or retire the
+            // ring. A rate change does not: the due gate reads the request.
+            if requested_shape != applied_sheet {
+                match (requested_shape, applied_sheet) {
+                    (Some(((w, h), consumers)), previous) => {
+                        let changed = previous != Some(((w, h), consumers));
+                        if changed {
+                            match compositor.enable_multiview_sheet(
+                                (w, h),
+                                ferrous_render::SharedPreviewFormat::Bgra8,
+                                consumers as usize,
+                            ) {
+                                Ok(()) => {
+                                    log::info!(
+                                        "multiview sheet: {w}x{h} ({consumers} consumer), {} tiles",
+                                        grid_requested.as_ref().map_or(0, |g| g.tiles.len())
+                                    );
+                                    sheet_last_serial = None;
+                                    sheet_composes = 0;
+                                    applied_sheet = Some(((w, h), consumers));
+                                }
+                                Err(error) => {
+                                    log::warn!("multiview sheet unavailable: {error:#}");
+                                    compositor.disable_multiview_sheet();
+                                    // Remembered as applied: a compositor that cannot share a
+                                    // texture will not start doing so next frame, and retrying
+                                    // would log once per frame. A device rebuild clears the shape
+                                    // (`applied_sheet = None`), which retries on the new device.
+                                    applied_sheet = Some(((w, h), consumers));
+                                    *shared.multiview_status.lock() = MultiviewStatus {
+                                        reason: Some(format!(
+                                            "the tile sheet cannot be allocated: {error:#}"
+                                        )),
+                                        ..Default::default()
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    (None, Some(_)) => {
+                        compositor.disable_multiview_sheet();
+                        shared.multiview_sheet.lock().take();
+                        *shared.multiview_status.lock() = MultiviewStatus::default();
+                        applied_sheet = None;
+                        sheet_composes = 0;
+                        sheet_last_serial = None;
+                        log::info!("multiview sheet: dock closed, ring off");
+                    }
+                    (None, None) => {}
+                }
+            }
+            if let (Some(grid), Some(((sw, sh), _))) = (grid_requested.as_ref(), applied_sheet) {
+                let max_fps = grid.max_fps.max(1);
+                let due = frame_no.is_multiple_of(u64::from(fps.div_ceil(max_fps)));
+                let ready = compositor.multiview_sheet_size() == Some((sw, sh));
+                let sheet_due = preview_target_due(
+                    ready,
+                    compositor.multiview_sheet_held(),
+                    compositor.multiview_sheet().is_some(),
+                    due,
+                );
+                if sheet_due {
+                    let outcome = compose_multiview_grid(
+                        &scenes,
+                        &mut cache,
+                        &mut compositor,
+                        grid,
+                        (sw, sh),
+                        &mut tile_serials,
+                        &mut nest_warnings,
+                    );
+                    if let Some(preview) = outcome.preview {
+                        let serial = preview.serial;
+                        publish_shared_sheet(&shared, preview);
+                        if sheet_last_serial != Some(serial) {
+                            sheet_last_serial = Some(serial);
+                            sheet_composes += 1;
+                        }
+                    }
+                    let published = compositor.multiview_sheet();
+                    *shared.multiview_status.lock() = MultiviewStatus {
+                        active: true,
+                        sheet: Some((sw, sh)),
+                        requested_tiles: grid.tiles.len() as u32,
+                        served_tiles: outcome.served,
+                        drawn_tiles: compositor.multiview_sheet_drawn(),
+                        composes: sheet_composes,
+                        gpu_ms: compositor.last_multiview_sheet_gpu_ms(),
+                        generation: published.as_ref().map(|p| p.generation),
+                        serial: published.as_ref().map(|p| p.serial),
+                        reason: outcome.reason,
+                    };
+                }
+            }
         }
 
         // Multiview: one scene at a time, so the cost stays at a few small renders a second.
@@ -6571,6 +7264,9 @@ struct FilterJob<'a> {
     id: u64,
     frame: VideoFrame,
     filters: &'a ferrous_core::filters::VideoFilters,
+    /// Run on the item's A/B chain (FILTERS-AB's staged filters) instead of its applied chain. The
+    /// two chains have separate LUT caches and share one background-removal model.
+    preview: bool,
 }
 
 /// Runs each job's filter chain. With several filtered sources in a scene the
@@ -6585,10 +7281,20 @@ fn run_filters(
         c: &mut CachedSource,
         frame: VideoFrame,
         filters: &ferrous_core::filters::VideoFilters,
+        preview: bool,
     ) -> VideoFrame {
         let t = Instant::now();
-        let (out, err) = c.filters.apply(frame, filters);
-        c.filter_error = err;
+        let chain = if preview {
+            &mut c.filters_preview
+        } else {
+            &mut c.filters
+        };
+        let (out, err) = chain.apply(frame, filters);
+        if !preview {
+            // The item's reported filter error is its applied chain's: a staged chain that cannot
+            // load a LUT is the pane's business, not the document's.
+            c.filter_error = err;
+        }
         c.acc.0 += t.elapsed().as_secs_f32() * 1000.0;
         out
     }
@@ -6598,7 +7304,7 @@ fn run_filters(
             .filter_map(|j| {
                 cache
                     .get_mut(&j.id)
-                    .map(|c| (j.slot, one(c, j.frame, j.filters)))
+                    .map(|c| (j.slot, one(c, j.frame, j.filters, j.preview)))
             })
             .collect();
     }
@@ -6609,10 +7315,13 @@ fn run_filters(
         .collect();
     let work: Vec<_> = jobs
         .into_iter()
-        .filter_map(|j| refs.remove(&j.id).map(|c| (j.slot, c, j.frame, j.filters)))
+        .filter_map(|j| {
+            refs.remove(&j.id)
+                .map(|c| (j.slot, c, j.frame, j.filters, j.preview))
+        })
         .collect();
     work.into_par_iter()
-        .map(|(slot, c, frame, filters)| (slot, one(c, frame, filters)))
+        .map(|(slot, c, frame, filters, preview)| (slot, one(c, frame, filters, preview)))
         .collect()
 }
 
@@ -6780,7 +7489,7 @@ fn compose_nested<'a>(
     path: &mut Vec<&'a str>,
     warnings: &mut NestWarnings,
 ) -> VideoFrame {
-    let gathered = scene_layers(scene, all, cache, compositor, depth, path, warnings);
+    let gathered = scene_layers(scene, all, cache, compositor, depth, path, warnings, None);
     let layers = gathered.layers();
     if depth > 0 {
         compositor.compose_transparent(&layers)
@@ -6791,9 +7500,28 @@ fn compose_nested<'a>(
     }
 }
 
+/// FILTERS-AB: one item in the scene is planned from the *staged* chain — the one the filters pane
+/// is editing — instead of the applied document, using the item's second filter chain.
+///
+/// That second chain is not a second model: it plans against the applied chain's background-removal
+/// model (one worker, one mask per item) and keeps its own LUT cache, so the program and the pane
+/// never alternate one cache between two files.
+struct PreviewOverride<'a> {
+    /// The item the pane is comparing (it is the only filtered item in the one-item scene).
+    item_id: u64,
+    /// The staged chain. Empty on the original side: A is the item with no plan at all.
+    filters: &'a ferrous_core::filters::VideoFilters,
+    /// What the plan came out as. An omitted step (a LUT that did not load, a model without a mask
+    /// yet) is a stale picture for the caller, not a silent one.
+    plan: Vec<ferrous_render::filters::GpuFilter>,
+    /// The plan's own error, when it had one.
+    note: Option<String>,
+}
+
 /// Samples, filters and plans one scene's visible items without composing them. Split from
 /// [`compose_nested`] so a caller can hand the same layers to another target (studio mode's preview
-/// ring) instead of the compositor's next frame.
+/// ring, or FILTERS-AB's one-item picture) instead of the compositor's next frame.
+#[allow(clippy::too_many_arguments)]
 fn scene_layers<'a>(
     scene: &'a ferrous_core::Scene,
     all: Option<&'a SceneCollection>,
@@ -6802,6 +7530,7 @@ fn scene_layers<'a>(
     depth: usize,
     path: &mut Vec<&'a str>,
     warnings: &mut NestWarnings,
+    mut preview: Option<&mut PreviewOverride<'_>>,
 ) -> SceneLayers {
     path.push(scene.name.as_str());
     // One slot per drawn item, in order; filtered frames are dropped into
@@ -6829,6 +7558,13 @@ fn scene_layers<'a>(
         // Item layouts are authored on the base canvas. When P0-6 composes below base, move the
         // placement into the smaller space; crop/rotation/opacity/blend stay untouched.
         let transform = compositor.scale_transform(transform);
+        // FILTERS-AB: this item's chain is the staged one when the pane asks for it.
+        let mut staged = match preview.as_mut() {
+            Some(p) if p.item_id == item.id => Some(&mut **p),
+            _ => None,
+        };
+        let filters: &ferrous_core::filters::VideoFilters =
+            staged.as_ref().map_or(&item.video_filters, |p| p.filters);
         if let (SourceConfig::Scene { name }, Some(all)) = (&item.source, all) {
             let inner = all.scenes.iter().find(|s| s.name == *name);
             if let Some(inner) = inner.filter(|_| depth < MAX_NESTING && *name != scene.name) {
@@ -6847,12 +7583,13 @@ fn scene_layers<'a>(
                 // A nested scene is composed on the CPU (see `compose_transparent`), so its own
                 // filter chain runs here, exactly like a normal layer on the CPU compositor. It
                 // adds no GPU pass, which `GPU-BUDGET.md` requires.
-                if item.video_filters.iter().any(|f| f.enabled) {
+                if filters.iter().any(|f| f.enabled) {
                     jobs.push(FilterJob {
                         slot: slots.len(),
                         id: item.id,
                         frame: f.to_bgra(),
-                        filters: &item.video_filters,
+                        filters,
+                        preview: staged.is_some(),
                     });
                 } else if let Some(c) = cache.get_mut(&item.id) {
                     c.filter_error = None;
@@ -6869,7 +7606,7 @@ fn scene_layers<'a>(
         // Nested scenes compose on the CPU, so only the top level may take GPU-resident frames.
         let gpu = depth == 0
             && (compositor.takes_gpu_frames() || compositor.takes_nv12_frames())
-            && gpu_resident_ok(&item.video_filters);
+            && gpu_resident_ok(filters);
         let mut latest = item_frame_with(cache, item, gpu);
         if latest
             .as_ref()
@@ -6881,26 +7618,40 @@ fn scene_layers<'a>(
             if let Some(f) = latest {
                 c.size = (f.width, f.height);
                 let mut plan = Vec::new();
-                if item.video_filters.iter().any(|f| f.enabled) {
+                if filters.iter().any(|f| f.enabled) {
                     // On the GPU the filters run as passes over the layer's texture; a chain with a
                     // plugin (CPU only), or the CPU compositor, filters the frame here instead.
-                    match compositor
-                        .is_gpu()
-                        .then(|| c.filters.plan(&f, &item.video_filters))
-                        .flatten()
-                    {
+                    let planned = if compositor.is_gpu() {
+                        match staged.as_mut() {
+                            Some(p) => {
+                                let planned = c.filters_preview.plan(&f, filters);
+                                if let Some((steps, err)) = &planned {
+                                    p.plan.extend(steps.iter().cloned());
+                                    p.note = err.clone();
+                                }
+                                planned
+                            }
+                            None => c.filters.plan(&f, filters),
+                        }
+                    } else {
+                        None
+                    };
+                    match planned {
                         Some((p, err)) => {
-                            c.filter_error = err;
+                            if staged.is_none() {
+                                c.filter_error = err;
+                            }
                             plan = p;
                         }
                         None => jobs.push(FilterJob {
                             slot: slots.len(),
                             id: item.id,
                             frame: f.to_bgra(),
-                            filters: &item.video_filters,
+                            filters,
+                            preview: staged.is_some(),
                         }),
                     }
-                } else {
+                } else if staged.is_none() {
                     c.filter_error = None;
                 }
                 slots.push((f, transform, plan));
@@ -6915,6 +7666,373 @@ fn scene_layers<'a>(
     }
     path.pop();
     SceneLayers { slots, ids }
+}
+
+/// FILTERS-AB: the size of an item's newest frame, for the one-item scene's fit.
+///
+/// [`CachedSource::size`] is only set by a composition, and the compared item may live in a scene
+/// nothing composes (the bench's second scene, an off-air source): the source's own newest frame is
+/// then the answer. A clone reads its original's size.
+fn item_frame_size(
+    cache: &mut HashMap<u64, CachedSource>,
+    item: &ferrous_core::SceneItem,
+) -> Option<(u32, u32)> {
+    let id = match &item.source {
+        SourceConfig::Clone { source } => *source,
+        _ => item.id,
+    };
+    let c = cache.get_mut(&id)?;
+    if c.size.0 > 0 && c.size.1 > 0 {
+        return Some(c.size);
+    }
+    c.source
+        .as_mut()
+        .and_then(|s| s.latest_frame())
+        .map(|f| (f.width, f.height))
+        .filter(|(w, h)| *w > 0 && *h > 0)
+}
+
+/// Multiview tier (b): the item ids the grid's tiles name, so `sync_sources` keeps their sources
+/// running even when their scene is not on air. A scene tile contributes its first drawable item.
+fn tile_item_ids(scenes: &SceneCollection, grid: &MultiviewGrid) -> Vec<u64> {
+    let mut ids = Vec::with_capacity(grid.tiles.len());
+    for tile in &grid.tiles {
+        if let Some(item) = tile_item(scenes, &tile.source) {
+            ids.push(item.id);
+        }
+    }
+    ids
+}
+
+/// Multiview tier (b): the item a tile names: an item by id, or the first drawable item of a scene.
+fn tile_item<'a>(
+    scenes: &'a SceneCollection,
+    source: &MultiviewTileSource,
+) -> Option<&'a ferrous_core::SceneItem> {
+    match source {
+        MultiviewTileSource::Item(id) => scenes
+            .scenes
+            .iter()
+            .flat_map(|s| s.items.iter())
+            .find(|i| i.id == *id),
+        MultiviewTileSource::Scene(name) => scenes
+            .scenes
+            .iter()
+            .find(|s| s.name == *name)
+            // `walk` expands groups and skips the members of a hidden one, so the first entry is
+            // the first item the scene would draw.
+            .and_then(|s| s.walk().next().map(|(item, _)| item)),
+    }
+}
+
+/// Multiview tier (b): a cell's rectangle in the sheet, from its row-major index. The shell derives
+/// each tile's uv from the same arithmetic (cell `index`, `columns` per row, tile size).
+fn tile_cell(index: u32, columns: u32, rows: u32, tile: (u32, u32)) -> Option<[u32; 4]> {
+    if columns == 0 || rows == 0 || index >= columns * rows {
+        return None;
+    }
+    let column = index % columns;
+    let row = index / columns;
+    Some([column * tile.0, row * tile.1, tile.0, tile.1])
+}
+
+/// One tile's gathered picture, kept alive until the sheet is composed.
+struct TileGathered {
+    index: u32,
+    cell: [u32; 4],
+    serial: u64,
+    layers: SceneLayers,
+}
+
+/// What one sheet compose produced.
+struct GridOutcome {
+    preview: Option<SharedPreview>,
+    /// Tiles whose source resolved to a frame (the rest are waiting for one).
+    served: u32,
+    /// Why a tile is missing, or why nothing composed.
+    reason: Option<String>,
+}
+
+/// Multiview tier (b): composes one picture per tile at tile size into the sheet ring.
+///
+/// Every tile is the item it names **alone**, fitted to its cell in the sheet's own pixels (the
+/// `compose_filter_ab` shape, widened from one item to N and given a size), so the sheet pass never
+/// composes at canvas size and the programme's compose is untouched. A tile whose source has no
+/// frame yet is counted out instead of being drawn black-as-if-live.
+#[allow(clippy::too_many_arguments)]
+fn compose_multiview_grid(
+    scenes: &SceneCollection,
+    cache: &mut HashMap<u64, CachedSource>,
+    compositor: &mut Renderer,
+    grid: &MultiviewGrid,
+    sheet: (u32, u32),
+    serials: &mut HashMap<u32, (MultiviewTileSource, u64)>,
+    warnings: &mut NestWarnings,
+) -> GridOutcome {
+    let mut outcome = GridOutcome {
+        preview: None,
+        served: 0,
+        reason: None,
+    };
+    let columns = grid.columns.max(1);
+    let rows = grid.rows.max(1);
+    let tile = (sheet.0 / columns, sheet.1 / rows);
+    if tile.0 < 16 || tile.1 < 16 {
+        outcome.reason = Some(format!(
+            "a {}x{} tile picture is too small to compose",
+            tile.0, tile.1
+        ));
+        return outcome;
+    }
+    let mut gathered: Vec<TileGathered> = Vec::with_capacity(grid.tiles.len());
+    // The tile pictures are authored in the sheet's pixels: this is not a base-canvas layout, so
+    // `scale_transform` (P0-6) must leave them alone.
+    compositor.set_sheet_space(true);
+    for request in &grid.tiles {
+        let Some(cell) = tile_cell(request.index, columns, rows, tile) else {
+            outcome.reason = Some(format!("tile {} has no cell in the grid", request.index));
+            continue;
+        };
+        let Some(item) = tile_item(scenes, &request.source) else {
+            outcome.reason = Some(match &request.source {
+                MultiviewTileSource::Item(id) => format!("item {id} is not on any scene"),
+                MultiviewTileSource::Scene(name) => format!("scene \"{name}\" has no item"),
+            });
+            continue;
+        };
+        // A nested scene is composed at canvas size by the engine, which is tier (c)'s shape: it
+        // must not leak into the tile path (it would be a canvas compose per tile).
+        if matches!(
+            item.source,
+            SourceConfig::Scene { .. } | SourceConfig::Group
+        ) {
+            continue;
+        }
+        let Some((sw, sh)) = item_frame_size(cache, item) else {
+            outcome.reason = Some("waiting for the first frame".to_string());
+            continue;
+        };
+        if sw == 0 || sh == 0 {
+            continue;
+        }
+        // The item alone, fitted to its cell: the item's own placement is not the tile's (a tile
+        // shows the source, not its position on some scene).
+        let (cw, ch) = (tile.0 as f32, tile.1 as f32);
+        let (sx, sy) = match request.fit {
+            MultiviewFit::Contain => {
+                let f = (cw / sw as f32).min(ch / sh as f32);
+                (f, f)
+            }
+            MultiviewFit::Cover => {
+                let f = (cw / sw as f32).max(ch / sh as f32);
+                (f, f)
+            }
+            MultiviewFit::Stretch => (cw / sw as f32, ch / sh as f32),
+        };
+        let mut alone = item.clone();
+        alone.visible = true;
+        alone.transform = ferrous_core::Transform {
+            x: cell[0] as f32 + (cw - sw as f32 * sx) / 2.0,
+            y: cell[1] as f32 + (ch - sh as f32 * sy) / 2.0,
+            scale_x: sx,
+            scale_y: sy,
+            ..Default::default()
+        };
+        let scene = ferrous_core::Scene {
+            name: String::new(),
+            items: vec![alone],
+            vertical: Vec::new(),
+            transition: None,
+        };
+        // Per-tile serial: the caller's serial plus a generation that moves when the tile starts
+        // naming a different source, so a swap redraws even if the layers happened to compare equal.
+        let entry = serials
+            .entry(request.index)
+            .or_insert_with(|| (request.source.clone(), 0u64));
+        if entry.0 != request.source {
+            *entry = (request.source.clone(), entry.1.wrapping_add(1));
+        }
+        let serial = request.serial.wrapping_add(entry.1);
+        let layers = scene_layers(
+            &scene,
+            Some(scenes),
+            cache,
+            compositor,
+            0,
+            &mut Vec::new(),
+            warnings,
+            None,
+        );
+        if layers.slots.is_empty() {
+            continue;
+        }
+        gathered.push(TileGathered {
+            index: request.index,
+            cell,
+            serial,
+            layers,
+        });
+    }
+    compositor.set_sheet_space(false);
+    outcome.served = gathered.len() as u32;
+    if gathered.is_empty() {
+        return outcome;
+    }
+    let layers: Vec<Vec<Layer<'_>>> = gathered.iter().map(|t| t.layers.layers()).collect();
+    let tiles: Vec<ferrous_render::MultiviewTile<'_>> = gathered
+        .iter()
+        .zip(&layers)
+        .map(|(tile, layers)| ferrous_render::MultiviewTile {
+            index: tile.index,
+            cell: tile.cell,
+            serial: tile.serial,
+            layers,
+        })
+        .collect();
+    outcome.preview = compositor.compose_multiview_sheet(&tiles);
+    outcome
+}
+
+/// FILTERS-AB: composes the requested item **alone** into the preview target — the pane's "before"
+/// (no chain) or "after" (the staged chain) picture — and reports whether that picture really is the
+/// requested chain's result.
+///
+/// Route A of `docs/wip/ui-parity/FILTERS-AB.md`: one item, forced visible, scaled to fit the canvas
+/// from the top-left (the source-projector shape), into the existing preview ring through the side
+/// render. No read-back, no fourth target, nothing on the program's path. The pane scales the ring
+/// to fit, so both sides are the same picture at the same scale and position.
+///
+/// A chain the GPU path cannot plan (a plugin) or a step it had to omit (a LUT that did not load, a
+/// background-removal model without a mask yet) makes the status `stale` with the reason: the caller
+/// must badge it, never present it as the new chain's result.
+fn compose_filter_ab(
+    shared: &Shared,
+    scenes: &SceneCollection,
+    cache: &mut HashMap<u64, CachedSource>,
+    compositor: &mut Renderer,
+    warnings: &mut NestWarnings,
+    request: &FilterPreview,
+    base: (u32, u32),
+) -> FilterPreviewStatus {
+    let mut status = FilterPreviewStatus {
+        item_id: request.item_id,
+        side: request.side,
+        serial: request.serial,
+        active: true,
+        stale: false,
+        reason: None,
+    };
+    let item = scenes
+        .scenes
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .find(|i| i.id == request.item_id);
+    let Some(item) = item else {
+        status.active = false;
+        status.stale = true;
+        status.reason = Some("the selected source is not on any scene".to_string());
+        return status;
+    };
+    // The frame's size gives the fit that keeps the source's aspect; no frame, nothing to show.
+    let size = item_frame_size(cache, item);
+    let Some((sw, sh)) = size else {
+        status.stale = true;
+        status.reason = Some("waiting for the first frame".to_string());
+        return status;
+    };
+    let none: ferrous_core::filters::VideoFilters = Vec::new();
+    let chain: &ferrous_core::filters::VideoFilters = match request.side {
+        FilterPreviewSide::Original => &none,
+        FilterPreviewSide::Filtered => &request.chain,
+    };
+    // A plugin step only exists on the CPU path. The pane shows the reason instead of a picture
+    // that would take the render thread's time every published frame (FILTERS-AB §4.4).
+    let runnable = !chain.iter().any(|f| {
+        f.enabled && matches!(f.filter, ferrous_core::filters::VideoFilter::Plugin { .. })
+    });
+    if !runnable {
+        status.stale = true;
+        status.reason =
+            Some("this chain runs on the CPU (a plugin step); no live comparison".to_string());
+    }
+    let layer_filters: &ferrous_core::filters::VideoFilters = if runnable { chain } else { &none };
+    let fit = (base.0 as f32 / sw as f32)
+        .min(base.1 as f32 / sh as f32)
+        .min(1.0);
+    let mut alone = item.clone();
+    alone.visible = true;
+    alone.transform = ferrous_core::Transform {
+        scale_x: fit,
+        scale_y: fit,
+        ..Default::default()
+    };
+    let scene = ferrous_core::Scene {
+        name: String::new(),
+        items: vec![alone],
+        vertical: Vec::new(),
+        transition: None,
+    };
+    let mut preview_item = PreviewOverride {
+        item_id: request.item_id,
+        filters: layer_filters,
+        plan: Vec::new(),
+        note: None,
+    };
+    let gathered = scene_layers(
+        &scene,
+        Some(scenes),
+        cache,
+        compositor,
+        0,
+        &mut Vec::new(),
+        warnings,
+        Some(&mut preview_item),
+    );
+    let layers = gathered.layers();
+    match compositor.compose_to_target_serial(CanvasTarget::Preview, &layers, request.serial) {
+        Ok(Some(preview)) => publish_shared_preview(shared, CanvasTarget::Preview, preview),
+        Ok(None) => {
+            status.active = false;
+            status.stale = true;
+            status.reason = Some("the preview target has no live ring".to_string());
+            return status;
+        }
+        Err(error) => {
+            log::warn!("filters A/B compose failed: {error:#}");
+            status.active = false;
+            status.stale = true;
+            status.reason = Some(format!("the preview compose failed: {error:#}"));
+            return status;
+        }
+    }
+    if status.reason.is_some() {
+        // A plugin chain: the picture is the item without it, already marked stale above.
+        return status;
+    }
+    if let Some(note) = preview_item.note {
+        status.stale = true;
+        status.reason = Some(note);
+        return status;
+    }
+    let wants_matte = chain.iter().any(|f| {
+        f.enabled
+            && matches!(
+                f.filter,
+                ferrous_core::filters::VideoFilter::BackgroundRemoval { .. }
+            )
+    });
+    let has_matte = preview_item
+        .plan
+        .iter()
+        .any(|step| matches!(step, ferrous_render::filters::GpuFilter::Matte { .. }));
+    if wants_matte && !has_matte {
+        status.stale = true;
+        status.reason = Some(
+            "the background-removal model is still loading; A and B are identical for now"
+                .to_string(),
+        );
+    }
+    status
 }
 
 /// Where to draw an item this frame, or `None` when it's hidden. Tracks when its visibility last
@@ -7082,6 +8200,7 @@ fn compose_vertical<'a>(
                         id: item.id,
                         frame: f.to_bgra(),
                         filters: &item.video_filters,
+                        preview: false,
                     }),
                 }
             } else if let Some(c) = cache.get_mut(&item.id) {
@@ -7235,21 +8354,30 @@ fn sync_sources(
     }
     for (id, item) in wanted {
         let config = &item.source;
-        let entry = cache.entry(id).or_insert_with(|| CachedSource {
-            config: config.clone(),
-            source: None,
-            last_attempt: Instant::now() - Duration::from_secs(60),
-            error: None,
-            size: (0, 0),
-            audio: None,
-            audio_applied: None,
-            filters: Default::default(),
-            filter_error: None,
-            perf: SourcePerf::default(),
-            acc: (0.0, 0.0, 0.0, false),
-            idle_since: None,
-            starting: None,
-            shown: None,
+        let entry = cache.entry(id).or_insert_with(|| {
+            let filters = ferrous_render::filters::VideoFilterChain::default();
+            // FILTERS-AB: the A/B chain is a second chain on this item (its own LUT cache, so the
+            // two plans never alternate a single one-entry cache), and it shares the applied
+            // chain's background-removal model: one ONNX worker per item, never two.
+            let mut filters_preview = ferrous_render::filters::VideoFilterChain::default();
+            filters_preview.set_matte_share(filters.matte_share());
+            CachedSource {
+                config: config.clone(),
+                source: None,
+                last_attempt: Instant::now() - Duration::from_secs(60),
+                error: None,
+                size: (0, 0),
+                audio: None,
+                audio_applied: None,
+                filters,
+                filters_preview,
+                filter_error: None,
+                perf: SourcePerf::default(),
+                acc: (0.0, 0.0, 0.0, false),
+                idle_since: None,
+                starting: None,
+                shown: None,
+            }
         });
         // Sources nobody can see stop after a grace period (and don't start). A monitored source
         // is needed even off-canvas: monitoring is what keeps it audible (and OBS keeps such a
@@ -8293,6 +9421,110 @@ mod preview_target_gate_tests {
     }
 }
 
+/// Multiview tier (b): the grid's own arithmetic and its independence from the programme's path.
+#[cfg(test)]
+mod multiview_grid_tests {
+    use super::{
+        tile_cell, tile_item, MultiviewFit, MultiviewGrid, MultiviewTileRequest,
+        MultiviewTileSource, SceneCollection, SourceConfig,
+    };
+
+    fn grid(tiles: Vec<MultiviewTileRequest>) -> MultiviewGrid {
+        MultiviewGrid {
+            tile_width: 480,
+            tile_height: 0,
+            columns: 3,
+            rows: 3,
+            max_fps: 30,
+            consumers: 1,
+            tiles,
+        }
+    }
+
+    #[test]
+    fn the_sheet_is_the_tile_grid_at_the_canvas_aspect() {
+        let g = grid(Vec::new());
+        // 480 wide on a 1080p canvas: 480x270 tiles, 3x3 -> a 1440x810 sheet (16:9, like the canvas).
+        assert_eq!(g.sheet_size((1920, 1080)), Some((1440, 810)));
+        assert_eq!(g.sheet_size((1280, 720)), Some((1440, 810)));
+        // A 4K base derives from its own aspect: still 16:9, so the same tile height.
+        assert_eq!(g.sheet_size((3840, 2160)), Some((1440, 810)));
+        // The tile size is the design's rule: canvas_width / 4 for a 1080p canvas.
+        assert_eq!(g.tile_width, 1920 / 4);
+        // An odd tile width is rounded down to an even one (a BGRA row and 4:2:0 divide evenly).
+        let mut odd = grid(Vec::new());
+        odd.tile_width = 481;
+        assert_eq!(odd.sheet_size((1920, 1080)).map(|s| s.0), Some(1440));
+        // No usable grid: no sheet, so nothing is allocated.
+        let mut empty = grid(Vec::new());
+        empty.columns = 0;
+        assert_eq!(empty.sheet_size((1920, 1080)), None);
+        let mut tiny = grid(Vec::new());
+        tiny.tile_width = 8;
+        assert_eq!(tiny.sheet_size((1920, 1080)), None);
+    }
+
+    #[test]
+    fn a_cell_is_its_row_major_slot_in_the_sheet() {
+        let tile = (480, 270);
+        assert_eq!(tile_cell(0, 3, 3, tile), Some([0, 0, 480, 270]));
+        assert_eq!(tile_cell(1, 3, 3, tile), Some([480, 0, 480, 270]));
+        assert_eq!(tile_cell(2, 3, 3, tile), Some([960, 0, 480, 270]));
+        assert_eq!(tile_cell(3, 3, 3, tile), Some([0, 270, 480, 270]));
+        assert_eq!(tile_cell(8, 3, 3, tile), Some([960, 540, 480, 270]));
+        // Cells outside the grid have no rectangle: the shell draws the schematic there instead.
+        assert_eq!(tile_cell(9, 3, 3, tile), None);
+        assert_eq!(tile_cell(0, 0, 3, tile), None);
+    }
+
+    #[test]
+    fn a_tile_names_an_item_or_a_scenes_first_item() {
+        let mut scenes = SceneCollection::default();
+        scenes.current_scene_mut().items.clear();
+        let program = scenes.scenes.len();
+        scenes.scenes.push(ferrous_core::Scene::new("Program"));
+        let item = scenes.add_item_to(
+            program,
+            "Game",
+            SourceConfig::TestPattern {
+                width: 320,
+                height: 180,
+            },
+        );
+        let second = scenes.scenes.len();
+        scenes.scenes.push(ferrous_core::Scene::new("Tile B"));
+        let other = scenes.add_item_to(
+            second,
+            "Cam",
+            SourceConfig::TestPattern {
+                width: 640,
+                height: 360,
+            },
+        );
+        let source = MultiviewTileSource::Item(item);
+        assert_eq!(
+            tile_item(&scenes, &source).map(|i| i.id),
+            Some(item),
+            "an item id resolves directly"
+        );
+        assert_eq!(
+            tile_item(&scenes, &MultiviewTileSource::Scene("Tile B".into())).map(|i| i.id),
+            Some(other),
+            "a scene tile is the scene's first item"
+        );
+        assert!(
+            tile_item(&scenes, &MultiviewTileSource::Scene("Nope".into())).is_none(),
+            "a missing scene serves no picture (the panel keeps the schematic there)"
+        );
+        assert!(tile_item(&scenes, &MultiviewTileSource::Item(0)).is_none());
+    }
+
+    #[test]
+    fn the_default_fit_is_contain() {
+        assert_eq!(MultiviewFit::default(), MultiviewFit::Contain);
+    }
+}
+
 #[cfg(test)]
 mod program_studio_penalty_tests {
     use super::{preview_ring_serves_pane, studio_costs_program_readback};
@@ -8514,7 +9746,7 @@ mod idle_tests {
             .find(|i| i.id == vert_only)
             .unwrap()
             .visible = false;
-        let run = |use_: CanvasUse| shown_items_for(&c, 0, None, None, &[], use_);
+        let run = |use_: CanvasUse| shown_items_for(&c, 0, None, None, &[], use_, None);
         let v = run(CanvasUse {
             main: false,
             vertical: true,
@@ -9065,6 +10297,25 @@ mod idle_tests {
         assert!(cache[&hidden].source.is_some());
     }
 
+    // ---- FILTERS-AB: the pane's second chain shares the item's one model ----
+
+    /// FILTERS-AB step 2: an item's A/B chain is a *second* chain (its own LUT cache) that plans
+    /// against the applied chain's background-removal model, so a comparison never starts a second
+    /// ONNX worker for one item.
+    #[test]
+    fn a_cached_source_plans_the_ab_on_a_second_chain_sharing_one_model() {
+        let env = test_env();
+        let mut c = SceneCollection::default();
+        let id = c.add_item_to(0, "Cam", media());
+        let mut cache = HashMap::new();
+        sync_sources(&mut cache, &c, &env, &shown_items(&c, 0, None, None, &[]));
+        let entry = cache.get(&id).expect("the item is cached");
+        assert!(
+            entry.filters.shares_matte_with(&entry.filters_preview),
+            "the A/B chain plans against the applied chain's background-removal model"
+        );
+    }
+
     // ---- per-source audio write path (DESIGN-AUDIO-PARITY slice 1) ----
 
     fn media() -> SourceConfig {
@@ -9078,6 +10329,9 @@ mod idle_tests {
     /// A cached source with its mixer channel but no running capture, and a start throttle that
     /// keeps `sync_sources` from spawning one: the audio apply still runs at the end of the pass.
     fn audio_cache(env: &SourceEnv, item: &ferrous_core::SceneItem) -> CachedSource {
+        let filters = ferrous_render::filters::VideoFilterChain::default();
+        let mut filters_preview = ferrous_render::filters::VideoFilterChain::default();
+        filters_preview.set_matte_share(filters.matte_share());
         CachedSource {
             config: item.source.clone(),
             source: None,
@@ -9089,7 +10343,8 @@ mod idle_tests {
                     .source_channel(&format!("source-{}", item.id), &item.name),
             ),
             audio_applied: None,
-            filters: Default::default(),
+            filters,
+            filters_preview,
             filter_error: None,
             perf: SourcePerf::default(),
             acc: (0.0, 0.0, 0.0, false),

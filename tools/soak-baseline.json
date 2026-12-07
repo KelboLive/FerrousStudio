@@ -1,0 +1,228 @@
+{
+  "schema": "ferrous.soak",
+  "version": 1,
+  "measured": false,
+  "note": "Empty-but-shaped baseline for tools/soak-compare.ps1. Every measurement is null on purpose: this document is a schema/threshold reference, not a run. The first accepted real run's soak.json is the baseline. Do not put guessed numbers here.",
+  "capturedAt": null,
+  "verdict": null,
+  "exitCode": null,
+  "exe": null,
+  "exeSha256Prefix": null,
+  "exeBytes": null,
+  "outDir": null,
+  "profileDir": null,
+  "recordFolder": null,
+  "run": {
+    "requestedMinutes": null,
+    "warmupSeconds": null,
+    "cycleSeconds": null,
+    "recordSeconds": null,
+    "recordEveryCycles": null,
+    "recordVia": null,
+    "streamPreset": null,
+    "verticalRecord": null,
+    "studioMode": null,
+    "wallSeconds": null,
+    "cycles": null,
+    "recordCycles": null,
+    "sceneSwitches": null,
+    "sourceToggles": null,
+    "remoteRequests": null,
+    "remoteFailures": null,
+    "remoteDisconnects": null,
+    "remotePort": null,
+    "appExitCode": null,
+    "forcedStop": null,
+    "samples": null
+  },
+  "thresholds": {
+    "maxCycleGapSec": 120,
+    "maxWindowHungSec": 10,
+    "maxWorkingSetGrowthPct": 10,
+    "maxThreadGrowth": 20,
+    "maxHandleGrowth": 500,
+    "maxRecordDurationDeviationPct": 5,
+    "startupWindowSec": 90
+  },
+  "gates": [
+    {
+      "name": "app alive at end",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "alive",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "app exited by the script",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "graceful WM_CLOSE exit 0",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "no orphan ferrous_qt",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "0",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "no wedge (cycle gap)",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "<= 120 s",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "no wedge (window hung)",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "<= 10 s",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "working set growth",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "< 10%",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "thread growth",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "< 20",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "handle growth",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "< 500",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "no AcquireSync timeout",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "0",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "no engine shared stalled",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "0",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "no GPU device loss",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "0",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "recording files",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "expected",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "recording duration",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "+/- 5%",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "recording stream count",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "1 video + 1 audio",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "stream received (loopback)",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "+/- 5%, 1 video + 1 audio",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "scene switching drove the shell",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": ">= 80%",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "source toggles drove the shell",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": ">= 80%",
+      "detail": "template: no run measured"
+    },
+    {
+      "name": "SetCurrentSceneTransition (remote)",
+      "status": "UNMEASURED",
+      "measured": null,
+      "limit": "n/a",
+      "detail": "template: no run measured"
+    }
+  ],
+  "numbers": {
+    "wallSeconds": null,
+    "cycles": null,
+    "recordCycles": null,
+    "sceneSwitches": null,
+    "sourceToggles": null,
+    "remoteRequests": null,
+    "remoteFailures": null,
+    "remoteDisconnects": null,
+    "maxCycleGapSec": null,
+    "maxCycleGapAtCycle": null,
+    "maxWindowHungSec": null,
+    "workingSetBaselineMb": null,
+    "workingSetFinalMb": null,
+    "workingSetGrowthPct": null,
+    "threadBaseline": null,
+    "threadFinal": null,
+    "threadGrowth": null,
+    "handleBaseline": null,
+    "handleFinal": null,
+    "handleGrowth": null,
+    "acquireSyncTimeouts": null,
+    "engineSharedStalls": null,
+    "gpuDeviceLosses": null,
+    "ffiQueueOverflows": null,
+    "previewFpsLast": null,
+    "previewFramesLast": null,
+    "previewPathLast": null,
+    "engineFpsLast": null,
+    "engineMissedTotal": null,
+    "renderSkippedLast": null,
+    "layoutSaves": null,
+    "transitionWindows": null,
+    "recordingFiles": null,
+    "recordingExpectedFiles": null,
+    "recordingDurationWorstPct": null,
+    "recordingStreamOk": null,
+    "streamDurationSec": null,
+    "streamStreams": null
+  },
+  "curve": [],
+  "recordings": [],
+  "stream": {
+    "preset": null,
+    "port": null,
+    "file": null,
+    "started": null,
+    "durationSec": null,
+    "streams": null
+  },
+  "cycleFailures": [],
+  "recordFailures": [],
+  "notes": []
+}

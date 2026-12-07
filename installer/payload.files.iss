@@ -6,7 +6,7 @@
 ; </auto-generated>
 
 #define PayloadManifestVersion 1
-#define PayloadManifestFileCount 52
+#define PayloadManifestFileCount 54
 
 #if !FileExists(PayloadCheckDir + '\ferrous_qt.exe')
   #error Payload is missing ferrous_qt.exe - ferrous_qt.exe (the Qt shell; the module list of this file is walked for imports). Run tools/package-qt.ps1 first.
@@ -55,6 +55,9 @@
 #endif
 #if !FileExists(PayloadCheckDir + '\ferrous_remote_dispatch_ffi.dll')
   #error Payload is missing ferrous_remote_dispatch_ffi.dll - ferrous_remote_dispatch_ffi.dll. Run tools/package-qt.ps1 first.
+#endif
+#if !FileExists(PayloadCheckDir + '\ferrous_update_ffi.dll')
+  #error Payload is missing ferrous_update_ffi.dll - ferrous_update_ffi.dll (signed update-manifest verifier; loaded lazily on the first update check). Run tools/package-qt.ps1 first.
 #endif
 #if !FileExists(PayloadCheckDir + '\ffmpeg.exe')
   #error Payload is missing ffmpeg.exe - ffmpeg.exe (pinned GPL build; the shell records through this process, it is never linked). Run tools/package-qt.ps1 first.
@@ -136,6 +139,9 @@
 #endif
 #if !FileExists(PayloadCheckDir + '\licenses\Qt-SOURCE.md')
   #error Payload is missing licenses\Qt-SOURCE.md - licenses\Qt-SOURCE.md (LGPLv3 source offer for the shipped Qt version). Run tools/package-qt.ps1 first.
+#endif
+#if !FileExists(PayloadCheckDir + '\licenses\Ferrous-SOURCE.md')
+  #error Payload is missing licenses\Ferrous-SOURCE.md - licenses\Ferrous-SOURCE.md (GPLv3 corresponding-source offer for this build). Run tools/package-qt.ps1 first.
 #endif
 #if !FileExists(PayloadCheckDir + '\licenses\KDDockWidgets-LICENSE.txt')
   #error Payload is missing licenses\KDDockWidgets-LICENSE.txt - licenses\KDDockWidgets-LICENSE.txt (written by Copy-KddwLicenses). Run tools/package-qt.ps1 first.

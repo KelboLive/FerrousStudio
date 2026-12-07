@@ -1189,3 +1189,69 @@ fn a_manifest_signed_with_openssl_verifies() {
         Err(FERROUS_UPDATE_E_BAD_SIGNATURE)
     );
 }
+
+// ---- semver precedence ----------------------------------------------------------------------
+
+#[test]
+fn prerelease_identifiers_follow_semver_precedence() {
+    // (manifest version, client version, client channel, expected reason)
+    let cases = [
+        ("1.2.0-beta.2", "1.2.0-beta.1", "beta", "update_available"),
+        ("1.2.0-beta.1", "1.2.0-beta.2", "beta", "older_than_current"),
+        // Numeric identifiers compare numerically, not as strings.
+        ("1.2.0-beta.10", "1.2.0-beta.2", "beta", "update_available"),
+        (
+            "1.2.0-beta.2",
+            "1.2.0-beta.10",
+            "beta",
+            "older_than_current",
+        ),
+        // A shorter pre-release list is lower than a longer one with the same prefix.
+        ("1.2.0-beta.1", "1.2.0-beta", "beta", "update_available"),
+        ("1.2.0-beta", "1.2.0-beta.1", "beta", "older_than_current"),
+        // Alphanumeric order: alpha < beta < rc; a numeric identifier is lower than alphanumeric.
+        ("1.2.0-beta.1", "1.2.0-alpha.1", "beta", "update_available"),
+        ("1.2.0-rc.1", "1.2.0-beta.10", "beta", "update_available"),
+        ("1.2.0-alpha.1", "1.2.0-1", "beta", "update_available"),
+        // A release is newer than any of its pre-releases, including a beta client moving up.
+        ("1.2.0", "1.2.0-beta.2", "beta", "update_available"),
+        // Build metadata never affects precedence.
+        ("1.2.0+build.9", "1.2.0", "stable", "up_to_date"),
+        // Core components are numeric, not lexical.
+        ("1.10.0", "1.9.9", "stable", "update_available"),
+    ];
+    for (latest, current, channel, reason) in cases {
+        let (r, _) = release(&host_doc(latest, channel, "1.0.0"));
+        let got = check(&r, current, channel)
+            .unwrap_or_else(|code| panic!("{latest} vs {current}: unexpected error code {code}"));
+        assert_eq!(got["reason"], reason, "{latest} vs {current}");
+        assert_eq!(
+            got["available"],
+            reason == "update_available",
+            "{latest} vs {current}"
+        );
+    }
+
+    // Genuinely malformed input stays "cannot be compared", never a guessed order.
+    let (r, _) = release(&host_doc("1.2.0", "stable", "1.0.0"));
+    for bad in [
+        "1.2.0-",
+        "1.2.0-beta..1",
+        "1.2.0-beta.01",
+        "1.2.0.1",
+        "dev",
+        "",
+    ] {
+        assert_eq!(
+            check(&r, bad, "stable"),
+            Err(FERROUS_UPDATE_E_INVALID),
+            "{bad:?}"
+        );
+    }
+    // A signed manifest whose version is not semver is an error, not a crash.
+    let (bad_manifest, _) = release(&host_doc("1.2.0-", "beta", "1.0.0"));
+    assert_eq!(
+        check(&bad_manifest, "1.2.0-beta.1", "beta"),
+        Err(FERROUS_UPDATE_E_MALFORMED)
+    );
+}

@@ -28,6 +28,12 @@ mod manifest;
 mod strings;
 mod verify;
 
+/// The offline signing helper's Rust half (`--features tooling`). It lives here so signing and
+/// verification use one Ed25519 implementation; it is **not** part of the C ABI and not compiled
+/// into the shell's DLL by default.
+#[cfg(feature = "tooling")]
+pub mod tooling;
+
 #[cfg(test)]
 mod tests;
 

@@ -211,6 +211,10 @@ public:
 
     // From the window (GUI thread).
     Q_INVOKABLE void setWindowVisible(int slot, bool visible);
+    // From the window's texture item (GUI thread), at its tick: whether the window it draws in is
+    // exposed (AUDIT-PREVIEW C5). A minimised, hidden or DWM-cloaked projector withdraws the ring
+    // while no other open window still demands it, and re-requests on the transition.
+    Q_INVOKABLE void noteWindowExposed(int slot, bool exposed);
     Q_INVOKABLE void noteWindowGeometry(int slot, int x, int y, int width, int height);
     Q_INVOKABLE void noteWindowScreen(int slot, const QString &screenName);
     Q_INVOKABLE void noteWindowFullscreen(int slot, bool fullscreen);
@@ -249,6 +253,9 @@ private:
     struct SlotState {
         std::atomic<bool> open{false};
         std::atomic<bool> demand{false};
+        // The window is exposed (visible, not minimised/hidden, Qt says exposed). Demand is the
+        // QML-side `visible`; both are needed: a minimised window keeps `visible == true`.
+        std::atomic<bool> exposed{true};
         std::atomic<bool> showing{false};
         std::atomic<quint64> serial{0};
         std::atomic<quint64> frames{0};
@@ -275,6 +282,7 @@ private:
     void start();
     void resetSlot(int slot);
     int freeSlot() const;
+    bool anyWindowDemand() const;
     void requestRing();
     void withdrawRing();
     void refreshScreens();
@@ -373,6 +381,10 @@ private:
     int m_slot = -1;
     QTimer m_tick;
     bool m_hasFrame = false;
+    // The projector window was seen exposed at least once. Before that, "visible but not exposed
+    // yet" is the open's first paint, not an occlusion: treating it as hidden would withdraw the
+    // ring the open just requested and re-request it a tick later.
+    bool m_sawExposed = false;
     std::atomic<bool> m_connectedRenderSignals{false};
     // Render thread: when this window last asked the ring for a slot (the projector's cadence).
     qint64 m_gateMs = 0;

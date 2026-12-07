@@ -50,6 +50,93 @@ Rectangle {
                                             : "")
     property string lastAnnounced: ""
 
+    // ---------------------------------------------------------- output lifecycle
+    // The compact live output line: the active session's muxed bytes and phase (or the replay
+    // ring's held seconds). It is a static, non-focusable readout, so it adds no Tab stop, and it
+    // formats only what the 4 Hz outputs snapshot already carries (no timer, no FFI call).
+    function formatBytes(bytes) {
+        if (bytes === undefined || bytes === null || bytes < 0)
+            return "—"
+        if (bytes >= 1000000000)
+            return (bytes / 1000000000).toFixed(2) + " GB"
+        if (bytes >= 1000000)
+            return (bytes / 1000000).toFixed(1) + " MB"
+        if (bytes >= 1000)
+            return Math.round(bytes / 1000) + " kB"
+        return Math.round(bytes) + " B"
+    }
+
+    function outputPhrase(slot) {
+        if (!slot)
+            return ""
+        const busy = slot.state === "running" || slot.state === "starting"
+                     || slot.state === "stopping" || slot.pending
+                     || slot.phase === "starting" || slot.phase === "stopping"
+        if (!busy || slot.phase === "cancelled")
+            return ""
+        if (slot.phase === "stopping" || slot.state === "stopping")
+            return qsTr("stopping…")
+        if (slot.state === "starting" || slot.phase === "starting" || slot.pending)
+            return qsTr("starting")
+        if (slot.bytesOutput > 0)
+            return root.formatBytes(slot.bytesOutput)
+        return slot.phase
+    }
+
+    readonly property var outputEntries: [
+        { id: "record", label: qsTr("REC"), name: qsTr("Recording"), slot: controlsBridge.record },
+        { id: "stream", label: qsTr("STR"), name: qsTr("Stream"), slot: controlsBridge.stream },
+        { id: "replay", label: qsTr("REP"), name: qsTr("Replay"), slot: controlsBridge.replay },
+        { id: "vcam", label: qsTr("CAM"), name: qsTr("Virtual camera"), slot: controlsBridge.vcam }
+    ]
+
+    function outputPart(entry) {
+        const slot = entry.slot
+        if (!slot)
+            return ""
+        const phrase = root.outputPhrase(slot)
+        if (phrase === "")
+            return ""
+        if (entry.id === "replay" && slot.replaySeconds > 0)
+            return entry.label + " " + slot.replaySeconds + " s"
+        // The camera has no useful byte count for a viewer; its lifecycle word is the reading.
+        if (entry.id === "vcam")
+            return entry.label + " " + (slot.phase === "stopping" || slot.state === "stopping"
+                                        ? qsTr("stopping…") : slot.phase)
+        return entry.label + " " + phrase
+    }
+
+    readonly property string outputLine: {
+        const parts = []
+        for (let i = 0; i < root.outputEntries.length; ++i) {
+            const part = root.outputPart(root.outputEntries[i])
+            if (part !== "")
+                parts.push(part)
+        }
+        return parts.join(" · ")
+    }
+
+    readonly property string outputTooltip: {
+        if (root.outputLine === "")
+            return ""
+        const parts = []
+        for (let i = 0; i < root.outputEntries.length; ++i) {
+            const entry = root.outputEntries[i]
+            const slot = entry.slot
+            if (!slot || root.outputPhrase(slot) === "")
+                continue
+            let line = entry.name + ": " + slot.stateLabel.toLowerCase()
+            if (slot.bytesOutput > 0)
+                line += ", " + root.formatBytes(slot.bytesOutput) + " written"
+            if (entry.id === "replay" && slot.replaySeconds > 0)
+                line += ", " + slot.replaySeconds + " s held"
+            parts.push(line)
+        }
+        parts.push(qsTr("A stop finalises for up to %1 s.")
+                   .arg(controlsBridge.stopBoundSecs.toFixed(0)))
+        return parts.join("\n")
+    }
+
     function announceStatus() {
         if (statusLine === lastAnnounced)
             return;
@@ -73,7 +160,28 @@ Rectangle {
 
     // Launch state is not news: record it silently, so the first thing spoken
     // is a change (engine coming up, or a failure).
-    Component.onCompleted: root.lastAnnounced = root.statusLine
+    Component.onCompleted: {
+        root.lastAnnounced = root.statusLine
+        root.updateHealthDemand()
+    }
+
+    // The health row is MixerBridge's loudness poll's second consumer
+    // (docs/wip/ui-parity/STREAM-HEALTH.md §7). The bar is the ONLY writer of
+    // that demand: the row's effective visibility (on screen and not a
+    // minimised window) keeps the bridge's existing 4 Hz poll alive with the
+    // Mixer dock closed; hiding the row withdraws it, so with both hidden the
+    // poll stops as before. No second timer and no FFI call of its own.
+    function updateHealthDemand() {
+        mixerBridge.setHealthRowVisible(streamHealth.visible
+                                        && Window.visibility !== Window.Minimized)
+    }
+
+    Connections {
+        target: streamHealth
+        function onVisibleChanged() { root.updateHealthDemand() }
+    }
+
+    Window.onVisibilityChanged: root.updateHealthDemand()
 
     property bool lastActionShown: false
     property string lastActionText: ""
@@ -173,13 +281,37 @@ Rectangle {
             }
         }
 
+        // Compact live output readout: muxed bytes + phase (replay: held seconds). Non-focusable,
+        // so the 140-stop chain is unchanged; the tooltip carries the per-output detail and the
+        // stop bound the shell uses for "stopping…".
+        Text {
+            id: outputLifecycle
+            Layout.maximumWidth: Theme.scaled(250)
+            visible: !root.diagnostics && root.outputLine !== ""
+            text: root.outputLine
+            color: Theme.muted
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMeta
+            elide: Text.ElideRight
+            Accessible.role: Accessible.StaticText
+            Accessible.name: qsTr("Outputs: %1").arg(root.outputLine)
+            Accessible.description: root.outputTooltip
+            FerrousToolTip {
+                text: root.outputTooltip
+                shown: outputHover.hovered && root.outputTooltip !== ""
+            }
+
+            HoverHandler { id: outputHover }
+        }
+
         Item { Layout.fillWidth: true }
 
         // Stream health glance (docs/wip/ui-parity/STREAM-HEALTH.md): loudness,
         // dropped frames, stream bitrate/state and the active encoder in the
         // trailing group, next to the engine/fps chips rather than replacing
         // them. One Tab stop; activating it opens Stats. The row hides below
-        // 900 px so the bar's existing items keep their room instead of clipping.
+        // 900 px so the bar's existing items keep their room instead of clipping;
+        // updateHealthDemand() withdraws its loudness demand on the same change.
         StreamHealth {
             id: streamHealth
             visible: Window.width >= Theme.scaled(900)

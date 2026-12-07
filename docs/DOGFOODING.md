@@ -5,7 +5,9 @@ is still the shipping shell; this build is the Qt preview, so the goal is to fin
 or confusing, not to ship with it.
 
 **Scope:** the list below, in order — stop early if something blocks the rest and report that.
-**Machine:** Windows 10/11 with an NVIDIA GPU (the only hardware this has run on so far).
+**Machine:** Windows 10/11 with an NVIDIA GPU — a single RTX 4070 Ti SUPER is the only hardware that
+has run this build; see [`SUPPORTED-CONFIGURATIONS.md`](SUPPORTED-CONFIGURATIONS.md) for what that
+does and does not cover.
 
 Everything here is user-facing except the two bench commands in *Where the evidence is*.
 
@@ -72,9 +74,12 @@ Add a scene, **double-click a tile to rename it**, drag to reorder, switch betwe
 scene transition from the row menu. Add a source to one scene only and confirm the other scenes do
 not gain it.
 
-> **Duplicate:** the Qt shell has no *Duplicate scene* action today (the scene ABI is add / remove /
-> rename / move / set-current, and the panel does not add a copy on top). Note that you expected it;
-> duplicating a scene is only possible by editing the collection JSON, which is not part of this pass.
+> **Duplicate:** the Scenes tile menu has **Duplicate scene**. The copy lands directly after the
+> original and becomes the program scene, named `"<name> copy"` (then `" copy 2"`, `" copy 3"` if
+> taken). Items, transforms, crop, filters, visibility, audio, colour, item transitions, vertical
+> placements and group membership are independent copies; live captures watch the original through a
+> Clone and start muted, so nothing is captured twice. Hotkeys are global Settings entries keyed by
+> scene name and are not copied.
 
 ### 2.4 Sources
 
@@ -222,20 +227,29 @@ processing change).
 
 ## 3. Known limitations (state these plainly, they are not bugs to file)
 
-- **No real service stream has been run.** Only the local RTMP loopback in 2.2. No Twitch/YouTube/
-  custom-ingest session has been opened from this build, so the health row's Network reading has never
-  been seen against a service verdict, and no service-side auth/bitrate/keyframe rule has been
-  exercised.
-- **The live multiview grid is absent.** The Multiview dock edits and previews the configuration
-  geometry; there is no rendered N-up grid.
+Most of what a tester used to report here is now a **recorded decision of record** in
+[`PRODUCT-DECISIONS.md`](PRODUCT-DECISIONS.md), with the evidence that would reopen it. Do not file
+those; point at the decision. What follows is only what still changes your pass, with a pointer where
+the limitation *is* a decision.
+
+- **No real service stream has been run — decision #12.** Only the local RTMP loopback in 2.2 exists.
+  No Twitch/YouTube/custom-ingest session has been opened from this build, so the health row's Network
+  reading has never been seen against a service verdict. A real key is owed before any claim.
+- **The live multiview grid is absent — decision #6.** The dock edits and previews the configuration
+  geometry; T0 (tiles sampling the programme ring) is the approved first tier but needs the shell's
+  ring-owner work, and tiers (b)/(c) are measurement-gated. Design:
+  [`wip/perf/MULTIVIEW-DESIGN.md`](wip/perf/MULTIVIEW-DESIGN.md).
 - **Per-scene and multiview projectors are refused** with the engine's reason. Only `program`
-  projectors open. (A program projector is live; a scene or multiview-grid target is not.)
-- **Filters have no A/B or live preview.** Parameters commit on release and the chain is applied;
-  you cannot watch before/after while dragging.
-- **TikTok's 6-digit code sign-in is not supported.** Sign-in goes through Streamlabs in the browser
-  (OAuth); the native TikTok code flow is not implemented.
-- **A signed update channel is absent.** About checks the unsigned GitHub releases only; there is no
-  signed manifest URL/key, no download and no install step.
+  projectors open. (A program projector is live; a scene or multiview-grid target is not.) This is
+  out of the beta per [`BETA-RELEASE.md`](BETA-RELEASE.md) §1.2.
+- **Filters have no A/B or live preview.** Parameters commit on release and the chain is applied; you
+  cannot watch before/after while dragging. The approved route reuses the existing preview target and
+  is gated like any new picture consumer: [`wip/ui-parity/FILTERS-AB.md`](wip/ui-parity/FILTERS-AB.md).
+- **TikTok's 6-digit code sign-in is not supported — decision #4.** Sign-in goes through Streamlabs in
+  the browser (OAuth); the native TikTok device-code flow needs a provider grant we do not have.
+- **The update check only notifies — decision #8.** About reads the unsigned GitHub releases and links
+  to the release page; there is no signed manifest URL/key, no download and no install step. Details:
+  [`UPDATE-CHANNEL.md`](UPDATE-CHANNEL.md).
 - **The preview presents once per painted frame now; the Studio and Vertical panes still paint at
   their own driver's rate.** The programme pane's C1/C2 fix landed (`c30bf9b`: presents per paint
   2.0 → 1.16, window 95–98 → 35–37 fps at a 30 fps ring), so an fps chip above the ring's rate is
@@ -244,25 +258,29 @@ processing change).
   (`docs/wip/perf/PREVIEW-CADENCE-ATTEMPT.md`).
 - **Stream health reads the app, not the service.** Encoder is the **configured** encoder (the outputs
   JSON carries no encoder name, so a mid-start fallback to x264 is invisible), Dropped is the active
-  output's skip counter since it started, and Loudness only refreshes while the Mixer dock is open
-  (the row shows the last verdict otherwise). Network cannot prove a service accepted the stream —
-  only a real key can (2.2 is loopback), and no real key has been used from this build.
+  output's skip counter since it started, and Loudness is shared with the row: it stays live with the
+  Mixer dock closed and reads "no reading yet" once the reading is more than 5 s old. Network cannot
+  prove a service accepted the stream -
+  only a real key can (2.2 is loopback), and no real key has been used from this build (#12).
 - **The tray needs a notification area** and is easy to miss in the overflow; **Close to tray** is off
   by default, so Alt+F4 still quits unless you tick it.
-- **Report a problem does not file anything for you.** It saves a local diagnostics zip and opens the
-  GitHub issues page; nothing is uploaded and no ticket is created from the app.
+- **Report a problem does not file anything for you — decision #9.** It saves a local diagnostics zip
+  and opens the GitHub issues page; nothing is uploaded and no ticket is created from the app. That is
+  deliberate: there is no telemetry and no crash upload.
 - **Drop/paste only accepts what the engine catalog can render:** images (`.png .jpg .jpeg .bmp .gif
   .webp`) and the listed media extensions. Anything else is refused with the reason in the Sources
   banner; the clipboard is read only when the command runs, and only if it holds an image.
-- **Hardware: one NVIDIA machine.** Everything has been exercised on a single NVIDIA GPU. AMD/Intel
-  GPUs, hybrid laptops, and CPU-only fallback are not validated. The Link C4/C5 evidence is one host
-  with deliberately starved CPUs; the receiving + encoding pair (Ryzen 9 3900X + RTX 2070 SUPER) has
-  never run this build, so its hand-off, decode and NVENC numbers are owed, not known.
+- **Hardware: one NVIDIA machine — decisions #10/#11.** Everything has been exercised on a single
+  RTX 4070 Ti SUPER. AMD/Intel GPUs, hybrid laptops and a CPU-only machine are not validated. The
+  receiving + encoding pair (Ryzen 9 3900X + RTX 2070 SUPER) has never run **this build**, so its
+  hand-off, decode and NVENC numbers are owed, not known. The full tested/claimed/untested matrix is
+  [`SUPPORTED-CONFIGURATIONS.md`](SUPPORTED-CONFIGURATIONS.md).
 - **Soundboard audibility/ducking is unverified** (see 2.10).
-- **The installer has not been built for this build.** Inno Setup (ISCC) is not installed on this
-  machine, so there is no freshly compiled `Setup.exe`. Use the **staged folder**; an `Setup.exe` /
-  zip already sitting in `target\qt-package` is from an earlier build — do not install it and treat
-  the result as this build.
+- **The pinned artifact is the folder and zip.** Inno Setup *is* installed on this machine (6.7.4) and
+  the 1.1.6 installer compile plus install/uninstall evidence is in
+  [`QT-INSTALLER.md`](QT-INSTALLER.md), but a Setup built from *this exact pinned payload* is not part
+  of the pin. For this pass run the staged folder; do not treat an older `Setup.exe` in
+  `target\qt-package` as this build.
 
 ---
 

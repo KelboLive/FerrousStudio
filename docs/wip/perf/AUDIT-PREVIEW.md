@@ -234,6 +234,101 @@ detail and the attempt-1/2 post-mortems: `PREVIEW-CADENCE-ATTEMPT.md`.
   true while covered, drop the candidate or find the real signal before writing code.
 - **Class:** idle / throughput.
 
+**Status 2026-12-07 (implemented, not built/measured — the owner holds the build):** exposure gating
+landed on the shell side only. Nothing in the engine changed and no new lease protocol was added.
+
+- **The signal.** `EngineBridge` now owns one monitor for the shell's main window
+  (`enginebridge.cpp`, `adoptMainWindow`/`updateExposureState`/`eventFilter`): it adopts the root
+  `QQuickWindow` when `main.cpp` calls `noteWindowShown()` (focused top-level, else the largest
+  visible one), watches `QEvent::Expose/Show/Hide/WindowStateChange`, and exposes
+  `previewExposed` + `previewExposureChanged(bool)`. It is Qt's real exposure state:
+  `isVisible() && visibility() != Hidden/Minimized && isExposed()`. Before the window's first
+  expose it does not gate (so a launch is not mistaken for an occlusion). Each projector window is
+  independent of this signal and gates on its own window (`projectorwindow.cpp`).
+- **Owner withdraw / re-request** (the existing recovery path, no new lease protocol):
+  - Preview pane: `SharedPreviewController::setWindowExposed` ANDs the signal with the dock's own
+    `paneVisible` (`paneShown()`), then runs the same `applyPaneState()` a show/hide runs:
+    `EnginePreviewSource::setEnabled(false)` withdraws the `PreviewPaneRing` owner bit, pauses the
+    local 60 Hz producer and turns the CPU preview off; on re-expose `setEnabled(true)` probes and
+    re-enables the ring, which is byte-for-byte the "dock opened" path.
+  - Multiview grid: `MultiviewTextureItem::shouldBeActive()` now also requires
+    `EngineBridge::previewExposed()` and its own `window()->isExposed()`; false runs the existing
+    `setActive(false)` (`previewSharedDisableMultiview`, tick stop), true runs `setActive(true)`
+    (`ensureRing` join, tick start). **This is the only change to this file's gating predicate**
+    (plus the `Expose` event filter that restarts it); the tier-(b) compose lane's geometry,
+    acquire and node code is untouched.
+  - Filters A/B: the A/B item's file is not in this lane, so `EngineBridge` moves the owner *it*
+    owns: `previewSharedEnableFilterPreview` records the owner bit but defers the enable while
+    `!previewExposed`, `withdrawFilterPreviewForOcclusion` disables the `preview` target, and
+    `restoreFilterPreviewForExposure` re-enables it with the same 0x0/BGRA8/30 fps shape. The
+    engine stops composing/publishing the comparison; the item's own 16 ms tick is still
+    `FilterPreviewItem::shouldBeActive()`'s (out of this lane) and does not stop, so the window
+    still repaints — see the limitation below.
+  - Projector windows: `ProjectorOutputController::noteWindowExposed` (reported by
+    `ProjectorTextureItem::onTick` from its own window) adds an `exposed` atomic beside `demand`;
+    `demandSignal` is `demand && exposed`, so an occluded projector never acquires, and the ring is
+    withdrawn only when no open projector window still demands it. Each projector keeps its own
+    independence; the main window's signal never reaches them.
+- **Ticks stop.** `TextureItem::syncActivity()` is the item's single request decision: the 16 ms
+  tick exists only while the pane is on screen, then for a bounded `kOffScreenTailMs` (2.5 s) after
+  the window goes away so an in-flight prefetch can still be closed by the abandoned-lease
+  watchdog, and it is stopped as soon as nothing is outstanding. No painting, no frame request and
+  no driver registration happens during that tail. A window `Expose` event (there is no
+  `exposedChanged` signal) or `EngineBridge::previewExposureChanged(true)` restarts it;
+  `MultiviewTextureItem` already stopped its tick through `setActive(false)`, and the new predicate
+  is what reaches it.
+- **`DwmGetWindowAttribute(DWMWA_CLOAKED)` is used.** `dwmapi` is already linked
+  (`ui-qt/CMakeLists.txt:378`). It is queried from the 2 Hz exposure poll
+  (`EngineBridge::m_exposureTimer`), and that poll runs **only while an owner has asked for a
+  ring** (`updateExposurePollLocked`); when the last owner withdraws, the timer stops. The call is
+  a user-mode read of a flag, ~microseconds, safe on the GUI thread, and the HWND already exists.
+  It catches the DWM-hidden cases Qt does not report (another virtual desktop, a cloaked host); it
+  does **not** catch another window merely covering this one.
+- **Honest limitation.** *Coverage is not detectable.* On Windows a visible window that is fully
+  behind another window still reports `isExposed() == true`, and DWM does not cloak it, so covering
+  the shell with Notepad does not withdraw the ring — nothing here pretends it does. The gate is
+  real for: minimise, hide/tray, `Show Desktop`-style hiding, monitor/DPI changes that hide the
+  window, and DWM cloaking (virtual desktop) of the main window; a projector window's DWM-cloaked
+  state is not separately polled (it follows its own Qt exposure state, checked at its tick).
+  Also: a floated Preview pane or a floated Multiview
+  dock follows the **main window's** exposure (the pane's request lives in the controller and the
+  grid's predicate ANDs the shell signal), so covering the main window while the float stays
+  visible withdraws the float's ring too, and a float window minimised on its own while the main
+  window is exposed keeps the dock's request (the item still stops painting on its own window).
+  That is the conservative, GPU-safe direction for the first case and a known hole for the second;
+  both are recorded here rather than hidden. The filters A/B item's own tick is the other exception
+  (above).
+- **Evidence.** `FERROUS_OCCLUSION_LOG=1` (or `FERROUS_PERF_LOG=1`) enables:
+  - `EngineBridge`, at 1 Hz while any ring owner is requested and on every transition:
+    `[occlusion] exposed=0/1 cloaked=0/1 rings=preview,multiview filter=on|off ring=on|off action=withdraw|request`
+    (`rings` names the program-ring owners; `ring` is whether the engine ring is currently
+    enabled; the withdraw line is printed before the signal so it names the owners being
+    withdrawn, the request line after it so it names the ones that came back). `occlusionReport()`
+    is the same state on demand (Q_INVOKABLE, for a verify hook later).
+  - `TextureItem`, on the pane's own transition only:
+    `[occlusion] pane window exposed|not exposed | tick running|stopped | want 0/1 | ring requested|withdrawn`,
+    and when the bounded off-screen tail ends (~2.5 s later) `[occlusion] pane tick stopped | window not exposed`.
+  No periodic line runs when nothing is requesting.
+- **Manual test (owner, no new harness):**
+  1. `$env:FERROUS_OCCLUSION_LOG="1"; ui-qt\build\ferrous_qt.exe --bench` with the Preview dock
+     open; confirm the steady line `[occlusion] exposed=1 cloaked=0 rings=preview ... action=request`
+     once a second and `[shared-preview-stats] ... fps` following the program rate.
+  2. Minimise the main window (or hide to tray, or switch to another virtual desktop). Expect
+     `action=withdraw`, `[occlusion] pane window not exposed | tick running` (the bounded watchdog
+     tail), then `[occlusion] pane tick stopped` ~2.5 s later, no further `[occlusion]` periodic
+     line, and `[shared-preview-stats]` showing the paused path. The engine
+     counters must stop: the `[shared-preview-stats] fps/frames`, the engine's preview/3D counters
+     (`nvidia-smi` 3D %, `gpu-probe` preview phase) and the ring publication all go to the idle
+     floor; a cover with Notepad is **not** a valid step (see limitation).
+  3. Restore the window: expect `action=request` (one line), the pane's tick running, and the ring
+     frame/fps counters back within ~1 s. Run the `--verify` GPU-reset (250-259) and preview blocks
+     plus `pipeline-budget` once on the owner's build; this change is not yet measured.
+- **Acceptance / falsifier (unchanged from the candidate):** painted frames ≤ 1/s and 0 % app 3D
+  while minimised/hidden/cloaked, live numbers within 1 s of restore. Falsifier: if
+  `isExposed()` stays true for the states above on this Windows build, the Qt half is void and only
+  the DWM-cloaked poll remains; if the ring does not stop, the consumer that still holds an owner
+  bit will be named by `rings=` in the withdraw line.
+
 ---
 
 ### C6 — Every acquired frame builds a `QString` and a `QByteArray` and takes the engine-wide mutex on the render thread

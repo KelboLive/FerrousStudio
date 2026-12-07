@@ -38,6 +38,16 @@ class EngineBridge;
 // `updated_ms` is more than 5 s behind `ferrous_audio_loudness_clock_ms()` is
 // marked stale and dimmed.
 //
+// That 4 Hz timer has two consumers: the Mixer dock and the status bar's stream-health row. It
+// runs while EITHER surface is visible and the engine is ready, so the health row never shows a
+// verdict cached from the last time the dock was open. It is still one timer and one read per
+// tick: the row adds no sampler and no extra FFI rate. `setHealthRowVisible()` is the row's
+// demand input; `healthRowDemand` is its effective value after the engine/FFI gates, and the
+// status bar is the only writer. `loudnessLive` is the freshness gate the row reads: true only
+// while that poll is active and the engine's own `updated_ms` is inside kLoudnessStaleMs, so a
+// stopped poll (engine gone, both surfaces hidden) withdraws the last verdict to "no reading
+// yet" instead of freezing it.
+//
 // The panel judges the master against a user-facing target: `loudnessTarget`
 // (LUFS, QSettings-backed, shell-only) and the derived `loudnessState` /
 // `loudnessVerdictText` / `loudnessHint` / `peaksClipping`. INT/TP/LRA stay the
@@ -92,6 +102,14 @@ class MixerBridge final : public QAbstractListModel
     Q_PROPERTY(int loudnessHz READ loudnessHz NOTIFY meterRateChanged)
     Q_PROPERTY(int stateHz READ stateHz NOTIFY meterRateChanged)
     Q_PROPERTY(int trackCount READ trackCount NOTIFY stateChanged)
+
+    // ---- loudness demand + freshness (status-bar health row) --------------
+    // `healthRowDemand` is the effective demand of the status bar's health row: the row is
+    // visible, the engine is ready and the loudness export exists. While it is true the ONE 4 Hz
+    // loudness timer runs even with the Mixer dock closed. `loudnessLive` is the freshness gate:
+    // that poll is active and the engine's reading is inside kLoudnessStaleMs (5 s).
+    Q_PROPERTY(bool healthRowDemand READ healthRowDemand NOTIFY healthRowDemandChanged)
+    Q_PROPERTY(bool loudnessLive READ loudnessLive NOTIFY loudnessChanged)
 
     // ---- solo -------------------------------------------------------------
     Q_PROPERTY(bool anySolo READ anySolo NOTIFY soloChanged)
@@ -231,6 +249,7 @@ public:
     int loudnessHz() const { return m_loudnessHz; }
     int stateHz() const { return m_stateHz; }
     int trackCount() const { return m_trackCount; }
+    bool healthRowDemand() const { return m_healthRowDemand; }
 
     bool anySolo() const;
     QString soloStatus() const;
@@ -287,6 +306,7 @@ public:
     QString masterTruePeakText() const;
     QString masterLraText() const;
     bool loudnessStale() const { return m_loudnessStale; }
+    bool loudnessLive() const;
     QString loudnessAgeText() const;
     QString loudnessStatus() const;
     int loudnessTarget() const { return m_loudnessTarget; }
@@ -303,9 +323,14 @@ public:
     // Called by Main.qml when ApplicationWindow.active changes: 30 Hz focused,
     // 10 Hz unfocused.
     Q_INVOKABLE void setWindowActive(bool active);
-    // Whether the Mixer dock is on screen. Meters, fader state and loudness stop when it is not:
-    // 30 Hz FFI snapshots + dataChanged for strip widgets nobody can see is pure waste.
+    // Whether the Mixer dock is on screen. Meters and the 2 Hz state stop when it is not: 30 Hz
+    // FFI snapshots + dataChanged for strip widgets nobody can see is pure waste. The loudness
+    // poll also serves the status-bar health row, so it keeps running while that row is visible.
     Q_INVOKABLE void setDockVisible(bool visible);
+    // The status bar's health row demand (docs/wip/ui-parity/STREAM-HEALTH.md §7). StatusBar is
+    // the only caller: hiding the row (narrow or minimised window) withdraws the demand. It does
+    // not start a second timer; it lets the existing 4 Hz loudness poll serve the row.
+    Q_INVOKABLE void setHealthRowVisible(bool visible);
     // Loads the OS device lists on the worker thread (never the GUI thread).
     Q_INVOKABLE void refreshDevices();
     // Switches the live capture device. `target` is "desktop" (output loopback)
@@ -359,6 +384,9 @@ public:
     Q_INVOKABLE QString selectedDevicesJson() const;
     Q_INVOKABLE QString channelReport() const;
     Q_INVOKABLE QString loudnessReport();
+    // Loudness demand/freshness as one JSON object, including the gate's 16-combination
+    // self-check (the unit-style check for this rule; verify hook).
+    Q_INVOKABLE QString healthRowReport() const;
     // Evidence runs point the loudness target at an isolated INI, so a verify run never changes
     // the operator's target. Empty (the default) uses the shell's normal QSettings store.
     void setStoragePath(const QString &path);
@@ -379,6 +407,7 @@ signals:
     void devicesChanged();
     void deviceChanged();
     void meterRateChanged();
+    void healthRowDemandChanged();
 
 private:
     struct Row {
@@ -417,6 +446,12 @@ private:
     void setLastError(const QString &error);
     void updateStatus();
     void updateMeterInterval();
+    // The two gates, kept as pure functions so the demand policy is one expression and can be
+    // checked without an engine (see healthRowReport()).
+    static bool meterPollWanted(bool engineReady, bool dockVisible);
+    static bool loudnessPollWanted(bool engineReady, bool loudnessFfi, bool dockVisible,
+                                   bool healthRowVisible);
+    void refreshHealthRowDemand();
     void setMasterLevels(const FerrousAudioLevels &levels);
     void setMasterVolumeFromState(double linear);
     void setMasterMonitorFromState(int mode);
@@ -469,6 +504,9 @@ private:
     bool m_extrasResolved = false;
     bool m_windowActive = true;
     bool m_dockVisible = true;
+    // The status bar's health-row request (raw) and its effective demand (engine + FFI gated).
+    bool m_healthRowVisible = false;
+    bool m_healthRowDemand = false;
     int m_meterHz = 30;
     int m_loudnessHz = 4;
     int m_stateHz = 2;

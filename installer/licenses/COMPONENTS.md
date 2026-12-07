@@ -9,9 +9,11 @@ fails the package when a component is present without its licence file.
 | Component | In the payload as | Licence | Licence text in the payload |
 |---|---|---|---|
 | Ferrous Studio (Qt shell and FFI DLLs) | `ferrous_qt.exe`, `ferrous_*_ffi.dll`, `ferrous_vcam.dll`, `ferrous-obs-host.exe` | GPL-3.0-or-later | `LICENSE` |
+| Ferrous Studio corresponding source | source offer | GPLv3 §6 | `licenses/Ferrous-SOURCE.md` |
 | Qt 6 (dynamic, app-local) | `Qt6*.dll`, `platforms/`, `qml/` | LGPL-3.0-only (GPL-3.0-only where Qt offers only GPL) | `licenses/Qt-LGPL-3.0.txt`, `licenses/Qt-GPL-3.0.txt` |
 | Qt 6 corresponding source | source offer | LGPLv3 §4 / GPLv3 §6 | `licenses/Qt-SOURCE.md` |
-| KDDockWidgets | `kddockwidgets-qt62.dll`, `com/kdab/dockwidgets/` | GPL-2.0-or-later or GPL-3.0-only (recipient's choice) | `licenses/KDDockWidgets-LICENSE.txt` and `licenses/KDDockWidgets-LICENSES/GPL-2.0-only.txt`, `.../GPL-3.0-only.txt` |
+| KDDockWidgets | `kddockwidgets-qt62.dll`, `com/kdab/dockwidgets/` | GPL-2.0-only OR GPL-3.0-only (recipient's choice; no "or later"; this build uses v3) | `licenses/KDDockWidgets-LICENSE.txt` and `licenses/KDDockWidgets-LICENSES/GPL-2.0-only.txt`, `.../GPL-3.0-only.txt` |
+| Loukious/StreamLabsTikTokStreamKeyGenerator (TikTok LIVE service) | compiled into `ferrous_tiktok_ffi.dll` | GPL-3.0 (see `THIRD-PARTY-NOTICES.md` for the upstream SPDX confirmation) | `LICENSE` (GPLv3 text) |
 | FFmpeg | `ffmpeg.exe` (pinned win64-gpl build) | GPL-3.0-only | `licenses/ffmpeg-LICENSE.txt` |
 | FFmpeg corresponding source | source offer | GPLv3 §6 | `licenses/FFmpeg-SOURCE.txt` |
 | Microsoft WebView2 SDK | `WebView2Loader.dll` | BSD-3-Clause (Microsoft SDK terms) | `licenses/WebView2-LICENSE.txt`, `licenses/WebView2-NOTICE.txt` |

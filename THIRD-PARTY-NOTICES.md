@@ -3,6 +3,13 @@
 Ferrous Studio is licensed under the GNU General Public License v3.0 (see `LICENSE`). It also
 contains or uses the following third-party work.
 
+## Ferrous Studio source code
+
+The corresponding source for the build you have is published under `GPL-3.0-or-later`. The exact tag
+and commit, the source archives, the written offer and the build instructions are in
+`licenses/Ferrous-SOURCE.md` beside this file; the repository is
+<https://github.com/KelboLive/FerrousStudio>.
+
 ## OBS Studio
 
 - Project: OBS Studio — <https://github.com/obsproject/obs-studio>
@@ -91,24 +98,50 @@ Company Ltd. Ferrous Studio is not affiliated with, sponsored by, or endorsed by
 
 ## KDDockWidgets
 
-- Project: KDDockWidgets — KDAB (see `licenses/KDDockWidgets-LICENSE.txt`; commercial licensing:
-  <info@kdab.com>)
-- Version shipped: 2.5.1 (pinned in `docs/QT-CI.md`; `ui-qt/CMakeLists.txt` requires 2.5).
-- License: GPL-2.0-or-later or GPL-3.0-only (recipient's choice), as recorded in the packaged
-  `licenses/COMPONENTS.md`.
+- Project: KDDockWidgets — KDAB (commercial licensing: <info@kdab.com>)
+- Version shipped: 2.5.1 (`version.txt` in the upstream tree; pinned in `docs/QT-CI.md:38-40`).
+- Licence: **GPL-2.0-only OR GPL-3.0-only** — the recipient chooses version 2 or version 3. There is
+  **no "or later" option**. This build uses the GPL-3.0-only option.
+- What the licence text says: the upstream source headers carry
+  `SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only` (for example `src/KDDockWidgets.h:7` and
+  `src/Config.h:7`), the upstream `REUSE.toml` declares the same expression for the package,
+  `README.md:74-75` says "licensed according to the terms of the GPL 2.0 or GPL 3.0", and the upstream
+  `LICENSES/` directory contains only `GPL-2.0-only.txt` and `GPL-3.0-only.txt` — there is no
+  `-or-later` text in the tree.
+- Compatibility: version 3 is one of the two options, so the KDDockWidgets component can be conveyed
+  as part of a GPL-3.0 combined work with Ferrous's `GPL-3.0-or-later` code. The KDDW parts are
+  v3-only, so the combined distribution is GPLv3; Ferrous's own "or later" grant applies to Ferrous
+  code, not to KDDockWidgets.
 - Shipped as: `kddockwidgets-qt62.dll` and the `com/kdab/dockwidgets/` QML module, app-local under
   the application directory.
+- Source: <https://github.com/KDAB/KDDockWidgets>, tag `v2.5.1`, unmodified. Evidence: the staged
+  DLL's SHA-256 (`A77F3224203F45F8C34A239203112718B199736AD674B9439DB8D849D313DD12`) is identical in
+  the build tree (`D:\build\kddw\bin`), the install tree (`D:\build\kddw-install\bin`) and the
+  packaged payload; `D:\build\kddw\CMakeCache.txt` records
+  `KDDockWidgets_SOURCE_DIR:STATIC=D:/KDDockWidgets` and `CMAKE_PROJECT_VERSION:STATIC=2.5.1`; and
+  that source tree is clean at tag `v2.5.1` (`git describe --tags --always`). A rebuild from a fresh
+  clone of the tag to the same hash would close the remaining gap (a local edit that was reverted
+  would not be visible in the clean tree).
 
-License texts: `licenses/KDDockWidgets-LICENSE.txt` plus
+License texts: `licenses/KDDockWidgets-LICENSE.txt` (the upstream dual-licence statement) plus
 `licenses/KDDockWidgets-LICENSES/GPL-2.0-only.txt` and `.../GPL-3.0-only.txt`; third-party code inside
 KDDockWidgets is listed in `licenses/KDDockWidgets-3RDPARTY.md`.
 
-> **Release owner must confirm:** the SPDX expression. `licenses/COMPONENTS.md` and the manifest's
-> `KDDockWidgets-GPL` entry record `GPL-2.0-or-later OR GPL-3.0-only`, while the upstream
-> `licenses/KDDockWidgets-LICENSE.txt` reads "GNU General Public License version 2.0 ... or ...
-> version 3.0" without "or later". Have counsel pick one expression and make this notice,
-> `COMPONENTS.md` and the manifest agree. Also confirm that the staged `kddockwidgets-qt62.dll` was
-> built from the pinned 2.5.1 tag; the payload does not record the DLL's own version.
+## TikTok LIVE dock — Loukious/StreamLabsTikTokStreamKeyGenerator
+
+- Project: StreamLabsTikTokStreamKeyGenerator —
+  <https://github.com/Loukious/StreamLabsTikTokStreamKeyGenerator>
+- Licence: GNU GPL v3, as recorded in this tree (`crates/ferrous-tiktok/src/lib.rs:9`,
+  `crates/ferrous-tiktok/README.md:3`, licence text at `crates/ferrous-tiktok/LICENSE`). The exact
+  upstream SPDX expression (`GPL-3.0-only` vs `GPL-3.0-or-later`) is not copied into this tree —
+  **release owner must confirm** it from the upstream licence file; either option combines with
+  GPLv3.
+- What was derived: the headless service — Streamlabs sign-in/authentication, room create/end/cancel,
+  category search, and the chat/gift/follow/viewer feed (`crates/ferrous-tiktok/src/api.rs`,
+  `auth.rs`, `lib.rs`). The docks' UI is Ferrous Studio's own.
+- Shipped as: compiled into `ferrous_tiktok_ffi.dll`; the upstream project itself is not shipped.
+- This attribution covers the GPL question only. Using the Streamlabs/TikTok services is a separate
+  contract/trademark question, recorded in `docs/RELEASE-MECHANICS.md` §2.5.
 
 ## Microsoft WebView2
 
@@ -148,3 +181,11 @@ The GPL-3.0-only text is **required** in the payload and ships as `licenses/ffmp
 > `licenses/FFmpeg-SOURCE.txt` satisfy GPLv3 §6 for this distribution, or whether a three-year
 > written offer (the form used for Qt above) must be added. `docs/FFMPEG_SOURCE.md` records the links
 > and asks recipients to open an issue; it does not currently state a three-year offer.
+
+## Original Ferrous Studio assets
+
+`assets/sounds/*.wav` — `airhorn`, `applause`, `buzzer`, `chime`, `doorbell`, `kick`, `snare`, `zap`
+(44.1 kHz, mono, 16-bit PCM, 0.4-2.5 s) — were synthesised for Ferrous Studio and carry no
+third-party licence. `app/src/starter_sounds.rs:1` states "Original starter sounds for the Soundboard,
+synthesized for Ferrous Studio (no third-party audio)", and `docs/GUIDE.md:130` repeats that they are
+synthesised. They are embedded in the egui 1.1.x app; the Qt payload does not ship them.

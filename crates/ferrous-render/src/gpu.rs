@@ -95,6 +95,8 @@ struct TargetRing {
 /// Invalidated by anything that changes the picture:
 /// - a source (frame identity or size), a transform, or a filter plan: `same_inputs` compares all
 ///   of them, exactly as the program's memo does;
+/// - the caller's chain serial ([`SideMemo::serial`]): an accepted edit whose plan compares equal
+///   (a LUT file rewritten in place at the same path) still has to redraw;
 /// - a scene/settings change: it arrives as different layers (or a different ring generation);
 /// - the ring's generation: `generation` must still match the ring being composed into, so a
 ///   re-enable, a resize/rebuild and a device loss (which builds a new compositor, hence a new memo)
@@ -104,8 +106,70 @@ struct TargetRing {
 struct SideMemo {
     /// Generation of the ring that holds the reused publication.
     generation: u64,
+    /// The caller's serial the reused picture was drawn for. Studio mode has no such notion and
+    /// composes with `0`; the filters pane's A/B passes its staged-chain serial, so an edit that
+    /// leaves every layer input equal — a `.cube` rewritten in place, FILTERS-AB's finding 4 —
+    /// still forces one compose instead of serving the old picture ([`Self::compose_side_serial`]).
+    serial: u64,
     /// What the reused picture was drawn from (`crate::inputs_of`).
     inputs: crate::Inputs,
+}
+
+/// One tile of the multiview sheet: the picture for one cell of the grid, in sheet pixels.
+///
+/// Tier (b) of `docs/wip/perf/MULTIVIEW-DESIGN.md` 4.3. The sheet is a single ring at the tile-grid
+/// size (`columns * tile_w` by `rows * tile_h`); every tile's picture is drawn into its own cell, so
+/// the grid can show a different source per tile while the programme compose is untouched. It is
+/// deliberately **not** a [`CanvasTarget`]: it is allocated at a size the compositor does not own,
+/// it has no `force_base` term, and nothing else publishes into it.
+pub struct MultiviewTile<'a> {
+    /// Row-major cell index (`%` columns picks the column, `/` picks the row).
+    pub index: u32,
+    /// The cell's rectangle in the sheet, in sheet pixels: `[x, y, width, height]`.
+    pub cell: [u32; 4],
+    /// The caller's per-tile serial: a new value redraws this cell even when every layer input
+    /// compares equal (the [`SideMemo`] rule, per cell).
+    pub serial: u64,
+    /// The tile's picture. A one-item scene has one layer; the transform already places it in
+    /// `cell` (sheet pixels), so the sheet's prepare sees the sheet as its canvas.
+    pub layers: &'a [Layer<'a>],
+}
+
+/// One cell's memo entry: what the cell's pixels were drawn from (the [`SideMemo`] rule, per cell).
+/// One cell's memo entry: what the cell's pixels were drawn from (the [`SideMemo`] rule, per cell).
+#[cfg(windows)]
+struct TileMemo {
+    /// Ring slot the pixels live in: the three slots rotate, so a cell drawn into slot 0 is not in
+    /// slot 1 until it is drawn there.
+    slot: usize,
+    /// Row-major cell index.
+    index: u32,
+    /// The cell's rectangle in the sheet: a tile moved to another cell redraws.
+    cell: [u32; 4],
+    /// The caller's per-tile serial.
+    serial: u64,
+    /// Generation of the sheet ring that holds the reused cell.
+    generation: u64,
+    /// The inputs the cell's pixels were drawn from (`crate::inputs_of`).
+    inputs: crate::Inputs,
+}
+
+/// The multiview grid's sheet ring and its per-cell memo.
+///
+/// One ring serves all tiles: the cells are regions of one texture, so the shell takes **one** lease
+/// and samples each tile's cell with its own uv — the item T0 already draws, with a per-cell uv.
+#[cfg(windows)]
+struct TileSheet {
+    ring: SharedCanvasRing,
+    /// Sheet size in pixels (`columns * tile_w` by `rows * tile_h`).
+    size: (u32, u32),
+    /// Per-cell memos, for the cells the last published sheet drew.
+    memo: Vec<TileMemo>,
+    /// The last published slot, handed back when no cell changed (nothing is composed).
+    last: Option<SharedPreview>,
+    /// GPU time of the last sheet pass that could be read, and the cells that pass drew.
+    last_ms: Option<f32>,
+    drawn: u32,
 }
 
 /// What the pipeline was asked to do, counted per composition (D8's counts).
@@ -1155,6 +1219,319 @@ impl GpuCompositor {
         {
             let _ = target;
             false
+        }
+    }
+
+    /// Enables the multiview grid's sheet ring at `size` (`columns * tile_w` by `rows * tile_h`),
+    /// with `consumers` fences per generation (the grid item takes one).
+    ///
+    /// This is **not** a [`CanvasTarget`]: the ring is allocated at a size this compositor does not
+    /// compose at, it is filled by [`Self::compose_multiview_sheet`] and nothing else, and it never
+    /// appears in `shared_preview_cfg` — so it cannot make the programme compose at the base size
+    /// (`force_base`), which is the trap the thumbnail carousel in `ferrous-engine` falls into
+    /// (`MULTIVIEW-DESIGN.md` 1.2).
+    pub fn enable_multiview_sheet(
+        &mut self,
+        size: (u32, u32),
+        format: SharedPreviewFormat,
+        consumers: usize,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(size.0 > 0 && size.1 > 0, "tile sheet size must be non-zero");
+        #[cfg(windows)]
+        {
+            self.shared_preview_supported()
+                .map_err(anyhow::Error::msg)?;
+            let generation = SHARED_PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let ring = SharedCanvasRing::new(&self.device, size, format, generation, consumers)?;
+            if let Some(old) = self.multiview_sheet.take() {
+                self.shared_retired.push(old.ring);
+            }
+            self.shared_retired.retain(|r| r.in_use());
+            prune_retired_rings();
+            self.multiview_sheet = Some(TileSheet {
+                ring,
+                size,
+                memo: Vec::new(),
+                last: None,
+                last_ms: None,
+                drawn: 0,
+            });
+            self.last_multiview_sheet_gpu_ms = None;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (size, format, consumers);
+            anyhow::bail!("shared preview requires Direct3D 12 on Windows")
+        }
+    }
+
+    /// Stops composing the multiview sheet. A ring a consumer still holds stays alive.
+    pub fn disable_multiview_sheet(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(old) = self.multiview_sheet.take() {
+                self.shared_retired.push(old.ring);
+            }
+            self.shared_retired.retain(|r| r.in_use());
+        }
+        self.last_multiview_sheet_gpu_ms = None;
+    }
+
+    /// The sheet size the grid's ring is allocated at (`None` when it has no ring).
+    pub fn multiview_sheet_size(&self) -> Option<(u32, u32)> {
+        #[cfg(windows)]
+        {
+            self.multiview_sheet.as_ref().map(|s| s.size)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Metadata of the last slot published into the sheet ring.
+    pub fn multiview_sheet(&self) -> Option<SharedPreview> {
+        #[cfg(windows)]
+        {
+            self.multiview_sheet.as_ref().and_then(|s| s.last.clone())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Whether a window currently holds the sheet ring (the engine's publication hold does not count).
+    pub fn multiview_sheet_held(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.multiview_sheet
+                .as_ref()
+                .is_some_and(|s| s.ring.is_held())
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Consumers the sheet ring serves per generation (0 when it has no ring).
+    pub fn multiview_sheet_consumers(&self) -> usize {
+        #[cfg(windows)]
+        {
+            self.multiview_sheet
+                .as_ref()
+                .map(|s| s.ring.consumers())
+                .unwrap_or(0)
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+
+    /// VRAM held by the sheet ring (three canvases at the sheet size).
+    pub fn multiview_sheet_vram(&self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            self.multiview_sheet.as_ref().map(|s| s.ring.vram_bytes())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// GPU time of the last multiview sheet compose that could be read (milliseconds). It is the
+    /// **whole pass** — the cells drawn together — so a per-tile figure divides it by
+    /// [`Self::multiview_sheet_drawn`].
+    pub fn last_multiview_sheet_gpu_ms(&self) -> Option<f32> {
+        self.last_multiview_sheet_gpu_ms
+    }
+
+    /// How many cells the last sheet publish drew (0 when every cell was reused, or when the call
+    /// reused the previous publication).
+    pub fn multiview_sheet_drawn(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            self.multiview_sheet.as_ref().map_or(0, |s| s.drawn)
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+
+    /// Composes `tiles` into the sheet ring and publishes it, as a side render: no read-back, no
+    /// damage plan, no prefix cache, no encoder slot, and nothing on the programme's path.
+    ///
+    /// Every tile whose layers or serial changed since it was last drawn **into the selected slot**
+    /// is redrawn; a tile whose memo still describes that slot keeps its pixels, so a still tile
+    /// costs nothing (B4's memo, per cell). One prepare writes one layer table, one render pass
+    /// draws the due cells with a scissor each, and one submit publishes the slot — so a frame that
+    /// draws all nine tiles is still one pass, and `compose passes` rises by one, not by nine.
+    ///
+    /// Returns `None` when the sheet has no ring (CPU backend, not enabled, or a ring that failed).
+    pub fn compose_multiview_sheet(
+        &mut self,
+        tiles: &[MultiviewTile<'_>],
+    ) -> Option<SharedPreview> {
+        #[cfg(windows)]
+        {
+            let (generation, next, next_free) = {
+                let sheet = self.multiview_sheet.as_ref()?;
+                (
+                    sheet.ring.generation(),
+                    sheet.ring.next_index(),
+                    sheet.ring.next_is_free(),
+                )
+            };
+            // The cells a slot holds are remembered per slot: the ring rotates three canvases, and a
+            // cell drawn into slot 0 is *not* in slot 1 until it is drawn there. A memo is reusable
+            // when it describes the same cell, in the same slot, from the same generation, serial
+            // and layer inputs.
+            let reusable = |sheet: &TileSheet, slot: usize, tile: &MultiviewTile<'_>| {
+                sheet.memo.iter().any(|memo| {
+                    memo.slot == slot
+                        && memo.index == tile.index
+                        && memo.cell == tile.cell
+                        && memo.generation == generation
+                        && memo.serial == tile.serial
+                        && crate::same_inputs(&memo.inputs, tile.layers)
+                })
+            };
+            if let Some(sheet) = self.multiview_sheet.as_mut() {
+                sheet
+                    .memo
+                    .retain(|memo| tiles.iter().any(|tile| tile.index == memo.index));
+                // Nothing to do at all: the slot `prepare` would take already holds every tile, so
+                // the previous publication stands unchanged (no submit, no fence, no pass). Only
+                // safe while that slot is free, i.e. while `prepare` is certain to take it.
+                if next_free
+                    && sheet.last.is_some()
+                    && tiles.iter().all(|tile| reusable(sheet, next, tile))
+                {
+                    self.side_held.clear();
+                    sheet.drawn = 0;
+                    return sheet.last.clone();
+                }
+            }
+            let slot = self.begin_sheet_frame()?;
+            // Which of the chosen slot's cells are stale?
+            let dirty: Vec<usize> = {
+                let sheet = self.multiview_sheet.as_ref()?;
+                tiles
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tile)| !reusable(sheet, slot, tile))
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            let view = self.multiview_sheet.as_ref()?.ring.slot_view(slot).clone();
+            if dirty.is_empty() {
+                // The slot already holds every tile: publish it as is. The submit is still needed
+                // because the ring staged this slot's fence signal on it.
+                let _ = self.queue.submit([self
+                    .device
+                    .create_command_encoder(&Default::default())
+                    .finish()]);
+                if let Some(sheet) = self.multiview_sheet.as_mut() {
+                    let published = sheet.ring.publish(slot);
+                    sheet.last = Some(published.clone());
+                    sheet.drawn = 0;
+                    return Some(published);
+                }
+                return None;
+            }
+            // One flat layer list for every due cell; `cells` keeps one (rect, range) per cell so the
+            // pass can scissor each cell and the layer indices stay meaningful after `prepare` drops
+            // the layers that would draw nothing.
+            let mut flat: Vec<Layer<'_>> = Vec::new();
+            let mut ranges: Vec<([u32; 4], std::ops::Range<usize>)> = Vec::new();
+            let mut cell_of_layer: Vec<usize> = Vec::new();
+            for &i in &dirty {
+                let tile = &tiles[i];
+                let at = ranges.len();
+                let start = flat.len();
+                for layer in tile.layers {
+                    flat.push(Layer {
+                        frame: layer.frame,
+                        transform: layer.transform,
+                        filters: layer.filters,
+                    });
+                    cell_of_layer.push(at);
+                }
+                ranges.push((tile.cell, start..flat.len()));
+            }
+            let size = self.multiview_sheet.as_ref()?.size;
+            let (groups, index_of) = self.prepare_sheet(&flat, size);
+            // Rebuild the cells against the groups that survived: `prepare` drops a layer whose
+            // frame, size or scale would draw nothing, so group order matches `index_of`. A cell
+            // whose layers all dropped still gets an entry (an empty range): it is repainted to
+            // black instead of keeping the previous picture.
+            let cells: Vec<([u32; 4], std::ops::Range<usize>)> = {
+                let mut out: Vec<([u32; 4], std::ops::Range<usize>)> = Vec::new();
+                let mut group_at = 0usize;
+                for (k, (rect, _)) in ranges.iter().enumerate() {
+                    let start = group_at;
+                    while group_at < index_of.len() && cell_of_layer[index_of[group_at]] == k {
+                        group_at += 1;
+                    }
+                    out.push((*rect, start..group_at));
+                }
+                out
+            };
+            self.record_side_cells(&groups, &cells, &view);
+            let published = self.multiview_sheet.as_mut()?.ring.publish(slot);
+            {
+                let sheet = self.multiview_sheet.as_mut()?;
+                sheet.last = Some(published.clone());
+                sheet.drawn = cells.len() as u32;
+                for &i in &dirty {
+                    let tile = &tiles[i];
+                    sheet
+                        .memo
+                        .retain(|memo| !(memo.slot == slot && memo.index == tile.index));
+                    sheet.memo.push(TileMemo {
+                        slot,
+                        index: tile.index,
+                        cell: tile.cell,
+                        serial: tile.serial,
+                        generation,
+                        inputs: crate::inputs_of(tile.layers),
+                    });
+                }
+            }
+            self.last_multiview_sheet_gpu_ms = self
+                .multiview_sheet
+                .as_ref()
+                .and_then(|sheet| sheet.last_ms);
+            Some(published)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = tiles;
+            None
+        }
+    }
+
+    /// Picks and stages the sheet ring's next slot before a submit.
+    #[cfg(windows)]
+    fn begin_sheet_frame(&mut self) -> Option<usize> {
+        let Self {
+            multiview_sheet,
+            queue,
+            ..
+        } = self;
+        let sheet = multiview_sheet.as_mut()?;
+        match sheet.ring.prepare(queue) {
+            Ok(slot) => Some(slot),
+            Err(error) => {
+                log::error!("multiview sheet: {error:#}; the grid keeps the schematic");
+                *multiview_sheet = None;
+                None
+            }
         }
     }
 
@@ -3037,6 +3414,14 @@ pub struct GpuCompositor {
     side_held: Vec<Arc<ferrous_core::SharedFrame>>,
     /// Set while a side render uploads its layers (see `texture_for`).
     side_preparing: bool,
+    /// Set while the multiview sheet's tiles upload. Kept apart from the preview's set: the pane and
+    /// the grid publish in the same frame, and sharing one set would evict each other's textures
+    /// (both re-upload every frame) and release the other's capture frames early.
+    sheet_preparing: bool,
+    /// Shared GPU frames drawn by the last sheet compose.
+    sheet_held: Vec<Arc<ferrous_core::SharedFrame>>,
+    /// Cache keys the last sheet compose used (its own eviction set, like [`Self::side_used`]).
+    sheet_used: Vec<usize>,
     /// Shared textures opened so far, by ring slot id; dropped when unused for a while.
     shared: HashMap<u64, SharedTex>,
     /// The precomposed static prefix (B4), and the pipeline that copies it into the canvas.
@@ -3110,6 +3495,15 @@ pub struct GpuCompositor {
     timestamp_period: f32,
     /// GPU time of the last preview side render that could be read, in milliseconds.
     last_side_gpu_ms: Option<f32>,
+    /// The multiview grid's tile sheet (tier (b)): a side-rendered target at the tile-grid size,
+    /// deliberately not a [`CanvasTarget`]. Off unless the engine enables it.
+    #[cfg(windows)]
+    multiview_sheet: Option<TileSheet>,
+    /// The same timestamp queries for the sheet's pass: its own set, so the grid's cost is not
+    /// folded into the pane's reading (or the other way round).
+    multiview_sheet_timing: Option<SideTiming>,
+    /// GPU time of the last multiview sheet compose that could be read, in milliseconds.
+    last_multiview_sheet_gpu_ms: Option<f32>,
     /// Collect GPU pass timestamps: query writes on the passes, then a resolve, copy, map and read
     /// when the frame is collected. Off by default, so a composition does no timestamp work unless
     /// a stats consumer is watching (see [`Self::set_timestamp_collection`]).
@@ -3504,6 +3898,9 @@ impl GpuCompositor {
             side_used: Vec::new(),
             side_held: Vec::new(),
             side_preparing: false,
+            sheet_preparing: false,
+            sheet_held: Vec::new(),
+            sheet_used: Vec::new(),
             shared: HashMap::new(),
             prefix: None,
             prefix_pass: None,
@@ -3539,6 +3936,10 @@ impl GpuCompositor {
             side_timing: None,
             timestamp_period,
             last_side_gpu_ms: None,
+            multiview_sheet_timing: None,
+            #[cfg(windows)]
+            multiview_sheet: None,
+            last_multiview_sheet_gpu_ms: None,
             timestamp_collection: gpu_stats_log,
             last_gpu_ms: None,
             perf_pass_ms: None,
@@ -4159,7 +4560,9 @@ impl GpuCompositor {
             if let Some(f) = shared.fence {
                 self.wait_for_capture(f);
             }
-            if self.side_preparing {
+            if self.sheet_preparing {
+                self.sheet_held.push(shared.clone());
+            } else if self.side_preparing {
                 self.side_held.push(shared.clone());
             } else if self.transition_preparing {
                 self.transition_held.push(shared.clone());
@@ -4510,7 +4913,9 @@ impl GpuCompositor {
     /// on a miss those layers are re-precomposed into the cache. The returned flag says whether
     /// [`Self::record`] must draw the cached prefix. `None`/any doubt means full compose.
     fn prepare(&mut self, layers: &[Layer<'_>]) -> (Vec<DrawnLayer>, bool) {
-        self.prepare_mode(layers, false, false)
+        let canvas = self.size();
+        let (groups, draw_prefix, _) = self.prepare_mode(layers, false, false, canvas);
+        (groups, draw_prefix)
     }
 
     /// [`Self::prepare`] for the preview target's side render.
@@ -4521,13 +4926,30 @@ impl GpuCompositor {
     /// source textures. The only counters that move are the ones for work actually done
     /// (`compose_passes`, `layer_draws`, `filter_passes`).
     fn prepare_side(&mut self, layers: &[Layer<'_>]) -> (Vec<DrawnLayer>, bool) {
+        let canvas = self.size();
         // The side render holds only its own frames; the program's stay pinned until their next
         // program frame, as before.
         self.side_held.clear();
         self.side_preparing = true;
-        let out = self.prepare_mode(layers, true, false);
+        let out = self.prepare_mode(layers, true, false, canvas);
         self.side_preparing = false;
-        out
+        (out.0, out.1)
+    }
+
+    /// [`Self::prepare_side`] for the multiview sheet: the layers are authored in the sheet's own
+    /// pixels, so the layer table is built against `canvas` (the sheet) instead of this
+    /// compositor's canvas. Returns the input layer index of every group it produced, so a caller
+    /// that draws several regions of one sheet can map groups back to their cells.
+    fn prepare_sheet(
+        &mut self,
+        layers: &[Layer<'_>],
+        canvas: (u32, u32),
+    ) -> (Vec<DrawnLayer>, Vec<usize>) {
+        self.sheet_held.clear();
+        self.sheet_preparing = true;
+        let (groups, _draw_prefix, index_of) = self.prepare_mode(layers, true, false, canvas);
+        self.sheet_preparing = false;
+        (groups, index_of)
     }
 
     /// [`Self::prepare`] for one of a transition's two scene pictures.
@@ -4537,7 +4959,8 @@ impl GpuCompositor {
     /// incoming one would re-upload both every frame of the transition.
     fn prepare_transition(&mut self, layers: &[Layer<'_>]) -> Vec<DrawnLayer> {
         self.transition_preparing = true;
-        let (groups, _) = self.prepare_mode(layers, true, true);
+        let canvas = self.size();
+        let (groups, _, _) = self.prepare_mode(layers, true, true, canvas);
         self.transition_preparing = false;
         groups
     }
@@ -4547,7 +4970,8 @@ impl GpuCompositor {
         layers: &[Layer<'_>],
         side: bool,
         transition: bool,
-    ) -> (Vec<DrawnLayer>, bool) {
+        canvas: (u32, u32),
+    ) -> (Vec<DrawnLayer>, bool, Vec<usize>) {
         if !side {
             self.frames += 1;
             self.yuv_timed_now = 0;
@@ -4647,7 +5071,7 @@ impl GpuCompositor {
 
         // Layers that would draw nothing (invisible, or entirely outside the canvas) are left out
         // altogether: no upload, no NV12 conversion, no filter passes, no bind group.
-        let (cw, ch) = (self.width as f32, self.height as f32);
+        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
         // Where a layer shows only part of a large NV12 picture, only that part is uploaded and converted
         // (unless the same picture is drawn twice, which would need two different parts of one texture).
         let regions: Vec<Option<[u32; 4]>> = layers
@@ -4717,8 +5141,14 @@ impl GpuCompositor {
                 .copied()
                 .filter(|k| *k < SHARED_KEY)
                 .collect();
-            let stale: Vec<usize> = self
-                .side_used
+            // The sheet has its own set: the pane and the grid draw in the same frame, and sharing
+            // one set would evict each other's textures (and re-upload both every frame).
+            let previous = if self.sheet_preparing {
+                &mut self.sheet_used
+            } else {
+                &mut self.side_used
+            };
+            let stale: Vec<usize> = previous
                 .iter()
                 .copied()
                 .filter(|k| !used.contains(k))
@@ -4729,7 +5159,7 @@ impl GpuCompositor {
                 &mut self.spare_yuv,
                 &stale,
             );
-            self.side_used = used;
+            *previous = used;
         } else {
             let gone: Vec<usize> = self
                 .cache
@@ -4808,6 +5238,10 @@ impl GpuCompositor {
         let stride = self.ubo_stride as usize;
         let mut staged: Vec<u8> = Vec::new();
         let mut bind_groups = Vec::new();
+        // The input layer each group was built from, in group order: `bind_groups` skips a layer
+        // that would draw nothing, so a caller drawing several regions of one target (the multiview
+        // sheet) needs the mapping back.
+        let mut group_inputs: Vec<usize> = Vec::new();
         // Layers are ordered dynamic-first for a build; count the ones that actually produced a
         // group so the prefix tail can be split off (some layers draw nothing and have no group).
         let dynamic_layers = if build {
@@ -4907,6 +5341,7 @@ impl GpuCompositor {
                 blend: t.blend as usize,
                 bounds,
             });
+            group_inputs.push(i);
             if pos < dynamic_layers {
                 dynamic_groups += 1;
             }
@@ -4994,7 +5429,7 @@ impl GpuCompositor {
             );
         }
 
-        (bind_groups, draw_prefix)
+        (bind_groups, draw_prefix, group_inputs)
     }
 
     /// B3: decides whether this frame can redraw only damaged tiles, and which ones.
@@ -5772,8 +6207,8 @@ impl GpuCompositor {
     /// scene whose inputs are unchanged costs no compose at all — the slot it published is the
     /// picture those layers produce, and it is returned as-is. Any change to a source, a transform
     /// or a filter plan (see `same_inputs`), a new ring generation (re-enable, resize/rebuild, device
-    /// loss) or a missing publication forces a full compose. The program and vertical targets are
-    /// never memoised here.
+    /// loss), a new serial ([`Self::compose_side_serial`]) or a missing publication forces a full
+    /// compose. The program and vertical targets are never memoised here.
     ///
     /// Returns `None` when `target` has no ring, or when the ring can no longer stage its fences
     /// (the target is then disabled and the caller falls back to whatever it did before).
@@ -5781,6 +6216,22 @@ impl GpuCompositor {
         &mut self,
         target: CanvasTarget,
         layers: &[Layer<'_>],
+    ) -> Option<SharedPreview> {
+        self.compose_side_serial(target, layers, 0)
+    }
+
+    /// [`Self::compose_side`] with the caller's chain serial.
+    ///
+    /// The serial is part of the preview target's memo key. The plan only compares what the steps
+    /// are, so an accepted filter edit can produce an *equal* plan and a different picture (a LUT
+    /// file rewritten in place at the same path; FILTERS-AB's finding 4). The filters pane passes
+    /// its staged-chain serial, which moves on every accepted edit, so that edit redraws. Studio
+    /// mode has no such notion: it composes with `0` and is unchanged.
+    pub fn compose_side_serial(
+        &mut self,
+        target: CanvasTarget,
+        layers: &[Layer<'_>],
+        serial: u64,
     ) -> Option<SharedPreview> {
         #[cfg(windows)]
         {
@@ -5791,7 +6242,7 @@ impl GpuCompositor {
                 .generation();
             // B4: still the same picture in the ring. Nothing to upload, draw, submit or publish:
             // the publication is returned so the caller's bookkeeping is unchanged.
-            if self.side_memo_reusable(target, generation, layers) {
+            if self.side_memo_reusable(target, generation, serial, layers) {
                 // Hand the frames of the picture already drawn back to their source, exactly as the
                 // start of `prepare_side` would (that draw completed: its ring fence was signalled
                 // before this tick). The slot, the ring's fences and every counter stay as they are.
@@ -5807,7 +6258,7 @@ impl GpuCompositor {
                 .ring
                 .slot_view(slot)
                 .clone();
-            self.record_side(&groups, &view);
+            self.record_side_cells(&groups, &[], &view);
             let published = self.shared_rings[target.index()]
                 .as_mut()?
                 .ring
@@ -5816,24 +6267,27 @@ impl GpuCompositor {
             // Remember what this picture was drawn from, for the next tick's memo decision.
             self.side_memo[target.index()] = Some(SideMemo {
                 generation,
+                serial,
                 inputs: crate::inputs_of(layers),
             });
             Some(published)
         }
         #[cfg(not(windows))]
         {
-            let _ = (target, layers);
+            let _ = (target, layers, serial);
             None
         }
     }
 
     /// Whether the next side render of `target` would draw exactly the picture the ring already
-    /// holds (B4's preview memo). `generation` is that ring's current generation.
+    /// holds (B4's preview memo). `generation` is that ring's current generation, `serial` the
+    /// caller's chain serial.
     #[cfg(windows)]
     fn side_memo_reusable(
         &self,
         target: CanvasTarget,
         generation: u64,
+        serial: u64,
         layers: &[Layer<'_>],
     ) -> bool {
         // Only the studio preview is memoised: it is the one side-rendered target that runs every
@@ -5844,7 +6298,9 @@ impl GpuCompositor {
             // fence could not be staged and the target was disabled).
             && self.shared_last[target.index()].is_some()
             && self.side_memo[target.index()].as_ref().is_some_and(|memo| {
-                memo.generation == generation && crate::same_inputs(&memo.inputs, layers)
+                memo.generation == generation
+                    && memo.serial == serial
+                    && crate::same_inputs(&memo.inputs, layers)
             })
     }
 
@@ -5979,54 +6435,120 @@ impl GpuCompositor {
     /// quad (a side render is always a full draw), no tiles, no read-backs. Its GPU time is measured
     /// only while a stats consumer is watching (`timestamps_on`), the same rule the program pass
     /// follows: with collection off the pass records no query, resolve, copy, map or poll.
-    fn record_side(&mut self, groups: &[DrawnLayer], view: &wgpu::TextureView) {
+    ///
+    /// With `cells` non-empty the pass is the multiview sheet's instead: the target is loaded (not
+    /// cleared), and each cell is drawn inside its own scissor after its own background quad. The
+    /// cells the caller did not list keep the pixels they had, which is how a still tile costs
+    /// nothing. Its timing goes to [`Self::last_multiview_sheet_gpu_ms`], not the preview's.
+    fn record_side_cells(
+        &mut self,
+        groups: &[DrawnLayer],
+        cells: &[([u32; 4], std::ops::Range<usize>)],
+        view: &wgpu::TextureView,
+    ) {
+        let sheet = !cells.is_empty();
         let measure = self.timestamps_on();
         if measure {
-            if self.side_timing.is_none() {
-                self.side_timing = Some(SideTiming::new(&self.device, self.timestamp_period));
+            let timing = if sheet {
+                &mut self.multiview_sheet_timing
+            } else {
+                &mut self.side_timing
+            };
+            if timing.is_none() {
+                *timing = Some(SideTiming::new(&self.device, self.timestamp_period));
             }
-            if let Some(ms) = self.side_timing.as_mut().and_then(SideTiming::take_ms) {
-                self.last_side_gpu_ms = Some(ms);
+            if let Some(ms) = timing.as_mut().and_then(SideTiming::take_ms) {
+                if sheet {
+                    if let Some(s) = self.multiview_sheet.as_mut() {
+                        s.last_ms = Some(ms);
+                    }
+                } else {
+                    self.last_side_gpu_ms = Some(ms);
+                }
             }
+        }
+        if sheet && self.solid_pass.is_none() {
+            self.solid_pass = Some(SolidPass::new(&self.device));
         }
         self.pipe.compose_passes += 1;
         let mut enc = self.device.create_command_encoder(&Default::default());
         let mut drawn = 0u64;
         {
+            let timing = if sheet {
+                self.multiview_sheet_timing.as_ref()
+            } else {
+                self.side_timing.as_ref()
+            };
+            let timestamp_writes = timing.map(|t| wgpu::RenderPassTimestampWrites {
+                query_set: &t.queries,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            });
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("preview composite"),
+                label: Some(if sheet {
+                    "multiview sheet"
+                } else {
+                    "preview composite"
+                }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        // A sheet keeps the cells it was not asked to redraw.
+                        load: if sheet {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                timestamp_writes: self.side_timing.as_ref().map(|t| {
-                    wgpu::RenderPassTimestampWrites {
-                        query_set: &t.queries,
-                        beginning_of_pass_write_index: Some(0),
-                        end_of_pass_write_index: Some(1),
-                    }
-                }),
+                timestamp_writes,
                 ..Default::default()
             });
-            let mut current = usize::MAX;
-            for (i, layer) in groups.iter().enumerate() {
-                if layer.blend != current {
-                    pass.set_pipeline(&self.pipelines[layer.blend]);
-                    current = layer.blend;
+            if sheet {
+                for (rect, range) in cells {
+                    let [x, y, w, h] = *rect;
+                    pass.set_scissor_rect(x, y, w, h);
+                    // A cell is repainted from its background: the layers above it are composited
+                    // over black exactly as a full side render's clear gives them. A cell whose
+                    // layers all draw nothing becomes black rather than keeping an old picture.
+                    pass.set_pipeline(&self.solid_pass.as_ref().expect("made above").clear);
+                    pass.draw(0..4, 0..1);
+                    let mut current = usize::MAX;
+                    for i in range.clone() {
+                        let Some(layer) = groups.get(i) else { continue };
+                        if layer.blend != current {
+                            pass.set_pipeline(&self.pipelines[layer.blend]);
+                            current = layer.blend;
+                        }
+                        pass.set_bind_group(0, &layer.bind, &[(i as u64 * self.ubo_stride) as u32]);
+                        pass.draw(0..4, 0..1);
+                        drawn += 1;
+                    }
+                    // The pass ends here, so the cell's scissor need not be undone: scissor state
+                    // is per render pass and dies with it.
                 }
-                pass.set_bind_group(0, &layer.bind, &[(i as u64 * self.ubo_stride) as u32]);
-                pass.draw(0..4, 0..1);
+            } else {
+                let mut current = usize::MAX;
+                for (i, layer) in groups.iter().enumerate() {
+                    if layer.blend != current {
+                        pass.set_pipeline(&self.pipelines[layer.blend]);
+                        current = layer.blend;
+                    }
+                    pass.set_bind_group(0, &layer.bind, &[(i as u64 * self.ubo_stride) as u32]);
+                    pass.draw(0..4, 0..1);
+                }
+                drawn += groups.len() as u64;
             }
-            drawn += groups.len() as u64;
         }
-        let measured = self
-            .side_timing
-            .as_ref()
+        let timing = if sheet {
+            self.multiview_sheet_timing.as_ref()
+        } else {
+            self.side_timing.as_ref()
+        };
+        let measured = timing
             .filter(|_| measure)
             .map(|t| (&t.queries, &t.resolve, &t.read));
         if let Some((queries, resolve, read)) = measured {
@@ -6035,7 +6557,12 @@ impl GpuCompositor {
         }
         self.pipe.layer_draws += drawn;
         let _ = self.queue.submit([enc.finish()]);
-        if let Some(timing) = self.side_timing.as_mut().filter(|_| measure) {
+        let timing = if sheet {
+            self.multiview_sheet_timing.as_mut()
+        } else {
+            self.side_timing.as_mut()
+        };
+        if let Some(timing) = timing.filter(|_| measure) {
             if !timing.mapped {
                 let flag = timing.done.clone();
                 timing
@@ -11444,6 +11971,221 @@ mod shared_preview_tests {
         );
     }
 
+    /// FILTERS-AB finding 4: the memo's inputs do not key on the *file* a LUT was loaded from, so an
+    /// edit that rewrites a `.cube` in place yields an equal plan. The caller's serial is the extra
+    /// key: a new serial redraws even though every layer input compares equal, and the unchanged
+    /// serial is still free.
+    #[test]
+    fn a_new_chain_serial_recomposes_an_otherwise_identical_preview() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-preview-serial") else {
+            return;
+        };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip preview serial test: {error:#}");
+                return;
+            }
+        };
+        if compositor.shared_preview_supported().is_err() {
+            eprintln!("skip preview serial test: not Direct3D 12");
+            return;
+        }
+        compositor
+            .enable_shared_target(CanvasTarget::Preview, SharedPreviewFormat::Bgra8)
+            .expect("preview ring");
+        let frame = VideoFrame::solid(W, H, [40, 80, 120, 255]);
+        let layer = [layer_of(&frame)];
+        let first = compositor
+            .compose_side_serial(CanvasTarget::Preview, &layer, 7)
+            .expect("first publication");
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            1,
+            "the first picture of the generation is drawn"
+        );
+        // The same serial, the same layers: the memo's usual hit, and every other invalidation
+        // (frame identity, size, transform, plan, generation, publication) is still compared.
+        let again = compositor
+            .compose_side_serial(CanvasTarget::Preview, &layer, 7)
+            .expect("reused publication");
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            0,
+            "an unchanged request still costs nothing"
+        );
+        assert_eq!(again.serial, first.serial, "the same slot is handed back");
+        // A new serial: the edit redrew, even though every input is equal.
+        let edited = compositor
+            .compose_side_serial(CanvasTarget::Preview, &layer, 8)
+            .expect("publication after an accepted edit");
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            1,
+            "a new chain serial redraws a picture whose plan compares equal"
+        );
+        assert!(
+            edited.serial > first.serial,
+            "the edited picture is a new publication"
+        );
+        // Studio mode's call (serial 0) is unchanged: no serial in the picture, memoised as before.
+        let _ = compositor
+            .compose_side(CanvasTarget::Preview, &layer)
+            .expect("studio-style publication");
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            1,
+            "serial 0 is a key like any other, not a bypass of the memo"
+        );
+        let _ = compositor
+            .compose_side(CanvasTarget::Preview, &layer)
+            .expect("reused studio publication");
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            0,
+            "the studio path is memoised exactly as before"
+        );
+    }
+
+    /// FILTERS-AB gate 6: the A/B picture is the item's picture. Composing the one-item scene through
+    /// the preview target's side render is byte-identical to composing the same single layer through
+    /// the program path at the same size — both for the "after" side (the staged chain's plan) and
+    /// the "before" side (no plan at all) — and the memo's new serial does not change a pixel.
+    #[test]
+    fn the_filter_ab_side_render_is_byte_identical_to_the_same_layer_composed_normally() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-filter-ab-parity") else {
+            return;
+        };
+        let mut g = match GpuCompositor::from_device(&adapter, device, queue, W, H, false) {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip filter A/B parity test: {error:#}");
+                return;
+            }
+        };
+        if g.shared_preview_supported().is_err() {
+            eprintln!("skip filter A/B parity test: not Direct3D 12");
+            return;
+        }
+        // A picture with a range of colour and alpha, so the filter changes real pixels.
+        let mut data = vec![0u8; (W * H * 4) as usize];
+        for (i, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = ((i as u32) % W, (i as u32) / W);
+            let green = x < W / 3 && y < H / 2;
+            let (b, g, r) = if green {
+                (30, 200, 40)
+            } else {
+                (
+                    (x * 255 / W) as u8,
+                    (y * 255 / H) as u8,
+                    ((x + y) * 3 % 256) as u8,
+                )
+            };
+            px.copy_from_slice(&[b, g, r, 255 - (x * 2 % 90) as u8]);
+        }
+        let frame = VideoFrame::new(W, H, data);
+        // A real, fusing plan: two pointwise steps become one shader pass (B5), which is exactly
+        // what the program shows for the same chain.
+        let plan = [
+            crate::filters::GpuFilter::ColorCorrection {
+                gamma: 0.2,
+                contrast: 0.1,
+                brightness: 0.05,
+                saturation: 0.3,
+                hue_shift: 25.0,
+                opacity: 0.9,
+            },
+            crate::filters::GpuFilter::ChromaKey {
+                key_rgb: [0, 255, 0],
+                similarity: 400,
+                smoothness: 80,
+                spill: 100,
+            },
+        ];
+        let with_plan = || Layer {
+            frame: &frame,
+            transform: Transform::default(),
+            filters: &plan,
+        };
+        // The programme path, uncached so the filter really runs.
+        g.prefix_enabled = false;
+        g.damage_enabled = false;
+        let canvas = g.compose_into(&[with_plan()], Vec::new(), false);
+        let (w, h) = (canvas.width, canvas.height);
+        assert!(!canvas.data.is_empty(), "the programme picture came back");
+
+        // The A/B path: the same layer through the preview target's side render.
+        g.enable_shared_target(CanvasTarget::Preview, SharedPreviewFormat::Bgra8)
+            .expect("preview ring");
+        let published = g
+            .compose_side_serial(CanvasTarget::Preview, &[with_plan()], 42)
+            .expect("preview publication");
+        let (pitch, pixels) = {
+            let reader = D3d11Readback::new(
+                luid_from_i64(published.luid),
+                HANDLE(published.handle as *mut _),
+                HANDLE(published.fence_handle as *mut _),
+            )
+            .expect("open the preview ring on D3D11");
+            let (pitch, data) = reader.read(published.signal_value).expect("read the slot");
+            reader
+                .release(published.free_value)
+                .expect("signal the slot free");
+            (pitch, data)
+        };
+        let row = (w * 4) as usize;
+        for y in 0..h as usize {
+            let a = &canvas.data[y * row..(y + 1) * row];
+            let b = &pixels[y * pitch as usize..y * pitch as usize + row];
+            assert!(
+                a == b,
+                "row {y}: the preview side render differs from the same layer composed normally"
+            );
+        }
+        // The original side: the same layer with no plan is the plain canvas picture.
+        let plain = || Layer {
+            frame: &frame,
+            transform: Transform::default(),
+            filters: &[],
+        };
+        let canvas_plain = g.compose_into(&[plain()], Vec::new(), false);
+        let published_plain = g
+            .compose_side_serial(CanvasTarget::Preview, &[plain()], 43)
+            .expect("original-side publication");
+        assert_ne!(
+            published_plain.serial, published.serial,
+            "the original side is its own publication"
+        );
+        let (pitch, pixels) = {
+            let reader = D3d11Readback::new(
+                luid_from_i64(published_plain.luid),
+                HANDLE(published_plain.handle as *mut _),
+                HANDLE(published_plain.fence_handle as *mut _),
+            )
+            .expect("open the preview ring on D3D11");
+            let (pitch, data) = reader
+                .read(published_plain.signal_value)
+                .expect("read the slot");
+            reader
+                .release(published_plain.free_value)
+                .expect("signal the slot free");
+            (pitch, data)
+        };
+        for y in 0..h as usize {
+            let a = &canvas_plain.data[y * row..(y + 1) * row];
+            let b = &pixels[y * pitch as usize..y * pitch as usize + row];
+            assert!(
+                a == b,
+                "row {y}: the original side differs from the plain layer"
+            );
+        }
+        assert_ne!(
+            canvas.data, canvas_plain.data,
+            "the filtered side is actually filtered"
+        );
+    }
+
     /// B4's other half: a scene that moves composes on every tick it is asked to, exactly as before
     /// the memo (the pane's cadence must not change for live content).
     #[test]
@@ -11724,5 +12466,358 @@ mod shared_preview_tests {
         assert!(!cpu.shared_target_held(CanvasTarget::Preview));
         assert_eq!(cpu.shared_target_consumers(CanvasTarget::Preview), 0);
         assert!(cpu.shared_target(CanvasTarget::Preview).is_none());
+    }
+    // -----------------------------------------------------------------------
+    // Multiview tier (b): per-tile composes into one sheet ring, one cell each.
+    // -----------------------------------------------------------------------
+
+    /// Two cells at 64x32 on a 128x32 sheet.
+    const TILE: (u32, u32) = (64, 32);
+    const SHEET: (u32, u32) = (128, 32);
+
+    /// A tile's picture: its frame placed at `x` in the sheet (the caller adds the cell's origin),
+    /// with no scaling — the test frames are already the tile size, so the cell holds the frame.
+    fn tile_layer<'a>(frame: &'a VideoFrame, x: f32) -> Vec<Layer<'a>> {
+        vec![Layer {
+            frame,
+            transform: Transform {
+                x,
+                y: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                ..Default::default()
+            },
+            filters: &[],
+        }]
+    }
+
+    /// The sheet as the shell reads it: open the published slot on a second device and return it.
+    /// The caller frees the slot.
+    fn read_sheet(meta: &SharedPreview) -> (D3d11Readback, u32, Vec<u8>) {
+        let reader = D3d11Readback::new(
+            luid_from_i64(meta.luid),
+            HANDLE(meta.handle as *mut _),
+            HANDLE(meta.fence_handle as *mut _),
+        )
+        .expect("open the sheet ring on D3D11");
+        let (pitch, data) = reader
+            .read(meta.signal_value)
+            .expect("read the sheet slot");
+        (reader, pitch, data)
+    }
+
+    /// A still tile set costs nothing once every ring slot holds it: every cell's memo still
+    /// describes its pixels, so no pass is recorded and the previous publication is handed back
+    /// (B4's rule, applied per cell and per slot).
+    #[test]
+    fn a_still_tile_set_reuses_every_cell() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-mv-still") else {
+            return;
+        };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip still-tile test: {error:#}");
+                return;
+            }
+        };
+        if compositor.shared_preview_supported().is_err() {
+            eprintln!("skip still-tile test: not Direct3D 12");
+            return;
+        }
+        compositor
+            .enable_multiview_sheet(SHEET, SharedPreviewFormat::Bgra8, 1)
+            .expect("sheet ring");
+        let a = VideoFrame::solid(TILE.0, TILE.1, [10, 20, 30, 255]);
+        let b = VideoFrame::solid(TILE.0, TILE.1, [40, 50, 60, 255]);
+        let ta = tile_layer(&a, 0.0);
+        let tb = tile_layer(&b, 64.0);
+        let tiles = [
+            MultiviewTile {
+                index: 0,
+                cell: [0, 0, TILE.0, TILE.1],
+                serial: 0,
+                layers: &ta,
+            },
+            MultiviewTile {
+                index: 1,
+                cell: [64, 0, TILE.0, TILE.1],
+                serial: 0,
+                layers: &tb,
+            },
+        ];
+        let _ = compositor.take_pipeline_counters();
+        let mut first = compositor.compose_multiview_sheet(&tiles).expect("published");
+        assert_eq!(compositor.take_pipeline_counters().compose_passes, 1);
+        assert_eq!(compositor.multiview_sheet_drawn(), 2, "both cells were drawn");
+
+        // The ring rotates three slots, and a cell only exists in a slot it was drawn into, so the
+        // first three publishes of a new grid each draw every cell (one pass, both cells).
+        for _ in 0..2 {
+            first = compositor.compose_multiview_sheet(&tiles).expect("published");
+            assert_eq!(compositor.take_pipeline_counters().compose_passes, 1);
+            assert_eq!(compositor.multiview_sheet_drawn(), 2);
+        }
+        // Every slot now holds both cells: same layers, same serials, nothing to draw and nothing to
+        // submit — the previous publication is handed back.
+        let again = compositor.compose_multiview_sheet(&tiles).expect("published");
+        assert_eq!(compositor.take_pipeline_counters().compose_passes, 0);
+        assert_eq!(compositor.multiview_sheet_drawn(), 0);
+        assert_eq!(
+            again.serial, first.serial,
+            "the unchanged sheet hands back the slot it already published"
+        );
+
+        // The picture is the one that was composed: cell 0 is `a`, cell 1 is `b`.
+        let (reader, pitch, data) = read_sheet(&again);
+        assert_eq!(D3d11Readback::pixel(&data, pitch, 8, 8), [10, 20, 30, 255]);
+        assert_eq!(
+            D3d11Readback::pixel(&data, pitch, 72, 8),
+            [40, 50, 60, 255]
+        );
+        reader.release(again.free_value).expect("free the slot");
+    }
+
+    /// A moving tile recomposes, and only that tile: one cell's frame changed, the other cell keeps
+    /// its pixels without being redrawn (one pass, one cell drawn).
+    #[test]
+    fn a_moving_tile_recomposes_only_itself() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-mv-moving") else {
+            return;
+        };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip moving-tile test: {error:#}");
+                return;
+            }
+        };
+        if compositor.shared_preview_supported().is_err() {
+            eprintln!("skip moving-tile test: not Direct3D 12");
+            return;
+        }
+        compositor
+            .enable_multiview_sheet(SHEET, SharedPreviewFormat::Bgra8, 1)
+            .expect("sheet ring");
+        let still = VideoFrame::solid(TILE.0, TILE.1, [10, 20, 30, 255]);
+        let moving_a = VideoFrame::solid(TILE.0, TILE.1, [200, 0, 0, 255]);
+        let moving_b = VideoFrame::solid(TILE.0, TILE.1, [0, 200, 0, 255]);
+        let la = tile_layer(&still, 0.0);
+        let first = {
+            let lb = tile_layer(&moving_a, 64.0);
+            let tiles = [
+                MultiviewTile {
+                    index: 0,
+                    cell: [0, 0, TILE.0, TILE.1],
+                    serial: 0,
+                    layers: &la,
+                },
+                MultiviewTile {
+                    index: 1,
+                    cell: [64, 0, TILE.0, TILE.1],
+                    serial: 0,
+                    layers: &lb,
+                },
+            ];
+            // Warm every slot the ring rotates through (a cell exists only in the slot it was drawn
+            // into), then leave the last publish as the one the moving change follows.
+            let mut published = compositor
+                .compose_multiview_sheet(&tiles)
+                .expect("published");
+            for _ in 0..2 {
+                published = compositor
+                    .compose_multiview_sheet(&tiles)
+                    .expect("published");
+            }
+            published
+        };
+        let _ = compositor.take_pipeline_counters();
+        let second = {
+            let lb = tile_layer(&moving_b, 64.0);
+            let tiles = [
+                MultiviewTile {
+                    index: 0,
+                    cell: [0, 0, TILE.0, TILE.1],
+                    serial: 0,
+                    layers: &la,
+                },
+                MultiviewTile {
+                    index: 1,
+                    cell: [64, 0, TILE.0, TILE.1],
+                    serial: 0,
+                    layers: &lb,
+                },
+            ];
+            compositor
+                .compose_multiview_sheet(&tiles)
+                .expect("published")
+        };
+        assert_eq!(
+            compositor.take_pipeline_counters().compose_passes,
+            1,
+            "one pass for the one moving cell"
+        );
+        assert_eq!(compositor.multiview_sheet_drawn(), 1);
+        assert!(
+            second.serial > first.serial,
+            "a new picture was published"
+        );
+        let (reader, pitch, data) = read_sheet(&second);
+        assert_eq!(
+            D3d11Readback::pixel(&data, pitch, 8, 8),
+            [10, 20, 30, 255],
+            "the still cell kept its pixels"
+        );
+        assert_eq!(
+            D3d11Readback::pixel(&data, pitch, 72, 8),
+            [0, 200, 0, 255],
+            "the moving cell was redrawn"
+        );
+        reader.release(second.free_value).expect("free the slot");
+    }
+
+    /// A different source in one tile shows different pixels in that tile only: the per-cell
+    /// placement is the cell rect, not the whole sheet (a second grid implementation would smear
+    /// both pictures over both cells).
+    #[test]
+    fn different_sources_land_in_their_own_cells() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-mv-cells") else {
+            return;
+        };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip cell-placement test: {error:#}");
+                return;
+            }
+        };
+        if compositor.shared_preview_supported().is_err() {
+            eprintln!("skip cell-placement test: not Direct3D 12");
+            return;
+        }
+        compositor
+            .enable_multiview_sheet(SHEET, SharedPreviewFormat::Bgra8, 1)
+            .expect("sheet ring");
+        let red = VideoFrame::solid(TILE.0, TILE.1, [0, 0, 255, 255]);
+        let green = VideoFrame::solid(TILE.0, TILE.1, [0, 255, 0, 255]);
+        let lr = tile_layer(&red, 0.0);
+        let lg = tile_layer(&green, 64.0);
+        let tiles = [
+            MultiviewTile {
+                index: 0,
+                cell: [0, 0, TILE.0, TILE.1],
+                serial: 0,
+                layers: &lr,
+            },
+            MultiviewTile {
+                index: 1,
+                cell: [64, 0, TILE.0, TILE.1],
+                serial: 0,
+                layers: &lg,
+            },
+        ];
+        let published = compositor
+            .compose_multiview_sheet(&tiles)
+            .expect("published");
+        let (reader, pitch, data) = read_sheet(&published);
+        assert_eq!(D3d11Readback::pixel(&data, pitch, 4, 4), [0, 0, 255, 255]);
+        assert_eq!(D3d11Readback::pixel(&data, pitch, 60, 4), [0, 0, 255, 255]);
+        assert_eq!(D3d11Readback::pixel(&data, pitch, 68, 4), [0, 255, 0, 255]);
+        assert_eq!(
+            D3d11Readback::pixel(&data, pitch, 124, 4),
+            [0, 255, 0, 255]
+        );
+        reader.release(published.free_value).expect("free the slot");
+    }
+
+    /// The sheet is not a canvas target: enabling, composing and disabling it leaves the programme
+    /// target's publication, counters and ring untouched. This is the "programme path is
+    /// untouched" gate in a unit test.
+    #[test]
+    fn the_sheet_never_touches_the_program_target() {
+        let Some((adapter, device, queue)) = preview_test_device("ferrous-mv-program") else {
+            return;
+        };
+        let mut compositor = match GpuCompositor::from_device(&adapter, device, queue, W, H, false)
+        {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                eprintln!("skip program-untouched test: {error:#}");
+                return;
+            }
+        };
+        if compositor.shared_preview_supported().is_err() {
+            eprintln!("skip program-untouched test: not Direct3D 12");
+            return;
+        }
+        compositor
+            .enable_shared_target(CanvasTarget::Program, SharedPreviewFormat::Bgra8)
+            .expect("program ring");
+        let program_frame = pattern_frame(16);
+        compositor.set_shared_preview_live(true);
+        let _ = compositor.compose_into(&[layer_of(&program_frame)], Vec::new(), false);
+        compositor.set_shared_target_live(None);
+        let before = compositor
+            .shared_target(CanvasTarget::Program)
+            .expect("program publication");
+
+        compositor
+            .enable_multiview_sheet(SHEET, SharedPreviewFormat::Bgra8, 1)
+            .expect("sheet ring");
+        let tile_a = VideoFrame::solid(TILE.0, TILE.1, [7, 7, 7, 255]);
+        let tile_b = VideoFrame::solid(TILE.0, TILE.1, [9, 9, 9, 255]);
+        let la = tile_layer(&tile_a, 0.0);
+        let lb = tile_layer(&tile_b, 64.0);
+        let tiles = [
+            MultiviewTile {
+                index: 0,
+                cell: [0, 0, TILE.0, TILE.1],
+                serial: 0,
+                layers: &la,
+            },
+            MultiviewTile {
+                index: 1,
+                cell: [64, 0, TILE.0, TILE.1],
+                serial: 0,
+                layers: &lb,
+            },
+        ];
+        let _ = compositor.take_pipeline_counters();
+        compositor
+            .compose_multiview_sheet(&tiles)
+            .expect("sheet publication");
+        let after_pipe = compositor.take_pipeline_counters();
+        assert_eq!(after_pipe.compose_passes, 1, "only the sheet pass ran");
+        assert_eq!(
+            (after_pipe.readbacks, after_pipe.bgra_readbacks),
+            (0, 0),
+            "the sheet is never read back"
+        );
+        let after = compositor
+            .shared_target(CanvasTarget::Program)
+            .expect("program publication");
+        assert_eq!(after.generation, before.generation);
+        assert_eq!(
+            (after.slot, after.serial, after.signal_value),
+            (before.slot, before.serial, before.signal_value),
+            "the programme's ring was not published into"
+        );
+        assert!(
+            compositor.shared_target(CanvasTarget::Preview).is_none(),
+            "the sheet does not borrow the preview target"
+        );
+        // And tearing the sheet down leaves the programme's ring exactly as it was.
+        compositor.disable_multiview_sheet();
+        assert!(compositor.multiview_sheet().is_none());
+        assert_eq!(
+            compositor
+                .shared_target(CanvasTarget::Program)
+                .expect("program publication")
+                .generation,
+            before.generation
+        );
     }
 }

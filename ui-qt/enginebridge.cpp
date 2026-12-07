@@ -1,4 +1,6 @@
 #include "enginebridge.h"
+#include "filterpreviewitem.h"
+#include "multiviewtextureitem.h"
 #include "profilestore.h"
 
 #include <QCoreApplication>
@@ -6,14 +8,18 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
+#include <QEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QMutexLocker>
 #include <QPointer>
+#include <QQuickItem>
+#include <QQuickWindow>
 #include <QRunnable>
 #include <QSharedPointer>
 #include <QSaveFile>
@@ -21,6 +27,18 @@
 #include <QStringList>
 #include <QThreadPool>
 #include <QTime>
+#include <QWindow>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <dwmapi.h>
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <utility>
@@ -34,10 +52,46 @@ constexpr int kPollIntervalMs = 20;   // 50 Hz on the GUI thread
 constexpr int kMaxEventsPerTick = 64; // keep one timer tick bounded
 constexpr int kEventLogLimit = 100;
 
+// The occlusion evidence line is opt-in: FERROUS_OCCLUSION_LOG (or FERROUS_PERF_LOG, which is
+// already the preview-cadence evidence switch) turns it on. Never set in normal use.
+bool occlusionLogEnabled()
+{
+    static const bool enabled = qEnvironmentVariableIsSet("FERROUS_OCCLUSION_LOG")
+                                || qEnvironmentVariableIsSet("FERROUS_PERF_LOG");
+    return enabled;
+}
+
 QString native(const QString &path)
 {
     return QDir::toNativeSeparators(path);
 }
+
+// DWM's cloaked flag: set for a window DWM is not showing at all (another virtual desktop, a
+// suspended/cloaked host, one hidden through the shell's own cloaking API). It is *not* coverage by
+// another window, and the documentation calls it not-for-general-use, but it is the only cheap,
+// read-only platform answer for "DWM is hiding this window". Called on the GUI thread only, and
+// only from the exposure poll (2 Hz while an owner has asked for a ring), so the call rate is
+// bounded; the handle already exists (the window is shown) and the call is a user-mode query.
+bool dwmCloaked(QWindow *window, bool *known)
+{
+    *known = false;
+#ifdef Q_OS_WIN
+    if (window == nullptr)
+        return false;
+    const HWND hwnd = reinterpret_cast<HWND>(window->winId());
+    if (hwnd == nullptr)
+        return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) {
+        *known = true;
+        return cloaked != 0;
+    }
+#else
+    Q_UNUSED(window);
+#endif
+    return false;
+}
+
 
 // JSON string escaping for the per-session stream credentials. The key must
 // never be copied into a QString or a log line; this works on the raw UTF-8
@@ -524,6 +578,22 @@ EngineBridge::EngineBridge(QObject *parent)
             requestObsProperties(id);
     });
 
+    // Window exposure (docs/wip/perf/AUDIT-PREVIEW.md C5). Deliberately not started here: the poll
+    // exists only while an owner has asked for a ring (updateExposurePollLocked), and the event
+    // filter below handles the Qt transitions in between. 2 Hz is the bound the audit asked for;
+    // the 1 Hz evidence line is emitted from the same tick and only while a ring is requested.
+    m_exposureTimer.setInterval(500);
+    connect(&m_exposureTimer, &QTimer::timeout, this, [this] {
+        updateExposureState("poll", true);
+        if (!anyRingRequested())
+            return;
+        const qint64 now = m_appClock.isValid() ? m_appClock.elapsed() : 0;
+        if (now - m_occlusionLogMs >= 1000) {
+            m_occlusionLogMs = now;
+            logOcclusion(m_previewExposed ? "request" : "withdraw");
+        }
+    });
+
     // The shell's own store opens before the engine probe, so the first
     // settings apply already has the user's documents.
     m_profileStore = new ProfileStore(this);
@@ -570,8 +640,49 @@ void EngineBridge::noteWindowShown()
     m_windowShownClock.start();
     m_windowShown = true;
     m_windowShownAtMs = m_appClock.isValid() ? m_appClock.elapsed() : -1;
+    // The root QML window exists by the time main.cpp calls this. Adopt it as the shell's exposure
+    // source now, so the very first ring request is already gated by the right window.
+    adoptMainWindow();
     qInfo().noquote() << "[startup] window shown at" << m_windowShownAtMs
                       << "ms from app start";
+}
+
+void EngineBridge::adoptMainWindow()
+{
+    if (m_mainWindow != nullptr)
+        return;
+    // main.cpp cannot hand us the pointer (no new hook there), and this call happens immediately
+    // after the QML root loads: the focused top-level window is the main window. Fall back to the
+    // largest visible top-level QQuickWindow, which is the root in every normal launch (floating
+    // docks are smaller and are created later).
+    QWindow *candidate = QGuiApplication::focusWindow();
+    if (candidate == nullptr || qobject_cast<QQuickWindow *>(candidate) == nullptr
+        || !candidate->isVisible()) {
+        qint64 bestArea = -1;
+        for (QWindow *window : QGuiApplication::topLevelWindows()) {
+            if (window == nullptr || !window->isVisible()
+                || qobject_cast<QQuickWindow *>(window) == nullptr)
+                continue;
+            const qint64 area = qint64(window->width()) * qint64(window->height());
+            if (area > bestArea) {
+                bestArea = area;
+                candidate = window;
+            }
+        }
+    }
+    if (candidate == nullptr) {
+        qInfo().noquote() << "[occlusion] no top-level QQuickWindow at window-shown;"
+                             " exposure gating stays inactive";
+        return;
+    }
+    m_mainWindow = candidate;
+    m_mainWindowEverExposed = candidate->isExposed();
+    candidate->installEventFilter(this);
+    qInfo().noquote() << "[occlusion] main window adopted |" << candidate->title()
+                      << QStringLiteral("%1x%2").arg(candidate->width()).arg(candidate->height())
+                      << "| exposed" << (candidate->isExposed() ? 1 : 0)
+                      << "| visibility" << int(candidate->visibility());
+    updateExposureState("adopt", false);
 }
 
 void EngineBridge::noteFirstFrame(qint64 elapsedMs)
@@ -584,6 +695,178 @@ void EngineBridge::noteFirstFrame(qint64 elapsedMs)
                       << "(bridge clock:" << sinceShow << "ms)";
 }
 
+// ---- window exposure (docs/wip/perf/AUDIT-PREVIEW.md C5) --------------------------------
+
+bool EngineBridge::eventFilter(QObject *watched, QEvent *event)
+{
+    if (m_mainWindow != nullptr && watched == m_mainWindow) {
+        switch (event->type()) {
+        case QEvent::Expose:
+        case QEvent::Show:
+        case QEvent::Hide:
+        case QEvent::WindowStateChange:
+            // The Qt state is authoritative on the event path; DWM's cloaked flag has no event and
+            // is folded in by the 2 Hz poll while a ring is requested.
+            updateExposureState("event", false);
+            break;
+        default:
+            break;
+        }
+    }
+    return QObject::eventFilter(watched, event);
+}
+
+QString EngineBridge::programRingOwnerNames()
+{
+    QMutexLocker lock(&m_engineMutex);
+    QStringList names;
+    if (m_programRingOwners & (1u << unsigned(PreviewPaneRing)))
+        names << QStringLiteral("preview");
+    if (m_programRingOwners & (1u << unsigned(MultiviewRing)))
+        names << QStringLiteral("multiview");
+    if (m_programRingOwners & (1u << unsigned(ProjectorRing)))
+        names << QStringLiteral("projector");
+    return names.join(QLatin1Char(','));
+}
+
+bool EngineBridge::anyRingRequested()
+{
+    QMutexLocker lock(&m_engineMutex);
+    return m_programRingOwners != 0 || m_filterPreviewOwners != 0;
+}
+
+void EngineBridge::updateExposurePollLocked()
+{
+    // GUI thread only: every caller is a GUI-thread enable/disable path (the render-thread surface
+    // is acquire/release, which never moves an owner bit). The timer is the *only* new wakeup and
+    // it exists only while a main-window consumer has asked for a ring: a projector-only request
+    // is independent of the shell's exposure and does not need the DWM query.
+    const unsigned mainWindowOwners = (1u << unsigned(PreviewPaneRing))
+                                      | (1u << unsigned(MultiviewRing));
+    const bool any = (m_programRingOwners & mainWindowOwners) != 0
+                     || m_filterPreviewOwners != 0;
+    if (any && !m_exposureTimer.isActive()) {
+        m_exposureTimer.start();
+    } else if (!any && m_exposureTimer.isActive()) {
+        m_exposureTimer.stop();
+        m_occlusionLogMs = 0;
+    }
+}
+
+void EngineBridge::updateExposureState(const char *why, bool pollDwm)
+{
+    bool exposed = true;
+    bool cloaked = false;
+    QWindow *window = m_mainWindow.data();
+    if (window != nullptr) {
+        const bool visible = window->isVisible()
+                             && window->visibility() != QWindow::Hidden
+                             && window->visibility() != QWindow::Minimized;
+        exposed = visible && window->isExposed();
+        if (exposed) {
+            m_mainWindowEverExposed = true;
+        } else if (!m_mainWindowEverExposed) {
+            // The window was adopted (and a ring requested) before its first expose. Withdrawing on
+            // "not exposed yet" would stop the preview at every launch until the first paint, so
+            // the pre-expose state is treated as visible; after the first real expose the platform
+            // state is followed.
+            exposed = true;
+        }
+        if (!visible) {
+            cloaked = false;
+        } else if (!pollDwm) {
+            // A Qt expose is the platform saying the window is drawable now. DWM is only queried on
+            // the poll: a cloaked window can stop being exposed without a Qt event, which is
+            // exactly what the 2 Hz query is for.
+            cloaked = false;
+        } else {
+            bool known = false;
+            const bool nowCloaked = dwmCloaked(window, &known);
+            cloaked = known ? nowCloaked : m_previewCloaked;
+        }
+    }
+
+    const bool next = exposed && !cloaked;
+    if (next == m_previewExposed && cloaked == m_previewCloaked)
+        return;
+    const bool wasExposed = m_previewExposed;
+    m_previewExposed = next;
+    m_previewCloaked = cloaked;
+    if (wasExposed == next)
+        return;
+
+    if (!next) {
+        // The A/B target's owner bit is ours, so move it here. The program-ring owners move in
+        // their own files on the signal below; log before the emit so the line names the owners
+        // that are being withdrawn.
+        withdrawFilterPreviewForOcclusion();
+        if (anyRingRequested())
+            logOcclusion("withdraw");
+        emit previewExposureChanged(false);
+    } else {
+        restoreFilterPreviewForExposure();
+        // Direct connections: the pane and the grid re-request synchronously in their slots (the
+        // same call they make when the dock is shown), so the line after the emit names the rings
+        // that came back.
+        emit previewExposureChanged(true);
+        if (anyRingRequested())
+            logOcclusion("request");
+    }
+
+    if (occlusionLogEnabled()) {
+        qInfo().noquote() << "[occlusion] window" << (next ? "exposed" : "not exposed")
+                          << "(" << why << ")"
+                          << "| visibility" << (window ? int(window->visibility()) : -1)
+                          << "| cloaked" << (cloaked ? 1 : 0);
+    }
+}
+
+void EngineBridge::logOcclusion(const char *action)
+{
+    if (!occlusionLogEnabled())
+        return;
+    QString rings = programRingOwnerNames();
+    if (rings.isEmpty())
+        rings = QStringLiteral("none");
+    bool filterOn = false;
+    bool ringOn = false;
+    {
+        QMutexLocker lock(&m_engineMutex);
+        filterOn = m_filterPreviewOwners != 0;
+        ringOn = m_programRingShape.valid;
+    }
+    qInfo().noquote() << QStringLiteral("[occlusion] exposed=%1 cloaked=%2 rings=%3 filter=%4 "
+                                        "ring=%5 action=%6")
+                             .arg(m_previewExposed ? 1 : 0)
+                             .arg(m_previewCloaked ? 1 : 0)
+                             .arg(rings)
+                             .arg(filterOn ? QStringLiteral("on") : QStringLiteral("off"))
+                             .arg(ringOn ? QStringLiteral("on") : QStringLiteral("off"))
+                             .arg(QString::fromLatin1(action));
+}
+
+QString EngineBridge::occlusionReport()
+{
+    const QString rings = programRingOwnerNames();
+    bool filterOn = false;
+    bool ringOn = false;
+    {
+        QMutexLocker lock(&m_engineMutex);
+        filterOn = m_filterPreviewOwners != 0;
+        ringOn = m_programRingShape.valid;
+    }
+    return QStringLiteral("exposed=%1 cloaked=%2 window=%3 visibility=%4 rings=%5 filter=%6 "
+                          "ring=%7 poll_ms=500")
+        .arg(m_previewExposed ? 1 : 0)
+        .arg(m_previewCloaked ? 1 : 0)
+        .arg(m_mainWindow != nullptr ? m_mainWindow->title() : QStringLiteral("<none>"))
+        .arg(m_mainWindow != nullptr ? int(m_mainWindow->visibility()) : -1)
+        .arg(rings.isEmpty() ? QStringLiteral("none") : rings)
+        .arg(filterOn ? QStringLiteral("on") : QStringLiteral("off"))
+        .arg(ringOn ? QStringLiteral("on") : QStringLiteral("off"));
+}
+
+
 void EngineBridge::reset()
 {
     m_statsTimer.stop();
@@ -594,6 +877,8 @@ void EngineBridge::reset()
     m_collectionRefreshTimer.stop();
     m_mutationTimer.stop();
     m_obsWriteRefreshTimer.stop();
+    m_exposureTimer.stop();
+    m_occlusionLogMs = 0;
 
     if (m_engine != nullptr) {
         // Detach the handle under the mutex first, then join OUTSIDE it. Holding m_engineMutex
@@ -610,7 +895,13 @@ void EngineBridge::reset()
             // A new handle starts with no ring. The consumers re-request on the epoch change; a
             // stale owner bit here would tell them the ring was already on.
             m_programRingOwners = 0;
+            for (unsigned index = 0; index < kProgramRingOwnerCount; ++index)
+                m_programRingAsks[index] = 0;
             m_programRingLoggedConsumers = 0;
+            // The A/B pane's owner bit is per handle too: a new engine has no preview ring, and a
+            // stale bit would tell the pane the target was already on.
+            m_filterPreviewOwners = 0;
+            m_filterPreviewOccluded = false;
         }
         if (engineHandle != nullptr && m_destroy != nullptr) {
             QElapsedTimer joinClock;
@@ -5167,7 +5458,16 @@ quint32 EngineBridge::ringConsumersFor(ProgramRingOwner owner, quint32 asked)
     // lives in EnginePreviewSource, which has no lease of its own to count, while the pane holds a
     // painting lease and a prefetched one at the same time (textureitem.cpp
     // `acquireEngineFrame`).
-    const quint32 floor = owner == PreviewPaneRing ? kPreviewPaneConsumers : 1u;
+    //
+    // The multiview grid is the opposite case and must not inherit that floor: the whole dock
+    // draws one texture with N quads from ONE lease taken in the scene-graph sync and closed by
+    // that frame's afterFrameEnd, so its requirement is exactly one. (A second floor here would
+    // take a fence a projector needs and change nothing about the grid.)
+    quint32 floor = 1u;
+    if (owner == PreviewPaneRing)
+        floor = kPreviewPaneConsumers;
+    else if (owner == MultiviewRing)
+        floor = kMultiviewConsumers;
     return std::clamp(std::max(asked, floor), quint32(1), kMaxConsumers);
 }
 
@@ -5180,15 +5480,36 @@ int EngineBridge::previewSharedEnableFor(ProgramRingOwner owner, quint32 width, 
     // that owner), so this one joins rather than re-enabling and publishing a new generation.
     const bool others = (m_programRingOwners & ~bit) != 0;
     m_programRingOwners |= bit;
-    const quint32 wanted = ringConsumersFor(owner, consumers);
+    const quint32 ask = ringConsumersFor(owner, consumers);
+    m_programRingAsks[unsigned(owner)] = ask;
+    // The fence count is a property of the ring, and each owner's ask is only *its own* peak lease
+    // count. With a third owner (the multiview grid) the old max(ask) rule can no longer express
+    // the ring's requirement: the pane asks 2 and the grid asks 1, and a two-fence generation
+    // answers the third acquire FERROUS_E_AGAIN for as long as both draw. The ring is therefore
+    // sized to the *sum* of what the owners currently on it need, and never below what the live
+    // generation already serves (an owner that left does not shrink it under the ones that stay:
+    // reshaping on every close would rebuild the generation for those windows). Sum + floor is
+    // idempotent - reopening the grid asks for the same three fences, it does not ratchet up -
+    // and nothing here can ever shrink the count, so a join cannot revoke another owner's fence.
+    quint32 wanted = 0;
+    for (unsigned index = 0; index < kProgramRingOwnerCount; ++index) {
+        if (m_programRingOwners & (1u << index))
+            wanted += m_programRingAsks[index];
+    }
+    wanted = std::max(ask, wanted);
+    if (m_programRingShape.valid)
+        wanted = std::max(wanted, m_programRingShape.consumers);
+    wanted = std::clamp(wanted, quint32(1), kMaxConsumers);
     if (others) {
         // Join when the live generation already serves enough leases and the shape matches. A
         // larger consumer count is the one join that has to reshape: the engine rebuilds the
         // generation, and every holder re-opens it by id.
         const ProgramRingShape &shape = m_programRingShape;
         if (shape.valid && shape.width == width && shape.height == height
-            && shape.format == format && shape.consumers >= wanted)
+            && shape.format == format && shape.consumers >= wanted) {
+            updateExposurePollLocked();
             return FERROUS_OK;
+        }
     }
     // Idempotent when the shape is unchanged: the engine compares the config and returns without
     // touching the generation (ferrous-engine `set_shared_target`), so the retry path is free.
@@ -5197,6 +5518,7 @@ int EngineBridge::previewSharedEnableFor(ProgramRingOwner owner, quint32 width, 
         // A definitive refusal must not leave this owner looking satisfied to the next one.
         m_programRingOwners &= ~bit;
     }
+    updateExposurePollLocked();
     return code;
 }
 
@@ -5204,9 +5526,14 @@ int EngineBridge::previewSharedDisableFor(ProgramRingOwner owner)
 {
     QMutexLocker lock(&m_engineMutex);
     m_programRingOwners &= ~(1u << unsigned(owner));
-    if (m_programRingOwners != 0)
-        return FERROUS_OK; // another shell consumer still draws this ring
+    m_programRingAsks[unsigned(owner)] = 0;
+    if (m_programRingOwners != 0) {
+        // Another shell consumer still draws this ring.
+        updateExposurePollLocked();
+        return FERROUS_OK;
+    }
     m_programRingShape = ProgramRingShape{};
+    updateExposurePollLocked();
     if (m_engine == nullptr || m_previewDisable == nullptr)
         return FERROUS_E_UNSUPPORTED;
     return m_previewDisable(m_engine);
@@ -5217,15 +5544,36 @@ int EngineBridge::previewSharedReRequestFor(ProgramRingOwner owner, quint32 widt
 {
     QMutexLocker lock(&m_engineMutex);
     m_programRingOwners |= 1u << unsigned(owner);
-    if (m_engine == nullptr || m_previewDisable == nullptr)
+    if (m_engine == nullptr || m_previewDisable == nullptr) {
+        updateExposurePollLocked();
         return FERROUS_E_UNSUPPORTED;
+    }
+    // A recovery rebuilds the generation for every owner, so it must not shrink the fence set
+    // under the ones that are still drawing: the multiview grid holds its own lease beside the
+    // pane's two, and the pane's 4 s stall recovery asks for its own two - reshaping a three-fence
+    // ring down to two would leave the grid's next acquire FERROUS_E_AGAIN on every frame. The
+    // ask is the owner's own requirement, the shape is the sum of the owners on the ring, floored
+    // at what the live generation already serves.
+    const quint32 ask = ringConsumersFor(owner, consumers);
+    m_programRingAsks[unsigned(owner)] = ask;
+    quint32 wanted = 0;
+    for (unsigned index = 0; index < kProgramRingOwnerCount; ++index) {
+        if (m_programRingOwners & (1u << index))
+            wanted += m_programRingAsks[index];
+    }
+    wanted = std::max(ask, wanted);
+    if (m_programRingShape.valid)
+        wanted = std::max(wanted, m_programRingShape.consumers);
+    wanted = std::clamp(wanted, quint32(1), kMaxConsumers);
     // A generation a consumer still holds lives until it releases; the render thread builds the
     // next one on its next frame, and every window re-opens it by generation.
     const qint32 disabled = m_previewDisable(m_engine);
     if (disabled != FERROUS_OK && disabled != FERROUS_E_NOT_RUNNING)
         qInfo().noquote() << "[engine-preview] re-request: disable ->"
                           << codeName(disabled);
-    return enableProgramRingLocked(width, height, format, ringConsumersFor(owner, consumers));
+    const int code = enableProgramRingLocked(width, height, format, wanted);
+    updateExposurePollLocked();
+    return code;
 }
 
 bool EngineBridge::programRingWanted()
@@ -5241,6 +5589,175 @@ int EngineBridge::programRingOwnerCount()
     for (unsigned bits = m_programRingOwners; bits != 0; bits &= bits - 1u)
         ++count;
     return count;
+}
+
+// ---- Multiview grid ownership (T0, docs/wip/perf/MULTIVIEW-DESIGN.md §4.1) -------------------
+
+int EngineBridge::previewSharedEnableMultiview()
+{
+    // The generic join above is the whole implementation: the MultiviewRing bit, its one-lease
+    // requirement (ringConsumersFor), and the "a join adds, never lowers" arithmetic. The shape is
+    // requested at 0x0 (the compositor's canvas, as the projector does) and BGRA8, because that is
+    // the target the program is already publishing.
+    return previewSharedEnableFor(MultiviewRing, 0, 0, FERROUS_PREVIEW_FORMAT_BGRA8,
+                                  kMultiviewConsumers);
+}
+
+int EngineBridge::previewSharedDisableMultiview()
+{
+    // Withdraws only this owner's interest. If the Preview dock or a projector still wants the
+    // ring, the engine keeps publishing and nothing about their picture changes.
+    return previewSharedDisableFor(MultiviewRing);
+}
+
+QObject *EngineBridge::createMultiviewGridItem(QObject *parent)
+{
+    auto *host = qobject_cast<QQuickItem *>(parent);
+    if (host == nullptr)
+        return nullptr;
+    auto *item = new MultiviewTextureItem(this, host);
+    // The dock's canvas is the grid's whole surface: the item tracks it instead of QML binding
+    // anchors onto an object the QML engine did not instantiate.
+    item->setSize(host->size());
+    QObject::connect(host, &QQuickItem::widthChanged, item,
+                     [item, host] { item->setWidth(host->width()); });
+    QObject::connect(host, &QQuickItem::heightChanged, item,
+                     [item, host] { item->setHeight(host->height()); });
+    // Above the tile cards, below the QML overlays (borders, labels, badges, safe guides), which
+    // the panel keeps in its own delegates.
+    item->setZ(1.0);
+    item->setAcceptedMouseButtons(Qt::NoButton);
+    return item;
+}
+
+// ---- Filters A/B preview target ownership (FILTERS-AB §5 step 6) ------------------------------
+
+int EngineBridge::enableFilterPreviewTargetLocked()
+{
+    if (m_engine == nullptr || m_previewEnableTarget == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    // 0x0 are hints: the ring is allocated at the compositor canvas size of the target's renderer
+    // (the program canvas) and the real size comes back from acquire. BGRA8 is what the A/B
+    // composer publishes (it is the program compositor's side render).
+    FerrousSharedPreviewConfig config{};
+    config.struct_size = sizeof(FerrousSharedPreviewConfig);
+    config.width = 0;
+    config.height = 0;
+    config.format = FERROUS_PREVIEW_FORMAT_BGRA8;
+    // FILTERS-AB §5 step 6: the comparison publishes at the pane's 30 fps, not the program rate.
+    // FERROUS_FILTER_PREVIEW_RING_FPS is the measurement lever, read the same way the other ring
+    // rates are.
+    static const quint32 ringFps = [] {
+        bool ok = false;
+        const uint parsed = qEnvironmentVariableIntValue("FERROUS_FILTER_PREVIEW_RING_FPS", &ok);
+        return (ok && parsed > 0 && parsed <= 240) ? quint32(parsed) : quint32(30);
+    }();
+    config.max_fps = ringFps;
+    // One fence: the A/B item takes its lease inside the sync and closes it in that frame's
+    // afterFrameEnd, so no second lease can be open beside it (EngineBridge::kFilterPreviewConsumers).
+    config.consumers = std::clamp(kFilterPreviewConsumers, quint32(1), kMaxConsumers);
+    const QByteArray name = QStringLiteral("preview").toUtf8();
+    return m_previewEnableTarget(m_engine, name.constData(), &config);
+}
+
+int EngineBridge::disableFilterPreviewTargetLocked()
+{
+    if (m_engine == nullptr || m_previewDisableTarget == nullptr)
+        return FERROUS_E_UNSUPPORTED;
+    const QByteArray name = QStringLiteral("preview").toUtf8();
+    return m_previewDisableTarget(m_engine, name.constData());
+}
+
+int EngineBridge::previewSharedEnableFilterPreview()
+{
+    QMutexLocker lock(&m_engineMutex);
+    m_filterPreviewOwners |= 1u << unsigned(FilterAbPane);
+    // The owner bit is the request; while the shell's window cannot show the picture the request is
+    // recorded but the engine target stays off (the exposure transition re-enables it). Returning
+    // OK keeps the item from retrying the enable every tick.
+    if (!m_previewExposed) {
+        m_filterPreviewOccluded = true;
+        updateExposurePollLocked();
+        return FERROUS_OK;
+    }
+    m_filterPreviewOccluded = false;
+    const qint32 code = enableFilterPreviewTargetLocked();
+    if (code == FERROUS_E_UNSUPPORTED || code == FERROUS_E_INVALID || code == FERROUS_E_NOT_RUNNING)
+        m_filterPreviewOwners &= ~(1u << unsigned(FilterAbPane));
+    updateExposurePollLocked();
+    return code;
+}
+
+int EngineBridge::previewSharedDisableFilterPreview()
+{
+    QMutexLocker lock(&m_engineMutex);
+    m_filterPreviewOwners &= ~(1u << unsigned(FilterAbPane));
+    // Studio mode's Preview dock is the target's other shell owner and keeps its own bookkeeping;
+    // when it still wants the ring it re-enables it from its own tick. Disabling here when this
+    // registry is empty is what makes "close the pane, free the ring" true for the common case.
+    if (m_filterPreviewOwners != 0) {
+        updateExposurePollLocked();
+        return FERROUS_OK;
+    }
+    m_filterPreviewOccluded = false;
+    const qint32 code = disableFilterPreviewTargetLocked();
+    updateExposurePollLocked();
+    return code;
+}
+
+void EngineBridge::withdrawFilterPreviewForOcclusion()
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (m_filterPreviewOwners == 0 || m_filterPreviewOccluded)
+        return;
+    // The owner bit stays: the A/B pane still wants the comparison, it just cannot be shown. On the
+    // transition the same shape is re-enabled, so the item's own state and cadence are untouched.
+    m_filterPreviewOccluded = true;
+    const qint32 code = disableFilterPreviewTargetLocked();
+    if (code != FERROUS_OK && code != FERROUS_E_NOT_RUNNING)
+        qInfo().noquote() << "[occlusion] filter preview withdraw ->" << codeName(code);
+}
+
+void EngineBridge::restoreFilterPreviewForExposure()
+{
+    QMutexLocker lock(&m_engineMutex);
+    if (!m_filterPreviewOccluded)
+        return;
+    m_filterPreviewOccluded = false;
+    if (m_filterPreviewOwners == 0)
+        return;
+    const qint32 code = enableFilterPreviewTargetLocked();
+    if (code != FERROUS_OK && code != FERROUS_E_AGAIN && code != FERROUS_E_BUSY)
+        qInfo().noquote() << "[occlusion] filter preview re-request ->" << codeName(code);
+}
+
+
+int EngineBridge::filterPreviewRingOwnerCount()
+{
+    QMutexLocker lock(&m_engineMutex);
+    int count = 0;
+    for (unsigned bits = m_filterPreviewOwners; bits != 0; bits &= bits - 1u)
+        ++count;
+    return count;
+}
+
+QObject *EngineBridge::createFilterPreviewItem(QObject *parent)
+{
+    auto *host = qobject_cast<QQuickItem *>(parent);
+    if (host == nullptr)
+        return nullptr;
+    auto *item = new FilterPreviewItem(this, host);
+    // The A/B frame is the picture's whole surface: the item tracks it instead of QML binding
+    // anchors onto an object the QML engine did not instantiate (the multiview grid's rule).
+    item->setSize(host->size());
+    QObject::connect(host, &QQuickItem::widthChanged, item,
+                     [item, host] { item->setWidth(host->width()); });
+    QObject::connect(host, &QQuickItem::heightChanged, item,
+                     [item, host] { item->setHeight(host->height()); });
+    // Behind the frame's caption and status line, which the panel keeps in QML above it.
+    item->setZ(-1.0);
+    item->setAcceptedMouseButtons(Qt::NoButton);
+    return item;
 }
 
 int EngineBridge::previewSetConfig(bool main, bool vertical, quint32 widthPx,

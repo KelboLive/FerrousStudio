@@ -548,6 +548,386 @@ prove (`crates/ferrous-multiview-ffi/src/tests.rs`).
 | Tier-(a) engine measurement without engine changes | done (example) | `crates/ferrous-engine/examples/multiview_tile_bench.rs` |
 | Tier-(a) engine pass (append-only, opt-in) | **not written** — §5.5, needs a compiling lane | — |
 | QML live tiles (tier (a) or T0) | **blocked** on the bridge surface §5.1 | `ui-qt/multiviewbridge.*` (not this lane) |
-| Tier (b) | design only (transform + scissor path) | §4.3, `DESIGN-PROJECTOR.md` §4.2 |
+| Tier (b) | **implemented + measured** (engine, render crate, Qt item with T0 fallback) | §10 (`render_bench multiview`) |
 | Tier (c) | design only (scene-target ring set) | §4.4, `DESIGN-PROJECTOR.md` §5 |
-| Measured before/after table | **owed** — §5.3 commands | — |
+| Measured before/after table | **tier (b) row measured** — §10.4; the grid/QML cadence rows are owed | §10.4, §10.7 |
+
+---
+
+## 9. T0 status (2026-12-07, `ui/modern-shell`)
+
+This section supersedes the "QML live tiles" row of §8 and the "blocked on the bridge surface"
+sentence of §4.1/§5.1. T0 is implemented; it is not built or measured yet (the lane that wrote it
+holds no build). Nothing in `crates/` changed.
+
+### 9.1 What shipped
+
+| File | Change |
+|---|---|
+| `ui-qt/enginebridge.h/.cpp` | `ProgramRingOwner::MultiviewRing = 2`, `kMultiviewConsumers = 1`, `previewSharedEnableMultiview()` / `previewSharedDisableMultiview()`, the consumer arithmetic in §9.2, and `createMultiviewGridItem()` (the one-dock factory, §9.4). |
+| `ui-qt/multiviewtextureitem.h/.cpp` (new) | the grid item: one program-ring lease, N quads, a `PreviewLease` gate + watchdog, release-before-abandon. |
+| `ui-qt/textureitem.h/.cpp` | one additive export: `signalPreviewFenceFree()` over the existing `PreviewFenceSignaller`. No change to `TextureItem`/`TextureNode` behaviour. |
+| `ui-qt/MultiviewPanel.qml` | the canvas is three layers (tile cards → live grid → overlays), the chip reports the item's own state, the schematic stays the fallback. |
+| `ui-qt/CMakeLists.txt` | the two new sources in the QML module's `SOURCES`. No `QML_ELEMENT`. |
+
+### 9.2 The owner-bit arithmetic (the part §4.1 under-specified)
+
+The design said "a multiview consumer is a third owner with one painting lease" and left the count
+as "the cap becomes the design constraint". That is not sufficient: the pre-existing rule was
+`consumers = max(own ask)`, and a **maximum cannot serve three owners**. With the Preview dock open
+the ring serves two fences; the grid holds a third lease at the same time, and
+`acquire_shared_target` answers `FERROUS_E_AGAIN` to whichever acquire lands third — for ever, not
+once. Two more holes sat beside it: the pane's 4 s stall recovery (`previewSharedReRequestFor`)
+re-asked for its own two and would reshape a three-fence generation back down to two under the
+grid's lease; and a projector's own ask (`desiredConsumers()`) counts "any second owner" as the
+Preview pane, so it over-asks now that a third owner exists.
+
+What `previewSharedEnableFor` does now (`ui-qt/enginebridge.cpp`):
+
+- `ringConsumersFor(owner, asked)` keeps the pane's floor at 2 and gives the grid exactly 1
+  (`kMultiviewConsumers`). The grid must not inherit the pane's floor: its lease is taken in the
+  scene-graph sync and closed by that same frame's `afterFrameEnd`, so a second lease is never
+  open beside it.
+- Every owner's ask is recorded (`m_programRingAsks`), and the generation is sized to the **sum of
+  the asks of the owners on the ring**, never below what the live generation already serves
+  (an owner that withdraws does not shrink it under the ones that stay: a reshape on every close
+  would rebuild the generation for those windows). The sum is idempotent — reopening the grid asks
+  for the same three fences and does not ratchet up — and nothing in the enable path can shrink the
+  count, so a join can never revoke another owner's fence.
+- `previewSharedReRequestFor` applies the same sum + floor, so a recovery can never lower it
+  either (the pane's 4 s stall recovery no longer reshapes a three-fence ring down to two under
+  the grid's lease).
+- Withdrawing an owner clears its ask and its bit; only withdrawing the last owner disables the
+  ring and forgets the shape.
+
+The sequences this produces (fences per generation, `kMaxConsumers = 4`):
+
+| Step | Fences |
+|---|---|
+| Preview pane first (`ask 2`) | 2 |
+| Grid joins (`+1`) | 3 |
+| Grid alone (nothing else ever joined) | 1 |
+| Grid first, then pane joins (`+2`) | 3 |
+| Grid first, then one projector (`ask 1 + pane-floor 2`) | 4 |
+| Pane + grid + 2 projectors | 4 (5 concurrent leases: E_AGAIN, §4.1's cap) |
+
+A grid-only ring is three slots × one fence — the 23.7 MB of BGRA8 at 1080p is the ring the
+compositor must publish anyway, and a configured consumer that never leases costs the producer
+nothing (`SharedSlot::holds`).
+
+**First-owner caveat (the §4.1 falsifier already named it).** A ring request sets
+`any_shared_wanted ⇒ force_base`. If the Multiview dock is the *only* owner, opening it starts the
+program ring where nothing else did, and the counters move by exactly what a Preview pane opening
+moves — not by anything the grid draws. The "identical counters" gate below is therefore measured
+with the program ring already owned (Preview dock open, or one program projector), which is the
+state T0 is meant to be free in. A closed Preview dock + open Multiview dock is its own row and
+must match the Preview pane's first-owner row.
+
+### 9.3 The item's lease/watchdog design
+
+One protocol, no second one: the projectors' per-frame sequence plus the pane's C1/C2 release
+discipline.
+
+1. **Acquire** in `MultiviewTextureItem::updatePaintNode` (the sync), rate-gated to
+   `previewRingGapMs(previewRingCadenceFps(measured, programRingFps()))` so a present caused by
+   another dock's animation cannot take a lease the ring has not published for. One lease at a
+   time (`node->leaseHeld()` is the guard, never a second acquire).
+2. **Wait** on the consumer's fence with `ID3D11DeviceContext4::Wait(signal_value)` in
+   `beforeRendering` (render thread, before Qt records the draws). No keyed mutex anywhere on this
+   path, so `AcquireSync` cannot time out here by construction.
+3. **Signal + release** from `afterFrameEnd`, after the frame that sampled the texture was
+   submitted (`free_value = signal_value + 1`). The lease never spans a frame boundary.
+4. **Gate + watchdog** (the C1/C2 lessons): `beginFrame` writes the lease into the item's
+   `PreviewLease` (token, generation, fence handle, free value, consumer, adapter LUID,
+   `fromAfterFrameEnd = false`). The 16 ms tick claims a lease older than
+   `kLeaseSignalDeadlineMs` (2 s) through `claimPreviewLease`, signals the slot free through
+   `signalPreviewFenceFree` (the spent signaller now exported from `textureitem.cpp`), then releases
+   with `previewSharedReleaseBounded(gen, 0)`, retrying on `FERROUS_E_BUSY`. `fromAfterFrameEnd` is
+   false because this lease is sampled by the frame *being* synced, so the pane's paint-count proof
+   does not apply; only "no present at all" is actionable, exactly as `TextureItem::onTick` reasons.
+5. **Release before abandon**: closing the lease happens before the wrapper is dropped — a window
+   change (KDDW float) in `updatePaintNode`, `~MultiviewTextureNode`, and `releaseResources()`.
+6. **Failure paths after an acquire** (bad handles, import failure) call `abandonLease`, which
+   opens the fence and signals `free_value` before releasing; a LUID mismatch stops acquiring (a
+   lease this device cannot sign free is a permanent producer wait) and the schematic stays.
+7. **Gating**: active only while there are tiles, the item is effectively visible (closed dock /
+   non-current tab / collapsed parent), the window is visible and not minimised or hidden, and the
+   engine is `ready`. Withdraw disables the owner bit, cancels the shared preview frame driver and
+   logs one `dock closed` line; the tick then stops unless a lease or a deferred release is still
+   outstanding. Nothing runs while the dock is closed: no 16 ms timer, no 1 Hz line, no FFI call.
+
+### 9.4 The QML drawing shape
+
+`MultiviewPanel.qml` stacks three layers inside `previewCanvas`:
+
+| z | Layer |
+|---|---|
+| 0 | tile cards (the `shade` fill; the letterbox bars in `contain`) and the schematic picture (`dest_rect` wash + scene/fit text, hidden while `hasFrame`) |
+| 1 | the live grid: one C++ item, one ring texture, one `QSGSimpleTextureNode` child per tile |
+| 2 | overlays: tile border, safe guide, label box, PGM/MUTED badges, index |
+
+"A single node with a per-tile scissor/uv update is preferred" does not survive contact with Qt:
+`QSGSimpleTextureNode` carries exactly one rect + one normalized source rect per node, and the
+geometry's `dest_rect` is *already* the rect clipped to the tile (`cover`) with a matching `uv`
+(`geometry.rs: cover()` intersects with the tile), so no scissor is needed at all. N children share
+one `QSGTexture` (one `OpenSharedResource1`, one `OpenSharedFence`, one import per generation/slot/
+consumer) and one material state, which the batch renderer merges; a hand-rolled 6N-vertex
+`QSGGeometry` node would have needed its own material path for no measurable gain. The item scales
+`dest_rect` by `item width / sheet width` so a resize between the layout and the bridge's geometry
+recompute is a one-frame scale, not a misplaced grid.
+
+The panel feeds the item `multiviewBridge.tiles` and the canvas size. Those rows are
+`ferrous_multiview_geometry_json` flattened; their `destX/destY/destWidth/destHeight` + `u0..v1`
+are exactly the `dest_rect`/`uv` of `ferrous_multiview_sheet_json` for the same config and sheet
+(`sheet.rs` re-projects the geometry and its tests pin the equality). One placement source; no
+second grid. The sheet document's own tile-picture size and cost block are not needed by T0, which
+samples the canvas, not a tile picture.
+
+Honesty: T0 shows the **programme** in every tile (§0). The header chip says `live program ring`
+(or the item's own state text: `waiting for the program ring`, `adapter mismatch`, `device error`,
+`program ring unavailable (…)`, `dock hidden`) rather than implying per-scene pictures, and the
+per-tile scene names remain the configured labels the geometry carries.
+
+### 9.5 Gates (to be run by the lane that holds the build)
+
+Reference machine, dock open on a **moving** scene, same session, `FERROUS_PERF_LOG=1`,
+`QT_ASSUME_STDERR_HAS_CONSOLE=1`.
+
+| Gate | Command | Pass |
+|---|---|---|
+| Engine counters identical, closed vs open (ring already owned: Preview dock open or one program projector) | `pwsh -File tools/pipeline-budget.ps1`; `cargo run --release -p ferrous-engine --example render_bench -- 10 gpu light`; `... 10 gpu studio` | every row unchanged: `work mean` within run noise, `compose GPU` ≤ +0.005 ms, `compose passes/frame` **+0.0**, `readbacks/frame` +0, `canvas copies` +0 |
+| Compositor fps follows the ring | `ui-qt\build\ferrous_qt.exe --bench --show-panel multiview`, grep `[qml] compositor fps`, `[multiview] cadence`, `[engine-preview] program ring` | paints ≤ ~1.15 × the ring's publish rate (`GPU-BUDGET.md` §5), `ring frames` in the cadence line advancing every second |
+| Closed means closed | `--bench --hide-panel multiview` (and the default closed layout) | one `[multiview] cadence … dock closed … ring off` line at the transition, then **no** further `[multiview]` lines; the process is idle at 0 % of the previous presents; `nvidia-smi` delta 0 |
+| No keyed-mutex / fence stall in a 2-minute open run | same `--bench --show-panel multiview` run, 120 s | no `[texture] consumer AcquireSync` line (the engine path has no keyed mutex), no `[multiview] lease held for … no present`, no `preview ring not advancing` |
+| Grid is the ring's first owner (own row) | Preview dock closed, `--show-panel multiview` vs both closed | the delta equals the Preview pane's first-owner delta (the ring publish, not the grid's draws): `compose passes/frame` `1 + fps_ring/loop_fps` at most, `readbacks/frame` +0 |
+| GPU busy delta | `pwsh -File tools/gpu-probe.ps1 -Launch` (open / closed) or `nvidia-smi --query-gpu=utilization.gpu --format=csv -l 1` for 60 s each | 3D delta inside the ±2 pp counter noise; no extra VRAM beyond the ring that already existed (T0 allocates nothing) |
+
+Any *closed*-state row that moves fails the gate (§5.3's stop condition).
+
+### 9.6 Where this design was wrong, or is still open
+
+1. **The consumer rule (§4.1).** `max(ask)` cannot express three owners; §9.2 replaces it with
+   "add on join, never lower". The design's "the cap becomes the design constraint" was the symptom,
+   not the fix.
+2. **The bridge surface (§5.1)** is `EngineBridge`, not `multiviewbridge.*`: the panel already holds
+   `engineBridge`, and `multiviewbridge.*` is another lane's file. The factory
+   (`createMultiviewGridItem`) is a deliberate addition outside the three owner-bit items — QML
+   cannot instantiate a `QQuickItem` that has no module registration, and registering a type for one
+   dock was the alternative the design itself rejected.
+3. **`ferrous_multiview_sheet_json` is not reachable from QML** without touching
+   `multiviewbridge.*`, so the panel hands the item the geometry rows (§9.4). When that bridge is
+   opened, `sheet_json`'s `tiles[]` can replace them verbatim (same numbers).
+4. **`ProjectorOutputController::desiredConsumers()`** reads "more than one owner" as "the Preview
+   dock is drawing", so with the grid open beside a projector and the pane closed it asks for two
+   fences nobody leases. Harmless (unleased consumers cost nothing) but wrong: the owner set now
+   needs per-owner requirements rather than a count. `projectorwindow.cpp` is outside this lane.
+5. **"Idle when covered" (§6 item 2)** is not implementable from the shell: Qt does not tell a window
+   it is occluded, so a covered-but-not-minimised dock keeps drawing. Closed, non-current tab,
+   minimised and hidden are all withdrawn; covered is not, and T0 does not claim it.
+6. **`--verify` screenshots change**: the multiview cases now show the program picture in the tiles
+   when a ring is being published. The harness's multiview assertions are structural (geometry
+   report, control audit, config round-trip) and do not read pixels, but the captured PNGs of cases
+   88/89/90 will differ from the 1.1.6 set.
+
+---
+
+## 10. Tier (b) status (2026-12-07, `ui/modern-shell`)
+
+Tier (b) is implemented in the engine and the render crate, wired to the Qt item behind a fallback,
+and measured. This section supersedes §4.3's "design only" row in §8.
+
+### 10.1 What it composes, and where
+
+**One sheet, one ring, one lease.** The grid's picture is a single 3-slot BGRA8 ring at
+`columns x tile_w` by `rows x tile_h` — 1440x810 for the default 3x3 grid at 480x270 on a 1080p
+canvas (13.3 MB). Each tile is drawn into its own **cell** of that ring, and the Qt item samples the
+cell with the geometry's `uv` remapped into it (`u = (cell_x + u*tile_w)/sheet_w`), so one texture,
+one fence and one lease serve the whole grid — the item T0 already draws, with a per-cell uv.
+
+**No fourth `CanvasTarget`, and no `force_base`.** The sheet is not a canvas target: it has its own
+`Option<TileSheet>` on the compositor (`GpuCompositor::enable_multiview_sheet`), its own publication
+slot on the engine (`Shared::multiview_sheet`, not the `[_; CanvasTarget::SLOTS]` arrays), and it
+never appears in `shared_preview_cfg`. So it cannot set `any_shared_wanted` and cannot put the
+programme compose back at the base size (the trap §1.2 records for the thumbnail carousel). The
+measured row in §10.4 shows the programme compose width unchanged at 1280x720.
+
+**Per-tile compose, one pass.** A sheet frame is `prepare` (one layer table for every due cell) +
+**one** render pass that, for each due cell, sets a scissor to the cell, paints its background and
+draws its layers + **one** submit. Nine moving tiles are one pass, not nine; `compose passes/frame`
+rises by `sheet_fps / loop_fps` (0.5 at 30 fps), not by the tile count. The tile's item is
+`compose_filter_ab`'s shape widened from one item to N: the item it names (an `Item(id)` or a
+scene's first item) **alone**, fitted to its cell (`contain`/`cover`/`stretch`) in the sheet's own
+pixels. `Renderer::set_sheet_space` makes the P0-6 base->compose scaling a no-op for exactly that
+gathering, and `prepare_sheet` builds the layer table against the sheet as its canvas, so nothing in
+the path composes at canvas size and crops.
+
+**Rejected, and why.** (a) A second `GpuCompositor` at 480x270: it duplicates the source-texture
+cache and every source's filters (§4.3). (b) Per-tile rings (nine rings, nine leases): the item
+would need nine leases and nine fences per frame, and the shell caps a generation at 4 consumers.
+(c) A canvas-size compose per tile cropped to the tile: the expensive shape §4.3 rejects; the
+measured per-tile GPU (§10.4) is 0.0023 ms, which that shape could not be.
+
+### 10.2 The memo key (per tile, per slot)
+
+`SideMemo`'s rule, one step narrower because a **ring rotates three slots**: a cell drawn into slot
+0 is *not* in slot 1 until it is drawn there. So the key is
+
+```
+(slot, cell index, cell rect, ring generation, caller's per-tile serial, inputs_of(layers))
+```
+
+and a tile is redrawn in a slot only when one of those moved. Consequences, which the tests pin:
+
+- the first three publishes of a new grid draw every cell (each slot gets its copy); after that a
+  still sheet draws **nothing** and hands the previous publication back (no pass, no submit, no
+  fence) while the ring's next slot is free;
+- a moving tile redraws **only its own cell**: one pass, one cell, the other eight keep the pixels
+  already in that slot;
+- the engine's per-tile serial is `request.serial + a generation the engine bumps when the tile
+  starts naming a different source`, so a swap redraws even when the layers happen to compare equal
+  (the filters pane's finding 4, applied per tile).
+
+### 10.3 The engine surface
+
+```rust
+// ferrous-engine (public)
+pub enum MultiviewTileSource { Item(u64), Scene(String) }
+pub enum MultiviewFit { Contain, Cover, Stretch }          // Contain is the default
+pub struct MultiviewTileRequest { index: u32, source: MultiviewTileSource, fit: MultiviewFit, serial: u64 }
+pub struct MultiviewGrid {
+    tile_width: u32, tile_height: u32,                     // 0 height = derived from the canvas aspect
+    columns: u32, rows: u32, max_fps: u32, consumers: u32,
+    tiles: Vec<MultiviewTileRequest>,
+}
+impl MultiviewGrid { pub fn sheet_size(&self, canvas: (u32, u32)) -> Option<(u32, u32)>; }
+pub struct MultiviewStatus { active, sheet, requested_tiles, served_tiles, drawn_tiles,
+                             composes, gpu_ms, generation, serial, reason }
+impl MultiviewStatus { pub fn per_tile_gpu_ms(&self) -> Option<f32>; }
+
+Engine::set_multiview_grid(Option<MultiviewGrid>)   // some = dock open and visible; none = withdraw
+Engine::multiview_grid() -> Option<MultiviewGrid>
+Engine::multiview_status() -> MultiviewStatus
+Engine::shared_multiview_sheet() -> Option<SharedPreview>   // last publication, no lease
+Engine::acquire_multiview_sheet() -> Option<SharedPreview>   // pair with release_shared_preview(gen)
+```
+
+The render crate adds `Renderer::enable_multiview_sheet/disable_multiview_sheet/
+compose_multiview_sheet/...` over `ferrous_render::MultiviewTile { index, cell, serial, layers }`,
+`multiview_sheet_held/consumers/vram`, `last_multiview_sheet_gpu_ms`, `multiview_sheet_drawn` and
+`set_sheet_space`, and `SharedCanvasRing::next_index/next_is_free` (the memo needs to know which slot
+`prepare` will take before it decides what to draw).
+
+**Gating.** The sheet composes only while the request is applied, the rate gate is due and a consumer
+holds the ring — with the same first-frame exception as the preview target, so a window can acquire a
+ring that has never published. A withdrawn request disables the ring and resets the status in the same
+frame. The tile sources join `sync_sources`' wanted set only while the request exists, so a closed
+dock starts no source (the grid does start the sources of off-air scenes while it is open: that is the
+honest product behaviour §4.3 asks about).
+
+### 10.4 Measured (this machine, RTX 4070 Ti SUPER, 8 s at 60 fps, `--warmup 3`)
+
+The row is new in `render_bench`:
+
+```powershell
+cargo run --release -p ferrous-engine --example render_bench -- 10 gpu light
+cargo run --release -p ferrous-engine --example render_bench -- 10 gpu multiview
+$env:FERROUS_BENCH_MV = "off"; cargo run --release -p ferrous-engine --example render_bench -- 10 gpu multiview; Remove-Item Env:FERROUS_BENCH_MV
+```
+
+`multiview` builds nine distinct scenes (one `TestPattern` item each, all animated, so every tile is
+a *moving* picture — the falsifier's worst case) and requests a 3x3 grid of 480x270 tiles at 30 fps
+with one consumer held for the whole run.
+
+| Row | work mean (ms) | compose passes/frame | read-backs/frame (bgra) | compose GPU (ms) | sheet compose GPU | programme compose width |
+|---|---|---|---|---|---|---|
+| `light` | 2.39 | 1.00 | 1.000 (0.000) | 0.020 | — | 1280x720 |
+| `multiview`, grid open | 3.18 | **1.50** | **1.000 (0.000)** | 0.016 | **0.019 mean, 0.0021 ms/tile** (301 sheets, 9 cells each) | **1280x720** |
+| `multiview`, `FERROUS_BENCH_MV=off` | 2.45 | 1.00 | 1.000 (0.000) | 0.020 | — | 1280x720 |
+
+Read against the budget rules:
+
+- **`compose passes` rises by exactly the sheets**: +0.50/frame = one sheet pass per due frame at
+  30 fps on a 60 fps loop, for nine tile composes (the pass is batched; the alternative shape is +4.5).
+- **`compose GPU` stays at the programme's**: 0.016 vs 0.020 ms (run noise), and the sheet's own pass
+  is **0.0021 ms per tile** at 480x270, under the 0.005 ms bar of §4.3 by 2x.
+- **`readbacks`/`bgra_readbacks` do not move** (1.000/0.000 in all three rows): the pane is served by
+  the ring, not the CPU.
+- **The programme compose width does not move** (1280x720, the P0-6 shape): no `force_base` term.
+- **Frame pacing does not move**: interval 16.67 ms, sd 0.18–0.21, p99 17.1 in all rows.
+- **The honest cost is CPU, not GPU**: `work mean` +0.79 ms and the `previews` stage 0.11 -> 0.79 ms,
+  i.e. ~1.6 ms of render-thread CPU per sheet (nine item gathers + one prepare + one submit) spread
+  over two 60 fps frames. The same row at **16 tiles** (`FERROUS_BENCH_MV_TILES=16
+  FERROUS_BENCH_MV_COLUMNS=4`) gives a 1920x1080 sheet (23.7 MB), **0.039 ms per sheet = 0.0024 ms
+  per tile** (still one pass, still 1.50 passes/frame, still 1.000 read-backs, programme still
+  1280x720) and `work mean` 5.62 ms: the GPU is flat per tile and the **CPU is linear in tiles**
+  (~2.4 ms/sheet at 16). That is why §4.3's `MAX_TILES = 36` and the fps gate stay the bound, and why
+  the default grid is nine.
+
+### 10.5 Tests
+
+`cargo test -p ferrous-render --lib shared_preview_tests` (needs a D3D12 adapter; each test skips
+itself otherwise) proves the pixels and the counters on a real device, reading the sheet back over a
+second D3D11 device:
+
+| Test | What it pins |
+|---|---|
+| `a_still_tile_set_reuses_every_cell` | the first three publishes draw both cells (one pass each); after that `compose passes` is 0, `drawn_tiles` 0, and the *same* publication serial comes back — a still tile set costs nothing |
+| `a_moving_tile_recomposes_only_itself` | one changed tile -> exactly 1 pass, 1 cell drawn, and the still cell's pixels are unchanged in the published slot |
+| `different_sources_land_in_their_own_cells` | two sources land in their own cells (checked at four pixels across the cell boundary): the per-cell placement is the cell rect, not the sheet |
+| `the_sheet_never_touches_the_program_target` | composing the sheet adds exactly 1 pass, 0 read-backs, and leaves the programme ring's generation/slot/serial untouched; disabling the sheet leaves it untouched too |
+
+`cargo test -p ferrous-engine --lib multiview_grid_tests` pins the arithmetic: the sheet size (480
+wide on 1080p -> 1440x810, 3x3), the cell rectangles (`tile_cell` = the Qt item's uv arithmetic), and
+that a scene tile resolves to the scene's first item.
+
+### 10.6 The Qt side, and the export it still needs
+
+`MultiviewTextureItem` gained `tileSheet`, `tileColumns`, `tileRows` and the per-cell uv remap in
+`syncChildren` (one arithmetic, `index % columns`, `index / columns`, matching `tile_cell`). The panel
+sets them from `multiviewBridge`'s config in `syncLiveGrid`, and the chip now says `live tile sheet`
+(when a sheet lease is on screen) or `live programme (no tile sheet)` — it never labels the programme
+picture as per-scene.
+
+The item reaches the sheet through **named invokables on `EngineBridge`**, looked up with
+`QMetaObject::invokeMethod`, so it compiles and runs against today's bridge and degrades to T0:
+
+| Invokable (on `EngineBridge`) | Returns | Meaning |
+|---|---|---|
+| `multiviewSheetAcquire() -> QVariantMap` | `{code, width, height, format, ringSize, consumerIndex, consumers, slot, generation, textureHandle, fenceHandle, adapterLuid, signalValue, freeValue, serial}` | one lease of the grid's sheet generation (the same fields as `FerrousSharedPreview`); `code` is a `FERROUS_*` value |
+| `multiviewSheetEnable() -> QVariantMap` | `{code, reason}` | apply the bridge's current grid request and enable the sheet ring; called only while the dock is visible |
+| `multiviewSheetDisable()` | — | withdraw the request (dock closed, tab changed, minimised) |
+
+Those three are the only bridge work left, and behind them the FFI needs the engine exports this lane
+could not add (`crates/ferrous-ffi` is another lane's): 
+
+```c
+FerrousCode ferrous_multiview_grid_enable(struct FerrousEngine *handle, const char *config_json, uint32_t tile_width, uint32_t max_fps, uint32_t consumers);
+FerrousCode ferrous_multiview_grid_disable(struct FerrousEngine *handle);
+FerrousCode ferrous_multiview_grid_acquire(struct FerrousEngine *handle, struct FerrousSharedPreview *out);
+FerrousCode ferrous_multiview_grid_release(struct FerrousEngine *handle, uint64_t generation);
+double ferrous_multiview_grid_gpu_ms(struct FerrousEngine *handle);
+uint32_t ferrous_multiview_grid_tiles(struct FerrousEngine *handle, uint32_t *served, uint32_t *drawn);
+```
+
+`config_json` is a `ferrous.multiview/1|2` document: the tiles (`index`, `scene`, `fit`) become
+`MultiviewTileRequest::Scene` with `MultiviewFit` from `fit`, which keeps `ferrous-multiview` the one
+parser of the document (no second grid in the ABI).
+
+### 10.7 Shippable under the GPU-budget rule?
+
+Yes, with the CPU cost stated and the gates below still owed on a packaged shell:
+
+- GPU: +0.5 compose passes/frame for nine moving tiles, 0.0021 ms of compose GPU per tile, 0 added
+  read-backs, programme compose width and frame pacing unchanged, and `FERROUS_BENCH_MV=off`
+  counter-identical to `light`. `GPU-BUDGET.md` §2's "needs proof" is met by §10.4's table; nothing
+  is enabled by config or at startup (the request exists only while the dock is open and visible).
+- The one number that is not free is render-thread CPU: ~1.6 ms per sheet at nine tiles (0.79 ms of
+  the 60 fps frame mean). That is the price of nine gathers and is bounded by the 30 fps gate and
+  `MAX_TILES`.
+- Owed: `ui-qt\build\ferrous_qt.exe --bench --show-panel multiview` with `[qml] compositor fps`
+  <= 1.15 x the ring's publish rate (the item is unchanged in cadence — it still paints at the ring's
+  measured fps and takes one lease per painted frame), `nvidia-smi`/`gpu-probe.ps1` 3D delta inside
+  the +-2 pp noise, and the closed-state row (no `[multiview]` lines after the withdraw). The engine
+  half of all three is §10.4's `off` row; the window half needs the bridge invokables above.
+
+

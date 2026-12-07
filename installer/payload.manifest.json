@@ -31,7 +31,8 @@
     { "crate": "ferrous-vertical-ffi", "dll": "ferrous_vertical_ffi.dll", "loadedAtLaunch": true },
     { "crate": "ferrous-hotkeys-ffi", "dll": "ferrous_hotkeys_ffi.dll", "loadedAtLaunch": true },
     { "crate": "ferrous-remote-ffi", "dll": "ferrous_remote_ffi.dll", "loadedAtLaunch": true },
-    { "crate": "ferrous-remote-dispatch-ffi", "dll": "ferrous_remote_dispatch_ffi.dll", "loadedAtLaunch": true }
+    { "crate": "ferrous-remote-dispatch-ffi", "dll": "ferrous_remote_dispatch_ffi.dll", "loadedAtLaunch": true },
+    { "crate": "ferrous-update-ffi", "dll": "ferrous_update_ffi.dll", "loadedAtLaunch": false }
   ],
   "files": [
     {
@@ -163,6 +164,15 @@
       "source": "cargo",
       "sourceName": "ferrous_remote_dispatch_ffi.dll",
       "licences": ["GPL-3.0-or-later"]
+    },
+    {
+      "path": "ferrous_update_ffi.dll",
+      "kind": "dll",
+      "stagedBy": "package-qt",
+      "source": "cargo",
+      "sourceName": "ferrous_update_ffi.dll",
+      "licences": ["GPL-3.0-or-later"],
+      "note": "signed update-manifest verifier; loaded lazily on the first update check"
     },
     {
       "path": "ffmpeg.exe",
@@ -378,6 +388,15 @@
       "note": "LGPLv3 source offer for the shipped Qt version"
     },
     {
+      "path": "licenses/Ferrous-SOURCE.md",
+      "kind": "licence",
+      "stagedBy": "package-qt",
+      "source": "installer",
+      "sourceName": "licenses/Ferrous-SOURCE.md",
+      "licences": ["Ferrous-SOURCE"],
+      "note": "GPLv3 corresponding-source offer for this build"
+    },
+    {
       "path": "licenses/KDDockWidgets-LICENSE.txt",
       "kind": "licence",
       "stagedBy": "package-qt",
@@ -475,10 +494,15 @@
       "component": "Qt 6 corresponding source offer"
     },
     {
+      "id": "Ferrous-SOURCE",
+      "file": "licenses/Ferrous-SOURCE.md",
+      "component": "Ferrous Studio corresponding source offer"
+    },
+    {
       "id": "KDDockWidgets-GPL",
       "file": "licenses/KDDockWidgets-LICENSE.txt",
       "component": "KDDockWidgets",
-      "spdx": "GPL-2.0-or-later OR GPL-3.0-only"
+      "spdx": "GPL-2.0-only OR GPL-3.0-only"
     },
     {
       "id": "KDDockWidgets-GPL-2.0",

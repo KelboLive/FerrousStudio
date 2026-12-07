@@ -192,7 +192,7 @@ themes and View → dock reopening (`ui-qt/Main.qml:1138-1161`).
 | OBS feature | Ferrous status | Evidence | Note |
 |---|---|---|---|
 | Scene list (add/remove/rename/reorder/switch) | works | `ui-qt/ScenesPanel.qml:92-120, 225-275`; BETA-RELEASE §1.1 | Deleting keeps at least one scene; reorder is a drag and the live scene is preserved. |
-| Duplicate scene | missing | `ui-qt/ScenesPanel.qml:301-337` (menu: rename, transition, remove) | No duplicate action, so a variant scene is rebuilt by hand. |
+| Duplicate scene | works | `ui-qt/ScenesPanel.qml` (context menu **Duplicate scene**, `duplicateSceneAt`); `crates/ferrous-core/src/scene.rs` (`duplicate_scene_as`); `ferrous_engine_scene_duplicate_json` in `ferrous.h` | The copy lands directly after the original and becomes the program scene, named `"<name> copy"` (then `" copy 2"`, `" copy 3"`, …). Items, transforms, crop, filters, visibility, audio block, colour, item transitions, vertical placements and group membership copy with fresh ids; live captures become muted clones so nothing is opened twice. No hotkeys copy: hotkeys are global Settings entries keyed by scene/source name. |
 | Scene groups | works | `ui-qt/SourcesPanel.qml:240-269, 285-307`; `crates/ferrous-core/src/groups.rs:1-30`; `docs/SCENE-GROUPS-QT-STATUS.md` | Real groups in this tree (schema v2), with nested groups, collapse, visibility/lock propagation and group audio multiplying into members. v1 limits: position + uniform scale only, no group filters/rotation/opacity/blend. BETA-RELEASE §1.2 line 60 is stale. |
 | Save scenes/settings across restarts | works | BETA-RELEASE §1.1 "Persistence"; `ui-qt/profilestore.cpp:433`; `ui-qt/enginebridge.cpp:449-466, 731-733` | Qt-owned atomic store under `%APPDATA%\Ferrous\Ferrous Studio Qt Shell` with `.bak`/`.bad`; migration adopts the classic files once. BETA-RELEASE §6 and KI-07 still say nothing is saved — stale. |
 | Dock layout persistence | works | BETA-RELEASE §1.1 "Docks and themes"; `ui-qt/Main.qml:1159-1161, 1701` | Save/Restore/Reset from the toolbar and restore on startup. KDDW limits: no tab reordering, no side bars, floating windows have their own scene graph (KI-20). |
@@ -201,7 +201,7 @@ themes and View → dock reopening (`ui-qt/Main.qml:1138-1161`).
 | Studio Mode (preview/program pair) | missing | BETA-RELEASE §1.2 "Studio mode"; `docs/REMOTE-PROTOCOL.md` §2.4 | Engine state and remote fields landed, but `available:false` until a preview ring exists; the three remote studio requests still return 506. |
 | Vertical canvas preview | partial | `ui-qt/VerticalPanel.qml:12-15, 164-171`; KNOWN-ISSUES KI-02 | Placements are real and stored; the dock draws boxes and safe-area bands, and the program preview shows the main canvas only. Not an OBS feature, but a layout gap a TikTok streamer hits immediately. |
 
-**7. Scenes and layout: 4 works, 2 partial, 3 missing.**
+**7. Scenes and layout: 5 works, 2 partial, 2 missing.**
 
 ---
 

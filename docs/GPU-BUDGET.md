@@ -105,7 +105,7 @@ These either remove GPU work or touch only CPU/disk/lifetime:
 | Task | Why |
 |---|---|
 | P1-5 nested scenes on the GPU | Moves CPU composition to the GPU, adding 3D work. Keep the CPU path unless a GPU version removes more work than it adds (unlikely for small nested scenes). |
-| P1-7 GPU transitions | Moves CPU blending to the GPU, adding a full-canvas pass. Keep CPU transitions; optimise their allocations instead. |
+| P1-7 GPU transitions | **Implemented 2026-12-07; owner reclassification pending — not approved.** The 2026-12-03 reason ("keep CPU transitions") predates the measurement. Counters on the integrated tree: compose passes **3.00/frame vs 2.00**, read-backs **1.00/frame vs 2.00–3.00**, CPU frame writes and uploads **0 vs 1** (`wip/ui-parity/TRANSITIONS-GPU.md` §5, `FINISH-QUEUE.md` L6). `pipeline-budget` is flat because no budgeted scene uses a transition. What is missing is a per-engine 3D/VRAM/frame-time series: the four-state `gpu-probe` run is the proof this row asks for. |
 | B8 content-aware encoder control | Adds a per-frame GPU complexity probe. Off by default / out of scope. |
 | B9 multi-adapter orchestration | Uses a second GPU; total app GPU usage rises. Out of scope. |
 | U7 icon texture atlas | Adds a texture upload and state changes; CPU mesh caching only. |
@@ -198,3 +198,15 @@ frames/s, presents per paint **2.0 → 1.16**, no stall or keyed-mutex timeout (
 `AcquireSync` before the first shared frame). With the mixer dock hidden the window tracks the ring
 1:1 (26–35 vs 27–31), so the leftover frames are other UI repaints, not the preview. The `nvidia-smi`
 GPU-busy delta this section asked for is still owed; the swap count is the app-side evidence.
+
+**App-level GPU measurement (2026-12-07, per-process counters).** The interactive
+`tools/gpu-probe.ps1 -Launch` cannot be driven headlessly (it waits for I/H/D/C/O keystrokes and
+defaults to the egui app), and whole-GPU `nvidia-smi` is useless on this box because another
+process keeps the GPU at ~99 %. The measurement that works is Windows' per-process
+`\GPU Engine(*)\Utilization Percentage`, filtered to the shell's PID: 18 s settle, then 12 samples
+at ~1 Hz, same content each run. Qt shell at rest with the Preview dock **shown** (1280x720 ring,
+30 fps): mean **3.9 %**, median **2.8 %**, one 17.7 % outlier (start-up re-render). With the Preview
+dock **hidden**: **0.0 %** on all twelve samples. That is the "idle Qt UI at 0 GPU" claim backed by a
+number, and it is the instrument to use for the before/after still owed on U14 and studio A1/B4
+(rebuild the pre-change tree and run the same two states). Memory on the same runs: ~10.3-11.1 GB
+device-wide, not app-attributable.

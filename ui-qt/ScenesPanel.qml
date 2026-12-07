@@ -5,7 +5,9 @@ import QtQuick.Layouts
 // Engine-backed Scenes dock. The grid is EngineBridge.scenes, parsed from
 // ferrous_engine_collection_json(); selection makes the scene live through
 // ferrous_scene_set_current. Add/remove/rename/drag-reorder call the matching
-// ferrous_scene_* entry points. Scene indices are the engine's list positions.
+// ferrous_scene_* entry points; Duplicate scene (context menu) writes one
+// ferrous_engine_set_collection document with fresh item ids, because the
+// bridge has no duplicate invokable. Scene indices are the engine's list positions.
 //
 // Wave 3 (docs/mockups/ui-studio-v4.html, ui-vertical-studio.html): scenes are
 // 2-column tiles with a 40 px thumb area, an 11 px name and the active scene's
@@ -70,6 +72,12 @@ Rectangle {
     // the collection JSON: { summary, override, vertical }.
     property var sceneFacts: []
     property string collectionTransition: ""
+    // The source kinds ferrous_core::SceneCollection::duplicate_scene turns into a Clone instead
+    // of opening a second capture session. Keep this list in step with that match.
+    readonly property var liveSourceKinds: [
+        "display_capture", "dxgi_display_capture", "window_capture", "game_capture",
+        "video_device", "browser", "link_receiver", "plugin", "obs_plugin"
+    ]
 
     // Up/Down are handled here (and accepted) rather than by
     // keyNavigationEnabled alone: selecting a scene makes the engine rebuild
@@ -173,6 +181,123 @@ Rectangle {
         engineBridge.addScene("Scene " + (before + 1))
         if (engineBridge.scenes.length > before)
             root.selectScene(engineBridge.scenes.length - 1)
+    }
+
+    // ------------------------------------------------------------ duplicate scene
+    function sceneNameTaken(doc, name) {
+        for (var i = 0; i < doc.scenes.length; ++i) {
+            if (doc.scenes[i].name === name)
+                return true
+        }
+        return false
+    }
+
+    // "<name> copy", then "<name> copy 2", "<name> copy 3"… — the model's own rule.
+    function copySceneName(doc, base) {
+        var stem = base + " copy"
+        if (!root.sceneNameTaken(doc, stem))
+            return stem
+        var n = 2
+        while (root.sceneNameTaken(doc, stem + " " + n))
+            ++n
+        return stem + " " + n
+    }
+
+    // Duplicates scene `index` as an independent scene: fresh item ids, the same transforms,
+    // crop, filters, visibility, audio block, per-item transitions, vertical placements and
+    // scene transition. Live captures become Clone sources (the model's rule), so a monitor or
+    // camera is not opened twice; every item-level field stays independent, and the original is
+    // not touched. The copy lands directly after the original and becomes the program scene.
+    // Hotkeys are global Settings entries keyed by scene/source name, not Scene fields, so the
+    // copy starts with no bindings of its own.
+    //
+    // The document is written in one `set_collection`, the same path the Vertical dock and the
+    // OBS import use, because EngineBridge exposes no duplicate call (its scene CRUD predates
+    // ferrous_engine_scene_duplicate_json and is another lane's file). Keep the id/Clone/name
+    // rules in step with ferrous_core::SceneCollection::duplicate_scene_as; once the bridge gains
+    // that invokable, this JS copy should be deleted in favour of it.
+    // Returns the new index, or -1 when the collection could not be read or written.
+    function duplicateSceneAt(index) {
+        var doc = root.collectionDocument()
+        if (doc === null || doc.scenes === undefined || !doc.scenes[index])
+            return -1
+        var source = doc.scenes[index]
+        var copy = JSON.parse(JSON.stringify(source))
+        if (copy.items === undefined || copy.items === null)
+            copy.items = []
+
+        // Item ids are collection-wide: the document validator refuses duplicates, and a
+        // `clone` source points at the original item id.
+        var used = ({})
+        var maxId = 0
+        for (var s = 0; s < doc.scenes.length; ++s) {
+            var rows = doc.scenes[s].items || []
+            for (var i = 0; i < rows.length; ++i) {
+                var id = Number(rows[i].id)
+                used[String(id)] = true
+                if (id > maxId)
+                    maxId = id
+            }
+        }
+        var nextId = maxId + 1
+        var remap = ({})
+        // First pass: fresh ids and the live-capture -> Clone conversion.
+        for (var j = 0; j < copy.items.length; ++j) {
+            var item = copy.items[j]
+            var old = Number(item.id)
+            while (used[String(nextId)])
+                ++nextId
+            used[String(nextId)] = true
+            item.id = nextId
+            remap[String(old)] = nextId
+            ++nextId
+            var kind = (item.source !== undefined && item.source !== null)
+                       ? String(item.source.kind) : ""
+            if (root.liveSourceKinds.indexOf(kind) >= 0) {
+                item.source = ({ "kind": "clone", "source": old })
+                item.audio_muted = true
+            }
+        }
+        // Second pass: group members follow the copy's ids (the group itself may be anywhere
+        // in the draw list, so this cannot be done in the first pass).
+        for (var p = 0; p < copy.items.length; ++p) {
+            var member = copy.items[p]
+            if (member.parent !== undefined && member.parent !== null) {
+                var mappedParent = remap[String(Number(member.parent))]
+                if (mappedParent !== undefined)
+                    member.parent = mappedParent
+                else
+                    member.parent = null
+            }
+        }
+        if (copy.vertical !== undefined && copy.vertical !== null) {
+            for (var v = 0; v < copy.vertical.length; ++v) {
+                var placement = copy.vertical[v]
+                var mapped = remap[String(Number(placement.item_id))]
+                if (mapped !== undefined)
+                    placement.item_id = mapped
+            }
+        }
+        copy.name = root.copySceneName(doc, String(source.name))
+        doc.scenes.splice(index + 1, 0, copy)
+        doc.current = index + 1
+        if (doc.next_id !== undefined && doc.next_id !== null
+                && Number(doc.next_id) < nextId)
+            doc.next_id = nextId
+        if (!engineBridge.setCollectionJson(JSON.stringify(doc)))
+            return -1
+        // The write already moved the program (doc.current). Mirror it in the panel without a
+        // second mutation: `selectScene` would call set_active on a collection that is current.
+        root.selectedIndex = index + 1
+        root.selectedScene = copy.name
+        if (scenes.count > 0) {
+            scenes.currentIndex = index + 1
+            scenes.positionViewAtIndex(index + 1, GridView.Contain)
+        }
+        root.sceneActivated(copy.name)
+        Accessible.announce(qsTr("%1 duplicated as %2").arg(String(source.name))
+                                .arg(copy.name), Accessible.Polite)
+        return index + 1
     }
 
     function removeSelected() {
@@ -678,6 +803,12 @@ Rectangle {
             text: qsTr("Rename scene")
             enabled: root.contextIndex >= 0
             onTriggered: root.beginRenameAt(root.contextIndex)
+        }
+
+        FerrousMenuItem {
+            text: qsTr("Duplicate scene")
+            enabled: root.contextIndex >= 0
+            onTriggered: root.duplicateSceneAt(root.contextIndex)
         }
 
         FerrousMenuItem {

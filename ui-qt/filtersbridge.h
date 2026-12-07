@@ -7,9 +7,11 @@
 #include <QObject>
 #include <QSet>
 #include <QString>
+#include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <ferrous.h>
 #include <ferrous_filters.h>
 
 class EngineBridge;
@@ -93,6 +95,60 @@ class FiltersBridge final : public QObject
     Q_PROPERTY(QVariantList presets READ presets NOTIFY presetsChanged)
     Q_PROPERTY(int presetCount READ presetCount NOTIFY presetsChanged)
 
+    // ---- FILTERS-AB: the before/after comparison (docs/wip/ui-parity/FILTERS-AB.md) -----------
+    //
+    // The pane's comparison of one item is composed by the *engine* on its `preview` shared
+    // target; this bridge owns the request document and the status document (steps 4/5 of the
+    // design). It does not own the picture: the ring item is the pane's lane, so what lives here
+    // is exactly what the ABI returns — `itemId`/`side`/`serial` of the picture that was composed,
+    // the stale reason, and the ring facts the status carries.
+    //
+    // The edit `serial` advances here, not in QML: every *accepted* staged edit bumps it (see
+    // `applyLocal()`, the single funnel every chain edit passes through, and `apply()`/`revert()`/
+    // `loadPreset()` for the other accepted changes). A refused edit returns before the chain is
+    // replaced, so it cannot bump the serial and cannot leave a stale picture claiming to be new.
+    //
+    // Polling is one QTimer at 4 Hz that runs *only* while a request is live and the dock is
+    // visible (`setPreviewPaneVisible`); with the pane closed there is no timer at all.
+    Q_PROPERTY(bool filterPreviewRequested READ filterPreviewRequested NOTIFY filterPreviewChanged)
+    Q_PROPERTY(bool filterPreviewActive READ filterPreviewActive NOTIFY filterPreviewChanged)
+    Q_PROPERTY(bool filterPreviewStale READ filterPreviewStale NOTIFY filterPreviewChanged)
+    Q_PROPERTY(QString filterPreviewReason READ filterPreviewReason NOTIFY filterPreviewChanged)
+    // The requested side: 1 = the staged (filtered) picture, 0 = the original.
+    Q_PROPERTY(int filterPreviewSide READ filterPreviewSide NOTIFY filterPreviewChanged)
+    // The edit serial the *picture* was drawn for (the engine's status), and the one the bridge
+    // last sent. They differ while a coalesced edit is in flight (FILTERS-AB §10.4).
+    Q_PROPERTY(qulonglong filterPreviewSerial READ filterPreviewSerial NOTIFY filterPreviewChanged)
+    Q_PROPERTY(qulonglong filterPreviewEditSerial READ filterPreviewEditSerial
+                   NOTIFY filterPreviewChanged)
+    Q_PROPERTY(qulonglong filterPreviewItemId READ filterPreviewItemId NOTIFY filterPreviewChanged)
+    // The two labels the pane draws: one caption naming the side shown, and the status line
+    // (live / not composed yet / the engine's own reason).
+    Q_PROPERTY(QString filterPreviewCaption READ filterPreviewCaption NOTIFY filterPreviewChanged)
+    Q_PROPERTY(QString filterPreviewStateText READ filterPreviewStateText
+                   NOTIFY filterPreviewChanged)
+    // Whether the pane told us it is on screen; the poll timer is gated on this and a request.
+    Q_PROPERTY(bool filterPreviewPaneVisible READ filterPreviewPaneVisible
+                   NOTIFY filterPreviewChanged)
+    // The status document's `target` object: the ring a pane opens its texture from.
+    Q_PROPERTY(bool filterPreviewRingEnabled READ filterPreviewRingEnabled
+                   NOTIFY filterPreviewChanged)
+    Q_PROPERTY(bool filterPreviewRingSupported READ filterPreviewRingSupported
+                   NOTIFY filterPreviewChanged)
+    Q_PROPERTY(QString filterPreviewRingReason READ filterPreviewRingReason
+                   NOTIFY filterPreviewChanged)
+    Q_PROPERTY(qulonglong filterPreviewRingGeneration READ filterPreviewRingGeneration
+                   NOTIFY filterPreviewChanged)
+    Q_PROPERTY(qulonglong filterPreviewRingSerial READ filterPreviewRingSerial
+                   NOTIFY filterPreviewChanged)
+    Q_PROPERTY(int filterPreviewRingConsumers READ filterPreviewRingConsumers
+                   NOTIFY filterPreviewChanged)
+    Q_PROPERTY(int filterPreviewRingWidth READ filterPreviewRingWidth NOTIFY filterPreviewChanged)
+    Q_PROPERTY(int filterPreviewRingHeight READ filterPreviewRingHeight NOTIFY filterPreviewChanged)
+    // FerrousCode of the last set/clear: 0 = ok, negative = the engine refused (the reason is in
+    // the status document once it polls, or `EngineBridge::codeName` names the code).
+    Q_PROPERTY(int filterPreviewLastCode READ filterPreviewLastCode NOTIFY filterPreviewChanged)
+
 public:
     explicit FiltersBridge(EngineBridge *engine, QObject *parent = nullptr);
     ~FiltersBridge() override;
@@ -135,6 +191,28 @@ public:
     QVariantList presets() const { return m_presets; }
     int presetCount() const { return m_presets.size(); }
 
+    // ---- FILTERS-AB: the comparison request/status -------------------------
+    bool filterPreviewRequested() const { return m_previewRequested; }
+    bool filterPreviewActive() const { return m_previewActive; }
+    bool filterPreviewStale() const { return m_previewStale; }
+    QString filterPreviewReason() const { return m_previewReason; }
+    int filterPreviewSide() const { return m_previewSide; }
+    qulonglong filterPreviewSerial() const { return m_previewSerial; }
+    qulonglong filterPreviewEditSerial() const { return m_previewEditSerial; }
+    qulonglong filterPreviewItemId() const { return m_previewItemId; }
+    QString filterPreviewCaption() const;
+    QString filterPreviewStateText() const;
+    bool filterPreviewPaneVisible() const { return m_previewPaneVisible; }
+    bool filterPreviewRingEnabled() const { return m_ringEnabled; }
+    bool filterPreviewRingSupported() const { return m_ringSupported; }
+    QString filterPreviewRingReason() const { return m_ringReason; }
+    qulonglong filterPreviewRingGeneration() const { return m_ringGeneration; }
+    qulonglong filterPreviewRingSerial() const { return m_ringSerial; }
+    int filterPreviewRingConsumers() const { return m_ringConsumers; }
+    int filterPreviewRingWidth() const { return m_ringWidth; }
+    int filterPreviewRingHeight() const { return m_ringHeight; }
+    int filterPreviewLastCode() const { return m_previewLastCode; }
+
     // Selects the source whose chains are edited. 0 clears the panel.
     Q_INVOKABLE void setSourceId(qulonglong id);
     // Re-reads the source from the collection. A dirty chain is kept.
@@ -167,6 +245,26 @@ public:
     // Verify/diagnostics summary (one compact JSON object).
     Q_INVOKABLE QString report() const;
 
+    // FILTERS-AB: asks the engine's `preview` target to compare `itemId` alone, using this
+    // bridge's staged video chain. `side` is 1 for the staged (filtered) picture or 0 for the
+    // original; `serial` is the caller's edit counter (pass `filterPreviewEditSerial`). The
+    // bridge keeps the larger of the two so the serial can never go backwards. `itemId` must be
+    // the loaded source: the staged chain is that item's.
+    //
+    // Returns the FerrousCode (`FERROUS_OK` = accepted; a negative code is also stored in
+    // `filterPreviewLastCode`, with the engine's own message in `lastError`-style text via
+    // `filterPreviewReason` once a status poll answers). Withdraws nothing on failure: a refused
+    // *request* leaves the previous one live, exactly as the engine does.
+    Q_INVOKABLE int setFilterPreview(qulonglong itemId, int side, qulonglong serial = 0);
+    // Withdraws the request (the pane's toggle off, dock close or item change). Safe when nothing
+    // is requested. Stops the poll timer.
+    Q_INVOKABLE int clearFilterPreview();
+    // Demand gate: the pane reports its own visibility. Hiding the pane withdraws the request and
+    // stops the timer (FILTERS-AB §4.5: the last picture is dropped, not frozen).
+    Q_INVOKABLE void setPreviewPaneVisible(bool visible);
+    // One status read (the 4 Hz timer calls this; the verify case may call it directly).
+    Q_INVOKABLE void pollFilterPreview();
+
 signals:
     void stateChanged();
     void schemaChanged();
@@ -174,6 +272,9 @@ signals:
     void sourceChanged();
     void chainChanged();
     void presetsChanged();
+    // Every FILTERS-AB property above changes through this one signal (a status poll updates
+    // several at once, and the pane redraws one label from them).
+    void filterPreviewChanged();
 
 private:
     using AbiVersionFn = quint32 (*)();
@@ -221,6 +322,25 @@ private:
     QVariantMap paramData(const QJsonObject &param, const QJsonObject &entry,
                           const QHash<QString, QString> &paramErrors) const;
     void setStatus(const QString &status, const QString &error = QString());
+
+    // FILTERS-AB internals.
+    // Resolves the two preview exports (plus the engine's string free / last error) from the DLL
+    // EngineBridge already loaded, the same way MixerBridge resolves its extras. Retried until the
+    // engine is up; `filterPreviewAvailable()` stays false in between.
+    void resolvePreviewFfi();
+    bool previewFfiReady() const;
+    // Starts/stops the 4 Hz timer from (request, pane visible).
+    void updatePreviewTimer();
+    // Reads one status document; returns false (and leaves the last document alone) when the
+    // engine or the export is not there. Sets `error` when the call itself failed.
+    bool readPreviewStatus(QString *error = nullptr);
+    // Applies one status document to the properties; emits only when something changed.
+    void applyPreviewStatus(const QJsonObject &status);
+    // The engine's own message for the last refused preview call (empty when none).
+    QString previewEngineError() const;
+    // Bumps the edit serial for an accepted staged change and re-requests the picture when the
+    // comparison is live, so the pane follows the edit without the user touching anything.
+    void stagedChainChanged();
 
     EngineBridge *m_engine = nullptr;
 
@@ -281,4 +401,43 @@ private:
 
     QString m_status;
     QString m_lastError;
+
+    // ---- FILTERS-AB: the engine preview exports this bridge resolves itself -------------
+    // EngineBridge does not wrap the A/B exports (they arrived after its table was frozen), so the
+    // bridge opens the same DLL a second time — PreventUnloadHint only bumps its refcount — and
+    // calls them with `EngineBridge::audioHandle()`, exactly as MixerBridge does for its extras.
+    using PreviewSetFn = qint32 (*)(FerrousEngine *, const char *);
+    using PreviewStatusFn = qint32 (*)(FerrousEngine *, char **);
+    using PreviewStringFreeFn = void (*)(char *);
+    using PreviewLastErrorFn = qint32 (*)(FerrousEngine *, char **);
+
+    QLibrary *m_previewLibrary = nullptr;
+    PreviewSetFn m_previewSet = nullptr;
+    PreviewStatusFn m_previewStatusFn = nullptr;
+    PreviewStringFreeFn m_previewStringFree = nullptr;
+    PreviewLastErrorFn m_previewLastError = nullptr;
+    bool m_previewResolved = false;
+
+    // 4 Hz while (requested && pane visible); otherwise not running.
+    QTimer m_previewTimer;
+    bool m_previewPaneVisible = false;
+    bool m_previewRequested = false;
+    bool m_previewActive = false;
+    bool m_previewStale = false;
+    QString m_previewReason;
+    int m_previewSide = 1;              // 1 = staged/filtered (B), 0 = original (A)
+    qulonglong m_previewSerial = 0;     // the serial the picture was drawn for
+    qulonglong m_previewEditSerial = 0; // the bridge's accepted-edit counter
+    qulonglong m_previewItemId = 0;     // the item the live request names
+    qulonglong m_previewShownItemId = 0; // the item the last composed picture belongs to
+    int m_previewLastCode = 0;
+    // The status document's `target` object (the ring the pane opens its texture from).
+    bool m_ringEnabled = false;
+    bool m_ringSupported = false;
+    QString m_ringReason;
+    qulonglong m_ringGeneration = 0;
+    qulonglong m_ringSerial = 0;
+    int m_ringConsumers = 0;
+    int m_ringWidth = 0;
+    int m_ringHeight = 0;
 };

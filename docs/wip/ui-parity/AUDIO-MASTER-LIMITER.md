@@ -1,9 +1,12 @@
 # Lane L2 — master monitor + master limiter
 
-Status: implemented, **not yet built or verified** (this lane may not run cargo, cmake,
-`ferrous_qt.exe` or git; the main session integrates and runs the gates). The user-facing loudness
-pass (target, verdict, peaks warning, INT/TP/LRA behind plain labels) is in the same state: QML
-validated with `qmlformat`, no build or run. Evidence to collect is at the bottom.
+Status: **implemented, built and tested.** `FINISH-QUEUE.md` L2 records the integration: 52 audio
+tests, the FFI tests and the header check pass, and the full 8-channel mix tick measures **20.6 µs**
+(0.2 % of the 10 ms period) with the limiter in the path. The user-facing loudness pass (target,
+verdict, peaks warning, INT/TP/LRA behind plain labels) shipped in `51a4c73`. Still owed: an audible
+run on a real output device and the dock captures listed in §7. The `QSettings` isolation
+follow-up is **closed**: `MixerBridge::setStoragePath()` exists and `main.cpp` points verify/bench
+runs at `<verifyDir>/mixer-settings.ini`.
 
 Queue entry: `docs/wip/ui-parity/FINISH-QUEUE.md` L2. Mockup: `docs/mockups/ui-studio-v4.html`
 `.master` (:297-308) — the `stline` LIMITER row, its `bar`, and the `M` / `◉` keys.
@@ -139,9 +142,16 @@ header.
   `loudnessVerdictText`, `loudnessHint`, `peaksClipping`, `loudnessDetailsText`,
   `setLoudnessTarget(int)`, `setLoudnessTargetPreset(int)`, `cycleLoudnessTargetPreset()`.
   See §5 for the thresholds and wording.
+- The loudness poll is shared with the status bar's stream-health row
+  (`docs/wip/ui-parity/STREAM-HEALTH.md` §7): `setHealthRowVisible(bool)` keeps that one 4 Hz timer
+  running while either the Mixer dock or the health row is visible, and `loudnessLive` is the
+  freshness gate (poll active + the engine's `updated_ms` ≤ 5 s old). It adds no timer and no FFI
+  rate; the 30 Hz meter and 2 Hz state stay dock-only.
 - Verify hooks: `engineMasterMonitorMode()` (state JSON, `-1` when the field is absent),
-  `limiterReport()` (one JSON object) and `loudnessReport()` (now also carries
-  `target`, `targetPreset`, `targetLabel`, `state`, `deltaLu`, `verdict`, `peaksClipping`).
+  `limiterReport()` (one JSON object), `loudnessReport()` (now also carries
+  `target`, `targetPreset`, `targetLabel`, `state`, `deltaLu`, `verdict`, `peaksClipping`, plus
+  `live` and `healthRowDemand`) and `healthRowReport()` (the demand gate plus its 16-combination
+  `gateSelfCheck`).
 
 `MixerPanel.qml` master block, in the mockup's order: kicker + gain chip, hmeter, fader, the loudness
 row (meter + target notch/band, state chip, target chip, verdict sentence), **LIMITER row**
@@ -271,10 +281,11 @@ verdict would be additive, not a repair:
 3. Optionally capture the master block with peaks forced over -1 dBTP and with them safe, to prove the
    chip is absent when safe.
 
-Because evidence runs share the shell's normal `QSettings` (unlike Stats/Migrate/Update, `MixerBridge`
-has no `setStoragePath`), a verify run that writes a target would persist it for the operator. If that
-matters, the follow-up is a `setStoragePath()` on `MixerBridge` wired from `main.cpp` beside the other
-bridges' INI paths — outside this lane's file list.
+**Closed (2026-12-07): `QSettings` isolation.** `MixerBridge::setStoragePath()` now exists and
+`main.cpp` points restore/verify/bench runs at `<verifyDir>/mixer-settings.ini` beside the other
+bridges' INI files, so a verify run that writes a target no longer persists it for the operator. The
+status-bar health row's loudness demand (`setHealthRowVisible`) touches no settings, so it cannot
+weaken that isolation; see `STREAM-HEALTH.md` §7.
 
 ## 6. Tests
 
@@ -315,11 +326,13 @@ $env:QT_ASSUME_STDERR_HAS_CONSOLE = "1"
 ui-qt\build\ferrous_qt.exe --verify --verify-dir ui-qt\build\verify
 ```
 
-Evidence to capture: `[mixer] master monitor FFI: present | limiter FFI: present` in the log, the
+Evidence still to capture: `[mixer] master monitor FFI: present | limiter FFI: present` in the log, the
 default dock capture with the LIMITER row and the `◉` key, one capture each for monitor-only (amber)
-and monitor+output (cyan), and `mixerBridge.limiterReport()` before/after a hot mix. A `--verify`
-case for the `◉` cycle (and one for the stale-DLL fallback) belongs in `Main.qml`, which is outside
-this lane.
+and monitor+output (cyan), and `mixerBridge.limiterReport()` before/after a hot mix. For the shared
+loudness poll, also log `mixerBridge.healthRowReport()` with the Mixer dock closed and confirm
+`healthRowDemand`/`loudnessPollActive` are true and `gateSelfCheck` is `PASS` (steps in
+`STREAM-HEALTH.md` §5). A `--verify` case for the `◉` cycle (and one for the stale-DLL fallback)
+belongs in `Main.qml`, which is outside this lane.
 
 ## 8. Follow-ups / risks
 

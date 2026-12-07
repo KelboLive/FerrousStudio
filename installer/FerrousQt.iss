@@ -18,9 +18,15 @@
 ;   ISCC /DAppVersion=1.1.6 installer/FerrousQt.iss
 ;
 ; The output is written to target\qt-package (never to the shipping release\).
-; Nothing here installs or signs anything by itself: the preview ships unsigned
-; by decision (docs/BETA-RELEASE.md section 4). Publish the Setup's SHA-256 next
-; to the download instead of adding a certificate or a signing step.
+; This script does not sign anything. It deliberately has no SignTool= directive:
+; an undefined sign tool aborts even an unsigned compile (measured: ISCC exit 2,
+; "Value of [Setup] section directive SignTool is invalid"), so a SignTool here
+; would break the default unsigned build. Sign the staged payload BEFORE
+; compiling (tools/package-qt.ps1 -Sign), then sign the resulting Setup AFTER
+; ISCC:  pwsh -File tools/ferrous-sign.ps1 Sign -SetupOnly
+; The build is self-signed (docs/SIGNING.md): tamper evidence and a publisher
+; name once the certificate is trusted, NOT SmartScreen reputation. The
+; uninstaller Inno generates at install time is not covered by signing the Setup.
 ;
 ; Install defaults to the current user (no UAC):
 ;   %LOCALAPPDATA%\Programs\Ferrous Studio Qt Preview
@@ -64,7 +70,7 @@
   #define HAVE_VCREDIST
 #endif
 
-#define AppName "Ferrous Studio Qt Preview"
+#define AppName "Ferrous Studio Beta"
 #define AppExe "ferrous_qt.exe"
 
 [Setup]
@@ -95,7 +101,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.17763
+MinVersion=10.0.18362
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=commandline
 CloseApplications=yes
@@ -118,7 +124,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; Windows 11, so the task is not offered on Windows 10 (a registration there
 ; could never be loaded). One CLSID means one owner: installing the preview
 ; replaces a classic-app registration of the same camera (the Ready page says so).
-Name: "vcam"; Description: "Register the virtual camera (asks for administrator approval; without it the Virtual Camera stays inactive)"; GroupDescription: "Integration:"; Check: VcamNeedsRegistration and IsWindows11OrLater
+Name: "vcam"; Description: "Register the virtual camera (asks for administrator approval; without it the Virtual Camera stays inactive)"; GroupDescription: "Integration:"; Check: VcamNeedsRegistration and IsWindows11OrLater; Flags: unchecked
 #ifdef HAVE_VCREDIST
 ; Shown only in an interactive, all-users install and only when the x64 VC++
 ; 2015-2022 runtime is missing. A per-user install cannot run the redistributable

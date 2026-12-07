@@ -338,6 +338,166 @@ Rectangle {
         root.patchProgramTransform(id, patch)
     }
 
+    // ------------------------------------------------ vertical canvas editing
+    // The Preview's Vertical mode shows the engine's vertical ring; until now
+    // that picture was read-only, so a drag did nothing and the owner read the
+    // vertical canvas as uneditable. The editable surface lives in the Vertical
+    // dock, so this pane hosts the SAME overlay (CanvasEditor.qml) over the
+    // 9:16 picture, fed by the SAME bridge and committing through the SAME
+    // staged setters as the dock (docs/wip/ui-parity/CANVAS-EDITING.md). The
+    // Vertical dock keeps its own overlay; both are one write path.
+    //
+    // Ring-lease rule: this overlay is a picture and pointer surface over the
+    // ring this pane ALREADY holds through `verticalCanvas` (Main.qml's demand
+    // binding is the one writer of `verticalPreview.paneVisible`). It writes
+    // placements and must never acquire a ring of its own: no second
+    // VerticalTextureItem and no second lease. While the Vertical dock is open
+    // it keeps the lease it already had; this pane never asks for another.
+    property real verticalSelectedId: 0
+
+    // The plan rows do not carry the lock flag, so read the collection the tree
+    // uses. Same mapping as VerticalPanel.qml's `lockedSourceIds`/`canvasItems`
+    // (canvas pixels, float precision kept, crop and native size included).
+    // Deliberately duplicated: a shared QML type would have to be registered in
+    // ui-qt/CMakeLists.txt (not this lane's file) and would add a second owner
+    // for a binder both panels already get from `verticalBridge`.
+    readonly property var verticalLockedSourceIds: {
+        const table = {}
+        const list = engineBridge.sources
+        for (let i = 0; i < list.length; ++i) {
+            if (list[i].locked === true)
+                table[String(list[i].id)] = true
+        }
+        return table
+    }
+
+    readonly property var verticalPlacementItems: {
+        const rows = verticalBridge.placements
+        const locked = root.verticalLockedSourceIds
+        const items = []
+        for (let i = 0; i < rows.length; ++i) {
+            const row = rows[i]
+            items.push({
+                id: Number(row.itemId),
+                name: String(row.name !== undefined ? row.name : ""),
+                x: Number(row.x),
+                y: Number(row.y),
+                scaleX: Number(row.scaleX),
+                scaleY: Number(row.scaleY),
+                rotation: Number(row.rotation || 0),
+                cropLeft: Number(row.cropLeft || 0),
+                cropTop: Number(row.cropTop || 0),
+                cropRight: Number(row.cropRight || 0),
+                cropBottom: Number(row.cropBottom || 0),
+                sourceWidth: Number(row.sourceWidth || 0),
+                sourceHeight: Number(row.sourceHeight || 0),
+                hasSize: row.hasSize === true,
+                visible: row.visible === true,
+                locked: locked[String(row.itemId)] === true,
+                isGroup: String(row.kind || "") === "group"
+            })
+        }
+        return items
+    }
+
+    // The placement the overlay draws its handles around. Same selection
+    // contract as the Vertical dock: the last click wins, and after a re-plan
+    // (or an Esc) the first faithful box is the fallback, so the surface always
+    // has one Tab-reachable selection instead of none.
+    readonly property real verticalActiveId: {
+        const rows = verticalBridge.placements
+        for (let i = 0; i < rows.length; ++i) {
+            if (Number(rows[i].itemId) === Number(root.verticalSelectedId)
+                    && rows[i].hasSize === true)
+                return Number(root.verticalSelectedId)
+        }
+        for (let i = 0; i < rows.length; ++i) {
+            if (rows[i].hasSize === true && rows[i].visible === true)
+                return Number(rows[i].itemId)
+        }
+        return -1
+    }
+
+    // Live only while the pane consumes the vertical ring AND the plan has
+    // something to draw: an overlay with no model would eat drags and teach the
+    // owner nothing, so the empty state below speaks instead.
+    readonly property bool verticalEditingActive: root.visible
+                                                  && root.verticalCanvas
+                                                  && !root.nativeFallback
+                                                  && verticalBridge.available
+                                                  && verticalBridge.placementCount > 0
+                                                  && !root.modalOpen
+                                                  && !root.overlayItemOpen
+
+    // The crop affordance follows whichever overlay is showing. The Vertical
+    // dock keeps a local crop toggle; here the one Crop chip owns it for both
+    // canvases, so the chip can never claim a crop the active overlay refuses.
+    readonly property bool cropAvailable: root.verticalEditingActive
+                                          ? verticalCanvasEditor.cropAvailable
+                                          : programCanvasEditor.cropAvailable
+
+    // Why the Vertical mode has nothing to edit, in the Vertical dock's own
+    // words (VerticalPanel.qml), plus the ring's reason - which is where "the
+    // vertical canvas is off" lives. A blank pane reads as "this cannot be
+    // dragged"; these lines tell the owner what to turn on or wait for.
+    readonly property string verticalEmptyReason: {
+        if (!view.verticalKnown)
+            return qsTr("Vertical bridge unavailable:\n") + verticalBridge.detail
+        if (verticalBridge.placementCount > 0)
+            return ""
+        let text = verticalBridge.sceneName === ""
+                   ? qsTr("Waiting for the engine and the scene plan.\n") + verticalBridge.status
+                   : qsTr("No placement to draw. The scene has no source with a picture.")
+        // The ring's own reason is where "the vertical canvas is off" (and the
+        // Settings > Video fix) lives; only while it is not delivering frames.
+        if (!verticalPreview.live && verticalPreview.reasonText !== "")
+            text += "\n" + verticalPreview.reasonText
+        return text
+    }
+
+    // Crop is in source pixels; a left/top crop also moves the placement so the
+    // kept picture stays where it was (the plan anchors the box at x/y). Same
+    // two staged calls as VerticalPanel.commitPlacementCrop.
+    function commitVerticalCrop(id, left, top, right, bottom) {
+        const rows = verticalBridge.placements
+        let row = null
+        for (let i = 0; i < rows.length; ++i) {
+            if (Number(rows[i].itemId) === Number(id))
+                row = rows[i]
+        }
+        if (row === null)
+            return
+        const l = Math.round(left)
+        const t = Math.round(top)
+        const r = Math.round(right)
+        const b = Math.round(bottom)
+        const deltaLeft = l - Number(row.cropLeft || 0)
+        const deltaTop = t - Number(row.cropTop || 0)
+        if (deltaLeft !== 0 || deltaTop !== 0) {
+            verticalBridge.setPlacementPosition(id,
+                                                Number(row.x) + deltaLeft * Number(row.scaleX),
+                                                Number(row.y) + deltaTop * Number(row.scaleY))
+        }
+        verticalBridge.setPlacementCrop(id, l, t, r, b)
+    }
+
+    // --verify reads through functions so the harness never holds the private
+    // ids: the hosted editor's own model, whether it is live, and the empty
+    // state's reason when the fixture has no plan row to draw.
+    function verticalEditorItemCount() { return verticalCanvasEditor.items.length }
+    function verticalEditorActive() {
+        return verticalCanvasEditor.visible && verticalCanvasEditor.editable
+    }
+    function verticalEditorItem(id) {
+        const list = verticalCanvasEditor.items
+        for (let i = 0; i < list.length; ++i) {
+            if (Number(list[i].id) === Number(id))
+                return list[i]
+        }
+        return null
+    }
+    function verticalEditorReason() { return root.verticalEmptyReason }
+
     // Dock chrome (C03).
     property bool dockActive: false
     signal dockCommand(string command)
@@ -692,11 +852,18 @@ Rectangle {
                             Text {
                                 anchors.centerIn: parent
                                 width: Math.min(parent.width - 24, 280)
+                                // The ring's own reason while it is not live, and
+                                // the Vertical dock's empty-state reasons when the
+                                // plan has no placement to draw (so the owner
+                                // learns why a drag cannot move anything).
                                 visible: root.verticalCanvas && !root.nativeFallback
-                                         && !verticalPreview.live
-                                text: verticalPreview.reasonText !== ""
-                                      ? verticalPreview.reasonText
-                                      : qsTr("Starting the vertical canvas\u2026")
+                                         && (root.verticalEmptyReason !== ""
+                                             || !verticalPreview.live)
+                                text: root.verticalEmptyReason !== ""
+                                      ? root.verticalEmptyReason
+                                      : (verticalPreview.reasonText !== ""
+                                         ? verticalPreview.reasonText
+                                         : qsTr("Starting the vertical canvas\u2026"))
                                 color: Theme.faint
                                 font.family: Theme.uiFont
                                 font.pixelSize: Theme.fontMeta
@@ -944,6 +1111,50 @@ Rectangle {
                                 }
                                 onCropCommitted: function (id, left, top, right, bottom) {
                                     root.commitProgramCrop(id, left, top, right, bottom)
+                                }
+                            }
+
+                            // ------------------------------- vertical direct editing
+                            // The Preview's Vertical mode is the SAME editable surface as the
+                            // Vertical dock, not a read-only ring. The overlay is anchored
+                            // over the 9:16 picture rect (previewArea IS the aspect-correct
+                            // 9:16 rect in this mode; CanvasEditor's own fit/letterbox maps
+                            // plan canvas pixels into it), feeds the plan's placements and
+                            // commits through the bridge's staged setters - one write path,
+                            // no engine write until Apply. It adds no texture and no lease.
+                            CanvasEditor {
+                                id: verticalCanvasEditor
+                                objectName: "previewVerticalCanvasEditor"
+                                anchors.fill: parent
+                                visible: root.verticalEditingActive
+                                editable: visible
+                                canvasWidth: verticalBridge.canvasWidth
+                                canvasHeight: verticalBridge.canvasHeight
+                                items: root.verticalPlacementItems
+                                selectedId: root.verticalActiveId
+                                // The plan keeps float precision; the program rounds.
+                                integerPixels: false
+                                minScale: 0.01
+                                maxScale: 16
+                                cropMode: cropChip.checked
+                                onSelectionRequested: function (id) { root.verticalSelectedId = id }
+                                onSelectionCleared: {
+                                    root.verticalSelectedId = 0
+                                    cropChip.checked = false
+                                }
+                                onCropModeRequested: function (on) { cropChip.checked = on }
+                                onMoveCommitted: function (id, x, y) {
+                                    verticalBridge.setPlacementPosition(id, x, y)
+                                }
+                                onResizeCommitted: function (id, x, y, scaleX, scaleY) {
+                                    verticalBridge.setPlacementScale(id, scaleX, scaleY)
+                                    verticalBridge.setPlacementPosition(id, x, y)
+                                }
+                                onRotateCommitted: function (id, degrees) {
+                                    verticalBridge.setPlacementRotation(id, degrees)
+                                }
+                                onCropCommitted: function (id, left, top, right, bottom) {
+                                    root.commitVerticalCrop(id, left, top, right, bottom)
                                 }
                             }
 
@@ -1533,17 +1744,20 @@ Rectangle {
                         }
                     }
 
-                    // Crop mode for the program canvas overlay: the selection's
-                    // eight handles become the source's crop edges. Off for a
-                    // group or a locked source (the engine refuses group crop).
+                    // Crop mode for the canvas overlay: the selection's eight
+                    // handles become the source's crop edges. One chip for both
+                    // canvases; it follows whichever overlay is showing (the
+                    // program's sources or the vertical plan's placements). Off
+                    // for a group or a locked source (the engine refuses group
+                    // crop).
                     FerrousChip {
                         id: cropChip
                         text: qsTr("Crop")
                         checked: false
-                        enabled: programCanvasEditor.cropAvailable
+                        enabled: root.cropAvailable
                         onClicked: checked = !checked
                         Accessible.name: qsTr("Crop mode")
-                        Accessible.description: programCanvasEditor.cropAvailable
+                        Accessible.description: root.cropAvailable
                                                 ? qsTr("Turns the selection handles into the source's crop edges. "
                                                        + "Key C in the canvas toggles it. Escape leaves the canvas.")
                                                 : qsTr("Select an unlocked source with a known size to crop it. "
@@ -1551,7 +1765,7 @@ Rectangle {
 
                         HoverHandler { id: cropHover }
                         FerrousToolTip {
-                            text: programCanvasEditor.cropAvailable
+                            text: root.cropAvailable
                                   ? qsTr("Crop the selected source: drag the edges, clamped to the media")
                                   : qsTr("Select an unlocked source with a known size to crop it")
                             shown: cropHover.hovered && !verifyMode

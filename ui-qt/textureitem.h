@@ -4,16 +4,20 @@
 #include <QPointer>
 #include <QElapsedTimer>
 #include <QQuickItem>
+#include <QString>
 #include <QTimer>
+#include <QWindow>
 
 #include <QtQml/qqmlregistration.h>
 
 #include <atomic>
 
 class VideoProducer;
+class EngineBridge;
 class EnginePreviewSource;
 class TextureNode;
 class QQuickWindow;
+class QWindow;
 
 // Shared redraw driver for the preview items. Each preview used to call `update()` and
 // `window->update()` from its own 16 ms timer, so several items fired at different phases and the
@@ -74,6 +78,13 @@ constexpr qint64 kLeaseWatchdogMs = 1000;
 // (the fence is monotonic), so a late tick signal after the node's own is harmless.
 constexpr qint64 kLeaseSignalDeadlineMs = 2000;
 
+// How long a preview item whose window went away keeps its 16 ms tick running before stopping it
+// (AUDIT-PREVIEW C5). The render thread may already be inside a frame that was requested while the
+// pane was on screen and can open one prefetched lease after the item saw it go; that lease can only
+// be closed by this tick's watchdog. 2.5 s covers the lease deadlines above, then the item is fully
+// idle (no tick, no frame requests) until the window's Expose transition restarts it.
+constexpr qint64 kOffScreenTailMs = 2500;
+
 // One open prefetched lease. The render thread opens it at afterFrameEnd and releases it when the
 // frame that sampled it has been submitted; the GUI tick takes it over when no present closed it
 // for kLeaseWatchdogMs (the wrapper was abandoned). Both go through claimPreviewLease, which takes
@@ -121,6 +132,17 @@ struct PreviewLeaseClaim
 // Takes the open lease for release. Returns an empty claim when it is already taken (by the other
 // side) or nothing is open. Callable from either thread.
 PreviewLeaseClaim claimPreviewLease(PreviewLease *lease);
+
+// Raises a shared-preview slot's free value from the GUI thread: the abandoned-lease watchdog's
+// half of the C1/C2 release. `fenceHandle` is the NT handle the lease carried (the generation keeps
+// it alive), and the signal must happen before the CPU lease is released or the producer stages a
+// GPU wait on that slot that never completes.
+//
+// Exported so every ring consumer's watchdog uses the one implementation of the device discovery /
+// OpenSharedFence / Signal / Flush dance (MultiviewTextureItem is the second caller) instead of a
+// second copy of it. GUI thread only, same as the pane's tick.
+bool signalPreviewFenceFree(quintptr fenceHandle, quint64 freeValue, qint64 adapterLuid,
+                            QString *error);
 
 // QQuickItem that draws a D3D11 shared texture produced outside Qt as a normal
 // scene-graph node. Because it is ordinary QSG content, QML popups, overlays
@@ -174,6 +196,9 @@ signals:
 
 protected:
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
+    // The window's Expose transition is the only "on screen again" signal; visibilityChanged does
+    // not fire when a window is covered/uncovered by DWM or another desktop.
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private slots:
     void onTick();
@@ -183,15 +208,32 @@ private:
     void ensureRequestedSize(bool force);
     void setHasFrame(bool hasFrame);
     void reportCadence(qint64 now);
+    // Start/stop the 16 ms tick and the frame requests from the item's own state: producers, pane
+    // visibility and the window's exposure (AUDIT-PREVIEW C5). A lease the watchdog still has to
+    // close keeps the tick alive even when nothing is on screen.
+    void syncActivity();
+    void noteSurfaceExposure(bool exposed);
+    // Stops the 16 ms tick once the off-screen tail is over and nothing is outstanding, and says so
+    // once (the transition line already reported the exposure; this is the "pane is now idle" row).
+    void stopOffScreenTick();
 
     QPointer<QObject> m_producerObject;
     VideoProducer *m_producer = nullptr;
     EnginePreviewSource *m_engineSource = nullptr;
+    // The bridge whose exposure signal this item follows (the engine producer's). The item's own
+    // window is not enough for the DWM-cloaked case: Qt reports that window as exposed, so the
+    // shell signal is what stops the tick there.
+    EngineBridge *m_exposureBridge = nullptr;
 
     QTimer m_tick;
     // Paint cadence (see onTick): when the item last counted an ask. The driver paces the window
     // frames from the interval the tick reports.
     qint64 m_lastAskMs = 0;
+    // Diagnostic only: the interval the last tick computed and the pieces it was derived from, so
+    // the 1 Hz cadence line can show why a pane is on its heartbeat instead of the ring rate.
+    int m_lastIntervalMs = -1;
+    int m_lastCadenceFps = 0;
+    bool m_lastDelivering = false;
     // The pane is on screen and wants a prefetched frame: set by the tick while visible, cleared
     // when it is hidden/minimised or loses its producers. The prefetch at afterFrameEnd is gated on
     // it, so a hidden pane never keeps the ring held.
@@ -203,6 +245,10 @@ private:
     // The open lease (opened and claimed by the node; the tick's watchdog claims it on the GUI
     // thread when no present closed it).
     PreviewLease m_lease;
+    // When this item last saw itself off screen (hidden/minimised/not exposed). The tick keeps
+    // running until the bounded tail (kOffScreenTailMs) has passed with nothing outstanding, so an
+    // in-flight prefetch can still be closed; then it stops. 0 = on screen.
+    qint64 m_offScreenSinceMs = 0;
     // A generation whose CPU lease the tick had to take over but could not hand to the engine
     // inside its mutex deadline. Retried every tick; the fence was already raised, so only the
     // engine's lease count is outstanding. GUI thread only.
@@ -224,6 +270,10 @@ private:
     QString m_mappingText;
     QElapsedTimer m_mappingClock;
     bool m_hasFrame = false;
+    // The window whose Expose events this item watches, and the last exposure it saw (the transition
+    // is the only evidence line; nothing here polls).
+    QPointer<QWindow> m_filteredWindow;
+    bool m_lastSurfaceExposed = true;
     std::atomic<bool> m_connectedRenderSignals{false};
 
     // Render-thread-only state.

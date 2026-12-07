@@ -22,7 +22,7 @@ pub use ferrous_nvenc;
 pub use gpu::{
     prune_retired_shared_rings, rebuild_experiments, retired_shared_rings, share_window_device,
     CanvasTarget, DeviceTeardown, EncoderAttachment, EncoderGroupKey, EncoderGroupOptions,
-    EncoderSlotFormat, GpuCompositor, PipelineCounters, RetiredRingInfo,
+    EncoderSlotFormat, GpuCompositor, MultiviewTile, PipelineCounters, RetiredRingInfo,
 };
 pub use health::{
     classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
@@ -82,6 +82,9 @@ pub struct Renderer {
     /// Inputs of the frame in flight on the GPU, so its result can be
     /// memoised under the right key when it arrives.
     in_flight: Option<Inputs>,
+    /// See [`Renderer::set_sheet_space`]: the caller's transforms are in the multiview sheet's
+    /// pixels, not the base canvas's.
+    sheet_space: bool,
 }
 
 type Inputs = Vec<(
@@ -173,6 +176,7 @@ impl Renderer {
                 force_draw: false,
                 preview_inputs: None,
                 in_flight: None,
+                sheet_space: false,
             },
             err,
         )
@@ -222,7 +226,19 @@ impl Renderer {
 
     /// Places a base-canvas transform on the current compose size. Identity when composing at base.
     pub fn scale_transform(&self, t: Transform) -> Transform {
+        // The multiview sheet's layers are authored in the sheet's own pixels (each tile's item is
+        // already placed in its cell), so they are not a base-canvas layout to be scaled.
+        if self.sheet_space {
+            return t;
+        }
         t.scaled(self.base, self.size())
+    }
+
+    /// While set, transforms handed to the compositor are in the multiview sheet's pixels: the grid
+    /// places every tile's item in its cell itself, so [`Self::scale_transform`] leaves them alone.
+    /// The engine sets this only around its tile gathering.
+    pub fn set_sheet_space(&mut self, on: bool) {
+        self.sheet_space = on;
     }
 
     /// Composes at a new size from now on (P0-6). The base size is unchanged: transforms are still
@@ -525,13 +541,29 @@ impl Renderer {
     /// (B4); the programme and vertical targets are never memoised. `Ok(None)` when the target has no
     /// live ring (CPU backend, ring not enabled, or a ring that failed and fell back), so the
     /// caller keeps whatever path it had.
+    /// This is the studio pane's call; it composes with serial `0`. A caller whose picture can
+    /// change while every layer input stays equal (the filters pane's A/B after a LUT was rewritten
+    /// in place) uses [`Self::compose_to_target_serial`] instead.
     pub fn compose_to_target(
         &mut self,
         target: CanvasTarget,
         layers: &[Layer<'_>],
     ) -> anyhow::Result<Option<SharedPreview>> {
+        self.compose_to_target_serial(target, layers, 0)
+    }
+
+    /// [`Self::compose_to_target`] with the caller's chain serial, which is part of the preview
+    /// target's memo key: a new serial redraws even when the layers and their filter plans compare
+    /// equal (FILTERS-AB's finding 4 - a `.cube` rewritten in place at the same path yields an equal
+    /// plan and a stale picture otherwise).
+    pub fn compose_to_target_serial(
+        &mut self,
+        target: CanvasTarget,
+        layers: &[Layer<'_>],
+        serial: u64,
+    ) -> anyhow::Result<Option<SharedPreview>> {
         match &mut self.backend {
-            Backend::Gpu(g) => Ok(g.compose_side(target, layers)),
+            Backend::Gpu(g) => Ok(g.compose_side_serial(target, layers, serial)),
             Backend::Cpu(_) => Ok(None),
         }
     }
@@ -541,6 +573,99 @@ impl Renderer {
     pub fn last_side_gpu_ms(&self) -> Option<f32> {
         match &self.backend {
             Backend::Gpu(g) => g.last_side_gpu_ms(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// Enables the multiview grid's tile sheet at `size`: **one** ring at the tile-grid size, in
+    /// which every tile is composed into its own cell (tier (b) of
+    /// `docs/wip/perf/MULTIVIEW-DESIGN.md` §10).
+    ///
+    /// It is not a [`CanvasTarget`]: nothing requests it through `shared_preview_cfg`, so it cannot
+    /// put the programme compose back at the base size (`force_base`), and it never publishes into
+    /// the programme's ring.
+    pub fn enable_multiview_sheet(
+        &mut self,
+        size: (u32, u32),
+        format: SharedPreviewFormat,
+        consumers: usize,
+    ) -> anyhow::Result<()> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.enable_multiview_sheet(size, format, consumers),
+            Backend::Cpu(_) => anyhow::bail!("the CPU compositor cannot share a GPU texture"),
+        }
+    }
+
+    /// Stops composing the multiview sheet; a ring a consumer still holds stays alive.
+    pub fn disable_multiview_sheet(&mut self) {
+        if let Backend::Gpu(g) = &mut self.backend {
+            g.disable_multiview_sheet();
+        }
+    }
+
+    /// The sheet size the grid's ring is allocated at (`None` when it has no ring).
+    pub fn multiview_sheet_size(&self) -> Option<(u32, u32)> {
+        match &self.backend {
+            Backend::Gpu(g) => g.multiview_sheet_size(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// Metadata of the last slot published into the multiview sheet ring.
+    pub fn multiview_sheet(&self) -> Option<SharedPreview> {
+        match &self.backend {
+            Backend::Gpu(g) => g.multiview_sheet(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// Whether a window holds the multiview sheet ring.
+    pub fn multiview_sheet_held(&self) -> bool {
+        matches!(&self.backend, Backend::Gpu(g) if g.multiview_sheet_held())
+    }
+
+    /// Consumers the sheet ring serves per generation (0 when it has no ring).
+    pub fn multiview_sheet_consumers(&self) -> usize {
+        match &self.backend {
+            Backend::Gpu(g) => g.multiview_sheet_consumers(),
+            Backend::Cpu(_) => 0,
+        }
+    }
+
+    /// VRAM held by the sheet ring (three canvases at the sheet size).
+    pub fn multiview_sheet_vram(&self) -> Option<u64> {
+        match &self.backend {
+            Backend::Gpu(g) => g.multiview_sheet_vram(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// GPU time of the last multiview sheet pass that could be read (milliseconds), and how many
+    /// cells it drew. The per-tile cost is that time divided by the cell count.
+    pub fn last_multiview_sheet_gpu_ms(&self) -> Option<f32> {
+        match &self.backend {
+            Backend::Gpu(g) => g.last_multiview_sheet_gpu_ms(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// How many cells the last sheet compose drew.
+    pub fn multiview_sheet_drawn(&self) -> u32 {
+        match &self.backend {
+            Backend::Gpu(g) => g.multiview_sheet_drawn(),
+            Backend::Cpu(_) => 0,
+        }
+    }
+
+    /// Composes `tiles` into the multiview sheet and publishes it (no read-back, nothing on the
+    /// programme's path). A cell whose layers and serial still describe what it holds keeps its
+    /// pixels and costs nothing; every other cell is redrawn in one scissored pass.
+    pub fn compose_multiview_sheet(
+        &mut self,
+        tiles: &[MultiviewTile<'_>],
+    ) -> Option<SharedPreview> {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.compose_multiview_sheet(tiles),
             Backend::Cpu(_) => None,
         }
     }

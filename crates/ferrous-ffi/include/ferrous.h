@@ -1077,6 +1077,39 @@ FerrousCode ferrous_engine_settings_json(struct FerrousEngine *handle, char **ou
 FerrousCode ferrous_engine_collection_json(struct FerrousEngine *handle, char **out);
 
 /**
+ * Duplicates scene `from` as an independent scene and makes the copy the program scene.
+ *
+ * The copy is inserted directly after the original; the original, its index and every other
+ * scene are untouched. Item state is deep-copied with fresh ids: transforms, crop, filters,
+ * visibility, lock/keep-running, the per-source audio block, colour, show/hide transitions and
+ * group membership (remapped to the copy's ids). Vertical-canvas placements are remapped the
+ * same way. Live captures (display/window/game/camera/browser/Link/plugin sources) become
+ * `Clone` items of the originals, exactly as [`ferrous_core::SceneCollection::duplicate_scene`]
+ * does, so nothing is captured or opened twice; those clones start muted so the same audio is
+ * not mixed twice. Images, colours, text and other cheap sources are copied outright.
+ *
+ * `name` is the new scene's name, or null/empty for the default `"<name> copy"` rule
+ * (`"<name> copy 2"`, `"<name> copy 3"`, … when taken). An explicit name that another scene
+ * already uses is refused (`FERROUS_E_INVALID`): scene names are unique because nested scenes
+ * are referenced by name. An out-of-range `from` is refused the same way; a rejected call
+ * changes nothing.
+ *
+ * `out` receives a UTF-8 JSON summary `{"index":N,"name":"..."}` on success (free it with
+ * `ferrous_string_free`) and is left null on failure; it may be null when the caller only wants
+ * the mutation. The new scene is the program scene when the call returns `FERROUS_OK`.
+ *
+ * Like the other scene mutations this is cheap and synchronous (the FFI and the engine both hold
+ * the new collection when it returns): `FERROUS_E_AGAIN` while an async start is in flight,
+ * `FERROUS_E_BUSY` while a synchronous command owns the engine, `FERROUS_E_NOT_RUNNING` after a
+ * failed start.
+ *
+ * # Safety
+ * `handle` must be live; `name` must be null or NUL-terminated UTF-8; `out` must be null or
+ * writable for one `char*`.
+ */
+FerrousCode ferrous_engine_scene_duplicate_json(struct FerrousEngine *handle, uint32_t from, const char *name, char **out);
+
+/**
  * Number of scenes in the current collection (0 for a null handle).
  *
  * # Safety
@@ -1265,6 +1298,95 @@ FerrousCode ferrous_engine_watch_source(struct FerrousEngine *handle, uint64_t s
  * writable for `capacity` bytes and may be null only when `capacity` is 0.
  */
 FerrousCode ferrous_engine_source_view(struct FerrousEngine *handle, uint32_t *width, uint32_t *height, uint64_t *serial, uint8_t *out, uint32_t capacity, uint32_t *written);
+
+/**
+ * Asks the preview target to show one scene item alone — the filters pane's A/B picture — until
+ * cleared.
+ *
+ * `json` is a request document:
+ *
+ * ```json
+ * {"itemId":12,"side":1,"serial":7,
+ *  "videoFilters":[{"kind":"color_correction","enabled":true,"gamma":0.1,"contrast":0.0,
+ *                   "brightness":0.05,"saturation":0.2,"hue_shift":0.0,"opacity":1.0}]}
+ * ```
+ *
+ * - `itemId` is a scene item id from the collection (`ferrous_scene_*`/`ferrous_source_*` report
+ *   them); it must name an item, or the call is `FERROUS_E_INVALID`. The item does not have to be
+ *   visible or on air: its source is kept running while the request is live.
+ * - `side` is `0` for the original picture and `1` for the staged chain; absent means `0`.
+ * - `videoFilters` is the *staged* chain — what the user is editing, not the applied document —
+ *   in the same schema `ferrous_source_update_json` takes under `video_filters`. Both spellings
+ *   are accepted.
+ * - `serial` is the caller's edit counter. The engine keys its preview memo on it, so an accepted
+ *   edit that leaves the filter plan equal (a `.cube` rewritten in place) still redraws. Bump it
+ *   for every accepted edit, never for a refused one.
+ * - `{"itemId":0}`, `null` or a null pointer clears the request (the preview target goes back to
+ *   studio mode, or to nothing).
+ *
+ * This only stores the request; the render thread composes it on the shared `preview` ring, which
+ * the shell must enable first with [`crate::ferrous_preview_shared_enable_target`] (`"preview"`,
+ * `consumers = 1`, `max_fps = 30`) and hold with
+ * [`crate::ferrous_preview_shared_acquire_target`]. Poll
+ * [`ferrous_engine_filter_preview_status`] for the picture's serial and its stale reason.
+ *
+ * A new item or side is applied at once; a new chain for the same item and side at most once per
+ * 100 ms (the last edit wins), so the status serial can trail the caller's by up to one interval.
+ *
+ * Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle, malformed JSON, a side other than
+ * 0/1, an item id that is not in the collection, or a filter entry the schema rejects;
+ * `FERROUS_E_UNSUPPORTED` when this renderer cannot share a preview ring at all (the message says
+ * why — Direct3D 12 is required); `FERROUS_E_NOT_RUNNING` when the engine is not running;
+ * `FERROUS_E_AGAIN`/`FERROUS_E_BUSY` while it is starting or a synchronous command holds it
+ * (retry on the next tick).
+ *
+ * # Safety
+ * `handle` must be live; `json` must be null or NUL-terminated UTF-8.
+ */
+FerrousCode ferrous_engine_filter_preview_set(struct FerrousEngine *handle, const char *json);
+
+/**
+ * What the render loop last did with the request set by
+ * [`ferrous_engine_filter_preview_set`], as UTF-8 JSON:
+ *
+ * ```json
+ * {"itemId":12,"side":1,"serial":7,"active":true,"stale":false,"reason":null,
+ *  "state":"running",
+ *  "target":{"enabled":true,"supported":true,"supportReason":null,
+ *            "generation":4,"serial":91,"consumers":1,"width":1920,"height":1080}}
+ * ```
+ *
+ * - `itemId`/`side`/`serial` describe the picture that was **composed**, not the newest request:
+ *   `serial` is the edit serial the picture was drawn for. Compare it with the caller's serial —
+ *   a same-item chain edit is coalesced to one update per 100 ms, so a newer edit can be one
+ *   interval behind. `itemId: 0` means no picture has been composed for a request yet (or the
+ *   request was cleared; clearing resets this document to zeros).
+ * - `active` is true while the preview target is composing this request.
+ * - `stale` is true when the picture is not the requested chain's result, and `reason` says why:
+ *   a plugin filter (CPU only), a LUT that did not load, a background-removal model without a
+ *   mask yet, no frame from the source yet, **the studio preview owning the target** ("the studio
+ *   preview is showing the staging scene"), no ring, a coalesced edit not composed yet, or the
+ *   engine not running. Show the reason; never present a stale picture as the chain's result.
+ * - `state` is this poll's engine lifecycle (`running`/`starting`/`applying`/`failed`/`busy`).
+ * - `target` is the ring: `enabled` (a `preview` ring is requested), `supported`/`supportReason`
+ *   (whether this renderer can share one, and the engine's own words when it cannot),
+ *   `generation`/`serial`/`consumers`/`width`/`height` of the newest publication (`null` until
+ *   the first frame). `target.serial` is the ring's publication counter — not the edit serial; on
+ *   a generation change (resize, re-enable, device loss) open the new texture and clear to the
+ *   empty state.
+ *
+ * Polling is cheap and never blocks: a `try_lock` miss reports `"state":"busy"` with
+ * `active:false` instead of waiting, and nothing is recorded as an error. The returned string is
+ * owned by Rust; free it with [`crate::ferrous_string_free`] exactly once.
+ *
+ * Codes: `FERROUS_OK`; `FERROUS_E_INVALID` for a null handle or `out`; `FERROUS_E_ENGINE` if the
+ * document cannot be serialised (practically impossible; JSON escapes everything a C string
+ * cannot hold).
+ *
+ * # Safety
+ * `handle` must be live; `out` must be writable for one `char*`.
+ */
+FerrousCode ferrous_engine_filter_preview_status(struct FerrousEngine *handle, char **out);
 
 /**
  * Polls at most one event into `out`.
@@ -1458,18 +1580,38 @@ void ferrous_vcam_stop(struct FerrousEngine *handle);
 /**
  * Copies a snapshot of all outputs to `*out_json`.
  *
- * The object has `engine_state` plus `record`, `record_vertical`, `stream`, `replay`, `vcam` and
- * `link` entries. `record`/`stream`/`replay`/`vcam` each have `state`
- * (`stopped`/`starting`/`running`/`stopping`/`failed`), `active`, `target`, `path`,
- * `elapsed_secs`, `frames`, `frames_skipped`, `bytes`, `bitrate_kbps`, `speed`, `reconnecting`,
- * `connected` and `error`. `elapsed_secs`, `frames` and `bytes` come from the engine for every
- * output while it runs (the engine's own clock and counters, not the FFI's); `bytes` is the file
- * size on disk for a recording whose path is known. `record_vertical`
- * (`RecordSettings::vertical_too`) is additive and simpler: `state` (`running`/`stopped` only),
- * `active`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes` — no `target`,
- * `reconnecting`, `connected` or `error` (see `record_vertical_json`'s doc comment for why; a
- * vertical-only failure still reaches the client as a generic `FERROUS_EV_ERROR`). `link` is an
- * array of
+ * The top level has `engine_state`, `stop_bound_secs` (the worst case for a queued stop; 17 s in a
+ * release build) plus `record`, `record_vertical`, `stream`, `replay`, `vcam` and `link` entries.
+ *
+ * `record`/`stream`/`replay`/`vcam` each have:
+ * * `state` — the FFI slot state (`stopped`/`starting`/`running`/`stopping`/`failed`);
+ * * `phase` — the engine's output lifecycle (`starting`/`running`/`stopping`/`stopped`/`failed`/
+ *   `cancelled`), which adds `cancelled` and keeps a stopped-with-error visible as `failed`;
+ * * `active`, `target`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bitrate_kbps`,
+ *   `speed`, `reconnecting`, `connected`, `error`;
+ * * `bytes` — the historical counter, kept for compatibility: for a recording whose path is known
+ *   it is the current file size on disk (checked each poll); otherwise it is the engine's input
+ *   counter (bytes handed to FFmpeg's pipe, or the camera's NV12 bytes); after a stop it is the
+ *   final report size;
+ * * `bytes_output` — bytes the muxer produced (FFmpeg's `size=`), monotonic, 0 until its first
+ *   progress line. This is the number to show as "written"; `bytes` is the file-size/input side;
+ * * `replay` — `null` unless this is a running replay output; then
+ *   `{segments, segments_retained, segment_secs, bytes, seconds}` (whole seconds of held history);
+ * * `last_stop` — `null` until the output stops, then
+ *   `{status, bytes, frames, elapsed_secs, drift_ms, error}`. `status` is `stopped`,
+ *   `stopped-with-error` or `cancelled`; `drift_ms` is `null` until both an audio and a video
+ *   timeline reached the muxer, positive when video runs ahead of audio. A full disk is
+ *   `status: "stopped-with-error"` with the disk text in `error` (the engine does not retry it);
+ * * `stop_seq` — increments once per completed stop. It is unchanged by a second stop on an
+ *   already-stopped output, so a shell can raise exactly one completion notification per stop.
+ *
+ * `elapsed_secs`, `frames` and `bytes` come from the engine for every output while it runs (the
+ * engine's own clock and counters, not the FFI's). `record_vertical` (`RecordSettings::vertical_too`)
+ * is additive and simpler: `state` (`running`/`stopped` only), `phase`, `active`, `path`,
+ * `elapsed_secs`, `frames`, `frames_skipped`, `bytes`, `bytes_output`, `last_stop` — no `target`,
+ * `reconnecting`, `connected`, `replay` or `error` (see `record_vertical_json`'s doc comment for
+ * why; a vertical-only failure still reaches the client as a generic `FERROUS_EV_ERROR`). `link` is
+ * an array of
  * running Ferrous Link entries: senders keep their keys (`name`, `port`, `clients`, `frames_sent`,
  * `frames_dropped`, `frames_skipped`, `bytes_sent`, `kbps`, `quality`), and each running receiver
  * adds an entry with `"role": "receiver"`, `source_id`, `sender` and `receiver_quality` (the

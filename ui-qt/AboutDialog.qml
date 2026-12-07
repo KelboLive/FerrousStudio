@@ -23,11 +23,12 @@ import QtQuick.Layouts
 //     FERROUS_LOG_DIR (enginebridge.h:514-519). This shell has no crash-reporter
 //     UI (docs/QT-UI-INVENTORY.md:76,180), so the log is the crash record;
 //   * update state: UpdateBridge performs the user-initiated check against the
-//     same GitHub endpoint the egui app uses (app/src/update.rs:12), and the
-//     live result, the compared versions and a plain reason for every failure
-//     are bridge properties. Nothing checks at startup, and nothing is ever
-//     downloaded or installed. Release downloads publish SHA-256 hashes in
-//     SHA256SUMS and in the release note (docs/BETA-RUNBOOK.md steps 12-13).
+//     signed update-manifest channel: it fetches update.json and its detached
+//     signature (two requests), verifies the Ed25519 signature locally with a
+//     public key compiled into the app, and reports. Nothing checks at startup,
+//     nothing is downloaded or installed, and a verification or network failure
+//     is an error state, never "up to date". Release downloads publish SHA-256
+//     hashes in SHA256SUMS and in the release note (docs/BETA-RUNBOOK.md steps 12-13).
 //
 // The only action outside the update check opens the existing diagnostics
 // bundle dialog, which builds a local zip the operator shares himself. No
@@ -79,7 +80,7 @@ FerrousDialog {
     // reason and is never dressed up as "up to date".
     function updateStatusText() {
         if (updateBridge.state === "checking")
-            return qsTr("Checking GitHub for the latest release…")
+            return qsTr("Checking the update channel for a signed manifest…")
         if (updateBridge.state === "error")
             return updateBridge.reason !== "" ? updateBridge.reason
                                               : qsTr("The check could not be completed.")
@@ -163,8 +164,9 @@ FerrousDialog {
             implicitHeight: Theme.controlMd
             enabled: updateBridge.canCheck
             Accessible.name: qsTr("Check for updates")
-            Accessible.description: qsTr("Asks GitHub for the latest Ferrous Studio release. "
-                                         + "One request; nothing is downloaded or installed.")
+            Accessible.description: qsTr("Fetches the signed update manifest and its signature "
+                                         + "from the update channel, verifies it on this computer, "
+                                         + "and reports. Nothing is downloaded or installed.")
             onClicked: updateBridge.checkNow()
         },
         FerrousButton {
@@ -320,6 +322,21 @@ FerrousDialog {
                         lineHeight: Theme.leadingTable
                         lineHeightMode: Text.FixedHeight
                     }
+
+                    Text {
+                        width: parent.width
+                        text: qsTr("The complete corresponding source for this build is at "
+                                   + "https://github.com/KelboLive/FerrousStudio . The tag or "
+                                   + "commit it was built from is named in "
+                                   + "licenses/Ferrous-SOURCE.md beside the application, which "
+                                   + "also carries the written offer.")
+                        color: Theme.muted
+                        font.family: Theme.uiFont
+                        font.pixelSize: Theme.fontTable
+                        wrapMode: Text.WordWrap
+                        lineHeight: Theme.leadingTable
+                        lineHeightMode: Text.FixedHeight
+                    }
                 }
 
                 Rectangle {
@@ -442,7 +459,10 @@ FerrousDialog {
 
                     Text {
                         width: parent.width
-                        text: qsTr("The check runs only when you ask; nothing runs at startup.")
+                        text: qsTr("The check runs only when you ask; nothing runs at startup. It "
+                                   + "fetches the channel's manifest and signature, verifies the "
+                                   + "signature with a key built into this app, and shows only what "
+                                   + "the signed manifest says.")
                         color: Theme.faint
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontMeta
@@ -453,19 +473,25 @@ FerrousDialog {
                         visible: updateBridge.canOpenRelease
                         text: qsTr("Open release page")
                         compact: true
-                        Accessible.name: qsTr("Open the release page on GitHub")
-                        Accessible.description: qsTr("Opens the release's web page in your "
-                                                     + "browser. Nothing is downloaded or installed.")
+                        Accessible.name: qsTr("Open the release notes page")
+                        Accessible.description: qsTr("Opens the signed manifest's notes page in "
+                                                     + "your browser. Nothing is downloaded or installed.")
                         onClicked: updateBridge.openReleasePage()
                     }
 
                     Text {
                         width: parent.width
-                        text: qsTr("The check sends this build's version and nothing else: no "
-                                   + "account, machine or scene data. It never downloads, verifies "
-                                   + "or installs a file. Release downloads publish SHA-256 hashes "
-                                   + "in SHA256SUMS and in the release note; compare them before "
-                                   + "running the installer.")
+                        text: qsTr("The check fetches update.json and update.json.sig from the "
+                                   + "update channel: two requests, carrying this build's version "
+                                   + "and nothing else — no account, machine or scene data. The "
+                                   + "Ed25519 signature is checked on this computer against a public "
+                                   + "key built into the app before any result is shown, so an "
+                                   + "edited manifest or one signed with another key is reported as "
+                                   + "an error; the line above names the cause. An error means the "
+                                   + "channel could not be reached, or its manifest was refused "
+                                   + "before anything was shown. Nothing is downloaded or installed. "
+                                   + "Release downloads publish SHA-256 hashes in SHA256SUMS and "
+                                   + "in the release note; compare them before running the installer.")
                         color: Theme.muted
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.fontTable

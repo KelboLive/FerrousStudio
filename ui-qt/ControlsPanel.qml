@@ -233,6 +233,12 @@ Rectangle {
     readonly property bool streamWorking: controlsBridge.stream.pending
                                           || controlsBridge.stream.state === "starting"
                                           || controlsBridge.stream.state === "stopping"
+    // OUTPUT-LIFECYCLE.md §2: the stream's muxed counter (empty until FFmpeg's first size= line)
+    // and the terminal report, which decides whether the stop line is a warning.
+    readonly property string streamWritten: root.writtenText(controlsBridge.stream)
+    readonly property bool streamStopError: controlsBridge.stream.hasLastStop
+                                            && String(controlsBridge.stream.lastStop.status)
+                                               === "stopped-with-error"
     readonly property int runningCount: (controlsBridge.record.state === "running" ? 1 : 0)
                                         + (controlsBridge.stream.state === "running" ? 1 : 0)
                                         + (controlsBridge.replay.state === "running" ? 1 : 0)
@@ -276,6 +282,20 @@ Rectangle {
         if (gb >= 1)
             return gb.toFixed(1) + " GB"
         return (value / 1048576).toFixed(1) + " MB"
+    }
+
+    // OUTPUT-LIFECYCLE.md §2: the muxed counter (`bytes_output`) is the number the shell shows as
+    // "written". It is 0 until FFmpeg's first `size=` line, so nothing is claimed before it exists
+    // — and `bytes` (the historical piped/file counter) is not printed next to it, so one output
+    // never shows two sizes.
+    function writtenText(slot) {
+        return slot && slot.bytesOutput > 0 ? root.humanBytes(slot.bytesOutput) : ""
+    }
+
+    // The engine's own stop bound from the outputs document (17 s in a release build), never a
+    // shell constant. It is the tooltip's last line wherever a stop can be pending or reported.
+    function stopBoundLine() {
+        return qsTr("A stop finalises for up to %1 s.").arg(controlsBridge.stopBoundSecs.toFixed(0))
     }
 
     function rateText(kbps) {
@@ -508,7 +528,7 @@ Rectangle {
         readonly property bool failed: row.state === "failed"
         // The sub-line warns only while the output is *not* working: a media
         // problem found mid-recording must not turn the live timer amber.
-        readonly property bool warningLine: row.failed
+        readonly property bool warningLine: row.failed || row.stopError
                                             || (!row.running && !row.starting && !row.stopping
                                                 && row.blockedReason !== "")
         // A running output can always be stopped; a starting one can be
@@ -521,11 +541,71 @@ Rectangle {
                                             : row.blockedDetail !== "" ? row.blockedDetail
                                             : row.blockedReason
 
+        // OUTPUT-LIFECYCLE.md §2: the lifecycle the existing 4 Hz outputs snapshot already carries,
+        // merged into this row's one sub-line (the whole sentence is in its tooltip). Nothing new
+        // is sampled — no timer, no FFI call — and the line is a static Text, not a Tab stop.
+        readonly property bool working: row.starting || row.stopping
+        readonly property bool live: row.running || row.working
+        // The muxed "written" counter. The camera has no useful byte count for a viewer (the status
+        // bar made the same call), so it keeps the lifecycle word instead.
+        readonly property string written: row.slot !== null && row.slot.id !== "vcam"
+                                          ? root.writtenText(row.slot) : ""
+        // Replay only: the ring's whole held history is what this output has instead of a file, and
+        // the retained segments are the ring's real shape (`seconds` alone hides that).
+        readonly property string held: row.slot !== null && row.slot.id === "replay"
+                                       && row.slot.replaySeconds > 0
+                                       ? qsTr("%1 s held").arg(row.slot.replaySeconds) : ""
+        readonly property bool hasLastStop: row.slot !== null && row.slot.hasLastStop
+        // A stopped-with-error is `phase: failed` with `state: stopped`; the terminal report is the
+        // authority, and it is the one that stays amber.
+        readonly property bool stopError: row.hasLastStop
+                                          && String(row.slot.lastStop.status)
+                                             === "stopped-with-error"
+
         implicitHeight: Math.max(Theme.rowForm, Theme.rowDock + Theme.space2 * 2)
         color: Theme.surface
         radius: Theme.radiusSm
         border.width: Theme.borderWidth
         border.color: Theme.lineSoft
+
+        // The terminal stop report as the sub-line. `lastStopText` is display-ready and opens with
+        // the bridge's uppercase title; the row already names the output, so the title is dropped
+        // (never the size, the drift or the error, which are the whole point of the line).
+        function stopText() {
+            if (!row.slot || !row.slot.hasLastStop)
+                return ""
+            const text = row.slot.lastStopText
+            const prefix = row.slot.title + " "
+            return prefix.length > 1 && text.indexOf(prefix) === 0
+                   ? text.substring(prefix.length) : text
+        }
+
+        // The whole line plus the facts it elides: the engine phase, the muxed size, the replay
+        // ring's segments and the stop report, closed by the engine's stop bound.
+        function factsTooltip() {
+            if (!row.slot)
+                return ""
+            const lines = []
+            lines.push(root.outputName(row.slot) + ": "
+                       + (row.slot.phase !== "" ? row.slot.phase : row.state))
+            if (row.slot.bytesOutput > 0 && row.slot.id !== "vcam")
+                lines.push(qsTr("Muxed: %1").arg(root.humanBytes(row.slot.bytesOutput)))
+            if (row.slot.id === "replay" && row.slot.replaySeconds > 0) {
+                lines.push(qsTr("Held: %1 s · %2 of %3 segments · %4 s each")
+                           .arg(row.slot.replaySeconds)
+                           .arg(row.slot.replaySegmentsRetained)
+                           .arg(row.slot.replaySegments)
+                           .arg(row.slot.replaySegmentSecs))
+                lines.push(qsTr("Ring: %1").arg(root.humanBytes(row.slot.replayBytes)))
+            }
+            if (row.hasLastStop && row.slot.lastStopText !== "")
+                lines.push(row.slot.lastStopText)
+            // A stop report replaces the arming line on screen, never the fact it carried.
+            if (!row.live && row.offText !== "" && row.blockedReason === "")
+                lines.push(row.offText)
+            lines.push(root.stopBoundLine())
+            return lines.join("\n")
+        }
 
         function detailText() {
             if (!row.slot)
@@ -533,20 +613,26 @@ Rectangle {
             if (row.failed)
                 return row.slot.error !== "" ? row.slot.error : qsTr("start failed")
             if (row.starting || row.stopping)
-                return row.slot.stateLabel
+                return row.written !== ""
+                       ? row.slot.stateLabel + " · " + row.written
+                       : row.slot.stateLabel
             if (row.running) {
                 let text = row.slot.summary
                 if (text === "idle")
                     text = row.slot.elapsedText
-                if (row.slot.id === "record") {
-                    const size = root.humanBytes(row.slot.bytes)
-                    if (size !== "")
-                        text += (text !== "" ? " · " : "") + size
-                }
+                if (row.written !== "")
+                    text += (text !== "" ? " · " : "") + row.written
+                if (row.held !== "")
+                    text += (text !== "" ? " · " : "") + row.held
                 return text
             }
             if (row.blockedReason !== "")
                 return row.blockedReason
+            // Stopped: the newest fact is the stop report (final size, drift, or the error and
+            // "not retried"). The completion toast is transient; this line is the dock's record.
+            const stopped = row.stopText()
+            if (stopped !== "")
+                return stopped
             return row.offText
         }
 
@@ -590,9 +676,10 @@ Rectangle {
                     font.pixelSize: Theme.fontMeta
                     elide: Text.ElideRight
                     FerrousToolTip {
-                        text: parent.text
+                        text: row.factsTooltip()
                         shown: detailHover.hovered
-                                         && (row.warningLine || detail.truncated)
+                                         && (row.warningLine || detail.truncated || row.live
+                                             || row.hasLastStop)
                     }
 
                     HoverHandler { id: detailHover }
@@ -813,6 +900,16 @@ Rectangle {
                                     font.family: Theme.monoFont
                                     font.pixelSize: Theme.fontHeading
                                     font.weight: Font.DemiBold
+
+                                    FerrousToolTip {
+                                        text: qsTr("Stream phase: %1").arg(controlsBridge.stream.phase)
+                                              + (root.streamWritten !== ""
+                                                 ? qsTr("\n%1 written").arg(root.streamWritten) : "")
+                                              + "\n" + root.stopBoundLine()
+                                        shown: streamStateHover.hovered
+                                    }
+
+                                    HoverHandler { id: streamStateHover }
                                 }
 
                                 Item { Layout.fillWidth: true }
@@ -820,6 +917,7 @@ Rectangle {
                                 Text {
                                     visible: root.streamLive
                                     text: controlsBridge.stream.stateLabel
+                                          + (root.streamWritten !== "" ? " · " + root.streamWritten : "")
                                     color: root.streamTone
                                     font.family: Theme.monoFont
                                     font.pixelSize: Theme.fontMicro
@@ -858,6 +956,28 @@ Rectangle {
                                 wrapMode: Text.WordWrap
                             }
                         }
+                    }
+
+                    // The stream's terminal stop line (OUTPUT-LIFECYCLE §2): the completion toast is
+                    // transient, this is the dock's record of it — final size, drift, or the error
+                    // and "not retried". One line, a static Text (no Tab stop, no timer); the
+                    // tooltip repeats the report and carries the engine's stop bound.
+                    Text {
+                        Layout.fillWidth: true
+                        visible: !root.streamLive && !root.streamWorking && !root.streamFailed
+                                 && controlsBridge.stream.hasLastStop
+                        text: controlsBridge.stream.lastStopText
+                        color: root.streamStopError ? Theme.warn : Theme.faint
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMeta
+                        elide: Text.ElideRight
+
+                        FerrousToolTip {
+                            text: controlsBridge.stream.lastStopText + "\n" + root.stopBoundLine()
+                            shown: streamStopHover.hovered
+                        }
+
+                        HoverHandler { id: streamStopHover }
                     }
 
                     FerrousButton {

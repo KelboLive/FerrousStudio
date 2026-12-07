@@ -68,6 +68,7 @@ pub use capture::{
 pub use engine::{
     ferrous_engine_apply_settings, ferrous_engine_apply_settings_async,
     ferrous_engine_collection_json, ferrous_engine_create, ferrous_engine_destroy,
+    ferrous_engine_filter_preview_set, ferrous_engine_filter_preview_status,
     ferrous_engine_gpu_timestamps, ferrous_engine_last_error, ferrous_engine_renderer,
     ferrous_engine_scene_count, ferrous_engine_set_collection, ferrous_engine_set_gpu_timestamps,
     ferrous_engine_set_system_monitor, ferrous_engine_settings_json, ferrous_engine_source_view,
