@@ -627,3 +627,31 @@ Consequence for a cut: the only full-suite evidence is for the committed tree at
 in-flight engine/preview/studio/Link batch has no `--verify`, budget, soak or package run against it.
 Commit and gate it, or park it, before quoting any of the rows above for a release. The checklist that
 turns these rows into an ordered run is `docs/RELEASE-CHECKLIST.md`.
+
+### 2026-12-07 - performance batch landed; live ingest proven on loopback
+
+The performance batch is committed on top of `bf54d86`: `e3b36fb` (A3 Lanczos hoist + A2 vertical
+fused NV12), `fda2306` (Link C1-C5: audio denominator, send-queue gauges, per-picture hand-off
+latency, stale JPEG drop, idle ring release, C9 counters), `52d29d6` (engine teardown detach/join +
+`AcquireTarget` guard; the preview cadence attempt is parked, not shipped), `3ca2e4d` (results +
+adversarial review), `93b5e27`/`9a2af5c` (stream_probe + loopback proof), `339bfbd` (release docs and
+licences) and `227d0ee` (machine-readable bench tools + `bench-all`).
+
+Gates: full `--verify` **505 ticks / 0 failures / 634.8 s**, 185 assertions, composition
+176/226/186/182, a11y 140 stops / 0 unnamed (`verify-perf2.err.log`); `pipeline-budget` **PASS**, six
+scenes, 281.1 s, encode work 1.02 -> 0.78 ms, counters identical; Link 2-minute soak **PASS**
+(hand-off p50 29 / p95 50 ms over 3,580 pictures, queue 0 KB/cuts, audio 0.999 over connected time,
+reconnect 1.87 s, 0 drops). Render matrix and the not-measured list are in
+`docs/wip/perf/RESULTS-PERF-BATCH.md`; the review that found the teardown P0 and the C5 resume-latency
+bug is `docs/wip/perf/REVIEW-PERF-BATCH.md`.
+
+**Live ingest on loopback (first receiver proof):** `stream_probe` streamed 10 s to
+`ffmpeg -listen 1`; probe `started=true first_frame_ms=83 seconds_streamed=10.010 frames=295
+stop_result=ok reconnects=0`, listener exit 0, `ferrous-listen.flv` **7,446,738 bytes**, ffprobe
+`h264 1280x720 @ 30/1` + `aac`, duration **10.136 s**. That proves handshake/FLV/H.264/start-stop;
+a real service key is still owed, and `docs/wip/perf/STREAM-PROBE.md` says what the probe cannot prove.
+
+**Still owed:** a release-mode `bench-all` run on a frozen commit (the first Quick run is recorded as a
+dev run with `-Pending preview`: `ui-qt\build\bench\run-20261207-165035Z-227d0ee3cf45.json`), the live
+GPU four-state series, the 30-minute packaged soak, installer/clean-VM install, hardware matrix,
+NVDA/mixed-DPI, soundboard audible run, and the preview C1/C2 redesign (parked with measurements).

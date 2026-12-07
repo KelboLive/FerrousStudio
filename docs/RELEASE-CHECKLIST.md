@@ -61,42 +61,22 @@ git tag --points-at HEAD
 
 ## 0.2 Decide the in-flight batch before freezing
 
-At the time of writing the tree carries, on top of `bf54d86`:
+The performance batch is **committed** on top of `bf54d86` (in order): `e3b36fb` (render A3/A2),
+`fda2306` (Link C1-C5), `52d29d6` (Qt teardown detach/join + parked-preview doc), `3ca2e4d` (results
+and review docs), `93b5e27` + `9a2af5c` (stream_probe + loopback proof), `339bfbd` (release docs and
+licences) and `227d0ee` (bench tools and `bench-all`). Its gates: full `--verify` 505 ticks /
+0 failures / 634.8 s (185 assertions, `verify-perf2.err.log`), `pipeline-budget` PASS in 6 scenes
+(281.1 s), a 2-minute Link soak PASS, and the render matrix in
+`docs/wip/perf/RESULTS-PERF-BATCH.md`.
 
-```text
- M crates/ferrous-engine/src/lib.rs
- M crates/ferrous-ffi/src/outputs.rs
- M crates/ferrous-link/examples/link_soak.rs
- M crates/ferrous-link/src/lib.rs
- M crates/ferrous-link/src/receiver.rs
- M crates/ferrous-link/src/sender.rs
- M crates/ferrous-link/src/timing.rs
- M crates/ferrous-render/src/gpu.rs
- M tools/soak-link.ps1
- M ui-qt/enginebridge.cpp
- M ui-qt/enginebridge.h
- M ui-qt/studiobridge.cpp
- M ui-qt/studiobridge.h
- M ui-qt/textureitem.cpp
- M ui-qt/textureitem.h
- M ui-qt/verticalpreviewcontroller.cpp
- M ui-qt/verticalpreviewcontroller.h
-?? crates/ferrous-engine/examples/stream_probe.rs
-?? docs/BENCH-AUTOMATION.md
-?? docs/wip/perf/STREAM-PROBE.md
-?? tools/bench-all.ps1
-```
+The preview consumer C1/C2 experiment is **not** part of the batch: it was reverted to `bf54d86` and
+parked with its measurements in `docs/wip/perf/PREVIEW-CADENCE-ATTEMPT.md`. Do not resurrect it for a
+release without a new measurement.
 
-`git diff --stat` on those 17 files is +2,269 / −304 lines across the engine, the GPU compositor, Link,
-the studio bridge, the preview texture item and the vertical preview controller. **None of it is gated
-by the last `--verify`, `pipeline-budget`, soak or package run.** Either commit it with its own gates
-(Phase 1–3) before the freeze, or park it on a branch and cut from `bf54d86`. Do not ship a
-half-committed tree (`BETA-RELEASE.md` §8.5).
+Before the freeze, `git status --porcelain` must still print nothing. If any of these commits is
+reverted or amended, re-run Phases 1-3. Do not ship a half-committed tree (`BETA-RELEASE.md` section
+8.5).
 
-The untracked files are release evidence, not scratch: `crates/ferrous-engine/examples/stream_probe.rs`
-+ `docs/wip/perf/STREAM-PROBE.md` (Phase 2.6) and `tools/bench-all.ps1` + `docs/BENCH-AUTOMATION.md`
-(Phase 2.2). Commit them with the release branch, or the evidence commands in this checklist do not
-exist in the frozen tree.
 
 ## 0.3 Prove the frozen commit produced the artifacts
 
@@ -239,11 +219,18 @@ pwsh -File tools/bench-all.ps1 -Mode Soak
   - `pipeline-budget` keeps its own baseline (`tools/pipeline-budget-baseline.json`) and its own
     comparison logic; `bench-all` re-runs it rather than duplicating the rules.
 - **Evidence:** `<OutDir>\run-*.json` (authoritative), `run-*.md`, `logs\<stamp>\`.
-- **Status: OWED** — `ui-qt\build\bench` does not exist in the tree; no `run-*.json` has been produced.
+- **Release rule:** a release run must **not** use `-Pending`; assert the run JSON has `pending: []`
+  (and `params.pending: []`). A pended phase runs but withholds its gate, so it is evidence, not a pass.
+- **Status: RECORDED (dev run, not a release run)** — `bench-all -Mode Quick -Pending preview
+  -UpdateBaseline` on `227d0ee` produced `ui-qt\build\bench\run-20261207-165035Z-227d0ee3cf45.json`
+  (and `.md`): render_bench PASS (7 scenes), pipeline_budget PASS (six scenes, 276 s), preview
+  PENDING at 125-126 compositor fps vs a 60 fps ring. The baseline was created by that run
+  (`ui-qt\build\bench\baseline.json`). Because `-Pending preview` was used, **this is not a release
+  run**: a release run must omit `-Pending` and its JSON must show `pending: []`.
 
-Notes on flags that do **not** exist: `bench-all` has no `-Seconds`; its duration flags are
-`-MeasureSec` (per scene), `-LinkMinutes` (default 2) and `-AvMinutes` (default 30). `render_bench` has
-a fixed 3 s internal warm-up and no argv for it, so a different `-WarmupSec` warns there.
+Notes on flags: `bench-all` has no `-Seconds`; its duration flags are `-MeasureSec` (per scene),
+`-LinkMinutes` (default 2) and `-AvMinutes` (default 30). `render_bench` has `--warmup <sec>` now (the
+harness passes it); `-Pending <phase>` is only for development and is forbidden in a release run.
 
 ## 2.3 Pipeline budget on its own
 
@@ -334,6 +321,11 @@ cargo run --release -p ferrous-engine --example stream_probe -- `
   Pass: `format_name=flv`; `h264` video (or `hevc` if `--encoder hevc_nvenc` was accepted) at the
   requested size/rate; `aac` audio; duration ≈ the requested window. `ffprobe` is **not** in the
   payload — use the one on `PATH`/`dist\`.
+- **Measured 2026-12-07 (loopback, PROVEN):** `started=true`, `first_frame_ms=83`,
+  `seconds_streamed=10.010`, 295 frames, `stop_result=ok`, `reconnects=0`; the listener exited 0 and
+  wrote a **7,446,738-byte FLV**, ffprobe `h264 1280x720 @ 30/1` + `aac`, duration **10.136 s**.
+  This proves the handshake, FLV mux, H.264 encode and the start/stop/flush path. The real-service-key
+  row below is still OWED (it is the only test of the service's own auth/ingest rules).
 - **Real service key** (the only way to test the service's own ingest): use a throwaway/unlisted key,
   never a production one. The last path segment is the key and is printed masked:
 
@@ -887,7 +879,7 @@ Owner decisions:    version scheme (BETA-RELEASE §8.1) = ______ ; publish path 
 | 2.3 Pipeline budget | exit 0, six scenes | log | RECORDED |
 | 2.4 GPU attribution | studio / projector / transition series | CSVs | OWED |
 | 2.5 Link soak | `RESULT=PASS` 30 min | `report.txt` | PARTIAL (2 min) |
-| 2.6 Live ingest | probe PASS + ffprobe flv/h264/aac; real key | `stream-proof.json`, ffprobe output | OWED |
+| 2.6 Live ingest | probe PASS + ffprobe flv/h264/aac; real key | `stream-proof.json`, ffprobe output | PARTIAL — loopback PROVEN 2026-12-07 (7,446,738-byte FLV, h264 1280x720@30 + aac); real key OWED |
 | 3. Package | audit passed, zip written, 15 DLLs | packaging log, `launch-summary.txt` | PARTIAL |
 | 3.5 Bundled FFmpeg | pinned version + hash + licence | terminal output | PARTIAL |
 | 4. Installer | `Successful compile`; guard | `iscc.log`, Setup | PARTIAL (older payload) |
