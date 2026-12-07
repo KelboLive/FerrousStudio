@@ -26,8 +26,15 @@ Rectangle {
     property bool checked: false
     signal clicked()
 
-    height: 22
-    width: label.implicitWidth + Theme.space3 * 2
+    // `.chip{padding:3px 8px}` at 100 %: the text ramp scales, so the box must
+    // too, or a 200 % label overflows a 22 px pill (seen in the a11y capture).
+    // Size through implicitWidth/implicitHeight: a RowLayout sizes children by
+    // their implicit width, so a bare `width:` binding made the pill collapse
+    // to zero inside the prevbar and overlap its neighbour.
+    implicitHeight: Theme.scaled(22)
+    implicitWidth: label.implicitWidth + Theme.scaled(8) * 2
+    width: implicitWidth
+    height: implicitHeight
     radius: Theme.pill(height)
     border.width: Theme.borderWidth
     color: chip.checked || chip.tone === "acc"

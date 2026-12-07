@@ -222,32 +222,26 @@ Rectangle {
                     onClicked: addMenu.open()
                 }
 
-                Menu {
+                FerrousMenu {
                     id: addMenu
                     parent: addButton
                     y: addButton.height + 2
                     width: 230
 
-                    background: Rectangle {
-                        color: Theme.surface
-                        radius: Theme.radiusSm
-                        border.width: 1
-                        border.color: Theme.border
-                    }
-
                     Repeater {
                         model: root.addMenuModel()
 
-                        MenuItem {
+                        FerrousMenuItem {
                             id: addMenuItem
                             required property var modelData
 
                             text: modelData.header ? modelData.label.toUpperCase()
                                                    : modelData.label
                             enabled: !modelData.header
-                            font.pixelSize: Theme.scaled(modelData.header ? 9 : 11)
-                            font.bold: modelData.header
-                            font.family: Theme.uiFont
+                            // Kit section label: uppercase micro faint, 22 px
+                            // (the old per-call-site 9 px bold font was inert
+                            // once the row became a FerrousMenuItem).
+                            section: modelData.header
                             onTriggered: {
                                 if (!modelData.header)
                                     root.addFilter(modelData.id)
@@ -261,9 +255,9 @@ Rectangle {
                         }
                     }
 
-                    MenuSeparator { visible: filtersBridge.planned.length > 0 }
+                    FerrousMenuRule { visible: filtersBridge.planned.length > 0 }
 
-                    MenuItem {
+                    FerrousMenuItem {
                         visible: filtersBridge.planned.length > 0
                         enabled: false
                         text: filtersBridge.planned.length + " planned filter(s) hidden"

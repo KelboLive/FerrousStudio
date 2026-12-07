@@ -556,32 +556,25 @@ Rectangle {
                 label: qsTr("More source actions")
                 onTriggered: sourcesHeaderMenu.open()
 
-                Menu {
+                FerrousMenu {
                     id: sourcesHeaderMenu
                     parent: sourcesMoreKey
                     y: sourcesMoreKey.height
                     width: Theme.scaled(220)
 
-                    background: Rectangle {
-                        color: Theme.popupFill
-                        radius: Theme.radiusSm
-                        border.width: Theme.borderWidth
-                        border.color: Theme.border
-                    }
-
-                    MenuItem {
+                    FerrousMenuItem {
                         text: qsTr("Rename source")
                         enabled: root.selectedSourceId >= 0
                         onTriggered: root.beginRenameSelected()
                     }
 
-                    MenuItem {
+                    FerrousMenuItem {
                         text: qsTr("Group selected")
                         enabled: root.groupTargets().length > 0
                         onTriggered: root.groupSelected()
                     }
 
-                    MenuItem {
+                    FerrousMenuItem {
                         text: qsTr("Ungroup")
                         enabled: {
                             const row = root.selectedRow()
@@ -590,7 +583,7 @@ Rectangle {
                         onTriggered: root.ungroupSelected()
                     }
 
-                    MenuItem {
+                    FerrousMenuItem {
                         text: qsTr("Remove source")
                         enabled: engineBridge.sources.length > 0
                         onTriggered: root.removeSelected()
@@ -829,11 +822,10 @@ Rectangle {
         }
     }
 
-    // Row context menu: Group / Ungroup / New empty group / Collapse. Built from the shared button,
-    // no stock menu control; it opens at the pointer and closes on any pick or outside click.
-    Popup {
+    // Row context menu: Group / Ungroup / New empty group / Collapse, on the kit menu surface.
+    // It opens at the pointer and closes on any pick or outside click (the Menu default policy).
+    FerrousMenu {
         id: rowMenu
-        padding: Theme.space2
         modal: false
         focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
@@ -841,107 +833,83 @@ Rectangle {
 
         function openAt(item, x, y) {
             const point = item.mapToItem(root, x, y)
+            // A Menu sizes its content when it opens; the old hand-rolled popup
+            // had its height already. Clamp after open() — both assignments land
+            // in the same event-loop turn, before paint.
+            rowMenu.open()
             rowMenu.x = Math.max(Theme.space2, Math.min(root.width - rowMenu.width - Theme.space2,
                                                          point.x))
             rowMenu.y = Math.max(Theme.space2, Math.min(root.height - rowMenu.height - Theme.space2,
                                                          point.y))
-            rowMenu.open()
         }
 
         readonly property var current: root.selectedRow()
         readonly property bool onGroup: current !== null && current.isGroup === true
 
-        background: Rectangle {
-            color: Theme.popupFill
-            radius: Theme.radiusSm
-            border.width: Theme.borderWidth
-            border.color: Theme.border
+        FerrousMenuItem {
+            text: root.multiIds.length > 1 ? qsTr("Group selected (%1)").arg(root.multiIds.length)
+                                           : qsTr("Group selected")
+            enabled: root.groupTargets().length > 0
+            onTriggered: {
+                rowMenu.close()
+                root.groupSelected()
+            }
         }
-
-        contentItem: ColumnLayout {
-            spacing: Theme.space1
-
-            FerrousButton {
-                Layout.fillWidth: true
-                text: root.multiIds.length > 1 ? qsTr("Group selected (%1)").arg(root.multiIds.length)
-                                               : qsTr("Group selected")
-                compact: true
-                enabled: root.groupTargets().length > 0
-                onClicked: {
-                    rowMenu.close()
-                    root.groupSelected()
-                }
+        FerrousMenuItem {
+            text: qsTr("Ungroup")
+            enabled: rowMenu.onGroup
+            onTriggered: {
+                rowMenu.close()
+                root.ungroupSelected()
             }
-            FerrousButton {
-                Layout.fillWidth: true
-                text: qsTr("Ungroup")
-                compact: true
-                enabled: rowMenu.onGroup
-                onClicked: {
-                    rowMenu.close()
-                    root.ungroupSelected()
-                }
+        }
+        FerrousMenuItem {
+            text: qsTr("New empty group")
+            onTriggered: {
+                rowMenu.close()
+                root.newEmptyGroup()
             }
-            FerrousButton {
-                Layout.fillWidth: true
-                text: qsTr("New empty group")
-                compact: true
-                onClicked: {
-                    rowMenu.close()
-                    root.newEmptyGroup()
-                }
+        }
+        FerrousMenuItem {
+            text: qsTr("Properties…")
+            enabled: rowMenu.current !== null
+            onTriggered: {
+                rowMenu.close()
+                root.sourcePropertiesRequested(Number(rowMenu.current.id))
             }
-            FerrousButton {
-                Layout.fillWidth: true
-                text: qsTr("Properties…")
-                compact: true
-                enabled: rowMenu.current !== null
-                onClicked: {
-                    rowMenu.close()
-                    root.sourcePropertiesRequested(Number(rowMenu.current.id))
-                }
+        }
+        FerrousMenuItem {
+            text: qsTr("Filters…")
+            enabled: rowMenu.current !== null
+            onTriggered: {
+                rowMenu.close()
+                root.sourceFiltersRequested(Number(rowMenu.current.id))
             }
-            FerrousButton {
-                Layout.fillWidth: true
-                text: qsTr("Filters…")
-                compact: true
-                enabled: rowMenu.current !== null
-                onClicked: {
-                    rowMenu.close()
-                    root.sourceFiltersRequested(Number(rowMenu.current.id))
-                }
+        }
+        FerrousMenuItem {
+            text: qsTr("Move up")
+            enabled: rowMenu.current !== null && root.selectedIndex > 0
+            onTriggered: {
+                rowMenu.close()
+                root.moveSelectedBy(-1)
             }
-            FerrousButton {
-                Layout.fillWidth: true
-                text: qsTr("Move up")
-                compact: true
-                enabled: rowMenu.current !== null && root.selectedIndex > 0
-                onClicked: {
-                    rowMenu.close()
-                    root.moveSelectedBy(-1)
-                }
+        }
+        FerrousMenuItem {
+            text: qsTr("Move down")
+            enabled: rowMenu.current !== null && root.selectedIndex < root.rows.length - 1
+            onTriggered: {
+                rowMenu.close()
+                root.moveSelectedBy(1)
             }
-            FerrousButton {
-                Layout.fillWidth: true
-                text: qsTr("Move down")
-                compact: true
-                enabled: rowMenu.current !== null && root.selectedIndex < root.rows.length - 1
-                onClicked: {
-                    rowMenu.close()
-                    root.moveSelectedBy(1)
-                }
-            }
-            FerrousButton {
-                Layout.fillWidth: true
-                visible: rowMenu.onGroup
-                text: rowMenu.current !== null && rowMenu.current.collapsed === true
-                      ? qsTr("Expand") : qsTr("Collapse")
-                compact: true
-                onClicked: {
-                    rowMenu.close()
-                    engineBridge.setSourceCollapsed(Number(rowMenu.current.id),
-                                                    !(rowMenu.current.collapsed === true))
-                }
+        }
+        FerrousMenuItem {
+            visible: rowMenu.onGroup
+            text: rowMenu.current !== null && rowMenu.current.collapsed === true
+                  ? qsTr("Expand") : qsTr("Collapse")
+            onTriggered: {
+                rowMenu.close()
+                engineBridge.setSourceCollapsed(Number(rowMenu.current.id),
+                                                !(rowMenu.current.collapsed === true))
             }
         }
     }

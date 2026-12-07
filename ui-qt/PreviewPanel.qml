@@ -148,15 +148,15 @@ Rectangle {
             currentIndex: view.mode
             model: [
                 {
-                    label: qsTr("Studio"), width: 60,
+                    label: qsTr("Studio"), width: Theme.scaled(60),
                     accessibleName: qsTr("Studio frame: program and the vertical target")
                 },
                 {
-                    label: qsTr("Program"), width: 66,
+                    label: qsTr("Program"), width: Theme.scaled(66),
                     accessibleName: qsTr("Program frame only")
                 },
                 {
-                    label: qsTr("Vertical"), width: 64,
+                    label: qsTr("Vertical"), width: Theme.scaled(64),
                     accessibleName: qsTr("Vertical guide over the program")
                 }
             ]
@@ -179,11 +179,11 @@ Rectangle {
                 segmentHeight: Theme.controlSm
                 model: [
                     {
-                        label: qsTr("Horizontal"), width: 78,
+                        label: qsTr("Horizontal"), width: Theme.scaled(78),
                         accessibleName: qsTr("Horizontal canvas")
                     },
                     {
-                        label: qsTr("Vertical"), width: 68,
+                        label: qsTr("Vertical"), width: Theme.scaled(68),
                         accessibleName: qsTr("Vertical canvas")
                     }
                 ]
@@ -744,9 +744,11 @@ Rectangle {
                         // so the schematic would be a drawing of the thing next to it.
                         visible: view.mode === 0 && !root.verticalCanvas
                         // `.duo`'s second track is 72 px, bottom-aligned with the program
-                        // screen (`align-items:end`, ui-studio-v4.html:84).
-                        Layout.preferredWidth: 72
-                        Layout.maximumWidth: 72
+                        // screen (`align-items:end`, ui-studio-v4.html:84). The track is
+                        // text-scale aware: its own tag and Fade key are text, so a fixed
+                        // 72 px elided them at 200 %.
+                        Layout.preferredWidth: Theme.scaled(72)
+                        Layout.maximumWidth: Theme.scaled(72)
                         Layout.alignment: Qt.AlignBottom
                         // `.wedge{display:grid;gap:6px}` (ui-studio-v4.html:92).
                         spacing: 6
@@ -754,8 +756,8 @@ Rectangle {
                         // 9:16 at the 72 px track is 128 px tall. On a short stage the
                         // frame keeps its aspect and both sides give way, so the Fade key
                         // never leaves the row.
-                        readonly property real screenHeight: Math.max(0, Math.min(72 * 16 / 9,
-                                                                                stage.height - wedge.spacing - 24))
+                        readonly property real screenHeight: Math.max(0, Math.min(Theme.scaled(72) * 16 / 9,
+                                                                                stage.height - wedge.spacing - Theme.scaled(24)))
                         readonly property real screenWidth: screenHeight * 9 / 16
 
                         // `.scr.pvw{aspect-ratio:9/16;border:1px solid rgba(255,192,77,.55)}`
@@ -923,9 +925,9 @@ Rectangle {
                 // the rate stays a plain Rectangle so it never enters the focus
                 // chain or answers a press.
                 Rectangle {
-                    Layout.preferredHeight: 22
+                    Layout.preferredHeight: Theme.scaled(22)
                     Layout.alignment: Qt.AlignVCenter
-                    implicitWidth: rateLabel.implicitWidth + Theme.space3 * 2
+                    implicitWidth: rateLabel.implicitWidth + Theme.scaled(8) * 2
                     radius: Theme.pill(height)
                     color: "transparent"
                     border.width: Theme.borderWidth

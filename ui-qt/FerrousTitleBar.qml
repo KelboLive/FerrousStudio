@@ -27,6 +27,22 @@ TitleBarBase {
     Accessible.role: Accessible.ToolBar
     Accessible.name: qsTr("%1 panel header").arg(root.title)
 
+    // The mockup's header is one row at 100 % on a 1440 px window. Docks can be
+    // far narrower and Windows text size runs to 225 %, so the row degrades in
+    // a stated order instead of painting over its neighbours (the a11y text-size
+    // case at 200 % caught exactly that): the kicker elides first, then the lead
+    // actions drop (the preview's frame switch), then the right actions; the
+    // Float/Close keys stay, because they are the only way to close a dock.
+    // `clip` is the last line of defence for anything the budgets miss.
+    clip: true
+
+    readonly property int kickerMin: Theme.scaled(24)
+
+    function fits(extra) {
+        return root.width >= root.kickerMin + extra + actions.implicitWidth
+                           + keys.width + Theme.space3 * 4
+    }
+
     // The dock's name: the mockup's `.kicker` — 9 px uppercase tracked faint,
     // brighter while this dock holds focus. The mockup sets 9.5 px; Qt 6.8.3
     // drops a fractional pixelSize, so 9 (Theme.qml's integer ramp).
@@ -37,7 +53,7 @@ TitleBarBase {
         anchors.left: parent.left
         anchors.leftMargin: Theme.space3 + Theme.space1
         anchors.verticalCenter: parent.verticalCenter
-        width: Math.min(implicitWidth, actions.x - x - Theme.space3)
+        width: Math.max(0, Math.min(implicitWidth, actions.x - x - Theme.space3))
         text: DockActions.kickerFor(root.title) !== "" ? DockActions.kickerFor(root.title)
                                                        : root.title
         color: root.isFocused ? Theme.text : Theme.faint
@@ -59,6 +75,8 @@ TitleBarBase {
         anchors.leftMargin: Theme.space2 + 1   // mockup .dockh gap: 7px
         anchors.verticalCenter: parent.verticalCenter
         spacing: Theme.space1 + 1              // mockup .dockh gap: 7px
+        // Dropped before anything else when the row cannot hold it (see fits()).
+        visible: root.fits(lead.implicitWidth)
 
         Loader {
             sourceComponent: DockActions.leadComponentFor(root.title)
@@ -75,6 +93,9 @@ TitleBarBase {
         anchors.right: keys.left
         anchors.verticalCenter: parent.verticalCenter
         spacing: Theme.space1
+        // Second to go, after the lead row (see fits()).
+        visible: root.width >= actions.implicitWidth + keys.width
+                            + root.kickerMin + Theme.space3 * 3
 
         Loader {
             sourceComponent: DockActions.componentFor(root.title)

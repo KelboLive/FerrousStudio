@@ -767,7 +767,7 @@ Rectangle {
         }
     }
 
-    Menu {
+    FerrousMenu {
         id: padContext
         property string padId: ""
 
@@ -775,23 +775,16 @@ Rectangle {
             popup(x, y);
         }
 
-        background: Rectangle {
-            color: Theme.popupFill
-            radius: Theme.radiusSm
-            border.width: Theme.borderWidth
-            border.color: Theme.border
-        }
-
-        MenuItem {
+        FerrousMenuItem {
             text: qsTr("Edit pad")
             onTriggered: root.openEditor(padContext.padId)
         }
-        MenuItem {
+        FerrousMenuItem {
             text: qsTr("Preview")
             onTriggered: root.previewPad(padContext.padId)
         }
-        MenuSeparator {}
-        MenuItem {
+        FerrousMenuRule { }
+        FerrousMenuItem {
             text: qsTr("Remove pad")
             onTriggered: root.removePad(padContext.padId)
         }

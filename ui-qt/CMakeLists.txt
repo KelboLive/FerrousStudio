@@ -209,7 +209,6 @@ set(FERROUS_QML_FILES
     FerrousDialog.qml
     TransitionEditor.qml
     SceneTransitionDialog.qml
-    DockRail.qml
     TabBtn.qml
     FerrousMenu.qml
     FerrousMenuItem.qml

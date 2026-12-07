@@ -633,30 +633,23 @@ Rectangle {
     }
 
     // Scene context menu: rename, the per-scene transition override, remove.
-    Menu {
+    FerrousMenu {
         id: sceneMenu
         width: 220
 
-        background: Rectangle {
-            color: Theme.popupFill
-            radius: Theme.radiusSm
-            border.width: Theme.borderWidth
-            border.color: Theme.border
-        }
-
-        MenuItem {
+        FerrousMenuItem {
             text: qsTr("Rename scene")
             enabled: root.contextIndex >= 0
             onTriggered: root.beginRenameAt(root.contextIndex)
         }
 
-        MenuItem {
+        FerrousMenuItem {
             text: qsTr("Scene transition…")
             enabled: root.contextIndex >= 0
             onTriggered: root.openSceneTransition(root.contextIndex)
         }
 
-        MenuItem {
+        FerrousMenuItem {
             text: qsTr("Move up")
             enabled: root.contextIndex > 0
             onTriggered: {
@@ -665,7 +658,7 @@ Rectangle {
             }
         }
 
-        MenuItem {
+        FerrousMenuItem {
             text: qsTr("Move down")
             enabled: root.contextIndex >= 0 && root.contextIndex < engineBridge.scenes.length - 1
             onTriggered: {
@@ -674,9 +667,9 @@ Rectangle {
             }
         }
 
-        MenuSeparator { }
+        FerrousMenuRule { }
 
-        MenuItem {
+        FerrousMenuItem {
             text: qsTr("Remove scene")
             enabled: root.contextIndex >= 0 && engineBridge.scenes.length > 1
             onTriggered: {

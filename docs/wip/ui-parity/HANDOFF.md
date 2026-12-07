@@ -230,3 +230,29 @@ true 0 dB (90.9 %) rather than the mockup's arbitrary 78 %; the master fader is 
 shows only its readout) so the shipped post-mix gain is not stranded; the Transition and Fade keys
 are present-but-disabled per D1/D2; the outputs table appears only in the wide stats layout; glow
 shadows in the mockup are solid colours (no blur passes).
+
+### 2026-12-06 — remaining UI work: kit menus, dead rail retired, text-scale robustness
+
+* **Menus.** Every stock `Menu` / `MenuItem` / `MenuSeparator` in the shell is now
+  `FerrousMenu` / `FerrousMenuItem` / `FerrousMenuRule`: the Scenes context menu; the Sources
+  header `⋯` menu and the row menu (the latter was a hand-rolled `Popup` of `FerrousButton`s that
+  merely looked like a menu — its `openAt()` now clamps after `open()`, because a Menu sizes its
+  content on open); the ChannelStrip channel menu including the nested "Mix tracks" submenu
+  (widened to the kit's row minimum); the Filters add-menu including its dynamic `Repeater` rows;
+  the Soundboard pad menu. `FerrousMenuItem` gained a `section` mode (22 px, uppercase micro
+  faint) so the Filters group headers keep reading as sections.
+* **Dead rail retired.** `DockRail.qml` had no call sites after the header fold; the file and its
+  `CMakeLists.txt` entry are gone.
+* **Text scale.** The 200 % case caught the folded header painting over its neighbouring docks.
+  `FerrousTitleBar` now degrades in a stated order — kicker elides, then the lead actions drop,
+  then the right actions; Float/Close stay — with `clip` as the backstop. Preview's segment
+  widths, the chip metrics (including the rate readout), and the PVW wedge track width now follow
+  the text ramp; `FerrousChip` sizes through `implicitWidth` (a bare `width:` made a RowLayout
+  collapse it to zero).
+* **Open policy question for the polish pass:** at 200 % text the default 176 / 226 / 186 px
+  columns are still the mockup's 100 % geometry, so the stats dock clips its values. Scaling the
+  default columns with the text ramp (and re-fitting when the scale changes) is a layout-policy
+  decision, not a mechanical fix.
+* **Evidence.** Full `--verify` after this batch: **670 ticks / 0 failures / 832.9 s**; text cases
+  432–436 PASS; captures `parity-full-normal.png` (100 %, unchanged) and `a11y-text-200.png`
+  (headers clean, chips/wedge sized).

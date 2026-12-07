@@ -1113,20 +1113,13 @@ Item {
     }
 
     // ------------------------------------------------------------- menu
-    Menu {
+    FerrousMenu {
         id: channelMenu
         parent: root
         width: 190
         title: root.label
 
-        background: Rectangle {
-            color: Theme.popupFill
-            radius: Theme.radiusSm
-            border.width: Theme.borderWidth
-            border.color: Theme.border
-        }
-
-        MenuItem {
+        FerrousMenuItem {
             text: "Mute channel"
             visible: !root.master
             checkable: true
@@ -1134,7 +1127,7 @@ Item {
             onTriggered: root.muteToggled()
         }
 
-        MenuItem {
+        FerrousMenuItem {
             text: "Solo channel"
             visible: !root.master
             checkable: true
@@ -1144,27 +1137,30 @@ Item {
 
         // The row's single key cycles monitoring only while it is on; switching
         // monitoring on has to stay reachable.
-        MenuItem {
+        FerrousMenuItem {
             text: "Monitor: " + root.monitorLabel
             visible: !root.master
             onTriggered: root.monitorCycled()
         }
 
-        MenuItem {
+        FerrousMenuItem {
             text: "Solo silences every other channel; mute still wins"
             visible: !root.master
             enabled: false
         }
 
-        Menu {
+        FerrousMenu {
             title: "Mix tracks"
             visible: !root.master
-            width: 160
+            // FerrousMenuItem's floor is Theme.scaled(180); the plate adds its own
+            // Theme.space2 inset on each side, so a 160 px menu clipped the rows
+            // (and elided "Track N" at raised text sizes).
+            width: Theme.scaled(180) + Theme.space2 * 2
 
             Repeater {
                 model: 6
 
-                MenuItem {
+                FerrousMenuItem {
                     text: "Track " + (index + 1)
                     checkable: true
                     checked: (root.tracks & (1 << index)) !== 0
@@ -1173,32 +1169,32 @@ Item {
             }
         }
 
-        MenuSeparator { visible: !root.master }
+        FerrousMenuRule { visible: !root.master }
 
-        MenuItem {
+        FerrousMenuItem {
             text: "Delay \u221210 ms"
             visible: !root.master
             enabled: root.delayMs > 0
             onTriggered: root.delayChanged(Math.max(0, root.delayMs - 10))
         }
 
-        MenuItem {
+        FerrousMenuItem {
             text: "Delay +10 ms"
             visible: !root.master
             enabled: root.delayMs < 5000
             onTriggered: root.delayChanged(Math.min(5000, root.delayMs + 10))
         }
 
-        MenuItem {
+        FerrousMenuItem {
             text: "Reset delay"
             visible: !root.master
             enabled: root.delayMs > 0
             onTriggered: root.delayChanged(0)
         }
 
-        MenuSeparator { visible: !root.master }
+        FerrousMenuRule { visible: !root.master }
 
-        MenuItem {
+        FerrousMenuItem {
             text: "Clear clip latch"
             enabled: root.clipped
             onTriggered: root.clipCleared()

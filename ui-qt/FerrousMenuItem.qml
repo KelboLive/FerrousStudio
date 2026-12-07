@@ -11,8 +11,12 @@ MenuItem {
 
     // Right-aligned hint, e.g. "Ctrl+," (display only; the shortcut itself lives in Main.qml).
     property string hint: ""
+    // A section label, not an action (the Filters add-menu's group headers):
+    // uppercase micro faint, 22 px, no hover/highlight, ignored by the pointer.
+    // Call sites still set enabled: false; this only owns the type treatment.
+    property bool section: false
 
-    implicitHeight: Theme.rowDock
+    implicitHeight: item.section ? Theme.scaled(22) : Theme.rowDock
     implicitWidth: Math.max(Theme.scaled(180),
                             labelText.implicitWidth + hintText.implicitWidth
                             + Theme.space6 + Theme.space7 + Theme.space4)
@@ -45,9 +49,13 @@ MenuItem {
             anchors.rightMargin: Theme.space3
             anchors.verticalCenter: parent.verticalCenter
             text: item.text
-            color: item.highlighted ? Theme.text : Theme.muted
-            font.family: Theme.uiFont
-            font.pixelSize: Theme.fontBody
+            color: item.section ? Theme.faint
+                                : (item.highlighted ? Theme.text : Theme.muted)
+            font.family: item.section ? Theme.monoFont : Theme.uiFont
+            font.pixelSize: item.section ? Theme.fontMicro : Theme.fontBody
+            font.weight: item.section ? Font.DemiBold : Font.Normal
+            font.capitalization: item.section ? Font.AllUppercase : Font.MixedCase
+            font.letterSpacing: item.section ? 0.9 : 0
             elide: Text.ElideRight
         }
 

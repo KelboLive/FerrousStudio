@@ -131,7 +131,7 @@ Rectangle {
         property string kind: ""
         property string value: ""
 
-        implicitWidth: Math.min(Theme.scaled(220), ctxRow.implicitWidth + Theme.space5)
+        implicitWidth: Math.min(Theme.scaled(220), ctxRow.implicitWidth + Theme.scaled(18))   // .ctx padding: 4px 9px
         implicitHeight: Theme.scaled(24)
         radius: Theme.pill(height)
         color: Theme.surface
@@ -176,7 +176,7 @@ Rectangle {
         property string tooltip: ""
         property bool warn: false
 
-        implicitWidth: numText.implicitWidth + Theme.space5
+        implicitWidth: numText.implicitWidth + Theme.scaled(16)   // .chip padding: 3px 8px
         implicitHeight: Theme.scaled(22)
         radius: Theme.pill(height)
         color: num.warn ? Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.12) : "transparent"

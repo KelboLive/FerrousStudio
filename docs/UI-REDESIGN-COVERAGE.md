@@ -21,9 +21,11 @@ Written against `ui-qt/` at 69 QML files / ~41 800 lines (2026-12-05).
 Every dock gets the same frame: one 30 px header with a tracked uppercase kicker, the dock's own
 actions beside it (registered through `DockActions.qml` — `register` / `registerLead` /
 `registerKicker`), a 1 px rule underneath, and named Float/Close title keys (`FerrousTitleBar.qml`
-loaded through `FerrousViewFactory`). No dock draws a second rail row. The tab strip is the shell's
-own `FerrousTabBar.qml`; only the splitter handles are still KDDW's. The old `⋯` overflow menu is
-retired everywhere.
+loaded through `FerrousViewFactory`). No dock draws a second rail row. When a dock is too narrow,
+or Windows text size is raised (125–225 %), the row degrades instead of overlapping its
+neighbours: the kicker elides, then the lead actions drop, then the right actions; the Float/Close
+keys stay. The tab strip is the shell's own `FerrousTabBar.qml`; only the splitter handles are
+still KDDW's. The old `⋯` overflow menu is retired everywhere.
 
 | Dock | File | Status | Notes |
 |---|---|---|---|
