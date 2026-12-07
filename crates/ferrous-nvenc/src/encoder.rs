@@ -1138,6 +1138,16 @@ impl Worker {
     }
 
     fn encode(&mut self, input: usize, bitstream: usize, pts: u64) -> anyhow::Result<()> {
+        // Encode submission, timed with a monotonic clock for the Stats dock's ENCODE readout (and
+        // the engine's `encode_ms`). Two `Instant::now()` calls per picture; what the number covers
+        // is documented on [`Stats::record_encode`].
+        let started = Instant::now();
+        let result = self.submit(input, bitstream, pts);
+        self.stats.record_encode(started.elapsed());
+        result
+    }
+
+    fn submit(&mut self, input: usize, bitstream: usize, pts: u64) -> anyhow::Result<()> {
         let mapped = self.mapped_input(input)?;
         let buffer_format = self.inputs[input]
             .as_ref()

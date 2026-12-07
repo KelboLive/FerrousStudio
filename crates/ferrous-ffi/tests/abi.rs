@@ -1866,6 +1866,7 @@ fn stats_json_reports_pipeline_counters_and_rejects_null_arguments() {
             "max_frame_ms",
             "gpu_timestamps",
             "gpu_ms",
+            "encode_ms",
             "gpu_wait_ms",
             "gpu_stalls",
             "lagged_frames",

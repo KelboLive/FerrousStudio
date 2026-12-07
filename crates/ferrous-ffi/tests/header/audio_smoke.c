@@ -13,6 +13,7 @@
 LAYOUT_CHECK(sizeof(FerrousAudioChannel) == 216, channel_is_216_bytes);
 LAYOUT_CHECK(sizeof(FerrousAudioLevels) == 32, levels_is_32_bytes);
 LAYOUT_CHECK(sizeof(FerrousAudioStrip) == 248, strip_is_248_bytes);
+LAYOUT_CHECK(sizeof(FerrousAudioMasterLimiter) == 16, master_limiter_is_16_bytes);
 LAYOUT_CHECK(FERROUS_AUDIO_ID_LEN == 64, id_len);
 LAYOUT_CHECK(FERROUS_AUDIO_NAME_LEN == 128, name_len);
 
@@ -29,6 +30,10 @@ void ferrous_audio_header_signatures(void) {
     FerrousCode (*muted)(FerrousEngine *, const char *, uint8_t) = ferrous_audio_set_muted;
     FerrousCode (*tracks)(FerrousEngine *, const char *, uint32_t) = ferrous_audio_set_tracks;
     FerrousCode (*monitor)(FerrousEngine *, const char *, uint8_t) = ferrous_audio_set_monitor;
+    FerrousCode (*master_monitor)(FerrousEngine *, uint8_t) =
+        ferrous_audio_set_master_monitor;
+    FerrousCode (*limiter)(FerrousEngine *, FerrousAudioMasterLimiter *) =
+        ferrous_audio_master_limiter;
     FerrousCode (*delay)(FerrousEngine *, const char *, uint32_t) = ferrous_audio_set_delay_ms;
     FerrousCode (*state)(FerrousEngine *, char **) = ferrous_audio_state_json;
     FerrousCode (*devices)(char **) = ferrous_audio_devices_json;
@@ -39,6 +44,6 @@ void ferrous_audio_header_signatures(void) {
                    FERROUS_AUDIO_MONITOR_AND_OUTPUT};
     (void)count; (void)get; (void)levels; (void)master; (void)snapshot; (void)volume;
     (void)balance; (void)muted; (void)tracks; (void)monitor; (void)delay; (void)state;
-    (void)devices;
+    (void)devices; (void)master_monitor; (void)limiter;
     (void)kinds; (void)modes;
 }

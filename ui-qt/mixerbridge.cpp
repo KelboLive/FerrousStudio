@@ -76,6 +76,133 @@ bool MixerBridge::deviceFfiAvailable() const
     return m_engine != nullptr && m_engine->audioDeviceFfiAvailable();
 }
 
+bool MixerBridge::masterMonitorAvailable() const
+{
+    return m_setMasterMonitor != nullptr;
+}
+
+bool MixerBridge::limiterAvailable() const
+{
+    return m_masterLimiter != nullptr;
+}
+
+QString MixerBridge::masterMonitorLabel() const
+{
+    switch (m_masterMonitorMode) {
+    case 1: return QStringLiteral("MON ONLY");
+    case 2: return QStringLiteral("MON+OUT");
+    default: return QStringLiteral("OFF");
+    }
+}
+
+QString MixerBridge::masterMonitorStatus() const
+{
+    if (!masterMonitorAvailable())
+        return QStringLiteral("master monitor: entry point missing");
+    switch (m_masterMonitorMode) {
+    case 1:
+        return QStringLiteral("master monitor: the limited master only (channel sends muted)");
+    case 2:
+        return QStringLiteral("master monitor: the limited master plus every channel send");
+    default:
+        return QStringLiteral("master monitor: off (channel sends only)");
+    }
+}
+
+double MixerBridge::limiterReductionFraction() const
+{
+    if (m_limiterReductionDb <= 0.0)
+        return 0.0;
+    return std::clamp(m_limiterReductionDb / kLimiterFullScaleDb, 0.0, 1.0);
+}
+
+QString MixerBridge::limiterThresholdText() const
+{
+    return QStringLiteral("%1 dB").arg(m_limiterThresholdDb, 0, 'f', 1);
+}
+
+QString MixerBridge::limiterReductionText() const
+{
+    return QStringLiteral("\u2212%1 dB").arg(m_limiterReductionDb, 0, 'f', 1);
+}
+
+QString MixerBridge::limiterStatus() const
+{
+    if (!limiterAvailable())
+        return QStringLiteral("limiter: entry point missing");
+    if (!m_limiterEnabled)
+        return QStringLiteral("limiter: bypassed");
+    if (m_limiterReductionDb <= 0.05)
+        return QStringLiteral("limiter: %1 ceiling \u00b7 not limiting")
+            .arg(limiterThresholdText());
+    return QStringLiteral("limiter: %1 ceiling \u00b7 holding %2")
+        .arg(limiterThresholdText(), limiterReductionText());
+}
+
+void MixerBridge::resolveAudioExtras()
+{
+    if (m_extrasResolved || m_engine == nullptr)
+        return;
+    // The engine DLL is loaded by EngineBridge with PreventUnloadHint; reopening the same path
+    // only bumps its refcount, so this can never unload the module the engine runs in.
+    const QString path = m_engine->libraryPath();
+    if (path.isEmpty())
+        return;
+    if (m_extraLibrary == nullptr) {
+        auto *library = new QLibrary(path, this);
+        library->setLoadHints(QLibrary::PreventUnloadHint);
+        m_extraLibrary = library;
+    }
+    m_setMasterMonitor = reinterpret_cast<AudioSetMasterMonitorFn>(
+        m_extraLibrary->resolve("ferrous_audio_set_master_monitor"));
+    m_masterLimiter = reinterpret_cast<AudioMasterLimiterFn>(
+        m_extraLibrary->resolve("ferrous_audio_master_limiter"));
+    m_extrasResolved = true;
+    qInfo().noquote() << "[mixer] master monitor FFI:"
+                      << (m_setMasterMonitor != nullptr ? "present" : "missing")
+                      << "| limiter FFI:"
+                      << (m_masterLimiter != nullptr ? "present" : "missing");
+    emit masterMonitorChanged();
+    emit limiterChanged();
+}
+
+void MixerBridge::setMasterMonitorFromState(int mode)
+{
+    // A DLL that predates the field leaves the mode at Off and the key hidden
+    // (`masterMonitorAvailable` is false), so no control is drawn for it.
+    if (mode < 0 || mode > 2)
+        mode = 0;
+    if (m_masterMonitorMode == mode)
+        return;
+    m_masterMonitorMode = mode;
+    emit masterMonitorChanged();
+}
+
+void MixerBridge::applyLimiterReading(const FerrousAudioMasterLimiter &reading)
+{
+    const bool enabled = reading.enabled != 0;
+    const double threshold = reading.threshold_db;
+    const double reduction = reading.reduction_db > 0.0 ? reading.reduction_db : 0.0;
+    const bool changed = m_limiterEnabled != enabled
+                         || std::abs(m_limiterThresholdDb - threshold) > 0.001
+                         || std::abs(m_limiterReductionDb - reduction) > 0.02;
+    m_limiterEnabled = enabled;
+    m_limiterThresholdDb = threshold;
+    m_limiterReductionDb = reduction;
+    if (changed)
+        emit limiterChanged();
+}
+
+void MixerBridge::clearLimiter()
+{
+    const bool had = !qFuzzyCompare(m_limiterReductionDb + 1.0, 1.0) || !m_limiterEnabled;
+    m_limiterEnabled = true;
+    m_limiterThresholdDb = -0.8;
+    m_limiterReductionDb = 0.0;
+    if (had)
+        emit limiterChanged();
+}
+
 bool MixerBridge::loudnessAvailable() const
 {
     return m_engine != nullptr && m_engine->loudnessFfiAvailable();
@@ -410,6 +537,11 @@ void MixerBridge::onEngineEpochChanged()
     }
     setMasterLevels(FerrousAudioLevels{});
     clearLoudness();
+    clearLimiter();
+    if (m_masterMonitorMode != 0) {
+        m_masterMonitorMode = 0;
+        emit masterMonitorChanged();
+    }
     emit devicesChanged();
     emit deviceChanged();
     emit soloChanged();
@@ -432,6 +564,10 @@ void MixerBridge::onEngineStatusChanged()
         m_devicesRequested = true;
         refreshDevices();
     }
+    // The master monitor and limiter exports are resolved from the DLL the engine loaded; retried
+    // until the path is known (the engine load is asynchronous).
+    if (available())
+        resolveAudioExtras();
     updateTimers();
     updateStatus();
     emit statusChanged();
@@ -586,6 +722,14 @@ void MixerBridge::pollMeters()
     }
 
     setMasterLevels(master);
+    // The limiter readout is non-destructive, so it shares the meter timer: one extra struct read
+    // per tick, no meter signal consumed.
+    if (limiterAvailable() && m_engine->running()) {
+        FerrousAudioMasterLimiter reading{};
+        reading.struct_size = static_cast<quint32>(sizeof(FerrousAudioMasterLimiter));
+        if (m_masterLimiter(m_engine->audioHandle(), &reading) == FERROUS_OK)
+            applyLimiterReading(reading);
+    }
     emit metersChanged();
 
     m_snapshotText = QStringLiteral("strips=%1 master=%2")
@@ -700,6 +844,28 @@ void MixerBridge::pollState()
     if (mutedNow != m_masterMuted) {
         m_masterMuted = mutedNow;
         emit masterMuteChanged();
+    }
+
+    // Master monitor: 0 off, 1 monitor only, 2 monitor and output. Missing on a DLL
+    // that predates it, which leaves the ◉ key hidden rather than dead.
+    const QJsonValue monitorValue = object.value(QStringLiteral("master_monitor"));
+    m_masterMonitorInJson = monitorValue.isDouble();
+    setMasterMonitorFromState(monitorValue.isDouble() ? monitorValue.toInt(0) : 0);
+
+    // The limiter's own block repeats the same numbers the meter-rate read returns; used only when
+    // ferrous_audio_master_limiter is missing (an older DLL) so the threshold is still real.
+    const QJsonValue limiterValue = object.value(QStringLiteral("master_limiter"));
+    if (!limiterAvailable() && limiterValue.isObject()) {
+        const QJsonObject limiter = limiterValue.toObject();
+        if (limiter.contains(QStringLiteral("threshold_db"))) {
+            FerrousAudioMasterLimiter reading{};
+            reading.enabled = limiter.value(QStringLiteral("enabled")).toBool(true) ? 1 : 0;
+            reading.threshold_db =
+                static_cast<float>(limiter.value(QStringLiteral("threshold_db")).toDouble(-0.8));
+            reading.reduction_db =
+                static_cast<float>(limiter.value(QStringLiteral("reduction_db")).toDouble(0.0));
+            applyLimiterReading(reading);
+        }
     }
 
     bool soloChangedNow = false;
@@ -1178,6 +1344,66 @@ void MixerBridge::setMasterMuted(bool muted)
         m_masterMuted = muted;
         emit masterMuteChanged();
     }
+}
+
+void MixerBridge::setMasterMonitorMode(int mode)
+{
+    if (mode < 0 || mode > 2)
+        return;
+    if (m_engine == nullptr || !masterMonitorAvailable()) {
+        setLastError(QStringLiteral("audio_set_master_monitor: entry point missing"));
+        return;
+    }
+    FerrousEngine *handle = m_engine->audioHandle();
+    if (handle == nullptr) {
+        setLastError(QStringLiteral("audio_set_master_monitor: the engine is not running"));
+        return;
+    }
+    const qint32 code = m_setMasterMonitor(handle, static_cast<quint8>(mode));
+    if (code != FERROUS_OK) {
+        setLastError(QStringLiteral("audio_set_master_monitor: %1 - %2")
+                         .arg(EngineBridge::codeName(code), m_engine->ffiError()));
+        return;
+    }
+    // Optimistic: the next 2 Hz state tick confirms it, exactly like the master mute.
+    setMasterMonitorFromState(mode);
+    qInfo().noquote() << "[mixer] master monitor:" << masterMonitorLabel();
+    updateStatus();
+}
+
+void MixerBridge::cycleMasterMonitor()
+{
+    if (!masterMonitorAvailable())
+        return;
+    setMasterMonitorMode((m_masterMonitorMode + 1) % 3);
+}
+
+int MixerBridge::engineMasterMonitorMode()
+{
+    if (m_engine == nullptr)
+        return -1;
+    QString json;
+    if (m_engine->audioStateJson(&json) != FERROUS_OK)
+        return -1;
+    const QJsonObject object = QJsonDocument::fromJson(json.toUtf8()).object();
+    const QJsonValue value = object.value(QStringLiteral("master_monitor"));
+    return value.isDouble() ? value.toInt(0) : -1;
+}
+
+QString MixerBridge::limiterReport()
+{
+    const QJsonObject root{
+        { "available", limiterAvailable() },
+        { "enabled", m_limiterEnabled },
+        { "thresholdDb", m_limiterThresholdDb },
+        { "reductionDb", m_limiterReductionDb },
+        { "fraction", limiterReductionFraction() },
+        { "masterMonitorAvailable", masterMonitorAvailable() },
+        { "masterMonitorMode", m_masterMonitorMode },
+        { "masterMonitorLabel", masterMonitorLabel() },
+        { "masterMonitorInJson", m_masterMonitorInJson },
+    };
+    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
 }
 
 void MixerBridge::resetLoudness()

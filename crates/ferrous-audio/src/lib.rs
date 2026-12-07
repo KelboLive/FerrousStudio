@@ -15,6 +15,35 @@
 //! the per-channel faders (linear 0..=2, 1.0 = 0 dB). At unity the hot loop is unchanged
 //! (no extra multiply), so a mixer that never touches it costs nothing.
 //!
+//! # Master monitor
+//! [`Mixer::set_master_monitor`] is a **separate tap**, not a channel mode: it decides what the
+//! monitor device plays from the *post-fader, post-limiter* master bus (track 1). It never reads
+//! or writes any channel's [`MonitorMode`], so toggling it cannot move a per-channel `◉`.
+//!
+//! * `Off` — the monitor device plays the sum of the channels whose own mode is monitoring (the
+//!   behaviour before this mode existed).
+//! * `MonitorOnly` — the monitor device plays **only** the limited master; the per-channel
+//!   monitor sum is not sent while this mode is on (the channels keep their modes and resume
+//!   unchanged when it is switched off).
+//! * `MonitorAndOutput` — the monitor device plays the per-channel monitor sum **plus** the
+//!   limited master. Outputs are unaffected by every mode.
+//!
+//! "Master monitor" is about the *monitor device*, so it never removes the master from a track:
+//! a program bus that vanished from its outputs whenever someone auditioned it would be a
+//! surprise, and the outputs are what the stream and the recording carry. Per-channel
+//! `MonitorOnly` keeps its own meaning (that channel leaves the track sends).
+//!
+//! # Master limiter
+//! A lookahead-free brickwall peak limiter ([`MasterLimiter`]) holds the program bus (track 1) at
+//! [`MASTER_LIMITER_THRESHOLD_DB`] (-0.8 dBFS) after the master fader and the master mute. The
+//! attack is per sample, so the ceiling is exact and no sample can pass it; the release is a
+//! 120 ms one-pole, so the gain does not chatter or pump and there is no click when the signal
+//! falls back below the ceiling. There is no bypass switch, so there is no switching click
+//! either. Cost: one `abs`, one compare, one multiply and one one-pole step per sample of a
+//! single stereo bus (960 samples per 10 ms tick, ~96 k samples/s) — no allocation, no divide
+//! unless a sample is over the ceiling. See [`Mixer::limiter_reduction_db`] for the measured
+//! gain reduction.
+//!
 //! # Device switching
 //! [`Mixer::set_device`] swaps the desktop (output/loopback) or microphone (input) capture
 //! stream at runtime. cpal streams are not `Send`, so they live on the engine's device thread;
@@ -74,6 +103,121 @@ pub enum MonitorMode {
     Off = 0,
     MonitorOnly = 1,
     MonitorAndOutput = 2,
+}
+
+/// Ceiling of the post-mix master brickwall limiter, in dBFS (-0.8 dB, the mixer mockup's
+/// LIMITER readout). It is a compile-time constant: the lane ships a fixed ceiling, and the state
+/// JSON reports this value so the UI never invents a threshold.
+pub const MASTER_LIMITER_THRESHOLD_DB: f32 = -0.8;
+
+/// Release time constant of the master limiter, in milliseconds. One-pole, so the gain is ~63 %
+/// of the way back to unity after this long and effectively there within ~4x.
+pub const MASTER_LIMITER_RELEASE_MS: f32 = 120.0;
+
+/// The limiter ceiling as a linear full-scale amplitude (`10^(dB/20)`, ~0.912 for -0.8 dBFS).
+///
+/// Exposed so the FFI, the tests and any future meter agree on one number instead of each
+/// recomputing the curve.
+pub fn master_limiter_ceiling() -> f32 {
+    let db = MASTER_LIMITER_THRESHOLD_DB.min(0.0);
+    10f32.powf(db / 20.0)
+}
+
+/// A lookahead-free brickwall peak limiter for the master bus.
+///
+/// # Algorithm
+/// For every sample, with `ceiling` the linear ceiling:
+///
+/// ```text
+/// target = if |x| > ceiling { ceiling / |x| } else { 1.0 }
+/// gain   = min(gain, target)                 // instant attack: |x * gain| <= ceiling, always
+/// gain   = 1 - (1 - gain) * release          // one-pole release toward unity, per sample
+/// y      = (x * gain).clamp(-ceiling, ceiling)
+/// ```
+///
+/// The attack is per sample rather than slewed, which is what makes it a *brickwall*: the output
+/// is bounded by construction and the clamp only absorbs float rounding. A slewed attack would
+/// overshoot on the transient that follows the step, and a lookahead (delay the signal, ramp the
+/// gain early) costs a buffer plus latency — neither is worth it for a 0.8 dB ceiling. The
+/// audible consequence is that a peak just over the ceiling is turned down on its own sample
+/// instead of being faded into: at most an 0.8 dB step for a 0 dBFS sample, and only while it is
+/// over. Nothing steps *up* (the release is smoothed), so there is no click on recovery.
+///
+/// `process` also guards NaN: `|NaN| > ceiling` is false, so a NaN sample is passed through by the
+/// multiply (a finite mix never becomes NaN here) and the gain state stays finite.
+#[derive(Clone, Copy, Debug)]
+pub struct MasterLimiter {
+    /// Linear gain, 0.0..=1.0.
+    gain: f32,
+    /// Per-sample one-pole retention for the release (0 < release < 1).
+    release: f32,
+}
+
+impl Default for MasterLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MasterLimiter {
+    pub fn new() -> Self {
+        let step = 1.0 / (MASTER_LIMITER_RELEASE_MS / 1000.0 * SAMPLE_RATE as f32);
+        Self {
+            gain: 1.0,
+            release: (-step).exp(),
+        }
+    }
+
+    /// The gain the limiter is holding right now (1.0 = unity, not limiting).
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    /// Returns the gain to unity without a step in the signal path (used by tests and by a future
+    /// "reset" control; the mix tick never calls it).
+    pub fn reset(&mut self) {
+        self.gain = 1.0;
+    }
+
+    /// Limits `samples` in place to `ceiling` (linear) and returns the **lowest** gain used, which
+    /// is the tick's gain reduction (`1.0` means the limiter never engaged).
+    pub fn process(&mut self, samples: &mut [f32], ceiling: f32) -> f32 {
+        // A ceiling outside (0, 1] cannot be a brickwall: fall back to full scale instead of
+        // trusting a bad number. NaN is excluded by `is_finite`.
+        let ceiling = if ceiling.is_finite() && ceiling > 0.0 {
+            ceiling.min(1.0)
+        } else {
+            1.0
+        };
+        let release = self.release.clamp(0.0, 1.0);
+        let mut gain = self.gain;
+        let mut lowest = gain;
+        for s in samples.iter_mut() {
+            let peak = s.abs();
+            let target = if peak > ceiling { ceiling / peak } else { 1.0 };
+            if target < gain {
+                // Instant attack: the ceiling is exact, never approached.
+                gain = target;
+            } else {
+                // Release toward unity; never above it. Snap the last inaudible
+                // fraction so a long quiet passage returns to bit-exact unity
+                // instead of an exponential asymptote that never lands on 1.0.
+                gain = 1.0 - (1.0 - gain) * release;
+                // -0.0087 dB is below any audible residual; snapping there keeps
+                // a long quiet passage bit-identical without a denormal crawl.
+                if (1.0 - gain) < 1e-3 {
+                    gain = 1.0;
+                }
+            }
+            let y = *s * gain;
+            *s = y.clamp(-ceiling, ceiling);
+            if gain < lowest {
+                lowest = gain;
+            }
+        }
+        self.gain = gain;
+        lowest
+    }
 }
 
 /// Levels accumulated since the UI last looked, per stereo side, so a meter
@@ -379,6 +523,11 @@ pub struct Mixer {
     /// Mutes the post-mix master without moving the fader (same rule as a
     /// channel's mute: the fader keeps its position, unmuting restores it).
     master_muted: AtomicBool,
+    /// Master monitoring mode: what the monitor *device* plays from the post-fader, post-limiter
+    /// master bus. Independent of every channel's `monitor` (see [`Mixer::set_master_monitor`]).
+    master_monitor: AtomicU32,
+    /// The master limiter's measured gain reduction in dB (>= 0), decaying for the UI.
+    limiter_reduction: AtomicF32,
     /// Live device selection, updated by a successful switch.
     devices: Mutex<SelectedDevices>,
     /// Commands for the thread that owns the cpal streams; `None` until an engine starts.
@@ -395,6 +544,8 @@ impl Default for Mixer {
             master_levels: LevelTap::default(),
             master_volume: AtomicF32::new(1.0),
             master_muted: AtomicBool::new(false),
+            master_monitor: AtomicU32::new(MonitorMode::Off as u32),
+            limiter_reduction: AtomicF32::default(),
             devices: Mutex::default(),
             device_tx: Mutex::default(),
             loudness: LoudnessTap::default(),
@@ -447,6 +598,65 @@ impl Mixer {
     /// exactly the gain it showed; the meters still read the pre-mute mix.
     pub fn set_master_muted(&self, muted: bool) {
         self.master_muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// What the monitor device plays from the master bus (see the module's "Master monitor").
+    ///
+    /// This is a property of the *master*, not of any channel: no channel's [`MonitorMode`] is
+    /// read or written by [`Mixer::set_master_monitor`].
+    pub fn master_monitor(&self) -> MonitorMode {
+        match self.master_monitor.load(Ordering::Relaxed) {
+            1 => MonitorMode::MonitorOnly,
+            2 => MonitorMode::MonitorAndOutput,
+            _ => MonitorMode::Off,
+        }
+    }
+
+    /// Sets the master monitor mode.
+    ///
+    /// * `Off` — the monitor device plays only the channels that are monitoring themselves.
+    /// * `MonitorOnly` — the monitor device plays only the limited master; the per-channel monitor
+    ///   sum is not sent while this is on (the channel modes themselves are left alone).
+    /// * `MonitorAndOutput` — the monitor device plays the per-channel monitor sum plus the
+    ///   limited master.
+    ///
+    /// Outputs (every track send) are identical in all three modes: the master bus is what the
+    /// stream and the recording carry, so auditing it must not remove it from them. The master
+    /// mute silences the master contribution to the monitor (the channel sends keep their own
+    /// mutes), so "monitor the master" never lies about what is being sent.
+    pub fn set_master_monitor(&self, mode: MonitorMode) {
+        self.master_monitor.store(mode as u32, Ordering::Relaxed);
+    }
+
+    /// The master limiter's ceiling in dBFS. Fixed at [`MASTER_LIMITER_THRESHOLD_DB`] (-0.8 dB);
+    /// there is no setter in this lane, and the state JSON reports this value.
+    pub fn master_limiter_threshold_db(&self) -> f32 {
+        MASTER_LIMITER_THRESHOLD_DB
+    }
+
+    /// Whether the master limiter is engaged. Always true: the limiter has no bypass, so a mix
+    /// that stays under the ceiling passes through it bit-identically (gain 1.0) instead of being
+    /// switched in and out.
+    pub fn master_limiter_enabled(&self) -> bool {
+        true
+    }
+
+    /// The master limiter's current gain reduction in dB, `0.0` when it is not limiting. Measured
+    /// on the program bus (track 1) after the master fader and mute; the value holds the highest
+    /// reduction of the last tick and decays with the meter ballistics (~300 ms), so a 30 Hz
+    /// readout never misses a transient.
+    pub fn limiter_reduction_db(&self) -> f32 {
+        self.limiter_reduction.get()
+    }
+
+    /// Records the lowest gain the limiter used this tick, as a decaying dB reduction.
+    fn note_limiter_gain(&self, gain: f32) {
+        let reduction = if !gain.is_finite() || gain >= 1.0 {
+            0.0
+        } else {
+            -20.0 * gain.max(1e-6).log10()
+        };
+        decay(&self.limiter_reduction, reduction);
     }
 
     /// EBU R 128 loudness of every track and of the master, as of the last publish.
@@ -898,6 +1108,8 @@ struct MixPass {
     chunks: Vec<Chunk>,
     /// The monitor mix (only filled while something is monitored).
     monitor: Chunk,
+    /// The master brickwall limiter's gain state, continuous across ticks.
+    limiter: MasterLimiter,
     /// Samples per channel that may wait in a channel's queue before it is trimmed.
     max_queue: usize,
 }
@@ -909,6 +1121,7 @@ impl MixPass {
             scratch: vec![0f32; n],
             chunks: (0..MAX_TRACKS).map(|_| Arc::new(Vec::new())).collect(),
             monitor: Arc::new(Vec::new()),
+            limiter: MasterLimiter::new(),
             // Keep at most 60 ms queued per channel so clock drift can't build latency.
             max_queue: n * 6,
         }
@@ -929,6 +1142,9 @@ impl MixPass {
     ) -> bool {
         let n = self.scratch.len();
         let any_solo = channels.iter().any(|c| c.solo());
+        // The master monitor mode decides whether a channel's own monitor send reaches the
+        // monitor device at all (MonitorOnly replaces it with the master). Read once per tick.
+        let master_monitor = mixer.master_monitor();
         for (t, chunk) in self.chunks.iter_mut().enumerate() {
             let mix = Arc::make_mut(chunk);
             if wanted & (1 << t) != 0 {
@@ -982,7 +1198,10 @@ impl MixPass {
             decay(&ch.peak, pk);
             ch.levels.feed(&self.scratch);
             let mode = ch.monitor();
-            if mode != MonitorMode::Off && monitor_open {
+            if mode != MonitorMode::Off
+                && monitor_open
+                && master_monitor != MonitorMode::MonitorOnly
+            {
                 let out = Arc::make_mut(&mut self.monitor);
                 if !any_monitor {
                     // First monitored channel this tick: start from silence.
@@ -1016,30 +1235,66 @@ impl MixPass {
         } else {
             mixer.master_volume()
         };
-        let mut peaks = [0f32; 2];
         for (t, chunk) in self.chunks.iter_mut().enumerate() {
             if wanted & (1 << t) == 0 {
                 continue;
             }
+            // The program bus is bounded by the limiter below, so it is not hard-clipped at
+            // full scale first: clipping at 0 dBFS and then limiting to -0.8 dBFS would distort
+            // a hot mix that the limiter can hold cleanly. Every other track keeps its clamp.
+            let leave_to_limiter = t == 0 && wanted & 1 != 0;
             let mix = Arc::make_mut(chunk);
             if master == 1.0 {
+                if leave_to_limiter {
+                    continue;
+                }
                 for s in mix.iter_mut() {
                     *s = s.clamp(-1.0, 1.0);
                 }
             } else {
                 for s in mix.iter_mut() {
-                    *s = (*s * master).clamp(-1.0, 1.0);
-                }
-            }
-            if t == 0 {
-                for (i, s) in mix.iter().enumerate() {
-                    peaks[i % 2] = peaks[i % 2].max(s.abs());
+                    *s *= master;
+                    if !leave_to_limiter {
+                        *s = s.clamp(-1.0, 1.0);
+                    }
                 }
             }
         }
-        if any_monitor {
+        // The master brickwall limiter runs on the program bus (track 1) after the fader and the
+        // mute, so `master_levels`, `master_peak` and the loudness tap all read what leaves the
+        // mixer. Mute and a silent mix run it on silence, where its gain releases to unity: the
+        // limiter never holds gain from a signal that is no longer there.
+        let mut peaks = [0f32; 2];
+        if wanted & 1 != 0 {
+            let ceiling = master_limiter_ceiling();
+            let mix = Arc::make_mut(&mut self.chunks[0]);
+            let lowest = self.limiter.process(mix, ceiling);
+            for (i, s) in mix.iter().enumerate() {
+                peaks[i % 2] = peaks[i % 2].max(s.abs());
+            }
+            mixer.note_limiter_gain(lowest);
+        }
+        // The monitor device. Master monitoring is its own tap (see `Mixer::set_master_monitor`):
+        // in `MonitorOnly` the limited master replaces the per-channel monitor sum, and in
+        // `MonitorAndOutput` it is added to it. The per-channel sum keeps the master gain it has
+        // always had; the master contribution is the limited bus as sent, so what is audited is
+        // what leaves.
+        let master_bus = if master_monitor != MonitorMode::Off && wanted & 1 != 0 {
+            Some(self.chunks[0].clone())
+        } else {
+            None
+        };
+        if monitor_open && (any_monitor || master_bus.is_some()) {
             let out = Arc::make_mut(&mut self.monitor);
-            if master == 1.0 {
+            if !any_monitor {
+                out.resize(n, 0.0);
+                out.fill(0.0);
+            }
+            if master_monitor == MonitorMode::MonitorOnly {
+                // The master replaces the channel sends on the monitor device; the channels keep
+                // their own modes and come back unchanged when this mode is turned off.
+                out.fill(0.0);
+            } else if master == 1.0 {
                 for s in out.iter_mut() {
                     *s = s.clamp(-1.0, 1.0);
                 }
@@ -1048,6 +1303,14 @@ impl MixPass {
                     *s = (*s * master).clamp(-1.0, 1.0);
                 }
             }
+            if let Some(bus) = &master_bus {
+                for (m, s) in out.iter_mut().zip(bus.iter()) {
+                    *m = (*m + *s).clamp(-1.0, 1.0);
+                }
+            }
+            // A master tap is always "something to hear", even in silence, so the monitor output
+            // keeps a primed queue instead of restarting with every transient.
+            any_monitor = true;
         }
         mixer.master_levels.feed(&self.chunks[0][..]);
         decay(&mixer.master_peak[0], peaks[0]);
@@ -1412,6 +1675,17 @@ mod mix_tests {
         }
     }
 
+    /// [`all`] with a message, for cases whose failure needs naming (the master monitor routes).
+    fn all_is(samples: &[f32], expected: f32, message: &str) {
+        assert_eq!(samples.len(), N, "{message}");
+        for s in samples {
+            assert!(
+                (s - expected).abs() < 1e-6,
+                "{message}: sample {s} is not {expected}"
+            );
+        }
+    }
+
     /// Pushes one tick of a two-channel signal: `l` on the left, `r` on the right.
     fn feed_stereo(ch: &AudioChannel, l: f32, r: f32) {
         let mut samples = vec![0f32; N];
@@ -1428,6 +1702,10 @@ mod mix_tests {
 
     /// Balance is a post-fader pan: it only attenuates the side it moves away from, never boosts,
     /// and 0.0 is a true bypass (the output is bit-identical to the pre-change mix).
+    ///
+    /// The signal stays at 0.5 / 0.25 so the master limiter (which sits after this and holds the
+    /// program bus at -0.8 dBFS, see [`MASTER_LIMITER_THRESHOLD_DB`]) never engages: this case is
+    /// about the pan law, and 1.0 would be turned down by the limiter instead of the balance.
     #[test]
     fn balance_attenuates_only_the_opposite_side_and_centred_is_a_bypass() {
         let mixer = Mixer::default();
@@ -1437,14 +1715,14 @@ mod mix_tests {
         assert_eq!(a.balance(), 0.0, "a channel starts centred");
 
         // The pre-change output: no balance was ever set on this channel.
-        feed_stereo(&a, 1.0, 0.5);
+        feed_stereo(&a, 0.5, 0.25);
         pass.tick(&mixer, &channels, 0b1, false);
         let baseline = pass.chunks[0].clone();
-        assert_eq!(sides(&baseline), (1.0, 0.5));
+        assert_eq!(sides(&baseline), (0.5, 0.25));
 
         // 0.0 bypasses: same samples, bit for bit.
         a.set_balance(0.0);
-        feed_stereo(&a, 1.0, 0.5);
+        feed_stereo(&a, 0.5, 0.25);
         pass.tick(&mixer, &channels, 0b1, false);
         assert_eq!(
             pass.chunks[0], baseline,
@@ -1453,29 +1731,29 @@ mod mix_tests {
 
         // Hard right: the left side is gone and the right side keeps unity (no boost).
         a.set_balance(1.0);
-        feed_stereo(&a, 1.0, 0.5);
+        feed_stereo(&a, 0.5, 0.25);
         pass.tick(&mixer, &channels, 0b1, false);
-        assert_eq!(sides(&pass.chunks[0]), (0.0, 0.5));
+        assert_eq!(sides(&pass.chunks[0]), (0.0, 0.25));
 
         // Hard left: mirrored.
         a.set_balance(-1.0);
-        feed_stereo(&a, 1.0, 0.5);
+        feed_stereo(&a, 0.5, 0.25);
         pass.tick(&mixer, &channels, 0b1, false);
-        assert_eq!(sides(&pass.chunks[0]), (1.0, 0.0));
+        assert_eq!(sides(&pass.chunks[0]), (0.5, 0.0));
 
         // Mid positions are linear: half right halves the left side only, and vice versa.
         a.set_balance(0.5);
-        feed_stereo(&a, 1.0, 0.5);
+        feed_stereo(&a, 0.5, 0.25);
         pass.tick(&mixer, &channels, 0b1, false);
-        assert_eq!(sides(&pass.chunks[0]), (0.5, 0.5));
+        assert_eq!(sides(&pass.chunks[0]), (0.25, 0.25));
         a.set_balance(-0.5);
-        feed_stereo(&a, 1.0, 0.5);
+        feed_stereo(&a, 0.5, 0.25);
         pass.tick(&mixer, &channels, 0b1, false);
-        assert_eq!(sides(&pass.chunks[0]), (1.0, 0.25));
+        assert_eq!(sides(&pass.chunks[0]), (0.5, 0.125));
 
         // Back to centre: bit-identical to the pre-change output again.
         a.set_balance(0.0);
-        feed_stereo(&a, 1.0, 0.5);
+        feed_stereo(&a, 0.5, 0.25);
         pass.tick(&mixer, &channels, 0b1, false);
         assert_eq!(pass.chunks[0], baseline);
 
@@ -1489,6 +1767,10 @@ mod mix_tests {
     }
 
     /// Balance comes before the meters and the monitor send, so both show the panned signal.
+    ///
+    /// Fed at 0.5 so the master limiter (post-fader, -0.8 dBFS ceiling) stays out of the way: the
+    /// channel meter is pre-master and the monitor send here is the channel sum, neither of which
+    /// the limiter touches.
     #[test]
     fn balance_sits_before_the_meters_and_the_monitor_send() {
         let mixer = Mixer::default();
@@ -1498,18 +1780,18 @@ mod mix_tests {
         let mut pass = MixPass::new();
 
         a.set_balance(-1.0); // hard left
-        feed_stereo(&a, 1.0, 1.0);
+        feed_stereo(&a, 0.5, 0.5);
         a.levels.take(); // discard anything before this tick
         assert!(pass.tick(&mixer, &channels, 0b1, true));
         let levels = a.levels.take().expect("levels for this tick");
         assert_eq!(
             levels.peak,
-            [1.0, 0.0],
+            [0.5, 0.0],
             "the meter must show the post-balance signal"
         );
-        assert_eq!(levels.rms, [1.0, 0.0]);
-        assert_eq!(sides(&pass.chunks[0]), (1.0, 0.0));
-        assert_eq!(sides(&pass.monitor), (1.0, 0.0));
+        assert_eq!(levels.rms, [0.5, 0.0]);
+        assert_eq!(sides(&pass.chunks[0]), (0.5, 0.0));
+        assert_eq!(sides(&pass.monitor), (0.5, 0.0));
     }
 
     #[test]
@@ -1708,6 +1990,323 @@ mod mix_tests {
         assert!(!pass.tick(&mixer, &channels, 0b1, false));
         assert!(pass.monitor.is_empty(), "the monitor buffer is not filled");
         all(&pass.chunks[0], 0.5);
+    }
+
+    // ------------------------------------------------------- master monitor + limiter
+
+    /// Every sample must be finite and inside the ceiling (a hair of slack for the final multiply).
+    fn within_ceiling(samples: &[f32], ceiling: f32) {
+        for s in samples {
+            assert!(s.is_finite(), "sample {s} is not finite");
+            assert!(
+                s.abs() <= ceiling + 1e-6,
+                "sample {s} passes the {ceiling} ceiling"
+            );
+        }
+    }
+
+    /// Master monitoring is its own tap: it never reads or writes a channel's monitor mode, and the
+    /// master keeps going to every track while it is on.
+    #[test]
+    fn master_monitor_modes_round_trip_and_leave_every_channel_mode_alone() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let b = channel(&mixer, "b");
+        a.set_monitor(MonitorMode::MonitorOnly);
+        b.set_monitor(MonitorMode::MonitorAndOutput);
+        assert_eq!(mixer.master_monitor(), MonitorMode::Off, "off by default");
+
+        for mode in [
+            MonitorMode::MonitorOnly,
+            MonitorMode::MonitorAndOutput,
+            MonitorMode::Off,
+        ] {
+            mixer.set_master_monitor(mode);
+            assert_eq!(mixer.master_monitor(), mode);
+            assert_eq!(
+                a.monitor(),
+                MonitorMode::MonitorOnly,
+                "the channel's own monitor mode is not redirected"
+            );
+            assert_eq!(b.monitor(), MonitorMode::MonitorAndOutput);
+        }
+    }
+
+    /// Off: the monitor device plays the channel monitor sum and nothing else, exactly as before.
+    #[test]
+    fn master_monitor_off_plays_only_the_channels_own_monitor_send() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        a.set_monitor(MonitorMode::MonitorOnly);
+        let channels = [a.clone()];
+        let mut pass = MixPass::new();
+
+        feed(&a, 0.25);
+        assert!(pass.tick(&mixer, &channels, 0b1, true));
+        all(&pass.monitor, 0.25);
+        all_is(
+            &pass.chunks[0],
+            0.0,
+            "a monitor-only channel stays out of track 1",
+        );
+        assert_eq!(
+            mixer.limiter_reduction_db(),
+            0.0,
+            "nothing was on the master bus to limit"
+        );
+    }
+
+    /// Monitor-only: the master replaces the channel sends on the monitor device; the channels keep
+    /// their modes, so switching back restores the previous monitor mix with no replay.
+    #[test]
+    fn master_monitor_only_plays_the_limited_master_instead_of_the_channel_sends() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let b = channel(&mixer, "b");
+        b.set_monitor(MonitorMode::MonitorOnly);
+        let channels = [a.clone(), b.clone()];
+        let mut pass = MixPass::new();
+
+        mixer.set_master_monitor(MonitorMode::MonitorOnly);
+        feed(&a, 0.3);
+        feed(&b, 0.5);
+        assert!(pass.tick(&mixer, &channels, 0b1, true));
+        all_is(&pass.chunks[0], 0.3, "the master bus is a");
+        all_is(
+            &pass.monitor,
+            0.3,
+            "the monitor plays the master, not b's send",
+        );
+        assert_eq!(b.monitor(), MonitorMode::MonitorOnly);
+
+        // Back to off: b's send is monitored again, with no state having been changed.
+        mixer.set_master_monitor(MonitorMode::Off);
+        feed(&a, 0.3);
+        feed(&b, 0.5);
+        assert!(pass.tick(&mixer, &channels, 0b1, true));
+        all(&pass.monitor, 0.5);
+    }
+
+    /// Monitor+output: the limited master is added to the channel monitor sum.
+    #[test]
+    fn master_monitor_and_output_sums_the_channel_sends_with_the_limited_master() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let b = channel(&mixer, "b");
+        b.set_monitor(MonitorMode::MonitorOnly);
+        let channels = [a.clone(), b.clone()];
+        let mut pass = MixPass::new();
+
+        mixer.set_master_monitor(MonitorMode::MonitorAndOutput);
+        feed(&a, 0.3);
+        feed(&b, 0.5);
+        assert!(pass.tick(&mixer, &channels, 0b1, true));
+        all_is(&pass.monitor, 0.8, "b's send plus the master bus");
+        all_is(&pass.chunks[0], 0.3, "the outputs are unaffected");
+    }
+
+    /// Mute and fader still own the master, and the master monitor follows them: muting silences
+    /// what the monitor plays without moving the fader, and unmuting restores it exactly.
+    #[test]
+    fn muting_the_master_silences_the_master_monitor_and_keeps_the_fader_position() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let channels = [a.clone()];
+        let mut pass = MixPass::new();
+        mixer.set_master_monitor(MonitorMode::MonitorOnly);
+
+        feed(&a, 0.4);
+        pass.tick(&mixer, &channels, 0b1, true);
+        all(&pass.monitor, 0.4);
+
+        mixer.set_master_volume(0.5);
+        feed(&a, 0.4);
+        pass.tick(&mixer, &channels, 0b1, true);
+        all(&pass.monitor, 0.2);
+
+        mixer.set_master_muted(true);
+        feed(&a, 0.4);
+        pass.tick(&mixer, &channels, 0b1, true);
+        all_is(
+            &pass.monitor,
+            0.0,
+            "a muted master is silent in the monitor",
+        );
+        all(&pass.chunks[0], 0.0);
+        assert_eq!(mixer.master_volume(), 0.5, "the fader keeps its position");
+        assert_eq!(
+            mixer.limiter_reduction_db(),
+            0.0,
+            "silence does not hold gain"
+        );
+
+        mixer.set_master_muted(false);
+        feed(&a, 0.4);
+        pass.tick(&mixer, &channels, 0b1, true);
+        all(&pass.monitor, 0.2);
+        all(&pass.chunks[0], 0.2);
+    }
+
+    /// The ceiling is a guarantee, not a target: an overdriven mix leaves the master bus inside
+    /// -0.8 dBFS on every sample, in the tracks and (in MonitorOnly) in the monitor.
+    #[test]
+    fn the_master_limiter_holds_the_minus_0_8_db_ceiling_on_an_overdriven_mix() {
+        let ceiling = master_limiter_ceiling();
+        assert!((ceiling - 0.912).abs() < 0.002, "ceiling {ceiling}");
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let b = channel(&mixer, "b");
+        let channels = [a.clone(), b.clone()];
+        let mut pass = MixPass::new();
+        mixer.set_master_monitor(MonitorMode::MonitorOnly);
+
+        // Two channels at the fader's 2.0 maximum: 4.0 into the master before the gain.
+        a.set_volume(2.0);
+        b.set_volume(2.0);
+        for level in [0.911f32, 0.912, 0.95, 1.0, 1.5] {
+            feed(&a, level);
+            feed(&b, level);
+            pass.tick(&mixer, &channels, 0b1, true);
+            within_ceiling(&pass.chunks[0], ceiling);
+            within_ceiling(&pass.monitor, ceiling);
+        }
+        // A mix with no headroom left still lands on the ceiling, not above it.
+        within_ceiling(&pass.chunks[0], ceiling);
+        assert!(
+            mixer.limiter_reduction_db() > 0.5,
+            "the limiter reports the reduction it applied, got {}",
+            mixer.limiter_reduction_db()
+        );
+    }
+
+    /// A mix under the ceiling passes the limiter untouched (bit-identical), and the reduction
+    /// readout stays zero.
+    #[test]
+    fn a_quiet_mix_passes_the_master_limiter_untouched() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let channels = [a.clone()];
+        let mut pass = MixPass::new();
+
+        feed(&a, 0.5);
+        pass.tick(&mixer, &channels, 0b1, false);
+        all(&pass.chunks[0], 0.5);
+        assert_eq!(mixer.limiter_reduction_db(), 0.0);
+    }
+
+    /// The reduction readout rises with the first over-ceiling sample and decays back to zero,
+    /// while the samples themselves recover without a step.
+    #[test]
+    fn the_master_limiter_reports_reduction_and_releases_back_to_unity() {
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let channels = [a.clone()];
+        let mut pass = MixPass::new();
+        assert_eq!(mixer.limiter_reduction_db(), 0.0);
+
+        feed(&a, 1.0);
+        pass.tick(&mixer, &channels, 0b1, false);
+        let first = mixer.limiter_reduction_db();
+        assert!(
+            (first - 0.8).abs() < 0.1,
+            "1.0 held at -0.8 dBFS is about 0.8 dB of reduction, got {first}"
+        );
+
+        // Quiet ticks: the reading falls monotonically toward zero and the gain recovers.
+        let mut previous = first;
+        for _ in 0..20 {
+            feed(&a, 0.1);
+            pass.tick(&mixer, &channels, 0b1, false);
+            let now = mixer.limiter_reduction_db();
+            assert!(
+                now <= previous + 1e-6,
+                "the reduction never climbs on its own"
+            );
+            previous = now;
+        }
+        assert!(previous < first);
+        for _ in 0..4_000 {
+            feed(&a, 0.1);
+            pass.tick(&mixer, &channels, 0b1, false);
+        }
+        assert!(
+            mixer.limiter_reduction_db() < 0.05,
+            "the limiter released: {}",
+            mixer.limiter_reduction_db()
+        );
+        all(&pass.chunks[0], 0.1);
+    }
+
+    /// No input level passes the ceiling, and the limiter's gain state stays finite even after a
+    /// NaN sample from a broken source (the NaN itself is the source's, never the limiter's).
+    #[test]
+    fn the_master_limiter_never_passes_the_ceiling_and_keeps_its_state_finite() {
+        let ceiling = master_limiter_ceiling();
+        let mixer = Mixer::default();
+        let a = channel(&mixer, "a");
+        let channels = [a.clone()];
+        let mut pass = MixPass::new();
+
+        for level in [0.0f32, 0.5, 0.911, 0.912, 0.99, 1.0, 2.0, 1e6] {
+            feed_stereo(&a, level, -level);
+            pass.tick(&mixer, &channels, 0b1, true);
+            within_ceiling(&pass.chunks[0], ceiling);
+            let reduction = mixer.limiter_reduction_db();
+            assert!(
+                reduction.is_finite() && (0.0..=120.0).contains(&reduction),
+                "reduction {reduction} is not a usable dB value"
+            );
+        }
+
+        // A NaN sample must not poison the limiter's gain state: the next tick is finite, inside
+        // the ceiling, and its reading is a number.
+        let mut samples = vec![0f32; N];
+        samples[0] = f32::NAN;
+        a.push(&samples);
+        pass.tick(&mixer, &channels, 0b1, true);
+        assert!(mixer.limiter_reduction_db().is_finite());
+        feed(&a, 0.4);
+        pass.tick(&mixer, &channels, 0b1, true);
+        within_ceiling(&pass.chunks[0], ceiling);
+        assert!(mixer.limiter_reduction_db().is_finite());
+    }
+
+    /// The limiter itself: instant attack, one-pole release, and a nonsense ceiling is ignored
+    /// instead of being used as a gain.
+    #[test]
+    fn the_master_limiter_attacks_on_the_sample_and_releases_over_its_time_constant() {
+        let ceiling = master_limiter_ceiling();
+        let mut limiter = MasterLimiter::new();
+        assert_eq!(limiter.gain(), 1.0, "starts transparent");
+
+        let mut burst = vec![0.0f32; 480];
+        burst[0] = 1.0;
+        let lowest = limiter.process(&mut burst, ceiling);
+        assert!((lowest - ceiling).abs() < 1e-6);
+        assert!((burst[0] - ceiling).abs() < 1e-6, "{}", burst[0]);
+        // The attack landed on the ceiling and the release has already started recovering.
+        assert!(limiter.gain() >= ceiling, "{}", limiter.gain());
+        assert!(limiter.gain() < 1.0);
+        // Nothing else in the burst follows the gain down (the zeros must stay silent).
+        assert!(burst[1..].iter().all(|s| *s == 0.0));
+
+        // One second of silence at 48 kHz is ~8 time constants: back at unity, never above it.
+        let mut quiet = vec![0.0f32; SAMPLE_RATE as usize];
+        limiter.process(&mut quiet, ceiling);
+        let recovered = limiter.gain();
+        assert!(
+            recovered > 0.99 && recovered <= 1.0,
+            "recovered to {recovered}"
+        );
+
+        // A NaN/zero/nonsense ceiling falls back to full scale instead of amplifying.
+        let mut limiter = MasterLimiter::new();
+        let mut samples = vec![0.5f32; 4];
+        assert_eq!(limiter.process(&mut samples, f32::NAN), 1.0);
+        assert_eq!(samples, vec![0.5f32; 4]);
+        let mut samples = vec![0.5f32; 4];
+        assert_eq!(limiter.process(&mut samples, 0.0), 1.0);
+        assert_eq!(samples, vec![0.5f32; 4]);
     }
 
     /// Mix cost per 10 ms tick; `cargo test --release -p ferrous-audio mix_tick_cost -- --ignored

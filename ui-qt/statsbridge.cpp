@@ -800,6 +800,7 @@ StatsBridge::StatsBridge(EngineBridge *engine, QObject *parent)
     m_systemRows->addRow(QStringLiteral("disk_free"), QStringLiteral("Free space (recordings)"));
     m_systemRows->addRow(QStringLiteral("scene_count"), QStringLiteral("Scenes"));
 
+    m_encoderRows->addRow(QStringLiteral("encode"), QStringLiteral("Encode time"));
     m_encoderRows->addRow(QStringLiteral("encoder_sessions"), QStringLiteral("NVENC sessions"));
     m_encoderRows->addRow(QStringLiteral("encoder_groups"), QStringLiteral("Encoder groups"));
     m_encoderRows->addRow(QStringLiteral("encoder_consumers"), QStringLiteral("Encoder consumers"));
@@ -1635,7 +1636,15 @@ void StatsBridge::parseStats(const QJsonObject &root)
     const QString dropsText = formatCount(m_latest.encoderDrops);
     const QString vramText = formatBytes(static_cast<double>(m_latest.vramTotal));
 
+    // Encode submission (EMA, `encode_ms`): null while no output runs, so the readout prints a dash
+    // rather than a number from a stopped encoder. Parsed here because the encoder group owns it and
+    // the row model reads `encoderInfo` (no second sampling path).
+    const QJsonValue encodeMsValue = root.value(QStringLiteral("encode_ms"));
+    const bool haveEncodeMs = encodeMsValue.isDouble() && encodeMsValue.toDouble() >= 0.0;
+    const double encodeMs = haveEncodeMs ? encodeMsValue.toDouble() : -1.0;
+
     m_encoderInfo = QVariantMap{
+        {QStringLiteral("encodeMs"), encodeMs},
         {QStringLiteral("sessions"), QVariant::fromValue(m_latest.encoderSessions)},
         {QStringLiteral("groups"), QVariant::fromValue(m_latest.encoderGroups)},
         {QStringLiteral("consumers"), QVariant::fromValue(m_latest.encoderConsumers)},
@@ -2213,6 +2222,17 @@ void StatsBridge::updateStatRows()
     if (!have) {
         m_encoderRows->clearValues();
     } else {
+        // `encode_ms` is the engine's EMA of one frame's encode submission (null while nothing
+        // runs). Read from the parsed encoder info so there is exactly one source per poll.
+        const double encodeMs = m_encoderInfo.value(QStringLiteral("encodeMs"), -1.0).toDouble();
+        m_encoderRows->setRow(
+            QStringLiteral("encode"),
+            encodeMs >= 0.0 ? QString::number(encodeMs, 'f', 2) : QStringLiteral("n/a"),
+            encodeMs >= 0.0 ? QStringLiteral("ms") : QString(),
+            encodeMs >= 0.0 ? QStringLiteral("none") : QStringLiteral("idle"), -1.0,
+            encodeMs >= 0.0
+                ? QStringLiteral("per frame, EMA of the output's encoder submission")
+                : QStringLiteral("no output running"));
         m_encoderRows->setText(QStringLiteral("encoder_sessions"),
                                formatCount(s.encoderSessions), QString(),
                                QStringLiteral("live NVENC sessions"));

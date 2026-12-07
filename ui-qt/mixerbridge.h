@@ -3,6 +3,7 @@
 #include <QAbstractListModel>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QLibrary>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -53,6 +54,23 @@ class EngineBridge;
 // ~50 ms, plus an immediate flush on release (`commitVolume`). The master fader
 // uses the same coalescing (`commitMasterVolume`).
 //
+// Master monitor (`ferrous_audio_set_master_monitor`) is a tap on the post-mix
+// master bus, not a channel mode: the ◉ key here never touches a channel's own
+// `monitor`. Off plays only the channel monitor sum; MonitorOnly plays the
+// limited master instead of it; MonitorAndOutput adds the master to it. The
+// state JSON's `master_monitor` (0/1/2) is the source of truth, polled at 2 Hz.
+//
+// The master brickwall limiter holds the program bus at -0.8 dBFS. Its gain
+// reduction comes from `ferrous_audio_master_limiter`, which is
+// non-destructive, so it is read on the same 30 Hz timer as the meters and
+// never touches the destructive snapshot.
+//
+// Both exports postdate EngineBridge's typed audio wrappers, so this bridge
+// resolves them from the already-loaded DLL itself (`resolveAudioExtras`). A
+// DLL that predates them leaves the pointers null: `masterMonitorAvailable` and
+// `limiterAvailable` go false and the panel draws no control rather than a dead
+// one.
+//
 // Device switching blocks in the driver for up to 5 s, so it runs on the thread
 // pool through EngineBridge::requestAudioDeviceSwitch(). On failure the engine
 // leaves the previous device open; the bridge keeps the last `selected_devices`
@@ -99,6 +117,25 @@ class MixerBridge final : public QAbstractListModel
     Q_PROPERTY(bool masterVolumeFfiAvailable READ masterVolumeFfiAvailable NOTIFY statusChanged)
     // Post-mix master mute: the fader keeps its position (audio ABI 1.1+).
     Q_PROPERTY(bool masterMuted READ masterMuted NOTIFY masterMuteChanged)
+    // Master monitor: a tap on the post-mix master bus, not a channel mode (audio ABI 1.1+).
+    // `masterMonitorAvailable` is false when the loaded DLL predates the export, so the panel
+    // draws no ◉ key instead of a dead control. `masterMonitorMode` is 0 off, 1 monitor only,
+    // 2 monitor and output, the same encoding as a channel's `monitor`.
+    Q_PROPERTY(bool masterMonitorAvailable READ masterMonitorAvailable NOTIFY masterMonitorChanged)
+    Q_PROPERTY(bool masterMonitor READ masterMonitor NOTIFY masterMonitorChanged)
+    Q_PROPERTY(int masterMonitorMode READ masterMonitorMode NOTIFY masterMonitorChanged)
+    Q_PROPERTY(QString masterMonitorLabel READ masterMonitorLabel NOTIFY masterMonitorChanged)
+    Q_PROPERTY(QString masterMonitorStatus READ masterMonitorStatus NOTIFY masterMonitorChanged)
+    // Master limiter readout (ferrous_audio_master_limiter; non-destructive, polled at the meter
+    // rate). `limiterAvailable` is false on a DLL that predates the export: the LIMITER row is
+    // then absent rather than faked.
+    Q_PROPERTY(bool limiterAvailable READ limiterAvailable NOTIFY limiterChanged)
+    Q_PROPERTY(double limiterThresholdDb READ limiterThresholdDb NOTIFY limiterChanged)
+    Q_PROPERTY(double limiterReductionDb READ limiterReductionDb NOTIFY limiterChanged)
+    Q_PROPERTY(double limiterReductionFraction READ limiterReductionFraction NOTIFY limiterChanged)
+    Q_PROPERTY(QString limiterThresholdText READ limiterThresholdText NOTIFY limiterChanged)
+    Q_PROPERTY(QString limiterReductionText READ limiterReductionText NOTIFY limiterChanged)
+    Q_PROPERTY(QString limiterStatus READ limiterStatus NOTIFY limiterChanged)
 
     // ---- loudness (EBU R128, master and per strip) ------------------------
     Q_PROPERTY(bool loudnessAvailable READ loudnessAvailable NOTIFY loudnessChanged)
@@ -189,6 +226,21 @@ public:
     bool masterVolumeFfiAvailable() const;
     bool masterMuted() const { return m_masterMuted; }
 
+    bool masterMonitorAvailable() const;
+    bool masterMonitor() const { return m_masterMonitorMode != 0; }
+    int masterMonitorMode() const { return m_masterMonitorMode; }
+    QString masterMonitorLabel() const;
+    QString masterMonitorStatus() const;
+
+    bool limiterAvailable() const;
+    double limiterThresholdDb() const { return m_limiterThresholdDb; }
+    double limiterReductionDb() const { return m_limiterReductionDb; }
+    // 0..1 for the reduction bar: `limiterFullScaleDb` of reduction fills it.
+    double limiterReductionFraction() const;
+    QString limiterThresholdText() const;
+    QString limiterReductionText() const;
+    QString limiterStatus() const;
+
     bool loudnessAvailable() const;
     double masterIntegrated() const { return m_masterIntegrated; }
     double masterShortTerm() const { return m_masterShortTerm; }
@@ -231,6 +283,10 @@ public:
     Q_INVOKABLE void setMasterVolumeDb(double db);
     Q_INVOKABLE void commitMasterVolume();
     Q_INVOKABLE void setMasterMuted(bool muted);
+    // Master monitor: 0 off, 1 monitor only, 2 monitor and output. `cycleMasterMonitor` steps the
+    // ◉ key through the three states.
+    Q_INVOKABLE void setMasterMonitorMode(int mode);
+    Q_INVOKABLE void cycleMasterMonitor();
     Q_INVOKABLE void resetLoudness();
 
     Q_INVOKABLE QString channelIdAt(int row) const;
@@ -246,6 +302,11 @@ public:
     Q_INVOKABLE bool engineSolo(const QString &id);
     // Reads `master_volume` from the state JSON, in dB (verify hook).
     Q_INVOKABLE double engineMasterVolumeDb();
+    // Reads `master_monitor` from the state JSON (verify hook): 0/1/2, -1 when the field is
+    // missing (a DLL that predates the master monitor).
+    Q_INVOKABLE int engineMasterMonitorMode();
+    // The limiter readout as one JSON object (verify hook).
+    Q_INVOKABLE QString limiterReport();
     // Last `selected_devices` object as compact JSON (verify hook).
     Q_INVOKABLE QString selectedDevicesJson() const;
     Q_INVOKABLE QString channelReport() const;
@@ -259,6 +320,8 @@ signals:
     void masterChanged();
     void masterVolumeChanged();
     void masterMuteChanged();
+    void masterMonitorChanged();
+    void limiterChanged();
     void loudnessChanged();
     void metersChanged();
     void devicesChanged();
@@ -304,6 +367,10 @@ private:
     void updateMeterInterval();
     void setMasterLevels(const FerrousAudioLevels &levels);
     void setMasterVolumeFromState(double linear);
+    void setMasterMonitorFromState(int mode);
+    void applyLimiterReading(const FerrousAudioMasterLimiter &reading);
+    void clearLimiter();
+    void resolveAudioExtras();
     void applyLoudnessRow(int row, const FerrousAudioLoudness &reading);
     void clearLoudness();
     void setDevicePending(bool pending, const QString &text = QString());
@@ -327,6 +394,23 @@ private:
     bool m_masterVolumeOverride = false;
     float m_pendingMasterVolume = 1.0f;
     bool m_masterMuted = false;
+    // Master monitor, mirrored from the 2 Hz state JSON (the engine is the source of truth).
+    int m_masterMonitorMode = 0;
+    bool m_masterMonitorInJson = false;
+    // Master limiter: read at the meter rate from ferrous_audio_master_limiter (non-destructive).
+    bool m_limiterEnabled = true;
+    double m_limiterThresholdDb = -0.8;
+    double m_limiterReductionDb = 0.0;
+    // 12 dB of reduction fills the bar (docs/wip/ui-parity/AUDIO-MASTER-LIMITER.md).
+    static constexpr double kLimiterFullScaleDb = 12.0;
+    // The two audio exports this bridge resolves itself (the typed EngineBridge wrappers predate
+    // them). Null on a DLL that has not shipped them yet: every dependent control hides.
+    using AudioSetMasterMonitorFn = qint32 (*)(FerrousEngine *, quint8);
+    using AudioMasterLimiterFn = qint32 (*)(FerrousEngine *, FerrousAudioMasterLimiter *);
+    QLibrary *m_extraLibrary = nullptr;
+    AudioSetMasterMonitorFn m_setMasterMonitor = nullptr;
+    AudioMasterLimiterFn m_masterLimiter = nullptr;
+    bool m_extrasResolved = false;
     bool m_windowActive = true;
     bool m_dockVisible = true;
     int m_meterHz = 30;

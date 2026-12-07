@@ -35,6 +35,24 @@
 //! the monitor mix, linear 0.0..=2.0 like a channel fader (1.0 = 0 dB); `"master_volume"` in the
 //! JSON.
 //!
+//! ## Master monitor and the master limiter
+//! [`ferrous_audio_set_master_monitor`] is a **master-bus tap on the monitor device**, not a
+//! channel mode: `FERROUS_AUDIO_MONITOR_OFF`, `_ONLY` and `_AND_OUTPUT` decide what the monitor
+//! device plays from the post-fader, post-limiter master bus (track 1). It never reads or writes a
+//! channel's own monitor mode, so toggling it cannot move a per-channel ◉. `_ONLY` plays the
+//! master *instead of* the per-channel monitor sum (the channel modes are kept and resume
+//! unchanged); `_AND_OUTPUT` adds the master to that sum. Outputs are identical in every mode: the
+//! master bus is what the stream and the recording carry. Reported as `"master_monitor"` (0, 1, 2,
+//! the same encoding as a channel's `monitor`) in [`ferrous_audio_state_json`].
+//!
+//! A brickwall peak limiter holds the master bus at -0.8 dBFS, post-fader and post-mute. It has no
+//! bypass and no threshold setter: the ceiling is the engine's constant
+//! ([`ferrous_audio::MASTER_LIMITER_THRESHOLD_DB`]) and a mix below it passes through untouched.
+//! [`ferrous_audio_master_limiter`] reads the ceiling and the measured gain reduction (dB, 0 = not
+//! limiting) non-destructively, so it can be polled with the meters;
+//! [`ferrous_audio_state_json`]'s `"master_limiter"` object carries the same values for a slow
+//! poll. Keep the two out of step with nothing: they read the same atomics.
+//!
 //! ## Snapshots and struct size
 //! `FerrousAudioChannel`, `FerrousAudioLevels` and `FerrousAudioStrip` are full to the last byte
 //! and pinned by `tests/header/audio_smoke.c`; `struct_size` is validated as *at least* our size,
@@ -82,11 +100,13 @@ pub const FERROUS_AUDIO_KIND_DEVICE: u8 = 3;
 /// A channel fed by a source (media file, capture card); it disappears with its source.
 pub const FERROUS_AUDIO_KIND_SOURCE: u8 = 4;
 
-/// Monitoring modes accepted by [`ferrous_audio_set_monitor`].
+/// Monitoring modes accepted by [`ferrous_audio_set_monitor`] and [`ferrous_audio_set_master_monitor`].
 pub const FERROUS_AUDIO_MONITOR_OFF: u8 = 0;
-/// Play through the monitor device only (not into the outputs).
+/// Play through the monitor device only (not into the outputs). For the master, play the master
+/// bus on the monitor device instead of the per-channel monitor sum.
 pub const FERROUS_AUDIO_MONITOR_ONLY: u8 = 1;
-/// Play through the monitor device and into the outputs.
+/// Play through the monitor device and into the outputs. For the master, add the limited master
+/// bus to the per-channel monitor sum.
 pub const FERROUS_AUDIO_MONITOR_AND_OUTPUT: u8 = 2;
 
 /// Device kinds accepted by [`ferrous_audio_set_device`]: an input (Mic/Aux) device.
@@ -395,6 +415,65 @@ pub unsafe extern "C" fn ferrous_audio_master_levels(
             mixer.master_levels.take(),
             [mixer.master_peak[0].get(), mixer.master_peak[1].get()],
         );
+        FERROUS_OK
+    })
+}
+
+/// The master brickwall limiter's state (non-destructive). Set `struct_size` to `sizeof` before
+/// the call.
+///
+/// The ceiling is fixed at -0.8 dBFS in this ABI generation and there is no bypass, so `enabled`
+/// is always 1: a mix under the ceiling passes through the limiter untouched instead of being
+/// switched in and out. `reduction_db` is the measured gain reduction for the last mix tick
+/// (0.0 = not limiting), held with the meter ballistics so a poll cannot miss a transient.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FerrousAudioMasterLimiter {
+    pub struct_size: u32,
+    /// 1 while the limiter is engaged (always 1 in this generation).
+    pub enabled: u32,
+    /// Ceiling in dBFS (`ferrous_audio::MASTER_LIMITER_THRESHOLD_DB`, -0.8).
+    pub threshold_db: f32,
+    /// Gain reduction in dB, >= 0.0, decaying (0.0 = the mix is under the ceiling).
+    pub reduction_db: f32,
+}
+
+fn limiter_size() -> u32 {
+    std::mem::size_of::<FerrousAudioMasterLimiter>() as u32
+}
+
+/// Reads the master limiter's ceiling and measured gain reduction (non-destructive, safe to poll
+/// at the meter rate). See [`FerrousAudioMasterLimiter`].
+///
+/// # Safety
+/// `handle` must be live; `out` writable for one `FerrousAudioMasterLimiter`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_master_limiter(
+    handle: *mut FerrousEngine,
+    out: *mut FerrousAudioMasterLimiter,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        if out.is_null() {
+            set_last_error("null output pointer");
+            return FERROUS_E_INVALID;
+        }
+        // SAFETY: writable per the contract.
+        let out = unsafe { &mut *out };
+        if !size_ok(out.struct_size, limiter_size()) {
+            set_last_error("struct_size is smaller than FerrousAudioMasterLimiter");
+            return FERROUS_E_INVALID;
+        }
+        let (mixer, _) = match mixer_of(handle) {
+            Ok(m) => m,
+            Err(code) => return code,
+        };
+        *out = FerrousAudioMasterLimiter {
+            struct_size: limiter_size(),
+            enabled: u32::from(mixer.master_limiter_enabled()),
+            threshold_db: mixer.master_limiter_threshold_db(),
+            reduction_db: mixer.limiter_reduction_db(),
+        };
         FERROUS_OK
     })
 }
@@ -721,6 +800,10 @@ pub unsafe extern "C" fn ferrous_audio_set_tracks(
 /// Sets the monitoring mode: `FERROUS_AUDIO_MONITOR_OFF`, `_ONLY` or `_AND_OUTPUT`. Anything else
 /// is `FERROUS_E_INVALID`.
 ///
+/// This is a **per-channel** mode (what that channel sends to the monitor device). The master bus
+/// has its own, independent tap in [`ferrous_audio_set_master_monitor`]; neither call changes the
+/// other's state.
+///
 /// # Safety
 /// `handle` must be live; `id` NUL-terminated UTF-8.
 #[no_mangle]
@@ -838,6 +921,44 @@ pub unsafe extern "C" fn ferrous_audio_set_master_mute(
             FERROUS_OK
         }
         Err(code) => code,
+    })
+}
+
+/// Sets the **master monitor** mode: what the monitor device plays from the post-fader,
+/// post-limiter master bus. `FERROUS_AUDIO_MONITOR_OFF` (0), `_ONLY` (1) or `_AND_OUTPUT` (2);
+/// anything else is `FERROUS_E_INVALID`.
+///
+/// This is a master-bus tap, not a channel mode: it never reads or writes any channel's
+/// `ferrous_audio_set_monitor` state, so a per-channel ◉ does not move. `_ONLY` plays the master
+/// instead of the per-channel monitor sum (the channels keep their modes and resume unchanged when
+/// the master monitor is switched off); `_AND_OUTPUT` adds the master to that sum. Track outputs
+/// are unaffected by all three modes.
+///
+/// # Safety
+/// `handle` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_audio_set_master_monitor(
+    handle: *mut FerrousEngine,
+    mode: u8,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        let mode = match mode {
+            FERROUS_AUDIO_MONITOR_OFF => MonitorMode::Off,
+            FERROUS_AUDIO_MONITOR_ONLY => MonitorMode::MonitorOnly,
+            FERROUS_AUDIO_MONITOR_AND_OUTPUT => MonitorMode::MonitorAndOutput,
+            other => {
+                set_last_error(format!("master monitor mode {other} is not 0, 1 or 2"));
+                return FERROUS_E_INVALID;
+            }
+        };
+        match mixer_of(handle) {
+            Ok((mixer, _)) => {
+                mixer.set_master_monitor(mode);
+                FERROUS_OK
+            }
+            Err(code) => code,
+        }
     })
 }
 
@@ -974,6 +1095,16 @@ struct SelectedDevices {
 }
 
 #[derive(Serialize)]
+struct MasterLimiterJson {
+    /// Always true: the limiter has no bypass (see `FerrousAudioMasterLimiter`).
+    enabled: bool,
+    /// Ceiling in dBFS (-0.8).
+    threshold_db: f32,
+    /// Measured gain reduction in dB, >= 0.0 (0.0 = the mix is under the ceiling).
+    reduction_db: f32,
+}
+
+#[derive(Serialize)]
 struct StateJson {
     channels: Vec<ChannelJson>,
     max_tracks: usize,
@@ -981,16 +1112,23 @@ struct StateJson {
     master_volume: f32,
     /// Post-mix master mute; the fader keeps its position while this is true.
     master_muted: bool,
+    /// Master monitor mode: 0 off, 1 monitor only, 2 monitor and output. Same encoding as a
+    /// channel's `monitor`, but a property of the master bus (see `ferrous_audio_set_master_monitor`).
+    master_monitor: u8,
+    /// The master brickwall limiter's fixed ceiling and measured gain reduction.
+    master_limiter: MasterLimiterJson,
     selected_devices: SelectedDevices,
 }
 
 /// The slow mixer state as JSON, non-destructive and untruncated: channels (id, name, kind,
 /// volume, balance, muted, solo, active, monitor, tracks, delay_ms, buffered_ms), the track count,
-/// the master gain and the devices the engine is capturing from right now. Poll at 1-4 Hz or on
-/// change; use [`ferrous_audio_snapshot`] for the per-frame fader/meter data.
+/// the master gain, the master mute, the **master monitor** mode, the **master limiter**'s
+/// threshold and gain reduction, and the devices the engine is capturing from right now. Poll at
+/// 1-4 Hz or on change; use [`ferrous_audio_snapshot`] for the per-frame fader/meter data and
+/// [`ferrous_audio_master_limiter`] for the per-frame gain-reduction readout.
 ///
-/// `balance` is JSON-only: `FerrousAudioChannel` is pinned at 216 bytes, and the per-frame
-/// snapshot has no room for it, so the state poll is where a shell reads the current pan.
+/// `balance`, `master_monitor` and `master_limiter` are JSON-only: the per-frame structs are pinned
+/// at their published sizes, so the state poll is where a shell reads them.
 ///
 /// # Safety
 /// `handle` must be live; `out` writable for one `char*` (free with `ferrous_string_free`).
@@ -1034,6 +1172,12 @@ pub unsafe extern "C" fn ferrous_audio_state_json(
                 max_tracks: MAX_TRACKS,
                 master_volume: mixer.master_volume(),
                 master_muted: mixer.master_muted(),
+                master_monitor: mixer.master_monitor() as u8,
+                master_limiter: MasterLimiterJson {
+                    enabled: mixer.master_limiter_enabled(),
+                    threshold_db: mixer.master_limiter_threshold_db(),
+                    reduction_db: mixer.limiter_reduction_db(),
+                },
                 // The live selection, read from the mixer rather than the settings snapshot, so a
                 // runtime switch (including `None` = system default) is reported here as soon as
                 // the device thread took it.
@@ -1125,6 +1269,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<FerrousAudioLevels>(), 32);
         assert_eq!(std::mem::size_of::<FerrousAudioStrip>(), 248);
         assert_eq!(std::mem::align_of::<FerrousAudioStrip>(), 4);
+        // Additive 1.1 struct: u32 struct_size, u32 enabled, f32 threshold, f32 reduction.
+        assert_eq!(std::mem::size_of::<FerrousAudioMasterLimiter>(), 16);
+        assert_eq!(std::mem::align_of::<FerrousAudioMasterLimiter>(), 4);
     }
 
     #[test]

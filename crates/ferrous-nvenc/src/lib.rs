@@ -49,7 +49,8 @@ pub mod sys;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -473,6 +474,10 @@ impl fmt::Display for LatencySettings {
 /// [`crate::fabric::Conversions::discard`]).
 pub(crate) const MIN_INPUT_POOL: usize = 3;
 
+/// Smoothing weight of [`Stats`]' encode-submission average: ~10 pictures to converge, the same
+/// constant the engine uses for the render-time EMA. One float multiply-add per picture.
+const ENCODE_EMA: f32 = 0.1;
+
 /// The input pool formula, separable from [`Config`] so it can be tested without an environment.
 pub(crate) const fn input_pool_size_for(lookahead: u32, bframes: u32) -> usize {
     let pool = bframes as usize + lookahead as usize + 2;
@@ -499,6 +504,10 @@ pub struct Stats {
     pub bytes: AtomicU64,
     pub failed: AtomicBool,
     pub error: Mutex<String>,
+    /// Per-picture encode submission time, EMA-smoothed (see [`Self::record_encode`]): the bits of
+    /// the average plus the sample count that tells "never timed" apart from a real 0 ms.
+    encode_ms_bits: AtomicU32,
+    encode_samples: AtomicU64,
 }
 
 impl Stats {
@@ -506,6 +515,36 @@ impl Stats {
         log::error!("GPU encoder: {e}");
         *self.error.lock() = e.to_string();
         self.failed.store(true, Ordering::Relaxed);
+    }
+
+    /// Records one picture's encode submission: from just before `nvEncEncodePicture` to just after
+    /// the submission has made room for the next bitstream.
+    ///
+    /// What the number includes: the driver call itself and, when the bitstream pool was full, the
+    /// collection of the oldest in-flight picture — i.e. the moment the driver finished encoding it
+    /// and its packet was handed to the output (which may block briefly on the muxer). What it
+    /// excludes: the compositor's NV12 conversion fence wait (that is the render path, already
+    /// counted as compose/copy work) and FFmpeg's mux/network. Called once per encoded picture from
+    /// the session's own worker thread, so it is a single writer; two relaxed loads, one
+    /// multiply-add and two relaxed stores.
+    pub fn record_encode(&self, took: Duration) {
+        let ms = took.as_secs_f32() * 1000.0;
+        let samples = self.encode_samples.load(Ordering::Relaxed);
+        let previous = f32::from_bits(self.encode_ms_bits.load(Ordering::Relaxed));
+        let next = if samples == 0 {
+            ms
+        } else {
+            previous + (ms - previous) * ENCODE_EMA
+        };
+        self.encode_ms_bits.store(next.to_bits(), Ordering::Relaxed);
+        self.encode_samples
+            .store(samples.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// Encode submission time in milliseconds, EMA-smoothed, or `None` until a picture was encoded.
+    pub fn encode_ms(&self) -> Option<f32> {
+        (self.encode_samples.load(Ordering::Relaxed) > 0)
+            .then(|| f32::from_bits(self.encode_ms_bits.load(Ordering::Relaxed)))
     }
 }
 
@@ -707,6 +746,30 @@ mod tests {
         if Api::load().is_err() {
             // Expected on machines without an NVIDIA driver.
         }
+    }
+
+    #[test]
+    fn encode_time_is_none_until_a_picture_is_encoded_then_smoothed() {
+        let stats = Stats::default();
+        assert_eq!(
+            stats.encode_ms(),
+            None,
+            "no picture encoded yet is not 0 ms"
+        );
+        stats.record_encode(std::time::Duration::from_micros(800));
+        let first = stats.encode_ms().unwrap();
+        assert!(
+            (first - 0.8).abs() < 0.001,
+            "the first sample seeds the EMA: {first}"
+        );
+        // The next reading moves the average by ENCODE_EMA instead of replacing it.
+        stats.record_encode(std::time::Duration::from_micros(1800));
+        let after = stats.encode_ms().unwrap();
+        assert!((after - 0.9).abs() < 0.0001, "EMA was {after}");
+        // A real 0 ms submission is a value, not "no data".
+        let zero = Stats::default();
+        zero.record_encode(std::time::Duration::ZERO);
+        assert_eq!(zero.encode_ms(), Some(0.0));
     }
 
     #[test]

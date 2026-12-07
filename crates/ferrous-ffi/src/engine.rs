@@ -877,6 +877,11 @@ fn gpu_stats_json(status: &EngineStatus) -> serde_json::Value {
 /// `"gpu_timestamps"` is the collection flag (see [`ferrous_engine_set_gpu_timestamps`]) and
 /// `"gpu_ms"` is null while collection is off or no frame has reported a reading yet.
 ///
+/// `"encode_ms"` is the EMA of one frame's encode submission on the output thread (see
+/// [`ferrous_engine::EngineStatus::encode_ms`]: the write into FFmpeg's encoder input, or the
+/// in-process NVENC session's own `nvEncEncodePicture` submission). It is null while no output is
+/// running, so a dock can print a dash instead of a fake zero.
+///
 /// `"gpu"` carries the device epoch and recovery state (M2): `epoch` (1 before any rebuild, +1 per
 /// compositor rebuild; anything opened from the device under an earlier epoch is dead), `resets`
 /// (completed rebuilds), `recovering` (true between a confirmed loss and the publish), `cpu_fallback`
@@ -1023,6 +1028,7 @@ pub unsafe extern "C" fn ferrous_engine_stats_json(
             "fps": status.fps,
             "render_ms": status.render_ms,
             "max_frame_ms": status.max_frame_ms,
+            "encode_ms": status.encode_ms,
             "gpu_timestamps": gpu_timestamps,
             "gpu_ms": status.gpu_ms,
             "gpu_wait_ms": status.gpu_wait_ms,

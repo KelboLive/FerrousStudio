@@ -4,8 +4,10 @@
 
 pub mod logging;
 pub mod studio;
+mod transition;
 
 pub use studio::{StudioChange, StudioError, StudioState, TakePlan};
+pub use transition::TransitionStatus;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -656,6 +658,17 @@ pub struct EngineStatus {
     /// The virtual camera: `active` while it is registered, `frames_written`/`bytes_written` are
     /// frames and NV12 bytes a camera app has accepted.
     pub vcam: OutputStatus,
+    /// Per-frame encode submission time of the busiest running output, EMA-smoothed in ms (the
+    /// Stats dock's ENCODE readout), or `None` while nothing encodes.
+    ///
+    /// The worst of the running outputs is reported (the encoder that would drop a frame first), so
+    /// one number describes the pipeline. For FFmpeg-encoded outputs it is the write of the composed
+    /// frame into FFmpeg's encoder input (pipe write plus FFmpeg's input back-pressure); for
+    /// zero-copy NVENC outputs it is the session's own `nvEncEncodePicture` submission, including
+    /// the collection of the oldest in-flight picture when the bitstream pool is full. It never
+    /// includes FFmpeg's mux/network or a GPU read-back, and it is a CPU clock around the
+    /// submission, not a per-frame GPU query.
+    pub encode_ms: Option<f32>,
     pub recording_path: Option<PathBuf>,
     pub recording_vertical_path: Option<PathBuf>,
     /// "GPU: `<adapter>`" or "CPU".
@@ -1434,6 +1447,15 @@ struct Shared {
     sysmon: ferrous_sysmon::SystemMonitor,
     /// Studio mode preview scene index, and its rendered frame.
     studio_scene: Mutex<Option<usize>>,
+    /// The transition the render loop is playing, polled by the shell (never awaited).
+    /// Updated once per rendered frame; see `crate::transition`.
+    transition: Mutex<TransitionStatus>,
+    /// Set by a device loss so the render loop drops a transition that was mid-flight instead of
+    /// drawing it from a dead device (`DESIGN-TRANSITIONS.md` §8).
+    transition_abort: AtomicBool,
+    /// Latched by the same loss and cleared when the next transition starts: the state readout
+    /// reports `aborted: "device-lost"` until then, even across the frames after the drop.
+    transition_aborted: AtomicBool,
     /// Studio mode's owner: the enabled flag and the preview scene's name. `studio_scene` above is
     /// derived from it (and from the scene list) and is what the render loop reads. Lock order is
     /// `scenes`, then `studio`, then `studio_scene`; the render loop never holds two of them.
@@ -1741,27 +1763,6 @@ fn start_zero_copy(
     use ferrous_render::ferrous_nvenc::share::OverflowPolicy;
 
     let state = Arc::new(Mutex::new(SinkState::Waiting(Vec::new())));
-    let sink: ferrous_render::ferrous_nvenc::Sink = {
-        let state = state.clone();
-        Box::new(move |p: ferrous_render::ferrous_nvenc::Packet<'_>| {
-            let owned = || ferrous_output::EncodedFrame {
-                data: p.data.to_vec(),
-                pts: p.pts,
-                dts: p.dts,
-                keyframe: p.keyframe,
-            };
-            let mut st = state.lock();
-            match &mut *st {
-                SinkState::Waiting(early) => {
-                    early.push(owned());
-                    // A muxer that never comes: give up after ~10 s of video.
-                    early.len() < 600
-                }
-                SinkState::Ready(out) => out.send(owned()),
-                SinkState::Cancelled => false,
-            }
-        })
-    };
     // D5: a live stream keeps the newest pictures and drops the oldest unsent one; a file must not
     // skip ahead in the frame order, so it keeps the oldest and drops the newest. Both are bounded,
     // so a stalled muxer can never grow the queue.
@@ -1826,6 +1827,37 @@ fn start_zero_copy(
     let keyframes: Arc<dyn ferrous_output::KeyframeControl> = {
         let handle = attachment.consumer.keyframe_handle();
         Arc::new(move || handle.request_keyframe())
+    };
+    // The compressed packets this sink receives come from the session above, so its own
+    // encode-submission average is the honest ENCODE number for this output: copy it into the
+    // output's stats per packet (no second smoothing, one relaxed store each). See
+    // `ferrous_output::OutputStats::set_encode_ms`.
+    let encode_stats = attachment.stats.clone();
+    let sink: ferrous_render::ferrous_nvenc::Sink = {
+        let state = state.clone();
+        Box::new(move |p: ferrous_render::ferrous_nvenc::Packet<'_>| {
+            let owned = || ferrous_output::EncodedFrame {
+                data: p.data.to_vec(),
+                pts: p.pts,
+                dts: p.dts,
+                keyframe: p.keyframe,
+            };
+            let mut st = state.lock();
+            match &mut *st {
+                SinkState::Waiting(early) => {
+                    early.push(owned());
+                    // A muxer that never comes: give up after ~10 s of video.
+                    early.len() < 600
+                }
+                SinkState::Ready(out) => {
+                    if let Some(ms) = encode_stats.encode_ms() {
+                        out.set_encode_ms(ms);
+                    }
+                    out.send(owned())
+                }
+                SinkState::Cancelled => false,
+            }
+        })
     };
     let stop = spawn_packet_drain(
         attachment,
@@ -1963,6 +1995,9 @@ impl Engine {
             // (`set_system_monitor_active`).
             sysmon: ferrous_sysmon::SystemMonitor::start(),
             studio_scene: Mutex::new(None),
+            transition: Mutex::new(TransitionStatus::default()),
+            transition_abort: AtomicBool::new(false),
+            transition_aborted: AtomicBool::new(false),
             studio: Mutex::new(StudioState::default()),
             studio_preview: Mutex::new(None),
             preview_cfg: Mutex::new(PreviewConfig::default()),
@@ -2162,6 +2197,19 @@ impl Engine {
         studio::STUDIO_PREVIEW_PUBLISHED
             && (self.shared.studio_preview_ring.load(Ordering::Relaxed)
                 || studio::forced_available())
+    }
+
+    /// The transition the render loop is playing, or an inactive reading between switches.
+    ///
+    /// One lock, cloned: safe on the GUI thread, never blocks the render thread for more than the
+    /// copy. The snapshot is updated once per rendered frame; `progress` is frame-clock, so it
+    /// jumps by `1 / duration_frames` per frame rather than following wall time.
+    pub fn transition_snapshot(&self) -> TransitionStatus {
+        let mut status = self.shared.transition.lock().clone();
+        if status.aborted.is_none() && self.shared.transition_aborted.load(Ordering::Relaxed) {
+            status.aborted = Some("device-lost");
+        }
+        status
     }
 
     /// Studio mode, read in one go (flag, preview, program, recovery).
@@ -2578,6 +2626,33 @@ impl Engine {
             outs.replay.is_none() && outs.replay_retry.is_some(),
         );
         st.vcam = vcam_output_status(outs.vcam.as_ref());
+        // Encode submission: the slowest running encoder, so the readout names the one that would
+        // drop a frame first. `None` while nothing runs: the shell shows its dash, never a stale
+        // number from a stopped output.
+        let mut encode_ms: Option<f32> = None;
+        let mut consider = |out: &Output| {
+            if let Some(ms) = out.stats.encode_ms().filter(|_| out.is_running()) {
+                encode_ms = Some(encode_ms.map_or(ms, |worst: f32| worst.max(ms)));
+            }
+        };
+        for out in [
+            outs.record.as_ref(),
+            outs.record_vertical.as_ref(),
+            outs.stream.as_ref(),
+            outs.replay.as_ref().map(|(out, _)| out),
+            outs.replay_vertical.as_ref().map(|(out, _)| out),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            consider(out);
+        }
+        for extra in &outs.extras {
+            if let Some(out) = extra.output.as_ref() {
+                consider(out);
+            }
+        }
+        st.encode_ms = encode_ms;
         st
     }
 
@@ -4023,6 +4098,9 @@ fn render_loop(
     // (not timing them) keeps the gaps even: a ">= 33 ms" timer against a
     // 33.3 ms frame period skipped whole frames whenever one came in early.
     let mut frame_no: u64 = 0;
+    // Rendered frames only: `frame_no` also jumps by missed deadlines (the output timeline), but
+    // transition progress is a count of drawn frames (`DESIGN-TRANSITIONS.md` §4, AC-3).
+    let mut render_frame: u64 = 0;
     let mut last_supervise = Instant::now();
     let mut fps_window = (Instant::now(), 0u32);
     let mut lagged = 0u64;
@@ -4218,6 +4296,12 @@ fn render_loop(
         last_start = Some(t0);
         let mut laps = Laps::new();
         frame_no += 1;
+        render_frame += 1;
+        // A device loss may have killed the transition's scratch pictures and stinger source
+        // between frames. Drop it before composing anything (the state readout keeps the abort).
+        if shared.transition_abort.swap(false, Ordering::Relaxed) {
+            transition = None;
+        }
         // GPU encoders for outputs that just started (the compositor lives on this thread).
         let requests = std::mem::take(&mut *shared.encoder_requests.lock());
         for r in requests {
@@ -4344,7 +4428,10 @@ fn render_loop(
                 .transition
                 .clone()
                 .unwrap_or_else(|| scenes.transition.clone());
-            if cfg.kind != ferrous_core::TransitionKind::Cut && cfg.duration_ms > 0 {
+            // A cut, a zero duration and a duration past the clamp are all the old path: one
+            // compose, no mix. The rest is a whole number of rendered frames (frame clock, not
+            // wall clock; a stall must not eat part of the blend).
+            if let Some(duration_frames) = crate::transition::duration_frames(&cfg, video.fps) {
                 let stinger = match &cfg.kind {
                     ferrous_core::TransitionKind::Stinger { path, .. }
                     | ferrous_core::TransitionKind::Matte { path, .. } => {
@@ -4369,10 +4456,13 @@ fn render_loop(
                 };
                 transition = Some(ActiveTransition {
                     from,
+                    from_index: idx,
                     cfg,
-                    start: Instant::now(),
+                    start_frame: render_frame,
+                    duration_frames,
                     stinger,
                 });
+                shared.transition_aborted.store(false, Ordering::Relaxed);
             }
         }
         last_program = Some((program, scenes.clone()));
@@ -4808,7 +4898,21 @@ fn render_loop(
             && applied_shared[CanvasTarget::Program.index()].is_some()
             && shared.shared_preview_support.lock().supported;
         compositor.set_shared_preview_live(shared_on);
-        let to = if main_idle {
+        // Progress is decided before the compose so the GPU mix can own the incoming scene. When it
+        // runs, composing `to` here would be a third full compose and a read-back nobody reads; the
+        // mix composes both scenes into its two scratch pictures instead.
+        let transition_at = transition.as_ref().map(|t| {
+            let elapsed = render_frame.saturating_sub(t.start_frame);
+            (
+                elapsed,
+                crate::transition::progress(elapsed, t.duration_frames),
+            )
+        });
+        let gpu_transition = on_gpu && transition_at.is_some_and(|(_, p)| p < 1.0);
+        // Both the idle path and the GPU mix own the incoming picture: an idle
+        // main window has nothing to compose, and the mix composes both scenes
+        // into its own scratch pictures below.
+        let to = if main_idle || gpu_transition {
             let (w, h) = compositor.size();
             VideoFrame {
                 width: w,
@@ -4848,10 +4952,11 @@ fn render_loop(
         } else {
             None
         };
+        let mut gpu_mix_used = false;
         let canvas = match &mut transition {
             Some(t) => {
-                let elapsed = t.start.elapsed().as_secs_f32() * 1000.0;
-                let p = elapsed / t.cfg.duration_ms as f32;
+                let elapsed_frames = render_frame.saturating_sub(t.start_frame);
+                let p = crate::transition::progress(elapsed_frames, t.duration_frames);
                 if p >= 1.0 {
                     transition = None;
                     // The next composition must draw: the preview texture still holds the last
@@ -4862,8 +4967,14 @@ fn render_loop(
                     }
                     to
                 } else {
-                    let from = {
-                        compose_nested(
+                    // Frame-clock stinger cut point: same clock as the progress, so a stall cannot
+                    // move the cut relative to the video.
+                    let elapsed_ms = elapsed_frames.saturating_mul(1000) / u64::from(fps.max(1));
+                    let mixed = if on_gpu {
+                        // Both scenes gathered once, composed into the mix's own scratch pictures:
+                        // two full-canvas composes plus one full-canvas mix pass. No read-back, no
+                        // frame copy, no upload, and one compose for the encoders instead of two.
+                        let from_layers = scene_layers(
                             &t.from,
                             Some(&scenes),
                             &mut cache,
@@ -4871,94 +4982,215 @@ fn render_loop(
                             0,
                             &mut Vec::new(),
                             &mut nest_warnings,
-                        )
-                    };
-                    match &t.cfg.kind {
-                        ferrous_core::TransitionKind::Stinger { cut_point_ms, .. } => {
-                            let under = if elapsed < *cut_point_ms as f32 {
-                                from
-                            } else {
-                                to
-                            };
-                            match t.stinger.as_mut().and_then(|s| s.latest_frame()) {
-                                Some(sf) => {
-                                    let tf = ferrous_core::Transform::fit_to(
-                                        sf.width,
-                                        sf.height,
-                                        video.base_width,
-                                        video.base_height,
-                                    )
-                                    .scaled(
-                                        (video.base_width, video.base_height),
-                                        compositor.size(),
-                                    );
-                                    let mut layers = vec![Layer {
-                                        frame: &under,
-                                        transform: ferrous_core::Transform::default(),
-                                        filters: &[],
-                                    }];
-                                    layers.push(Layer {
-                                        frame: &sf,
-                                        transform: tf,
-                                        filters: &[],
-                                    });
-                                    compositor.compose(&layers)
-                                }
-                                None => under,
-                            }
+                        );
+                        let to_layers = scene_layers(
+                            &scenes.scenes[program],
+                            Some(&scenes),
+                            &mut cache,
+                            &mut compositor,
+                            0,
+                            &mut Vec::new(),
+                            &mut nest_warnings,
+                        );
+                        let from = from_layers.layers();
+                        let to = to_layers.layers();
+                        let (cw, ch) = compositor.size();
+                        // The encoders take the mixed program picture from the same submit (D1-B
+                        // stays off because BGRA is wanted), so they no longer need a re-compose.
+                        if encoding {
+                            compositor.set_encode_pts(Some(frame_no));
                         }
-                        ferrous_core::TransitionKind::Matte { layout, invert, .. } => {
-                            match t.stinger.as_mut().and_then(|s| s.latest_frame()) {
-                                Some(sf) => {
-                                    let (picture, matte) =
-                                        ferrous_render::transitions::split_matte(&sf, *layout);
-                                    let mixed = ferrous_render::transitions::matte_mix(
-                                        &from, &to, &matte, *invert,
-                                    );
-                                    match picture {
-                                        Some(pic) => {
-                                            let tf = ferrous_core::Transform::fit_to(
-                                                pic.width,
-                                                pic.height,
-                                                video.base_width,
-                                                video.base_height,
-                                            )
-                                            .scaled(
-                                                (video.base_width, video.base_height),
-                                                compositor.size(),
-                                            );
-                                            compositor.compose(&[
-                                                Layer {
-                                                    frame: &mixed,
-                                                    transform: ferrous_core::Transform::default(),
-                                                    filters: &[],
-                                                },
-                                                Layer {
+                        let out = match &t.cfg.kind {
+                            ferrous_core::TransitionKind::Luma { wipe, image, .. } => {
+                                let map = ferrous_render::transitions::luma_map(
+                                    wipe,
+                                    image.as_deref(),
+                                    cw,
+                                    ch,
+                                );
+                                compositor.compose_transition(
+                                    &from,
+                                    &to,
+                                    &t.cfg.kind,
+                                    p,
+                                    Some((cw, ch, map.as_slice())),
+                                    &[],
+                                )
+                            }
+                            ferrous_core::TransitionKind::Stinger { cut_point_ms, .. } => {
+                                let under = if elapsed_ms < u64::from(*cut_point_ms) {
+                                    0.0
+                                } else {
+                                    1.0
+                                };
+                                match t.stinger.as_mut().and_then(|s| s.latest_frame()) {
+                                    Some(sf) => {
+                                        let tf = ferrous_core::Transform::fit_to(
+                                            sf.width,
+                                            sf.height,
+                                            video.base_width,
+                                            video.base_height,
+                                        )
+                                        .scaled(
+                                            (video.base_width, video.base_height),
+                                            compositor.size(),
+                                        );
+                                        let overlay = [Layer {
+                                            frame: &sf,
+                                            transform: tf,
+                                            filters: &[],
+                                        }];
+                                        compositor.compose_transition(
+                                            &from,
+                                            &to,
+                                            &t.cfg.kind,
+                                            under,
+                                            None,
+                                            &overlay,
+                                        )
+                                    }
+                                    // Until the video's first frame arrives, hold the outgoing
+                                    // scene; the switch still runs.
+                                    None => compositor.compose_transition(
+                                        &from,
+                                        &to,
+                                        &t.cfg.kind,
+                                        under,
+                                        None,
+                                        &[],
+                                    ),
+                                }
+                            }
+                            ferrous_core::TransitionKind::Matte { layout, .. } => {
+                                match t.stinger.as_mut().and_then(|s| s.latest_frame()) {
+                                    Some(sf) => {
+                                        let (picture, matte) =
+                                            ferrous_render::transitions::split_matte(&sf, *layout);
+                                        let mask =
+                                            (matte.width, matte.height, matte.luma.as_slice());
+                                        match picture {
+                                            Some(pic) => {
+                                                let tf = ferrous_core::Transform::fit_to(
+                                                    pic.width,
+                                                    pic.height,
+                                                    video.base_width,
+                                                    video.base_height,
+                                                )
+                                                .scaled(
+                                                    (video.base_width, video.base_height),
+                                                    compositor.size(),
+                                                );
+                                                let overlay = [Layer {
                                                     frame: &pic,
                                                     transform: tf,
                                                     filters: &[],
-                                                },
-                                            ])
+                                                }];
+                                                compositor.compose_transition(
+                                                    &from,
+                                                    &to,
+                                                    &t.cfg.kind,
+                                                    p,
+                                                    Some(mask),
+                                                    &overlay,
+                                                )
+                                            }
+                                            None => compositor.compose_transition(
+                                                &from,
+                                                &to,
+                                                &t.cfg.kind,
+                                                p,
+                                                Some(mask),
+                                                &[],
+                                            ),
                                         }
-                                        None => mixed,
                                     }
+                                    // No matte video yet: hold the outgoing scene for the switch.
+                                    None => compositor.compose_transition(
+                                        &from,
+                                        &to,
+                                        &t.cfg.kind,
+                                        0.0,
+                                        None,
+                                        &[],
+                                    ),
                                 }
-                                // Until the video's first frame arrives, hold the outgoing scene.
-                                None => from,
                             }
+                            kind => compositor.compose_transition(&from, &to, kind, p, None, &[]),
+                        };
+                        if encoding {
+                            compositor.set_encode_pts(None);
                         }
-                        kind => ferrous_render::transitions::apply(kind, &from, &to, p),
+                        out
+                    } else {
+                        None
+                    };
+                    match mixed {
+                        Some(frame) => {
+                            gpu_mix_used = true;
+                            frame
+                        }
+                        None => {
+                            // The CPU compositor, or a mix pipeline that could not be made: keep
+                            // the existing two-compose + CPU blend, selected per frame (never once
+                            // at transition start).
+                            let to = compose_nested(
+                                &scenes.scenes[program],
+                                Some(&scenes),
+                                &mut cache,
+                                &mut compositor,
+                                0,
+                                &mut Vec::new(),
+                                &mut nest_warnings,
+                            );
+                            let from = compose_nested(
+                                &t.from,
+                                Some(&scenes),
+                                &mut cache,
+                                &mut compositor,
+                                0,
+                                &mut Vec::new(),
+                                &mut nest_warnings,
+                            );
+                            blend_transition_cpu(
+                                &t.cfg.kind,
+                                &from,
+                                &to,
+                                p,
+                                elapsed_ms,
+                                &mut t.stinger,
+                                &mut compositor,
+                                (video.base_width, video.base_height),
+                            )
+                        }
                     }
                 }
             }
             None => to,
+        };
+        // One pollable reading per rendered frame, for the shell's progress readout.
+        *shared.transition.lock() = match &transition {
+            Some(t) => {
+                let elapsed = render_frame.saturating_sub(t.start_frame);
+                TransitionStatus {
+                    active: true,
+                    from: t.from_index,
+                    to: program,
+                    kind: crate::transition::kind_name(&t.cfg.kind),
+                    duration_ms: t.cfg.duration_ms,
+                    frame: elapsed,
+                    duration_frames: t.duration_frames,
+                    progress: crate::transition::progress(elapsed, t.duration_frames),
+                    aborted: None,
+                }
+            }
+            None => TransitionStatus::default(),
         };
         // Keep the last read-back picture for the virtual camera to re-publish when this frame was
         // composed without BGRA (see the `outputs_bgra` decision above).
         if !canvas.data.is_empty() {
             vcam_last = Some(canvas.clone());
         }
-        if encoding && in_transition {
+        if encoding && in_transition && !gpu_mix_used {
             compositor.set_encode_pts(Some(frame_no));
             let _ = compositor.compose(&[Layer {
                 frame: &canvas,
@@ -5082,8 +5314,10 @@ fn render_loop(
                             | ferrous_core::TransitionKind::Matte { .. }
                     ) =>
                 {
-                    let p =
-                        t.start.elapsed().as_secs_f32() * 1000.0 / t.cfg.duration_ms.max(1) as f32;
+                    let p = crate::transition::progress(
+                        render_frame.saturating_sub(t.start_frame),
+                        t.duration_frames,
+                    );
                     let from = compose_vertical(
                         &t.from,
                         &scenes,
@@ -5666,6 +5900,10 @@ fn publish_device_loss(shared: &Shared, report: ferrous_render::LossReport) {
         st.gpu_recovering = true;
         st.gpu_loss_reason = Some(report.detail);
     }
+    // A transition's scratch pictures and its stinger decoder died with the device. Drop the mix
+    // instead of carrying a half-faded picture into the new compositor (`DESIGN-TRANSITIONS.md` §8).
+    shared.transition_abort.store(true, Ordering::Relaxed);
+    shared.transition_aborted.store(true, Ordering::Relaxed);
     let _ = shared.events.try_send(EngineEvent::Error(msg));
 }
 
@@ -6235,8 +6473,13 @@ fn start_link_sender(
 
 struct ActiveTransition {
     from: ferrous_core::Scene,
+    /// The outgoing scene's index in the collection, for the state readout.
+    from_index: usize,
     cfg: ferrous_core::Transition,
-    start: Instant,
+    /// The rendered frame the switch happened on; progress is `render_frame - start_frame` over
+    /// `duration_frames` (drawn frames, not wall clock and not missed deadlines).
+    start_frame: u64,
+    duration_frames: u32,
     stinger: Option<Box<dyn Source>>,
 }
 
@@ -6339,6 +6582,84 @@ impl NestWarnings {
         if let Some(events) = &self.events {
             let _ = events.try_send(EngineEvent::Error(format!("Nested scenes: {message}")));
         }
+    }
+}
+
+/// The CPU fallback for a transition: the existing two-compose + CPU blend. Chosen per frame (not
+/// once at start), so a compositor that fell back to the CPU mid-transition still gets a picture.
+///
+/// The GPU path in `compose_transition` is preferred whenever the compositor is on the GPU; this
+/// function is what runs on the CPU compositor and when the mix pipeline could not be made.
+#[allow(clippy::too_many_arguments)]
+fn blend_transition_cpu(
+    kind: &ferrous_core::TransitionKind,
+    from: &VideoFrame,
+    to: &VideoFrame,
+    p: f32,
+    elapsed_ms: u64,
+    stinger: &mut Option<Box<dyn Source>>,
+    compositor: &mut Renderer,
+    base: (u32, u32),
+) -> VideoFrame {
+    match kind {
+        ferrous_core::TransitionKind::Stinger { cut_point_ms, .. } => {
+            let under = if elapsed_ms < u64::from(*cut_point_ms) {
+                from
+            } else {
+                to
+            };
+            match stinger.as_mut().and_then(|s| s.latest_frame()) {
+                Some(sf) => {
+                    let tf = ferrous_core::Transform::fit_to(sf.width, sf.height, base.0, base.1)
+                        .scaled(base, compositor.size());
+                    compositor.compose(&[
+                        Layer {
+                            frame: under,
+                            transform: ferrous_core::Transform::default(),
+                            filters: &[],
+                        },
+                        Layer {
+                            frame: &sf,
+                            transform: tf,
+                            filters: &[],
+                        },
+                    ])
+                }
+                None => under.clone(),
+            }
+        }
+        ferrous_core::TransitionKind::Matte { layout, invert, .. } => {
+            match stinger.as_mut().and_then(|s| s.latest_frame()) {
+                Some(sf) => {
+                    let (picture, matte) = ferrous_render::transitions::split_matte(&sf, *layout);
+                    let mixed = ferrous_render::transitions::matte_mix(from, to, &matte, *invert);
+                    match picture {
+                        Some(pic) => {
+                            let tf = ferrous_core::Transform::fit_to(
+                                pic.width, pic.height, base.0, base.1,
+                            )
+                            .scaled(base, compositor.size());
+                            compositor.compose(&[
+                                Layer {
+                                    frame: &mixed,
+                                    transform: ferrous_core::Transform::default(),
+                                    filters: &[],
+                                },
+                                Layer {
+                                    frame: &pic,
+                                    transform: tf,
+                                    filters: &[],
+                                },
+                            ])
+                        }
+                        None => mixed,
+                    }
+                }
+                // Until the video's first frame arrives, hold the outgoing scene.
+                None => from.clone(),
+            }
+        }
+        kind => ferrous_render::transitions::apply(kind, from, to, p),
     }
 }
 

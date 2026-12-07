@@ -9,13 +9,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use ferrous_core::scene::{TransitionDirection, TransitionKind};
 use ferrous_core::{Transform, VideoFrame};
 
 use crate::gpufx::Fx;
 #[cfg(windows)]
 use crate::shared::SharedCanvasRing;
 use crate::shared::{SharedPreview, SharedPreviewFormat};
-use crate::Layer;
+use crate::{Backend, Layer, Renderer};
 
 /// A shareable canvas a compositor publishes. The shell's three targets map onto two compositors:
 /// `"program"` and `"preview"` are targets of the main renderer, `"vertical"` is the program target
@@ -2362,6 +2363,432 @@ impl PrefixPass {
     }
 }
 
+/// The GPU transition mix (`DESIGN-TRANSITIONS.md` §3.1, variant A): two canvas-sized scratch
+/// pictures and one full-screen pass that samples both. The outgoing scene is drawn into `from`,
+/// the incoming one into `to`, and the pass writes the program target directly — no CPU read-back,
+/// no frame copy, no upload, and no third compose for the encoders.
+///
+/// Cost (`GPU-BUDGET.md`): one full-canvas fill pass per transition frame, two extra canvas-sized
+/// BGRA textures of VRAM, and one extra submit per scene picture. It replaces two BGRA read-backs,
+/// a full-frame CPU blend, one upload, and the extra compose the encoders used to need. A cut never
+/// creates this pass.
+struct TransitionPass {
+    pipe: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    /// Nearest: a transition is a 1:1 composite of two canvas-sized pictures; filtering would blur
+    /// the edge the CPU reference keeps sharp.
+    pictures: wgpu::Sampler,
+    /// Linear: luma maps and matte videos are scaled to the canvas, exactly as the CPU does.
+    masks: wgpu::Sampler,
+    /// The textures behind the two views (kept so the views own their storage explicitly).
+    _from: wgpu::Texture,
+    from_view: wgpu::TextureView,
+    _to: wgpu::Texture,
+    to_view: wgpu::TextureView,
+    /// The mask currently bound (1x1 black when the kind has none).
+    _mask: wgpu::Texture,
+    mask_view: wgpu::TextureView,
+    mask_size: (u32, u32),
+    size: (u32, u32),
+}
+
+/// Per-frame parameters of the mix. `params.x` is the kind (see `transition_uniform`), `params.y`
+/// the eased progress, `params.z` the raw progress and `params.w` the luma softness. `opts.xy` is
+/// the direction unit vector for slide/swipe, `opts.z` the invert flag.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TransitionUniform {
+    params: [f32; 4],
+    opts: [f32; 4],
+    color: [f32; 4],
+    size: [f32; 4],
+}
+
+/// A mix queued for the next `record`: the scratch views to sample, its parameters, and the layers
+/// drawn over the mixed picture (a stinger's video, a matte video's picture half).
+struct PendingMix {
+    uniform: TransitionUniform,
+    from_view: wgpu::TextureView,
+    to_view: wgpu::TextureView,
+    mask_view: wgpu::TextureView,
+    overlay: Vec<DrawnLayer>,
+}
+
+const TRANSITION_SHADER: &str = r#"
+struct Mix {
+    params: vec4<f32>,   // kind, eased progress, raw progress, softness
+    opts: vec4<f32>,     // direction x, direction y, invert, 0
+    color: vec4<f32>,    // fade-to-colour, in the canvas's component order (BGRA)
+    size: vec4<f32>,     // canvas width, height
+};
+@group(0) @binding(0) var<uniform> u: Mix;
+@group(0) @binding(1) var from_tex: texture_2d<f32>;
+@group(0) @binding(2) var to_tex: texture_2d<f32>;
+@group(0) @binding(3) var mask_tex: texture_2d<f32>;
+@group(0) @binding(4) var pics: sampler;
+@group(0) @binding(5) var masks: sampler;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i & 1u);
+    let y = f32((i >> 1u) & 1u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+// One texel of the finished canvas. The two pictures are BGRA, so sampling and writing keep the
+// same component order and the CPU path's semantics hold unchanged.
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = pos.xy / u.size.xy;
+    let kind = u.params.x;
+    let e = u.params.y;
+    let p = u.params.z;
+    let soft = u.params.w;
+    let a = textureSample(from_tex, pics, uv);
+    let b = textureSample(to_tex, pics, uv);
+    // fade
+    if (kind < 0.5) {
+        return mix(a, b, e);
+    }
+    // fade to colour: outgoing -> colour -> incoming
+    if (kind < 1.5) {
+        if (e < 0.5) {
+            return mix(a, u.color, e * 2.0);
+        }
+        return mix(u.color, b, (e - 0.5) * 2.0);
+    }
+    // swipe: the incoming picture moves in over the outgoing one
+    if (kind < 2.5) {
+        let src = uv - u.opts.xy * (1.0 - e);
+        if (all(src >= vec2<f32>(0.0)) && all(src <= vec2<f32>(1.0))) {
+            return textureSample(to_tex, pics, src);
+        }
+        return a;
+    }
+    // slide: both pictures move, the outgoing one out the opposite side
+    if (kind < 3.5) {
+        let dst_b = uv - u.opts.xy * (1.0 - e);
+        if (all(dst_b >= vec2<f32>(0.0)) && all(dst_b <= vec2<f32>(1.0))) {
+            return textureSample(to_tex, pics, dst_b);
+        }
+        let dst_a = uv + u.opts.xy * e;
+        if (all(dst_a >= vec2<f32>(0.0)) && all(dst_a <= vec2<f32>(1.0))) {
+            return textureSample(from_tex, pics, dst_a);
+        }
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    // luma (4) and track matte (5): a greyscale map decides where the incoming picture shows
+    var l = textureSample(mask_tex, masks, uv).r;
+    if (u.opts.z > 0.5) {
+        l = 1.0 - l;
+    }
+    var t: f32;
+    if (kind < 4.5) {
+        // OBS's luma wipe: a pixel switches when the sweep passes its luma value, with a
+        // `softness`-wide blend band. Same arithmetic as ferrous_render::transitions::luma_mix.
+        let time = p * (1.0 + soft);
+        if (l <= time - soft) {
+            t = 1.0;
+        } else if (l >= time) {
+            t = 0.0;
+        } else {
+            t = (time - l) / max(soft, 1e-6);
+        }
+    } else {
+        // matte_mix's `m + (m >> 7)`: white is fully the incoming scene.
+        let m = floor(l * 255.0 + 0.5);
+        t = (m + select(0.0, 1.0, m >= 128.0)) / 256.0;
+    }
+    return mix(a, b, clamp(t, 0.0, 1.0));
+}
+"#;
+
+impl TransitionPass {
+    fn new(device: &wgpu::Device, size: (u32, u32)) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("transition mix"),
+            source: wgpu::ShaderSource::Wgsl(TRANSITION_SHADER.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("transition mix"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("transition mix"),
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("transition mix"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("transition mix"),
+            size: std::mem::size_of::<TransitionUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pictures = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("transition pictures"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let masks = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("transition masks"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let scratch = |label: &str| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size.0.max(1),
+                    height: size.1.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            (texture, view)
+        };
+        let (from, from_view) = scratch("transition outgoing");
+        let (to, to_view) = scratch("transition incoming");
+        let (mask, mask_view) = mask_texture(device, (1, 1));
+        Self {
+            pipe,
+            layout,
+            uniform,
+            pictures,
+            masks,
+            _from: from,
+            from_view,
+            _to: to,
+            to_view,
+            _mask: mask,
+            mask_view,
+            mask_size: (1, 1),
+            size,
+        }
+    }
+
+    /// Binds a mask (a luma map or a matte's brightness), or a 1x1 black texture when the kind has
+    /// none. Returns the view the mix's bind group samples.
+    fn set_mask(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mask: Option<(u32, u32, &[u8])>,
+    ) -> wgpu::TextureView {
+        match mask {
+            Some((w, h, data)) if w > 0 && h > 0 && data.len() >= (w as usize * h as usize) => {
+                if self.mask_size != (w, h) {
+                    let (texture, view) = mask_texture(device, (w, h));
+                    self._mask = texture;
+                    self.mask_view = view;
+                    self.mask_size = (w, h);
+                }
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self._mask,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &data[..w as usize * h as usize],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.mask_view.clone()
+            }
+            _ => {
+                if self.mask_size != (1, 1) {
+                    let (texture, view) = mask_texture(device, (1, 1));
+                    self._mask = texture;
+                    self.mask_view = view;
+                    self.mask_size = (1, 1);
+                }
+                self.mask_view.clone()
+            }
+        }
+    }
+}
+
+fn mask_texture(device: &wgpu::Device, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("transition mask"),
+        size: wgpu::Extent3d {
+            width: size.0.max(1),
+            height: size.1.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    (texture, view)
+}
+
+/// The mix parameters for one kind. `None` means "no mix": a cut is the old single-compose path.
+fn transition_uniform(
+    kind: &TransitionKind,
+    progress: f32,
+    size: (u32, u32),
+) -> Option<TransitionUniform> {
+    let p = progress.clamp(0.0, 1.0);
+    let eased = crate::transitions::ease(p);
+    let mut u = TransitionUniform {
+        params: [0.0; 4],
+        opts: [0.0; 4],
+        color: [0.0, 0.0, 0.0, 1.0],
+        size: [size.0 as f32, size.1 as f32, 0.0, 0.0],
+    };
+    let direction = |d: TransitionDirection| match d {
+        TransitionDirection::Left => (1.0, 0.0),
+        TransitionDirection::Right => (-1.0, 0.0),
+        TransitionDirection::Up => (0.0, 1.0),
+        TransitionDirection::Down => (0.0, -1.0),
+    };
+    match kind {
+        TransitionKind::Cut => return None,
+        TransitionKind::Fade => u.params = [0.0, eased, p, 0.0],
+        TransitionKind::FadeToColor { bgra } => {
+            u.params = [1.0, eased, p, 0.0];
+            u.color = [
+                bgra[0] as f32 / 255.0,
+                bgra[1] as f32 / 255.0,
+                bgra[2] as f32 / 255.0,
+                bgra[3] as f32 / 255.0,
+            ];
+        }
+        TransitionKind::Swipe { direction: d } => {
+            u.params = [2.0, eased, p, 0.0];
+            let (x, y) = direction(*d);
+            u.opts = [x, y, 0.0, 0.0];
+        }
+        TransitionKind::Slide { direction: d } => {
+            u.params = [3.0, eased, p, 0.0];
+            let (x, y) = direction(*d);
+            u.opts = [x, y, 0.0, 0.0];
+        }
+        TransitionKind::Luma {
+            softness, invert, ..
+        } => {
+            u.params = [4.0, eased, p, softness.clamp(0.0, 1.0)];
+            u.opts = [0.0, 0.0, if *invert { 1.0 } else { 0.0 }, 0.0];
+        }
+        TransitionKind::Matte { invert, .. } => {
+            u.params = [5.0, eased, p, 0.0];
+            u.opts = [0.0, 0.0, if *invert { 1.0 } else { 0.0 }, 0.0];
+        }
+        // A stinger's picture is the video overlaid after the mix; underneath it is a cut at
+        // `cut_point_ms`, which the engine passes as progress 0 or 1.
+        TransitionKind::Stinger { .. } => u.params = [0.0, eased, p, 0.0],
+    }
+    Some(u)
+}
+
 /// Process-wide source of shared-preview generation ids. A per-compositor counter would repeat
 /// `generation == 1` after a settings change recreated the compositor, making the engine mistake a
 /// new ring for the one a consumer still holds.
@@ -2617,6 +3044,16 @@ pub struct GpuCompositor {
     /// Video filter passes (chroma key, colour, scroll, LUT, background mask).
     /// Created the first time a layer has filters, so a driver problem with these shaders can't stop startup.
     fx: Option<Fx>,
+    /// The scene-transition mix: two canvas scratch pictures, one full-screen pass. Made on the
+    /// first transition (a cut never touches it) and kept for the compositor's life: the canvases
+    /// are recycled, so allocating them per switch would stall the render thread.
+    transition: Option<TransitionPass>,
+    /// The mix `record` must draw instead of composing `groups` (set for one call).
+    pending_mix: Option<PendingMix>,
+    /// Set while a transition's scene pictures upload, so shared capture frames are held with the
+    /// transition (never released before its submit) instead of with the program's rotation.
+    transition_preparing: bool,
+    transition_held: Vec<Arc<ferrous_core::SharedFrame>>,
     /// B5: run consecutive built-in filters in one pass. `FERROUS_NO_FILTER_FUSION=1` forces the
     /// old one-pass-per-filter path (the reference the parity test compares against).
     fx_fusion: bool,
@@ -3046,6 +3483,10 @@ impl GpuCompositor {
             spare_yuv: Vec::new(),
             fx: None,
             fx_fusion: std::env::var_os("FERROUS_NO_FILTER_FUSION").is_none(),
+            transition: None,
+            pending_mix: None,
+            transition_preparing: false,
+            transition_held: Vec::new(),
             adapter_name,
             software,
             timing,
@@ -3668,6 +4109,8 @@ impl GpuCompositor {
             }
             if self.side_preparing {
                 self.side_held.push(shared.clone());
+            } else if self.transition_preparing {
+                self.transition_held.push(shared.clone());
             } else {
                 self.held[0].push(shared.clone());
             }
@@ -4015,7 +4458,7 @@ impl GpuCompositor {
     /// on a miss those layers are re-precomposed into the cache. The returned flag says whether
     /// [`Self::record`] must draw the cached prefix. `None`/any doubt means full compose.
     fn prepare(&mut self, layers: &[Layer<'_>]) -> (Vec<DrawnLayer>, bool) {
-        self.prepare_mode(layers, false)
+        self.prepare_mode(layers, false, false)
     }
 
     /// [`Self::prepare`] for the preview target's side render.
@@ -4030,12 +4473,29 @@ impl GpuCompositor {
         // program frame, as before.
         self.side_held.clear();
         self.side_preparing = true;
-        let out = self.prepare_mode(layers, true);
+        let out = self.prepare_mode(layers, true, false);
         self.side_preparing = false;
         out
     }
 
-    fn prepare_mode(&mut self, layers: &[Layer<'_>], side: bool) -> (Vec<DrawnLayer>, bool) {
+    /// [`Self::prepare`] for one of a transition's two scene pictures.
+    ///
+    /// Like a side render it leaves the program's prefix/tiles/history alone, but it keeps the
+    /// source-texture cache for both scenes: evicting the outgoing scene while preparing the
+    /// incoming one would re-upload both every frame of the transition.
+    fn prepare_transition(&mut self, layers: &[Layer<'_>]) -> Vec<DrawnLayer> {
+        self.transition_preparing = true;
+        let (groups, _) = self.prepare_mode(layers, true, true);
+        self.transition_preparing = false;
+        groups
+    }
+
+    fn prepare_mode(
+        &mut self,
+        layers: &[Layer<'_>],
+        side: bool,
+        transition: bool,
+    ) -> (Vec<DrawnLayer>, bool) {
         if !side {
             self.frames += 1;
             self.yuv_timed_now = 0;
@@ -4194,7 +4654,11 @@ impl GpuCompositor {
                 }
             }
         };
-        if side {
+        if transition {
+            // Both scene pictures are prepared every frame of the mix; evicting either one would
+            // re-upload both on the next frame. The first program frame after the transition
+            // evicts everything the program no longer uses, as usual.
+        } else if side {
             let used: Vec<usize> = keys
                 .iter()
                 .flatten()
@@ -4598,6 +5062,12 @@ impl GpuCompositor {
         if !self.prefix_enabled {
             return PrefixPlan::None;
         }
+        // A transition alternates two scenes through this compositor, so a cache built from one
+        // scene is never a hit for the other: building it would be a wasted offscreen pass every
+        // frame (`DESIGN-TRANSITIONS.md` §4, rule 3). The mix has its own two pictures instead.
+        if self.transition_active {
+            return PrefixPlan::None;
+        }
         // The cached prefix is valid only while every layer it holds still matches, in order, and
         // the canvas is the same size. Anything else (a change, a reorder, a new/removed layer below
         // it, a resize) is a miss and the cache is dropped.
@@ -4857,9 +5327,86 @@ impl GpuCompositor {
             },
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let mix = self.pending_mix.take();
         let tint = tile_mode && self.damage_debug && !tile.runs.is_empty();
         if tile_mode {
             self.draw_damage_tiles(&mut enc, &tile, groups, draw_prefix, true, true);
+        } else if let Some(mix) = &mix {
+            // The transition mix: one full-canvas quad samples both scratch pictures, then the
+            // overlay layers (a stinger's video, a matte's picture half) draw over the mixed base
+            // in the same pass. `groups` is empty: both scene pictures were drawn by
+            // `compose_transition` before this call.
+            let mut drawn = 0u64;
+            {
+                let pass = self.transition.as_ref().expect("a queued mix has its pass");
+                self.queue
+                    .write_buffer(&pass.uniform, 0, bytemuck::bytes_of(&mix.uniform));
+                let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("transition mix"),
+                    layout: &pass.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &pass.uniform,
+                                offset: 0,
+                                size: std::num::NonZeroU64::new(
+                                    std::mem::size_of::<TransitionUniform>() as u64,
+                                ),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&mix.from_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&mix.to_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&mix.mask_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&pass.pictures),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Sampler(&pass.masks),
+                        },
+                    ],
+                });
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("transition mix"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    timestamp_writes: self.main_pass_timestamps(),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&pass.pipe);
+                rp.set_bind_group(0, &bind, &[]);
+                rp.draw(0..4, 0..1);
+                drawn += 1;
+                let mut current = usize::MAX;
+                for (i, layer) in mix.overlay.iter().enumerate() {
+                    if layer.blend != current {
+                        rp.set_pipeline(&self.pipelines[layer.blend]);
+                        current = layer.blend;
+                    }
+                    rp.set_bind_group(0, &layer.bind, &[(i as u64 * self.ubo_stride) as u32]);
+                    rp.draw(0..4, 0..1);
+                    drawn += 1;
+                }
+            }
+            self.pipe.layer_draws += drawn;
         } else {
             let mut drawn = 0u64;
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5199,6 +5746,133 @@ impl GpuCompositor {
             let _ = (target, layers);
             None
         }
+    }
+
+    /// Composes a scene transition on the GPU and returns the mixed program picture.
+    ///
+    /// Two full-canvas composes (the outgoing scene into one scratch texture, the incoming one into
+    /// the other) and one full-canvas mix into the program target; a stinger/matte picture is drawn
+    /// over the mix in the same pass set. It reads back only the program picture the caller asked
+    /// for (BGRA/NV12), exactly like a normal compose — never either scene.
+    ///
+    /// `mask` is a luma map or a matte's brightness (R8, at its own size, scaled with bilinear
+    /// sampling); `overlay` is the stinger video or a matte's picture half.
+    ///
+    /// Returns `None` for a cut or when the CPU compositor is in use, so the caller keeps its old
+    /// path. Pipeline creation is lazy and happens here, never at startup; a driver that refuses it
+    /// leaves the CPU blend in place (`DESIGN-TRANSITIONS.md` §9).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_transition(
+        &mut self,
+        from: &[Layer<'_>],
+        to: &[Layer<'_>],
+        kind: &TransitionKind,
+        progress: f32,
+        mask: Option<(u32, u32, &[u8])>,
+        overlay: &[Layer<'_>],
+        buf: Vec<u8>,
+        nv12: bool,
+    ) -> Option<VideoFrame> {
+        let size = (self.width, self.height);
+        let uniform = transition_uniform(kind, progress, size)?;
+        self.discard_pending();
+        // The mix redraws the whole target; a tile plan left over from the program's previous
+        // frame must not turn this into a scissored partial draw.
+        self.tile_plan.tiles.clear();
+        self.tile_plan.runs.clear();
+        self.tile_plan.tile = false;
+        self.tile_plan.wanted = false;
+        // One frame, one rotation of the held capture frames; both scene pictures belong to it.
+        self.frames += 1;
+        self.yuv_timed_now = 0;
+        self.held.swap(0, 1);
+        self.held[0].clear();
+        self.transition_held.clear();
+        if self
+            .transition
+            .as_ref()
+            .is_none_or(|pass| pass.size != size)
+        {
+            self.transition = Some(TransitionPass::new(&self.device, size));
+        }
+        let (from_view, to_view) = {
+            let pass = self.transition.as_ref()?;
+            (pass.from_view.clone(), pass.to_view.clone())
+        };
+        // Each picture is prepared and drawn before the next is prepared: the compositor's UBO
+        // holds one layer set at a time, so a set must be drawn while its parameters are current.
+        let from_groups = self.prepare_transition(from);
+        self.draw_scratch(&from_groups, &from_view);
+        let to_groups = self.prepare_transition(to);
+        self.draw_scratch(&to_groups, &to_view);
+        let mask_view = {
+            let pass = self.transition.as_mut()?;
+            pass.set_mask(&self.device, &self.queue, mask)
+        };
+        let overlay_groups = if overlay.is_empty() {
+            Vec::new()
+        } else {
+            self.prepare_transition(overlay)
+        };
+        self.pending_mix = Some(PendingMix {
+            uniform,
+            from_view,
+            to_view,
+            mask_view,
+            overlay: overlay_groups,
+        });
+        self.record(&[], 0, nv12, false);
+        self.pending_mix = None;
+        // The canvas now holds the mix, not the layer set `last_layers` describes: the next
+        // program frame must full-compose, so neither the B3 tile plan nor the B4 prefix may be
+        // trusted after a transition.
+        self.canvas_fresh = false;
+        self.last_layers.clear();
+        Some(self.collect(0, buf))
+    }
+
+    /// Draws `groups` into a transition scratch texture (clear, every group, own submit). One
+    /// `compose_passes` and the layer draws are counted, like a normal composite.
+    fn draw_scratch(&mut self, groups: &[DrawnLayer], view: &wgpu::TextureView) {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.record_scratch(&mut enc, groups, view);
+        self.queue.submit([enc.finish()]);
+    }
+
+    fn record_scratch(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        groups: &[DrawnLayer],
+        view: &wgpu::TextureView,
+    ) {
+        self.pipe.compose_passes += 1;
+        let mut drawn = 0u64;
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("transition scratch"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            let mut current = usize::MAX;
+            for (i, layer) in groups.iter().enumerate() {
+                if layer.blend != current {
+                    pass.set_pipeline(&self.pipelines[layer.blend]);
+                    current = layer.blend;
+                }
+                pass.set_bind_group(0, &layer.bind, &[(i as u64 * self.ubo_stride) as u32]);
+                pass.draw(0..4, 0..1);
+                drawn += 1;
+            }
+        }
+        self.pipe.layer_draws += drawn;
     }
 
     /// The composite pass of a side render: clear the slot, draw every layer, submit. No prefix
@@ -6369,6 +7043,53 @@ fn write_nv12_params(
     queue.write_buffer(buffer, 0, bytemuck::bytes_of(&params));
 }
 
+impl Renderer {
+    /// Composes a scene transition on the GPU: the two scene pictures and one full-canvas mix
+    /// into the program target. Returns `None` for the CPU compositor (or a cut), so the engine
+    /// keeps its CPU blend.
+    ///
+    /// This bypasses the memo on purpose: a transition frame is new by definition, and the memo
+    /// must not replay the previous blend. The mixed frame is what every consumer of the program
+    /// picture sees: outputs, the virtual camera, the shared ring and studio mode's program side.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_transition(
+        &mut self,
+        from: &[Layer<'_>],
+        to: &[Layer<'_>],
+        kind: &TransitionKind,
+        progress: f32,
+        mask: Option<(u32, u32, &[u8])>,
+        overlay: &[Layer<'_>],
+    ) -> Option<VideoFrame> {
+        self.memoized = false;
+        self.in_flight = None;
+        let g = match &mut self.backend {
+            Backend::Gpu(g) => g,
+            Backend::Cpu(_) => return None,
+        };
+        // The same per-frame GPU state `compose_timed` sets; this path calls the compositor
+        // directly, so it must not rely on a prior call.
+        let (w, h) = g.size();
+        g.set_want_bgra(self.bgra);
+        g.set_nv12_jfif(self.nv12_jfif);
+        g.set_nv12_size(self.nv12_size);
+        g.set_nv12_filter(self.nv12_filter);
+        g.set_preview_width(self.preview);
+        let (buf, _) = if self.bgra {
+            self.pool.take((w * h * 4) as usize)
+        } else {
+            (Vec::new(), false)
+        };
+        let frame = g.compose_transition(from, to, kind, progress, mask, overlay, buf, self.nv12);
+        if let Some(frame) = &frame {
+            if !frame.data.is_empty() || frame.nv12.is_some() {
+                self.pool.track(frame);
+            }
+        }
+        frame
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6402,6 +7123,69 @@ mod tests {
             transform: Transform::default(),
             filters: &[],
         }
+    }
+
+    #[test]
+    fn gpu_transition_fade_matches_the_cpu_blend() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        g.set_want_bgra(true);
+        let a = VideoFrame::solid(64, 48, [0, 0, 255, 255]);
+        let b = VideoFrame::solid(64, 48, [255, 0, 0, 255]);
+        let out = g
+            .compose_transition(
+                &[layer(&a)],
+                &[layer(&b)],
+                &TransitionKind::Fade,
+                0.5,
+                None,
+                &[],
+                Vec::new(),
+                false,
+            )
+            .expect("a fade mixes on the GPU");
+        assert_eq!((out.width, out.height), (64, 48));
+        let want = crate::transitions::apply(&TransitionKind::Fade, &a, &b, 0.5);
+        let worst = out
+            .data
+            .iter()
+            .zip(want.data.iter())
+            .map(|(got, expected)| (*got as i32 - *expected as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            worst <= 1,
+            "the GPU fade differs from the CPU reference by {worst} (AC-1 allows 1)"
+        );
+        // The picture came back without a second read-back of either scene.
+        let counters = g.take_pipeline_counters();
+        assert_eq!(counters.readbacks, 1, "one program read-back, not three");
+        assert_eq!(
+            counters.compose_passes, 3,
+            "two scene composes + one mix pass"
+        );
+    }
+
+    #[test]
+    fn a_cut_never_makes_the_mix_pipeline() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let a = VideoFrame::solid(64, 48, [0, 0, 0, 255]);
+        let b = VideoFrame::solid(64, 48, [255, 255, 255, 255]);
+        assert!(g
+            .compose_transition(
+                &[layer(&a)],
+                &[layer(&b)],
+                &TransitionKind::Cut,
+                0.5,
+                None,
+                &[],
+                Vec::new(),
+                false,
+            )
+            .is_none());
+        assert!(
+            g.transition.is_none(),
+            "a cut allocates no scratch pictures"
+        );
     }
 
     #[test]

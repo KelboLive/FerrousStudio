@@ -7,6 +7,10 @@ use parking_lot::Mutex;
 /// Packet→mux latency samples kept for p50/p95. A power of two: the ring index is a mask.
 const MUX_WAIT_SAMPLES: usize = 512;
 
+/// Smoothing weight of the encode-submission average: ~10 frames to converge, the same constant the
+/// engine uses for the render-time EMA. One float multiply-add per frame.
+const ENCODE_EMA: f32 = 0.1;
+
 /// Why an output stopped, so the engine can decide whether a retry is plausible.
 ///
 /// This is deliberately a classification only: retry counts, backoff and "stop vs restart"
@@ -77,6 +81,11 @@ pub struct OutputStats {
     /// Keyframe control calls and how many reached an external (NVENC) encoder.
     pub(crate) keyframe_requests: AtomicU64,
     pub(crate) keyframes_forwarded: AtomicU64,
+    /// Encode submission time of one frame, EMA-smoothed (see [`Self::record_encode_submit`]).
+    /// `encode_ms_bits` is the bits of the average; `encode_samples` is the guard that separates
+    /// "never timed" from a real 0 ms, so the readout can print a dash instead of a fake zero.
+    encode_ms_bits: AtomicU32,
+    encode_samples: AtomicU64,
 }
 
 impl Default for OutputStats {
@@ -99,6 +108,8 @@ impl Default for OutputStats {
             mux_wait_max_us: AtomicU64::new(0),
             keyframe_requests: AtomicU64::new(0),
             keyframes_forwarded: AtomicU64::new(0),
+            encode_ms_bits: AtomicU32::new(0),
+            encode_samples: AtomicU64::new(0),
         }
     }
 }
@@ -250,6 +261,50 @@ impl OutputStats {
     /// Keyframe requests delegated to an external encoder (monotonic).
     pub fn keyframes_forwarded(&self) -> u64 {
         self.keyframes_forwarded.load(Ordering::Relaxed)
+    }
+
+    /// Records one frame's encode submission: how long the output's video thread spent handing that
+    /// frame to the encoder, EMA-smoothed.
+    ///
+    /// * FFmpeg-encoded outputs time the write of the composed (or converted) frame into FFmpeg's
+    ///   encoder pipe — the tightest single call this crate owns on the frame path. That includes
+    ///   the pipe write and any back-pressure FFmpeg's input queue exerts; it does **not** include
+    ///   the BGRA→YUV conversion done before it, nor FFmpeg's own scale/encode/mux work.
+    /// * Zero-copy NVENC outputs are already compressed when they reach the output thread, so they
+    ///   do not call this: the session's own submission time is copied in with
+    ///   [`Self::set_encode_ms`].
+    ///
+    /// Called once per written frame with two relaxed atomics and one float multiply-add.
+    pub fn record_encode_submit(&self, took: Duration) {
+        let ms = took.as_secs_f32() * 1000.0;
+        let samples = self.encode_samples.load(Ordering::Relaxed);
+        let previous = f32::from_bits(self.encode_ms_bits.load(Ordering::Relaxed));
+        let next = if samples == 0 {
+            ms
+        } else {
+            previous + (ms - previous) * ENCODE_EMA
+        };
+        // Value first, count last: a reader that sees a sample also sees the average it belongs to.
+        self.encode_ms_bits.store(next.to_bits(), Ordering::Relaxed);
+        self.encode_samples
+            .store(samples.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// Copies an encoder session's own submission average (the in-process NVENC session, which
+    /// produces this output's packets) into this output's snapshot, without smoothing it twice.
+    ///
+    /// Called once per compressed packet; the value is the session's EMA, so a reader always sees
+    /// the newest one. Cheap: one relaxed store each for the value and the "has a sample" guard.
+    pub fn set_encode_ms(&self, ms: f32) {
+        self.encode_ms_bits.store(ms.to_bits(), Ordering::Relaxed);
+        self.encode_samples.store(1, Ordering::Relaxed);
+    }
+
+    /// Encode submission time in milliseconds, EMA-smoothed, or `None` until a frame was timed
+    /// (no output running, or the output has not handed a frame to its encoder yet).
+    pub fn encode_ms(&self) -> Option<f32> {
+        (self.encode_samples.load(Ordering::Relaxed) > 0)
+            .then(|| f32::from_bits(self.encode_ms_bits.load(Ordering::Relaxed)))
     }
 
     /// Writes one `FERROUS_PERF_LOG` line for this output, if any packet was timed.
@@ -566,5 +621,42 @@ mod tests {
         let s = OutputStats::default();
         s.fail("NVENC: DEVICE_NOT_EXIST");
         assert_eq!(s.failure_class(), Some(FailureClass::Device));
+    }
+
+    #[test]
+    fn encode_time_is_none_until_a_frame_is_timed_then_smoothed() {
+        let s = OutputStats::default();
+        assert_eq!(s.encode_ms(), None, "no frame timed yet is not 0 ms");
+        s.record_encode_submit(Duration::from_millis(10));
+        let first = s.encode_ms().unwrap();
+        assert!(
+            (first - 10.0).abs() < 0.001,
+            "the first sample seeds the EMA: {first}"
+        );
+        // A single real 0 ms reading is a value, not "no data".
+        let zero = OutputStats::default();
+        zero.record_encode_submit(Duration::ZERO);
+        assert_eq!(zero.encode_ms(), Some(0.0));
+        // The second sample moves the average by ENCODE_EMA, not to the new reading.
+        s.record_encode_submit(Duration::from_millis(20));
+        let after = s.encode_ms().unwrap();
+        assert!((after - 11.0).abs() < 0.001, "EMA was {after}");
+        // A burst of fast frames converges on the new cost.
+        for _ in 0..200 {
+            s.record_encode_submit(Duration::from_micros(500));
+        }
+        let settled = s.encode_ms().unwrap();
+        assert!((settled - 0.5).abs() < 0.01, "EMA was {settled}");
+    }
+
+    /// A zero-copy output copies the NVENC session's own average: no second smoothing, and the
+    /// value stays "present" even when it is 0 ms.
+    #[test]
+    fn an_external_encode_average_replaces_the_gauge() {
+        let s = OutputStats::default();
+        s.set_encode_ms(0.8);
+        assert_eq!(s.encode_ms(), Some(0.8));
+        s.set_encode_ms(1.6);
+        assert_eq!(s.encode_ms(), Some(1.6));
     }
 }

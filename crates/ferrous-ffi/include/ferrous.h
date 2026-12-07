@@ -35,17 +35,19 @@
 #define FERROUS_AUDIO_KIND_SOURCE 4
 
 /**
- * Monitoring modes accepted by [`ferrous_audio_set_monitor`].
+ * Monitoring modes accepted by [`ferrous_audio_set_monitor`] and [`ferrous_audio_set_master_monitor`].
  */
 #define FERROUS_AUDIO_MONITOR_OFF 0
 
 /**
- * Play through the monitor device only (not into the outputs).
+ * Play through the monitor device only (not into the outputs). For the master, play the master
+ * bus on the monitor device instead of the per-channel monitor sum.
  */
 #define FERROUS_AUDIO_MONITOR_ONLY 1
 
 /**
- * Play through the monitor device and into the outputs.
+ * Play through the monitor device and into the outputs. For the master, add the limited master
+ * bus to the per-channel monitor sum.
  */
 #define FERROUS_AUDIO_MONITOR_AND_OUTPUT 2
 
@@ -200,6 +202,31 @@ typedef struct FerrousAudioLevels {
 } FerrousAudioLevels;
 
 /**
+ * The master brickwall limiter's state (non-destructive). Set `struct_size` to `sizeof` before
+ * the call.
+ *
+ * The ceiling is fixed at -0.8 dBFS in this ABI generation and there is no bypass, so `enabled`
+ * is always 1: a mix under the ceiling passes through the limiter untouched instead of being
+ * switched in and out. `reduction_db` is the measured gain reduction for the last mix tick
+ * (0.0 = not limiting), held with the meter ballistics so a poll cannot miss a transient.
+ */
+typedef struct FerrousAudioMasterLimiter {
+    uint32_t struct_size;
+    /**
+     * 1 while the limiter is engaged (always 1 in this generation).
+     */
+    uint32_t enabled;
+    /**
+     * Ceiling in dBFS (`ferrous_audio::MASTER_LIMITER_THRESHOLD_DB`, -0.8).
+     */
+    float threshold_db;
+    /**
+     * Gain reduction in dB, >= 0.0, decaying (0.0 = the mix is under the ceiling).
+     */
+    float reduction_db;
+} FerrousAudioMasterLimiter;
+
+/**
  * EBU R128 readings for one track or the master (non-destructive). Set `struct_size` to
  * `sizeof` before the call; `valid` uses bit 0 integrated, 1 short-term, 2 true peak, 3 LRA.
  */
@@ -297,9 +324,11 @@ typedef struct FerrousPreviewConfig {
  * Request for one shared preview target's ring. Set `struct_size` to
  * `sizeof(FerrousSharedPreviewConfig)`.
  *
- * `width`/`height` are hints; the ring is allocated at the compositor canvas size and the real
- * size is reported by [`ferrous_preview_shared_acquire_target`]. Enabling a different format,
- * consumer count or size creates a new generation once the compositor can render it.
+ * `width`/`height` are hints; the ring is allocated at the canvas size of the renderer that
+ * composes the target (the program size for `"program"`/`"preview"`, the vertical canvas size for
+ * `"vertical"`) and the real size is reported by [`ferrous_preview_shared_acquire_target`].
+ * Enabling a different format, consumer count or size creates a new generation once the renderer
+ * can compose it.
  *
  * Additive fields (`max_fps`, `consumers`): a caller that passes the size of the older struct (or
  * `0`) gets `max_fps = 0` and `consumers = 0`, i.e. the engine defaults and one consumer.
@@ -572,6 +601,15 @@ FerrousCode ferrous_audio_levels(struct FerrousEngine *handle, const char *id, s
 FerrousCode ferrous_audio_master_levels(struct FerrousEngine *handle, struct FerrousAudioLevels *out);
 
 /**
+ * Reads the master limiter's ceiling and measured gain reduction (non-destructive, safe to poll
+ * at the meter rate). See [`FerrousAudioMasterLimiter`].
+ *
+ * # Safety
+ * `handle` must be live; `out` writable for one `FerrousAudioMasterLimiter`.
+ */
+FerrousCode ferrous_audio_master_limiter(struct FerrousEngine *handle, struct FerrousAudioMasterLimiter *out);
+
+/**
  * Reads one track's loudness (0-based track index, `0..6`).
  *
  * # Safety
@@ -662,6 +700,10 @@ FerrousCode ferrous_audio_set_tracks(struct FerrousEngine *handle, const char *i
  * Sets the monitoring mode: `FERROUS_AUDIO_MONITOR_OFF`, `_ONLY` or `_AND_OUTPUT`. Anything else
  * is `FERROUS_E_INVALID`.
  *
+ * This is a **per-channel** mode (what that channel sends to the monitor device). The master bus
+ * has its own, independent tap in [`ferrous_audio_set_master_monitor`]; neither call changes the
+ * other's state.
+ *
  * # Safety
  * `handle` must be live; `id` NUL-terminated UTF-8.
  */
@@ -707,6 +749,22 @@ FerrousCode ferrous_audio_set_master_volume(struct FerrousEngine *handle, float 
 FerrousCode ferrous_audio_set_master_mute(struct FerrousEngine *handle, bool muted);
 
 /**
+ * Sets the **master monitor** mode: what the monitor device plays from the post-fader,
+ * post-limiter master bus. `FERROUS_AUDIO_MONITOR_OFF` (0), `_ONLY` (1) or `_AND_OUTPUT` (2);
+ * anything else is `FERROUS_E_INVALID`.
+ *
+ * This is a master-bus tap, not a channel mode: it never reads or writes any channel's
+ * `ferrous_audio_set_monitor` state, so a per-channel ◉ does not move. `_ONLY` plays the master
+ * instead of the per-channel monitor sum (the channels keep their modes and resume unchanged when
+ * the master monitor is switched off); `_AND_OUTPUT` adds the master to that sum. Track outputs
+ * are unaffected by all three modes.
+ *
+ * # Safety
+ * `handle` must be live.
+ */
+FerrousCode ferrous_audio_set_master_monitor(struct FerrousEngine *handle, uint8_t mode);
+
+/**
  * Switches the input (Mic/Aux) or output (Desktop Audio loopback) capture device at runtime.
  *
  * `kind` is `FERROUS_AUDIO_DEVICE_INPUT` or `_OUTPUT`; `id` is a label from
@@ -734,11 +792,13 @@ FerrousCode ferrous_audio_set_device(struct FerrousEngine *handle, uint8_t kind,
 /**
  * The slow mixer state as JSON, non-destructive and untruncated: channels (id, name, kind,
  * volume, balance, muted, solo, active, monitor, tracks, delay_ms, buffered_ms), the track count,
- * the master gain and the devices the engine is capturing from right now. Poll at 1-4 Hz or on
- * change; use [`ferrous_audio_snapshot`] for the per-frame fader/meter data.
+ * the master gain, the master mute, the **master monitor** mode, the **master limiter**'s
+ * threshold and gain reduction, and the devices the engine is capturing from right now. Poll at
+ * 1-4 Hz or on change; use [`ferrous_audio_snapshot`] for the per-frame fader/meter data and
+ * [`ferrous_audio_master_limiter`] for the per-frame gain-reduction readout.
  *
- * `balance` is JSON-only: `FerrousAudioChannel` is pinned at 216 bytes, and the per-frame
- * snapshot has no room for it, so the state poll is where a shell reads the current pan.
+ * `balance`, `master_monitor` and `master_limiter` are JSON-only: the per-frame structs are pinned
+ * at their published sizes, so the state poll is where a shell reads them.
  *
  * # Safety
  * `handle` must be live; `out` writable for one `char*` (free with `ferrous_string_free`).
@@ -960,6 +1020,11 @@ FerrousCode ferrous_engine_status_json(struct FerrousEngine *handle, char **out)
  *
  * `"gpu_timestamps"` is the collection flag (see [`ferrous_engine_set_gpu_timestamps`]) and
  * `"gpu_ms"` is null while collection is off or no frame has reported a reading yet.
+ *
+ * `"encode_ms"` is the EMA of one frame's encode submission on the output thread (see
+ * [`ferrous_engine::EngineStatus::encode_ms`]: the write into FFmpeg's encoder input, or the
+ * in-process NVENC session's own `nvEncEncodePicture` submission). It is null while no output is
+ * running, so a dock can print a dash instead of a fake zero.
  *
  * `"gpu"` carries the device epoch and recovery state (M2): `epoch` (1 before any rebuild, +1 per
  * compositor rebuild; anything opened from the device under an earlier epoch is dead), `resets`
@@ -1258,12 +1323,18 @@ void ferrous_vcam_stop(struct FerrousEngine *handle);
 /**
  * Copies a snapshot of all outputs to `*out_json`.
  *
- * The object has `engine_state` plus `record`, `stream`, `replay`, `vcam` and `link` entries.
- * Each output entry has `state` (`stopped`/`starting`/`running`/`stopping`/`failed`), `active`,
- * `target`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes`, `bitrate_kbps`, `speed`,
- * `reconnecting`, `connected` and `error`. `elapsed_secs`, `frames` and `bytes` come from the
- * engine for every output while it runs (the engine's own clock and counters, not the FFI's);
- * `bytes` is the file size on disk for a recording whose path is known. `link` is an array of
+ * The object has `engine_state` plus `record`, `record_vertical`, `stream`, `replay`, `vcam` and
+ * `link` entries. `record`/`stream`/`replay`/`vcam` each have `state`
+ * (`stopped`/`starting`/`running`/`stopping`/`failed`), `active`, `target`, `path`,
+ * `elapsed_secs`, `frames`, `frames_skipped`, `bytes`, `bitrate_kbps`, `speed`, `reconnecting`,
+ * `connected` and `error`. `elapsed_secs`, `frames` and `bytes` come from the engine for every
+ * output while it runs (the engine's own clock and counters, not the FFI's); `bytes` is the file
+ * size on disk for a recording whose path is known. `record_vertical`
+ * (`RecordSettings::vertical_too`) is additive and simpler: `state` (`running`/`stopped` only),
+ * `active`, `path`, `elapsed_secs`, `frames`, `frames_skipped`, `bytes` — no `target`,
+ * `reconnecting`, `connected` or `error` (see `record_vertical_json`'s doc comment for why; a
+ * vertical-only failure still reaches the client as a generic `FERROUS_EV_ERROR`). `link` is an
+ * array of
  * running Ferrous Link entries: senders keep their keys (`name`, `port`, `clients`, `frames_sent`,
  * `frames_dropped`, `frames_skipped`, `bytes_sent`, `kbps`, `quality`), and each running receiver
  * adds an entry with `"role": "receiver"`, `source_id`, `sender` and `receiver_quality` (the
@@ -1322,8 +1393,8 @@ FerrousCode ferrous_preview_copy_rgba(struct FerrousEngine *handle, uint8_t *dst
  * Enables (or reconfigures) the shareable D3D12 ring of `target`.
  *
  * `target` is `"program"` (the default the old call used), `"preview"` (studio mode's pane) or
- * `"vertical"` (the vertical renderer's program picture, allocated at the vertical canvas size).
- * Any other name is `FERROUS_E_INVALID` and is named in
+ * `"vertical"` (the vertical canvas, published by the vertical renderer's own program ring, which
+ * is allocated at the vertical canvas size). Any other name is `FERROUS_E_INVALID` and is named in
  * `ferrous_engine_last_error`.
  *
  * # Safety
@@ -1371,8 +1442,7 @@ FerrousCode ferrous_preview_shared_acquire(struct FerrousEngine *handle, struct 
  * On success `out` is filled and one reference is added to `generation`; pair it with
  * [`ferrous_preview_shared_release`]. Returns `FERROUS_E_AGAIN` before the first frame is ready,
  * `FERROUS_E_UNSUPPORTED` when the renderer cannot share a texture, and `FERROUS_E_INVALID` for
- * bad pointers/struct sizes or an unknown target.
- * The handles are borrowed; do not close them.
+ * bad pointers/struct sizes or an unknown target. The handles are borrowed; do not close them.
  *
  * # Safety
  * `handle` must be live; `target` must be null or NUL-terminated UTF-8; `out` must be writable for
@@ -1555,9 +1625,10 @@ FerrousCode ferrous_source_move(struct FerrousEngine *handle, uint64_t id, uint3
  * `handle` must be live.
  */
 FerrousCode ferrous_source_set_visible(struct FerrousEngine *handle, uint64_t id, uint8_t visible);
+
 /**
  * Locks or unlocks a source. A locked source cannot be moved or resized in the editor; the
- * renderer ignores the flag, so the picture never changes.
+ * renderer ignores the flag, so it never changes the picture.
  *
  * # Safety
  * `handle` must be live.
@@ -1714,6 +1785,27 @@ FerrousCode ferrous_studio_trigger(struct FerrousEngine *handle);
  * `handle` must be live; `transition_json` must be NUL-terminated UTF-8.
  */
 FerrousCode ferrous_transition_set_json(struct FerrousEngine *handle, const char *transition_json);
+
+/**
+ * The transition the render loop is playing, as JSON:
+ * `{"active":bool,"from":int,"to":int,"kind":string,"duration_ms":int,"frame":int,
+ * "duration_frames":int,"progress":float,"aborted":string|null}`.
+ *
+ * `progress` is frame-clock (`frame / duration_frames`), so a read at 30 Hz sees the blend the
+ * output is playing rather than wall time. `aborted` is `"device-lost"` after a GPU loss dropped
+ * the mix; it stays set until the next transition starts. This is the pollable half of the
+ * reserved transition events (`FERROUS_EV_TRANSITION_STARTED/_FINISHED`, 13/14): emitting those
+ * needs `ferrous-ffi/src/events.rs`, which this lane does not own.
+ *
+ * Free `*out` with `ferrous_string_free`.
+ *
+ * Returns `FERROUS_E_INVALID` for a null handle or `out`, and `FERROUS_E_AGAIN`/`_BUSY`/
+ * `_NOT_RUNNING` when the engine is not available.
+ *
+ * # Safety
+ * `handle` must be null or live; `out` must be null or writable for one `char*`.
+ */
+FerrousCode ferrous_transition_state_json(struct FerrousEngine *handle, char **out);
 
 #ifdef __cplusplus
 }  // extern "C"

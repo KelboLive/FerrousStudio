@@ -559,6 +559,13 @@ pub struct PacketSink {
 }
 
 impl PacketSink {
+    /// Copies the encoder session's own encode-submission average into this output's stats, so the
+    /// engine snapshot can report `encode_ms` for a zero-copy output (see
+    /// [`OutputStats::set_encode_ms`]). The engine calls this once per packet from the drain thread.
+    pub fn set_encode_ms(&self, ms: f32) {
+        self.stats.set_encode_ms(ms);
+    }
+
     /// Queues one compressed frame. Blocks briefly if FFmpeg is behind (the encoder must not lose
     /// packets: every later frame depends on the earlier ones). False once the output has stopped.
     ///
@@ -852,7 +859,15 @@ impl Output {
                         }
                         (None, None) => &frame.data,
                     };
-                    if stdin.write_all(bytes).is_err() {
+                    // Encode submission: the frame goes into FFmpeg's encoder input here, so this is
+                    // the tightest call the output owns on its per-frame path. It covers the pipe
+                    // write and FFmpeg's input back-pressure; the BGRA→YUV conversion above, and
+                    // FFmpeg's own scale/encode/mux, are not part of it (see
+                    // `OutputStats::record_encode_submit`).
+                    let submitting = Instant::now();
+                    let written = stdin.write_all(bytes);
+                    stats.record_encode_submit(submitting.elapsed());
+                    if written.is_err() {
                         stats.fail_classified(stalled, "FFmpeg stopped accepting video");
                         break;
                     }
