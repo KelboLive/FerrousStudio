@@ -1,6 +1,27 @@
 # Dogfood builds
 
-## Current pin — 2026-12-08 (`qt-dogfood-2026-12-08`)
+## Current pin — 2026-12-08 batch 2 (`qt-dogfood-2026-12-08-b2`)
+
+| Field | Value |
+|---|---|
+| Git tag | `qt-dogfood-2026-12-08-b2` (annotated, local) |
+| Commit | `df857c8` |
+| Shell | `ferrous_qt.exe`, 15,519,912 bytes, Authenticode signed (self-signed) |
+| Zip | `FerrousStudio-Qt-1.1.6-win64.zip` (169.2 MB) |
+| Zip SHA-256 | `D356831AEB31A9003FA680F08FF2463A402845743AFDBC59280A0A745AF45D96` |
+| Exe SHA-256 | `83C7A9A092AB290465B9C0233441DD0AE0FA87B5685EC1F6804D8E6417F02CCC` |
+| Installer | `FerrousStudio-Qt-1.1.6-Setup.exe`, 124,634,840 bytes, signed |
+| Setup SHA-256 | `22E552F4D577BADE49B9CF559A576A1FC9B1433D4E51F232FDF080B1CA13AD3B` |
+| Durable copy | `D:\FerrousStudio-Pins\2026-12-08-b2-dogfood\` (folder + zip + Setup + `PIN.md`) |
+
+Gate on the pinned tree: full `--verify` **512 ticks / 0 failures / 645.6 s**, 226 assertions,
+composition 176/226/186/191, a11y **140 stops / 0 unnamed**; signing 21/21 (untrusted chain on a
+clean machine). Carries multiview tier (b), filters A/B end to end (pane compose gap: FILTERS-AB
+§10.8), the output lifecycle, occlusion gating, scene duplication, the Ed25519 update channel and the
+self-signed pipeline. Known at this pin: 456/457 verify range-only, KI-33 (duplication after an
+injected compositor failure), tier-(b) window wiring not in, soaks and the two-machine pair owed.
+
+## Previous pin — 2026-12-08 (`qt-dogfood-2026-12-08`)
 
 | Field | Value |
 |---|---|
