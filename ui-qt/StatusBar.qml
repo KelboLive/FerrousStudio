@@ -39,7 +39,8 @@ Rectangle {
                                          + (controlsBridge.record.state === "running"
                                             ? qsTr(", recording") : "")
                                          + (engineBridge.lastError !== ""
-                                            ? qsTr(", last error: %1").arg(engineBridge.lastError)
+                                            ? qsTr(", last error: %1").arg(
+                                                  ErrorText.human(engineBridge.lastError))
                                             : "")
     property string lastAnnounced: ""
 
@@ -83,7 +84,7 @@ Rectangle {
         function onEventLogged(kind, message, error) {
             if (error)
                 return
-            root.lastActionText = kind + " \u00B7 " + message
+            root.lastActionText = ErrorText.sentence(message !== "" ? message : kind)
             root.lastActionShown = true
             lastActionTimer.restart()
         }
@@ -138,17 +139,25 @@ Rectangle {
             color: Theme.lineSoft
         }
 
-        // Last error: one line, warn, click-through to Diagnostics.
+        // Last error: one human sentence, click-through to Diagnostics. The
+        // engine's raw text (paths, handles, cause chain) is the tooltip and
+        // the Accessible description — it never reads as the sentence.
         Text {
             Layout.maximumWidth: 380
             visible: engineBridge.lastError !== ""
-            text: engineBridge.lastError
+            text: ErrorText.human(engineBridge.lastError)
             color: Theme.warn
             font.family: Theme.uiFont
             font.pixelSize: Theme.fontMeta
             elide: Text.ElideRight
             Accessible.role: Accessible.StaticText
-            Accessible.name: qsTr("Last error: %1").arg(engineBridge.lastError)
+            Accessible.name: qsTr("Last error: %1").arg(text)
+            Accessible.description: ErrorText.details(engineBridge.lastError)
+            ToolTip.visible: errorHover.hovered
+            ToolTip.text: ErrorText.details(engineBridge.lastError)
+            ToolTip.delay: 400
+
+            HoverHandler { id: errorHover }
 
             TapHandler {
                 onTapped: root.diagnosticsRequested()

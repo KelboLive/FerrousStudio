@@ -75,15 +75,15 @@ Rectangle {
             const start = Math.max(0, values.length - 8)
             if (values.length - start < 2)
                 return []
-            let peak = 0
-            for (let j = start; j < values.length; ++j)
-                peak = Math.max(peak, Number(values[j]))
-            if (peak <= 0)
-                return []
             const bars = []
+            // Honest scale: a frame against the 60 Hz budget (16.7 ms), not
+            // against the window's own peak. Peak-normalising made an idle dock
+            // draw a row of full-height blocks (a skeleton loader, not a graph);
+            // now healthy reads small and a spike reads tall.
+            const budgetMs = 16.7
             for (let k = start; k < values.length; ++k) {
                 const v = Number(values[k])
-                bars.push(v >= 0 ? Math.max(0.08, Math.min(1, v / peak)) : 0.08)
+                bars.push(v >= 0 ? Math.max(0.06, Math.min(1, v / budgetMs)) : 0.06)
             }
             return bars
         }
@@ -116,11 +116,16 @@ Rectangle {
     }
 
     // A row the user unchecked in "Choose statistics" leaves the preset too;
-    // a metric that has no row at all has nothing to uncheck, so it stays and
-    // reads as a dash.
+    // a metric the bridge does not publish at all has no row to tick, so it is
+    // ABSENT rather than a dash (owner calm-dashboard pass). ENCODE is the only
+    // one today: the snapshot carries no encode-time counter yet.
     function metricShown(statId) {
         const m = root.metrics[statId]
         return m === undefined || m.shown
+    }
+
+    function metricExists(statId) {
+        return root.metrics[statId] !== undefined
     }
 
     function metricText(statId) {
@@ -150,6 +155,11 @@ Rectangle {
             DockHeaderKey {
                 glyph: "\uE713"                     // Segoe MDL2 Setting
                 label: qsTr("Choose statistics")
+                // The old body footnote lives here now: it is developer copy,
+                // and it was the line that made the dock read like a build.
+                tooltip: statsBridge.available
+                         ? qsTr("250 ms engine sample. The system sampler runs only while this dock or Performance is open; hidden readouts are saved in QSettings.")
+                         : statsBridge.detail
                 onTriggered: root.openChoosePopup()
             }
         }
@@ -191,11 +201,19 @@ Rectangle {
 
     // Mockup .stline (:233-240): 9 px tracked mono label left, one 10 px mono
     // number on the right, no bar and no note.
+    // Owner readability pass: the number is the readout, so it gets the body
+    // size and weight (12 px DemiBold), with the unit in its own 9 px column so
+    // digits line up down the dock. 10 px regular mono read thin and the units
+    // were glued to the values.
     component StatLine: RowLayout {
         id: statLine
 
         property string label: ""
-        property string value: "—"
+        property string value: "\u2014"
+        readonly property var parts: {
+            const m = String(value).match(/^(.*?)\s*(ms|MB|GB|kB|%|fps)$/)
+            return m ? { n: m[1], u: m[2] } : { n: value, u: "" }
+        }
 
         Layout.fillWidth: true
         spacing: 6
@@ -206,6 +224,7 @@ Rectangle {
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMicro
             font.letterSpacing: 0.9
+            Layout.alignment: Qt.AlignVCenter
         }
 
         Item {
@@ -213,11 +232,23 @@ Rectangle {
         }
 
         Text {
-            text: statLine.value
+            text: statLine.parts.n
             color: Theme.text
             font.family: Theme.monoFont
-            font.pixelSize: Theme.fontMeta
+            font.pixelSize: Theme.fontBody
+            font.weight: Font.DemiBold
             horizontalAlignment: Text.AlignRight
+            Layout.minimumWidth: Theme.scaled(46)
+            Layout.alignment: Qt.AlignVCenter
+        }
+
+        Text {
+            text: statLine.parts.u
+            color: Theme.muted
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontMicro
+            Layout.preferredWidth: Theme.scaled(24)
+            Layout.alignment: Qt.AlignVCenter
         }
     }
 
@@ -386,46 +417,51 @@ Rectangle {
                     StatLine {
                         label: qsTr("ENCODE")
                         value: root.metricText("encode")
+                        // Absent, not dashed: no encode-time counter exists in
+                        // the snapshot, so there is no row to show.
+                        visible: root.metricExists("encode")
                     }
 
                     StatLine {
                         label: qsTr("COMPOSE")
                         value: root.metricText("gpu_pass")
-                        visible: root.metricShown("gpu_pass")
+                        visible: root.metricShown("gpu_pass") && root.metricText("gpu_pass") !== "—"
                     }
 
                     StatLine {
                         label: qsTr("DROPPED")
                         value: root.metricText("dropped")
-                        visible: root.metricShown("dropped")
+                        visible: root.metricShown("dropped") && root.metricText("dropped") !== "—"
                     }
 
                     StatLine {
                         label: qsTr("VRAM")
                         value: root.metricText("proc_vram")
-                        visible: root.metricShown("proc_vram")
+                        visible: root.metricShown("proc_vram") && root.metricText("proc_vram") !== "—"
                     }
 
                     StatBar {
                         fraction: Math.max(0, root.metricProgress("gpu"))
                         visible: root.metricProgress("gpu") >= 0 && root.metricShown("gpu")
+                                 && root.metricText("gpu") !== "—"
                     }
 
                     StatLine {
                         label: qsTr("GPU")
                         value: root.metricText("gpu")
-                        visible: root.metricShown("gpu")
+                        visible: root.metricShown("gpu") && root.metricText("gpu") !== "—"
                     }
 
                     StatBar {
                         fraction: Math.max(0, root.metricProgress("sys_cpu"))
                         visible: root.metricProgress("sys_cpu") >= 0 && root.metricShown("sys_cpu")
+                                 && root.metricText("sys_cpu") !== "—"
                     }
 
                     StatLine {
                         label: qsTr("CPU")
                         value: root.metricText("sys_cpu")
-                        visible: root.metricShown("sys_cpu")
+                        visible: root.metricShown("sys_cpu") && root.metricText("sys_cpu") !== "—"
                     }
                 }
 
@@ -732,18 +768,6 @@ Rectangle {
                             Rule { Layout.topMargin: 1 }
                         }
                     }
-                }
-
-                Text {
-                    Layout.fillWidth: true
-                    text: statsBridge.available
-                          ? "250 ms engine sample · the system sampler runs only while this dock "
-                            + "or Performance is open · hidden readouts are saved in QSettings"
-                          : statsBridge.detail
-                    color: Theme.faint
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.fontMicro
-                    wrapMode: Text.WordWrap
                 }
             }
         }

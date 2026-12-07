@@ -256,3 +256,46 @@ shadows in the mockup are solid colours (no blur passes).
 * **Evidence.** Full `--verify` after this batch: **670 ticks / 0 failures / 832.9 s**; text cases
   432–436 PASS; captures `parity-full-normal.png` (100 %, unchanged) and `a11y-text-200.png`
   (headers clean, chips/wedge sized).
+
+### 2026-12-06 — owner polish pass: toasts and the View menu (renders first)
+
+* **Toasts.** Three directions were rendered over the real studio capture
+  (`ui-qt/build/verify/toast-renders.html`) and the owner picked the **chip row**. `ToastHost` is
+  now a 30 px pill: 5 px state dot, 11 px sentence, inline `UNDO`, and a bare dismiss glyph in a
+  22 px target with its own focus ring. A warn wears an amber dot and a tinted border and still
+  never times out. The saturated 2 px edge bar and the filled 24 px close plate are gone. Main.qml
+  now passes the event's message instead of splicing the raw key into prose (`settings_applied ·
+  settings applied` → `Settings applied`); the key stays in the event log and the status rail.
+* **View menu.** Two structures were rendered (`viewmenu-renders.html`) and the owner picked
+  **grouped sections**. The flat 20-row menu is now 8 rows: Command palette, Appearance, **Panels**
+  (the nine dock toggles as a ticked checklist, plus close/float focused dock), **Layout**
+  (save/restore/reset), **Session** (stream, diagnostics, overlay, native fallback, setup,
+  pre-flight, OBS import), Settings, About. Sections are **inline disclosures** (`FerrousMenuItem
+  .disclosure` + a chevron) rather than flyout submenus: a nested Menu becomes a separate native
+  popup on Windows and **flashed white** before its QML painted (owner: "white flashbang when
+  highlighting"). One plate cannot. Every handler and binding is unchanged. The `⋯` key toggles:
+  the menu ignores presses on its own anchor (`CloseOnPressOutsideParent`) and the click closes
+  when open.
+* **Readability pass (owner, renders first).** `stats-readout-options.html` and
+  `source-row-icons.html` were rendered at 2x over the real widths; the owner picked A for both
+  with two corrections:
+  * **Stats.** The values were 10 px regular mono — thin, and their units were glued on so digits
+    never lined up. `StatLine` now draws a 12 px DemiBold number in a fixed column and the unit in
+    its own 9 px muted column. The spark no longer peak-normalises (idle data drew full-height
+    blocks, a skeleton loader): bars scale against the 60 Hz budget (16.7 ms) with a 6 % floor, so
+    healthy reads small and a spike reads tall.
+  * **Sources.** The 12 px monochrome kind glyphs dissolved into the text, and the meta column
+    repeated the name ("Display · Display"). Kind glyphs are now 14 px (`Theme.iconDense`, the
+    icon sheet's rung that had no token) in one hue per kind (display/link accent2, camera amber,
+    audio green, browser blue, generic muted); the meta only shows a fact the name does not carry;
+    the eye is 14 px with a hover lift and a 16 px hit target.
+* **Cohesion (owner P1–P3 + vocabulary).** `Start stream` sits beside Record (ghost key, live
+  dot, real bridge call); the Controls dock is titled **Session** (uniqueName unchanged); the
+  palette says "panel" and plain names; **Mixer** is the kicker and the tab; the stats footnote
+  moved into the gear tooltip; no-data rows and the invalid `— LUFS` chip are absent instead of
+  dashed; **Get set up** strip (Add a source → Choose a scene → Start streaming) shows only while
+  the workspace is unconfigured.
+* **Error copy.** `ErrorText.qml` translates engine strings for the toast and status rail: device
+  paths, handles and cause chains are stripped, recognised failures get a plain sentence and the
+  next step, and the raw string stays in Diagnostics/tooltips. `Accessible` text uses the
+  sentence.

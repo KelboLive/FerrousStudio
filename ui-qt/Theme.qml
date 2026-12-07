@@ -98,6 +98,9 @@ QtObject {
 
     // ------------------------------------------------------------ icons
     readonly property int iconSm: scaled(12)
+    // Dense rows (the Sources tree, menus): ICON-SET.md §2's 14 px rung, which
+    // had no token. One size per context — never a 12 scaled up.
+    readonly property int iconDense: scaled(14)
     readonly property int iconMd: scaled(16)
     readonly property int iconLg: scaled(20)
     readonly property int iconXl: scaled(24)

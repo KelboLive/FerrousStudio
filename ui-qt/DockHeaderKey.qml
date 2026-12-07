@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import FerrousShell 1.0
 
 // One header key: a quiet glyph button for dock header rows.
@@ -16,6 +17,9 @@ Rectangle {
 
     property string glyph: ""
     property string label: ""
+    // Optional hover explanation (the same text a menu row would carry); empty
+    // hides the tooltip. Used by header keys whose meaning needs a sentence.
+    property string tooltip: ""
     signal triggered()
 
     width: Theme.controlSm
@@ -59,4 +63,8 @@ Rectangle {
         enabled: key.enabled
         onClicked: key.triggered()
     }
+
+    ToolTip.visible: keyMouse.containsMouse && key.tooltip !== ""
+    ToolTip.text: key.tooltip
+    ToolTip.delay: 500
 }

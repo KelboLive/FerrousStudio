@@ -141,10 +141,11 @@ Rectangle {
                                             && mixerBridge.masterIntegratedValid
                                             && !mixerBridge.loudnessStale
 
-    // `-14.0 LUFS` from the bridge, or `— LUFS`.
+    // `-14.0 LUFS` from the bridge; ABSENT while the reading is absent or stale
+    // (owner calm-dashboard pass: an em dash in a chip reads as a broken meter).
     readonly property string integratedChipText: root.integratedValid
                                                  ? mixerBridge.masterIntegratedText
-                                                 : "\u2014 LUFS"
+                                                 : ""
 
     // The LUFS boxes carry the number only (the label says the unit).
     function unitless(text) {
@@ -241,7 +242,7 @@ Rectangle {
                 id: headerLoudness
                 text: root.integratedChipText
                 tone: "acc"
-                opacity: root.integratedValid ? 1.0 : 0.55
+                visible: root.integratedValid
 
                 HoverHandler { id: headerLoudnessHover }
                 ToolTip.visible: headerLoudnessHover.hovered
@@ -308,12 +309,12 @@ Rectangle {
     }
 
     Component.onCompleted: {
-        DockActions.registerKicker("Mixer", qsTr("Audio"))
+        // Vocabulary pass: the tab, the title bar kicker and the palette all say
+        // "Mixer" (the mockup's AUDIO kicker was the only place using another word).
         DockActions.registerLead("Mixer", mixerLead)
         DockActions.register("Mixer", mixerActions)
     }
     Component.onDestruction: {
-        DockActions.unregisterKicker("Mixer")
         DockActions.unregisterLead("Mixer")
         DockActions.unregister("Mixer")
     }
@@ -679,7 +680,7 @@ Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         text: root.integratedChipText
                         tone: "acc"
-                        opacity: root.integratedValid ? 1.0 : 0.55
+                        visible: root.integratedValid
 
                         HoverHandler { id: masterLoudnessHover }
                         ToolTip.visible: masterLoudnessHover.hovered

@@ -930,12 +930,16 @@ ApplicationWindow {
     }
 
     // Engine event toast: the bounded log lives in EngineBridge; this is the visible "last
-    // event" acknowledgement. Errors persist until dismissed (a `warn` toast does not time out);
-    // successes auto-dismiss after 4 s (ToastHost).
+    // event" acknowledgement. The event key stays in the log and the status bar — the toast
+    // shows the message as a sentence (owner toast pass, chip row). Errors persist until
+    // dismissed (a `warn` toast does not time out); successes auto-dismiss after 4 s.
     Connections {
         target: engineBridge
         function onEventLogged(kind, message, error) {
-            toasts.show(kind + " \u00B7 " + message, error ? "warn" : "ok")
+            const sentence = message !== "" ? message : kind
+            // Errors are translated to a sentence with a next step; successes
+            // are shown as the engine wrote them.
+            toasts.show(error ? ErrorText.human(sentence) : sentence, error ? "warn" : "ok")
         }
     }
 
@@ -945,7 +949,7 @@ ApplicationWindow {
     Connections {
         target: controlsBridge
         function onStartRefused(operation, message) {
-            toasts.show("Start refused \u00B7 " + message, "warn")
+            toasts.show("Start refused: " + message, "warn")
             console.log("[media] start refused:", operation, "|", message)
         }
     }
@@ -1124,15 +1128,15 @@ ApplicationWindow {
         cmd("layout:restore", qsTr("Restore layout"), "\uE777", "")
         cmd("layout:reset", qsTr("Reset layout to default"), "\uE7A7", "")
         const docks = [
-            ["browser", qsTr("Browser dock"), root.browserOpen],
-            ["soundboard", qsTr("Soundboard dock"), root.soundboardOpen],
-            ["tiktok", qsTr("TikTok LIVE dock"), root.tiktokOpen],
-            ["tiktokChat", qsTr("TikTok LIVE Chat dock"), root.tiktokChatOpen],
-            ["vst3", qsTr("VST3 plugin dock"), root.vst3Open],
-            ["filters", qsTr("Filters dock"), root.filtersOpen],
-            ["multiview", qsTr("Multiview / projectors dock"), root.multiviewOpen],
-            ["vertical", qsTr("Vertical canvas dock"), root.verticalOpen],
-            ["link", qsTr("Ferrous Link dock"), root.linkOpen]
+            ["browser", qsTr("Browser panel"), root.browserOpen],
+            ["soundboard", qsTr("Soundboard panel"), root.soundboardOpen],
+            ["tiktok", qsTr("TikTok LIVE panel"), root.tiktokOpen],
+            ["tiktokChat", qsTr("TikTok LIVE Chat panel"), root.tiktokChatOpen],
+            ["vst3", qsTr("VST3 plugins"), root.vst3Open],
+            ["filters", qsTr("Filters"), root.filtersOpen],
+            ["multiview", qsTr("Multiview / projectors"), root.multiviewOpen],
+            ["vertical", qsTr("Vertical canvas"), root.verticalOpen],
+            ["link", qsTr("Ferrous Link"), root.linkOpen]
         ]
         for (let d = 0; d < docks.length; ++d)
             cmd("dock:" + docks[d][0],
@@ -1712,6 +1716,26 @@ ApplicationWindow {
             }
         }
 
+        // P3: first-run guidance. Visible only while the workspace is not set
+        // up; every step drives the same entry points the panels use.
+        SessionSetupStrip {
+            id: setupStrip
+            Layout.fillWidth: true
+            engineReady: engineBridge.ready
+            hasSources: engineBridge.sources.length > 0
+            hasScenes: engineBridge.scenes.length > 0
+            onAddSourceRequested: {
+                dockLayout.activatePanel("sources")
+                sourcesPanel.openAddMenu()
+            }
+            onChooseSceneRequested: {
+                dockLayout.activatePanel("scenes")
+                if (engineBridge.scenes.length === 0)
+                    scenesPanel.addSceneNow()
+            }
+            onStreamRequested: controlsBridge.startStream("{}")
+        }
+
         // KDDockWidgets owns this area: tabs, floating native windows, nested
         // splits and re-docking. The toolbar and status bar stay regular QML.
         KDDW.DockingArea {
@@ -1784,7 +1808,10 @@ ApplicationWindow {
             KDDW.DockWidget {
                 id: controlsDw
                 uniqueName: "controls"
-                title: "Controls"
+                // Vocabulary pass: the tab, the View menu group and the palette
+                // all say Session. uniqueName stays "controls" so saved layouts
+                // and every verify case keep working.
+                title: "Session"
                 objectName: "dw-controls"
 
                 ControlsPanel {
@@ -8447,6 +8474,19 @@ ApplicationWindow {
             case 442:
                 root.verifyAssert("vertical preview: switching back restores 16:9 and withdraws the ring",
                                   !previewPanel.verticalCanvas)
+                break
+            case 443:
+                // Toast row (owner pass): the chip family at 100 % — ok, a long
+                // warn, and an UNDO. Shown here, captured on the next tick, so
+                // the delegates have laid out before the grab.
+                toasts.show("Settings applied", "ok")
+                toasts.show("Display capture lost: display FIXTURE-GONE is gone", "warn")
+                toasts.show("Microphone removed", "ok", "undo:sources")
+                break
+            case 444:
+                root.verifyAssert("toasts: three chip rows are visible", toasts.count === 3)
+                dockLayout.captureRoot(verifyDir + "/toast-chips.png")
+                toasts.dismissAll()
                 root.finishVerify("end")
                 break
             case 349:

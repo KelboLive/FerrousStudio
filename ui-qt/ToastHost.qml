@@ -2,17 +2,19 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Toast stack (docs/mockups/ui-chrome.html "Toast", ui-kit "Toast"): bottom centre, 420 px,
-// 42 px min height, radius 8, a 2 px status edge, icon + text + optional UNDO + close.
+// Toast stack — the mockup's `.chip` family, not a dialog (owner pick, 2026-12-06):
+// a 30 px pill per message, bottom centre, 420 px wide, 5 px state dot, 11 px
+// sentence, optional inline UNDO and a bare dismiss glyph inside the pill.
 // At most three are visible, newest at the bottom; a fourth evicts the oldest.
 //
-// Kinds: "ok" (green, 4 s), "warn" (amber, stays until dismissed). There is no red kind: an
-// error that needs the person's attention is a banner (docs/mockups/README.md "Honesty"), and
-// the engine's own text is shown verbatim. Until banners exist for the engine event log, an
-// engine error is shown here as `warn` and does not time out.
+// The raw engine event key never appears as prose: Main.qml passes the event's
+// message ("Settings applied"), and the key stays in the event log and the
+// status bar. Kind "ok" is green and auto-dismisses after 4 s; "warn" is amber
+// and stays until dismissed (an engine error is never lost to a timer). There
+// is no red kind: an error that needs a decision is a banner, not a toast.
 //
-// Timers are one-shot and start only when a toast arrives; nothing runs while the stack is
-// empty (the engine forbids idle work). The host reports `count` so Main.qml can keep the
+// Timers are one-shot and start only when a toast arrives; nothing runs while
+// the stack is empty. The host reports `count` so Main.qml can keep the
 // WebView2 / VST3 airspace guards honest.
 Item {
     id: host
@@ -86,7 +88,8 @@ Item {
     Column {
         id: stack
         width: parent.width
-        spacing: Theme.space3
+        // `.prevbar`-family gap: 6 px between chips, not 8.
+        spacing: 6
 
         Repeater {
             model: toasts
@@ -98,14 +101,20 @@ Item {
                 required property string kind
                 required property string undoToken
 
-                readonly property color edge: kind === "warn" ? Theme.warn : Theme.ok
+                readonly property color tone: kind === "warn" ? Theme.mockWarn
+                                                              : Theme.mockGood
 
                 width: stack.width
-                height: Math.max(Theme.scaled(42), message.implicitHeight + Theme.space4)
-                radius: Theme.radiusControl
+                height: Math.max(Theme.scaled(30), message.implicitHeight + Theme.scaled(12))
+                radius: Theme.pill(height)
                 color: Theme.popupFill
                 border.width: Theme.borderWidth
-                border.color: Theme.border
+                // `--line` (1.31:1) disappears over video; the pill needs a
+                // readable edge, so a warn wears its own tint and the rest use
+                // the hover border (the kit's ≥3:1 edge).
+                border.color: kind === "warn"
+                              ? Qt.rgba(Theme.mockWarn.r, Theme.mockWarn.g, Theme.mockWarn.b, 0.35)
+                              : Theme.hoverBorder
 
                 // Announce on arrival; a warn is assertive because it needs a decision.
                 Accessible.role: Accessible.AlertMessage
@@ -113,30 +122,20 @@ Item {
                 Component.onCompleted: Accessible.announce(
                     text, kind === "warn" ? Accessible.Assertive : Accessible.Polite)
 
-                // 2 px status edge, inside the plate's left edge.
-                Rectangle {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 1
-                    anchors.top: parent.top
-                    anchors.topMargin: Theme.space2
-                    anchors.bottom: parent.bottom
-                    anchors.bottomMargin: Theme.space2
-                    width: 2
-                    radius: 1
-                    color: toast.edge
-                }
-
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: Theme.space4
-                    anchors.rightMargin: Theme.space2
-                    spacing: Theme.space3
+                    anchors.leftMargin: Theme.scaled(11)
+                    anchors.rightMargin: Theme.scaled(4)
+                    spacing: Theme.space2 + Theme.space1
 
-                    Text {
-                        text: toast.kind === "warn" ? "" : ""
-                        color: toast.edge
-                        font.family: Theme.iconFont
-                        font.pixelSize: Theme.iconMd
+                    // 5 px state dot on the first line; the pill edge carries
+                    // severity only for warnings.
+                    Rectangle {
+                        Layout.alignment: Qt.AlignVCenter
+                        width: 5
+                        height: 5
+                        radius: Theme.pill(height)
+                        color: toast.tone
                         Accessible.ignored: true
                     }
 
@@ -146,40 +145,96 @@ Item {
                         text: toast.text
                         color: Theme.text
                         font.family: Theme.uiFont
-                        font.pixelSize: Theme.fontBody
-                        lineHeight: 16
+                        font.pixelSize: Theme.fontTable
+                        lineHeight: Theme.fontTable + 4
                         lineHeightMode: Text.FixedHeight
                         wrapMode: Text.WordWrap
                         maximumLineCount: 2
                         elide: Text.ElideRight
+                        // A RowLayout child ignores anchors; center through the layout.
+                        Layout.alignment: Qt.AlignVCenter
                     }
 
-                    FerrousButton {
+                    // Inline undo: plain mono text, the same language as the
+                    // chips' labels — never a second filled button.
+                    Text {
                         visible: toast.undoToken !== ""
+                        Layout.alignment: Qt.AlignVCenter
                         text: qsTr("UNDO")
-                        compact: true
-                        implicitHeight: Theme.controlSm
+                        color: Theme.accent
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontMeta
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: 0.5
+
+                        Accessible.role: Accessible.Button
                         Accessible.name: qsTr("Undo: %1").arg(toast.text)
-                        onClicked: {
+                        Accessible.onPressAction: {
                             host.undoRequested(toast.undoToken)
                             toasts.remove(toast.index)
                             if (toasts.count === 0)
                                 host.emptied()
                         }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -Theme.space2
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                host.undoRequested(toast.undoToken)
+                                toasts.remove(toast.index)
+                                if (toasts.count === 0)
+                                    host.emptied()
+                            }
+                        }
                     }
 
-                    FerrousButton {
-                        iconOnly: true
-                        glyph: ""
-                        implicitHeight: Theme.controlSm
-                        implicitWidth: Theme.controlSm
+                    // Bare dismiss glyph in its own 22 px target; the hover
+                    // lifts it to full text. No filled plate.
+                    Item {
+                        Layout.alignment: Qt.AlignVCenter
+                        Layout.preferredWidth: Theme.scaled(22)
+                        Layout.preferredHeight: Theme.scaled(22)
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "\uE711"
+                            color: dismissHover.hovered ? Theme.text : Theme.faint
+                            font.family: Theme.iconFont
+                            font.pixelSize: Theme.iconSm
+                            Accessible.ignored: true
+                        }
+
+                        HoverHandler { id: dismissHover }
+
+                        Accessible.role: Accessible.Button
                         Accessible.name: qsTr("Dismiss notification")
-                        onClicked: {
+                        Accessible.onPressAction: dismiss()
+                        Keys.onReturnPressed: dismiss()
+                        Keys.onSpacePressed: dismiss()
+                        activeFocusOnTab: true
+
+                        function dismiss() {
                             toasts.remove(toast.index)
                             if (toasts.count === 0) {
                                 expire.stop()
                                 host.emptied()
                             }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: parent.dismiss()
+                        }
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: Theme.radiusSm
+                            color: "transparent"
+                            border.width: Theme.focusWidth
+                            border.color: Theme.focusRing
+                            visible: parent.activeFocus
                         }
                     }
                 }

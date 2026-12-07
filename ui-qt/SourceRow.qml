@@ -69,7 +69,7 @@ Item {
     // the 15 px icon column and the 6 px gap.
     readonly property real leadWidth: 6 + row.indent + 15 + 6
     // Width of the lock slot and the eye, with their 6 px gaps; the click target stops before the lock.
-    readonly property real tailWidth: Theme.iconSm + 6 + Theme.iconSm + 6
+    readonly property real tailWidth: Theme.iconDense + 6 + Theme.iconDense + 6
     // Where the row body (name + meta) starts. A group's leading slot is the chevron and is its
     // own target; a member's is a decorative glyph, so a click on it selects the row.
     readonly property real bodyInset: row.isGroup ? row.leadWidth : (6 + row.indent)
@@ -99,6 +99,26 @@ Item {
         return "\uE8B7"                     // the generic source glyph
     }
     readonly property string kindGlyph: row.kindGlyphFor(row.kindLabel)
+
+    // Owner readability pass: one hue per source kind so the tree scans by
+    // colour, instead of every 12 px glyph dissolving into the text at the same
+    // weight. Tokens only — no invented palette.
+    readonly property color kindColor: {
+        const text = String(row.kindLabel).toLowerCase()
+        if (text.indexOf("audio") >= 0 || text.indexOf("microphone") >= 0)
+            return Theme.mockGood
+        if (text.indexOf("video") >= 0 || text.indexOf("camera") >= 0)
+            return Theme.mockWarn
+        if (text.indexOf("browser") >= 0)
+            return Theme.accent
+        if (text.indexOf("link") >= 0)
+            return Theme.accent2
+        if (text.indexOf("display") >= 0 || text.indexOf("window") >= 0
+                || text.indexOf("game") >= 0 || text.indexOf("scene") >= 0
+                || text.indexOf("clone") >= 0 || text.indexOf("capture") >= 0)
+            return Theme.accent2
+        return Theme.muted
+    }
     // The 46 px column holds one short fact, so a kind is its first word
     // ("Display Capture" -> "Display", "Video Capture Device" -> "Video").
     readonly property string kindShort: {
@@ -107,8 +127,8 @@ Item {
     }
 
     // The meta column: the engine's own state wins, then the row's own visibility (the mockup's
-    // "hidden"), then a group's member count (the mockup's "3"), then the kind. There is no
-    // resolution or level in the bridge, so this never invents one.
+    // "hidden"), then a group's member count (the mockup's "3"). A kind is shown only when the
+    // name does not already say it — "Display · Display" was noise, not information.
     readonly property string metaText: {
         if (row.stateText !== "")
             return row.stateText
@@ -116,7 +136,9 @@ Item {
             return qsTr("hidden")
         if (row.isGroup)
             return row.childCount > 0 ? String(row.childCount) : qsTr("group")
-        return row.kindShort
+        return row.kindShort !== ""
+               && row.label.toLowerCase().indexOf(row.kindShort.toLowerCase()) < 0
+               ? row.kindShort : ""
     }
     // The state tone paints the meta (the same rule the old chip used); a plain fact stays the
     // mockup's faint `.meta` (:76).
@@ -210,9 +232,9 @@ Item {
         // Leading slot: the group chevron (its own click target) or the kind glyph.
         Item {
             id: glyphSlot
-            Layout.preferredWidth: Theme.iconSm
-            Layout.minimumWidth: Theme.iconSm
-            Layout.maximumWidth: Theme.iconSm
+            Layout.preferredWidth: Theme.iconDense
+            Layout.minimumWidth: Theme.iconDense
+            Layout.maximumWidth: Theme.iconDense
             Layout.fillHeight: true
 
             Text {
@@ -222,7 +244,7 @@ Item {
                 text: row.collapsed ? "\uE76C" : "\uE70D"
                 color: Theme.muted
                 font.family: Theme.iconFont
-                font.pixelSize: Theme.iconSm
+                font.pixelSize: Theme.iconDense
                 Accessible.ignored: true
             }
 
@@ -230,9 +252,9 @@ Item {
                 anchors.centerIn: parent
                 visible: !row.isGroup
                 text: row.kindGlyph
-                color: Theme.muted
+                color: row.kindColor
                 font.family: Theme.iconFont
-                font.pixelSize: Theme.iconSm
+                font.pixelSize: Theme.iconDense
                 Accessible.ignored: true
             }
 
@@ -263,8 +285,11 @@ Item {
         }
 
         // The fixed meta column. Monospace is the mockup's tabular figure: digits cannot move.
+        // An empty meta collapses the whole column (a hidden item is skipped by
+        // RowLayout), so a name is never elided to reserve space for nothing.
         Text {
             id: stateLabel
+            visible: row.metaText !== ""
             Layout.preferredWidth: row.metaWidth
             Layout.minimumWidth: row.metaWidth
             Layout.maximumWidth: row.metaWidth
@@ -288,9 +313,9 @@ Item {
         // mockup's empty 12 px column.
         Item {
             id: lockKey
-            Layout.preferredWidth: Theme.iconSm
-            Layout.minimumWidth: Theme.iconSm
-            Layout.maximumWidth: Theme.iconSm
+            Layout.preferredWidth: Theme.iconDense
+            Layout.minimumWidth: Theme.iconDense
+            Layout.maximumWidth: Theme.iconDense
             Layout.fillHeight: true
 
             Shape {
@@ -300,9 +325,9 @@ Item {
                 // thicker at 12 px to fake weight).
                 width: 24
                 height: 24
-                // Drawn at iconSm (12 px at 100 %): Theme.iconSm / 24 keeps the sheet's
-                // 24-unit geometry while following the text-size slider.
-                scale: Theme.iconSm / 24
+                // Drawn at iconDense (14 px at 100 %): the sheet's 24-unit geometry
+                // while following the text-size slider.
+                scale: Theme.iconDense / 24
                 opacity: row.locked || lockHover.hovered ? 1 : 0
 
                 ShapePath {
@@ -338,29 +363,34 @@ Item {
         }
 
         // Eye / visibility toggle, in its own click target. MDL2 View/Hide at the same 12 px as
-        // the lock slot; muted when visible, faint when hidden.
+        // the lock slot. Owner pass: 14 px (it was a 12 px glyph that dissolved),
+        // a hover lift to the row ink, and a visible 16 px hit target.
         Item {
             id: eyeSlot
-            Layout.preferredWidth: Theme.iconSm
-            Layout.minimumWidth: Theme.iconSm
-            Layout.maximumWidth: Theme.iconSm
+            Layout.preferredWidth: Theme.iconDense
+            Layout.minimumWidth: Theme.iconDense
+            Layout.maximumWidth: Theme.iconDense
             Layout.fillHeight: true
+
+            HoverHandler { id: eyeHover }
 
             Text {
                 anchors.centerIn: parent
                 // E7B3 "View" / E7B4 "Hide" from Segoe MDL2 Assets.
                 text: row.sourceVisible ? "\uE7B3" : "\uE7B4"
-                // .row .eye{color:var(--accent2)}; the mockup's hidden row paints
-                // the slash-eye #3f4859.
-                color: row.sourceVisible ? Theme.accent2 : Theme.mockTrOff
+                // Visible = the mockup's accent2; hidden = its #3f4859 slash-eye;
+                // hovering either says "this is the control".
+                color: eyeHover.hovered ? Theme.text
+                       : row.sourceVisible ? Theme.accent2 : Theme.mockTrOff
                 font.family: Theme.iconFont
-                font.pixelSize: Theme.iconSm
+                font.pixelSize: Theme.iconDense
                 // Decorative: the name lives on the click target below.
                 Accessible.ignored: true
             }
 
             MouseArea {
                 anchors.fill: parent
+                anchors.margins: -Theme.space1
                 cursorShape: Qt.PointingHandCursor
                 Accessible.role: Accessible.Button
                 Accessible.name: row.sourceVisible ? qsTr("Hide %1").arg(row.label)
