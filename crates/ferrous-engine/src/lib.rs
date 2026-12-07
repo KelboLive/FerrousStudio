@@ -443,6 +443,17 @@ fn plan_nv12(
     }
 }
 
+/// The size the NV12 pass writes for `plan`: the fused output size, or the canvas.
+///
+/// It is also the size a consumer is served at (`ferrous_output::Output::needs_bgra_at`), so the
+/// engine asks this once per target instead of writing the match out at each call site.
+fn nv12_served(plan: Nv12Plan, canvas: (u32, u32)) -> (u32, u32) {
+    match plan {
+        Nv12Plan::Scaled(size) => size,
+        _ => canvas,
+    }
+}
+
 /// The filter the NV12 pass uses when it scales the canvas down to an encoder's input size.
 ///
 /// `VideoSettings` has no output scale filter yet (it belongs next to the output size in the Qt
@@ -4552,10 +4563,7 @@ fn render_loop(
                     nv12_fuse && transition.is_none(),
                 );
                 // The size the pass writes: the fused output size, or the canvas.
-                let served = match plan {
-                    Nv12Plan::Scaled(size) => size,
-                    _ => (video.base_width, video.base_height),
-                };
+                let served = nv12_served(plan, (video.base_width, video.base_height));
                 // The virtual camera is handed whole frames at 30 fps, so its BGRA read-back (the
                 // GPU path's biggest per-frame cost) is only needed around its send deadline;
                 // other frames reuse the last picture.
@@ -5215,23 +5223,45 @@ fn render_loop(
         // Vertical canvas: same program scene, its own layout.
         // Like the program picture: the full vertical picture is read back only when an output (or a
         // transition) needs it, and its preview is drawn at preview size on the GPU.
-        let (v_outputs, v_bgra) = {
+        //
+        // A2: the vertical target takes the same fused NV12 pass as the program (P1-1). A vertical
+        // FFmpeg output that reads the GPU's NV12 is served at its own size, so the BGRA read-back
+        // and its CPU conversion disappear; an output that wants BGRA (FFmpeg's own conversion, a
+        // size/format the pass cannot write) keeps the old path, exactly as on the program.
+        let (v_outputs, v_plan, v_bgra) = {
             let o = shared.outputs.lock();
+            let outs: Vec<&Output> = o
+                .replay_vertical
+                .iter()
+                .map(|(r, _)| r)
+                .chain(o.record_vertical.iter())
+                .chain(
+                    o.extras
+                        .iter()
+                        .filter(|e| e.vertical)
+                        .filter_map(|e| e.output.as_ref()),
+                )
+                .collect();
+            let sizes: Vec<(u32, u32)> = outs
+                .iter()
+                .filter(|x| x.takes_nv12())
+                .map(|x| x.frame_size())
+                .collect();
+            // The pass writes the vertical canvas (or, fused, the output size). No Link targets the
+            // vertical canvas, so nothing ever needs its NV12 at the canvas size by fiat. A
+            // transition blends both pictures on the CPU and the outputs get that blended frame, so
+            // nothing could read an NV12 pass while one plays: keep the old path for its duration
+            // instead of converting a picture nobody consumes.
+            let v_canvas = vertical.as_ref().map(|(size, _)| *size);
+            let plan = match (v_canvas, transition.is_none()) {
+                (Some(canvas), true) => plan_nv12(canvas, false, &sizes, nv12_fuse),
+                _ => Nv12Plan::Off,
+            };
+            let served = v_canvas.map_or((0, 0), |canvas| nv12_served(plan, canvas));
             (
-                o.replay_vertical.is_some()
-                    || o.record_vertical.is_some()
-                    || o.extras.iter().any(|e| e.vertical && e.output.is_some()),
-                // An output encoded on the GPU (zero copy) never looks at the picture on the CPU, so the
-                // BGRA read-back is only for the ones FFmpeg encodes.
-                o.replay_vertical
-                    .as_ref()
-                    .is_some_and(|(r, _)| r.needs_bgra_from_cpu())
-                    || o.record_vertical
-                        .as_ref()
-                        .is_some_and(|r| r.needs_bgra_from_cpu())
-                    || o.extras.iter().any(|e| {
-                        e.vertical && e.output.as_ref().is_some_and(|x| x.needs_bgra_from_cpu())
-                    }),
+                !outs.is_empty(),
+                plan,
+                outs.iter().any(|x| x.needs_bgra_at(served)),
             )
         };
         let v_preview_soon = on_gpu
@@ -5281,6 +5311,15 @@ fn render_loop(
             // B3: the vertical picture is blended on the CPU during a transition too.
             vr.set_transition_active(transition.is_some());
             if on_gpu {
+                // A2: the vertical target's fused NV12 pass, wired exactly like the program's
+                // (`compositor.set_nv12*` above). `v_plan` is `Off` whenever no vertical output can
+                // be served, so a preview-only or GPU-encoder-only vertical canvas adds no pass.
+                vr.set_nv12(v_plan != Nv12Plan::Off);
+                vr.set_nv12_size(match v_plan {
+                    Nv12Plan::Scaled(size) => Some(size),
+                    _ => None,
+                });
+                vr.set_nv12_filter(output_scale_filter(&video));
                 vr.set_bgra(v_bgra || transition.is_some());
                 vr.set_preview_width(v_preview_soon.then_some(pcfg.vertical_width));
             }
@@ -5301,6 +5340,9 @@ fn render_loop(
             );
             vr.set_encode_pts(None);
             if on_gpu {
+                // Everything composed after the vertical picture (a transition's second scene, the
+                // blended picture drawn into the ring) is plain BGRA, as on the program picture.
+                vr.set_nv12(false);
                 vr.set_preview_width(None);
                 vr.set_bgra(true);
                 v_gpu_preview = vr.take_preview();
@@ -9454,6 +9496,37 @@ mod nv12_plan_tests {
         assert_eq!(
             plan_nv12(base, true, &[(1920, 1080)], false),
             Nv12Plan::Canvas
+        );
+    }
+
+    /// A2: the vertical target is planned with the program's rule at the vertical canvas (no Link
+    /// ever needs its NV12 by fiat), and the size the pass writes is the one the BGRA decision has
+    /// to use as well, so the served output and the pass always agree.
+    #[test]
+    fn the_vertical_target_uses_the_program_rule() {
+        let canvas = (1080, 1920);
+        // The common case: a vertical record/stream at the vertical canvas size.
+        let plan = plan_nv12(canvas, false, &[(1080, 1920)], true);
+        assert_eq!(plan, Nv12Plan::Canvas);
+        assert_eq!(nv12_served(plan, canvas), canvas);
+        // A proportional destination size is fused, so the pass writes that size.
+        let plan = plan_nv12(canvas, false, &[(540, 960)], true);
+        assert_eq!(plan, Nv12Plan::Scaled((540, 960)));
+        assert_eq!(nv12_served(plan, canvas), (540, 960));
+        // `FERROUS_NV12_FUSE=0` is the pre-P1-1 gate here too: a canvas-size output keeps the pass
+        // (that is the old behaviour), a scaled one does not. The engine also turns the pass off for
+        // a transition, which blends both pictures on the CPU.
+        assert_eq!(
+            plan_nv12(canvas, false, &[(540, 960)], false),
+            Nv12Plan::Off
+        );
+        assert_eq!(
+            plan_nv12(canvas, false, &[(1080, 1920)], false),
+            Nv12Plan::Canvas
+        );
+        assert_eq!(
+            nv12_served(plan_nv12(canvas, false, &[], true), canvas),
+            canvas
         );
     }
 

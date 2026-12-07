@@ -445,9 +445,12 @@ fn shrink_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(acc.rgb / acc.a, acc.a);
 }
 
-fn texel(ip: vec2<i32>) -> vec4<f32> {
-    let d = vec2<i32>(textureDimensions(tex));
+fn texel_at(ip: vec2<i32>, d: vec2<i32>) -> vec4<f32> {
     return textureLoad(tex, clamp(ip, vec2<i32>(0, 0), d - vec2<i32>(1, 1)), 0);
+}
+
+fn texel(ip: vec2<i32>) -> vec4<f32> {
+    return texel_at(ip, vec2<i32>(textureDimensions(tex)));
 }
 
 // Catmull-Rom.
@@ -476,18 +479,29 @@ fn lanczos_w(x: f32) -> f32 {
 
 // Bicubic (4 x 4 taps) or Lanczos-3 (6 x 6), premultiplied so transparent edges don't bleed.
 fn kernel_sample(uv: vec2<f32>, lanczos: bool) -> vec4<f32> {
-    let d = vec2<f32>(textureDimensions(tex));
+    // The texel size is queried once per fragment, not once per tap, and the horizontal weights
+    // are evaluated once per column instead of once per (row, column) pair: 6 kernel evaluations
+    // (12 `sin`) instead of 36 (72) for Lanczos. The weights are the same expressions on the same
+    // inputs, multiplied and summed in the same order, so the picture is bit-identical.
+    let dims = textureDimensions(tex);
+    let d = vec2<f32>(dims);
+    let di = vec2<i32>(dims);
     let pos = uv * d - 0.5;
     let base = floor(pos);
+    let ib = vec2<i32>(base);
     let f = pos - base;
     let r = select(1, 2, lanczos);
+    var wx: array<f32, 6>;
+    for (var k = -r; k <= r + 1; k = k + 1) {
+        wx[k + 2] = select(cubic_w(f32(k) - f.x), lanczos_w(f32(k) - f.x), lanczos);
+    }
     var acc = vec4<f32>(0.0);
     var wsum = 0.0;
     for (var j = -r; j <= r + 1; j = j + 1) {
         let wy = select(cubic_w(f32(j) - f.y), lanczos_w(f32(j) - f.y), lanczos);
         for (var k = -r; k <= r + 1; k = k + 1) {
-            let w = wy * select(cubic_w(f32(k) - f.x), lanczos_w(f32(k) - f.x), lanczos);
-            let s = texel(vec2<i32>(base) + vec2<i32>(k, j));
+            let w = wy * wx[k + 2];
+            let s = texel_at(ib + vec2<i32>(k, j), di);
             acc = acc + vec4<f32>(s.rgb * s.a, s.a) * w;
             wsum = wsum + w;
         }
@@ -6740,18 +6754,24 @@ fn source_texel(ip: vec2<i32>) -> vec3<f32> {
 }
 
 // Bicubic (4 x 4) or Lanczos-3 (6 x 6) in source texel space: the target's pixel centre is mapped
-// back, so the kernel is centred on the picture, not on the texel grid.
+// back, so the kernel is centred on the picture, not on the texel grid. The horizontal weights are
+// hoisted out of the row loop like the layer scaler's (`kernel_sample`): same weights, same order.
 fn kernel_rgb(uv: vec2<f32>, radius: i32, lanczos: bool) -> vec3<f32> {
     let pos = uv * scale.src.xy - vec2<f32>(0.5);
     let base = floor(pos);
+    let ib = vec2<i32>(base);
     let f = pos - base;
+    var wx: array<f32, 6>;
+    for (var k = -radius; k <= radius + 1; k = k + 1) {
+        wx[k + 2] = select(cubic_w(f32(k) - f.x), lanczos_w(f32(k) - f.x), lanczos);
+    }
     var acc = vec3<f32>(0.0);
     var wsum = 0.0;
     for (var j = -radius; j <= radius + 1; j = j + 1) {
         let wy = select(cubic_w(f32(j) - f.y), lanczos_w(f32(j) - f.y), lanczos);
         for (var k = -radius; k <= radius + 1; k = k + 1) {
-            let w = wy * select(cubic_w(f32(k) - f.x), lanczos_w(f32(k) - f.x), lanczos);
-            let c = source_texel(vec2<i32>(base) + vec2<i32>(k, j));
+            let w = wy * wx[k + 2];
+            let c = source_texel(ib + vec2<i32>(k, j));
             acc = acc + c * w;
             wsum = wsum + w;
         }
@@ -7342,6 +7362,68 @@ mod tests {
         out
     }
 
+    /// The CPU form of the shader's `kernel_sample`, for a layer stretched to fill a `dw x dh`
+    /// canvas: Catmull-Rom (radius 1) or Lanczos-3 (radius 2) over premultiplied BGRA with a
+    /// clamped border, the same `acc / wsum` then `acc.rgb / acc.a` steps, blended Normal onto the
+    /// cleared (black, opaque) canvas. A3's parity check compares the GPU kernel against this, so it
+    /// pins the weights and their order however the loops are arranged.
+    fn cpu_kernel_layer(src: &VideoFrame, dw: u32, dh: u32, radius: i32) -> Vec<u8> {
+        // Premultiplied like the shader's `vec4(s.rgb * s.a, s.a)`, so `acc / wsum` then
+        // `acc.rgb / acc.a` is the same arithmetic in the same order.
+        let texel = |ip: (i32, i32)| -> [f32; 4] {
+            let x = ip.0.clamp(0, src.width as i32 - 1) as usize;
+            let y = ip.1.clamp(0, src.height as i32 - 1) as usize;
+            let i = (y * src.width as usize + x) * 4;
+            let p = &src.data[i..];
+            let (r, g, b) = (
+                p[2] as f32 / 255.0,
+                p[1] as f32 / 255.0,
+                p[0] as f32 / 255.0,
+            );
+            let a = p[3] as f32 / 255.0;
+            [r * a, g * a, b * a, a]
+        };
+        let wf: fn(f32) -> f32 = if radius == 2 { lanczos } else { cubic };
+        let mut out = Vec::with_capacity((dw * dh * 4) as usize);
+        for oy in 0..dh {
+            for ox in 0..dw {
+                let pos = (
+                    (ox as f32 + 0.5) / dw as f32 * src.width as f32 - 0.5,
+                    (oy as f32 + 0.5) / dh as f32 * src.height as f32 - 0.5,
+                );
+                let base = (pos.0.floor(), pos.1.floor());
+                let f = (pos.0 - base.0, pos.1 - base.1);
+                let (mut acc, mut wsum) = ([0.0f32; 4], 0.0f32);
+                for j in -radius..=radius + 1 {
+                    let wy = wf(j as f32 - f.1);
+                    for k in -radius..=radius + 1 {
+                        let w = wy * wf(k as f32 - f.0);
+                        let s = texel((base.0 as i32 + k, base.1 as i32 + j));
+                        for (a, sv) in acc.iter_mut().zip(s) {
+                            *a += sv * w;
+                        }
+                        wsum += w;
+                    }
+                }
+                let wsum = wsum.max(1e-5);
+                let a = (acc[3] / wsum).clamp(0.0, 1.0);
+                let rgb = if a <= 0.0 {
+                    [0.0; 3]
+                } else {
+                    let d = (acc[3] / wsum).max(1e-5);
+                    [
+                        (acc[0] / wsum / d).clamp(0.0, 1.0),
+                        (acc[1] / wsum / d).clamp(0.0, 1.0),
+                        (acc[2] / wsum / d).clamp(0.0, 1.0),
+                    ]
+                };
+                let b = |v: f32| (v * a * 255.0).round().clamp(0.0, 255.0) as u8;
+                out.extend_from_slice(&[b(rgb[2]), b(rgb[1]), b(rgb[0]), 255]);
+            }
+        }
+        out
+    }
+
     /// Global SSIM of two luma planes (the same form as the P0-6 parity test in `lib.rs`).
     fn ssim(a: &[f32], b: &[f32]) -> f64 {
         let n = a.len() as f64;
@@ -7426,6 +7508,69 @@ mod tests {
         assert!(
             differ > (ow * oh / 4) as usize,
             "bicubic and bilinear differ on only {differ} pixels"
+        );
+    }
+
+    /// A2: the vertical target takes the fused pass with the program's shape — one compose plus the
+    /// two NV12 passes at the output size and one picture read-back, no BGRA — and the default
+    /// (BGRA) path is untouched. The luma is the reference conversion of the very picture the old
+    /// path read back, so a vertical FFmpeg output converts nothing.
+    #[test]
+    fn the_vertical_target_can_take_the_fused_nv12_pass() {
+        let (vw, vh) = (108u32, 192u32);
+        let (ow, oh) = (54u32, 96u32);
+        let Some(mut g) = gpu(vw, vh) else { return };
+        let src = text_scene(vw, vh, 1);
+        // The old vertical path: the canvas as BGRA, no NV12 (what an FFmpeg output used to get).
+        let plain = g.compose_into(&[layer(&src)], Vec::new(), false);
+        assert_eq!(plain.data.len(), (vw * vh * 4) as usize);
+        assert!(plain.nv12.is_none(), "no fused pass on the default path");
+        // The vertical block's wiring for an output served at `ow x oh` (A2).
+        let _ = g.take_pipeline_counters(); // count this frame only
+        g.set_want_bgra(false);
+        g.set_nv12_size(Some((ow, oh)));
+        g.set_nv12_filter(ferrous_core::ScaleFilter::Auto);
+        let out = g.compose_into(&[layer(&src)], Vec::new(), true);
+        let after = g.take_pipeline_counters();
+        assert!(
+            out.data.is_empty(),
+            "a fused vertical frame carries no BGRA read-back"
+        );
+        assert_eq!(
+            (out.width, out.height),
+            (vw, vh),
+            "the frame still names the vertical canvas"
+        );
+        let nv12 = out.nv12.expect("the fused NV12 pass ran");
+        assert_eq!(nv12.len(), (ow * oh * 3 / 2) as usize);
+        assert_eq!(
+            after.nv12_passes, 2,
+            "one luma and one chroma pass, not three"
+        );
+        assert_eq!(after.bgra_readbacks, 0, "no BGRA read-back");
+        assert_eq!(
+            after.readbacks, 1,
+            "the plane pair is one picture read-back"
+        );
+        assert_eq!(after.compose_passes, 1, "the fused pass adds no compose");
+        // Byte compatibility: the fused luma is the reference conversion of the canvas the old
+        // path handed over (`cpu_scale_luma`'s radius 0 is the single bilinear tap).
+        let want = cpu_scale_luma(&plain.data, vw, vh, ow, oh, 0);
+        let got = &nv12[..(ow * oh) as usize];
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (*a as f32 - b).abs())
+            .fold(0.0f32, f32::max);
+        let mean = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (*a as f32 - b).abs())
+            .sum::<f32>()
+            / got.len() as f32;
+        assert!(
+            mean <= 1.0 && worst <= 4.0,
+            "fused vertical luma: mean {mean:.3} worst {worst:.1}"
         );
     }
 
@@ -8309,6 +8454,59 @@ mod tests {
         let bilinear = slope(&mut g, ferrous_core::ScaleFilter::Bilinear);
         assert!(slope(&mut g, ferrous_core::ScaleFilter::Bicubic) > bilinear);
         assert!(slope(&mut g, ferrous_core::ScaleFilter::Lanczos) > bilinear);
+    }
+
+    /// A3: hoisting the horizontal weights out of the row loop (and querying the texel size once)
+    /// is an algebraic identity, not a new filter — both radii must still be the reference kernel's,
+    /// per pixel. A hoist that changed a weight, paired the wrong one with a column or reordered the
+    /// sum fails here even though the picture would still look sharp.
+    #[test]
+    fn the_hoisted_kernel_keeps_the_reference_weights() {
+        let (dw, dh) = (128u32, 64u32);
+        let Some(mut g) = gpu(dw, dh) else { return };
+        // A 4x enlargement of a detailed picture: every tap is used, and the kernel's `f` lands on
+        // quarter-pixel offsets, so a mis-indexed weight is visible.
+        let src = text_scene(32, 16, 1);
+        for (filter, radius) in [
+            (ferrous_core::ScaleFilter::Bicubic, 1i32),
+            (ferrous_core::ScaleFilter::Lanczos, 2),
+        ] {
+            let tf = Transform {
+                scale_x: 4.0,
+                scale_y: 4.0,
+                scale_filter: filter,
+                ..Transform::default()
+            };
+            let out = g.compose_into(
+                &[Layer {
+                    frame: &src,
+                    transform: tf,
+                    filters: &[],
+                }],
+                Vec::new(),
+                false,
+            );
+            let want = cpu_kernel_layer(&src, dw, dh, radius);
+            let worst = out
+                .data
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (*a as i32 - *b as i32).abs())
+                .max()
+                .unwrap();
+            let mean = out
+                .data
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (*a as i32 - *b as i32).abs())
+                .sum::<i32>() as f32
+                / want.len() as f32;
+            eprintln!("{filter:?} kernel vs reference: mean {mean:.3}/255 worst {worst}/255");
+            assert!(
+                worst <= 2 && mean <= 0.25,
+                "{filter:?}: mean {mean:.3} worst {worst} (a hoist must not move a pixel)"
+            );
+        }
     }
 
     // ---- B4: static prefix ----
