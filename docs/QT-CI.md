@@ -19,10 +19,14 @@ The workflow runs:
   `crates/ferrous-vst3-ffi/**`, `crates/ferrous-autotune-ffi/**`,
   `crates/ferrous-config-ffi/**`, `crates/ferrous-obsimport-ffi/**`,
   `crates/ferrous-preflight-ffi/**`, `crates/ferrous-diagnostics-ffi/**`,
-  `crates/ferrous-filters-ffi/**`, `crates/ferrous-multiview-ffi/**`;
+  `crates/ferrous-filters-ffi/**`, `crates/ferrous-multiview-ffi/**`,
+  `crates/ferrous-migrate-ffi/**`, `crates/ferrous-vertical-ffi/**`,
+  `crates/ferrous-hotkeys-ffi/**`, `crates/ferrous-remote-ffi/**`,
+  `crates/ferrous-remote-dispatch-ffi/**`;
   `Cargo.toml`; `Cargo.lock`; `.cargo/**`; `tools/package-qt.ps1`;
-  `THIRD-PARTY-NOTICES.md`; `LICENSE`; `.github/workflows/qt.yml`; or
-  `vendor/**`.
+  `tools/check-payload-parity.ps1`; `installer/FerrousQt.iss`;
+  `THIRD-PARTY-NOTICES.md`; `LICENSE`; `.github/workflows/qt.yml`;
+  `.github/actions/ffmpeg/**`; or `vendor/**`.
 
 It does not modify or depend on `windows.yml`.
 
@@ -62,17 +66,21 @@ workflow builds and tests exactly the same set, in one Cargo invocation each.
 | `ferrous-diagnostics-ffi` | `ferrous_diagnostics_ffi.dll` |
 | `ferrous-filters-ffi` | `ferrous_filters_ffi.dll` |
 | `ferrous-multiview-ffi` | `ferrous_multiview_ffi.dll` |
+| `ferrous-migrate-ffi` | `ferrous_migrate_ffi.dll` |
+| `ferrous-vertical-ffi` | `ferrous_vertical_ffi.dll` |
+| `ferrous-hotkeys-ffi` | `ferrous_hotkeys_ffi.dll` |
+| `ferrous-remote-ffi` | `ferrous_remote_ffi.dll` |
+| `ferrous-remote-dispatch-ffi` | `ferrous_remote_dispatch_ffi.dll` |
 
-`ui-qt/CMakeLists.txt` includes exactly those ten FFI headers and has a copy
+`ui-qt/CMakeLists.txt` includes exactly those fifteen FFI headers and has a copy
 rule for each staged DLL, so this is the shell's real dependency set, not a
 guess.
 
 Crates that are **not** built or staged here include `ferrous-webdock`,
-`ferrous-hotkeys-ffi`, `ferrous-update-ffi`, `ferrous-chatrules-ffi`,
-`ferrous-remote-dispatch-ffi`, `ferrous-remote-ffi`, `ferrous-vertical-ffi`,
+`ferrous-update-ffi`, `ferrous-chatrules-ffi`,
 `ferrous-loudness-ffi`, `ferrous-templates-ffi`,
 `ferrous-streamservices-ffi`, `ferrous-scenecheck-ffi`,
-`ferrous-watchdog-ffi`, `ferrous-migrate-ffi` and `ferrous-automation-ffi`.
+`ferrous-watchdog-ffi` and `ferrous-automation-ffi`.
 The Qt shell does not include their headers or stage their DLLs. The workflow
 deliberately does not use `cargo build --workspace`: that would compile the
 egui app and bench, adding minutes without covering anything the Qt package
@@ -100,10 +108,12 @@ ships.
    cargo build --release --locked -p ferrous-ffi -p ferrous-tiktok-ffi ^
      -p ferrous-vst3-ffi -p ferrous-autotune-ffi -p ferrous-config-ffi ^
      -p ferrous-obsimport-ffi -p ferrous-preflight-ffi ^
-     -p ferrous-diagnostics-ffi -p ferrous-filters-ffi -p ferrous-multiview-ffi
+     -p ferrous-diagnostics-ffi -p ferrous-filters-ffi -p ferrous-multiview-ffi ^
+     -p ferrous-migrate-ffi -p ferrous-vertical-ffi -p ferrous-hotkeys-ffi ^
+     -p ferrous-remote-ffi -p ferrous-remote-dispatch-ffi
    ```
 
-   The step then asserts that all ten DLLs exist in `target/release`.
+   The step then asserts that all fifteen DLLs exist in `target/release`.
 5. **Test every staged FFI crate** with the same package list and
    `cargo test --locked --profile ci-test`. This runs the unit, integration,
    header and doc tests, so a broken schema, validator or FFI header fails CI
@@ -117,8 +127,8 @@ ships.
 8. **Fetch Qt licence texts** (LGPL-3.0 and GPL-3.0) and pass their directory to
    the packaging script.
 9. **Stage the payload** with `pwsh -File tools/package-qt.ps1 -SkipBuild`
-   into `target/qt-package/`. The script runs `windeployqt`, copies the ten FFI
-   DLLs, `WebView2Loader.dll`, `kddockwidgets-qt62.dll`,
+   into `target/qt-package/`. The script runs `windeployqt`, copies the fifteen
+   FFI DLLs, `WebView2Loader.dll`, `kddockwidgets-qt62.dll`,
    `com/kdab/dockwidgets`, the licence texts and `THIRD-PARTY-NOTICES.md`, then
    launches the staged exe and zips the folder. If the script's built-in 6 s
    launch fails after a complete payload (a GPU-less runner), the workflow
@@ -144,11 +154,14 @@ ships.
 The staged folder must contain, non-empty:
 
 - `ferrous_qt.exe`
-- all ten staged FFI DLLs: `ferrous_ffi.dll`, `ferrous_tiktok_ffi.dll`,
+- all fifteen staged FFI DLLs: `ferrous_ffi.dll`, `ferrous_tiktok_ffi.dll`,
   `ferrous_vst3_ffi.dll`, `ferrous_autotune_ffi.dll`,
   `ferrous_config_ffi.dll`, `ferrous_obsimport_ffi.dll`,
   `ferrous_preflight_ffi.dll`, `ferrous_diagnostics_ffi.dll`,
-  `ferrous_filters_ffi.dll`, `ferrous_multiview_ffi.dll`
+  `ferrous_filters_ffi.dll`, `ferrous_multiview_ffi.dll`,
+  `ferrous_migrate_ffi.dll`, `ferrous_vertical_ffi.dll`,
+  `ferrous_hotkeys_ffi.dll`, `ferrous_remote_ffi.dll`,
+  `ferrous_remote_dispatch_ffi.dll`
 - `WebView2Loader.dll` (a load-time import of `ferrous_qt.exe`)
 - `kddockwidgets-qt62.dll`
 - `com/kdab/dockwidgets/qmldir`, `kddockwidgetsplugin.dll` and
@@ -241,10 +254,12 @@ a case that captions a dock an earlier case opened will wait forever if it is ju
    **three minutes** with `kind=watchdog` and exit 1. Before this, a stuck case sat until the outer
    timeout killed the shell (six minutes, observed).
 
-`--verify` itself keeps its old behaviour and still exits 0: its 311 cases predate `verifyAssert`,
-and its gate remains the log lines (`[verify] verify done`, the per-case booleans) plus the
-screenshots. **Only the full run counts as merge or release evidence**; a smoke run says "this lane
-did not break the shell", nothing more.
+`--verify` exits **1** when a case failed or the watchdog aborted; it does not always exit 0.
+`finishVerify` prints the summary and ends the process with
+`Qt.exit(root.verifyFailures > 0 ? 1 : 0)` (`ui-qt/VerifyHarness.qml`), so the gate is the exit code
+**and** the log lines (`[verify] verify done`, `[verify] summary: … RESULT=PASS`) plus the screenshots.
+**Only the full run counts as merge or release evidence**; a smoke run says "this lane did not break
+the shell", nothing more.
 
 ## Artifacts
 
@@ -279,7 +294,7 @@ rebuilt every run.
 
 With warm caches the job is usually about **12–20 minutes**:
 
-- Rust release build of the ten staged crates: 2–4 minutes (incremental);
+- Rust release build of the fifteen staged crates: 2–4 minutes (incremental);
 - `ci-test` suites: 3–5 minutes (the `ferrous-ffi` engine-lifecycle suite alone
   is about 2 minutes locally; 377 tests passed on the development machine);
 - `ui-qt` build: 2–3 minutes;
@@ -320,13 +335,14 @@ or test profile, bump the cargo cache key so a stale profile cannot occupy it.
   final `dist/` integration are separate release steps.
 - **The shipping installer path.** The workflow never writes or tests
   `dist/`, `dist-redist/` or `release/`.
-- **The other FFI crates.** `ferrous-webdock`, `ferrous-hotkeys-ffi`,
-  `ferrous-update-ffi`, `ferrous-chatrules-ffi`, `ferrous-remote-dispatch-ffi`
-  and the rest of the list above are not linked by the Qt shell and are not
-  staged, so this job neither builds nor tests them. Their own coverage comes
-  from `Windows build`.
+- **The other FFI crates.** `ferrous-webdock`, `ferrous-update-ffi`,
+  `ferrous-chatrules-ffi`, `ferrous-loudness-ffi`, `ferrous-templates-ffi`,
+  `ferrous-streamservices-ffi`, `ferrous-scenecheck-ffi`,
+  `ferrous-watchdog-ffi` and `ferrous-automation-ffi` are not linked by the Qt
+  shell and are not staged, so this job neither builds nor tests them. Their own
+  coverage comes from `Windows build`.
 - **Browser home assets and the test VST3 bundle in the package.**
-  `tools/package-qt.ps1` stages the executable, the ten FFI DLLs,
+  `tools/package-qt.ps1` stages the executable, the fifteen FFI DLLs,
   `WebView2Loader.dll`, the KDDW runtime/QML module, licences and notices, but
   not the CMake-staged `web/browser-home.html` or
   `vst3-plugins/FerrousTestGain.vst3`. The packaged Browser dock therefore falls
@@ -342,19 +358,23 @@ The workflow mirrors [the packaging guide](QT-PACKAGING.md) and
 and KDDW prefixes:
 
 ```powershell
-# 1. Build the ten staged DLLs exactly as CI does (one invocation).
+# 1. Build the fifteen staged DLLs exactly as CI does (one invocation).
 cargo build --release --locked `
   -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi `
   -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi `
   -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi `
-  -p ferrous-filters-ffi -p ferrous-multiview-ffi
+  -p ferrous-filters-ffi -p ferrous-multiview-ffi `
+  -p ferrous-migrate-ffi -p ferrous-vertical-ffi -p ferrous-hotkeys-ffi `
+  -p ferrous-remote-ffi -p ferrous-remote-dispatch-ffi
 
 # 2. Run the same portable suites.
 cargo test --locked --profile ci-test `
   -p ferrous-ffi -p ferrous-tiktok-ffi -p ferrous-vst3-ffi `
   -p ferrous-autotune-ffi -p ferrous-config-ffi -p ferrous-obsimport-ffi `
   -p ferrous-preflight-ffi -p ferrous-diagnostics-ffi `
-  -p ferrous-filters-ffi -p ferrous-multiview-ffi
+  -p ferrous-filters-ffi -p ferrous-multiview-ffi `
+  -p ferrous-migrate-ffi -p ferrous-vertical-ffi -p ferrous-hotkeys-ffi `
+  -p ferrous-remote-ffi -p ferrous-remote-dispatch-ffi
 
 # 3. Build and stage (or add -SkipBuild to reuse ui-qt/build).
 pwsh -File tools/package-qt.ps1 `

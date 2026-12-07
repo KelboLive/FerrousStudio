@@ -55,17 +55,96 @@ in `vendor/egui/FERROUS-PATCH.md`; everything else is upstream.
 The license texts are at `vendor/egui/LICENSE-MIT` and `vendor/egui/LICENSE-APACHE`. Both MIT and
 Apache-2.0 are compatible with Ferrous Studio's GPL-3.0 distribution.
 
+## Qt 6
+
+- Project: Qt 6 (Qt Framework) — <https://www.qt.io/>
+- Version shipped: 6.8.3 (`win64_msvc2022_64`), the version pinned in `docs/QT-CI.md`.
+- License: GNU Lesser General Public License v3.0 only (`LGPL-3.0-only`); modules Qt publishes as
+  GPL-only are `GPL-3.0-only`. Qt is also available under a commercial license from The Qt Company.
+- Copyright: Copyright (C) The Qt Company Ltd. and Qt contributors.
+- SPDX-License-Identifier: LGPL-3.0-only
+
+Ferrous Studio links Qt dynamically and ships no static Qt or static plugins. The Qt DLLs are
+installed unmodified and app-local under the application directory (`{app}`), never under `System32`
+or a machine-wide location, so a recipient can replace them with an ABI-compatible Qt build. No
+signature, hash, allow-list or anti-tamper check prevents replacement. Because the link is dynamic,
+the LGPLv3 §4(d)(0) relink obligation does not apply; if a static Qt build is ever shipped, Ferrous
+must provide the Minimal Corresponding Source plus the object files and scripts sufficient to relink
+the application with a modified Qt (`docs/QT-LICENSING.md` §2).
+
+Complete corresponding source for the Qt version shipped:
+<https://download.qt.io/official_releases/qt/6.8/6.8.3/submodules/> · <https://github.com/qt> (tag `v6.8.3`)
+
+Written offer: for at least three years from the distribution date (and while support for that release
+is offered), KelboLive will provide the complete corresponding source for the Qt libraries shipped on
+request to <https://github.com/KelboLive/FerrousStudio/issues>, at no more than the cost of
+distribution.
+
+License texts: `licenses/Qt-LGPL-3.0.txt` and `licenses/Qt-GPL-3.0.txt`; third-party components inside
+Qt: <https://doc.qt.io/qt-6/licenses-used-in-qt.html>. Qt and the Qt logo are trademarks of The Qt
+Company Ltd. Ferrous Studio is not affiliated with, sponsored by, or endorsed by The Qt Company.
+
+> **Release owner must confirm:** the written-offer contact. The packaged `licenses/Qt-SOURCE.md`
+> names the GitHub issue tracker above; the draft in `docs/QT-LICENSING.md` §2 uses a
+> `licensing@…` address instead. Keep the one that is actually monitored, and have counsel review
+> this section before it is published (the plan is an engineering document, not legal advice).
+
+## KDDockWidgets
+
+- Project: KDDockWidgets — KDAB (see `licenses/KDDockWidgets-LICENSE.txt`; commercial licensing:
+  <info@kdab.com>)
+- Version shipped: 2.5.1 (pinned in `docs/QT-CI.md`; `ui-qt/CMakeLists.txt` requires 2.5).
+- License: GPL-2.0-or-later or GPL-3.0-only (recipient's choice), as recorded in the packaged
+  `licenses/COMPONENTS.md`.
+- Shipped as: `kddockwidgets-qt62.dll` and the `com/kdab/dockwidgets/` QML module, app-local under
+  the application directory.
+
+License texts: `licenses/KDDockWidgets-LICENSE.txt` plus
+`licenses/KDDockWidgets-LICENSES/GPL-2.0-only.txt` and `.../GPL-3.0-only.txt`; third-party code inside
+KDDockWidgets is listed in `licenses/KDDockWidgets-3RDPARTY.md`.
+
+> **Release owner must confirm:** the SPDX expression. `licenses/COMPONENTS.md` and the manifest's
+> `KDDockWidgets-GPL` entry record `GPL-2.0-or-later OR GPL-3.0-only`, while the upstream
+> `licenses/KDDockWidgets-LICENSE.txt` reads "GNU General Public License version 2.0 ... or ...
+> version 3.0" without "or later". Have counsel pick one expression and make this notice,
+> `COMPONENTS.md` and the manifest agree. Also confirm that the staged `kddockwidgets-qt62.dll` was
+> built from the pinned 2.5.1 tag; the payload does not record the DLL's own version.
+
+## Microsoft WebView2
+
+- Project: Microsoft WebView2 SDK — Microsoft Corporation (`licenses/WebView2-LICENSE.txt`)
+- Shipped as: `WebView2Loader.dll` beside the shell, a load-time import the Browser dock uses to host
+  the WebView2 runtime.
+- License: BSD-3-Clause (Microsoft SDK terms), as recorded in `licenses/COMPONENTS.md`.
+- License/notice texts: `licenses/WebView2-LICENSE.txt` and `licenses/WebView2-NOTICE.txt`; the notice
+  points to <https://3rdpartysource.microsoft.com> for third-party source.
+
+The WebView2 **Evergreen runtime is not bundled**. It is a Microsoft redistributable installed by
+Windows or by the user; the payload ships only the loader from the WebView2 SDK, and the Browser dock
+needs the runtime installed.
+
+> **Release owner must confirm:** that the shipped SDK licence/notice covers the only Microsoft
+> WebView2 file Ferrous distributes (`WebView2Loader.dll`), and that relying on the user-installed
+> Evergreen runtime's own Microsoft terms (no text shipped by us) is the intended position.
+
 ## FFmpeg
 
 - Project: FFmpeg - <https://ffmpeg.org>
 - Build: BtbN/FFmpeg-Builds `autobuild-2026-11-29-12-41`, `N-129398-gbfce5ca571`, win64-gpl
-- License: GNU General Public License v3
+- License: GNU General Public License v3.0 only (`GPL-3.0-only`)
 - Shipped as: the separate executable `ffmpeg.exe` beside the application (and in the installer
   payload). The application never links against FFmpeg; it starts the process and writes raw frames
   to its standard input, so FFmpeg remains a separate program.
 - Corresponding source: <https://github.com/FFmpeg/FFmpeg/tree/bfce5ca571> and the build scripts at
-  <https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-11-29-12-41>. The pinned build,
-  checksum and source offer are recorded in `docs/FFMPEG_SOURCE.md`.
+  <https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-11-29-12-41>. The pinned build, the
+  asset SHA-256 and the source offer are recorded in `docs/FFMPEG_SOURCE.md` and in the payload's
+  `licenses/FFmpeg-SOURCE.txt`.
 
-The GPL license text ships as `licenses/ffmpeg-LICENSE.txt` when the packaging step can find it
-(`FFMPEG_LICENSE`, or `dist\ffmpeg\LICENSE.txt`); the source offer above is shipped regardless.
+The GPL-3.0-only text is **required** in the payload and ships as `licenses/ffmpeg-LICENSE.txt`;
+`tools/package-qt.ps1` fails without a GPL text. The corresponding-source offer ships as
+`licenses/FFmpeg-SOURCE.txt`.
+
+> **Release owner must confirm:** that the source links plus the request channel in
+> `licenses/FFmpeg-SOURCE.txt` satisfy GPLv3 §6 for this distribution, or whether a three-year
+> written offer (the form used for Qt above) must be added. `docs/FFMPEG_SOURCE.md` records the links
+> and asks recipients to open an issue; it does not currently state a three-year offer.

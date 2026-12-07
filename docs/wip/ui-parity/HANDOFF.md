@@ -593,3 +593,37 @@ Evidence: `qmlformat` parses both files; the boot smoke and the 438-449 range (v
 source projector) pass with no ReferenceError/TypeError; the full suite runs on the split tree
 (`verify-split.err.log`). The split also makes the harness removable from release builds (CMake flag
 plus a stub) if we want the QML compile/parse saving.
+
+### 2026-12-07 - release evidence status
+
+Status of the beta release gates at `bf54d86` (`2026-12-07 10:21 -0500`), with the artifact that
+exists. **PROVEN** = artifact in the tree; **STALE** = artifact for an earlier commit/build;
+**RECORDED** = stated in a doc, no log; **OWED** = no artifact. Nothing here is a forecast.
+
+| Gate | State | Evidence |
+|---|---|---|
+| Frozen tree | **OWED** | `git status --porcelain`: 17 modified + 4 untracked (engine, render, Link, studio/preview/vertical); the last full gate predates them |
+| Full `--verify` (committed tree) | **PROVEN for `bf54d86`** | `ui-qt\build\verify\verify-split3.err.log`: `ticks=506 failures=0 seconds=630.0 RESULT=PASS`, both `verify done` phases |
+| Full `--verify` (packaged payload) | **OWED** | no run against `target\qt-package\FerrousStudio-Qt\ferrous_qt.exe` |
+| Workspace tests | **STALE** | `docs/VALIDATION.md`: 1,471 passed / 0 failed / 28 ignored at `1daf3a8`, 2026-12-04 |
+| clippy / fmt | **OWED** | no logs for this tree |
+| Pipeline budget | **RECORDED** | this file's 2026-12-07 batch: *PASS, no regressions in 6 scenes*; no log file kept |
+| `bench-all` Quick/Full/Soak | **OWED** | `ui-qt\build\bench` does not exist; no `run-*.json` |
+| 2-min Qt A/V soak (dev build) | **PROVEN** | `ui-qt\build\verify\soak-av-qt.mkv.report.txt`: 7353/7353 frames, A/V 0.081 s, 0 PTS gaps, exe SHA `66E6C4D5…` |
+| 30-min A/V soak (packaged) | **STALE / OWED** | 2026-12-04 PASS in `docs/VALIDATION.md` (exe SHA `FB7C6C95…`); the 2026-12-07 packaged wrapper exited 1 and the app recorded 25.7 min (`soak30-packaged.out.log`) |
+| Link soak | **PROVEN (2 min) / OWED (30 min)** | `ui-qt\build\verify\soak-link.out.log`: `RESULT=PASS`, p50 24 / p95 30 / max 31 ms, 0 unexpected disconnects, memory `UNMEASURED` |
+| Package + payload audit | **PROVEN for 2026-12-07 payload** | `ui-qt\build\verify\package-after-canvas.log`: 1443 files / 383.1 MB / 107 DLLs / 13 licences; `target\qt-package\verify\launch-summary.txt`: all 15 FFI DLLs staged, `alive after 6 s` |
+| KDDW QML from the staged folder | **OWED** | `launch-summary.txt` and `launch-stderr.log` use the `D:/build/kddw` compile-time fallback; clean-machine proof missing |
+| Installer compile | **STALE** | `target\qt-package\FerrousStudio-Qt-1.1.6-Setup.exe`, 2026-12-05, 121,391,790 bytes; older than the 2026-12-07 zip |
+| Clean install / uninstall / coexistence | **OWED** | installer has never been run (`docs/QT-INSTALLER.md`) |
+| Live RTMP ingest | **OWED** | `crates/ferrous-engine/examples/stream_probe.rs` is untracked; no `stream-proof.json` |
+| Hardware report | **STALE** | `%TEMP%\hardware-report-KELBOSGAMINGPC-20261203-234446.*` only |
+| GPU series: studio on/off, transition frames, projector open/paused/closed | **OWED** | verify covers open/close and Studio smoke only (`studio-mode-1440x725.png`) |
+| A11y automated | **PROVEN** | verify a11y block: 140 stops / 0 unnamed, 87 contrast pairs × 3 themes / 0 below 4.5; captures `a11y-text-125/150/200.png`, `343/346-*` |
+| NVDA, high contrast, 4K, mixed DPI | **OWED** | `docs/VALIDATION.md` §E |
+| Soundboard audible run | **OWED** | `docs/wip/ui-parity/SOUNDBOARD-PLAYBACK.md` §6 |
+
+Consequence for a cut: the only full-suite evidence is for the committed tree at `bf54d86`; the
+in-flight engine/preview/studio/Link batch has no `--verify`, budget, soak or package run against it.
+Commit and gate it, or park it, before quoting any of the rows above for a release. The checklist that
+turns these rows into an ordered run is `docs/RELEASE-CHECKLIST.md`.

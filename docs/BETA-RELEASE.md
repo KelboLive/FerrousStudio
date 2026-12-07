@@ -64,6 +64,16 @@ accessibility/DPI pass, and a package + soak.** The items below are post-beta ev
 | Real TDR / hardware matrix | forced-loss testing only; no real TDR on this machine yet | Hardware day |
 | Signed update check | Qt ships the **unsigned GitHub releases check** (`UpdateBridge`, About → Check for updates; `docs/wip/ui-parity/UPDATE-CHECK.md`); the signed-manifest path (`ferrous-update-ffi`) has no published manifest URL/key and is still not wired | GitHub check shipped; signed path not wired |
 
+**Scope status 2026-12-07.** The table above is the owner decision as recorded on 2026-12-04 and is
+not changed here. Three of its post-beta lanes have since been implemented and gated in the tree:
+Studio Mode (`docs/wip/ui-parity/STUDIO-MODE.md`), projector output (program and source windows,
+`docs/wip/ui-parity/PROJECTOR-OUTPUT.md`, `SOURCE-PROJECTOR.md`) and the transitions GPU mix
+(`docs/wip/ui-parity/TRANSITIONS-GPU.md`). Their lane gates landed with them; the live GPU-budget
+series and a real second-display projector run are still owed. `docs/BETA-NOTES.md` §7 describes them
+and the evidence still owed. The owner must reconcile the beta scope before a cut: either lift the
+post-beta decision for the lanes that ship (then re-verify the packaged build against §2 and §5.2), or
+keep them out of the build and out of the notes. The tree was not frozen when this note was written.
+
 **Rule for the owner:** if a bullet in §6 or the release note is not in the left table of §1.1,
 it is a bug in the note, not a feature.
 
