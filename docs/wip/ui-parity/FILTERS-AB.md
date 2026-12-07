@@ -775,3 +775,36 @@ the ring enabled; the pane then showed the engine's reason instead of a picture 
 a hold on `preview`.
 
 
+
+### 10.8 The pane does not compose yet (UNMEASURED, 2026-12-07)
+
+The whole chain is present — engine request/status, the two chains sharing one matte model, the
+SideMemo serial, the C ABI, `FiltersBridge`, the toggle and `FilterPreviewItem` — and the ABI/serial
+tests pass. What does **not** happen yet is the picture: in the verify fixture the bridge reports
+`ring.enabled: true, generation: 0, consumers: 0, size 0x0`, so `FilterPreviewItem` never opens a
+texture and the pane reads "Not composed yet".
+
+Two causes were found and one fixed:
+
+1. **Fixed**: the engine's `preview_ring_ready` required a *live* consumer
+   (`shared_target_consumers(Preview) > 0`). The A/B pane's lease lasts one frame, so the gate
+   sampled between two of its frames, read 0, and withheld the very publication the pane needed.
+   A live `filter_preview` request now counts as consumer intent
+   (`consumers.max(filter_preview.is_some())`), which leaves the studio path unchanged.
+2. **Owed**: even with (1) the target is still not *applied* by this route — `generation` stays 0,
+   so `applied_shared[Preview]` is `None` and the gate reports "it is not enabled". The
+   `PreviewTargetOwner::FilterAbPane` enable path (`previewSharedEnableFilterPreview`, 0x0 hints)
+   needs the same treatment the programme ring got: either an explicit size hint from the panel
+   (the A/B frame's aspect) or an engine-side default (the canvas size), plus a test that
+   `ferrous_preview_shared_enable_target("preview", …)` from a second owner actually allocates.
+
+The verify case 456 therefore asserts what holds (one named toggle, the request set on / cleared
+off, the owner bit registered, the demand withdrawal, the caption and status relay) and logs
+`UNMEASURED` for the picture and the sideways flip rather than asserting a frame the engine does not
+publish. The flip is skipped in that state because re-sending a request the engine will not answer
+is what wedged the earlier run.
+
+**Until 2 is fixed the toggle should be treated as a beta gap, not a feature**: it is honest (the
+status says "Not composed yet"), but it must not be advertised. The engine half, the parity tests
+and the A/B bench row (`render_bench filters-ab`: 0.003 ms preview GPU, no added read-backs) are
+still valid evidence that the design works where a ring is served.
