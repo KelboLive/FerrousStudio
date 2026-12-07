@@ -268,6 +268,12 @@ FerrousDialog {
                         id: checkRow
                         required property int index
                         required property var modelData
+                        // The crate's fix sentence, or empty. A row with no fix
+                        // (a healthy check, or a check that did not run) gets no
+                        // action: the mockup draws one only on warn/fail rows.
+                        readonly property string fixText: modelData.fix !== undefined
+                                                          && modelData.fix !== null
+                                                          ? "" + modelData.fix : ""
                         width: parent.width
                         height: 56
 
@@ -336,6 +342,22 @@ FerrousDialog {
                                 lineHeightMode: Text.FixedHeight
                                 elide: Text.ElideRight
                             }
+
+                            // The mockup's `.todo` line: "Do this · ...". The fix
+                            // sentence belongs here, not on the action button, so
+                            // the detail keeps its width and the action stays a
+                            // predictable "Open Settings".
+                            Text {
+                                width: parent.width
+                                visible: checkRow.fixText !== ""
+                                         && (checkRow.modelData.status === "warn"
+                                             || checkRow.modelData.status === "fail")
+                                text: checkRow.fixText
+                                color: Theme.faint
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.fontMicro
+                                elide: Text.ElideRight
+                            }
                         }
 
                         Row {
@@ -346,15 +368,11 @@ FerrousDialog {
                             spacing: Theme.space2
 
                             FerrousButton {
-                                text: checkRow.modelData.fix !== undefined
-                                      && checkRow.modelData.fix !== null
-                                      && checkRow.modelData.fix !== ""
-                                      ? checkRow.modelData.fix : qsTr("Open Settings")
+                                text: qsTr("Open Settings")
                                 compact: true
-                                visible: checkRow.modelData.status === "warn"
-                                         || checkRow.modelData.status === "fail"
-                                         || checkRow.modelData.id === "disk"
-                                         || checkRow.modelData.id === "ingest"
+                                visible: checkRow.fixText !== ""
+                                         && (checkRow.modelData.status === "warn"
+                                             || checkRow.modelData.status === "fail")
                                 enabled: preflightBridge.available
                                 onClicked: {
                                     if (!preflightBridge.applyFix(checkRow.index))

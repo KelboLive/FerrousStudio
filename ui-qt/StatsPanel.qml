@@ -551,8 +551,10 @@ Rectangle {
                                             color: Theme.faint
                                             font.family: Theme.monoFont
                                             font.pixelSize: Theme.fontMicro
+                                            // "/ frame" is ~36 px at 9 px mono; the
+                                            // 26 px column elided it to "/ fra".
                                             Layout.preferredWidth: rowCell.unit !== ""
-                                                                  ? 26 : 0
+                                                                  ? 40 : 0
                                         }
                                     }
 

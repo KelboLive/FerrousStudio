@@ -19,7 +19,7 @@ import com.kdab.dockwidgets 2.0
 TabBarBase {
     id: root
 
-    implicitHeight: Theme.controlMd
+    implicitHeight: Theme.scaled(26)
 
     function getTabAtIndex(index) {
         return tabs.itemAt(index)
@@ -39,19 +39,13 @@ TabBarBase {
         return root.currentTabIndex
     }
 
-    // The strip: panel colour, rule underneath.
+    // `.tabs{background:#0b0e18;border:1px solid var(--line);padding:3px}`.
     Rectangle {
         anchors.fill: parent
         z: -1
-        color: Theme.panelFill
-
-        Rectangle {
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.bottom: parent.bottom
-            height: Theme.dividerWidth
-            color: Theme.lineSoft
-        }
+        color: Theme.mockBox
+        border.width: Theme.borderWidth
+        border.color: Theme.border
     }
 
     Row {
@@ -60,6 +54,8 @@ TabBarBase {
         anchors.leftMargin: Theme.space2
         anchors.top: parent.top
         anchors.bottom: parent.bottom
+        anchors.topMargin: 3
+        anchors.bottomMargin: 3
         spacing: Theme.space1
 
         Repeater {
@@ -77,9 +73,11 @@ TabBarBase {
 
                 height: strip.height
                 width: Math.min(Theme.scaled(180), label.implicitWidth + Theme.space5 + Theme.space2)
-                radius: Theme.radiusSm
+                radius: Theme.radius6
                 color: current ? Theme.panel
                                : tabHover.hovered ? Theme.hover : "transparent"
+                border.width: current ? Theme.borderWidth : 0
+                border.color: Theme.border
 
                 Accessible.role: Accessible.PageTab
                 Accessible.name: tab.title
@@ -95,23 +93,11 @@ TabBarBase {
                     color: tab.current || tabHover.hovered ? Theme.text : Theme.muted
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.fontTable
-                    font.weight: tab.current ? Font.DemiBold : Font.Normal
+                    font.weight: Font.Normal
                     elide: Text.ElideRight
                     Accessible.ignored: true
                 }
 
-                // Current-tab marker: 2 px accent underline inside the tab.
-                Rectangle {
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    anchors.leftMargin: Theme.space2
-                    anchors.rightMargin: Theme.space2
-                    height: Theme.focusWidth
-                    radius: 1
-                    color: Theme.accent
-                    visible: tab.current
-                }
             }
         }
     }

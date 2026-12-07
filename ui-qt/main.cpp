@@ -514,6 +514,24 @@ int main(int argc, char *argv[])
     const int screenshotAfterIndex = arguments.indexOf(QStringLiteral("--screenshot-after"));
     if (screenshotAfterIndex >= 0 && screenshotAfterIndex + 1 < arguments.size())
         screenshotDelayMs = arguments.at(screenshotAfterIndex + 1).toInt();
+    // Parity evidence: start in one theme and/or at the mockup's client size. These only
+    // change this run; they never write the operator's appearance or layout.
+    //   --theme graphite|glass|broadcast
+    //   --window-size 1440x725          (client pixels, before the native frame)
+    QString startupTheme;
+    const int themeIndex = arguments.indexOf(QStringLiteral("--theme"));
+    if (themeIndex >= 0 && themeIndex + 1 < arguments.size())
+        startupTheme = arguments.at(themeIndex + 1).trimmed().toLower();
+    int startupWindowWidth = 0;
+    int startupWindowHeight = 0;
+    const int windowSizeIndex = arguments.indexOf(QStringLiteral("--window-size"));
+    if (windowSizeIndex >= 0 && windowSizeIndex + 1 < arguments.size()) {
+        const QStringList parts = arguments.at(windowSizeIndex + 1).split(QLatin1Char('x'));
+        if (parts.size() == 2) {
+            startupWindowWidth = parts.at(0).toInt();
+            startupWindowHeight = parts.at(1).toInt();
+        }
+    }
     // Evidence flag: float one panel at a known size, so a layout can be inspected at the width the
     // mockup uses instead of only in its 340 px dock. `--float-panel-size 640x800`.
     QString floatPanelName;
@@ -908,6 +926,9 @@ int main(int argc, char *argv[])
     qml.rootContext()->setContextProperty(QStringLiteral("filtersBridge"), &filters);
     qml.rootContext()->setContextProperty(QStringLiteral("multiviewBridge"), &multiview);
     qml.rootContext()->setContextProperty(QStringLiteral("verticalBridge"), &vertical);
+    qml.rootContext()->setContextProperty(QStringLiteral("startupTheme"), startupTheme);
+    qml.rootContext()->setContextProperty(QStringLiteral("startupWindowWidth"), startupWindowWidth);
+    qml.rootContext()->setContextProperty(QStringLiteral("startupWindowHeight"), startupWindowHeight);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyMode"), verifyMode);
     qml.rootContext()->setContextProperty(QStringLiteral("verifyRestoreMode"),
                                           verifyRestoreMode);
@@ -953,7 +974,11 @@ int main(int argc, char *argv[])
         // 1366x768 panel at 125 % is 1092x614 logical px; the old fixed
         // 1440x860 window put the status bar and the bottom splitter off-screen.
         QSize startupSize(1440, 860);
-        if (const QScreen *screen = window->screen()) {
+        // --window-size is the parity/evidence override; otherwise fit the default
+        // to the screen's available logical area (1366x768 at 125 % is 1092x614).
+        if (startupWindowWidth > 0 && startupWindowHeight > 0) {
+            startupSize = QSize(startupWindowWidth, startupWindowHeight);
+        } else if (const QScreen *screen = window->screen()) {
             const QRect available = screen->availableGeometry();
             startupSize.setWidth(qMin(startupSize.width(), qMax(720, available.width() - 80)));
             startupSize.setHeight(qMin(startupSize.height(), qMax(480, available.height() - 80)));

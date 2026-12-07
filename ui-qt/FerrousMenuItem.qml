@@ -50,14 +50,15 @@ MenuItem {
         Text {
             id: labelText
             anchors.left: parent.left
-            anchors.leftMargin: item.checkable ? Theme.space5 + Theme.space2 : 0
+            anchors.leftMargin: item.checkable
+                                 ? Theme.space3 + Math.max(Theme.space5, Theme.iconSm) + Theme.space3
+                                 : 0
             anchors.right: hintText.visible ? hintText.left
                         : (chevron.visible ? chevron.left : parent.right)
             anchors.rightMargin: Theme.space3
             anchors.verticalCenter: parent.verticalCenter
             text: item.text
-            color: item.section ? Theme.faint
-                                : (item.highlighted ? Theme.text : Theme.muted)
+            color: item.section ? Theme.faint : Theme.text
             font.family: item.section ? Theme.monoFont : Theme.uiFont
             font.pixelSize: item.section ? Theme.fontMicro : Theme.fontBody
             font.weight: item.section ? Font.DemiBold : Font.Normal
@@ -91,9 +92,8 @@ MenuItem {
     }
 
     background: Rectangle {
-        radius: Theme.radiusSm
-        color: item.highlighted ? Theme.accentSoft
-                                : item.hovered ? Theme.hover : "transparent"
+        radius: Theme.radius6
+        color: (item.highlighted || item.hovered) ? Theme.accentSoft : "transparent"
 
         Rectangle {
             visible: item.highlighted

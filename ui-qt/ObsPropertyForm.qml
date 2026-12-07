@@ -460,7 +460,7 @@ ColumnLayout {
                         Layout.fillWidth: true
                         font.family: Theme.monoFont
                         font.pixelSize: Theme.fontMono
-                        fill: Theme.panelFill
+                        fill: Theme.mockWell
                         visible: !row.group && (row.kind === "int" || row.kind === "float")
                                  && !root.hasRange(row.node)
                         text: row.fieldValue === undefined || row.fieldValue === null
@@ -484,7 +484,7 @@ ColumnLayout {
                     // -- text (single line, multiline, password, info) ------------------------
                     FerrousField {
                         Layout.fillWidth: true
-                        fill: Theme.panelFill
+                        fill: Theme.mockWell
                         visible: !row.group && row.kind === "text" && row.node.multiline !== true
                                  && row.node.info !== true
                         text: row.fieldValue === undefined || row.fieldValue === null
@@ -502,7 +502,7 @@ ColumnLayout {
 
                     FerrousArea {
                         Layout.fillWidth: true
-                        fill: Theme.panelFill
+                        fill: Theme.mockWell
                         visible: !row.group && row.kind === "text" && row.node.multiline === true
                                  && row.node.info !== true
                         text: row.fieldValue === undefined || row.fieldValue === null
@@ -542,7 +542,7 @@ ColumnLayout {
                             Layout.fillWidth: true
                             font.family: Theme.monoFont
                             font.pixelSize: Theme.fontMono
-                            fill: Theme.panelFill
+                            fill: Theme.mockWell
                             text: row.fieldValue === undefined || row.fieldValue === null
                                   ? "" : String(row.fieldValue)
                             readOnly: row.readOnly
@@ -574,7 +574,7 @@ ColumnLayout {
                     FerrousCombo {
                         id: listBox
                         Layout.fillWidth: true
-                        fill: Theme.panelFill
+                        fill: Theme.mockWell
                         displayText: listBox.currentIndex >= 0
                                      && listBox.currentIndex < listBox.model.length
                                      ? String(listBox.model[listBox.currentIndex].name) : "—"

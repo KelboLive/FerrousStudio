@@ -202,7 +202,7 @@ Rectangle {
 
     component Field: FerrousField {
         Layout.fillWidth: true
-        fill: Theme.panel
+        fill: Theme.mockWell
     }
 
     // One number of an on-air room: 9 px tracked label under a mono value.

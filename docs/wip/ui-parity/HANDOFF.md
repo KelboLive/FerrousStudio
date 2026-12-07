@@ -329,6 +329,41 @@ shadows in the mockup are solid colours (no blur passes).
   NVENC submission on the output thread into the stats document (not a UI field), and the preview
   Snapshot/live PVW need a readback path (GPU budget).
 
+### 2026-12-07 — 1:1 pixel audit, Step 1 (measured geometry, kit and chrome)
+
+Four parallel read-only audits compared every mockup group against the build captures at 1:1,
+plus a measurement script for colours and boundaries. The full record (fixed table, open items,
+inherent differences, Step 2 queue) is `docs/wip/ui-parity/PIXEL-AUDIT.md`. The corrections in this
+batch:
+
+* **Dock cell.** `FerrousGroup.contentsMargin`/`titleBarContentsMargin` 1 -> 0: the header is now
+  30 px plus its rule, the guest fills the 176/226/849/186 columns, and the rule is full width.
+* **Scenes.** 7 px gutter (mockup `.tiles gap`), 73-76 px tiles in two columns, the add tile is the
+  last grid entry (a GridView footer always started a new row), the grid is content-height so the
+  TRANSITION card follows it, and the reorder grip is hover-only. One 3.5 px tile residual remains:
+  a GridView cannot express two 76.5 px tiles plus a 7 px gap in a 160 px viewport without dropping
+  to one column; a Grid/Flow layout is the only exact answer.
+* **Sources.** 12 px lead inset (was 27): depth-0 rows no longer sit at the mockup's depth-1 indent.
+* **Preview.** The Studio/Program/Vertical switch is in the trailing action group before the 1080p
+  chip with intrinsic segment widths; the PVW wedge mirrors the 16:9 screen's centring slack.
+* **Stats.** Performance is a closed tab by default, so the KDDW 28 px tab strip no longer pushes
+  the body down. Wide `/ frame` unit no longer elides.
+* **Mixer.** INT/TP/LRA returns at the default 182 px band (`shortPanel` measured the guest height,
+  not the dock); the studio band's 56 px rail is correct for `ui-studio-v4` (the 120 px rail in the
+  audit was the standalone `ui-mixer-obs` variant, not the approved band).
+* **Kit/chrome.** 6 px control radius, full-text button/menu ink, `#05070d` input wells,
+  `#141926` line-soft, `#0c0f18` menu plate + accent-soft hover, 32 px menu check column, status
+  bar shell/cyan fps/green dot, 26 px tab strip with a panel-fill ring instead of the accent
+  underline.
+* **Other measured fixes.** Performance no longer overflows its 186 px column; Link gains the
+  WINDOW column and aligned SAMPLES/Reset; Soundboard pads are square; the pre-flight five-row
+  merge stays; dialog scrims paint; the View menu has Up/Down/Home/End + Enter + disclosure keys.
+* **Harness.** `--theme graphite|glass|broadcast` and `--window-size WxH` start a run in a named
+  palette and at the mockup's 1440x725 client size without reading/writing the saved appearance.
+
+Gate: **656 ticks / 0 failures / 817.2 s**, composition 176/226/186/182
+(`ui-qt/build/verify/verify-parity2.err.log`); the pre-cell-width run was 657 / 0 / 816.0 s.
+
 ### 2026-12-06 — final gate: icon sheet live on the whole tree
 
 The polish batch above is gated as one change. `cargo build --release -p ferrous-ffi` (40.5 s) and

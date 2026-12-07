@@ -58,8 +58,12 @@ ApplicationWindow {
     }
     readonly property var windowBox: windowGeometry(Screen.desktopAvailableWidth,
                                                     Screen.desktopAvailableHeight, Theme.textScale)
-    width: windowBox.width
-    height: windowBox.height
+    // --window-size reads the context property directly: this binding is created
+    // before the root's own startupWidth/Height properties below.
+    width: typeof startupWindowWidth === "number" && startupWindowWidth > 0
+           ? startupWindowWidth : windowBox.width
+    height: typeof startupWindowHeight === "number" && startupWindowHeight > 0
+            ? startupWindowHeight : windowBox.height
     minimumWidth: windowBox.minWidth
     minimumHeight: windowBox.minHeight
     visible: true
@@ -71,6 +75,11 @@ ApplicationWindow {
     // screenshots, so they must not write the operator's preference (and do not read it either,
     // which keeps those runs deterministic).
     readonly property bool persistAppearance: !verifyMode && !benchMode
+    // Evidence overrides (--theme / --window-size). They apply to this run only: the
+    // appearance store is neither read (when a theme is given) nor written back.
+    readonly property string themeOverride: typeof startupTheme === "string" ? startupTheme : ""
+    readonly property int startupWidth: typeof startupWindowWidth === "number" ? startupWindowWidth : 0
+    readonly property int startupHeight: typeof startupWindowHeight === "number" ? startupWindowHeight : 0
     Settings {
         id: appearance
         category: "appearance"
@@ -79,7 +88,9 @@ ApplicationWindow {
     }
     QtObject {
         Component.onCompleted: {
-            if (root.persistAppearance) {
+            if (root.themeOverride !== "") {
+                Theme.setStyleByName(root.themeOverride)
+            } else if (root.persistAppearance) {
                 Theme.style = appearance.themeStyle
                 Theme.glassLevel = appearance.glassLevel
             }
@@ -87,7 +98,7 @@ ApplicationWindow {
     }
     Connections {
         target: Theme
-        enabled: root.persistAppearance
+        enabled: root.persistAppearance && root.themeOverride === ""
         function onStyleChanged() { appearance.themeStyle = Theme.style }
         function onGlassLevelChanged() { appearance.glassLevel = Theme.glassLevel }
     }
@@ -677,6 +688,10 @@ ApplicationWindow {
         controlsDw.close();
 
         statsDw.addDockWidgetAsTab(performanceDw);
+        // The mockup's Stats column is one surface; a visible Performance tab
+        // added KDDW's 28 px tab strip and pushed the body down. Keep
+        // Performance as a closed tab (View -> Performance reopens it).
+        performanceDw.close();
         // Ferrous Link (senders + receiver quality) is the third tab in the
         // Stats group and closed by default; View → Ferrous Link reopens it.
         statsDw.addDockWidgetAsTab(linkDw);

@@ -45,9 +45,19 @@ Rectangle {
     // width can never overflow. The cell height is the tile (40 thumb + 1 rule +
     // 22 name) plus that gutter; SceneRow is handed the same two numbers.
     readonly property int gridColumns: 2
-    readonly property int tileGutter: Theme.space3
+    // The mockup's "+" is the next cell in the same grid, not a new row. A
+    // GridView footer always starts a new row, so the add tile is the last
+    // model entry instead; SceneRow and the add Rectangle share each cell.
+    readonly property var gridModel: {
+        const items = engineBridge.scenes.slice(0)
+        items.push({ "add": true })
+        return items
+    }
+    // `.tiles{gap:7px}`: the gutter lives inside the cell, so the last tile
+    // reaches the panel edge. 7 is the mockup's literal, not a spacing rung.
+    readonly property int tileGutter: 7
     readonly property int tileThumbHeight: 40
-    readonly property int tileNameHeight: 22
+    readonly property int tileNameHeight: 25
     readonly property int tileCellHeight: root.tileThumbHeight + Theme.dividerWidth
                                         + root.tileNameHeight + root.tileGutter
 
@@ -67,9 +77,12 @@ Rectangle {
     // onCurrentIndexChanged would then re-select row 0 (a feedback loop).
     // keyNavigationEnabled stays on for any key this handler does not consume.
     function moveSelection(delta) {
-        if (scenes.count === 0)
+        // The grid model includes the trailing add tile; selection stays on
+        // real scenes (Enter/Delete must never target the +).
+        const count = engineBridge.scenes.length
+        if (count === 0)
             return
-        scenes.currentIndex = Math.max(0, Math.min(scenes.count - 1,
+        scenes.currentIndex = Math.max(0, Math.min(count - 1,
                                                   scenes.currentIndex + delta))
         root.selectScene(scenes.currentIndex)
     }
@@ -118,7 +131,7 @@ Rectangle {
             root.selectScene(0)
             event.accepted = true
         } else if (event.key === Qt.Key_End) {
-            scenes.currentIndex = scenes.count - 1
+            scenes.currentIndex = Math.max(0, engineBridge.scenes.length - 1)
             root.selectScene(scenes.currentIndex)
             event.accepted = true
         } else if (event.key === Qt.Key_F2 || event.key === Qt.Key_Return
@@ -383,26 +396,34 @@ Rectangle {
 
         ColumnLayout {
             Layout.fillWidth: true
-            Layout.fillHeight: true
+            // The grid sizes to its rows; the card below follows it. Slack in a
+            // tall dock stays under the card, as in the mockup.
+            Layout.fillHeight: false
             // The mockup's 8 px grid padding (`.tiles{padding:8px}`): the tiles'
             // gutters live inside their cells, so this margin is the only inset.
             Layout.leftMargin: Theme.space3
             Layout.rightMargin: Theme.space3
-            Layout.topMargin: Theme.space2
+            Layout.topMargin: Theme.space3
             Layout.bottomMargin: Theme.space3
             spacing: Theme.space3
 
             GridView {
                 id: scenes
                 Layout.fillWidth: true
-                Layout.fillHeight: true
+                // Content height, not fill: the TRANSITION card follows the
+                // tiles instead of being pinned to the dock bottom.
+                Layout.fillHeight: false
+                Layout.preferredHeight: Math.max(cellHeight, contentHeight)
                 visible: engineBridge.scenes.length > 0
                 clip: true
                 // GridView has no `spacing`: the gutter lives inside each cell,
                 // so the grid can never be one gutter wider than its viewport.
+                // GridView derives its column count from this. cellWidth must
+                // stay width/columns (2 columns); a wider cell collapses the
+                // grid to one column. The 7 px gutter lives in the tile inset.
                 cellWidth: Math.floor(width / root.gridColumns)
                 cellHeight: root.tileCellHeight
-                model: engineBridge.scenes
+                model: root.gridModel
                 boundsBehavior: Flickable.StopAtBounds
 
                 // Keyboard: the grid is the Tab stop and the selection surface.
@@ -416,68 +437,77 @@ Rectangle {
                 Accessible.role: Accessible.List
                 Accessible.name: qsTr("Scenes, %1 items").arg(engineBridge.scenes.length)
 
-                delegate: SceneRow {
-                    tile: true
-                    // The view sizes delegates to the cell; binding it as well
-                    // keeps the tile correct if a future view only honours
-                    // implicit sizes.
-                    width: scenes.cellWidth
-                    height: scenes.cellHeight
-                    label: modelData.name !== undefined ? modelData.name : ""
-                    meta: modelData.active ? "LIVE"
-                                          : ((modelData.sourceCount || 0) + " src")
-                    sourceCount: modelData.sourceCount || 0
-                    canvasTag: root.canvasTagFor(index)
-                    variant: index % 3
-                    live: modelData.active === true
-                    selected: index === root.selectedIndex
-                    // 2 px ring only for keyboard focus: a mouse selection keeps
-                    // the accent border and the wash.
-                    keyboardCurrent: scenes.currentIndex === index
-                                     && scenes.activeFocus
-                    rowIndex: index
-                    rowCount: engineBridge.scenes.length
-                    columnCount: root.gridColumns
-                    cellWidth: scenes.cellWidth
-                    cellHeight: scenes.cellHeight
-                    gutter: root.tileGutter
-                    thumbHeight: root.tileThumbHeight
-                    nameHeight: root.tileNameHeight
-                    dropEdge: root.dropEdgeFor(index)
-                    onClicked: {
-                        scenes.forceActiveFocus()
-                        root.selectScene(index)
-                    }
-                    onDoubleClicked: root.beginRenameAt(index)
-                    onContextRequested: function (x, y) {
-                        root.contextIndex = index
-                        const p = mapToItem(root, x, y)
-                        sceneMenu.x = Math.max(0, Math.min(p.x, root.width - sceneMenu.width))
-                        sceneMenu.y = Math.max(0, Math.min(p.y, root.height - sceneMenu.height))
-                        sceneMenu.open()
-                    }
-                    onDragMoved: function (from, to) {
-                        root.dragFrom = from
-                        root.dropIndex = to
-                    }
-                    onDragCommitted: function (from, to) {
-                        root.dragFrom = -1
-                        root.dropIndex = -1
-                        engineBridge.moveScene(from, to)
-                        root.selectedIndex = engineBridge.activeScene
-                        root.selectedScene = engineBridge.activeSceneName
-                    }
-                }
+                delegate: Item {
+                    id: gridCell
+                    required property int index
+                    required property var modelData
 
-                // The mockup's "+" tile: one more cell after the last scene.
-                // Sized from the cell, not from the footer's width, because a
-                // vertical view may stretch its footer to the view width.
-                footer: Item {
+                    readonly property bool isAdd: modelData !== undefined
+                                                  && modelData !== null
+                                                  && modelData.add === true
                     width: scenes.cellWidth
                     height: scenes.cellHeight
 
+                    SceneRow {
+                        anchors.fill: parent
+                        visible: !gridCell.isAdd
+                        tile: true
+                        label: gridCell.isAdd ? ""
+                                              : (modelData.name !== undefined ? modelData.name : "")
+                        meta: gridCell.isAdd ? ""
+                                             : (modelData.active ? "LIVE"
+                                                                 : ((modelData.sourceCount || 0) + " src"))
+                        sourceCount: gridCell.isAdd ? 0 : (modelData.sourceCount || 0)
+                        canvasTag: gridCell.isAdd ? "" : root.canvasTagFor(index)
+                        variant: index % 3
+                        live: !gridCell.isAdd && modelData.active === true
+                        selected: !gridCell.isAdd && index === root.selectedIndex
+                        // 2 px ring only for keyboard focus: a mouse selection keeps
+                        // the accent border and the wash.
+                        keyboardCurrent: scenes.currentIndex === index
+                                         && scenes.activeFocus
+                        rowIndex: index
+                        rowCount: engineBridge.scenes.length
+                        columnCount: root.gridColumns
+                        cellWidth: scenes.cellWidth
+                        cellHeight: scenes.cellHeight
+                        gutter: root.tileGutter
+                        thumbHeight: root.tileThumbHeight
+                        nameHeight: root.tileNameHeight
+                        dropEdge: gridCell.isAdd ? 0 : root.dropEdgeFor(index)
+                        onClicked: {
+                            if (gridCell.isAdd)
+                                return
+                            scenes.forceActiveFocus()
+                            root.selectScene(index)
+                        }
+                        onDoubleClicked: if (!gridCell.isAdd) root.beginRenameAt(index)
+                        onContextRequested: function (x, y) {
+                            if (gridCell.isAdd)
+                                return
+                            root.contextIndex = index
+                            const p = mapToItem(root, x, y)
+                            sceneMenu.x = Math.max(0, Math.min(p.x, root.width - sceneMenu.width))
+                            sceneMenu.y = Math.max(0, Math.min(p.y, root.height - sceneMenu.height))
+                            sceneMenu.open()
+                        }
+                        onDragMoved: function (from, to) {
+                            root.dragFrom = from
+                            root.dropIndex = to
+                        }
+                        onDragCommitted: function (from, to) {
+                            root.dragFrom = -1
+                            root.dropIndex = -1
+                            engineBridge.moveScene(from, to)
+                            root.selectedIndex = engineBridge.activeScene
+                            root.selectedScene = engineBridge.activeSceneName
+                        }
+                    }
+
+                    // The mockup's "+" tile: the next cell in the same grid.
                     Rectangle {
                         id: addTile
+                        visible: gridCell.isAdd
                         x: 0
                         y: 0
                         width: Math.max(0, scenes.cellWidth - root.tileGutter)
@@ -489,8 +519,8 @@ Rectangle {
 
                         HoverHandler { id: addHover }
 
-                        // The "+" is a sheet icon now; the tile's MouseArea below
-                        // carries the name, so the glyph stays decorative.
+                        // The "+" is a sheet icon; the tile's MouseArea carries
+                        // the name, so the glyph stays decorative.
                         Icon {
                             anchors.centerIn: parent
                             name: "plus"

@@ -27,6 +27,47 @@ Popup {
     property bool layoutOpen: false
     property bool sessionOpen: false
 
+    // Keyboard cursor over the visible rows (Up/Down/Home/End; Enter activates,
+    // Right/Left expand/collapse a disclosure). Kept as the row object so the
+    // inline disclosures can add/remove rows without renumbering anything.
+    property var activeRow: null
+
+    function navRows() {
+        const rows = []
+        for (let i = 0; i < keyColumn.children.length; ++i) {
+            const child = keyColumn.children[i]
+            if (child && child.navRow === true && child.visible)
+                rows.push(child)
+        }
+        return rows
+    }
+
+    function navStep(delta) {
+        const rows = navRows()
+        if (rows.length === 0) {
+            activeRow = null
+            return
+        }
+        let at = rows.indexOf(activeRow)
+        if (at < 0) {
+            activeRow = delta > 0 ? rows[0] : rows[rows.length - 1]
+            return
+        }
+        at = Math.max(0, Math.min(rows.length - 1, at + delta))
+        activeRow = rows[at]
+    }
+
+    function navActivate() {
+        if (activeRow && activeRow.enabledRow && !activeRow.section)
+            activeRow.activated()
+    }
+
+    function navExpand(open) {
+        if (!activeRow || !activeRow.disclosure || activeRow.expanded === open)
+            return
+        activeRow.activated()
+    }
+
     // The appearance popover opens from a zero-delay timer in the Toolbar (a
     // popup opened inside the closing popup's own tick can be dismissed by it).
     signal appearanceRequested()
@@ -37,6 +78,12 @@ Popup {
     // anywhere else closes.
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
 
+    onOpened: {
+        activeRow = navRows().length > 0 ? navRows()[0] : null
+        keyColumn.forceActiveFocus()
+    }
+    onClosed: activeRow = null
+
     background: Rectangle {
         color: Theme.popupFill
         radius: Theme.radiusControl
@@ -45,12 +92,45 @@ Popup {
     }
 
     contentItem: Column {
+        id: keyColumn
         spacing: 0
+        focus: true
+
+        Keys.onPressed: function (event) {
+            if (event.key === Qt.Key_Down) {
+                menu.navStep(1)
+                event.accepted = true
+            } else if (event.key === Qt.Key_Up) {
+                menu.navStep(-1)
+                event.accepted = true
+            } else if (event.key === Qt.Key_Home) {
+                const rows = menu.navRows()
+                if (rows.length > 0)
+                    menu.activeRow = rows[0]
+                event.accepted = true
+            } else if (event.key === Qt.Key_End) {
+                const rows = menu.navRows()
+                if (rows.length > 0)
+                    menu.activeRow = rows[rows.length - 1]
+                event.accepted = true
+            } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                menu.navActivate()
+                event.accepted = true
+            } else if (event.key === Qt.Key_Right) {
+                menu.navExpand(true)
+                event.accepted = true
+            } else if (event.key === Qt.Key_Left) {
+                menu.navExpand(false)
+                event.accepted = true
+            }
+        }
 
         // ---- a menu row ----------------------------------------------------
         component MenuRow: Item {
             id: row
 
+            property bool navRow: true
+            property bool active: menu.activeRow === row
             property string text: ""
             property string hint: ""
             property bool nested: false
@@ -70,8 +150,8 @@ Popup {
             Rectangle {
                 anchors.fill: parent
                 radius: Theme.radius6
-                color: (rowHover.hovered && !row.section && row.enabledRow)
-                       ? Theme.hover : "transparent"
+                color: ((rowHover.hovered || row.active) && !row.section && row.enabledRow)
+                       ? Theme.accentSoft : "transparent"
             }
 
             Icon {
@@ -88,15 +168,15 @@ Popup {
             Text {
                 id: label
                 anchors.left: parent.left
-                anchors.leftMargin: row.checkable ? Theme.space5 + Theme.space2
-                                                  : (row.nested ? Theme.space6 : Theme.space3)
+                anchors.leftMargin: row.checkable
+                                    ? Theme.space3 + Math.max(Theme.space5, Theme.iconSm) + Theme.space3
+                                    : (row.nested ? Theme.space6 : Theme.space3)
                 anchors.right: trailing.left
                 anchors.rightMargin: Theme.space2
                 anchors.verticalCenter: parent.verticalCenter
                 text: row.text
                 color: row.section ? Theme.faint
-                                   : !row.enabledRow ? Theme.faint
-                                   : (rowHover.hovered ? Theme.text : Theme.muted)
+                                   : !row.enabledRow ? Theme.faint : Theme.text
                 font.family: row.section ? Theme.monoFont : Theme.uiFont
                 font.pixelSize: row.section ? Theme.fontMicro : Theme.fontBody
                 font.weight: row.section ? Font.DemiBold : Font.Normal
@@ -136,7 +216,13 @@ Popup {
                 }
             }
 
-            HoverHandler { id: rowHover }
+            HoverHandler {
+                id: rowHover
+                onHoveredChanged: {
+                    if (hovered)
+                        menu.activeRow = row
+                }
+            }
 
             MouseArea {
                 anchors.fill: parent

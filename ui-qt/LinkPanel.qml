@@ -448,6 +448,10 @@ Rectangle {
                             Layout.preferredWidth: 52
                             text: qsTr("REORDER")
                         }
+                        HeadCell {
+                            Layout.preferredWidth: 56
+                            text: qsTr("WINDOW")
+                        }
                         Item { Layout.fillWidth: true }
                         HeadCell {
                             Layout.preferredWidth: 56
@@ -624,6 +628,16 @@ Rectangle {
                                 Text {
                                     Layout.preferredWidth: 56
                                     horizontalAlignment: Text.AlignRight
+                                    visible: root.wide && receiverRow.hasData
+                                    text: (receiverRow.windowMs / 1000).toFixed(2) + " s"
+                                    color: Theme.muted
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: Theme.fontTable
+                                }
+
+                                Text {
+                                    Layout.preferredWidth: 56
+                                    horizontalAlignment: Text.AlignRight
                                     visible: root.wide
                                     text: "" + receiverRow.samples
                                     color: receiverRow.hasData ? Theme.muted : Theme.faint
@@ -634,6 +648,9 @@ Rectangle {
                                 FerrousButton {
                                     text: qsTr("Reset")
                                     compact: true
+                                    // Same width as the header's trailing spacer,
+                                    // so SAMPLES header and value share an edge.
+                                    Layout.preferredWidth: 56
                                     implicitHeight: Theme.controlSm
                                     Accessible.name: qsTr("Reset the quality window for %1")
                                                     .arg(receiverRow.receiverName)

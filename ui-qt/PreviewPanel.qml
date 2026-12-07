@@ -148,15 +148,15 @@ Rectangle {
             currentIndex: view.mode
             model: [
                 {
-                    label: qsTr("Studio"), width: Theme.scaled(60),
+                    label: qsTr("Studio"),
                     accessibleName: qsTr("Studio frame: program and the vertical target")
                 },
                 {
-                    label: qsTr("Program"), width: Theme.scaled(66),
+                    label: qsTr("Program"),
                     accessibleName: qsTr("Program frame only")
                 },
                 {
-                    label: qsTr("Vertical"), width: Theme.scaled(64),
+                    label: qsTr("Vertical"),
                     accessibleName: qsTr("Vertical guide over the program")
                 }
             ]
@@ -173,6 +173,13 @@ Rectangle {
 
         Row {
             spacing: Theme.space1
+
+            // The mockup puts the frame switch in the trailing action group
+            // before the 1080p chip, not hugging the kicker.
+            Loader {
+                anchors.verticalCenter: parent.verticalCenter
+                sourceComponent: frameActions
+            }
 
             FerrousSegmented {
                 id: canvasSwitch
@@ -205,11 +212,9 @@ Rectangle {
     }
 
     Component.onCompleted: {
-        DockActions.registerLead("Preview", frameActions)
         DockActions.register("Preview", previewActions)
     }
     Component.onDestruction: {
-        DockActions.unregisterLead("Preview")
         DockActions.unregister("Preview")
     }
 
@@ -750,6 +755,11 @@ Rectangle {
                         Layout.preferredWidth: Theme.scaled(72)
                         Layout.maximumWidth: Theme.scaled(72)
                         Layout.alignment: Qt.AlignBottom
+                        // `.duo{align-items:end}` aligns the wedge with the program
+                        // screen, not the stage: the 16:9 screen is centred in its
+                        // slot, so mirror that slack at the bottom.
+                        Layout.bottomMargin: Math.max(0, Math.round(
+                                                         (screenSlot.height - previewArea.height) / 2))
                         // `.wedge{display:grid;gap:6px}` (ui-studio-v4.html:92).
                         spacing: 6
 

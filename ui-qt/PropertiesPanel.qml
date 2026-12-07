@@ -258,8 +258,8 @@ Rectangle {
             id: sourceEditor
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: Theme.space4
-            Layout.rightMargin: Theme.space3
+            // SourceEditor owns the mockup's 12/8 body inset; adding it here
+            // doubled the left gap and pushed the content 12 px off the tabs.
             visible: root.tab === 0 && (root.sourceData.valid || root.createKind !== "")
             sourceId: root.selectedSourceId
             onCreated: {

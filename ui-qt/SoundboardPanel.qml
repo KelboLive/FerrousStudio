@@ -28,12 +28,12 @@ Rectangle {
     // 0 columns = fit as many pads as `padMinWidth` allows. The default 4 is
     // reduced automatically in a narrow dock so a 340 px float still works.
     property int columns: 4
-    // 0 rows = pad height from width only. Otherwise the cell height is sized
-    // so this many rows fit the viewport, clamped to the egui 44-64 px range.
-    property int rows: 4
+    // 0 rows = pads size from width only (the mockup's square pads). A positive
+    // value caps the grid to that many rows in the viewport.
+    property int rows: 0
     property real padMinWidth: 96
     property real padMinHeight: 44
-    property real padMaxHeight: 64
+    property real padMaxHeight: 1000
     property real padGap: 6
     property string defaultHoldMode: "latch"
 
@@ -101,7 +101,9 @@ Rectangle {
     readonly property int effectiveColumns: Math.max(1, Math.min(requestedColumns, fitColumns))
     readonly property real cellWidth: Math.max(padMinWidth, (gridWidth - padGap * (effectiveColumns - 1)) / effectiveColumns)
     readonly property real rowFitHeight: rows > 0 ? (scroll.height - padGap * (rows - 1)) / rows : 9999
-    readonly property real cellHeight: Math.max(padMinHeight, Math.min(padMaxHeight, Math.min(cellWidth * 0.62, rowFitHeight)))
+    // `.pad{aspect-ratio:1}`: square, capped by the viewport only when a fixed
+    // row count is requested.
+    readonly property real cellHeight: Math.max(padMinHeight, Math.min(padMaxHeight, Math.min(cellWidth, rowFitHeight)))
 
     property string keyHeldPadId: ""
     property string previewPadId: ""

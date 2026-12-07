@@ -91,14 +91,16 @@ Rectangle {
     }
 
     implicitHeight: Theme.scaled(26)
-    color: Theme.chrome
+    // `.sbar{background:var(--shell)}`: the status bar shares the app bar's
+    // shell on the flat themes (Glass keeps its chrome film).
+    color: Theme.glassy ? Theme.chrome : Theme.mockShell
 
     Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
         height: 1
-        color: Theme.lineSoft
+        color: Theme.border
     }
 
     RowLayout {
@@ -111,8 +113,8 @@ Rectangle {
             width: 6
             height: 6
             radius: 3
-            color: engineBridge.ready ? Theme.ok
-                   : engineBridge.loaded ? Theme.warn
+            color: engineBridge.ready ? Theme.mockGood
+                   : engineBridge.loaded ? Theme.mockWarn
                                          : Theme.faint
 
             HoverHandler { id: engineHover }
@@ -247,8 +249,9 @@ Rectangle {
                              ? qsTr("Preview %1 frames per second")
                                .arg(sharedPreview.fps.toFixed(0))
                              : text
+            // `.fps{color:var(--accent2)}`
             color: (root.nativeFallback ? previewBridge.active : sharedPreview.active)
-                   ? Theme.muted : Theme.faint
+                   ? Theme.accent2 : Theme.faint
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMeta
         }
@@ -264,8 +267,9 @@ Rectangle {
         FerrousButton {
             iconOnly: true
             iconName: "info"
-            implicitHeight: Theme.controlSm
-            implicitWidth: Theme.scaled(24)
+            implicitHeight: Theme.scaled(20)
+            implicitWidth: Theme.scaled(20)
+            radius: Theme.radius3
             Accessible.name: qsTr("Diagnostics")
             ToolTip.visible: diagnosticsHover.hovered
             ToolTip.text: root.diagnostics ? qsTr("Hide diagnostics")

@@ -336,7 +336,7 @@ Popup {
                     Rectangle {
                         visible: !row.isHeader
                         anchors.fill: parent
-                        radius: Theme.radiusSm
+                        radius: Theme.radius6
                         color: row.current ? Theme.accentSoft
                                            : rowHover.hovered && row.usable ? Theme.hover
                                                                             : "transparent"

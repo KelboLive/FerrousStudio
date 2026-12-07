@@ -144,7 +144,7 @@ Rectangle {
         Row {
             id: ctxRow
             anchors.centerIn: parent
-            spacing: Theme.space2
+            spacing: Theme.space3
 
             Text {
                 text: ctx.kind
@@ -282,7 +282,7 @@ Rectangle {
                 id: kbdText
                 anchors.centerIn: parent
                 text: "Ctrl+K"
-                color: Theme.faint
+                color: Theme.muted
                 font.family: Theme.monoFont
                 font.pixelSize: Theme.fontMeta
             }

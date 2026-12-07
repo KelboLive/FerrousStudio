@@ -291,7 +291,7 @@ Popup {
             Layout.leftMargin: Theme.pad
             Layout.rightMargin: Theme.pad
             Layout.bottomMargin: 6
-            fill: Theme.panelFill
+            fill: Theme.mockWell
             visible: root.searchable
             placeholderText: "Search…"
             onTextEdited: {

@@ -42,6 +42,17 @@ Item {
 
     implicitWidth: 280
 
+    // The mockup's `.empty` block is a framed cell; only draw the frame when
+    // the state owns enough space to be a block (not a small inline slot).
+    Rectangle {
+        anchors.fill: parent
+        visible: root.width >= 220 && root.height >= 120
+        radius: Theme.radiusSm
+        color: "transparent"
+        border.width: Theme.borderWidth
+        border.color: Theme.line
+    }
+
     Column {
         anchors.horizontalCenter: parent.horizontalCenter
         width: Math.min(280, Math.max(160, root.width - Theme.space6))

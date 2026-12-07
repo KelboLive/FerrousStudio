@@ -67,12 +67,14 @@ Item {
     readonly property real indent: row.depth * 15
     // Width of everything left of the name: the row's 6 px inset, the indent,
     // the 15 px icon column and the 6 px gap.
-    readonly property real leadWidth: 6 + row.indent + 15 + 6
+    // `.rows{padding:4}` + `.row{padding:0 6px;border-left:2px}` -> the kind
+    // mark starts 12 px into the dock, before the 15 px icon column and its gap.
+    readonly property real leadWidth: 12 + row.indent + 15 + 6
     // Width of the lock slot and the eye, with their 6 px gaps; the click target stops before the lock.
     readonly property real tailWidth: Theme.iconDense + 6 + Theme.iconDense + 6
     // Where the row body (name + meta) starts. A group's leading slot is the chevron and is its
     // own target; a member's is a decorative glyph, so a click on it selects the row.
-    readonly property real bodyInset: row.isGroup ? row.leadWidth : (6 + row.indent)
+    readonly property real bodyInset: row.isGroup ? row.leadWidth : (12 + row.indent)
     // The fixed meta column: 46 px, the mockup's tabular column.
     readonly property int metaWidth: 46
     readonly property bool dimmed: row.sourceVisible && !row.effectiveVisible
@@ -221,7 +223,7 @@ Item {
     RowLayout {
         id: content
         anchors.fill: parent
-        anchors.leftMargin: row.leadWidth
+        anchors.leftMargin: 12 + row.indent        // .row padding-left 6 + 2 + rows 4
         anchors.rightMargin: 6                     // .row padding: 0 6px
         spacing: 6                                 // .row gap: 6px
         // The mockup's `.row.dim > *`: one fade for the whole content block, not a colour per

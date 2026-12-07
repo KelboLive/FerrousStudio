@@ -191,7 +191,7 @@ Popup {
             Layout.leftMargin: Theme.pad
             Layout.rightMargin: Theme.pad
             Layout.bottomMargin: 6
-            fill: Theme.panelFill
+            fill: Theme.mockWell
             placeholderText: "Search source kinds…"
             enabled: engineBridge.loaded
             onTextEdited: {

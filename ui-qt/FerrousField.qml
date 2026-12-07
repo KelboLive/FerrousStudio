@@ -33,7 +33,7 @@ TextField {
     property bool compact: false
     // Fill behind the text. Fields sit on different containers (panel, card,
     // glass film); the call site names the one that gives the field contrast.
-    property color fill: Theme.surface
+    property color fill: Theme.mockWell
     // Cell embedded in a control that draws its own surface and ring (drag
     // spin, colour channel cell): no fill, no border, no ring here.
     property bool bare: false
@@ -79,7 +79,7 @@ TextField {
         visible: !control.bare
         color: hover.hovered && control.enabled ? control.lift(control.fill, 0.045)
                                                 : control.fill
-        radius: Theme.radiusSm
+        radius: Theme.radius6
         border.width: (control.keyboardFocus || control.invalid) ? Theme.focusWidth
                                                                  : Theme.borderWidth
         // Invalid is amber (Theme.warn), never the on-air red. The resting and

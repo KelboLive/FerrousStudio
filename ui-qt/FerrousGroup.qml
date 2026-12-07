@@ -27,8 +27,11 @@ Rectangle {
     property GroupView groupCpp
     readonly property QtObject titleBarCpp: groupCpp ? groupCpp.titleBar : null
     readonly property int nonContentsHeight: (titleBar.item ? titleBar.item.heightWhenVisible : 0) + tabbar.implicitHeight + (2 * contentsMargin) + titleBarContentsMargin // qmllint disable missing-property
-    property int contentsMargin: isMDI ? 2 : 1
-    property int titleBarContentsMargin: 1
+    // The mockup's cells are flush to the 1 px grid line: no inner margin.
+    // The stock 1 px margins drew a panel-coloured gutter around every guest
+    // and added a pixel under every 30 px header (measured 1 px inset L/R/B).
+    property int contentsMargin: isMDI ? 2 : 0
+    property int titleBarContentsMargin: 0
     property int mouseResizeMargin: 8
     readonly property bool isMDI: groupCpp && groupCpp.isMDI
     readonly property bool resizeAllowed: root.isMDI && !Singletons.helpers.isDragging && Singletons.dockRegistry && (!Singletons.helpers.groupViewInMDIResize || Singletons.helpers.groupViewInMDIResize === groupCpp)

@@ -278,7 +278,7 @@ ColumnLayout {
             Layout.fillWidth: true
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMono
-            fill: Theme.panelFill
+            fill: Theme.mockWell
             text: root.fieldType === "int" ? String(Math.round(root.numberValue))
                                            : String(Number(root.numberValue).toFixed(2))
             horizontalAlignment: TextInput.AlignRight
@@ -337,7 +337,7 @@ ColumnLayout {
         FerrousField {
             id: textField
             Layout.fillWidth: true
-            fill: Theme.panelFill
+            fill: Theme.mockWell
             font.family: root.fieldType === "path" ? Theme.monoFont : Theme.uiFont
             font.pixelSize: root.fieldType === "path" ? Theme.fontMono : Theme.fontBody
             text: root.textValue
@@ -361,7 +361,7 @@ ColumnLayout {
     // ---- multi-line text ---------------------------------------------------------------------
     FerrousArea {
         Layout.fillWidth: true
-        fill: Theme.panelFill
+        fill: Theme.mockWell
         visible: root.fieldType === "text"
         text: root.textValue
         placeholderText: root.optional ? qsTr("optional") : ""
@@ -385,7 +385,7 @@ ColumnLayout {
         FerrousCombo {
             id: choiceBox
             Layout.fillWidth: true
-            fill: Theme.panelFill
+            fill: Theme.mockWell
             // The closed box shows the stored choice (or a hint), not whatever
             // currentIndex happens to name.
             displayText: root.choiceText !== "" ? root.choiceText : qsTr("Choose…")
@@ -497,7 +497,7 @@ ColumnLayout {
             Layout.preferredWidth: 64
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMono
-            fill: Theme.panelFill
+            fill: Theme.mockWell
             enabled: !root.sizeAuto
             text: String(root.sizeWidth)
             horizontalAlignment: TextInput.AlignRight
@@ -520,7 +520,7 @@ ColumnLayout {
             Layout.preferredWidth: 64
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMono
-            fill: Theme.panelFill
+            fill: Theme.mockWell
             enabled: !root.sizeAuto
             text: String(root.sizeHeight)
             horizontalAlignment: TextInput.AlignRight
@@ -565,7 +565,7 @@ ColumnLayout {
             Layout.preferredWidth: 56
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMono
-            fill: Theme.panelFill
+            fill: Theme.mockWell
             text: String(Math.round(root.outlineWidth))
             horizontalAlignment: TextInput.AlignRight
             Accessible.name: qsTr("Outline width")
@@ -591,7 +591,7 @@ ColumnLayout {
         Layout.fillWidth: true
         font.family: Theme.monoFont
         font.pixelSize: Theme.fontMono
-        fill: Theme.panelFill
+        fill: Theme.mockWell
         visible: root.fieldType === "json"
         text: root.jsonValue
         wrapMode: TextEdit.Wrap

@@ -27,7 +27,7 @@ Rectangle {
 
     width: Theme.controlSm
     height: Theme.controlSm
-    radius: Theme.radiusSm
+    radius: Theme.radius6
     color: !key.enabled ? "transparent"
            : keyMouse.pressed ? Theme.pressed
            : keyMouse.containsMouse ? Theme.hover : "transparent"

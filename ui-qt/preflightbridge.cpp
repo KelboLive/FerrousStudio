@@ -8,6 +8,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMetaObject>
@@ -859,12 +860,13 @@ void PreflightBridge::applyResult(const QString &json)
     m_elapsedMs = root.value(QStringLiteral("elapsed_ms")).toInt();
 
     const QJsonArray checks = root.value(QStringLiteral("checks")).toArray();
-    QVariantList rows;
+    QHash<QString, QVariantMap> byId;
     for (const QJsonValue &value : checks) {
         const QJsonObject check = value.toObject();
         const QVariantMap data = check.value(QStringLiteral("data")).toObject().toVariantMap();
-        rows.append(QVariantMap{
-            {QStringLiteral("id"), check.value(QStringLiteral("id")).toString()},
+        const QString id = check.value(QStringLiteral("id")).toString();
+        byId.insert(id, QVariantMap{
+            {QStringLiteral("id"), id},
             {QStringLiteral("label"), check.value(QStringLiteral("label")).toString()},
             {QStringLiteral("status"), check.value(QStringLiteral("status")).toString()},
             {QStringLiteral("detail"), check.value(QStringLiteral("detail")).toString()},
@@ -875,6 +877,32 @@ void PreflightBridge::applyResult(const QString &json)
             {QStringLiteral("folder"), data.value(QStringLiteral("folder")).toString()},
         });
     }
+    // Keep the advertised five rows in the mockup's order. The crate omits a check
+    // it cannot run (ingest with no stream server), and replacing the seeded rows
+    // with only the returned list silently dropped the "Streaming server" row while
+    // the dialog still promised it. An omitted check stays visible as SKIPPED.
+    QVariantList rows;
+    const QVariantList seeds = m_rows;
+    for (const QVariant &seedValue : seeds) {
+        const QVariantMap seed = seedValue.toMap();
+        const QString id = seed.value(QStringLiteral("id")).toString();
+        auto found = byId.find(id);
+        if (found != byId.end()) {
+            rows.append(found.value());
+            byId.erase(found);
+            continue;
+        }
+        QVariantMap skipped = seed;
+        skipped.insert(QStringLiteral("status"), QStringLiteral("skipped"));
+        skipped.insert(QStringLiteral("detail"),
+                       id == QLatin1String("ingest")
+                           ? QStringLiteral("No stream server is configured, so ingest was not checked.")
+                           : QStringLiteral("This check did not run."));
+        rows.append(skipped);
+    }
+    // A check the crate adds that has no seed still appears, after the known five.
+    for (auto it = byId.cbegin(); it != byId.cend(); ++it)
+        rows.append(it.value());
     if (!rows.isEmpty()) {
         m_rows = rows;
         emit rowsChanged();

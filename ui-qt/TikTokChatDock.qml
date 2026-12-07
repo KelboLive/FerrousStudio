@@ -258,7 +258,7 @@ Rectangle {
 
     component Field: FerrousField {
         Layout.fillWidth: true
-        fill: Theme.panel
+        fill: Theme.mockWell
     }
 
     // One cell of the six-number strip: 9 px tracked key over a mono value.

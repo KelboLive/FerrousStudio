@@ -32,7 +32,7 @@ ComboBox {
     // 24 px rows (dense lists, dock cards) instead of 28 px.
     property bool compact: false
     // Fill behind the closed control; see FerrousField.fill.
-    property color fill: Theme.surface
+    property color fill: Theme.mockWell
     // True while displayText is a hint ("Choose…") rather than a value.
     property bool placeholder: false
 
@@ -95,7 +95,7 @@ ComboBox {
                 return control.lift(control.fill, 0.045);
             return control.fill;
         }
-        radius: Theme.radiusSm
+        radius: Theme.radius6
         border.width: (control.visualFocus || control.invalid) ? Theme.focusWidth
                                                                : Theme.borderWidth
         // Same edge as FerrousField (3:1 boundary); invalid is amber, not on-air red.
@@ -156,7 +156,7 @@ ComboBox {
         background: Rectangle {
             // Menu rows: accentSoft on the highlighted row (ui-kit "Context
             // menu"), the pressed fill while the pointer is down.
-            radius: Theme.radiusSm
+            radius: Theme.radius6
             color: row.highlighted ? Theme.accentSoft
                                    : row.down ? Theme.pressed : "transparent"
         }

@@ -331,7 +331,11 @@ Item {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: Theme.pad
+        // `.sbody{padding:10px 8px 11px 12px}`.
+        anchors.leftMargin: Theme.space4
+        anchors.rightMargin: 0
+        anchors.topMargin: Theme.space3
+        anchors.bottomMargin: Theme.space3
         spacing: Theme.space3
 
         // Empty state.
@@ -434,7 +438,7 @@ Item {
 
             FerrousField {
                 Layout.fillWidth: true
-                fill: Theme.panelFill
+                fill: Theme.mockWell
                 text: root.createName
                 placeholderText: qsTr("Source name")
                 Accessible.name: qsTr("Source name")
@@ -596,6 +600,7 @@ Item {
                      && !(root.pluginSettings && !root.createMode)
             ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
+            // 8 px reserved for the scrollbar; the editor's right inset is the mockup's 8.
             ColumnLayout {
                 width: parent.width - 8
                 spacing: Theme.space3
@@ -618,7 +623,7 @@ Item {
             Layout.fillHeight: true
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontMono
-            fill: Theme.panelFill
+            fill: Theme.mockWell
             visible: root.kindName !== "" && root.fields.length === 0 && !root.engineOwnedEmpty
             readOnly: true
             text: root.draftText

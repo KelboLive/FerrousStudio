@@ -316,7 +316,7 @@ Rectangle {
                 FerrousField {
                     id: labelField
                     Layout.fillWidth: true
-                    fill: Theme.panel
+                    fill: Theme.mockWell
                     compact: true
                     placeholderText: "Pad label"
                     onAccepted: root.applyCurrent()
@@ -338,7 +338,7 @@ Rectangle {
                     FerrousField {
                         id: soundField
                         Layout.fillWidth: true
-                        fill: Theme.panel
+                        fill: Theme.mockWell
                         compact: true
                         placeholderText: "e.g. applause.ogg"
                         onAccepted: root.applyCurrent()
@@ -370,7 +370,7 @@ Rectangle {
                     FerrousField {
                         id: hotkeyField
                         Layout.fillWidth: true
-                        fill: Theme.panel
+                        fill: Theme.mockWell
                         compact: true
                         placeholderText: "Ctrl+Shift+1"
                     }
@@ -399,7 +399,7 @@ Rectangle {
                 FerrousCombo {
                     id: slotBox
                     Layout.fillWidth: true
-                    fill: Theme.panel
+                    fill: Theme.mockWell
                     compact: true
                     model: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"]
                 }
@@ -529,7 +529,7 @@ Rectangle {
                     Layout.preferredWidth: 76
                     font.family: Theme.monoFont
                     font.pixelSize: Theme.fontMono
-                    fill: Theme.panel
+                    fill: Theme.mockWell
                     compact: true
                     text: root.padColor
                     placeholderText: "#rrggbb"

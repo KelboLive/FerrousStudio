@@ -55,7 +55,10 @@ Popup {
     height: Math.max(240,
                      Math.min(implicitHeight, (parent ? parent.height : implicitHeight) - 48))
     modal: true
-    dim: false
+    // The scrim is the custom `Overlay.modal` below. `dim` must stay true: a
+    // false dim suppresses the modal overlay entirely, so every dialog opened
+    // over a fully bright workspace (the audit measured the dead code).
+    dim: true
     focus: true
     padding: 0
     closePolicy: Popup.CloseOnEscape

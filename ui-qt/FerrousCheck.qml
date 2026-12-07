@@ -48,7 +48,7 @@ CheckBox {
         // itself does not move, so nothing below it reflows.
         y: control.topPadding + (control.availableHeight - height) / 2
            + (control.down ? 1 : 0)
-        radius: Theme.radiusBadge
+        radius: Theme.radius3
         color: control.checked
                ? (control.down ? Qt.darker(Theme.accent, 1.08)
                                : control.hovered

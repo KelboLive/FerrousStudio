@@ -365,7 +365,7 @@ QtObject {
     // flat shells, plain border under high contrast.
     readonly property color lineSoft: highContrast
                                       ? border
-                                      : (active.glass ? active.border : shade(active.border, 0.6))
+                                      : (active.glass ? active.border : shade(active.border, 0.75))
 
     // theme.rs chrome()/panel_fill(): on Studio Glass the panel is a violet
     // film at 88 % (§3.5) so text sits on a known background instead of
@@ -449,7 +449,7 @@ QtObject {
     readonly property int shadowModalY: 18
     readonly property int shadowModalBlur: 48
     readonly property color modalFill: glassy ? "#1d1636" : active.panel
-    readonly property color popupFill: glassy ? "#241d42" : active.surface
+    readonly property color popupFill: glassy ? "#241d42" : "#0c0f18"
     readonly property color scrim: Qt.rgba(0, 0, 0, active.glass ? 0.45 : 0.55)
     readonly property color disabledText: faint
 

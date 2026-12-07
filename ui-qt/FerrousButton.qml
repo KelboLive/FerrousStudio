@@ -46,7 +46,7 @@ Button {
     // A sheet icon name (ui-qt/icons); when set it replaces `glyph`/`text`.
     property string iconName: ""
     // Corner radius of the fill. Segmented controls pass 0 for inner segments.
-    property real radius: Theme.radiusSm
+    property real radius: Theme.radius6
 
     // White at `t` laid over `c`, keeping c's own alpha: the kit's hover is an
     // overlay, not a second fill, so a translucent selected wash keeps its alpha.
@@ -91,8 +91,8 @@ Button {
         // `down` and `visualFocus` keep the label at full contrast even if
         // the pointer left the control mid-press: muted on the pressed fill
         // measured 3.77:1 (Graphite) / 3.95:1 (Broadcast).
-        return (control.visualFocus || hover.hovered || control.down) ? Theme.text
-                                                                      : Theme.muted;
+        // `.btn{color:var(--text)}`: the resting label is full text, not muted.
+        return Theme.text;
     }
     implicitHeight: iconOnly ? Theme.controlSm : (compact ? Theme.controlSm : 30)
     implicitWidth: iconOnly ? Theme.controlSm : implicitContentWidth + leftPadding + rightPadding

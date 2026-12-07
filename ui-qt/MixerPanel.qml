@@ -85,7 +85,11 @@ Rectangle {
     // The master block is ~150 px (top row, meter, fader, LUFS boxes, chip
     // row) under the 30 px header. Below that the LUFS boxes are dropped
     // rather than clipped: 150 % on a 1366x768 panel leaves a short dock.
-    readonly property bool shortPanel: height < 178
+    // The band is 182 px including the 30 px header, so the guest is ~151.
+    // The master column needs 143 px for the meter, INT/TP/LRA boxes and
+    // keys; the old 178 threshold compared the guest height against the
+    // whole dock and hid the boxes at the default layout.
+    readonly property bool shortPanel: height < Theme.scaled(143)
 
     // The dock's own visibility. Same gate Stats/Performance/Link use for their
     // sampling; KDDW hides the content widget when the dock is closed, and a

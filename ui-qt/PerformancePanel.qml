@@ -391,6 +391,8 @@ Rectangle {
     Component.onCompleted: statsBridge.setPanelWidth(width)
 
     component SectionLabel: Text {
+        Layout.minimumWidth: 0
+        elide: Text.ElideRight
         color: Theme.faint
         font.family: Theme.monoFont
         font.pixelSize: Theme.fontMicro
@@ -594,7 +596,11 @@ Rectangle {
                         Item { Layout.fillWidth: true }
 
                         Text {
-                            visible: root.frameHasData
+                            // At the 186 px default column the legend plus this
+                            // summary forced a 330 px content width; hide the
+                            // summary rather than clip half the dock.
+                            visible: root.frameHasData && root.width >= 260
+                            Layout.minimumWidth: 0
                             text: qsTr("%1 of %2 within %3 ms")
                                   .arg(root.framesWithinBudget)
                                   .arg(root.framesWithinBudget + root.framesOverBudget)

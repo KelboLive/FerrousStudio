@@ -417,7 +417,9 @@ Item {
             width: Theme.iconSm
             height: Theme.iconSm
             z: 2
-            opacity: hover.hovered || row.selected ? 1 : 0.45
+            // The mockup draws no grip at rest; it appears on hover so the
+            // reorder handle is still discoverable.
+            opacity: hover.hovered ? 1 : 0
 
             Column {
                 anchors.centerIn: parent
