@@ -1,11 +1,29 @@
 # Rebuild progress: Qt shell and pipeline
 
-**Branch:** `ui/modern-shell` · **Since:** `061f0ac` (1.1.6, 2026-12-02) · **Commits:** 191
-**Written:** 2026-12-03; **updated 2026-12-04 at HEAD `71eb427`** (rows below carry their own
+**Branch:** `ui/modern-shell` · **Since:** `061f0ac` (1.1.6, 2026-12-02) · **Commits:** 459
+**Written:** 2026-12-03; **updated 2026-12-07 at HEAD `80d439b`** (rows below carry their own
 commit). Handoff page, not a release note. Sources: commits below, the pipeline/startup status
 logs and the measurement reports they cite.
 
 ## Status
+
+### Batch of 2026-12-07 — preview C1/C2, studio A1/B4, loudness, stream health, platform shell
+
+| Landed | Commit / doc | Result |
+|---|---|---|
+| Preview C1/C2: prefetch + two-consumer ring | `c30bf9b` | Every painted frame used to bind a new slot texture after the sync, scheduling a second full-window composite, and the 16 ms driver asked for a frame unconditionally. The pane now holds **two leases** on the programme ring (painting + prefetched), `EngineBridge::ringConsumersFor` asks for 2 (projectors add theirs, clamp `MAX_CONSUMERS = 4`, a join never lowers), the next slot's `setTexture` runs in `afterFrameEnd`, and the driver paces at the ring's measured fps. `--bench` at a 30 fps ring: window **95–98 → 35–37 fps**, asks 31–32 = paints 31–32 against 29–31 ring frames/s, presents per paint **2.0 → 1.16**, `leaseMs 1–34`, engine line `consumer 0 / 2`; with the mixer dock hidden the window tracks the ring 1:1 (26–35 vs 27–31), so the rest is the loudness meter and other UI repaints. Studio and vertical panes keep the single-lease cadence — **their C2 half is still open**. Detail: `docs/wip/perf/PREVIEW-CADENCE-ATTEMPT.md` (attempt 3), `docs/wip/perf/AUDIT-PREVIEW.md` (C1 status). |
+| Preview device-loss fix (same protocol) | `c30bf9b` | Three ways stranded a ring slot whose `free_value` was never raised: the GUI-thread `tryReopenGeneration` probe lease, the 1 s watchdog releasing without signalling, and the pending-lease skip. The GUI lease is gone (the re-open is observed from `noteFrame` on the render thread, `cpu_fallback` ends it at once), the watchdog raises the fence before releasing the CPU lease and only when the paint count proves no draw referenced it, and GUI→engine release is bounded (`tryLock`). The GPU-reset block that used to wedge now completes (`--verify` 253–257: 4 ticks / 0 failures / 4.9 s), and the batch's full `--verify` is **511 ticks / 0 failures / 643.2 s RESULT=PASS** (`ui-qt/build/verify/verify-batch4.err.log`). |
+| Studio A1 + B4 preview memo | `1016299` | Studio Mode forced `program_bgra` on and a full programme read-back every frame; both decisions now come from one helper the preview compose gate shares. `render_bench 10 gpu studio` (1920×1080 preview, 30 fps, one consumer): read-backs **2.00 (bgra 1.00) → 1.00 (bgra 0.00)**, work mean **5.7–6.0 → 3.03 ms** (p95 4.06), compose passes stay 1.50 because the bench staging scene moves (proof the memo does not freeze the pane, `preview_serial 391` advancing), preview GPU 0.0246 ms. `CanvasTarget::Preview` keeps a `SideMemo` (frame identity, size, transform, filter plan, generation) so a static staging scene reuses its published slot; static reuse and every invalidation are GPU tests. Docs: `docs/wip/perf/RESULTS-PERF-BATCH.md`. |
+| Loudness verdict, target and peaks | `51a4c73` | The master strip shows one meter with a ±1 LU target band, a state chip (On target / Too quiet / Too loud / No reading), a target chip (Streaming −14 / Broadcast −23 / Custom) and one plain verdict ("Loudness: 12 too quiet"); a "Peaks clipping" chip exists only above −1 dBTP and INT/TP/LRA moved into a details popup. Everything is derived in `MixerBridge` from the existing readings — nothing reaches the engine or the ABI — and the target is a shell `QSettings` preference with an isolated INI under verify/bench. No new timers. Full `--verify` at that commit: 507 ticks / 0 failures / 637.2 s, 198 assertions, 140 stops / 0 unnamed (`verify-ux.err.log`). |
+| Loudness verify cases 452–455 | `92b7ace` | Preset 0 is −14 / "Streaming −14", preset 1 is −23 / "Broadcast −23" and exactly 9 LU below streaming when a reading exists, a typed −18 switches to Custom and preset 0 is restored; the state rule is derived from the reported delta (no reading = unknown, \|delta\| ≤ 1 = on target) and `peaksClipping` must equal exactly `truePeak > -1` with a fresh reading. Each line is a named assert and no focusable QML was added (a11y chain unchanged). Smoke 440–455: 17 ticks / 0 failures / 21.6 s (`ui-qt/build/verify-ux2`). |
+| Status-bar stream health row | `f8f6289` | Four readings between the engine text and the fps/Diagnostics items: **Loudness** (the mixer's verdict), **Dropped** (the active output's `framesSkipped`, 0 while idle), **Network** (`idle`/`starting…`/`reconnecting`/`failed`/`<n> kbps`) and **Encoder** (`NVENC`/`x264`/… or `no output`). One focus stop with an accessible summary, per-item names/descriptions, a four-line tooltip, colour never alone; hidden below a 900 px window and collapsed to Loudness + Dropped below 208 px. No new timer, no per-frame FFI, no GPU work: it reads the bridges already polling, plus one settings read at first engine-ready and per `settings_applied` for the encoder (the outputs JSON has no encoder name). Known limit: `MixerBridge`'s loudness timer runs only while the Mixer dock is visible, so with it closed the row shows the last verdict. Cases 448–451; full `--verify` 507 / 0 / 637.2 s, 198 assertions. Doc: `docs/wip/ui-parity/STREAM-HEALTH.md`. |
+| Platform shell: tray, report a problem, drop, clipboard | `e104c9d` | System tray (Show/Hide, Start/Stop record and stream through the same `ControlsBridge` calls, a persisted **Close to tray** defaulting off, Quit; tooltip follows `OutputState` with a 1 Hz timer only while an output runs), **Report a problem** (reuses the diagnostics consent preview, writes one zip, reveals it, opens the issues page; nothing uploaded), **drag files onto Sources** (only local `file:` URLs are accepted, so KDDW tab drags pass through; images → `image`, the catalog's media extensions → `media`, anything else refused with the reason in the banner) and **Paste image as source** (`<config>/clipboard/clipboard-<stamp>.png`, no polling). `QApplication` + `Qt6::Widgets` for `QSystemTrayIcon`; tray preferences are `<verify>/tray-settings.ini` under evidence runs. Full `--verify` 511 / 0 / 643.2 s PASS, a11y 140 stops / 0 unnamed. Installed-payload launch test owed (`docs/QT-INSTALLER.md`). Doc: `docs/wip/ui-parity/PLATFORM-SHELL.md`. |
+| C3 preview corners without an offscreen mask | `417039b` | The preview pane's `layer.enabled` + `MultiEffect` mask is gone: `TextureItem` draws straight into the window and four anti-aliased `Shape` corner slivers (`Theme.radiusControl`, fill `Theme.bg`) reproduce the rounded rect, so one full-preview offscreen render, the mask lookup and the mask rectangle's own layer stop happening per present. Pixels are the same geometry, not an approximation (vertical and native-child paths were never masked). The `QtQuick.Effects` import and its payload/CI entries stay only because the packaging checks name `Qt6QuickEffects.dll`. The per-phase `gpu-probe` saving is **owed** (`GPU-BUDGET.md` §2 U14, `STARTUP-UI-BUDGET.md` U14); the present count is unchanged by this commit — C1 is what removes the second composite. |
+| Bench Link report fix | `92b7ace` | `bench-all` printed the digit passed where a .NET format string was expected (23 call sites, including the Link audio line: "audio 3 × nominal over 1 s connected" while `report.json` held 0.9994 over 117.6 s), and the Link phase gated whatever `report.json` it found. It now requires the document to describe the run it asked for (`run.minutes`/`run.seconds` equal the request, audio denominator within 105 s of a 2-min run), re-reads once after 1.5 s, and fails with the path and what the document says. Thresholds and null handling unchanged. A release bench run without `-Pending` is still owed. |
+| Multiview design + tile contract | `ebdf445` | Design of record for the live grid with four tiers and the numbers that decide them. The finding is in existing code: `shared.multiview` is in the engine's `force_base` list, so reusing the thumbnail carousel would raise the P0-6 1280×720 programme compose to 1080p/4K whenever the dock opens. T0 (sample the existing programme ring per tile) is recommended and blocked only by the shell's ring-owner protocol; tier (a) (one tile-size picture in every tile) is a plumbing/measurement floor that must not ship; (b) per-tile item-at-size is the first shippable live grid; (c) per-scene rings is the only tier that can regress the programme pass (23.7 MB per ring at 1080p). Tile size corrected to `canvas_w / 4` (480×270 for 1080p) because the preview shader averages at most 4×4 taps. Shipped additively: `crates/ferrous-multiview/src/sheet.rs` (8 tests), `ferrous_multiview_sheet_json` / `ferrous.multiview.sheet/1` (4 ABI tests) and `crates/ferrous-engine/examples/multiview_tile_bench.rs`. The engine pass (~70 lines, three sites) and the QML tile item are **not written**; tier (a)'s measurement (`multiview_tile_bench` off vs tile) is owed. Doc: `docs/wip/perf/MULTIVIEW-DESIGN.md`. |
+| Filters A/B design | `2aecc5a` | Decision for a before/after pane on the selected source: **route A**, the item alone through the existing `preview` target and `SideMemo`, driven by one toggle in the expanded filter row and requested only while the pane is on screen. Records why route B (a tile-sized target) only saves compose fill and VRAM — the filter pass runs at source size in every route — and why route C (CPU source view) is disqualified by its full-canvas read-back. Also names the four ways a naive A/B lies (one ring = a toggle, not a split; the compared chain must be the staged one with a stale badge; a second chain per item sharing the matte worker; `SideMemo` needs a serial because a LUT rewritten in place compares equal), the gates, the pixel-parity tests and eight implementation steps with owners. **Design only, no code**; implementation and its measurement are the open work. Doc: `docs/wip/ui-parity/FILTERS-AB.md`. |
+| Link C4/C5 evidence | `53a2aea`, `098726c` | **C5 idle PASS:** 252 pictures skipped while idle (25.2/s), 0 decoded in the last 8 s of the pause while the receiver still received 191, a picture within 1 s of resume, 0 stale polls, 0 disconnects — working set **UNMEASURED** (the process grew; the release is evidenced by the counters and the unit test) and never claimed as a pass. **C4 stale-job drop PASS** under 24 deliberately busy CPU processes at 4K120: the sender's newest-wins path skipped **327 frames (624 dropped)**, hand-off p95 **195 ms** / max **274 ms** (150 advisory, 250 hard), queue budget PASS (video max 2 of 3), 0 unexpected disconnects. On a quiet host, and with 14 busy cores, 4K60/4K120 kept up with 0 skips — so the earlier "not exercised" results were honest. Two-machine numbers remain owed. Doc: `docs/wip/perf/RESULTS-PERF-BATCH.md` §"Ferrous Link — C4/C5 evidence". |
+| Dogfood package and pin | `f7effb6` (packaged tree), `9b7133a`, `555521c`, `9db621e`, `80d439b` | Local tag `qt-dogfood-2026-12-07` (annotated, **not pushed**), commit `f7effb6`, shell `ferrous_qt.exe` 14,922,752 bytes SHA-256 `FD0B9E1271EC35EF9F0C65AACB8A2351F64ABFFB595869475BF21FDDAFAFB82A`, staged folder 383.6 MB, zip 165.5 MB SHA-256 `B9B8A1EF9605CC73E731BBE1127B07CE36132E4DF9C1D35617DBFC8D0FC0CFE7`, plus a durable copy at `D:\FerrousStudio-Pins\2026-12-07-dogfood\` that survives a `cargo clean`. Gate on the pinned tree: full `--verify` 507 ticks / 0 failures / 637.2 s, 198 assertions, composition 176/226/186/182, pipeline-budget PASS, 2-minute Link soak PASS, live RTMP proven on loopback. The installer was **not** rebuilt (no Inno Setup on this machine) and the stale `Setup.exe` was deleted during the 2026-12-07 cleanup so it cannot be mistaken for this build. Doc: `docs/DOGFOOD-BUILD.md`, guide `docs/DOGFOODING.md`. |
 
 The pipeline rebuild's **P0 series is complete**: NVENC pool/look-ahead sizing (P0-3, sync half),
 GPU media frames (P0-4), the browser JPEG/dedup interim (P0-5), compose at output resolution
@@ -15,8 +33,8 @@ copy-free static repeats (P1-2). Bench scenes and a pipeline regression gate mak
 repeatable. P1-1 scaling, P1-3 filter fusion and P1-4 timestamp gating are done too; what remains
 is the hardware validation matrix, with P1-5/P1-7 deferred by the GPU budget. M1 plugin recovery
 is done (`159ff4a`, `b2af103`). M3 output recovery (record/replay restart with a new segment,
-bounded backoff, classified events and a forced IDR for zero-copy) is implemented and measured in
-the working tree (uncommitted).
+bounded backoff, classified events and a forced IDR for zero-copy) is done and committed
+(`30e6dea`).
 
 Qt Phase 2 is well under way: the shell has the real FFI engine, async lifecycle, engine
 shared-texture preview at 60 fps, KDDockWidgets persistence (**schema v10, 16 dock ids**),
@@ -27,8 +45,8 @@ global hotkey registration, first-run migration and the Setup/Pre-flight/OBS-imp
 dialogs. Shipping 1.1.x stays egui until Qt parity, and since 2026-12-04 that shell is in **soft
 maintenance**: fixes only, no new features (`BETA-RELEASE.md` §1.3).
 
-**Status-log caveat:** Appendix D and `BEYOND-OBS.md` §8 lag the commits (P1-2, B2 and B12 are
-still marked open); this page follows the commits and code comments.
+**Status-log caveat:** Appendix D and `BEYOND-OBS.md` §8 lag the commits; §8 now carries a dated
+2026-12-07 note for B10/B11/B12, while this page follows the commits and code comments.
 
 **GPU attribution (2026-12-05).** The 3D cost during a 1080p60 NVENC record is **11.6 %** against
 **5.1 %** on libx264: the +6.5 pp is the NVENC hand-off. Four explanations were measured and falsified
@@ -145,34 +163,47 @@ is `docs/wip/gpu/MEASURE-RUNBOOK.md`.
 
 | Area | Scope | Uncommitted |
 |---|---|---|
-| M2 stage 2+4 (rebuild, outputs, FFI stats) | `5fce990`, `9291077`, `eb00fe0` | The render loop rebuilds after a loss (retires the ring, re-applies every setter, re-runs capability probes, bumps epoch and ring generation, one loss + one rebuilt event per rebuild), and running outputs survive it: zero-copy re-attaches and forces an IDR, FFmpeg outputs get the last frame repeated for the ~0.5 s gap, recording rolls a new segment, replay restarts into a fresh ring and a Save pressed during the restart is queued and written from the new ring. Verified: e2e 5/5 (recovered clip 120 frames/4.02 s; 10 losses with a 886 ms worst picture gap; IDR contract), render 99, engine 52, output 40, clippy/fmt clean, and 10 further rebuilds measure **-0.70 % handles / 0.00 % VRAM** against a warm baseline (each rebuild nets -9 handles and -85 MB; the earlier "leak" was the gate comparing a cold process with the steady state). **Stage 4** (uncommitted): `ferrous_engine_stats_json` gains the additive `"gpu"` object (`epoch`, `resets`, `recovering`, `cpu_fallback`, `reason`) read from the existing `EngineStatus`; ABI unchanged, header doc-only regen. Verified: ferrous-ffi lib 34/34, abi 29/29 (shape/type assertions only - the loss hook is debug-engine-only and this crate runs none), clippy `-D warnings`, fmt, `check.bat` C11/C++17. | merged; stage 4 pending commit |
-| Qt remaining panels | P1-6 multiview/projector renderer, Studio Mode, benchmark tab, VST3/soundboard audio routing, and the a11y tail (KDDW title bars, NVDA session, 125 % geometry). The UI refresh itself (waves 1-3 + wave 4) is integrated and captured; the command-palette capture and a real-uninstall screenshot remain. | None yet. |
+| M2 stage 2+4 (rebuild, outputs, FFI stats) | `5fce990`, `9291077`, `eb00fe0` | The render loop rebuilds after a loss (retires the ring, re-applies every setter, re-runs capability probes, bumps epoch and ring generation, one loss + one rebuilt event per rebuild), and running outputs survive it: zero-copy re-attaches and forces an IDR, FFmpeg outputs get the last frame repeated for the ~0.5 s gap, recording rolls a new segment, replay restarts into a fresh ring and a Save pressed during the restart is queued and written from the new ring. Verified: e2e 5/5 (recovered clip 120 frames/4.02 s; 10 losses with a 886 ms worst picture gap; IDR contract), render 99, engine 52, output 40, clippy/fmt clean, and 10 further rebuilds measure **-0.70 % handles / 0.00 % VRAM** against a warm baseline (each rebuild nets -9 handles and -85 MB; the earlier "leak" was the gate comparing a cold process with the steady state). **Stage 4** is in the committed tree: `ferrous_engine_stats_json` has the additive `"gpu"` object (`epoch`, `resets`, `recovering`, `cpu_fallback`, `reason`), visible in the batch verify log as `[gpu] epoch=1 resets=0 recovering=0 cpu_fallback=0`; ABI unchanged, header doc-only regen. Stage 5 (Qt banner + preview re-open) is in the tree and green in the GPU-reset block (`c30bf9b`). | None; stage 4/5 committed with `c30bf9b`'s batch. |
+| Qt remaining panels | P1-6 multiview/projector renderer, benchmark tab, VST3/soundboard audio routing, and the a11y tail (KDDW title bars, NVDA session, 125 % geometry). Done since: loudness UI, stream-health row, platform shell (tray/report/drop/clipboard), C3 corners, preview C1/C2. The UI refresh itself (waves 1-3 + wave 4) is integrated and captured; the command-palette capture and a real-uninstall screenshot remain. | None yet. |
 
 ## Next queue (dependency order)
-1. **Pipeline remainder.** P1-1 (`3555e10`), P1-2 (`af35c85`), P1-3 (`71eb427`) and
-   P1-4 (`36ea7d7`) are done; P1-5/P1-7 stay deferred by the GPU budget. What remains is the
-   hardware validation matrix, not new pipeline work.
+1. **Pipeline / preview remainder.** P1-1 (`3555e10`), P1-2 (`af35c85`), P1-3 (`71eb427`) and
+   P1-4 (`36ea7d7`) are done, as is the programme pane's preview C1/C2 (`c30bf9b`). Still open:
+   **C2 for the studio and vertical panes** (both keep the single-lease cadence, so a prefetch there
+   would starve the next acquire — `PREVIEW-CADENCE-ATTEMPT.md` §"Attempt 3"), and the **C3/U14
+   per-phase `gpu-probe` number** the corner `Shape` still owes. P1-5/P1-7 stay deferred by the GPU
+   budget. Otherwise what remains is the hardware validation matrix, not new pipeline work.
 2. **Output lifecycle follow-ups — closed.** All seven hooks the output ABI used to approximate are
    now resolved; the last two (`Control` lifetime across an apply, and the virtual-camera
    apartment) are in the hooks list below.
-3. **Qt panels still missing:** Link/audio (the receiver data and the quality reset are ready),
-   the P1-6 multiview/projector renderer and windows, the benchmark tab, and the accessibility/IME
-   pass. Filters, Stats/Performance and the vertical canvas are done (`9251107`, `d9152ba`,
-   `776cd2a`).
+3. **Qt panels still missing:** the **P1-6 multiview renderer** — the design and the tile contract
+   are done (`ebdf445`), but T0 still needs a program-ring owner bit plus a `MultiviewTextureItem`,
+   tiers (b)/(c) are design only, and tier (a)'s measurement is owed; **per-scene and multiview
+   projector targets** (only `program` projectors open; a scene target needs the per-scene ring set
+   in `DESIGN-PROJECTOR.md` §5); the **filters A/B implementation** (`FILTERS-AB.md` is decision-
+   ready, eight steps, no code); the benchmark tab; Link/audio routing; and the a11y/IME pass.
+   Done: filters UI, Stats/Performance, the vertical canvas (dock `776cd2a` plus the Preview H|V
+   switch `65853e9` and vertical recording), loudness, the stream-health row and the platform shell
+   (`e104c9d`).
 4. **Remote control gaps:** `wss://`/TLS, Studio Mode (the shell has no preview/program pair, so
    in the Qt shell `GetCurrentPreviewScene`/`SetCurrentPreviewScene`/`TriggerStudioModeTransition` answer 506 and `SetStudioModeEnabled(true)` answers 205; see `docs/REMOTE-PROTOCOL.md`), virtual-camera request types, and the request types the dispatcher
    does not own yet (filters, transforms, media transport, scene-item order).
-5. **M2 device loss.** Stages 1-3 are done and merged (`9b30ab7`..`eb00fe0`): detection and
-   reporting, the rebuild with a warm-baseline 2 % gate, and running outputs surviving it (new
-   segment, forced IDR, replay restart with a queued Save). Stage 4 (FFI epoch/stats fields) is
-   written and tested in the working tree (`"gpu"` in `ferrous_engine_stats_json`, ABI unchanged),
-   pending commit. Stage 5 (Qt banner + preview re-open) remains; it is small and `ui-qt` is free
-   now.
+5. **M2 device loss — done.** Stages 1-3 merged (`9b30ab7`..`eb00fe0`), stage 4 (FFI `"gpu"` object)
+   and stage 5 (Qt banner + preview re-open) are committed; the block that used to wedge completes
+   and the batch's full `--verify` is 511 ticks / 0 failures / 643.2 s (`verify-batch4.err.log`).
 6. **Startup budget remainder.** S1 GPU preview default on DX12 (with a CPU/window fallback) and
    the rest of `docs/STARTUP-UI-BUDGET.md`; S6 plugin discovery and the log file are done.
-7. **Validation / hardware matrix.** The runbook is in `docs/VALIDATION.md`; P0-3 async and
-   B-frames on hardware; P1-2 10-minute static; B1 two-profile sharing; B2/B3/B4 at 4K plus parity;
-   Qt DPR 1.25/floating docks; then P2-4 as a CI `render_bench` mode.
+   U14 (preview corners) is implemented and its per-phase number is owed.
+7. **Evidence.** The batch gate is a **build-tree** `--verify` (511 / 0 / 643.2 s). Still owed: the
+   same suite on the packaged frozen payload, a `bench-all` run **without** `-Pending` (and after the
+   Link-report fix, `92b7ace`), the `gpu-probe` series for studio/projector/transitions/multiview and
+   the C3/U14 delta, the 30-minute packaged A/V and Link soaks, `hardware-report.ps1`, and every
+   two-machine row (3900X + RTX 2070 SUPER) in `RELEASE-CHECKLIST.md` §6.6.
+8. **Release mechanics.** No installer has been rebuilt for this payload (Inno Setup is not installed
+   on this machine; the stale `Setup.exe` was deleted during the 2026-12-07 cleanup), there is no
+   `SHA256SUMS` for zip + Setup, the build ships unsigned by decision, and the version scheme, the
+   corresponding-source offer and the beta scope decisions are still open. `RELEASE-CHECKLIST.md`
+   Phases 0/4/7/8 carry the pass lines.
 
 ## Decisions pending
 

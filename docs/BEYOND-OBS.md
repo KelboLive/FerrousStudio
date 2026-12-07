@@ -424,3 +424,20 @@ Beyond the brief's metrics:
 | B10 plugin isolation/recovery | design done — M1 crash recovery next | — | Host is already per-source out-of-process. Plan: bounded backoff + registry republish + last-frame hold (M1), device-loss rebuild (M2), zero-copy output restart with keyframe (M3), shared-texture IPC (M4). See `docs/PLUGIN-ISOLATION.md`. |
 | B11 latency budget | open | D8 | |
 | B12 auto-tune | done (engine), Qt wizard open | P2-4 | `ferrous_bench::autotune` runs a bounded 30-95 s candidate sweep with VMAF/SSIM measurement and realtime drop verification, emitting the `ferrous.autotune/1` result; exposed to Qt as `ferrous-autotune-ffi` (worker thread, bounded event queue, cancel). `65980b3`. |
+
+**Status changes 2026-12-07** (one line per item whose status moved; the document named proves it):
+
+- **B10** — M1 recovery (`159ff4a`, `b2af103`), M2 stages 1-3 (`9b30ab7`..`eb00fe0`) and M3 output
+  recovery (`30e6dea`) are done, and M2's stage 4/5 landed with `c30bf9b` (FFI `"gpu"` object, Qt
+  banner + preview re-open); only M4 (shared-texture IPC) is left of the plan — proof
+  `REBUILD-PROGRESS.md` rows "M1 plugin recovery"/"M3 output recovery" and `docs/PLUGIN-ISOLATION.md`.
+- **B11** — partly measured: the Link hand-off now has honest numbers (p50 29 / p95 50 / max 50 ms at
+  2 min; p95 195 / max 274 ms with the sender starved at 4K120) while the end-to-end capture→mux
+  budget is still open — proof `docs/wip/perf/RESULTS-PERF-BATCH.md` §"Ferrous Link".
+- **B12** — the Qt wizard half is done (Setup & Benchmark drives auto-tune end to end, one 30 Hz poll,
+  bounded cancel, apply through `apply_settings_async`) — proof `REBUILD-PROGRESS.md` row
+  "Applications" (`73b229f`, `34c0ad4`).
+- **B3/B4 (preview consumer, not a B item)** — the B4 `SideMemo` now backs the studio preview (A1/B4,
+  `1016299`: read-backs 2.00 → 1.00, work mean 5.7-6.0 → 3.03 ms) and the preview pane stopped
+  presenting twice per painted frame (C1/C2, `c30bf9b`: presents per paint 2.0 → 1.16) — proof
+  `REBUILD-PROGRESS.md` batch of 2026-12-07.

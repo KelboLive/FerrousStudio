@@ -165,12 +165,67 @@ is the latest, or offer a newer release and a link. Then disconnect the network 
 installs anything. There is no startup request, so nothing should appear in the log unless you press
 the button.
 
+### 2.14 Tray: show/hide, record, close to tray
+
+Find the Ferrous icon in the notification area (the overflow chevron may hide it) and hover it — the
+tooltip says `Ferrous Studio — Idle`, or `Recording 00:12 · Streaming` while an output runs. From the
+menu, **Start recording**, then watch the toolbar and Session card change to the running state; stop
+from the card and the tray label reverts. Try **Show / Hide Ferrous Studio** and, with **Close to
+tray** ticked (View menu or the tray), press Alt+F4 — the window hides and one balloon appears; the
+tray's **Show** brings it back. Untick **Close to tray** and confirm Alt+F4 quits again. Pass: both
+routes share one output state, the preference survives a relaunch, and closing is unchanged while the
+option is off (the default).
+
+### 2.15 Report a problem
+
+Open **View → Session → Report a problem…** (or the command palette). The dialog should show the
+diagnostics consent preview — files, sizes, redacted field names — before anything is written.
+**Save bundle** writes one `.zip`, **Show in folder** selects it in Explorer, **Open GitHub issues**
+opens the browser, and **Save diagnostics…** switches to the full dialog with its notes field. Pass:
+one zip, nothing uploaded, and the copy says the bundle stays on this computer with known secrets
+stripped. Open the zip before you attach it — it is redacted, but paths and log lines can contain your
+user name.
+
+### 2.16 Drop a file onto Sources, and paste an image
+
+Drag a `.png` from Explorer onto the **Sources** dock: it becomes an image source named after the
+file and appears in the program picture. Repeat with an `.mp4` (media source). Drag a `.txt`: the
+Sources banner should say it is not an image or supported media and **no** source is added. Drag a
+dock tab over Sources: the tab must still re-dock (the drop target only accepts local files). Then
+copy an image (Snipping Tool / PrtScn), run **View → Paste image as source**: a PNG lands under the
+config folder and an image source appears. Copy text instead and repeat: a warning toast says the
+clipboard does not contain an image and nothing is added.
+
+### 2.17 Status-bar stream health row
+
+Look at the trailing side of the status bar while idle: it should read **Loudness · Dropped · Network
+· Encoder**, e.g. `On target · 0 dropped · idle · no output`. Start recording: Dropped counts the
+active output's skipped frames, Network stays `idle` (no stream), and Encoder names the configured
+one (`NVENC`, `x264`, …). Start a stream: with no real ingest key it will usually go `starting…` and
+then `failed` — record what it says; a kbps number needs a receiver, and 2.2's loopback is a separate
+probe binary, not the shell's own stream. Click or Tab to the row and press Enter: the Stats dock
+opens. Pass: four honest readings, one Tab stop, and the tooltip explains all four at any width
+(below 208 px the row keeps Loudness + Dropped and folds the other two into the tooltip).
+
+### 2.18 Loudness verdict and target
+
+With audio playing, watch the Mixer's master strip: one meter with a **±1 LU target band**, a state
+chip (**On target / Too quiet / Too loud / No reading**), a target chip (**Streaming −14** /
+**Broadcast −23** / **Custom**) and one plain line, e.g. `Loudness: 12 too quiet`. Type a custom
+target (e.g. −18): the chip should switch to Custom, and the status-bar health row's Loudness reading
+should follow it. The red **Peaks clipping** chip must appear only while true peak is above −1 dBTP;
+INT/TP/LRA live in the details popup. Pass: the words match the numbers, the target persists across a
+relaunch, and nothing about the recorded file changes (this is a display/target preference, not a
+processing change).
+
 ---
 
 ## 3. Known limitations (state these plainly, they are not bugs to file)
 
 - **No real service stream has been run.** Only the local RTMP loopback in 2.2. No Twitch/YouTube/
-  custom-ingest session has been opened from this build.
+  custom-ingest session has been opened from this build, so the health row's Network reading has never
+  been seen against a service verdict, and no service-side auth/bitrate/keyframe rule has been
+  exercised.
 - **The live multiview grid is absent.** The Multiview dock edits and previews the configuration
   geometry; there is no rendered N-up grid.
 - **Per-scene and multiview projectors are refused** with the engine's reason. Only `program`
@@ -181,11 +236,28 @@ the button.
   (OAuth); the native TikTok code flow is not implemented.
 - **A signed update channel is absent.** About checks the unsigned GitHub releases only; there is no
   signed manifest URL/key, no download and no install step.
-- **The preview present-count optimisation is parked.** The UI presents more often than it should
-  (≈2 presents per engine frame on this path), so it can look busier than the engine's own fps. It
-  is a pacing/GPU-cost issue, not a broken preview. See `docs/wip/perf/PREVIEW-CADENCE-ATTEMPT.md`.
+- **The preview presents once per painted frame now; the Studio and Vertical panes still paint at
+  their own driver's rate.** The programme pane's C1/C2 fix landed (`c30bf9b`: presents per paint
+  2.0 → 1.16, window 95–98 → 35–37 fps at a 30 fps ring), so an fps chip above the ring's rate is
+  other UI (the 4 Hz loudness meter, toasts), not the preview. Studio and vertical keep the
+  single-lease cadence and their half of the fix is open
+  (`docs/wip/perf/PREVIEW-CADENCE-ATTEMPT.md`).
+- **Stream health reads the app, not the service.** Encoder is the **configured** encoder (the outputs
+  JSON carries no encoder name, so a mid-start fallback to x264 is invisible), Dropped is the active
+  output's skip counter since it started, and Loudness only refreshes while the Mixer dock is open
+  (the row shows the last verdict otherwise). Network cannot prove a service accepted the stream —
+  only a real key can (2.2 is loopback), and no real key has been used from this build.
+- **The tray needs a notification area** and is easy to miss in the overflow; **Close to tray** is off
+  by default, so Alt+F4 still quits unless you tick it.
+- **Report a problem does not file anything for you.** It saves a local diagnostics zip and opens the
+  GitHub issues page; nothing is uploaded and no ticket is created from the app.
+- **Drop/paste only accepts what the engine catalog can render:** images (`.png .jpg .jpeg .bmp .gif
+  .webp`) and the listed media extensions. Anything else is refused with the reason in the Sources
+  banner; the clipboard is read only when the command runs, and only if it holds an image.
 - **Hardware: one NVIDIA machine.** Everything has been exercised on a single NVIDIA GPU. AMD/Intel
-  GPUs, hybrid laptops, and CPU-only fallback are not validated.
+  GPUs, hybrid laptops, and CPU-only fallback are not validated. The Link C4/C5 evidence is one host
+  with deliberately starved CPUs; the receiving + encoding pair (Ryzen 9 3900X + RTX 2070 SUPER) has
+  never run this build, so its hand-off, decode and NVENC numbers are owed, not known.
 - **Soundboard audibility/ducking is unverified** (see 2.10).
 - **The installer has not been built for this build.** Inno Setup (ISCC) is not installed on this
   machine, so there is no freshly compiled `Setup.exe`. Use the **staged folder**; an `Setup.exe` /

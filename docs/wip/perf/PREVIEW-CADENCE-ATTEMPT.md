@@ -1,12 +1,13 @@
 # Preview cadence / per-present bind — attempts and measurement
 
-Status: **parked 2026-12-07.** The candidate (AUDIT-PREVIEW C1/C2: stop the 60 Hz present loop and move
-the texture bind ahead of the paint) is not shipped; the three consumer files are back at `bf54d86`
-plus the independent `EngineBridge::m_engineDestroying` deadlock guard. The full patch of the last
-attempt is kept outside the tree (`preview-c1c2-v2.patch`, temp dir) for the next design.
+Status: **landed 2026-12-07 (`c30bf9b`), attempt 3.** The programme preview pane now prefetches the
+next ring slot from `afterFrameEnd` and holds two leases on a two-consumer ring; the device-loss
+wedge the first gate found is fixed in the same commit. Attempts 1 and 2 below are the history that
+produced the design; their "parked" and "revert" conclusions are superseded.
 
-> Working tree (2026-12-07): attempt 3 plus the fix for the GPU-reset verify wedge is applied but not
-> merged; its verify result is still outstanding (see "Attempt 3 — the GPU-reset verify wedge").
+> Attempt 1 and 2 (below) were reverted to `bf54d86` at the time, plus the independent
+> `EngineBridge::m_engineDestroying` deadlock guard. That patch is still kept outside the tree
+> (`preview-c1c2-v2.patch`, temp dir) for reference; attempt 3 is what shipped.
 
 ## Why it matters
 
@@ -128,14 +129,14 @@ Fix (in the tree, pending the verify run):
 - The ring's consumer count is unchanged (the pane still asks for 2), so the prefetched lease still
   cannot block the next acquire.
 
-## Decision
+## Decision after attempt 2 (superseded by attempt 3)
 
-Revert to the committed consumer path; keep the engine-side `m_engineDestroying` guard (reset()
-holds `m_engineMutex` while `m_destroy` joins the render thread, and the render thread releases a
-lease in `releaseResources`; without the guard that is a deadlock). Re-measured after the revert:
-**95–98 fps**, identical to baseline.
+Attempt 2 was reverted to the committed consumer path; the engine-side `m_engineDestroying` guard
+was kept (reset() holds `m_engineMutex` while `m_destroy` joins the render thread, and the render
+thread releases a lease in `releaseResources`; without the guard that is a deadlock). Re-measured
+after that revert: **95–98 fps**, identical to baseline. Attempt 3 (above) is what shipped.
 
-## Recommendation for the next attempt
+## Recommendation for the next attempt (written after attempt 2; attempt 3 took option 2)
 
 Do not hold a lease across a frame boundary with `consumers = 1`. Either:
 1. replace `QSGSimpleTextureNode` with a `QSGGeometryNode`/`QSGMaterial` that swaps the sampled
