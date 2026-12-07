@@ -22,6 +22,23 @@ The zip is unsigned (owner decision); SmartScreen may warn on first run. Package
 stayed alive). The installer was **not** rebuilt — Inno Setup is not installed, and the old
 `FerrousStudio-Qt-1.1.6-Setup.exe` in `target\qt-package` predates this build.
 
+## Durable copy (outside the disposable `target\`)
+
+Because `target/` is disposable, the pinned artifact is also stored at:
+
+```
+D:\FerrousStudio-Pins\2026-12-07-dogfood\
+    FerrousStudio-Qt\                     (staged folder, directly runnable)
+    FerrousStudio-Qt-1.1.6-win64.zip      (165.5 MB)
+    FerrousStudio-Qt-1.1.6-win64.zip.sha256
+    PIN.md                                (this document)
+```
+
+Verified after the copy: exe `FD0B9E12…FAFB82A`, zip `B9B8A1EF…CFE7` (both match the table above).
+The git tag `qt-dogfood-2026-12-07` is in this repository's `.git` and survives worktree pruning;
+the copy above survives a `cargo clean` or a fresh checkout.
+
+
 ## What is in it
 
 C3 preview corners (no offscreen mask), the plain-language loudness verdict + target + peaks warning,
