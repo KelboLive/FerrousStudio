@@ -381,6 +381,24 @@ consumer in the 9:16 wedge and the floating Vertical panel. The wedge no longer 
 and the Vertical panel's texture hides while the dock floats (schematic remains); the live vertical
 picture is the docked panel / vertical canvas.
 
+**A/V soak on the Qt shell** (`tools/soak-av.ps1 -Shell qt -Exe ui-qt/build/ferrous_qt.exe -Minutes 2
+-Encoder libx264`, report `ui-qt/build/verify/soak-av-qt.mkv.report.txt`): **PASS**. Container
+122.631 s; h264 High 1920x1080 at measured 60.000/60.000 fps (r/avg), 7353 packets against 7353
+expected = **0.000 % shortfall**; AAC 48 kHz stereo 122.631 s; A/V delta **0.081 s** (gate 0.500);
+start offset 0.000; **no PTS discontinuity**; host GPU mean **3.1 %**, max 8.0 %, 0 samples above
+60 %. The harness stops through the app's own hotkey, so the stop path is exercised end to end.
+
+**Packaging** (`tools/package-qt.ps1`): payload check **passed** (manifest complete, no undeclared
+DLL, imports resolved, 13 licences), the staged executable launched from a temporary clean profile
+and stayed alive, and every FFI/runtime (KDDW, TikTok, VST3, config, OBS import, pre-flight,
+diagnostics, migration, remote, vcam, OBS host) is staged beside it.
+
+**Link soak** (rebuilt `link_soak.exe`, `-Minutes 2 -Codec jpeg85`): **PASS**. Picture latency p50
+**24 ms** / p95 **30 ms** / max 31 ms (p95 limit 250, max 500), **0 unexpected disconnects**, audio
+reached the sink at **0.96x** nominal PCM over 122.47 s. Receiver-memory and send-queue depth stay
+UNMEASURED at 2 min by the harness's own rule (it needs >= 2 min of 1 s samples); the full 30-minute
+run remains the release soak.
+
 ### 2026-12-07 — 1:1 pixel audit, Step 1 (measured geometry, kit and chrome)
 
 Four parallel read-only audits compared every mockup group against the build captures at 1:1,

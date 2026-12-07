@@ -16,6 +16,7 @@ build, run `ferrous_qt`, or commit; the main session integrates and gates each b
 | L6 Transition GPU mix | implemented; 5 engine + 1 FFI + 1 GPU test pass; cost measurement pending |
 | L7 Projector output | implemented; 166/167 assertions pass; per-scene and true N-consumer limits documented |
 | L8 A11y/DPI on the above | done; chip focus ring + AA ink added in the shared kit; TikTok/Home/End and OBS tree-list runtime fixes follow |
+| L9 Package + soak | done; package payload/launch passed; Qt A/V soak 7353/7353 frames, A/V 0.081 s, no PTS gaps, GPU mean 3.1 %; Link soak p95 30 ms, 0 drops (2 min) |
 | Settings staged diff | committed `b8a7a88` |
 | Snapshot / vertical PVW | implemented; snapshots land in Pictures/Ferrous Studio |
 

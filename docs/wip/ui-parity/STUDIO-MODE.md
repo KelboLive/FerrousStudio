@@ -1,7 +1,9 @@
 # Studio mode (L1) — shell wiring
 
-Status: **implemented, not compiled or run** (the lane is not allowed to build; the main session owns
-`cmake --build`, `--verify` and the commit). Base: `ui/modern-shell`, 2026-12-07.
+Status: **implemented, built, run and gated** on `ui/modern-shell` (commit `10c2ca2`; the lane was not
+allowed to build, the main session owns `cmake --build`, `--verify` and the commit). Base:
+`ui/modern-shell`, 2026-12-07. Verified with `--studio-mode`: the preview ring is 1280x720 BGRA8 and
+the pane draws it; evidence `studio-mode-1440x725.png`.
 
 The Rust side is finished (`ferrous_studio_state_json`, `ferrous_studio_set_enabled`,
 `ferrous_scene_set_preview`, `ferrous_studio_trigger`, the `"preview"` shared-ring target, and the

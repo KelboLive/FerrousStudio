@@ -157,41 +157,30 @@ wrap:
   `max(60, scaled(60))` with the title/message/meta heights scaled with it (two 13 px lines used to
   clip in a fixed 60 px row at 200 %).
 
-## 4. Found outside this pass's allow-list (needs its own edit)
+## 4. Found outside this pass's allow-list (fixed by the integrating session)
 
-`ui-qt/FerrousChip.qml` is shared kit and is the one blocker left in this batch:
+`ui-qt/FerrousChip.qml` is shared kit and was the one blocker in this batch. **Applied** in commit
+`10c2ca2` (the patch differs slightly: `Theme.accent` ring at `Theme.focusWidth` margins, `z: 2`):
 
 1. **No visible focus ring.** The chip is `activeFocusOnTab: true` with Return/Space and
-   `Accessible.role/name/checked`, but a `Rectangle` draws no `visualFocus` treatment. Every chip in
-   the new surfaces is an unnamed (for sighted keyboard users) Tab stop: Studio mode, Safe area,
-   Grid, Snapshot, master gain, Devices, master loudness (and any chip added later). Suggested fix,
-   matching `FerrousButton`:
-   ```qml
-   Rectangle {
-       anchors.fill: parent
-       anchors.margins: -(Theme.focusWidth + Theme.space1)   // 4 px; implicitWidth/Height keep layout
-       radius: Theme.pill(height)
-       color: "transparent"
-       border.width: Theme.focusWidth
-       border.color: Theme.focusRing
-       visible: chip.activeFocus
-   }
-   ```
-   (A chip sits inside a `RowLayout`/`Flow`, so the ring must not be in the child geometry; margins
-   keep it out of layout. `activeFocus` also covers a mouse click, which is what `FerrousChip`
-   always drew for hover/press; switching to a keyboard-only reason needs a `focusReason` guard if
-   the kit wants one.)
-2. **Broadcast lit-chip ink is 4.47:1.** `checked || tone === "acc"` paints `Theme.accent` ink on an
-   accent-15 % fill; in Broadcast that is `#ff3b30` on `#371a1a` = 4.47:1 (0.03 under AA at 10 px
-   DemiBold). `Theme.text` on the same fill is 15.85:1. Same file, one ternary.
-3. Latent: `tone: "live"` paints white on `mockLive` #ff4d6d = **3.21:1**. No call site uses it
-   today (the toolbar REC pill is `FerrousButton.liveChip` with dark ink), but the next chip that
-   does will fail; it should use `Theme.accentInk`/dark ink like the button.
+   `Accessible.role/name/checked`, but a `Rectangle` drew no focus treatment. Every chip in the new
+   surfaces was an invisible Tab stop for sighted keyboard users: Studio mode, Safe area, Grid,
+   Snapshot, master gain, Devices, master loudness. The kit now draws the same accent ring
+   `FerrousButton` does while `chip.activeFocus`.
+2. **Broadcast lit-chip ink is 4.47:1** - **fixed**: `checked || tone === "acc"` now paints
+   `Theme.text` (15.85:1 on the accent-15 % fill).
+3. Latent: `tone: "live"` was white on `mockLive` #ff4d6d = **3.21:1** - **fixed** to dark ink
+   `#120306` (no call site used it, so the token is safe to keep).
+
+The count is still **140 stops / 0 unnamed** after the patch; the chain composition shifted (two new
+named Settings pane stops, two TikTok scroll stops) but no stop is unnamed and no contrast case fails.
 
 ## 5. Residual risks (stated, not hidden)
 
-- **Not run**: no build, no `--verify`, no 125/150/200 % capture, no NVDA/Narrator. The parse is the
-  only mechanical check; every focus/name claim above is source review.
+- **Not run by this pass**: no build, no `--verify`, no 125/150/200 % capture, no NVDA/Narrator.
+  The integrating session ran the full suite: **140 stops / 0 unnamed, 0 contrast failures**,
+  a11y cases green on the final tree (`verify-final5.err.log`). The 200 %/125-150 % DPI claims remain
+  source arithmetic until a manual capture; the 200 % mixer band is the known trade-off below.
 - **Mixer master block at 200 % text** in the default ~140 px band: the rows now need 167 px
   (12 margins + 44 top + 9 meter + 12 fader + 26 limiter + 44 keys + 20 gaps). Short of a taller
   band (drag the splitter, the documented 150 % workaround) the last row clips. The alternative —

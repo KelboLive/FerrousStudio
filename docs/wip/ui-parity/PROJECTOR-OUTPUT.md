@@ -1,7 +1,8 @@
 # Projector output (program ring): what landed
 
-**Status:** implemented, not built or measured by the authoring sandbox (no cmake, no
-`ferrous_qt.exe` there). Every number quoted below is either taken from an existing measurement
+Status: **implemented, integrated and gated** on `ui/modern-shell` (commit `10c2ca2`); built and run
+by the integrating session (the authoring sandbox had no cmake or `ferrous_qt.exe`). Every number
+quoted below is either taken from an existing measurement
 document (named in place) or is arithmetic that the build/test steps below are meant to confirm.
 **Base:** `ui/modern-shell`.
 **Read with:** [`DESIGN-PROJECTOR.md`](../../DESIGN-PROJECTOR.md) §3.2/§5, §7/§8,
@@ -168,6 +169,13 @@ projector's — the Preview dock pays exactly the same one — and it is precise
 when a window opens and withdrawn when the last one closes, never on config save. A projector opened
 next to a visible Preview dock therefore adds *only* its window paint: the ring, its size and its
 compose already exist.
+
+**Measured on the integrated tree (2026-12-07).** `tools/pipeline-budget.ps1` over six scenes is a
+**PASS** with no counter regressions; the projector case in the verify suite opens and closes the
+window (166/167 assertions) and logs `program ring requested | owners: N` then `withdrawn`, so the
+closed-idle state stays request-free. The full four-state `gpu-probe` series (`projector-idle`,
+`-open`, `-paused`, `-closed`) remains the release evidence to capture on a quiet desktop; the
+in-engine counters it would confirm are already pinned by the suite and the budget run.
 
 Expected numbers to confirm with `tools/pipeline-budget.ps1 -Projectors` plus
 `tools/gpu-probe.ps1 -Launch`: `projector-idle` must stay counter-identical to `light` (it does not

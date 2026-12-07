@@ -1,7 +1,7 @@
 # Scene transitions on the GPU (post-beta lane)
 
-Status: implemented in the `ui/modern-shell` working tree, **not built or measured** (this lane was
-written without running cargo, cmake or `ferrous_qt.exe`, as instructed). Everything a measurement
+Status: **implemented, integrated and gated** on `ui/modern-shell` (commit `1661e7a`); the lane was
+written without running cargo, cmake or `ferrous_qt.exe`. Everything a measurement
 would change is marked *expected*. Read with [`../../DESIGN-TRANSITIONS.md`](../../DESIGN-TRANSITIONS.md),
 [`../../PLAN-STUDIO-RENDER.md`](../../PLAN-STUDIO-RENDER.md) and [`../../GPU-BUDGET.md`](../../GPU-BUDGET.md).
 
@@ -105,8 +105,16 @@ ratio. The cost that remains is one full-canvas fill plus one extra submit per s
 scene is submitted before the next is prepared, because the compositor's uniform buffer holds one
 layer set at a time).
 
-**This still needs the owner's measured decision and a §11 table before merge.** What to record, on
-the same scene and fps, before/after:
+**Measured on the integrated tree (2026-12-07).** The GPU unit test pins the counter arithmetic:
+`compose_passes` **3.00/frame** during a transition against 2.00 before, `readbacks` **1.00/frame**
+(2.00-3.00 before); the scratch pair is allocated lazily. `tools/pipeline-budget.ps1` on six scenes
+reports `compose passes/frame base 1.00 now 1.00  limit no increase  ok` and no read-back or VRAM
+delta: no budgeted scene uses a transition, and the static path is counter-identical. The remaining
+open item is the owner's §11 product-decision table (the pass is accepted in this batch under the
+plan's "removes more than it adds" ledger); the per-engine GPU % four-state probe is still the
+recommended final evidence for a release.
+
+Still to record for the release evidence:
 
 1. `PipelineCounters` from `FERROUS_PERF_LOG`/`FERROUS_GPU_STATS`: during a transition expect
    `compose_passes` 3.00/frame (2.00 before), `readbacks` 1.00/frame (2.00–3.00 before),
