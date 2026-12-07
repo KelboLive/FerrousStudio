@@ -801,6 +801,28 @@ Rectangle {
                                 Accessible.role: Accessible.StaticText
                                 Accessible.name: qsTr("Vertical preview target")
                             }
+
+                            // Owner D2: there is no second (preview) feed — the engine
+                            // publishes one program ring — so the tile states the empty
+                            // state instead of pretending to show a picture. The mockup's
+                            // live PVW tile is the one thing this architecture cannot draw.
+                            Text {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.bottom: parent.bottom
+                                anchors.leftMargin: 6
+                                anchors.rightMargin: 6
+                                anchors.bottomMargin: 8
+                                visible: !root.verticalCanvas
+                                text: qsTr("Studio Mode off")
+                                color: Theme.muted
+                                font.family: Theme.monoFont
+                                font.pixelSize: Theme.fontMicro
+                                font.letterSpacing: 0.5
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.WordWrap
+                                Accessible.ignored: true
+                            }
                         }
 
                         // `.btn.pri` under the wedge (ui-studio-v4.html:218): 24 px, 10 px
