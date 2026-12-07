@@ -125,7 +125,8 @@ param(
 
     # Keep the isolated temp config and logs after a successful run. The app is
     # still stopped; -Keep never leaves Ferrous running.
-    # Evidence: close this panel after the layout applies (e.g. "preview").
+    # Evidence: close this panel after the layout applies (e.g. "preview"). Qt shell only; it
+    # applies to every Qt soak, with or without -Encoder (it used to be dropped without one).
     [string]$HidePanel = "",
     # Evidence: record this collection instead of the shell's default (schema: collections/Default.json).
     [string]$CollectionFile = "",
@@ -2134,11 +2135,20 @@ try {
         $seedPath = Join-Path $WorkDir "soak-settings.json"
         [System.IO.File]::WriteAllText($seedPath, $seed)
         $startParams.ArgumentList = @("--settings", $seedPath)
-    if ($HidePanel) {
-        $startParams.ArgumentList += @("--hide-panel", $HidePanel)
-        Write-Step ("hidden panel: {0} (evidence: an unshown preview must not compose)" -f $HidePanel)
-    }
         Write-Step ("settings seed: {0} preset {1} quality {2} -> {3}" -f $Encoder, $Preset, $Quality, $seedPath)
+    }
+    # --hide-panel is a Qt-shell argument (ui-qt/main.cpp). This block used to sit inside the
+    # encoder-seed branch above, so a `qt` soak without -Encoder silently dropped the flag; it now
+    # applies to every Qt soak. The egui shell has no such argument, so it stays Qt-only, which is
+    # also what the old code did for egui (ignore it).
+    if ($ShellMode -eq "qt" -and $HidePanel) {
+        $hideArgs = @("--hide-panel", $HidePanel)
+        $startParams.ArgumentList = if ($startParams.ContainsKey("ArgumentList")) {
+            @($startParams.ArgumentList) + $hideArgs
+        } else {
+            $hideArgs
+        }
+        Write-Step ("hidden panel: {0} (evidence: an unshown preview must not compose)" -f $HidePanel)
     }
     if ($script:DeviceLossActive) {
         # The hook is process environment and is read once at start. Keep the

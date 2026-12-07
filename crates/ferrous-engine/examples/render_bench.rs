@@ -1,5 +1,15 @@
 //! Render-loop frame pacing and per-stage cost under a realistic load.
-//! `cargo run --release -p ferrous-engine --example render_bench -- [secs] [cpu|gpu] [light|heavy|4k|static|filters|encode]`
+//! `cargo run --release -p ferrous-engine --example render_bench -- [secs] [cpu|gpu] [scene] [--warmup <sec>] [--json <path>]`
+//!
+//! Arguments:
+//!
+//! - `secs`: measured seconds (default 10).
+//! - `cpu|gpu`: renderer (default `cpu`).
+//! - `scene`: the scene name (default `light`; see the list below).
+//! - `--warmup <sec>`: seconds slept before the counters are read (default 3, the fixed warm-up this
+//!   bench used to hard-code), so a caller can control what `tools/bench-all.ps1 -WarmupSec` means.
+//! - `--json <path>`: also write the same rows as machine-readable JSON (schema
+//!   `ferrous.render-bench`, version 1). The human lines below are unchanged: `tools/` parses them.
 //!
 //! light: 1080p60 canvas, a moving full-screen source (stand-in for game
 //!        capture), a scaled overlay, text, preview on.
@@ -45,6 +55,7 @@
 //!        eager enabled-but-unheld ring separately (`prewarm=true`); that variant is reported, not
 //!        gated, because the forced base compose is real and is not a projector compose.
 #![allow(clippy::field_reassign_with_default)]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ferrous_core::{
@@ -55,10 +66,117 @@ use ferrous_core::{
 use ferrous_engine::{
     CanvasTarget, Engine, PreviewConfig, SharedPreviewConfig, SharedPreviewFormat, FRAME_STAGES,
 };
+use serde_json::{json, Map, Value};
 
 fn pct(v: &mut [f32], p: f32) -> f32 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[((v.len() - 1) as f32 * p) as usize]
+}
+
+/// Rounds to 3 decimals for the JSON document; the human lines keep their own formatting.
+fn round3(v: f32) -> f64 {
+    (f64::from(v) * 1000.0).round() / 1000.0
+}
+
+/// Rounds a byte-derived MB value to 2 decimals (the document's VRAM fields).
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// What the command line asked for. Positionals keep their documented order and meaning; the two
+/// flags may appear anywhere and are removed before the positionals are read.
+struct BenchArgs {
+    secs: u64,
+    gpu: bool,
+    scene: String,
+    warmup_secs: u64,
+    json: Option<PathBuf>,
+}
+
+fn print_usage() {
+    println!(
+        "usage: render_bench [secs] [cpu|gpu] [scene] [--warmup <sec>] [--json <path>]\n\
+         \n\
+         scenes: light static filters heavy 4k encode studio projector1 projector2 projector3\n\
+         \x20       projector-idle multiview (default light)\n\
+         --warmup <sec>  seconds slept before the counters are read (default 3)\n\
+         --json <path>   also write the rows as JSON (ferrous.render-bench v1)"
+    );
+}
+
+fn parse_args(raw: impl IntoIterator<Item = String>) -> BenchArgs {
+    let mut positional: Vec<String> = Vec::new();
+    let mut warmup_secs = 3u64;
+    let mut json = None;
+    let mut it = raw.into_iter();
+    while let Some(arg) = it.next() {
+        if let Some(rest) = arg.strip_prefix("--warmup=") {
+            match rest.trim_end_matches('s').parse::<u64>() {
+                Ok(secs) => warmup_secs = secs,
+                Err(_) => {
+                    eprintln!(
+                        "render_bench: --warmup needs a whole number of seconds, got '{rest}'"
+                    );
+                    std::process::exit(2);
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("--json=") {
+            if rest.is_empty() {
+                eprintln!("render_bench: --json needs a path");
+                std::process::exit(2);
+            }
+            json = Some(PathBuf::from(rest));
+            continue;
+        }
+        match arg.as_str() {
+            "--warmup" => match it.next() {
+                Some(value) => match value.trim_end_matches('s').parse::<u64>() {
+                    Ok(secs) => warmup_secs = secs,
+                    Err(_) => {
+                        eprintln!(
+                            "render_bench: --warmup needs a whole number of seconds, got '{value}'"
+                        );
+                        std::process::exit(2);
+                    }
+                },
+                None => {
+                    eprintln!("render_bench: --warmup needs a number of seconds");
+                    std::process::exit(2);
+                }
+            },
+            "--json" => match it.next() {
+                Some(value) if !value.is_empty() => json = Some(PathBuf::from(value)),
+                _ => {
+                    eprintln!("render_bench: --json needs a path");
+                    std::process::exit(2);
+                }
+            },
+            "--help" | "-h" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            _ => positional.push(arg.clone()),
+        }
+    }
+    let secs = positional
+        .first()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+    let gpu = positional.get(1).is_some_and(|s| s == "gpu");
+    let scene = positional
+        .get(2)
+        .map(String::as_str)
+        .unwrap_or("light")
+        .to_string();
+    BenchArgs {
+        secs,
+        gpu,
+        scene,
+        warmup_secs,
+        json,
+    }
 }
 
 /// Top-left of the animated box over a `canvas` at time `t` seconds. Slow enough that the
@@ -177,16 +295,17 @@ fn ring_vram_mb(previews: impl IntoIterator<Item = Option<ferrous_engine::Shared
 }
 
 fn main() {
-    let a: Vec<String> = std::env::args().collect();
-    let secs: u64 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
-    let gpu = a.get(2).is_some_and(|s| s == "gpu");
+    let args = parse_args(std::env::args().skip(1));
+    let secs = args.secs;
+    let gpu = args.gpu;
+    let warmup_secs = args.warmup_secs;
+    let scene = args.scene.as_str();
     // This bench prints the compose pass GPU time, so it is a stats consumer: turn timestamp
     // collection on at startup (P1-4's gate is off by default; the engine reads this once). An
     // explicit `FERROUS_GPU_STATS=0` is respected, so the gate can be A/B measured in one build.
     if gpu && std::env::var_os("FERROUS_GPU_STATS").is_none() {
         std::env::set_var("FERROUS_GPU_STATS", "1");
     }
-    let scene = a.get(3).map(String::as_str).unwrap_or("light");
     let heavy = scene == "heavy";
     // 4K canvas -> 1080p output: the shape P0-6 changes, kept here so the pipeline counters can
     // show the compose pass and copy cost at both ends of that decision.
@@ -620,7 +739,11 @@ fn main() {
             None,
         )
     });
-    std::thread::sleep(Duration::from_secs(3)); // warm up
+    if warmup_secs > 0 {
+        // `--warmup` (default 3 s, the value this bench used to hard-code) lets the caller decide
+        // what is discarded before the counters are read.
+        std::thread::sleep(Duration::from_secs(warmup_secs));
+    }
     let (pipe_before, pipe_frames_before) = engine.pipeline_counters();
     let lag0 = engine.status().lagged_frames;
     if static_mix {
@@ -652,47 +775,116 @@ fn main() {
     let (imean, wmean) = (mean(&iv), mean(&wk));
     let isd = (iv.iter().map(|x| (x - imean).powi(2)).sum::<f32>() / iv.len() as f32).sqrt();
     let late = iv.iter().filter(|x| **x > 16.67 * 1.5).count();
+    let frame_p99 = pct(&mut iv, 0.99);
+    let frame_max = iv.last().copied().unwrap_or(0.0);
+    let work_p95 = pct(&mut wk.clone(), 0.95);
+    let work_p99 = pct(&mut wk.clone(), 0.99);
+    wk.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let work_max = wk.last().copied().unwrap_or(0.0);
+    let lagged = st.lagged_frames - lag0;
     println!(
-        "{} {:<5} | {} | frame interval {imean:.2} ms (sd {isd:.2}, p99 {:.1}, max {:.1}), >25ms: {late} | work mean {wmean:.2} p95 {:.2} p99 {:.2} max {:.2} ms | lagged {}",
+        "{} {:<5} | {} | frame interval {imean:.2} ms (sd {isd:.2}, p99 {frame_p99:.1}, max {frame_max:.1}), >25ms: {late} | work mean {wmean:.2} p95 {work_p95:.2} p99 {work_p99:.2} max {work_max:.2} ms | lagged {lagged}",
         if gpu { "GPU" } else { "CPU" },
         if uhd { "4k" } else { scene },
         st.renderer,
-        pct(&mut iv, 0.99), iv.last().copied().unwrap_or(0.0),
-        pct(&mut wk.clone(), 0.95),
-        pct(&mut wk.clone(), 0.99), { wk.sort_by(|a, b| a.partial_cmp(b).unwrap()); wk.last().copied().unwrap_or(0.0) },
-        st.lagged_frames - lag0,
     );
+    let mut stages_json: Map<String, Value> = Map::new();
     for (i, name) in FRAME_STAGES.iter().enumerate() {
         let mut v: Vec<f32> = ft.iter().map(|f| f.stages_ms[i]).collect();
         let m = mean(&v);
-        println!(
-            "    {name:<18} mean {m:6.2} ms  p99 {:6.2}  max {:6.2}",
-            pct(&mut v, 0.99),
-            v.last().copied().unwrap_or(0.0)
+        let p99 = pct(&mut v, 0.99);
+        let max = v.last().copied().unwrap_or(0.0);
+        println!("    {name:<18} mean {m:6.2} ms  p99 {p99:6.2}  max {max:6.2}");
+        stages_json.insert(
+            (*name).to_string(),
+            json!({ "meanMs": round3(m), "p99Ms": round3(p99), "maxMs": round3(max) }),
         );
     }
+    let mut gpu_json = Value::Null;
     let mut gpu: Vec<f32> = ft.iter().filter_map(|f| f.gpu_ms).collect();
     if !gpu.is_empty() {
+        let gpu_samples = gpu.len();
         let m = mean(&gpu);
+        let p95 = pct(&mut gpu, 0.95);
+        let max = gpu.last().copied().unwrap_or(0.0);
         println!(
-            "    {:<18} mean {m:6.2} ms  p95 {:6.2}  max {:6.2}",
+            "    {:<18} mean {m:6.2} ms  p95 {p95:6.2}  max {max:6.2}",
             "compose GPU",
-            pct(&mut gpu, 0.95),
-            gpu.last().copied().unwrap_or(0.0)
         );
+        gpu_json = json!({
+            "meanMs": round3(m),
+            "p95Ms": round3(p95),
+            "maxMs": round3(max),
+            "samples": gpu_samples,
+        });
     }
     let pipe_frames = pipe_frames_after.saturating_sub(pipe_frames_before);
     let pipe = pipe_after.since(&pipe_before);
-    if pipe_frames == 0 {
+    let pipe_json = if pipe_frames == 0 {
         println!("    pipe/frame: counters unavailable (render thread not sampling)");
+        json!({ "frames": 0, "available": false })
     } else {
         println!("    pipe/frame: {}", pipe.summary(pipe_frames));
-    }
+        let frames = pipe_frames as f64;
+        let per = |v: u64| ((v as f64 / frames) * 1000.0).round() / 1000.0;
+        let mb = |v: u64| ((v as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
+        json!({
+            "frames": pipe_frames,
+            "available": true,
+            "compose": { "width": pipe.compose_width, "height": pipe.compose_height },
+            "passesPerFrame": {
+                "compose": per(pipe.compose_passes),
+                "filter": per(pipe.filter_passes),
+                "nv12": per(pipe.nv12_passes),
+                "sourceNv12": per(pipe.source_nv12_passes),
+                "total": per(
+                    pipe.compose_passes
+                        + pipe.filter_passes
+                        + pipe.nv12_passes
+                        + pipe.source_nv12_passes,
+                ),
+            },
+            "layerDrawsPerFrame": per(pipe.layer_draws),
+            "copiesPerFrame": {
+                "canvas": per(pipe.canvas_copies),
+                "slot": per(pipe.encoder_slot_copies),
+                "repeat": per(pipe.repeat_copies),
+            },
+            "readbacksPerFrame": {
+                "total": per(pipe.readbacks),
+                "bgra": per(pipe.bgra_readbacks),
+            },
+            "vpBlitsPerFrame": per(pipe.video_processor_blits),
+            "encodeSubmitsPerFrame": per(pipe.encode_submits),
+            "sessions": pipe.encoder_sessions,
+            "vramMB": {
+                "total": mb(pipe.vram_bytes),
+                "encoder": mb(pipe.vram_encoder_bytes),
+                "nv12": mb(pipe.vram_nv12_bytes),
+                "spare": mb(pipe.vram_spare_bytes),
+            },
+            "counters": {
+                "composePasses": pipe.compose_passes,
+                "filterPasses": pipe.filter_passes,
+                "nv12Passes": pipe.nv12_passes,
+                "sourceNv12Passes": pipe.source_nv12_passes,
+                "canvasCopies": pipe.canvas_copies,
+                "slotCopies": pipe.encoder_slot_copies,
+                "repeatCopies": pipe.repeat_copies,
+                "readbacks": pipe.readbacks,
+                "bgraReadbacks": pipe.bgra_readbacks,
+                "vpBlits": pipe.video_processor_blits,
+                "encodeSubmits": pipe.encode_submits,
+            },
+        })
+    };
+    let mut studio_json = Value::Null;
     if studio {
         let preview = engine.shared_target(CanvasTarget::Preview);
         let ring_mb = |p: &ferrous_engine::SharedPreview| {
             3.0 * f64::from(p.width) * f64::from(p.height) * 4.0 / (1024.0 * 1024.0)
         };
+        let ring_mb_value = preview.as_ref().map(ring_mb).unwrap_or(0.0);
         println!(
             "    studio: held={} preview_generation={:?} preview_serial={:?} preview={:?}x{:?} ({:.1} MB of ring) preview GPU {:?} ms",
             _studio_lease.is_some(),
@@ -700,10 +892,20 @@ fn main() {
             preview.as_ref().map(|p| p.serial),
             preview.as_ref().map(|p| p.width),
             preview.as_ref().map(|p| p.height),
-            preview.as_ref().map(ring_mb).unwrap_or(0.0),
+            ring_mb_value,
             st.preview_gpu_ms,
         );
+        studio_json = json!({
+            "held": _studio_lease.is_some(),
+            "previewGeneration": preview.as_ref().map(|p| p.generation),
+            "previewSerial": preview.as_ref().map(|p| p.serial),
+            "previewWidth": preview.as_ref().map(|p| p.width),
+            "previewHeight": preview.as_ref().map(|p| p.height),
+            "ringMB": round2(ring_mb_value),
+            "previewGpuMs": st.preview_gpu_ms.map(round3),
+        });
     }
+    let mut projector_json = Value::Null;
     if let Some(row) = projector {
         let preview = engine.shared_target(CanvasTarget::Preview);
         let target_exists = !row.multiview && projector_configured;
@@ -724,6 +926,7 @@ fn main() {
         } else {
             "not published".to_string()
         };
+        let mut gpu_stats = Value::Null;
         let gpu_text = if projector_gpu_samples.is_empty() {
             "none (no side compose sampled)".to_string()
         } else {
@@ -731,6 +934,12 @@ fn main() {
             let m = mean(&v);
             let p95 = pct(&mut v, 0.95);
             let max = v.last().copied().unwrap_or(0.0);
+            gpu_stats = json!({
+                "meanMs": round3(m),
+                "p95Ms": round3(p95),
+                "maxMs": round3(max),
+                "composes": projector_gpu_samples.len(),
+            });
             format!(
                 "mean {m:.3} p95 {p95:.3} max {max:.3} ms over {} composes",
                 projector_gpu_samples.len()
@@ -743,6 +952,18 @@ fn main() {
             projector_lease.is_some(),
             projector_prewarm,
         );
+        projector_json = json!({
+            "requested": row.requested,
+            "modeled": modeled,
+            "unavailable": unavailable,
+            "idle": row.idle,
+            "multiview": row.multiview,
+            "held": projector_lease.is_some(),
+            "prewarm": projector_prewarm,
+            "target": target_text,
+            "ringMB": round2(ring_mb),
+            "previewComposeGpuMs": gpu_stats,
+        });
         if unavailable > 0 {
             let reason = if row.multiview {
                 "the multiview grid compose is not in this build"
@@ -755,6 +976,57 @@ fn main() {
                 "    projectors-unavailable: {unavailable} of {} ({reason})",
                 row.requested
             );
+        }
+    }
+    if let Some(path) = args.json.clone() {
+        let unix_time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let doc = json!({
+            "schema": "ferrous.render-bench",
+            "version": 1,
+            "unixTime": unix_time,
+            "scene": if uhd { "4k" } else { scene },
+            "renderer": st.renderer,
+            "gpu": gpu,
+            "warmupSec": warmup_secs,
+            "measureSec": secs,
+            "frames": n,
+            "frame": {
+                "intervalMs": {
+                    "mean": round3(imean),
+                    "sd": round3(isd),
+                    "p99": round3(frame_p99),
+                    "max": round3(frame_max),
+                    "over25ms": late,
+                },
+                "workMs": {
+                    "mean": round3(wmean),
+                    "p95": round3(work_p95),
+                    "p99": round3(work_p99),
+                    "max": round3(work_max),
+                },
+                "lagged": lagged,
+            },
+            "stagesMs": Value::Object(stages_json),
+            "composeGpuMs": gpu_json,
+            "pipe": pipe_json,
+            "studio": studio_json,
+            "projector": projector_json,
+        });
+        match serde_json::to_string_pretty(&doc) {
+            Ok(text) => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                if let Err(e) = std::fs::write(&path, text + "\n") {
+                    eprintln!("render_bench: could not write {}: {e}", path.display());
+                }
+            }
+            Err(e) => eprintln!("render_bench: could not serialise the JSON result: {e}"),
         }
     }
     if let Some(dir) = record_dir {
