@@ -200,6 +200,62 @@ grows and the memory is already bounded in practice (verify with `FERROUS_LINK_S
 **Risk.** A picture could be missing for one tick when a source is re-shown (it already can be, up to
 150 ms). No pixel/audio/protocol change.
 
+**Measured tool (C4/C5).** `tools/link-idle-check.ps1` drives both measurements without a build. It
+starts only `link_soak.exe` (no `ferrous_qt`), takes a free port and its own state paths, and
+resolves the receiver's pid from the process command line (this run's `--state` path plus
+`--role receiver`), so a soak from another lane on the same box is never sampled.
+
+```powershell
+pwsh -File tools/link-idle-check.ps1                                     # C5 idle: 40 s, pause at 15 s for 10 s
+pwsh -File tools/link-idle-check.ps1 -Mode overload                      # C4: 2 min at 1080p120
+pwsh -File tools/link-idle-check.ps1 -Mode overload -OverloadPreset uhd  # C4: 2 min at 3840x2160@60
+pwsh -File tools/link-idle-check.ps1 -DryRun                             # argv only, nothing executed
+```
+
+The flags are the harness's own (`Opts::parse`, `crates/ferrous-link/examples/link_soak.rs:192-299`;
+there is no `--help`, an unknown argument exits 2): `--role sender|receiver --port --target --state
+--codec --seconds --display-fps --pause-poll-at --pause-poll-for` (plus `--width/--height/--fps`).
+
+`-Mode idle` (default) runs the sender for `-Seconds` (40) and the receiver for `-Seconds 5` with
+`--pause-poll-at 15 --pause-poll-for 10`:
+
+| Gate | Threshold | Falsifier (a FAIL means) |
+|---|---|---|
+| idle skips rise | `frames_idle_skipped` increases during the pause | the receive loop never took the idle path, so an un-drawn source still decodes every picture |
+| decode flat while paused | `abs(frames_decoded delta) <= 1` from pause+2 s to resume | decode workers kept producing for nobody (C5 is not fixed) |
+| picture after resume | a decoded frame / new picture within 1 s of `poll_resumed` (+0.1 s for the 1 Hz series) | the source stays black after the consumer returns |
+| stale frame polls | final `stale_frame_polls == 0` | a picture outlived the link during the pause |
+| working set release | WorkingSet64 drops >= 100 MB from the 10 s pre-pause peak | **PASS or UNMEASURED, never FAIL**: the OS/`FramePool` may hold the released pages; the idle skips are the evidence that the ring was released |
+
+`frames_received` is reported beside `frames_decoded`: it keeps rising while decoding is flat, which
+is what proves the pause is consumer-side rather than a dead socket. `audio_chunks_dropped` in the
+same window is reported for C9 but not gated here.
+
+`-Mode overload` runs `tools/soak-link.ps1 -Minutes 2 -Fps 120 -Keep` (or `-Width 3840 -Height 2160
+-Fps 60`) and reads its `report.json`:
+
+| Gate | Threshold | Falsifier |
+|---|---|---|
+| hand-off p95 | < 150 ms PASS, 150-250 ms WARN, >= 250 ms FAIL | the sender backlog is visible to the receiver (C4 not fixed) |
+| hand-off max | < 500 ms | one picture was parked for half a second |
+| send-queue budget | the soak's "send-queue depth" check is PASS | the app-level queue budget was exceeded |
+| frames_skipped | > 0, read from the kept `sender-*.jsonl` (`report.json` has no such number) | the source never outran the encoder, so the drop path was not exercised — use `-OverloadPreset uhd` |
+| no unexpected disconnect | the soak's check is PASS | the overload killed the link instead of shedding frames |
+
+The soak's animated encode-rate criterion is expected to read FAIL/UNMEASURED here (the source is
+deliberately faster than the encoder) and is printed as INFO, never enforced. The soak's `RESULT`
+and exit code are recorded but do not decide this check.
+
+Both modes write `idle.json` / `overload.json` (schema `ferrous.link-idle-check` v1): `mode`, `run`,
+`thresholds`, `checks[]` (`name`/`status`/`detail`), the `numbers` behind each gate, `verdict` and
+`exitCode` (0 pass, 1 a gate failed, 2 setup). Raw JSONL and logs are kept on a failure and with
+`-Keep`, removed on a pass.
+
+**What still needs a second machine.** The working-set drop is only trustworthy on an idle OS, and
+the 100 MB release can be masked by page retention here (hence UNMEASURED). The overload hand-off is
+a loopback number with the encoder and the decoder sharing the box's cores (caveat 1), so C4's 150 ms
+target has to be repeated on the `CHECKLIST.md` pair with a real NIC before it is claimed.
+
 ---
 
 ### C6 — Lossless decode allocates and zero-fills 8.3 MB per frame (the JPEG and stream paths pool)
