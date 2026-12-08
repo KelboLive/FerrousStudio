@@ -2053,6 +2053,54 @@ the `valid` meaning. Deterministic reproductions at unit level:
 0.5; no tick is `None`) and `level_tap_tests::one_accumulation_is_taken_by_exactly_one_reader` (8
 racing readers, exactly one takes it). Evidence: `cargo test -p ferrous-ffi --lib` 119/119 and 10
 consecutive runs of the failing test (10/10) afterwards; `cargo test -p ferrous-audio` 65 passed (2 ignored benches).
+#### The Voicemeeter open/error spin (2026-12-08): a bounded reopen schedule
+
+A capture-probe log showed **980 `audio stream error` lines in 2 000 log lines** (~10/s, continuous)
+with the desktop device on `VB-Audio Voicemeeter VAIO` (480-frame buffer). Each cycle was
+`desktop audio: ...` (open succeeded) followed immediately by `audio stream error: A buffer underrun
+or overrun occurred`.
+
+**Cause.** `watch_device` clears the open backoff on a successful open (`Ok(_) => retry = None`).
+This device **opens successfully and then errors from the cpal callback a moment later**, so the
+50 ms tick saw the error flag, reopened (success, backoff cleared), and the next tick repeated. The
+5 s `DEVICE_RETRY` only ever applied to a failed *open*, which this never was.
+
+**Fix: a reopen-after-error schedule separate from the open backoff** (`ReopenState`, one per slot,
+keyed by target):
+
+| consecutive reopen (after an error) | wait before it |
+|---|---|
+| 1, 2 | none (a device re-enumerating needs a moment) |
+| 3 | 250 ms |
+| 4 | 1 s |
+| 5 | 5 s |
+| 6th error observation | **give up** |
+
+* **Give up** marks the slot honestly: `open = None`, `error = "keeps failing: <sentence>"`, the
+  loss counted, the channel inactive, the dead stream dropped (so its callback cannot keep logging),
+  and **one** notice. The sentence names the device and what to do:
+  `"VB-Audio Voicemeeter VAIO (NO EQ)" keeps returning a stream error after 5 reopens in a row; not reopening it again. Check it in Windows sound settings, or choose another device in Settings (desktop audio device)`.
+* The 1 s poll **does not resurrect** a gave-up target (`step_key` + `ReopenState::gave_up_for`):
+  a FallBack/Return to the same device is skipped, so the slot stays silent and explained.
+* **A different target is never delayed**: the guard resets when the target label changes, so a real
+  unplug's fallback to the default, or the device returning by label, opens at once. A user switch
+  (settings command) also resets the guard and both backoffs.
+* **A stream that survives 5 s resets the count**: the next error is a new fault and gets the two
+  fast retries again. The open time is consumed when an error is observed, so waiting out a 5 s
+  backoff cannot be mistaken for a healthy stream.
+
+**Before/after log rate.** Before: one open + one error per 50 ms tick, observed ~10 lines/s for as
+long as the app ran (980 lines in the captured window). After: 5 opens + 5 stream errors + 1 give-up
+warning in ~6.5 s (attempts at 0, 0.05, 0.35, 1.4, 6.45 s), then **0 lines/s** until the user picks a
+device or the default changes to another one.
+
+**Tests** (`cargo test -p ferrous-audio`): `the_reopen_delay_is_two_fast_tries_then_250ms_1s_5s`;
+`an_open_that_errors_immediately_is_bounded_then_given_up` (simulated at the 50 ms tick: exactly 5
+reopens in 10 s, one give-up, then `Ignored`); `a_single_error_recovers_on_the_first_retry` (and a
+healthy 5 s stream resets the count); `a_different_target_is_not_delayed_by_the_failing_targets_backoff`;
+`the_give_up_notice_names_the_device_and_what_to_do`; `giving_up_marks_the_slot_and_notifies_once_with_the_device`
+(`open = None`, `"keeps failing: …"`, one notice); `the_poll_target_is_the_device_it_would_open`
+(the skip rule). The fake-OS watchdog tests and the 10 000-read meter guard still pass.
 ### 14.16 L3 - the bandwidth-saving configuration is no longer the expensive one (**done; pair run owed**)
 
 #### What existed before

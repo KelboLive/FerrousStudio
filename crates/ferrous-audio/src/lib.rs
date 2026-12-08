@@ -570,7 +570,7 @@ pub struct DeviceSlotState {
     pub lost: u64,
     /// A device we fell back from came back and was reopened.
     pub returned: u64,
-    /// The last open error (cleared on success).
+    /// The last open/stream error, or why the slot gave up reopening (cleared on a successful open).
     pub error: Option<String>,
 }
 
@@ -590,6 +590,141 @@ pub(crate) enum DeviceStep {
     },
     /// The stream reported an error (a driver/format change): reopen the current target.
     Reopen,
+}
+
+/// How many consecutive **reopen-after-error** attempts one target gets before the watchdog gives
+/// up on it (AUDIT-LINK-FULL §14.15).
+///
+/// A device that is genuinely re-enumerating (a driver restart, a USB interface redetecting) needs
+/// no wait for the first couple of tries. A device that opens and immediately errors on every open
+/// (VB-Audio Voicemeeter VAIO at a 480-frame buffer was the report) must not be reopened at the
+/// 50 ms tick rate: the error callback would log ~20 lines a second for ever. Five attempts, with
+/// the delay below, are enough to cover a re-enumeration and bounded to a few seconds.
+pub(crate) const REOPEN_MAX_ATTEMPTS: u32 = 5;
+
+/// A stream that survives this long resets the consecutive-failure count: the next error is a new
+/// fault, not a continuation of an open-error loop.
+pub(crate) const STREAM_HEALTHY: Duration = Duration::from_secs(5);
+
+/// The wait before the `attempt`-th consecutive reopen-after-error (1-based): two immediate
+/// attempts, then 250 ms, 1 s, 5 s. After `REOPEN_MAX_ATTEMPTS` the target is given up, not
+/// delayed, so the schedule is bounded by `attempts`, not by wall time.
+pub(crate) fn reopen_delay(attempt: u32) -> Duration {
+    match attempt {
+        0..=2 => Duration::ZERO,
+        3 => Duration::from_millis(250),
+        4 => Duration::from_secs(1),
+        _ => Duration::from_secs(5),
+    }
+}
+
+/// What the watchdog should do with an observed stream error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReopenAction {
+    /// The wait is over: open the target now (and count the attempt).
+    Retry,
+    /// Not due yet: keep the error flagged and try on a later tick.
+    Wait,
+    /// The target has failed enough times: stop reopening it and tell the user once.
+    GiveUp,
+    /// Already given up (a late error from the dead stream): drop the flag silently.
+    Ignored,
+}
+
+/// Consecutive reopen-after-error bookkeeping for one slot, keyed by target (AUDIT-LINK-FULL
+/// §14.15). Times are the device thread's monotonic milliseconds.
+#[derive(Default)]
+pub(crate) struct ReopenState {
+    /// The target (device label, or "" for the system default) the count belongs to.
+    key: String,
+    /// Reopen attempts since the last healthy stream or target change.
+    attempts: u32,
+    /// No attempt before this time (`None` = due now).
+    next_at_ms: Option<u64>,
+    /// When the current stream was opened, to reset after `STREAM_HEALTHY`.
+    opened_at_ms: Option<u64>,
+    /// Gave up on this target: no more reopens until it changes or a stream survives.
+    gave_up: bool,
+}
+
+impl ReopenState {
+    /// One observed stream error for `key` at `now_ms`. Pure, so the schedule is tested without a
+    /// sound card or a clock.
+    pub(crate) fn on_error(&mut self, key: &str, now_ms: u64) -> ReopenAction {
+        // A different target is a different problem: a real unplug's fallback, or the device coming
+        // back by label, must never be delayed by the failing target's backoff.
+        if self.key != key {
+            *self = Self {
+                key: key.to_string(),
+                ..Self::default()
+            };
+        }
+        // The stream that just failed is dead: take its open time. If it had been alive long
+        // enough, this is a new fault and the count starts over; either way there is no live
+        // stream to judge on the ticks that follow while a backoff is pending.
+        if let Some(t) = self.opened_at_ms.take() {
+            if now_ms.saturating_sub(t) >= STREAM_HEALTHY.as_millis() as u64 {
+                self.attempts = 0;
+                self.next_at_ms = None;
+                self.gave_up = false;
+            }
+        }
+        if self.gave_up {
+            return ReopenAction::Ignored;
+        }
+        let attempt = self.attempts + 1;
+        if attempt > REOPEN_MAX_ATTEMPTS {
+            self.gave_up = true;
+            return ReopenAction::GiveUp;
+        }
+        let due = *self
+            .next_at_ms
+            .get_or_insert_with(|| now_ms + reopen_delay(attempt).as_millis() as u64);
+        if now_ms < due {
+            return ReopenAction::Wait;
+        }
+        self.next_at_ms = None;
+        self.attempts = attempt;
+        ReopenAction::Retry
+    }
+
+    /// Records that an open succeeded at `now_ms`; a stream that then survives `STREAM_HEALTHY`
+    /// resets the count at its next error.
+    pub(crate) fn opened(&mut self, now_ms: u64) {
+        self.opened_at_ms = Some(now_ms);
+    }
+
+    /// Whether this slot gave up on exactly `key`: the poll must not quietly reopen it through a
+    /// FallBack/Return. A different target (a new default, the user's other device) is allowed.
+    pub(crate) fn gave_up_for(&self, key: &str) -> bool {
+        self.gave_up && self.key == key
+    }
+}
+
+/// The device a poll step would open, as the key the reopen guard uses: the label for a named
+/// device, the (current or new) system default for Follow/FallBack.
+fn step_key(step: &DeviceStep, state: &DeviceSlotState, default: Option<&str>) -> Option<String> {
+    match step {
+        DeviceStep::Nothing => None,
+        DeviceStep::Follow(_) | DeviceStep::FallBack { .. } => default.map(str::to_string),
+        DeviceStep::Return { device } => Some(device.clone()),
+        DeviceStep::Reopen => state.open.clone().or_else(|| state.selected.clone()),
+    }
+}
+
+/// The one user-visible sentence when a target is given up: which device, how many times, and what
+/// the user can do. It is the slot's `error` and the notice text (AUDIT-LINK-FULL §14.15).
+pub(crate) fn device_failure_message(kind: DeviceKind, target: Option<&str>) -> String {
+    let who = match target {
+        Some(label) => format!("\"{label}\""),
+        None => "the system default audio device".to_string(),
+    };
+    format!(
+        "{who} keeps returning a stream error after {REOPEN_MAX_ATTEMPTS} reopens in a row; not \
+         reopening it again. Check it in Windows sound settings, or choose another device in \
+         Settings ({})",
+        kind.label()
+    )
 }
 
 /// One user-visible device event (AUDIT-LINK-FULL §14.15): what happened, on which slot, and whether
@@ -1161,6 +1296,18 @@ impl Mixer {
         self.push_device_notice(kind, message, true);
     }
 
+    /// Records that the watchdog gave up on the open stream: the slot is honestly silent (no open
+    /// device) and the reason is the slot's `error` and one notice naming the device (§14.15). The
+    /// user's selection is kept, so picking it again (or a different device) is still possible.
+    pub(crate) fn note_device_failure(&self, kind: DeviceKind, message: String) {
+        let mut watch = self.watch.lock();
+        let state = &mut watch.slots[kind.index()];
+        state.open = None;
+        state.error = Some(format!("keeps failing: {message}"));
+        state.lost += 1;
+        push_notice(&mut watch, kind, message, true);
+    }
+
     /// Switches the input (Mic/Aux), output (Desktop Audio loopback) or monitoring device.
     ///
     /// `device` is a label from [`list_input_devices`] / [`list_output_devices`]; `None` selects
@@ -1404,6 +1551,14 @@ impl AudioEngine {
                     const TICK: Duration = Duration::from_millis(50);
                     let mut last_poll = Instant::now();
                     let mut retry: [Option<(String, Instant)>; 3] = Default::default();
+                    // The reopen-after-error schedule is separate from `retry` (which covers failed
+                    // *opens*): a stream that opens and then errors immediately would clear the
+                    // open backoff on every success, which is exactly the VB-Audio loop this
+                    // prevents (AUDIT-LINK-FULL §14.15).
+                    let mut reopen: [ReopenState; 3] =
+                        std::array::from_fn(|_| ReopenState::default());
+                    let clock = Instant::now();
+                    let now_ms = || clock.elapsed().as_millis() as u64;
                     // A capture channel the settings turned off is not watched: it has no stream to
                     // lose, and the watchdog must never open a device the user disabled.
                     let watched = [settings.mic_enabled, settings.desktop_enabled, true];
@@ -1422,29 +1577,63 @@ impl AudioEngine {
                                 );
                                 // The caller may have stopped waiting (timeout); that is fine.
                                 let _ = command.reply.send(result);
+                                // A deliberate switch starts from a clean slate: neither the old
+                                // target's open backoff nor its reopen count follows the new one.
+                                let k = command.kind.index();
+                                reopen[k] = ReopenState::default();
+                                retry[k] = None;
+                                failed[k].store(false, Ordering::Relaxed);
                             }
                             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                         }
                         for kind in DeviceKind::ALL {
-                            let flag = &failed[kind.index()];
-                            if !watched[kind.index()] {
-                                flag.store(false, Ordering::Relaxed);
+                            let k = kind.index();
+                            if !watched[k] {
+                                failed[k].store(false, Ordering::Relaxed);
                                 continue;
                             }
-                            if flag.swap(false, Ordering::Relaxed) {
-                                watch_device(
-                                    &host,
-                                    kind,
-                                    DeviceStep::Reopen,
-                                    &mixer,
-                                    &desktop,
-                                    &mic,
-                                    &monitor,
-                                    &mut streams,
-                                    &failed,
-                                    &mut retry,
-                                );
+                            // Leave the flag raised while a backoff is pending, so the error is not
+                            // lost; consume it on the attempt (or on give-up).
+                            if !failed[k].load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let state = mixer.device_state(kind);
+                            let key = step_target(&DeviceStep::Reopen, &state).unwrap_or_default();
+                            match reopen[k].on_error(&key, now_ms()) {
+                                ReopenAction::Wait => {}
+                                ReopenAction::Ignored => {
+                                    failed[k].store(false, Ordering::Relaxed);
+                                }
+                                ReopenAction::GiveUp => {
+                                    failed[k].store(false, Ordering::Relaxed);
+                                    let target =
+                                        state.open.as_deref().or(state.selected.as_deref());
+                                    let message = device_failure_message(kind, target);
+                                    // `note_device_failure` logs the same sentence once.
+                                    mixer.note_device_failure(kind, message);
+                                    drop_stream(&mut streams, kind, &desktop, &mic, &monitor);
+                                }
+                                ReopenAction::Retry => {
+                                    failed[k].store(false, Ordering::Relaxed);
+                                    watch_device(
+                                        &host,
+                                        kind,
+                                        DeviceStep::Reopen,
+                                        &mixer,
+                                        &desktop,
+                                        &mic,
+                                        &monitor,
+                                        &mut streams,
+                                        &failed,
+                                        &mut retry,
+                                    );
+                                    // Only a stream that actually exists starts the healthy clock;
+                                    // the next error within STREAM_HEALTHY continues the count.
+                                    if mixer.device_state(kind).open.is_some() {
+                                        reopen[k].opened(now_ms());
+                                    }
+                                }
                             }
                         }
                         if last_poll.elapsed() >= DEVICE_POLL {
@@ -1469,6 +1658,17 @@ impl AudioEngine {
                                 state.default_seen = seen.default.clone();
                                 mixer.set_device_state(kind, state.clone());
                                 let step = device_step(&state, seen, false);
+                                if matches!(step, DeviceStep::Nothing) {
+                                    continue;
+                                }
+                                // A target the watchdog gave up on must not be resurrected by a
+                                // one-second poll: the user has been told and must choose a device
+                                // (or the default must change to a different one).
+                                let key = step_key(&step, &state, seen.default.as_deref())
+                                    .unwrap_or_default();
+                                if reopen[kind.index()].gave_up_for(&key) {
+                                    continue;
+                                }
                                 watch_device(
                                     &host,
                                     kind,
@@ -1481,6 +1681,13 @@ impl AudioEngine {
                                     &failed,
                                     &mut retry,
                                 );
+                                // A different target (follow/fallback/return) is not the failing
+                                // one: its counters and backoff start clean, and any stale error
+                                // flag belongs to the stream that was just replaced.
+                                let k = kind.index();
+                                reopen[k] = ReopenState::default();
+                                retry[k] = None;
+                                failed[k].store(false, Ordering::Relaxed);
                             }
                         }
                     }
@@ -2136,6 +2343,31 @@ fn store_stream(
             streams.mic = Some(stream);
         }
         DeviceKind::Monitor => streams.monitor = Some(stream),
+    }
+}
+
+/// Drops a dead stream when the watchdog gives up on a target: it cannot keep calling the error
+/// callback (and logging), and the channel is honestly inactive until a device is chosen again.
+fn drop_stream(
+    streams: &mut DeviceStreams,
+    kind: DeviceKind,
+    desktop: &AudioChannel,
+    mic: &AudioChannel,
+    monitor: &Arc<Mutex<Option<Sender<Chunk>>>>,
+) {
+    match kind {
+        DeviceKind::Output => {
+            streams.desktop = None;
+            desktop.active.store(false, Ordering::Relaxed);
+        }
+        DeviceKind::Input => {
+            streams.mic = None;
+            mic.active.store(false, Ordering::Relaxed);
+        }
+        DeviceKind::Monitor => {
+            streams.monitor = None;
+            *monitor.lock() = None;
+        }
     }
 }
 
@@ -3631,5 +3863,187 @@ mod device_step_failure_tests {
             "the choice is kept"
         );
         assert!(after.error.is_some());
+    }
+}
+
+#[cfg(test)]
+mod reopen_tests {
+    use super::*;
+
+    const KEY: &str = "VB-Audio Voicemeeter VAIO";
+
+    /// The schedule is the contract: two immediate tries (a device re-enumerating), then 250 ms,
+    /// 1 s, 5 s, and give up on the sixth observation (AUDIT-LINK-FULL §14.15).
+    #[test]
+    fn the_reopen_delay_is_two_fast_tries_then_250ms_1s_5s() {
+        assert_eq!(reopen_delay(1), Duration::ZERO);
+        assert_eq!(reopen_delay(2), Duration::ZERO);
+        assert_eq!(reopen_delay(3), Duration::from_millis(250));
+        assert_eq!(reopen_delay(4), Duration::from_secs(1));
+        assert_eq!(reopen_delay(5), Duration::from_secs(5));
+        assert!(reopen_delay(6) >= Duration::from_secs(5));
+    }
+
+    /// The reported spin: the stream opens and immediately errors, on every open. Simulated at the
+    /// watchdog's 50 ms tick, the target is reopened a bounded number of times in the first 10 s,
+    /// then given up exactly once - no continue: for ever.
+    #[test]
+    fn an_open_that_errors_immediately_is_bounded_then_given_up() {
+        let mut g = ReopenState::default();
+        let mut attempts = 0usize;
+        let mut gave_up_at = None;
+        let mut t = 0u64;
+        while t <= 10_000 {
+            // A stream exists and errors again before the next tick: the flag stays raised.
+            match g.on_error(KEY, t) {
+                ReopenAction::Retry => {
+                    attempts += 1;
+                    g.opened(t);
+                }
+                ReopenAction::Wait => {}
+                ReopenAction::GiveUp => {
+                    gave_up_at = Some(t);
+                    break;
+                }
+                ReopenAction::Ignored => panic!("gave up twice"),
+            }
+            t += 50;
+        }
+        assert_eq!(
+            attempts, REOPEN_MAX_ATTEMPTS as usize,
+            "at most the schedule's attempts, never one per tick"
+        );
+        let at = gave_up_at.expect("the target must be given up inside 10 s");
+        assert!(at <= 10_000, "gave up at {at} ms");
+        assert_eq!(
+            g.on_error(KEY, at + 50),
+            ReopenAction::Ignored,
+            "one give-up, then silence"
+        );
+    }
+
+    /// An error once and then a working stream recovers on the first retry; a stream that survives
+    /// five seconds resets the count, so a later fault is fast again.
+    #[test]
+    fn a_single_error_recovers_on_the_first_retry() {
+        let mut g = ReopenState::default();
+        assert_eq!(g.on_error(KEY, 0), ReopenAction::Retry);
+        g.opened(0);
+        // A real new fault a minute later: the stream was healthy, so this is attempt one again.
+        assert_eq!(g.on_error(KEY, 60_000), ReopenAction::Retry);
+        g.opened(60_000);
+        assert_eq!(g.attempts, 1);
+        // Consecutive faults still get the fast first two tries.
+        assert_eq!(g.on_error(KEY, 60_001), ReopenAction::Retry);
+        g.opened(60_001);
+        assert_eq!(g.attempts, 2);
+        // The third backs off 250 ms.
+        assert_eq!(g.on_error(KEY, 60_002), ReopenAction::Wait);
+        assert_eq!(g.on_error(KEY, 60_252), ReopenAction::Retry);
+    }
+
+    /// A real unplug (fallback to the default) or the device returning by label is a *different*
+    /// target, and must not wait behind the failing target's backoff or give-up.
+    #[test]
+    fn a_different_target_is_not_delayed_by_the_failing_targets_backoff() {
+        let mut g = ReopenState {
+            key: KEY.into(),
+            attempts: 4,
+            next_at_ms: Some(9_000),
+            opened_at_ms: None,
+            gave_up: false,
+        };
+        assert_eq!(g.on_error(KEY, 100), ReopenAction::Wait);
+        assert_eq!(
+            g.on_error("Speakers", 100),
+            ReopenAction::Retry,
+            "a new target opens immediately"
+        );
+        assert_eq!(g.key, "Speakers");
+        assert_eq!(g.attempts, 1);
+
+        let mut g = ReopenState {
+            key: KEY.into(),
+            attempts: 5,
+            next_at_ms: None,
+            opened_at_ms: None,
+            gave_up: true,
+        };
+        assert!(g.gave_up_for(KEY));
+        assert!(!g.gave_up_for("Speakers"));
+        assert_eq!(g.on_error("Speakers", 0), ReopenAction::Retry);
+    }
+
+    /// The message the user sees when a slot gives up: the device, how many times, and what to do.
+    #[test]
+    fn the_give_up_notice_names_the_device_and_what_to_do() {
+        let m = device_failure_message(DeviceKind::Output, Some(KEY));
+        assert!(m.contains(KEY), "{m}");
+        assert!(m.contains("5 reopens"), "{m}");
+        assert!(m.contains("Windows sound settings"), "{m}");
+        assert!(m.contains("desktop audio device"), "{m}");
+        let d = device_failure_message(DeviceKind::Input, None);
+        assert!(d.contains("system default audio device"), "{d}");
+        assert!(d.contains("microphone"), "{d}");
+    }
+
+    /// The poll may only reopen the device a step would actually open; that is what blocks a
+    /// FallBack/Return from resurrecting a target the watchdog gave up on.
+    #[test]
+    fn the_poll_target_is_the_device_it_would_open() {
+        let state = DeviceSlotState {
+            open: Some("A".into()),
+            ..DeviceSlotState::default()
+        };
+        assert_eq!(
+            step_key(&DeviceStep::Follow(None), &state, Some("B")).as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            step_key(
+                &DeviceStep::FallBack { lost: "A".into() },
+                &state,
+                Some("B")
+            )
+            .as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            step_key(
+                &DeviceStep::Return { device: "A".into() },
+                &state,
+                Some("B")
+            )
+            .as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            step_key(&DeviceStep::Reopen, &state, Some("B")).as_deref(),
+            Some("A")
+        );
+    }
+
+    /// Give-up is honest in the published state and produces exactly one named notice: no open
+    /// device, "keeps failing: …" as the reason, the loss counted, and the sentence the shell shows.
+    #[test]
+    fn giving_up_marks_the_slot_and_notifies_once_with_the_device() {
+        let mixer = Mixer::default();
+        let msg = device_failure_message(DeviceKind::Output, Some(KEY));
+        mixer.note_device_failure(DeviceKind::Output, msg.clone());
+        let st = mixer.device_state(DeviceKind::Output);
+        assert_eq!(st.open, None);
+        assert!(
+            st.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("keeps failing:")),
+            "{:?}",
+            st.error
+        );
+        assert_eq!(st.lost, 1);
+        let notices = mixer.take_device_notices();
+        assert_eq!(notices.len(), 1, "one notice per give-up");
+        assert_eq!(notices[0].kind, DeviceKind::Output);
+        assert!(notices[0].error);
+        assert!(notices[0].message.contains(KEY));
     }
 }
