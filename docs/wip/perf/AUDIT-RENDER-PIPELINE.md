@@ -75,6 +75,17 @@ Two structural facts drive nearly every finding:
 
 ## 1. Ranked findings
 
+**Status labels.** Each finding's status block says one of two things, and the difference matters when
+reading its numbers:
+
+* **LANDED** — the change was implemented in the push that wrote the block.
+* **IMPLEMENTED EARLIER, MEASURED NOW** — the mechanism was already in the tree when the block was
+  written; the push added the missing evidence (a parity test, a bench row, a counter). The code did
+  not move that night, so the "after" numbers describe a tree that may predate it.
+
+This batch (2026-12-08) is mostly the second kind: R1, R3, R4, R5, R6, R8 and R9 had their mechanisms in
+place already and were measured (and, for R8/R9, partly extended) here.
+
 ### R1. The program ring's rate gate throttles *publication* but not *composition* (HIGH)
 
 - **What happens.** `SharedPreviewConfig::max_fps` for the Program target gates `program_ring_due`
@@ -127,6 +138,51 @@ Two structural facts drive nearly every finding:
 >   the capped rate, one consumer held, CPU preview off, so the ring is the only consumer. Gate: `compose
 >   passes/frame` ≈ `ring_fps/60` (0.50 at 30, 1.00 at 60) with `canvas copies/frame` unchanged (it follows
 >   the publication rate, not the compose rate).
+
+> **Measured 2026-12-08 (dev profile, `render_bench -- 10 gpu ring`, RTX 4070 Ti SUPER, 1920×1080,
+> 60 Hz loop, `FERROUS_PERF_LOG=1`, 10 s).** The gate above is in the tree; the number was not. A/B on
+> the same tree: `ring_frame`'s `skip_compose` forced `false` (publication gated, composition not) vs as
+> landed. Program ring the only consumer, ring at 30 fps.
+>
+> | per frame | before (compose not gated) | after |
+> |---|---|---|
+> | `compose passes` (submissions) | 1.00 | **0.50** |
+> | `compose draws` (compositions) | 1.00 | **0.50** |
+> | `composes skipped` (`compose_skips`) | 0.00 | **0.50** |
+> | program ring published / gated | 0.50 / 0.50 | 0.50 / 0.50 |
+> | `canvas copies` (publications) | 0.50 | 0.50 |
+> | **compositions per publication** | **2.00** | **1.00** |
+> | `main canvas rendered` | 100 % | 50 % |
+> | `gpu busy` | 1.88–1.99 ms/s (compose 1.33–1.48) | **1.13–1.28 ms/s (compose 0.63–0.64)** |
+> | render-thread `work mean` | 2.57 ms | **1.21 ms** |
+>
+> `layer draws` 3.00 → 1.50, `ts resolves` 2.00 → 1.00, `ts reads` 1.00 → 0.50, `prefix misses` 1.00 →
+> 0.50, `fallbacks` 1.00 → 0.50; VRAM unchanged (17 MB process, 8 MB canvas). Reference row, same tree
+> with the ring at 60 fps: 1.00 passes / 1.00 draws / 0 gated, `gpu busy` 2.30–2.53 ms/s, work 2.34 ms —
+> so the 30 fps row is exactly half the compositions and half the compose GPU time, and no publication
+> is fed a stale picture (compositions per publication is 1.00, not 2.00).
+>
+> **What still composes every frame, and why.** Anything in `MAIN_REASONS` other than the ring alone:
+> the CPU preview read-back (each requested frame is read back), an output (its encoder consumes the
+> frame it is asking for), a composing Link sender, the virtual camera, studio mode, a live transition
+> (the mix needs both scenes), a GPU encoder (it copies the canvas per submitted picture) and a
+> non-vertical extra output. Also the first frame after a resize or a device rebuild: `program_last`
+> is size-checked, so nothing is reused across a canvas change. The vertical canvas and the preview
+> target are separate images with their own gates (`v_ring_only`, `target_due`), untouched here. On
+> those frames the ring's publication is still suppressed and counted (`ring_gated` > 0,
+> `compose_skips` = 0).
+>
+> - Counters (R11): `compose_skips` is counted by the loop, from `ring_frame` — the same function the
+>   gate reads, so the counter cannot count something the compositor did not skip; `ring_publishes` and
+>   `ring_gated` split the ring's frames into published and suppressed. `pipe/frame` now reads
+>   `compose passes 0.50 (0.50 draws)` and `program ring 150 published, 151 gated, 150 composes skipped`.
+> - Tests: `a_30_fps_ring_in_a_60_hz_loop_composes_30_frames` (60 frames → 30 published / 30 gated / 30
+>   skipped / 30 composed), `a_60_fps_ring_composes_every_frame`,
+>   `a_transition_or_an_encoder_keeps_every_frame_while_the_ring_is_gated`,
+>   `an_idle_loop_counts_nothing`, `a_resize_keeps_the_compose_until_a_picture_matches`, plus
+>   `the_summary_says_composed_from_published_from_skipped` and `an_unchanged_scene_costs_no_compose_draw`
+>   in `ferrous-render`.
+
 
 ---
 
@@ -337,6 +393,49 @@ Two structural facts drive nearly every finding:
 >   → 0.
 > - **Still open:** the aux compose still invalidates the program's B3/B4 state, so the next program frame
 >   full-composes (A4's cost); option (a)/(b) would remove that, (c) only removes the re-prime.
+
+> **MEASURED 2026-12-08 — the row exists now, and the "still open" half does not reproduce.**
+> `FERROUS_BENCH_RING_AUX=1` attaches `Engine::watch_source(Some(id))` to a row (the source projector's
+> 33 ms aux compose on the program compositor), so an aux composition lands between the program's frames.
+> Dev profile, 6 s windows, RTX 4070 Ti SUPER.
+>
+> | `ring` @30, 60 Hz loop | aux off | aux on |
+> |---|---|---|
+> | `compose passes` / frame | 0.50 (0.50 draws) | **0.98** (0.98 draws) |
+> | of which the aux's own | — | **+0.48** (30/s) |
+> | the program's own composes | 0.50 (30/s) | **0.50 (30/s)** — unchanged |
+> | `gpu wait avg` | 0.00 ms | **0.93 ms** (the aux's synchronous read-back) |
+> | `work mean` | 1.29 ms | **7.89 ms** |
+> | `gpu busy` | 1.20 ms/s | **21.01 ms/s** (compose 0.66 → 1.10, other 0.54 → 19.91) |
+>
+> | `static`, 60 Hz | aux off | aux on |
+> |---|---|---|
+> | `compose passes` / frame | 1.01 | 1.01 |
+> | `layer draws` / frame | 9.15 | 13.03 (the aux's layers) |
+> | `prefix hits` | 0.99 | **0.99** (the prefix still hits) |
+> | `work mean` | 1.14 ms | 5.92 ms |
+> | `gpu busy` | 17.54 ms/s | 17.52 ms/s |
+>
+> **How many program frames/s pay a full compose solely because of the aux compose: 0.** The program's
+> own composes are unchanged (0.50/frame = its 30 fps ring rate on `ring`; 1.01 on `static`), the prefix
+> still hits on `static`, and at the compositor level a steady program frame still draws nothing and the
+> frame *after* an aux compose is **one** draw, not two, with byte-identical pixels
+> (`an_aux_compose_costs_the_program_frame_one_compose_not_two`). The re-prime was (c)'s fix; the
+> "invalidates B3/B4" half is not visible on this tree — the prefix is keyed by the *incoming* layers and
+> re-copied into the canvas, and tile mode re-decides damage per frame, so an aux picture in the canvas
+> does not cost the next program frame its cache.
+>
+> **What the aux compose does cost, and what (a)/(b) would buy.** It *is* a second full compose on the
+> shared canvas: +0.48 composes/frame on `ring`, `work mean` ×5–6, and a 0.93 ms synchronous read-back
+> wait every 33 ms. That is **A4**'s finding, not R13's. Removing it needs either (a) a second canvas
+> (ping-pong, +8.29 MB @1080p / +33.18 MB @4K) so the aux draws elsewhere, or (b) an aux target/ring
+> (P1-6's separate renderer). Both raise VRAM, which `GPU-BUDGET.md` classifies **needs-proof**, and (b)
+> is a target design rather than a local change — so **R13's remaining item stays deferred, now with a
+> number**: ~30 aux composes/s, one program read-back wait of 0.93 ms per aux frame, +0.48 composes/frame.
+> **Parity:** the existing two-slot D3D11 test (`an_auxiliary_compose_leaves_the_pipelined_slot_and_frame_intact`)
+> reads both published slots back and compares them byte for byte — the lagging consumer's slot is its own
+> picture — and the new compositor test pins the program picture after an aux compose byte for byte.
+
 >   (**R2b**, listed here as still deferred, landed 2026-12-08 — see §R2b; it is not a dependency of R13.)
 
 ---
@@ -388,6 +487,40 @@ Two structural facts drive nearly every finding:
 >   still passes; the upload skip touches no shader or texture format.
 > - Measure: run a luma wipe with `FERROUS_PERF_LOG=1`; `mask uploads` over a 1 s interval reads ~1 (it used
 >   to read ~60). No bench row (no budgeted scene plays a transition).
+
+> **Measured 2026-12-08 (dev profile, `render_bench -- 10 gpu luma`, 1080p, 60 Hz loop, RTX 4070 Ti
+> SUPER).** The row is new: the `light` layout on air plus a second, shifted copy of it, a 400 ms luma
+> wipe, and the program scene flipped every 200 ms (a transition only starts on a programme change),
+> so the measured window is ~all transition frames. `light` is the no-transition baseline.
+>
+> | | before (Luma arm forced to id 0) | after |
+> |---|---|---|
+> | `mask uploads` / frame | **1.000** (605 of 605) | **0.000** (1 per run) |
+> | `compose passes` / frame | 3.00 | 3.00 |
+> | `gpu busy` | 38.10–38.67 ms/s (compose 0.88–0.89) | 37.27–39.33 ms/s (compose 0.78–0.81) |
+> | `work mean` | 7.49 ms | 6.70–8.39 ms |
+>
+> The upload count is the hard number: **124 MB/s of `write_texture` removed** at 1080p60 during a wipe
+> (2.07 MB × 60; 489 MB/s at 4K). `gpu busy` total overlaps run to run (the GPU timestamp does not
+> bracket a queue copy); the `compose` term is ~0.08–0.10 ms/s lower. `light` for comparison: 1.00
+> compose pass, `mask uploads 0`, 18.4–18.7 ms/s. VRAM is unchanged: the mask texture was already
+> canvas-sized and kept for the compositor's life; only its bytes stopped being rewritten. Because
+> the map is cached by `(wipe, image, size)`, its version is stable **across** transitions too, so one
+> run of ten wipes uploads it once, not ten times.
+>
+> **The key, then and now.** Before: `luma_map` allocated a `(wipe.to_string(), Option<PathBuf>, w, h)`
+> and took a global mutex on every call. Now: `luma_map_versioned` compares **borrowed** keys
+> `(&str, Option<&Path>, (u32, u32))` against a ≤16-entry `Vec` under one mutex, no allocation, and
+> the entry carries a process-unique version (never reused) that the engine passes to the pass as
+> `(w, h, version)`; the pass uploads only when `(w, h, version)` differs from the last upload.
+> **The matte keeps uploading every frame, by design:** its mask is `split_matte` of the stinger
+> video, rebuilt per frame with no stable identity, so the engine passes id 0.
+>
+> **Pixel parity, byte for byte** (`skipping_a_mask_upload_leaves_every_transition_frame_identical`):
+> two compositors, eight progress steps, a luma wipe and a matte; the old policy (id 0 → upload every
+> frame) and the new one (stable version → one upload) produce **identical `data` on every frame**, and
+> the counters read 8 vs 1 uploads. No transition shape differs.
+
 
 ---
 
@@ -445,6 +578,26 @@ Two structural facts drive nearly every finding:
 >   frame.
 > - Measure: `render_bench -- 10 gpu filters` and read the `filter resources` field.
 
+> **Measured 2026-12-08 (dev profile, `render_bench -- 10 gpu filters`, 1280×720 composition, 60 Hz,
+> RTX 4070 Ti SUPER).** A/B: the landed code vs a temporary build that allocates a fresh parameter
+> buffer and clears the bind-group cache every frame (the shape R4 removed; reverted, no marker left).
+>
+> | per frame | before | after |
+> |---|---|---|
+> | `filter buffers` created | **1.00** | **0.00** (1 per run, the one-time buffer) |
+> | `filter binds` created | 1.00 | **1.00** — the live source's view changes every frame (the documented ceiling) |
+> | `filter writes` | **1.00** | **0.00** |
+> | `work mean` | 1.54 ms | 1.34–1.45 ms |
+> | `gpu busy` | 17.46–17.59 ms/s (compose 0.41) | 17.48–17.76 ms/s (compose 0.41–0.42) |
+>
+> So per filtered group per frame the two driver objects and the parameter write are gone; the bind
+> group stays at one per frame only because a live filtered source hands the pass a new texture view
+> each frame (a static source is 0, which `filter_resources_are_cached_and_written_only_when_a_parameter_changes`
+> proves). **Negative result, stated plainly:** `gpu busy` does not move — an allocation is a driver
+> call, not a pass — so the win is on the render thread's CPU time (≈0.1–0.2 ms per frame on this row
+> and modest), not on the GPU. The counters are the proof that the steady state is 0 creates.
+
+
 ---
 
 ### R5. A static-prefix (B4) rebuild allocates a **new canvas-sized texture** every time it builds (MEDIUM)
@@ -480,6 +633,33 @@ Two structural facts drive nearly every finding:
 > - **Before/after:** a scene that rebuilds its prefix every frame allocated and freed 8.29 MB per frame at
 >   1080p (33.18 MB at 4K); now 0 MB/frame after the first build. Measured with `render_bench -- 10 gpu static`
 >   (no rebuild there) or a scene whose bottom run toggles; the counter is the direct evidence.
+
+> **Measured 2026-12-08 (dev profile, `render_bench -- 10 gpu prefix`, 60 Hz; RTX 4070 Ti SUPER).** The
+> row is new: the `static` layout with its **bottom layer hidden/shown every frame**, so the prefix
+> plan changes every frame — the worst case the churn was paid at. A/B: the landed code vs a temporary
+> build with the reuse check disabled (a texture per build; reverted).
+>
+> | over a 10 s run | before | after |
+> |---|---|---|
+> | `prefix builds` | 16 | 14 |
+> | `prefix reallocations` | **16** (one per build) | **1** (the first build only) |
+> | allocation per build | **3.5 MB** at this row's 1280×720 (8.29 MB at 1080p, 33.18 MB at 4K) | 0 |
+> | cache VRAM | 3.5 MB (the old texture is freed with the struct) | 3.5 MB, flat |
+> | `work mean` | 1.43 ms | 1.37 ms |
+> | `gpu busy` | 17.73–17.82 ms/s (compose 0.47–0.64) | 17.90–18.09 ms/s (compose 0.49–0.69) |
+>
+> The allocation *churn* is what was removed, not a leak: the 3.5 MB texture was freed on every
+> rebuild, so VRAM was flat before too. `gpu busy` and `work mean` are unchanged within run noise —
+> the allocation is an allocator/driver call (the "negative result with numbers" pattern again); the
+> counter is the evidence. **The old texture's lifetime** was the `PrefixCache` struct: every rebuild
+> replaced the cache wholesale (R5's audit text), so it lived one build; it now lives in
+> `PrefixTarget`, across builds, until `reconfigure` changes the canvas.
+>
+> **Pixel parity, byte for byte:** `a_prefix_rebuild_reuses_its_texture_and_a_resize_reallocates_once`
+> now also composes **8 alternating rebuild frames** on the caching compositor and the same layers on a
+> second compositor with the prefix and damage caches off; every frame's `data` is identical, and
+> `vram_cache_bytes` is the same after every rebuild (the resize still reallocates exactly once).
+
 
 ---
 
@@ -519,6 +699,20 @@ Two structural facts drive nearly every finding:
 > - **Before/after:** one D3D12 pipeline compile (0.1–3 ms, unmeasured here) per preview width step and per
 >   `reconfigure`; now one per compositor. Measure with the egui dock drag + `FERROUS_PERF_LOG=1` (`work max`)
 >   or by reading `preview pipelines 1` over a run.
+
+> **IMPLEMENTED EARLIER, MEASURED NOW (2026-12-08).** The key is the target **format**
+> (`Rgba8Unorm`) — the pipeline depends on the shader, the bindings and the format, nothing else, and
+> the compositor has one device and one preview format — so `PreviewPipeline` is built once per
+> compositor and `ensure_preview_pass` only replaces the texture/view/bind group.
+> - **Pipelines across N size changes (measured, `a_preview_resize_reuses_its_pipeline`):**
+>   320 → 240 → 160 at a 320×240 canvas compiles **1** pipeline and allocates **3** targets.
+> - **What a size change costs now vs then** (`a_preview_resize_reuses_the_pipeline_and_draws_the_same_pixels`):
+>   `ensure_preview_pass` — a texture + a bind group — **0.072 ms**, against **0.344 ms** per
+>   `PreviewPipeline::new` (shader module + two layouts + the render pipeline, whose driver PSO compile
+>   is inside it) on this box. So a dock resize step no longer pays ~0.27 ms of pipeline work, and the
+>   user-facing stutter it caused goes with it; the resize itself is a texture allocation.
+> - **Parity:** the resized pass (320 → 240) reads back **byte-identical** to a fresh compositor's pass
+>   at 240, and the resize compiles nothing (`preview_pipelines_created 0`).
 
 ---
 
@@ -730,6 +924,37 @@ Two structural facts drive nearly every finding:
 >   counter is ever seen non-zero with a steady scene.
 > - **Pixels:** unchanged — the same values flow through the same code, only the storage is reused.
 
+> **IMPLEMENTED EARLIER, MEASURED NOW (2026-12-08, dev profile, `render_bench -- 10 gpu static`,
+> 60 Hz, RTX 4070 Ti SUPER).** The compositor half above was already in the tree; this records its
+> cost and the delta, measured with a **counting global allocator in the bench**
+> (`FERROUS_BENCH_ALLOC=1`, `alloc: N process allocations over M frames`): every allocation in the
+> measured window, all threads.
+>
+> | over a 10 s run (`static`, 4 layers) | before (fresh scratch per composition) | after |
+> |---|---|---|
+> | process allocations / frame | 662.09 | **649.26** |
+> | the delta | — | **12.8 allocations per composition removed** (matches the audit's "~13") |
+> | `scratch growths` | 3311 per 5 s | **0** |
+> | `work mean` | 1.29 ms | 1.31 ms |
+> | `gpu busy` | 17.56 ms/s (compose 0.31) | 17.55 ms/s (compose 0.32) |
+>
+> **`work mean` does not move** — 13 allocations per composition are below this row's noise floor,
+> exactly as R4 and R5 showed for their allocations. The absolute figure (~650/frame) is process-wide:
+> sources, the preview read-back, the audio thread and the logger, none of which R8 touches. The
+> `heavy` row reads ~1000/frame for the same reason plus its Link JPEG encoder (out of this audit's
+> scope). The parity/truncation test is
+> `a_reused_compose_scratch_draws_exactly_the_current_scene`: a compositor that grew its scratch on five
+> layers, then **changed to two**, draws exactly two (`layer_draws == 2`) and is byte-identical to a cold
+> compositor's two-layer picture — a reused vector that was not truncated would keep a stale layer on
+> screen — and the five-layer picture afterwards is byte-identical to a cold compositor's too.
+>
+> **Still open (the engine half, unchanged by this batch):** `Composed { cpu_ms, gpu_ms }` per-layer
+> vectors (including `vec![0.0; layers.len()]` on every memo hit), the memo's `inputs_of` keys (`Arc` +
+> filter `Vec` clones per layer per compose), the `PendingMix` overlay list, and `scene_layers`'
+> `slots`/`ids`/`jobs`/plans. That is the remaining per-frame allocation traffic, and the instrument
+> above is the way to judge it: measure a steady `filters` row before deciding whether it clears the
+> audit's own falsifier (<20 allocations per frame with 5 layers).
+
 ---
 
 ### R9. The encoder poll and VRAM walk run every frame even with no consumer, and the VRAM gauge misses the prefix canvas and the fx pool (LOW-MEDIUM)
@@ -805,6 +1030,31 @@ Two structural facts drive nearly every finding:
 > consumer that attached mid-run, and would zero them in a bench run without `FERROUS_GPU_STATS`. The
 > walk is a handful of atomic loads per session, so the duplicate was the real cost and it is fixed.
 
+> **Measured 2026-12-08: both are now conditional on something being attached (the last open piece).**
+> - **Encoder poll.** `poll_encoder_stats` returns before counting when no encoder group is attached,
+>   so both callers (the counter take, and the periodic log tick every 300 frames) are free on an idle
+>   compositor. `encoder polls` now reads **0.00/frame** with nothing attached (it was **1.00/frame**).
+> - **VRAM walk.** The estimate is split: the canvas/preview/transition and prefix/fx terms are `Option`
+>   reads, and the three pool loops (encoder groups, NV12 targets + read-back buffers, spare buffers)
+>   run only when `pools_attached()` — three `is_empty`/`is_some` checks. A new `vram walks` counter
+>   reads **0.00/frame** on an idle compositor (it was **1.00/frame**) and 1.00 on a take with a pool.
+>   No reported term changes: with nothing attached the three pool terms *are* zero.
+> - **Numbers** (`render_bench -- 10 gpu light` with the new `FERROUS_BENCH_IDLE=1`, which leaves the
+>   program with no consumer: `main canvas rendered 0%`, `gpu busy 0.00`): `encoder polls` 1.00 →
+>   **0.00**, `vram walks` 1.00 → **0.00** per frame. `work mean` is **0.01 ms in both** — the walk and
+>   the empty sweep are below the frame timer's resolution, which is the honest statement of their
+>   cost; the counters are the evidence, not the mean.
+> - **What the walk costs when it runs:** `the_vram_walk_costs_microseconds` measures **0.005 µs
+>   (5 ns)** per call with an NV12 target attached and no encoder group (so the loop bodies are
+>   empty and the cost is the arithmetic). It scales with groups/sessions; still tens of ns.
+> - **Tests.** The old `the_encoder_poll_runs_once_per_counter_take` asserted a poll with **no**
+>   encoder attached — exactly what this removes — so it is replaced by
+>   `an_idle_compositor_polls_no_encoder_and_walks_no_vram` (0 polls, 0 walks, gauge still exact) and
+>   `a_vram_walk_runs_once_per_take_when_a_pool_is_attached` (1 per take, not per frame).
+>   `the_vram_gauge_counts_the_canvas_the_prefix_the_pool_and_the_transition` still pins the canvas,
+>   prefix and fx-pool terms.
+
+
 ---
 
 ### R10. Full-screen passes still clear their target first — five sites, four of them new (LOW-MEDIUM)
@@ -856,11 +1106,13 @@ Two structural facts drive nearly every finding:
 > - The composite pass is P3-3: `Clear` is required unless the bottom layer is known to cover the canvas.
 > - `blit_canvas_to` is no longer a pass at all: R2 made it a `copy_texture_to_texture`, which never clears.
 >
-> **Found while doing this, not done (out of the stated scope):** `PreviewPass::draw` (`gpu.rs`, label
-> "preview") is also a single full-screen quad with no scissor and no discard, so its `LoadOp::Clear` is the
-> same dead fill — ~0.52 MB per published preview frame (480×270×4) while the CPU preview is on. Same
-> fill-and-check proof applies; it is a pixel-path change on the preview output, so it should be taken with
-> the owner's acknowledgement in the next pass.
+> **Preview clear — landed 2026-12-08.** `PreviewPass::draw` (`gpu.rs`, label "preview") is a single
+> full-screen quad with no scissor and no discard, so its `LoadOp::Clear` was the same dead fill —
+> ~0.52 MB per published preview frame (480×270×4) while the CPU preview is on. It now takes
+> `LoadOp::Load` (`preview_load_op`, `PREVIEW_CLEAR = false`, `gpu.rs:8476-8488`), and the geometry half
+> is pinned without a device by `the_preview_quad_covers_every_pixel_centre_at_every_size`
+> (`gpu.rs:9694`): at every preview size the dock can ask for, every pixel centre maps inside the strip,
+> so nothing can keep an old texel. GPU-BUDGET no-increase; the preview output bytes are unchanged.
 
 ---
 
@@ -894,6 +1146,16 @@ Two structural facts drive nearly every finding:
 >   1/0, a damaged tile 1/1) and `a_transition_counts_its_two_scene_pictures_and_the_mix_as_draws` (3/3).
 > - **Before/after:** a still scene's `compose passes 1.00` is now `compose passes 1.00 (0.00 draws)`;
 >   a moving scene keeps draws ≈ passes. The `compose passes` **values** and every baseline are unchanged.
+> - **2026-12-08 (the published/skipped half).** Draws alone still could not say whether a frame *published*,
+>   so three loop-counted counters complete the set: `compose_skips` (frames the program ring's rate gate
+>   served from the previous picture — R1), `ring_publishes` (frames a slot was handed to the ring's
+>   consumers) and `ring_gated` (frames the rate gate suppressed). `pipe/frame` now reads
+>   `compose passes 0.50 (0.50 draws)` and `program ring 150 published, 151 gated, 150 composes skipped`;
+>   the draws number is printed `{:.2}` (it was a raw float: `0.4990859232175503`). The publication
+>   counter pair is printed `publication copies 25, reused 5` — `skipped` was wrong there, because such a
+>   slot *was* published, just without a copy. Tests: `the_summary_says_composed_from_published_from_skipped`
+>   (the three numbers stay distinct through `since`), `an_unchanged_scene_costs_no_compose_draw` (a memo hit
+>   is 0 passes, 0 draws — and 0 skips, because it is not the rate gate).
 
 ---
 
@@ -969,6 +1231,25 @@ Verified, because the brief asks for "damage tiles disabled when they should app
   `frame.rs:115-117`), so a *still* capture is always treated as changed: tiles redraw it, and it can never
   join the static prefix. Correct (the engine cannot know), but it means "still capture" never reaches the
   `static` row's numbers.
+
+---
+
+## 1b. What remains open after the 2026-12-08 batch
+
+R1, R3, R4, R5, R6, R8 and R9 are landed and measured; R2/R2b, R7, R11 and R12 landed earlier. This is
+every finding that still has something to do. **Code** = a change is needed; **measurement** = the code
+is in and the number is not (usually because it needs the app, which no agent run may start).
+
+| item | severity | what is open | code / measurement |
+|---|---|---|---|
+| **R13** | HIGH | the re-prime is fixed (c) and **measured** with the new `FERROUS_BENCH_RING_AUX` row: the program's own composes are unchanged by an aux compose (0 frames/s pay a full compose *because of* the aux), and the prefix still hits. What remains is **A4**'s cost — the aux compose is itself a second full compose on the shared canvas (+0.48 composes/frame, 0.93 ms read-back wait at 30/s). Removing it needs (a) a second canvas or (b) an aux target: both raise VRAM (**+8.29 MB @1080p**), a `GPU-BUDGET` **needs-proof** change | code, **owner decision** (VRAM) |
+| **R7** | MEDIUM | the device and the loop now survive a settings change; the wall-clock hitch it used to cause is **unmeasured** (needs the app: log lines + interval) | measurement (owner) |
+| **R8** | MEDIUM | the **engine half**: `Composed { cpu_ms, gpu_ms }` per-layer vectors (incl. `vec![0.0; …]` per memo hit), the memo's `inputs_of` `Arc` + filter-Vec clones, `PendingMix`'s overlay list, `scene_layers`' `slots`/`ids`/`jobs`/plans. The compositor half is measured (12.8 allocations/composition removed); the rest may sit under the audit's own <20/frame falsifier — the new `FERROUS_BENCH_ALLOC` allocator decides it | code + measurement |
+| **R10** | LOW-MEDIUM | closed by decision, one item open: the composite clear is **P3-3** (needs proof the bottom layer covers the canvas). NV12 and the preview pass use `Load`; `build_prefix`/`record_scratch` draw layers (their clear *is* the background); `blit_canvas_to` is a copy now | code (P3-3 only) |
+| **R12** | LOW-MEDIUM | the ~65 `shared.*` lock acquisitions per frame (a per-frame snapshot). The scene-swap hold is fixed and measured; the frame-level hitch of a large edit is not | code + measurement |
+| **Q4** | watch | the cursor's `invert` flag is not in `PrefixLayerKey`; unverified, probably harmless (the cursor frame changes identity when the flag does) | measurement / verification |
+| R14 | — | no action: the two ceilings are recorded so they are not "fixed" twice | — |
+| R1, R2, R2b, R3, R4, R5, R6, R9, R11 | — | landed; R1/R3/R4/R5/R6/R9 measured in this batch | — |
 
 ---
 

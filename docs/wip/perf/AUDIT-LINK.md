@@ -5,10 +5,20 @@ Branch `ui/modern-shell`, 2026-12-07. Nothing outside this file was written; no 
 taken from `docs/wip/link-soak/REPORT.md`, or an **estimate labelled as one**. Candidates are judged
 against the code as it is today, not against the two older audits.
 
+**Status (2026-12-08): superseded.** `AUDIT-LINK-FULL.md` extends this file with L1–L17, and its §2
+table is the live status for C1–C14; the C-series prose below is the 2026-12-07 state. Fixed since it
+was written: **C6** (the lossless decoder decompresses into a reused buffer, `codec.rs:456-481`, and
+the per-chunk `Vec` is gone), **C7 + L2** (one staging buffer, in-place seal, one write per batch —
+`protocol.rs::MessageWriter`), **C11's receive-side copy** (`receiver.rs:3684` moves the body to the
+decoder and the `BodyPool` recycles it), **C12** (L3/§14.16, noted inline below) and **C14** (blocking
+accept with a stop wake-up, `sender.rs:1302-1305`, `:2253-2256`). The C6/C7/C11/C14 rows in the status
+table below still read their 2026-12-07 state; that table belongs to this audit's owner.
+
 **Baseline (given, recent 2-minute `jpeg85` loopback soak):** picture latency p50 **24 ms**, p95
 **30 ms**, max **31 ms** (limits p95 250 / max 500), 0 unexpected disconnects, audio **0.96×** nominal,
 receiver memory and send-queue depth **UNMEASURED** by the harness's 2-minute rule. The earlier
-`8063965` run in `REPORT.md:100` measured p50 25 / p95 31 / max 35 with `late 523‰`, `decode p50
+`8063965` run in `REPORT.md:100` measured p50 25 / p95 31 / max 35 with `late 523‰` (pre-L5: that
+counter read ~0.7 on a healthy link until 2026-12-07, `AUDIT-LINK-FULL` §14.3), `decode p50
 11.04 ms`, `recv->display p50 34.26 ms`, reconnect 1.89 s.
 
 A note on reading order: there is **no `docs/PLAN-LINK*.md`** in this tree. The link documents are
@@ -261,7 +271,12 @@ target has to be repeated on the `CHECKLIST.md` pair with a real NIC before it i
 ### C6 — Lossless decode allocates and zero-fills 8.3 MB per frame (the JPEG and stream paths pool)
 *moves: receiver CPU% and decode p95 on lossless links* — **T**, M
 
-**Today.** `LosslessDecoder::decode` does `let mut out = vec![0u8; total];` per frame
+**Fixed 2026-12-08.** `LosslessDecoder` decompresses into a buffer that only grows (`codec.rs:456-460`),
+chunk by chunk with `lz4_flex::block::decompress_into` (`codec.rs:476-481`), so the per-chunk `Vec` and
+its copy are gone. The one allocation left is the picture the caller keeps (`codec.rs:497`), which is the
+payload itself, not overhead. The 2026-12-07 description below is kept as the reason.
+
+**Before.** `LosslessDecoder::decode` does `let mut out = vec![0u8; total];` per frame
 (`codec.rs:389`) — a fresh 8.29 MB allocation that the OS must zero and first-touch — while
 `JpegDecoder` uses `ferrous_core::FramePool` (`codec.rs:226-238`) and the stream decoder does the same
 (`receiver.rs:1099-1107`). On top of that, `lz4_flex::decompress_size_prepended` allocates a fresh
@@ -289,7 +304,15 @@ pin that. No protocol change.
 ### C7 — With a PIN, every message is copied two extra times per direction (and once more by `BufWriter`)
 *moves: sender and receiver CPU% on encrypted links (the shipping configuration)* — **T**, M
 
-**Today.**
+**Fixed 2026-12-08.** `MessageWriter::send` reserves the 4-byte length in one staging buffer, copies the
+body in **once**, and `Cipher::seal_region` seals it in place and appends the tag (`protocol.rs:271-286`,
+`:128-152`); a frame's records leave in one `write_all`. `Cipher::open` decrypts the read buffer in
+place (`protocol.rs:154-167`). There is no `BufWriter` and no per-message flush. Tests:
+`seal_and_open_happen_in_place_and_refuse_short_records`, `one_frame_of_messages_costs_one_write`,
+`a_large_sealed_record_goes_out_whole_in_one_write_and_unchanged` (`protocol.rs:668-850`). The
+description below is the 2026-12-07 state.
+
+**Before.**
 * Send: `MessageWriter::send` seals `body.to_vec()` (`protocol.rs:138`) and `Cipher::seal` returns a
   **new** `Vec` from `aead.encrypt` (`protocol.rs:91-99`) — two allocations and a full-frame copy for
   every message, per client. Then `write_raw` writes the length and the sealed body into a
@@ -423,7 +446,13 @@ laptop left pointed at a powered-off PC wakes 4×/s forever. No protocol change.
 ### C11 — Per-frame payload copies on both ends (and one of them is documented as removed)
 *moves: CPU% (small); fixes a stale claim in PERFORMANCE.md* — **T**, M
 
-**Today.**
+**Fixed 2026-12-08 (receive half).** The body read off the socket is the buffer that moves to the
+decoder (`receiver.rs:3684`, no `to_vec`) and `BodyPool` recycles it into the next read, so
+`PERFORMANCE.md:85-90` is now true — the copy it said was removed is removed, twice over. The encode
+half is unchanged where it is inherent: the JPEG encoder compresses into its own buffer (`codec.rs:152-155`)
+and one payload `Vec` is built per frame for the fan-out. The description below is the 2026-12-07 state.
+
+**Before.**
 * Receive: `let job = (seq, arrived, p.to_vec());` (`receiver.rs:1775`) copies the whole payload out
   of the message `Vec` it was just read into. `docs/PERFORMANCE.md:85-87` states this copy was
   removed ("the decrypted message body is moved to the decoder … instead of copying the payload into
@@ -451,7 +480,14 @@ bump.
 ---
 
 ### C12 — A Link at a different size than the canvas pays a CPU box-downscale inside every JPEG worker
-*moves: sender CPU% (up to ~1 core at 1080p→720p60)* — **T**, cross-lane
+*moves: sender CPU% (up to ~1 core at 1080p→720p60)* — **T**, cross-lane — **closed 2026-12-08**
+
+**Status.** Fixed by L3 (AUDIT-LINK-FULL §14.16) and verified against this tree in
+AUDIT-LINK-FULL §14.17: the compositor's JFIF pass writes the Link's own size and chroma layout, and
+the sender takes those planes by length, so `codec::scale` is no longer on the scaled-JPEG hot path
+(`frames_from_gpu_yuv` 600/600, `frames_from_bgra` 0). It still runs for a non-Program link target,
+when a video consumer takes the frame's single NV12 pass, for two JPEG links at different sizes, for
+the 4:4:4 side of a mixed set, and with `FERROUS_LINK_GPU_YUV=0`.
 
 **Today.** `codec::scale` (`codec.rs:51-87`) is a float-per-pixel box filter using `rayon`, and the
 JPEG worker calls it per frame when the frame size differs from the link size

@@ -21,6 +21,7 @@ perf ledgers.
 |---|---|
 | spacing | `SPACE_XS` 4, `SPACE_S` 8, `SPACE_M` 12, `SPACE_L` 16, `SPACE_XL` 24, `row_gap()` 6 |
 | controls | `control_height()` 28, `control_height_compact()` 24, `icon_column()` 20 (and the const twins `CONTROL_HEIGHT`, `CONTROL_HEIGHT_COMPACT`, `ROW_GAP`) |
+| component metrics | `LABEL_W` 168 (the form-label column), `line_height_micro()` 18 (a reserved micro line), `strip_key()` 20 (a mixer M/S/monitor key) |
 | chrome size | `top_bar_height()` 46, `status_bar_height()` 30, `tab_height()` 34, `pad()` 12, `gap()` 8, `toast_width()` 420 |
 | radius | `radius_control()` 6 (= `radius_sm()`), `radius_card()` 10 (= `radius()`), `radius_panel()` 14 |
 | type | `TYPE_MICRO` 11, `TYPE_BODY` 12, `TYPE_TITLE` 13, `TYPE_DIALOG` 15 |
@@ -199,8 +200,12 @@ network · encoder**. The per-output encoder health (`stream`, `rec`) stays as i
   dock area's padding to the same 12 pt at the call site (`layout::style` defaults it to 4), so the
   first dock tile's left edge lines up with the token below it. Measured: token 12 pt, tile edge 12 pt.
 - The encoder group is right-aligned to the bar's right inset, with `network` just left of it.
-- The narrow-window collapse is unchanged in two measured steps (`status_detail`), now computed from
-  the measured head width instead of a widget row's leftover space.
+- The narrow-window collapse drops **whole cells in one stated priority order** (`status_layout` in
+  `app/src/app/status.rs`): render, lagged, the GPU adapter, an output's speed, an output's skipped
+  count, then the output mode; `fps` and the live bitrates are never dropped. It is decided from the
+  measured widths of every cell and of the two right-hand runs, so the loudness/dropped run and the
+  right-aligned network/encoder pair never overlap; a bar too narrow for even the mandatory cells
+  stops at a cell boundary rather than cutting a word.
 
 The same defect is fixed wherever chrome put two sizes on one line: the top bar's title/version
 (§6.2) and the palette's group tag (§6.5) sit on the row's baseline / at the row's size.
@@ -243,7 +248,7 @@ The two lists are the most-used surface in the app; both rows are hand-painted o
 | Focus | `focus_ring()`, inside the row |
 | Row text | `TYPE_BODY`; hidden sources read muted **and** say "name (hidden)", so the state is not colour-only |
 | Truncation | the name ellipsises inside the row; a long name never widens the dock |
-| Source toggles | a fixed right-hand column of three 24 pt slots (vertical, eye, lock). A hidden toggle keeps its slot, so the eye sits at the same x in every row whatever the name length or state; only the eye is always drawn, the other two appear on hover/selection or when off, as before |
+| Source toggles | a fixed right-hand column of two 24 pt slots (eye, lock). The lock's slot is reserved even when the lock is not shown, so the eye sits at the same x in every row whatever the name length or state; per-canvas visibility is the eye's tooltip, not a second icon |
 | Toggle ink | on = `text()`, off = `disabled(muted())` (the 40 % token, not an ad-hoc fade) |
 | Row toolbar | `widgets::toolbar`: compact 24 pt buttons, `SPACE_XS` gaps, hairline above, `TOOLBAR_HEIGHT` = row gap + compact row + 4 |
 

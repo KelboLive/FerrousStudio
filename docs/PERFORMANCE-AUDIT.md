@@ -91,7 +91,10 @@ required for a 60 fps stream. NVENC runs on its own engine.
 - **GPU filter passes allocate a uniform buffer and bind group per filter per frame**; use a
   persistent dynamic-offset buffer and cached bind groups.
 - **Shader `textureDimensions()` per tap** in the multi-tap kernels; pass dimensions in the uniform.
-- **Redundant clears** in passes that fully overwrite their target (NV12, preview, filter targets).
+- **Redundant clears in passes that fully overwrite their target.** The NV12 encode's two passes and
+  the preview pass no longer clear (2026-12-08, R10/R11 in `wip/perf/AUDIT-RENDER-PIPELINE.md`; each
+  has a fill-and-check or geometry proof). Filter targets still do; that audit's R10 status is the
+  authority for what is left.
 - **Spare texture pools** (`spare`, `spare_yuv`) hold up to 8 full-size textures each for the session
   and are never trimmed.
 - **Idle/stale first frame:** after a long idle, `compose_pipelined` can return the old pending frame

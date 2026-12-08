@@ -56,8 +56,8 @@ to end in the engine**:
   (`crates/ferrous-ffi/src/scenes.rs:463-530`; `ItemPatch.source` at `:49`), and
   `ferrous_source_update_json` can retarget one (`:585-587`).
 - The egui shell exposes them: `Kind::Scene` in Add Source (`app/src/add_source.rs:135`,
-  creation at `app/src/app.rs:2096-2105`) and a scene picker in Properties
-  (`app/src/app.rs:5157-5163`). There are engine tests for nesting and cycles
+  creation at `app/src/add_source.rs`) and a scene picker in Properties
+  (`app/src/app/mod.rs`). There are engine tests for nesting and cycles
   (`lib.rs:6989-7035`, `:7190-7243`).
 
 **Verdict: nested scenes work.** They are not an absent feature hiding behind a type; the gap is
@@ -120,7 +120,7 @@ S-07 groups **missing**. My §6 effort is consistent with those rows rather than
 | D2 | **Renaming a scene breaks every nested reference to it, silently.** Nested scenes are referenced by name; `ferrous_scene_rename` assigns `scene.name = name` and nothing rewrites references. | `crates/ferrous-ffi/src/scenes.rs:301-340` (`:333`); no `rename_scene` helper in `ferrous-core` (`scene.rs` has `remove_scene` at `:1082` but no rename) | The nested item renders nothing. No UI error. Templates already solve this kind of rewrite (`crates/ferrous-templates-ffi/src/ops.rs:4`, `template.rs:345-357`). |
 | D3 | **Cycles are accepted, not refused.** A→B→A renders a truncated composite and logs nothing; only the depth counter stops it. The importer's own doc says "the engine tolerates them". | `lib.rs:5595` (only `*name != scene.name`), `:5566-5568` (depth); `crates/ferrous-migrate-ffi/src/collection.rs:325-327`; scenecheck reports `scene_cycle` (`crates/ferrous-scenecheck-ffi/src/check.rs:654-664`) but is not staged in Qt and has no panel (`PARITY-MATRIX.md:102`) | "Refuse a cycle with a clear error" is new work in core/FFI, not just UI. |
 | D4 | **Depth >4 renders nothing, silently.** `MAX_NESTING = 4` with no placeholder and no diagnostic. | `lib.rs:5566-5568`, `:5595` | A legal-looking collection can show an empty frame. |
-| D5 | **A clone whose target was removed draws nothing, and the ABI doc claims otherwise.** `ferrous_source_remove` says the clone "will report a source error instead of silently retargeting"; the engine returns `None` from `item_frame_with` and has no error channel for it. | doc: `crates/ferrous-ffi/src/scenes.rs:616-620`; code: `lib.rs:5739-5748` | Fix the doc, and surface a badge in the Sources row (egui already warns in Properties, `app/src/app.rs:5152-5154`; Qt has neither). |
+| D5 | **A clone whose target was removed draws nothing, and the ABI doc claims otherwise.** `ferrous_source_remove` says the clone "will report a source error instead of silently retargeting"; the engine returns `None` from `item_frame_with` and has no error channel for it. | doc: `crates/ferrous-ffi/src/scenes.rs:616-620`; code: `lib.rs:5739-5748` | Fix the doc, and surface a badge in the Sources row (egui already warns in Properties, `app/src/app/mod.rs`; Qt has neither). |
 
 ### 1.7 The five defects are fixed ("bug fixes first", no groups)
 
@@ -143,7 +143,7 @@ version. What is true now:
 - **D3, cycles.** `SceneCollection::would_cycle(scene, target)` does the reachability walk in
   `ferrous-core`; `ferrous_source_add_json` and `ferrous_source_update_json` call it for `Scene`
   sources and return `FERROUS_E_INVALID` with the cycle path (`A -> B -> A`). The egui Add Source
-  flow still creates a `Scene` item directly (`app/src/app.rs:2096-2105`); wiring it to
+  flow still creates a `Scene` item directly (`app/src/add_source.rs`); wiring it to
   `would_cycle` is a shell follow-up, not part of this change. A cycle already in a hand-edited
   collection is **not** removed: it renders deterministically (the depth cap) and the scene doctor
   still reports `scene_cycle` (`crates/ferrous-scenecheck-ffi/src/tests.rs:314`). Tests:
@@ -229,7 +229,7 @@ which must be stated rather than papered over:
 
 1. A Ferrous clone does **not** inherit the original item's filters: both read the same raw cached
    frame and each applies its own chain. The egui Properties text already tells the user this
-   ("Its own filters aren't copied", `app/src/app.rs:5155`).
+   ("Its own filters aren't copied", `app/src/app/mod.rs`).
 2. True OBS "shared source filters" would require moving the chain from item to source — a
    collection-wide semantic change affecting every scene, the FFI, the Qt Filters panel
    (`ui-qt/FiltersPanel.qml` reads item chains through the collection JSON) and OBS import. **Do not
@@ -439,7 +439,7 @@ design revives it: O1 adds no GPU work, and O2 is the existing CPU path.
   - `ferrous_source_add_json` / `ferrous_source_update_json` when the source is `Scene` or `parent`
     changes → `FERROUS_E_INVALID` with a message through `ferrous_engine_last_error`;
   - the new reparent call (§4.4);
-  - the egui Add Source flow (it currently lists "any other scene", `app.rs:2096-2105`).
+  - the egui Add Source flow (it currently lists "any other scene", `app/src/add_source.rs`).
 - A cycle that is already in a file still renders deterministically (depth cap) and is reported by
   the doctor/importer (`migrate-ffi` already warns, `collection.rs:325-327`). Refusing to *load* it
   would strand users on a hand-edited file; refuse at the edit, tolerate at the render.

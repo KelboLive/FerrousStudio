@@ -66,6 +66,10 @@ starvation, but latency stayed bounded instead of the pre-fix ~0.5–1 s. On the
 honest; this run is the one that exercised the drop. Real two-machine numbers remain owed on the
 3900X/2070S pair.
 
+*(L13, 2026-12-08: those 327 are now the `frames_encode_shed` half — a queued picture displaced at the
+2-picture cap. `frames_skipped` is the sum of that and `frames_skipped_in_flight` (the one-frame
+hand-over slot), so a raw `frames_skipped` in a later run cannot be split retroactively.)*
+
 ## Still not measured
 
 - Receiver memory and A/V offset at a longer duration; two-machine latency/clock offset.

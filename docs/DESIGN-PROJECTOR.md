@@ -22,7 +22,7 @@ P1-6/§7, [`QT-DECISIONS.md`](QT-DECISIONS.md).
 - `ferrous-multiview-ffi` owns `ferrous.multiview/1` (and now `/2`, see the config update above): a grid (auto or manual columns/rows, gap, margin,
   background, labels, safe area), tiles, and **projectors** (`crates/ferrous-multiview-ffi/README.md:36-181`).
   A projector is `{ id, target: scene|program|multiview, scene, display, fullscreen, window }`
-  (`crates/ferrous-multiview-ffi/src/config.rs:65-71`; rules at README:167-181).
+  (`crates/ferrous-multiview/src/config.rs:110-117`; rules at `crates/ferrous-multiview-ffi/README.md:167-181`).
 - `geometry_json(config, w, h)` returns integer `dest_rect`, `source_rect`, `uv`, `safe_rect` and
   `label_rect` per tile for **any** canvas size, with proven guarantees (no overlap, all rects inside,
   centred, deterministic — README:78-132). It is the single source of truth: "the renderer draws
@@ -40,18 +40,18 @@ P1-6/§7, [`QT-DECISIONS.md`](QT-DECISIONS.md).
 **one scene at a time**, every 100 ms, at 360 px wide, through the *program* compositor, then CPU-read
 it back and RGBA-convert it (`lib.rs:4675-4706`, `preview_rgba` at `ferrous-render/src/lib.rs:1242`).
 `Engine::multiview_thumbs()` returns `Vec<PreviewFrame>`. The egui shell draws those thumbnails in its
-own window (`app.rs:2488-2529`). That is a UI thumbnail path for the egui shell, not the
+own window (`app/src/app/mod.rs:1448`). That is a UI thumbnail path for the egui shell, not the
 `ferrous.multiview/1` grid and not what the Qt panel previews.
 
 ### 1.3 The only real projector today is an egui viewport over the preview
 
-- Program projector: `app.rs:2227-2280` — an egui immediate viewport that draws the program preview
+- Program projector: `app/src/app/mod.rs` — an egui immediate viewport that draws the program preview
   texture scaled to fit, double-click toggles fullscreen, cursor hidden in fullscreen, Esc exits. It
   asks the engine for a picture "as big as this window shows it" (`note_preview_drawn`, `:2254`), which
   works because there is one consumer and one preview width.
 - Source projector: `Engine::watch_source` + `source_view` (`lib.rs:2011-2023`) compose one item alone
   about 30 times a second and convert BGRA→RGBA per pixel for the UI (`lib.rs:4708-4767`);
-  `app.rs:2417-2486` draws it in a viewport.
+  `app/src/app/mod.rs` draws it in a viewport.
 - `U12`/`PERFORMANCE-AUDIT.md:70-75` records the cost: auxiliary compositions share the program
   compositor, "drain the program pipeline", and a live projector loses the pipelined read-back.
 
@@ -165,9 +165,9 @@ ring set + consumer count once, then every feature (studio, vertical, projectors
   display. Re-apply on `Screen` add/remove signals.
 - Fullscreen chrome: hide the cursor while fullscreen, Esc leaves fullscreen, right-click opens a QML
   menu (fullscreen, close), and the window is `flags: FramelessWindowHint` in fullscreen. This mirrors
-  the egui projector's interactions (`app.rs:2264-2274`) without the egui viewport.
+  the egui projector's interactions (`app/src/app/mod.rs`) without the egui viewport.
 - **Do not** implement "always on top": `ferrous.multiview/1` has a strict field whitelist
-  (`unknown_field`, `crates/ferrous-multiview-ffi/src/validate.rs:62`), so a new projector option needs a
+  (`unknown_field`, `crates/ferrous-multiview/src/validate.rs:71-91`), so a new projector option needs a
   schema bump (`ferrous.multiview/2`, accepting `/1` as a subset) or a separate projector-settings JSON.
   Decide before adding options; do not smuggle fields into the renderer.
   **Resolved for this step:** `ferrous.multiview/2` exists and accepts `/1`; it carries the flattened-grid

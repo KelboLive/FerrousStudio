@@ -1,0 +1,315 @@
+{
+  "schema": "ferrous.soak-link",
+  "version": 1,
+  "capturedAt": "2026-12-08T17:17:23.9885844-05:00",
+  "binary": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\target\\debug\\examples\\link_soak.exe",
+  "workDir": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\opencode\\link-soak-dev-final-20261208-171618",
+  "report": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\opencode\\link-soak-dev-final-20261208-171618\\report.txt",
+  "run": {
+    "minutes": 1.0,
+    "seconds": 60.0,
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "codec": "jpeg85",
+    "pin": false,
+    "killAtSec": 24.0,
+    "suspendSec": 0.0,
+    "receiverSamples": 67,
+    "senderSamples": 71,
+    "memorySamples": 58,
+    "senderRuns": 2
+  },
+  "thresholds": {
+    "maxDisconnectSec": 5.0,
+    "maxReconnectSec": 3.0,
+    "maxReconnectPictureSec": 5.0,
+    "maxStaticEncodesPerSec": 2.0,
+    "minAnimatedFpsRatio": 0.5,
+    "minAudioRatio": 0.99,
+    "maxLatencyP95Ms": 250,
+    "maxLatencyMs": 500,
+    "maxMemorySlopeMbPerMin": 3.0,
+    "maxEncodeShedWhenUncongested": 0,
+    "maxWriteStallMs": 100,
+    "maxQualityTransitionsPerWindow": 4,
+    "qualityFlapWindowSec": 60,
+    "qualityRecoveryWindowSec": 12,
+    "maxAudioSamplesCut": 0
+  },
+  "checks": [
+    {
+      "name": "connect",
+      "status": "PASS",
+      "detail": "connected after 1.00 s"
+    },
+    {
+      "name": "decoded picture",
+      "status": "PASS",
+      "detail": "mean BGRA 133.8"
+    },
+    {
+      "name": "disconnect clears",
+      "status": "PASS",
+      "detail": "cleared after 0.01 s (limit 5.00 s)"
+    },
+    {
+      "name": "state flips on a dead transport",
+      "status": "PASS",
+      "detail": "first non-live state 'reconnecting' after 0.01 s (limit 2.0 s = 1.5 s stall + 1 Hz sampling)"
+    },
+    {
+      "name": "reconnect",
+      "status": "PASS",
+      "detail": "reconnected after 0.22 s (limit 3.00 s)"
+    },
+    {
+      "name": "picture after reconnect",
+      "status": "PASS",
+      "detail": "first new picture 1.00 s after the restart"
+    },
+    {
+      "name": "stale frame after disconnect",
+      "status": "PASS",
+      "detail": "0 poll(s) returned a picture while disconnected"
+    },
+    {
+      "name": "static encode rate",
+      "status": "PASS",
+      "detail": "mean 2.00/s, max 2.00/s, p95 2.00/s over 11 windows (limit 2.00/s)"
+    },
+    {
+      "name": "animated encode rate",
+      "status": "PASS",
+      "detail": "mean 60.00/s (floor 30.00/s): the motion phase is real"
+    },
+    {
+      "name": "sender static skips",
+      "status": "N/A",
+      "detail": "JPEG/Lossless use REPEAT; the receiver decode rate is the metric"
+    },
+    {
+      "name": "picture hand-off latency",
+      "status": "PASS",
+      "detail": "p50 42 ms, worst 512-picture p95 56 ms, max 59 ms over 1585 picture(s) (limits p95 250, max 500)"
+    },
+    {
+      "name": "picture latency (scheduled)",
+      "status": "PASS",
+      "detail": "p50 37 ms, p95 42 ms, max 46 ms over 54 1 Hz sample(s); the pacer's due time, under-reads the hand-off (limits p95 250, max 500)"
+    },
+    {
+      "name": "send-queue depth",
+      "status": "PASS",
+      "detail": "ordered p95 0 KB over 1 client(s), max/client 0 KB (limit 439 KB/client = app budget 375 KB + one chunk); video max 0 of 3 frames/client; now 0 KB / 0 frames; 0 budget cut(s); worst-case backlog 503 KB = app budget + 64 KB kernel send + 64 KB kernel receive (autotuned)"
+    },
+    {
+      "name": "picture orderer",
+      "status": "PASS",
+      "detail": "0 skipped sequence(s) at the receiver (longest wait 0 ms), 0 at the sender; a picture that is never produced is skipped, not frozen"
+    },
+    {
+      "name": "decoder failures",
+      "status": "PASS",
+      "detail": "0 real decode failure(s); 0 picture(s) skipped because every decoder was busy (backlog, not an error)"
+    },
+    {
+      "name": "receiver ring memory",
+      "status": "PASS",
+      "detail": "peak 3 of 33 pictures (cap 32 + the picture shown; 23.7 MB at 1920x1080 BGRA); now 0 pictures / 0.0 MB; cap reason: p95 55.7 ms, display 16.7 ms -> 8 frames"
+    },
+    {
+      "name": "no unexpected disconnect",
+      "status": "PASS",
+      "detail": "0 unexpected drop(s)"
+    },
+    {
+      "name": "receiver memory",
+      "status": "UNMEASURED",
+      "detail": "run too short or too few samples (needs >= 2 min of 1 s samples)"
+    },
+    {
+      "name": "audio reached the sink",
+      "status": "PASS",
+      "detail": "0.999 x nominal PCM over 59.23 s connected (corrected denominator; 3.25 s down time excluded from 62.48 s wall; 2 session(s); need >= 0.990); 0 chunk(s) dropped / 0 sample(s) cut before the mixer"
+    },
+    {
+      "name": "audio buffer",
+      "status": "PASS",
+      "detail": "depth p95 40 ms (max 40); hold 0 ms of jitter p95 16 ms (the A/V offset the buffer adds); 0 underrun(s), 0 ms of silence; 3 late chunk(s), newest sink call 0 ms late; drift 0 ppm (queue slope, one clock on loopback)"
+    },
+    {
+      "name": "encode shed",
+      "status": "PASS",
+      "detail": "0 picture(s) displaced at the 2-picture cap (0 in-flight skip(s), 0 old frames_skipped over 2 sender run(s))"
+    },
+    {
+      "name": "quality recovery",
+      "status": "PASS",
+      "detail": "never backed off (0 down / 0 up; effective 85 of target 85, floor 60)"
+    },
+    {
+      "name": "quality flapping",
+      "status": "PASS",
+      "detail": "at most 0 down/up reversal(s) in any 60 s window (limit 4; 0 raw step(s); a recovery burst counts once)"
+    },
+    {
+      "name": "write stall",
+      "status": "PASS",
+      "detail": "longest single write blocked 0 ms (limit 100)"
+    },
+    {
+      "name": "audio samples cut",
+      "status": "PASS",
+      "detail": "0 sample(s) cut by the mixer (0 chunk(s) dropped)"
+    },
+    {
+      "name": "receiver end state",
+      "status": "PASS",
+      "detail": "last state before the scheduled stop: 'live' at t=59.04 s"
+    },
+    {
+      "name": "A/V offset (p95, +/-40 ms)",
+      "status": "UNMEASURED",
+      "detail": "audio sink carries no timestamp; proxy (video pacer hold) p95 41 ms"
+    }
+  ],
+  "numbers": {
+    "connectSec": 1.0,
+    "pictureMeanBgra": 133.75,
+    "disconnectClearSec": 0.009,
+    "reconnectSec": 0.223,
+    "pictureAfterReconnectSec": 1.0,
+    "silentDropClearSec": null,
+    "silentDropResumeSec": null,
+    "staleFramePolls": 0,
+    "staticRate": {
+      "samples": 11,
+      "meanPerSec": 2.0,
+      "maxPerSec": 2.002,
+      "p95PerSec": 2.002,
+      "limitPerSec": 2.0
+    },
+    "animatedRate": {
+      "samples": 10,
+      "meanPerSec": 60.0,
+      "floorPerSec": 30.0,
+      "fps": 60
+    },
+    "senderStaticSkips": null,
+    "handoff": {
+      "p50Ms": 41.882,
+      "p95Ms": 55.663,
+      "maxMs": 58.598,
+      "samples": 1585.0,
+      "limitP95Ms": 250,
+      "limitMaxMs": 500
+    },
+    "scheduledLatency": {
+      "p50Ms": 37.0,
+      "p95Ms": 42.0,
+      "maxMs": 46.0,
+      "samples": 54,
+      "limitP95Ms": 250,
+      "limitMaxMs": 500
+    },
+    "queue": {
+      "p95KB": 0.0,
+      "clients": 1.0,
+      "maxClientKB": 0.0,
+      "limitKB": 439.0,
+      "budgetKB": 375.0,
+      "videoMaxFrames": 0.0,
+      "videoLimitFrames": 3.0,
+      "nowKB": 0.0,
+      "nowFrames": 0.0,
+      "cuts": 0.0,
+      "kernelSendKB": 64.0,
+      "kernelRecvKB": 64.0,
+      "worstCaseKB": 503.0
+    },
+    "unexpectedDisconnects": {
+      "unexpected": 0,
+      "lastError": null
+    },
+    "memory": null,
+    "audio": {
+      "ratio": 0.9991,
+      "connectedSec": 59.234,
+      "downSec": 3.25,
+      "wallSec": 62.484,
+      "sessions": 2,
+      "requiredRatio": 0.99,
+      "samplesCut": 0.0,
+      "chunksDropped": 0.0,
+      "chunksReceived": 2963.0,
+      "chunksPlayed": 2959.0,
+      "lateChunks": 3.0,
+      "underruns": 0.0,
+      "silenceMs": 0.0
+    },
+    "avProxyP95Ms": 41.0,
+    "skips": {
+      "framesSkipped": 0.0,
+      "inFlight": 0.0,
+      "encodeShed": 0.0,
+      "shedUncongested": 0.0,
+      "senderCongested": false
+    },
+    "quality": {
+      "effective": 85.0,
+      "target": 85.0,
+      "floor": 60.0,
+      "downSteps": 0.0,
+      "upSteps": 0.0,
+      "stepsPerWindow": 0.0,
+      "transitionsPerWindow": 0.0,
+      "windowSec": 60,
+      "maxTransitions": 4
+    },
+    "socket": {
+      "estimateKbps": 77104.0,
+      "wireKbps": 41097.0,
+      "writeStallMaxMs": 0.0,
+      "kernelSendKB": 64.0,
+      "kernelRecvKB": 64.0
+    },
+    "receiverEndState": "live",
+    "stateFlipSec": 0.009,
+    "orderer": {
+      "receiverStalls": 0.0,
+      "receiverMaxMs": 0.0,
+      "senderStalls": 0.0
+    },
+    "decode": {
+      "errors": 0.0,
+      "backlogDrops": 0.0,
+      "p50Ms": 12.079000473022461,
+      "p95Ms": 15.20199966430664,
+      "p99Ms": 16.92300033569336
+    },
+    "timeline": {
+      "peakFrames": 3.0,
+      "peakMB": 23.7,
+      "nowFrames": 0.0,
+      "nowMB": 0.0,
+      "capFrames": 32.0,
+      "capP95Ms": 55.663,
+      "capReason": "p95 55.7 ms, display 16.7 ms -> 8 frames",
+      "limitFrames": 33.0,
+      "recvSocketKB": 64.0
+    },
+    "audioBuffer": {
+      "depthP95Ms": 40.0,
+      "depthMaxMs": 40.0,
+      "holdMs": 0.0,
+      "jitterMs": 16.0,
+      "latePlayMs": 0.0,
+      "lateChunks": 3.0,
+      "underruns": 0.0,
+      "silenceMs": 0.0
+    }
+  },
+  "verdict": "PASS",
+  "exitCode": 0
+}

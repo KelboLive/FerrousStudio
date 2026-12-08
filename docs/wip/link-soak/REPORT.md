@@ -4,6 +4,14 @@
 `CHECKLIST.md` is still **NOT RUN**: it needs both machines and a real NIC. Nothing in §5a is a
 two-machine measurement.
 
+**Instrument note (2026-12-08).** The `late` figure in §5a (523 ‰, 2 927 of 3 609) was produced by the
+pre-L5 rule: a picture counted as late if the consumer took it more than a flat 5 ms after its due
+time, which is smaller than one 60 Hz tick, so a healthy link read ~0.7 by construction. L5 was fixed
+in `AUDIT-LINK-FULL.md` Phase 1 (§14.3) — late now means "missed its own slot"
+(`age_us > frame_period + 5 ms`, `receiver.rs:682`) — so that number is **historical and not
+comparable** with any run after 2026-12-07. The same run's hand-off p50/p95/max (25/31/35 ms) are
+unaffected.
+
 Branch `ui/modern-shell` @ `8063965` (the harness commit). Fill the §5 template from the `report.txt`
 the script writes; do not paste numbers that did not come from it.
 

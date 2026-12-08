@@ -41,7 +41,7 @@ guarantee**:
    act and then silently snap back.
 2. The Qt shell never writes a source channel's fader/mute back into the scene item
    (`mixerbridge.cpp:1067-1119`, `1157-1171`), so those values are lost as soon as the collection is
-   re-read — while egui does write them back every frame (`app/src/app.rs:731-769`). The two shells
+   re-read — while egui does write them back every frame (`app/src/app/mod.rs:1151`). The two shells
    therefore behave differently on the *same* engine.
 3. Balance (pan) does not exist anywhere (`AudioChannel` fields at
    `crates/ferrous-audio/src/lib.rs:130-156`; `SceneItem` at `scene.rs:596-614`).
@@ -207,9 +207,9 @@ switch. A non-F32 default output config makes monitoring unavailable with a log 
 
 | | egui (`app/`) | Qt (`ui-qt/`) |
 |---|---|---|
-| Source channels in the mixer | yes, if `active()` or permanent (`app.rs:4044-4055`) | yes, every snapshot strip (`MixerPanel.qml:214-263`) |
-| Per-source fader/mute | channel setters, then copied into the item every tick (`app.rs:731-769`) | channel setters only (`mixerbridge.cpp:1067-1119`, `1157-1171`) |
-| Tracks / monitor / sync | edited on the **item**, so they persist (`app.rs:6200-6340`) | channel setters, reverted by the next frame (`mixerbridge.cpp:1198-1244` vs engine `:6256-6258`) |
+| Source channels in the mixer | yes, if `active()` or permanent (`app/src/app/mod.rs`) | yes, every snapshot strip (`MixerPanel.qml:214-263`) |
+| Per-source fader/mute | channel setters, then copied into the item every tick (`app/src/app/mod.rs:1151`) | channel setters only (`mixerbridge.cpp:1067-1119`, `1157-1171`) |
+| Tracks / monitor / sync | edited on the **item**, so they persist (`app/src/app/mod.rs`) | channel setters, reverted by the next frame (`mixerbridge.cpp:1198-1244` vs engine `:6256-6258`) |
 | Balance | none | none |
 | Per-source loudness | lowest-track reading | lowest-track reading (`ChannelStrip.qml:15-17`) |
 | Global solo / master | yes | yes |
@@ -487,10 +487,10 @@ in which case it shows the source's own reading. No second fader, no duplicated 
 
 ### 4.4 egui
 
-Keep as is, plus balance in the existing per-channel audio window (`app.rs:6200-6340`). Its
-channel→item mirror (`app.rs:731-769`) is what makes it durable today; the change guard makes it
+Keep as is, plus balance in the existing per-channel audio window (`app/src/app/mod.rs`). Its
+channel→item mirror (`app/src/app/mod.rs:1151`) is what makes it durable today; the change guard makes it
 remain correct. The mixer's horizontal/vertical layouts and group headers (`app/src/mixer.rs:1-16`,
-`app.rs:4057-4084`) are unaffected.
+`app/src/app/mod.rs`) are unaffected.
 
 ### 4.5 Interaction and budget
 
@@ -530,7 +530,7 @@ its current entries and explanations. A profile written by either shell remains 
 The device channels have the mirror-image persistence gap and it is **not** fixed here: the Qt
 mixer writes `ferrous_audio_set_volume("mic")` but never writes `audio.mic_volume` back
 (`mixerbridge.cpp:1067-1119`), so the next settings apply restores the settings value; egui does
-write it back every tick (`app.rs:739-752`). That is U-02's job (persist settings), not this
+write it back every tick (`app/src/app/mod.rs:1151`). That is U-02's job (persist settings), not this
 design's — but the Qt Sources tab must not repeat the mistake for source strips.
 
 ### 5.3 egui
@@ -749,7 +749,7 @@ still needs the capture in §8.1.
 **What is left after slice 2.**
 1. **UI (slice 4/next lane):** the Qt Sources tab's Balance column (write through
    `ferrous_source_update_json`, read `balance` from `ferrous_source_audio_json` and
-   `ferrous_audio_state_json`) and egui's per-channel audio window (`app.rs:6200-6340`). Both shells
+   `ferrous_audio_state_json`) and egui's per-channel audio window (`app/src/app/mod.rs`). Both shells
    can already call `ferrous_audio_set_balance` for an immediate move; the item patch is what
    persists it.
 2. **OBS import balance is already mapped** (`import_obs.rs` `"balance"` → `audio_balance`); no

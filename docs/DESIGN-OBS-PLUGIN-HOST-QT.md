@@ -300,7 +300,7 @@ FerrousCode ferrous_obs_click_property(struct FerrousEngine *handle, uint64_t id
 | Read settings/properties of a running source | `Properties` (`main.rs:989-997`) | **exists** |
 | Apply settings | `Update` (`main.rs:998-1001`); reached through the engine's source update | **exists** |
 | Button actions | `Click` (`main.rs:1002-1007`) | **exists** |
-| Settings form *before* the source exists | none; `Properties` bails "no source yet" (`main.rs:646-649`) | **new request** if wanted: `Describe{id}` (create a throwaway source, read properties+defaults, release) or `Defaults{id}` + a host import of `obs_get_source_properties`. Side effects are real (a capture/browser source would open). Recommend **not** blocking v1 on it; egui creates first too (`app/src/app.rs:2141-2148`). |
+| Settings form *before* the source exists | none; `Properties` bails "no source yet" (`main.rs:646-649`) | **new request** if wanted: `Describe{id}` (create a throwaway source, read properties+defaults, release) or `Defaults{id}` + a host import of `obs_get_source_properties`. Side effects are real (a capture/browser source would open). Recommend **not** blocking v1 on it; egui creates first too (`app/src/add_source.rs`). |
 | The OBS instance name | `Create{name}` exists; the host uses it (`main.rs:593-616`) | **done** in `ferrous-obs` (`ObsSource::start_named`); `ferrous-capture` still starts with the default until it passes the item name |
 | Concurrent callers | one `Exchange` mutex per host across write+wait, stale replies counted | **fixed** (G1); tests in `crates/ferrous-obs/tests/host_requests.rs` |
 | Per-user plugin dir | not loaded (G2) | **host change** |
@@ -506,7 +506,7 @@ the registry entry is gone (egui's properties would no longer find it), no orpha
 **AC-7 — evidence in three themes.** `--verify` exit 0, zero QML warnings, screenshots of (a) Add Source
 with the OBS entry, (b) the picker `ready`, (c) the picker `obs_missing`, (d) the settings form,
 (e) the row chip in `restarting`/`failed` with Retry — each in Graphite, Glass and Broadcast, using the
-existing capture helper (`ui-qt/Main.qml:2878-2937` shows the pattern for the OBS import dialog). Also
+existing capture helper (`ui-qt/ObsImportDialog.qml:5-12` shows the pattern for the OBS import dialog). Also
 run the existing source/transform and settings verify cases (no regression), and one `gpu-probe` /
 `ferrous_engine_stats_json` read before/after adding a source, because a running source starts a libobs
 D3D11 device in the helper.

@@ -74,7 +74,7 @@ removes, not just a studio-mode cost.
   `set_preview_scene` and `transition` with the 205 message. No QML or C++ code mentions studio *mode*
   or a preview scene; the only `studio` matches in `ui-qt` are the Studio Glass palette
   (`ui-qt/Theme.qml:77`, `ui-qt/Main.qml:411`) and the remote bridge.
-- **The egui shell does have it**: `app.rs:964-965` (`set_studio_scene(studio_mode.then(edit_index))`),
+- **The egui shell does have it**: `app/src/app/mod.rs:1427` (`set_studio_scene(studio_mode.then(edit_index))`),
   the preview texture at `:993`, the two-up UI at `:5550-5601`, and `HotkeyAction::Transition`
   (`:3439-3442`) which sets `scenes.current = studio_scene`.
 - **Remote control**: the dispatcher has full studio semantics — `GetStudioModeEnabled`,
@@ -195,7 +195,7 @@ outputs") intact.
 
 The preview index must survive a disable/enable round trip. The engine's `Option<usize>` loses it; do
 not add engine state for it — the shell already owns `studio_scene: usize` in the egui case
-(`app.rs:326`). Recommendation: the Qt shell keeps `studioPreview: int` in QML and calls
+(`app/src/app/mod.rs:507`). Recommendation: the Qt shell keeps `studioPreview: int` in QML and calls
 `set_studio_scene` with it, so the engine stays stateless about "off but remembered". This avoids an
 ABI change for `enabled` + `preview` and keeps one source of truth.
 
@@ -208,7 +208,7 @@ that; a program change in studio mode and outside it take the same path.
 ## 5. The preview widget
 
 - The Preview dock (`ui-qt/PreviewPanel.qml`) becomes a two-up when studio mode is on, mirroring the
-  egui layout (`app.rs:5550-5601`): **PREVIEW | transition button + kind | PROGRAM**. PROGRAM is the
+  egui layout (`app/src/app/preview.rs:529-550`): **PREVIEW | transition button + kind | PROGRAM**. PROGRAM is the
   existing `TextureItem` + `SharedPreviewController`; PREVIEW is a second `TextureItem` bound to a
   second `EnginePreviewSource` configured with `target: "preview"`.
 - Both surfaces are QML textures, so popups, tooltips, rounded clipping and the airspace guard all keep

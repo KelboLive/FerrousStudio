@@ -252,6 +252,9 @@ the reason (`2d4deb3`). Neither path returns a fake success.
 (`jitter_ms_p95`, `jitter_ms_std`, `loss_permille`, `late_permille`, `decode_p50/p95/p99_ms`,
 `reordered`, `window_ms`, `samples`, `displayed`, `decodes`). Sender entries are byte-identical to
 before (`2e3a2d8`). Rates are per mille; `samples == 0` means "no data", not a perfect link.
+`late_permille` counts pictures that **missed their own slot** (handed over more than one frame
+period + 5 ms after due, or shown as soon as decoded); it is not the old "5 ms after due" reading, so
+a healthy link is now near 0 (`AUDIT-LINK-FULL` L5, fixed 2026-12-08).
 
 ```c
 /* clears one running receiver's quality window by scene item id ("7") or case-insensitive name;

@@ -1,0 +1,1084 @@
+{
+  "schema": "ferrous.soak-link",
+  "version": 1,
+  "capturedAt": "2026-12-08T18:00:56.6710607-05:00",
+  "binary": "D:\\Kelbo AI Dashboard Projects\\FerrousStudio\\target\\debug\\examples\\link_soak.exe",
+  "workDir": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\opencode\\link-soak-throttle-fail-20261208-175930",
+  "report": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\opencode\\link-soak-throttle-fail-20261208-175930\\report.txt",
+  "run": {
+    "minutes": 2.0,
+    "seconds": 120.0,
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "codec": "jpeg85",
+    "pin": false,
+    "killAtSec": 10.0,
+    "suspendSec": 0.0,
+    "receiverSamples": 124,
+    "senderSamples": 88,
+    "memorySamples": 85,
+    "senderRuns": 2
+  },
+  "thresholds": {
+    "maxDisconnectSec": 5.0,
+    "maxReconnectSec": 3.0,
+    "maxReconnectPictureSec": 5.0,
+    "maxStaticEncodesPerSec": 2.0,
+    "staticTargetPerSec": 1.0,
+    "minAnimatedFpsRatio": 0.5,
+    "minAudioRatio": 0.99,
+    "maxLatencyP95Ms": 250,
+    "maxLatencyMs": 500,
+    "maxMemorySlopeMbPerMin": 3.0,
+    "maxEncodeShedWhenUncongested": 0,
+    "maxWriteStallMs": 1,
+    "maxQualityTransitionsPerWindow": 4,
+    "qualityFlapWindowSec": 60,
+    "qualityRecoveryWindowSec": 12,
+    "maxAudioSamplesCut": 0
+  },
+  "checks": [
+    {
+      "name": "connect",
+      "status": "PASS",
+      "detail": "connected after 0.00 s"
+    },
+    {
+      "name": "decoded picture",
+      "status": "PASS",
+      "detail": "mean BGRA 133.8"
+    },
+    {
+      "name": "disconnect clears",
+      "status": "PASS",
+      "detail": "cleared after 0.23 s (limit 5.00 s)"
+    },
+    {
+      "name": "state flips on a dead transport",
+      "status": "PASS",
+      "detail": "first non-live state 'reconnecting' after 0.23 s (limit 2.0 s = 1.5 s stall + 1 Hz sampling)"
+    },
+    {
+      "name": "reconnect",
+      "status": "PASS",
+      "detail": "reconnected after 0.03 s (limit 3.00 s)"
+    },
+    {
+      "name": "picture after reconnect",
+      "status": "PASS",
+      "detail": "first new picture 0.00 s after the restart"
+    },
+    {
+      "name": "receiver alive",
+      "status": "FAIL",
+      "detail": "the receiver exited at t=86.1 s (exit code -1)"
+    },
+    {
+      "name": "stale frame after disconnect",
+      "status": "PASS",
+      "detail": "0 poll(s) returned a picture while disconnected"
+    },
+    {
+      "name": "static encode rate",
+      "status": "UNMEASURED",
+      "detail": "only 0 static window(s) measured; run at least 2 minutes"
+    },
+    {
+      "name": "animated encode rate",
+      "status": "N/A",
+      "detail": "deliberate 20000 kbps throttle sets the decoded rate; measured mean 20.40/s (floor 30.00/s) is the link, not the motion stimulus"
+    },
+    {
+      "name": "sender static skips",
+      "status": "N/A",
+      "detail": "JPEG/Lossless use REPEAT; the receiver decode rate is the metric"
+    },
+    {
+      "name": "picture hand-off latency",
+      "status": "FAIL",
+      "detail": "p50 34 ms, worst 512-picture p95 668 ms, max 701 ms over 1574 picture(s) (limits p95 250, max 500)"
+    },
+    {
+      "name": "picture latency (scheduled)",
+      "status": "PASS",
+      "detail": "p50 30 ms, p95 39 ms, max 68 ms over 18 1 Hz sample(s); the pacer's due time, under-reads the hand-off (limits p95 250, max 500)"
+    },
+    {
+      "name": "send-queue depth",
+      "status": "PASS",
+      "detail": "ordered p95 331 KB over 1 client(s), max/client 361 KB (limit 439 KB/client = app budget 375 KB + one chunk); video max 3 of 3 frames/client; now 0 KB / 0 frames; 17 budget cut(s); worst-case backlog 503 KB = app budget + 64 KB kernel send + 64 KB kernel receive (autotuned)"
+    },
+    {
+      "name": "picture orderer",
+      "status": "PASS",
+      "detail": "0 skipped sequence(s) at the receiver (longest wait 0 ms), 0 at the sender; a picture that is never produced is skipped, not frozen"
+    },
+    {
+      "name": "decoder failures",
+      "status": "PASS",
+      "detail": "0 real decode failure(s); 0 picture(s) skipped because every decoder was busy (backlog, not an error)"
+    },
+    {
+      "name": "receiver ring memory",
+      "status": "PASS",
+      "detail": "peak 3 of 33 pictures (cap 32 + the picture shown; 23.7 MB at 1920x1080 BGRA); now 2 pictures / 15.8 MB; cap reason: p95 51.4 ms, display 16.7 ms -> 23 frames"
+    },
+    {
+      "name": "no unexpected disconnect",
+      "status": "FAIL",
+      "detail": "14 unexpected drop(s): unexpected end of file"
+    },
+    {
+      "name": "receiver memory",
+      "status": "UNMEASURED",
+      "detail": "run too short or too few samples (needs >= 2 min of 1 s samples)"
+    },
+    {
+      "name": "audio reached the sink",
+      "status": "FAIL",
+      "detail": "0.410 x nominal PCM over 73.35 s connected (corrected denominator; 11.63 s down time excluded from 84.98 s wall; 20 session(s); need >= 0.990); 1 chunk(s) dropped / 1920 sample(s) cut before the mixer"
+    },
+    {
+      "name": "audio buffer",
+      "status": "FAIL",
+      "detail": "depth p95 40 ms (max 40); hold 0 ms of jitter p95 1 ms (the A/V offset the buffer adds); 162 underrun(s), 32608 ms of silence; 348 late chunk(s), newest sink call 0 ms late; drift 0 ppm (queue slope, one clock on loopback)"
+    },
+    {
+      "name": "encode shed",
+      "status": "PASS",
+      "detail": "0 picture(s) displaced at the 2-picture cap (0 in-flight skip(s), 0 old frames_skipped over 2 sender run(s))"
+    },
+    {
+      "name": "encode plane source",
+      "status": "PASS",
+      "detail": "4150 picture(s) from the YCbCr planes, 0 from BGRA; mode --nv12 (CPU JFIF NV12 planes)"
+    },
+    {
+      "name": "quality recovery",
+      "status": "PASS",
+      "detail": "backed off 4 step(s) and recovered 5; effective 75 of target 85 (floor 60)"
+    },
+    {
+      "name": "quality flapping",
+      "status": "PASS",
+      "detail": "at most 1 down/up reversal(s) in any 60 s window (limit 4; 5 raw step(s); a recovery burst counts once)"
+    },
+    {
+      "name": "write stall",
+      "status": "FAIL",
+      "detail": "longest single write blocked 210 ms (limit 1 = BLOCK_HARD_MS; the path could not take a frame's worth of bytes in time)"
+    },
+    {
+      "name": "audio samples cut",
+      "status": "FAIL",
+      "detail": "1920 sample(s) cut by the mixer (limit 0): a post-stall batch larger than the 60 ms it can hold, i.e. an audible gap"
+    },
+    {
+      "name": "receiver end state",
+      "status": "PASS",
+      "detail": "last state before the scheduled stop: 'live' at t=84.14 s"
+    },
+    {
+      "name": "A/V offset (p95, +/-40 ms)",
+      "status": "UNMEASURED",
+      "detail": "audio sink carries no timestamp; proxy (video pacer hold) p95 31 ms"
+    }
+  ],
+  "numbers": {
+    "connectSec": 0.0,
+    "pictureMeanBgra": 133.75,
+    "disconnectClearSec": 0.225,
+    "reconnectSec": 0.029,
+    "pictureAfterReconnectSec": 0.0,
+    "silentDropClearSec": null,
+    "silentDropResumeSec": null,
+    "staleFramePolls": 0,
+    "staticRate": {
+      "samples": 0,
+      "meanPerSec": null,
+      "maxPerSec": null,
+      "p95PerSec": null,
+      "limitPerSec": 2.0,
+      "targetPerSec": 1.0,
+      "totalFrames": null,
+      "totalSeconds": null,
+      "totalAllowedFrames": 1.0,
+      "overTotalFrames": -1.0,
+      "worstWindowFrames": null,
+      "worstWindowSeconds": null,
+      "worstWindowRate": null,
+      "worstWindowAllowed": null
+    },
+    "animatedRate": {
+      "samples": 77,
+      "meanPerSec": 20.405,
+      "floorPerSec": 30.0,
+      "fps": 60
+    },
+    "senderStaticSkips": null,
+    "handoff": {
+      "p50Ms": 34.475,
+      "p95Ms": 667.551,
+      "maxMs": 700.85,
+      "samples": 1574.0,
+      "limitP95Ms": 250,
+      "limitMaxMs": 500
+    },
+    "scheduledLatency": {
+      "p50Ms": 30.0,
+      "p95Ms": 39.0,
+      "maxMs": 68.0,
+      "samples": 18,
+      "limitP95Ms": 250,
+      "limitMaxMs": 500
+    },
+    "queue": {
+      "p95KB": 331.0,
+      "clients": 1.0,
+      "maxClientKB": 361.0,
+      "limitKB": 439.0,
+      "budgetKB": 375.0,
+      "videoMaxFrames": 3.0,
+      "videoLimitFrames": 3.0,
+      "nowKB": 0.0,
+      "nowFrames": 0.0,
+      "cuts": 17.0,
+      "kernelSendKB": 64.0,
+      "kernelRecvKB": 64.0,
+      "worstCaseKB": 503.0
+    },
+    "unexpectedDisconnects": {
+      "unexpected": 14,
+      "lastError": "unexpected end of file"
+    },
+    "memory": null,
+    "audio": {
+      "ratio": 0.4095,
+      "connectedSec": 73.352,
+      "downSec": 11.632,
+      "wallSec": 84.984,
+      "sessions": 20,
+      "requiredRatio": 0.99,
+      "samplesCut": 1920.0,
+      "chunksDropped": 1.0,
+      "chunksReceived": 1505.0,
+      "chunksPlayed": 1502.0,
+      "lateChunks": 348.0,
+      "underruns": 162.0,
+      "silenceMs": 32608.0
+    },
+    "avProxyP95Ms": 31.0,
+    "skips": {
+      "framesSkipped": 0.0,
+      "inFlight": 0.0,
+      "encodeShed": 0.0,
+      "shedUncongested": 0.0,
+      "senderCongested": false
+    },
+    "quality": {
+      "effective": 75.0,
+      "target": 85.0,
+      "floor": 60.0,
+      "downSteps": 4.0,
+      "upSteps": 5.0,
+      "stepsPerWindow": 5.0,
+      "transitionsPerWindow": 1,
+      "windowSec": 60,
+      "maxTransitions": 4
+    },
+    "socket": {
+      "estimateKbps": 250508.0,
+      "wireKbps": 280835.0,
+      "writeStallMaxMs": 210.0,
+      "kernelSendKB": 64.0,
+      "kernelRecvKB": 64.0
+    },
+    "receiverEndState": "live",
+    "stateFlipSec": 0.225,
+    "orderer": {
+      "receiverStalls": 0.0,
+      "receiverMaxMs": 0.0,
+      "senderStalls": 0.0
+    },
+    "decode": {
+      "errors": 0.0,
+      "backlogDrops": 0.0,
+      "p50Ms": 9.079000473022461,
+      "p95Ms": 11.315999984741211,
+      "p99Ms": 11.487000465393066
+    },
+    "timeline": {
+      "peakFrames": 3.0,
+      "peakMB": 23.7,
+      "nowFrames": 2.0,
+      "nowMB": 15.8,
+      "capFrames": 32.0,
+      "capP95Ms": 51.368,
+      "capReason": "p95 51.4 ms, display 16.7 ms -> 23 frames",
+      "limitFrames": 33.0,
+      "recvSocketKB": 64.0
+    },
+    "audioBuffer": {
+      "depthP95Ms": 40.0,
+      "depthMaxMs": 40.0,
+      "holdMs": 0.0,
+      "jitterMs": 1.0,
+      "latePlayMs": 0.0,
+      "lateChunks": 348.0,
+      "underruns": 162.0,
+      "silenceMs": 32608.0
+    },
+    "encodePath": {
+      "nv12Mode": true,
+      "yuvPictures": 4150.0,
+      "bgraPictures": 0.0,
+      "sentPictures": 4148.0,
+      "offeredBytes": 2145425705.0,
+      "bytesPerSentPicture": 517219.3
+    },
+    "throttle": {
+      "kbps": 20000,
+      "afterSec": 20.0,
+      "forSec": 45.0,
+      "releaseSec": 65.0,
+      "allAnimated": true,
+      "series": [
+        {
+          "t": 15.0,
+          "phase": "unlimited",
+          "quality": 78.0,
+          "down": 1.0,
+          "up": 0.0,
+          "estimate": 14450.0,
+          "wire": 16379.0,
+          "stall": 0.0,
+          "recvFps": 1.0,
+          "newPct": 1.7
+        },
+        {
+          "t": 16.0,
+          "phase": "unlimited",
+          "quality": 71.0,
+          "down": 2.0,
+          "up": 0.0,
+          "estimate": 10115.0,
+          "wire": 0.0,
+          "stall": 0.0,
+          "recvFps": 0.0,
+          "newPct": 0.0
+        },
+        {
+          "t": 17.0,
+          "phase": "unlimited",
+          "quality": 71.0,
+          "down": 2.0,
+          "up": 0.0,
+          "estimate": 7080.0,
+          "wire": 0.0,
+          "stall": 0.0,
+          "recvFps": 0.0,
+          "newPct": 0.0
+        },
+        {
+          "t": 18.0,
+          "phase": "unlimited",
+          "quality": 71.0,
+          "down": 2.0,
+          "up": 0.0,
+          "estimate": 7724.0,
+          "wire": 9227.0,
+          "stall": 0.0,
+          "recvFps": 0.0,
+          "newPct": 0.0
+        },
+        {
+          "t": 19.0,
+          "phase": "unlimited",
+          "quality": 64.0,
+          "down": 3.0,
+          "up": 0.0,
+          "estimate": 5407.0,
+          "wire": 0.0,
+          "stall": 0.0,
+          "recvFps": 0.0,
+          "newPct": 0.0
+        },
+        {
+          "t": 20.0,
+          "phase": "throttle",
+          "quality": 64.0,
+          "down": 3.0,
+          "up": 0.0,
+          "estimate": 3785.0,
+          "wire": 0.0,
+          "stall": 0.0,
+          "recvFps": 0.0,
+          "newPct": 0.0
+        },
+        {
+          "t": 21.0,
+          "phase": "throttle",
+          "quality": 64.0,
+          "down": 3.0,
+          "up": 0.0,
+          "estimate": 2649.0,
+          "wire": 0.0,
+          "stall": 0.0,
+          "recvFps": 2.0,
+          "newPct": 3.3
+        },
+        {
+          "t": 22.0,
+          "phase": "throttle",
+          "quality": 64.0,
+          "down": 3.0,
+          "up": 0.0,
+          "estimate": 8896.0,
+          "wire": 23473.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 23.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 13290.0,
+          "wire": 23543.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 24.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 12748.0,
+          "wire": 11483.0,
+          "stall": 209.0,
+          "recvFps": 3.0,
+          "newPct": 5.0
+        },
+        {
+          "t": 25.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 15385.0,
+          "wire": 21539.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 26.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 17252.0,
+          "wire": 21608.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 27.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 17562.0,
+          "wire": 18284.0,
+          "stall": 209.0,
+          "recvFps": 4.0,
+          "newPct": 6.7
+        },
+        {
+          "t": 28.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 18755.0,
+          "wire": 21539.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 29.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 18532.0,
+          "wire": 18011.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 30.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19536.0,
+          "wire": 21878.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 31.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 17999.0,
+          "wire": 14412.0,
+          "stall": 186.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 32.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19062.0,
+          "wire": 21542.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 33.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 18848.0,
+          "wire": 18348.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 34.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 18577.0,
+          "wire": 17947.0,
+          "stall": 209.0,
+          "recvFps": 3.0,
+          "newPct": 5.0
+        },
+        {
+          "t": 35.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19475.0,
+          "wire": 21569.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 36.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19090.0,
+          "wire": 18192.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 37.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 16619.0,
+          "wire": 10852.0,
+          "stall": 209.0,
+          "recvFps": 4.0,
+          "newPct": 6.7
+        },
+        {
+          "t": 38.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19164.0,
+          "wire": 25104.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 39.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19914.0,
+          "wire": 21662.0,
+          "stall": 210.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 40.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 18336.0,
+          "wire": 14654.0,
+          "stall": 209.0,
+          "recvFps": 4.0,
+          "newPct": 6.7
+        },
+        {
+          "t": 41.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19296.0,
+          "wire": 21536.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 42.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19988.0,
+          "wire": 21603.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 43.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19476.0,
+          "wire": 18282.0,
+          "stall": 209.0,
+          "recvFps": 4.0,
+          "newPct": 6.7
+        },
+        {
+          "t": 44.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19025.0,
+          "wire": 17973.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 45.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19788.0,
+          "wire": 21569.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 46.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19347.0,
+          "wire": 18316.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 47.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 18936.0,
+          "wire": 17979.0,
+          "stall": 186.0,
+          "recvFps": 4.0,
+          "newPct": 6.7
+        },
+        {
+          "t": 48.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 18648.0,
+          "wire": 17975.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 49.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19627.0,
+          "wire": 21911.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 50.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 16964.0,
+          "wire": 10752.0,
+          "stall": 209.0,
+          "recvFps": 3.0,
+          "newPct": 5.0
+        },
+        {
+          "t": 51.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19396.0,
+          "wire": 25069.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 52.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 20141.0,
+          "wire": 21881.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 53.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 18432.0,
+          "wire": 14443.0,
+          "stall": 209.0,
+          "recvFps": 4.0,
+          "newPct": 6.7
+        },
+        {
+          "t": 54.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19364.0,
+          "wire": 21540.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 55.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 20037.0,
+          "wire": 21606.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 56.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19512.0,
+          "wire": 18286.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 57.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19062.0,
+          "wire": 18012.0,
+          "stall": 209.0,
+          "recvFps": 4.0,
+          "newPct": 6.7
+        },
+        {
+          "t": 58.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19805.0,
+          "wire": 21540.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 59.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 20436.0,
+          "wire": 21910.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 60.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19699.0,
+          "wire": 17979.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 61.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 20261.0,
+          "wire": 21573.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 62.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19640.0,
+          "wire": 18190.0,
+          "stall": 209.0,
+          "recvFps": 5.0,
+          "newPct": 8.3
+        },
+        {
+          "t": 63.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 17004.0,
+          "wire": 10852.0,
+          "stall": 209.0,
+          "recvFps": 3.0,
+          "newPct": 5.0
+        },
+        {
+          "t": 64.0,
+          "phase": "throttle",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 19435.0,
+          "wire": 25108.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 65.0,
+          "phase": "release",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 20103.0,
+          "wire": 21664.0,
+          "stall": 209.0,
+          "recvFps": 6.0,
+          "newPct": 10.0
+        },
+        {
+          "t": 66.0,
+          "phase": "release",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 22492.0,
+          "wire": 28064.0,
+          "stall": 209.0,
+          "recvFps": 3.0,
+          "newPct": 5.0
+        },
+        {
+          "t": 67.0,
+          "phase": "release",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 15744.0,
+          "wire": 0.0,
+          "stall": 0.0,
+          "recvFps": 0.0,
+          "newPct": 0.0
+        },
+        {
+          "t": 68.0,
+          "phase": "release",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 11021.0,
+          "wire": 0.0,
+          "stall": 0.0,
+          "recvFps": 0.0,
+          "newPct": 0.0
+        },
+        {
+          "t": 69.0,
+          "phase": "release",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 36802.0,
+          "wire": 96957.0,
+          "stall": 0.0,
+          "recvFps": 45.0,
+          "newPct": 75.0
+        },
+        {
+          "t": 70.0,
+          "phase": "release",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 90386.0,
+          "wire": 215415.0,
+          "stall": 0.0,
+          "recvFps": 59.9,
+          "newPct": 100.0
+        },
+        {
+          "t": 71.0,
+          "phase": "release",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 128966.0,
+          "wire": 218986.0,
+          "stall": 0.0,
+          "recvFps": 60.0,
+          "newPct": 100.0
+        },
+        {
+          "t": 72.0,
+          "phase": "release",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 154900.0,
+          "wire": 215413.0,
+          "stall": 0.0,
+          "recvFps": 60.1,
+          "newPct": 100.0
+        },
+        {
+          "t": 73.0,
+          "phase": "release",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 173057.0,
+          "wire": 215422.0,
+          "stall": 0.0,
+          "recvFps": 59.9,
+          "newPct": 100.0
+        },
+        {
+          "t": 74.0,
+          "phase": "release",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 185773.0,
+          "wire": 215444.0,
+          "stall": 0.0,
+          "recvFps": 60.0,
+          "newPct": 100.0
+        },
+        {
+          "t": 75.0,
+          "phase": "release",
+          "quality": 60.0,
+          "down": 4.0,
+          "up": 0.0,
+          "estimate": 195737.0,
+          "wire": 218986.0,
+          "stall": 0.0,
+          "recvFps": 60.0,
+          "newPct": 100.0
+        }
+      ]
+    }
+  },
+  "verdict": "FAIL",
+  "exitCode": 1
+}

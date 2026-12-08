@@ -1,0 +1,44 @@
+
+--- Ferrous Link loopback soak ---
+date:        2026-12-08 17:17:23
+binary:      D:\Kelbo AI Dashboard Projects\FerrousStudio\target\debug\examples\link_soak.exe
+run:         60.00 s  1920x1080@60  codec jpeg85  open link
+kill at:     t=24.0 s; receiver samples: 67; memory samples: 58
+last state:  state reconnecting | frames recv 1621 dec 1621 disp 1586 drop 32 late 11 idle 0 stale 1965 | recv->decode p50 12.06 ms / p95 14.71 ms | recv->display p50 33.61 ms / p95 50.08 ms | handoff p50 39.12 ms / p95 55.66 ms / max 55.85 ms (1586 samples) | ring cap 8 (p95 55.663 ms) | audio recv 2963 played 2959 late 3 dropped 0 cut 0 underruns 0 silence 0 ms | audio buffer 40 ms (hold 0 ms of jitter 16 ms) | decode backlog 0 | orderer stalls 0 (0 ms) | jitter p95 5.65 ms (std 2.30) | loss 0‰ late 3‰ reorder 0 | decode p50 12.08 / p95 15.20 / p99 16.92 ms | window 4990 ms (300 frames, 300 shown)
+last quality: {"decode_p50_ms":12.079000473022461,"decode_p95_ms":15.20199966430664,"decode_p99_ms":16.92300033569336,"decodes":300,"displayed":300,"jitter_ms_p95":5.6539998054504395,"jitter_ms_std":2.303635835647583,"late_permille":3,"loss_permille":0,"reordered":0,"samples":300,"window_ms":4990.375}
+skips:       0 encode-shed + 0 in-flight = 0 skipped (0 old frames_skipped; sender congested: no)
+quality:     effective 85 of target 85 (floor 60); 0 down / 0 up step(s); busiest 60 s: 0 reversal(s) (0 step(s))
+socket:      estimate 77104 kbps, wire 41097 kbps, max write stall 0 ms
+backlog:     0 KB app queue + 64 KB kernel send + 64 KB kernel receive = 128 KB worst case
+
+PASS       connect                                    connected after 1.00 s
+PASS       decoded picture                            mean BGRA 133.8
+PASS       disconnect clears                          cleared after 0.01 s (limit 5.00 s)
+PASS       state flips on a dead transport            first non-live state 'reconnecting' after 0.01 s (limit 2.0 s = 1.5 s stall + 1 Hz sampling)
+PASS       reconnect                                  reconnected after 0.22 s (limit 3.00 s)
+PASS       picture after reconnect                    first new picture 1.00 s after the restart
+PASS       stale frame after disconnect               0 poll(s) returned a picture while disconnected
+PASS       static encode rate                         mean 2.00/s, max 2.00/s, p95 2.00/s over 11 windows (limit 2.00/s)
+PASS       animated encode rate                       mean 60.00/s (floor 30.00/s): the motion phase is real
+N/A        sender static skips                        JPEG/Lossless use REPEAT; the receiver decode rate is the metric
+PASS       picture hand-off latency                   p50 42 ms, worst 512-picture p95 56 ms, max 59 ms over 1585 picture(s) (limits p95 250, max 500)
+PASS       picture latency (scheduled)                p50 37 ms, p95 42 ms, max 46 ms over 54 1 Hz sample(s); the pacer's due time, under-reads the hand-off (limits p95 250, max 500)
+PASS       send-queue depth                           ordered p95 0 KB over 1 client(s), max/client 0 KB (limit 439 KB/client = app budget 375 KB + one chunk); video max 0 of 3 frames/client; now 0 KB / 0 frames; 0 budget cut(s); worst-case backlog 503 KB = app budget + 64 KB kernel send + 64 KB kernel receive (autotuned)
+PASS       picture orderer                            0 skipped sequence(s) at the receiver (longest wait 0 ms), 0 at the sender; a picture that is never produced is skipped, not frozen
+PASS       decoder failures                           0 real decode failure(s); 0 picture(s) skipped because every decoder was busy (backlog, not an error)
+PASS       receiver ring memory                       peak 3 of 33 pictures (cap 32 + the picture shown; 23.7 MB at 1920x1080 BGRA); now 0 pictures / 0.0 MB; cap reason: p95 55.7 ms, display 16.7 ms -> 8 frames
+PASS       no unexpected disconnect                   0 unexpected drop(s)
+UNMEASURED receiver memory                            run too short or too few samples (needs >= 2 min of 1 s samples)
+PASS       audio reached the sink                     0.999 x nominal PCM over 59.23 s connected (corrected denominator; 3.25 s down time excluded from 62.48 s wall; 2 session(s); need >= 0.990); 0 chunk(s) dropped / 0 sample(s) cut before the mixer
+PASS       audio buffer                               depth p95 40 ms (max 40); hold 0 ms of jitter p95 16 ms (the A/V offset the buffer adds); 0 underrun(s), 0 ms of silence; 3 late chunk(s), newest sink call 0 ms late; drift 0 ppm (queue slope, one clock on loopback)
+PASS       encode shed                                0 picture(s) displaced at the 2-picture cap (0 in-flight skip(s), 0 old frames_skipped over 2 sender run(s))
+PASS       quality recovery                           never backed off (0 down / 0 up; effective 85 of target 85, floor 60)
+PASS       quality flapping                           at most 0 down/up reversal(s) in any 60 s window (limit 4; 0 raw step(s); a recovery burst counts once)
+PASS       write stall                                longest single write blocked 0 ms (limit 100)
+PASS       audio samples cut                          0 sample(s) cut by the mixer (0 chunk(s) dropped)
+PASS       receiver end state                         last state before the scheduled stop: 'live' at t=59.04 s
+UNMEASURED A/V offset (p95, +/-40 ms)                 audio sink carries no timestamp; proxy (video pacer hold) p95 41 ms
+
+RESULT=PASS
+artifacts:  C:\Users\Administrator\AppData\Local\Temp\opencode\link-soak-dev-final-20261208-171618
+json:       C:\Users\Administrator\AppData\Local\Temp\opencode\link-soak-dev-final-20261208-171618\report.json

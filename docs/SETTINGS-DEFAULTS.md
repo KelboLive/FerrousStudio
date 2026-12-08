@@ -161,7 +161,7 @@ shell's default arrangement.
 | `enabled` | `false` | `false` | Links are configured per peer. |
 | `name` / `port` / `pin` | "Ferrous Link" / 0 / "" | same | Port 0 = auto; an empty PIN is an open link on the LAN. |
 | `target` | Program | Program | What a sender sends unless told otherwise. |
-| `codec` | JPEG quality 92 | same | "JPEG is the low-latency default, with a quality preset and optional full colour detail" (`GUIDE.md`). |
+| `codec` | JPEG quality 92 | same | "JPEG is the low-latency default, with a quality preset and optional full colour detail" (`GUIDE.md`). q92's cost is now measured, on loopback: **+28.7 % bytes and +31 % CPU over q85** (worse contended hand-off p95; no adaptive step on a fast link) — `docs/wip/perf/LINK-QUALITY-MEASURED.md`. Whether q92 fits a real 1 GbE link is the pair's question (`docs/wip/perf/LINK-PAIR-MATRIX.md`); the default was not changed. |
 | `width` / `height` / `fps` | 0 / 0 / 0 | same | 0 = the canvas size and rate. |
 | `audio` / `audio_track` | `true` / 0 | same | Send audio with the picture, track 1. |
 

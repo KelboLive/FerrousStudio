@@ -18,6 +18,17 @@ important cost issue is **#2**: an FFmpeg-backed Hardware Link re-encodes a stil
 frame rate, and the zero-copy encoder is skipped silently whenever the Link fps differs from the
 canvas fps.
 
+**Status (2026-12-08): historical.** This audit predates `AUDIT-LINK-FULL.md` (L1–L17) and the
+Phase-1/2 fixes it records; every "Today" paragraph below describes the 2026-12-0x tree. Where a claim
+is now false, a dated **Fixed** note follows it. The mapping: #1 liveness → C10/§14.9; #2 static
+Hardware re-encode → the engine's held-picture path; §5's BGRA read-back for scaled/4:4:4 JPEG → L3
+(§14.16); §8's client cap → `MAX_CLIENTS = 4` plus the handshake limiter; §14's dead-worker wedge →
+L16 (§14.10); §15's process-wide GPU switch → L9 (§14.17); the record layer's copies/flush → C7/L2,
+rewritten in `protocol.rs` on 2026-12-08 (one staging buffer, in-place seal, one write per batch —
+`AUDIT-LINK-FULL` has not recorded that one yet); and `frames_skipped`'s single meaning → L13
+(§14.17: `frames_skipped_in_flight` + `frames_encode_shed`, sum kept). Read the newer audit for
+current behaviour.
+
 ---
 
 ## Ranked findings
@@ -88,7 +99,7 @@ mixer's own `set_delay_ms` is per channel, capped at 5 s
 `Pacer` base + delay as video (report the pacer's current delay from the session and schedule the
 sink against it), or at minimum set the Link channel's mixer delay to the measured pacer delay.
 
-### 5. waste / high — Lossless, full-chroma JPEG and *every* scaled or Scene/Source link force a full BGRA read-back even as the only consumer
+### 5. waste / high — Lossless, full-chroma JPEG and *every* scaled or Scene/Source link force a full BGRA read-back even as the only consumer *(scaled and 4:4:4 Program: fixed 2026-12-08 — see the note at the end of this section)*
 The engine picks the cheapest read-back per frame (`engine/lib.rs:4229-4340`): JPEG 4:2:0 at canvas
 size gets the GPU's JFIF YCbCr (`set_nv12_jfif`, `engine/lib.rs:4318-4321`), Hardware at canvas gets
 video NV12, Hardware in-process gets nothing (the encoder's own conversion ring). Anything else sets
@@ -104,6 +115,13 @@ consumer wants NV12, turbojpeg's own BGRA colour conversion.
 of after `set_bgra(true)`; for a scaled JPEG link, ask the NV12/JFIF pass for the target size
 (`set_nv12_size` already exists, `engine/lib.rs:4322-4328`); keep BGRA only for Lossless, where alpha
 is the point.
+**Fixed for the Program JPEG case (2026-12-08, L3/§14.16).** A Program JPEG link now takes the GPU's
+YCbCr at its own size and chroma — 4:2:0 *or* full 4:4:4 — with no BGRA read-back and no CPU
+`codec::scale` (`frames_from_gpu_yuv` 600/600, `frames_from_bgra` 0, sender ~36 → ~4.7 ms/frame at
+1080p→720p q85). The read-back remains for: Lossless, a non-Program (Scene/Source) target, a frame
+whose single NV12 pass a video consumer took, two JPEG links at different sizes, the 4:4:4 side of a
+mixed 4:2:0/4:4:4 set, and `FERROUS_LINK_GPU_YUV=0`. The "Hardware whose size differs from the canvas"
+line above is L3's other half and is unchanged (Hardware still reads back when it must scale).
 
 ### 6. risk / low-medium — no in-session size change: the picture is silently scaled, and the decoders are built for one size
 `Hello` fixes `width/height/fps` at connect (`protocol.rs:43-52`; the sender's cfg is fixed for its
@@ -140,6 +158,11 @@ correct both documents and state the real bound.
 kick a client beyond a count (`outputs.rs:824`), and the peer's address is logged only at connect
 (`sender.rs:346`).
 **Fix:** cap clients (e.g. 8) with a logged rejection, and show the peer address per client.
+**Fixed in part (2026-12-08):** `MAX_CLIENTS = 4` (`sender.rs:2284`) with a logged rejection after the
+handshake, and the per-client record cost is no longer a 256 KB `BufWriter` + fixed 4 MB kernel
+buffers: one record writer stages a batch in a reused buffer and writes it once (L2), and the socket
+buffers are left to autotuning with `FERROUS_LINK_SNDBUF`/`RCVBUF` as the opt-in pin (L1). The peer
+address per client is still a count in the dock.
 
 ### 9. risk / medium — observability stops at a client count; the receiver's own numbers are dropped on the way to the UI
 The receiver collects exactly what an operator needs — `kbps`, `fps`, `latency_ms`, `rtt_ms`,
@@ -200,6 +223,10 @@ before the loop only removes a worker; the remaining ones drain the shared queue
 `sender.rs:443-448`.)
 **Fix:** have the worker send an empty result for every job it took before exiting (or send a
 sentinel on unwind), and let the orderer skip the gap.
+**Fixed (2026-12-08, L16/§14.10):** both orderers are `Orderer`/`SenderOrderer` with a 1 s stall bound,
+a counted `skip_ahead`, `orderer_stalls`/`orderer_stall_ms` on both stats types, and a JPEG presenter
+that clears the frozen picture and delivers what waited (a lossless link reconnects for a keyframe
+instead).
 
 ### 15. risk / low — asking one Link source for pixels silently turns GPU Link pictures off for the whole process
 `LinkReceiver::latest_frame` finds a GPU-resident picture, logs a warning and calls
@@ -211,6 +238,12 @@ filter calls `latest_frame` (the engine only takes GPU frames at depth 0 with
 with one log line and no UI state change.
 **Fix:** make the decision per receiver (or convert that one picture through a one-off copy) instead
 of flipping a global.
+**Fixed (2026-12-08, L9/§14.17):** the decision is per picture in `gpu_path::GpuPath`, the adapter
+follows the compositor's LUID, a failed publication reads that picture back and retries on a stated
+schedule, and `latest_nv12_frame()` is the GPU consumer's poll (a `latest_frame()` call is a request
+the engine re-asserts per receiver, not a process-wide switch). The two other halves of the old
+finding — "a single failure disables it for the session" and "the 4-picture ring vs a 32-picture
+timeline" — are C8 and L10, also logged in the newer audit.
 
 ### 16. fine — things that are right and should not be "optimised" away
 - **Encode once, fan out**: one JPEG/Lossless encode per frame for all clients, `Arc`-shared payloads
@@ -307,9 +340,11 @@ hardware comparison, and `tools/gpu-probe.ps1 -Launch` for the GPU split.
   the PAKE associated data. Payload types: AUTH, VIDEO, STREAM, AUDIO, PING, PONG, REPEAT
   (`protocol.rs:21-30`).
 - **Framing**: `[u32 big-endian length][u8 type][payload]`, one `write_all` for the length and body so
-  Nagle-off does not split a header into its own packet (`protocol.rs:1-2, 121-160`). `MAX_MESSAGE`
-  64 MB (`protocol.rs:19`); handshake messages capped at 64 KB *before allocating* (`protocol.rs:155,
-  212-224`).
+  Nagle-off does not split a header into its own packet (`protocol.rs:1-2, 121-160`). Since L2
+  (2026-12-08) the writer stages a whole batch in a reused buffer and writes it once, so a frame's
+  audio + picture records leave in one `write_all` and the 4-byte length is never its own segment.
+  `MAX_MESSAGE` 64 MB (`protocol.rs:19`); handshake messages capped at 64 KB *before allocating*
+  (`protocol.rs:155, 212-224`).
 - **Encryption/auth**: PIN set ⇒ SPAKE2 (ristretto255, fresh ephemeral secrets per connection, both
   confirmation MACs verified) and per-direction ChaCha20-Poly1305 with a 12-byte nonce
   (direction byte + 64-bit counter) (`pake.rs`, `protocol.rs:55-109`, `sender.rs:915-929`). No PIN ⇒
@@ -351,6 +386,9 @@ Capture→display is:
    while the dispatcher is busy; JPEG then queues into `workers*2` job slots and encodes in parallel
    (`sender.rs:436-438`), Lossless encodes inline, Hardware writes to FFmpeg's pipe (which can block).
    If the encoder cannot keep up, `push_frame` skips and counts `frames_skipped` (`sender.rs:840-842`).
+   *(2026-12-08, L13: that total is now the sum of `frames_skipped_in_flight` — the one-frame hand-over
+   slot — and `frames_encode_shed` — a queued picture displaced at the 2-picture cap. The old total is
+   kept, so a reader of `frames_skipped` alone cannot tell which one moved.)*
 3. **Per-client video slot**: 3 frames (`sender.rs:80`), plus TCP.
 4. **Receiver socket → decode**: `workers*2` (JPEG: `available_parallelism/2` clamped 2–8;
    Lossless: 1) (`receiver.rs:952-958`); a full job queue drops the frame and counts a decode error
@@ -387,9 +425,10 @@ but 48 MB and 1 s are the bounds an operator will feel.
 ## 4. GPU / CPU cost
 
 **Encode once, fan out.** One encode per frame for all clients (`sender.rs:151-243`); the payload is
-an `Arc<Vec<u8>>` per message, so extra clients cost no pixel copies. With a PIN each client seals its
-own copy of the body (`protocol.rs:136-143`), i.e. one copy + one ChaCha20 pass per client per
-message; without a PIN the shared buffer is written directly.
+an `Arc<Vec<u8>>` per message, so extra clients cost no pixel copies. With a PIN each client stages the
+body once into its own reused record buffer and seals it in place — one copy + one ChaCha20 pass per
+client per message, and no per-message allocation since L2 (2026-12-08, `protocol.rs::MessageWriter`);
+without a PIN the same staging buffer is written unsealed.
 
 **Does Link force a BGRA read-back or extra copy when it is the only consumer?** Depends on the codec
 and size, and the engine's plan is explicit (`engine/lib.rs:4229-4340`):
@@ -397,8 +436,8 @@ and size, and the engine's plan is explicit (`engine/lib.rs:4229-4340`):
 | Link | Compositor output | Read-back per 1080p frame | Extra copy |
 |---|---|---|---|
 | JPEG 4:2:0, canvas size, Program | GPU JFIF YCbCr (`set_nv12_jfif`) | 3.11 MB, JPEG encoded straight from it (`sender.rs:452-461`) | none |
-| JPEG 4:2:0, scaled or Scene/Source target | BGRA | 8.29 MB + turbojpeg's CPU colour conversion | CPU `codec::scale` if scaled |
-| JPEG 4:4:4 (`full_chroma`) | BGRA | 8.29 MB | none |
+| JPEG 4:2:0, scaled or Scene/Source target | BGRA for Scene/Source; a **scaled Program** link now takes GPU JFIF YCbCr at its own size (L3, 2026-12-08) | 8.29 MB for Scene/Source; none for scaled Program | CPU `codec::scale` only on the BGRA path |
+| JPEG 4:4:4 (`full_chroma`) | GPU JFIF YCbCr, full-resolution chroma (L3, 2026-12-08) | none (3 bytes/pixel written by the NV12 pass) | none |
 | Lossless | BGRA (alpha) | 8.29 MB | XOR/LZ4 over it |
 | Hardware, in-process NVENC, Program, fps == canvas | none (the encoder's own BGRA→NV12 ring) | none | one slot copy + one VP blit (shared with any output on the same group) |
 | Hardware, FFmpeg, canvas | video NV12 (`plan_nv12`) | 3.11 MB, written straight to stdin | none |
@@ -421,19 +460,24 @@ ring *is* shared, because that is keyed by input size/format (`gpu.rs:713-750`),
 is the encode itself. A Link with a different fps than the canvas falls all the way back to a second
 FFmpeg process (`engine/lib.rs:5844-5847, 5939`).
 
-**Per client cost**: two threads (`link-send`, reader; `sender.rs:950-1008`), one 256 KB `BufWriter`
-(`protocol.rs:132`), 4 MB kernel send/recv buffers (`protocol.rs:114-119`), a 3-frame video queue
-(sharing the payload Arcs, so ~3 pointers), and up to the 48 MB ordered queue. No per-client
+**Per client cost**: two threads (`link-send`, reader; `sender.rs:950-1008`), one record writer with a
+reused staging buffer instead of the old 256 KB `BufWriter` (`protocol.rs`, L2, 2026-12-08), error- and
+autotuned kernel send/recv buffers instead of the old fixed 4 MB (`protocol.rs:170-194`, L1), a 3-frame
+video queue (sharing the payload Arcs, so ~3 pointers), and up to the 48 MB ordered queue. No per-client
 encode, no per-client VRAM. On the *receiver*, one thread per connection plus decode workers; with
-"Keep Link pictures on the GPU" the native decoder adds a BGRA video-processor pass, a GPU copy into a
-4-slot BGRA ring (4 × 8.29 MB ≈ 33 MB VRAM, `gpu_ring.rs:20-22, 135-150`), and skips the CPU
-read-back (`mfdec.rs:288-336`); without it, it maps a staging NV12 texture and copies it to memory
-(`mfdec.rs:259-281`). The setting is off by default (`settings.rs:225`).
+"Keep Link pictures on the GPU" the native decoder publishes into a 4-slot BGRA ring (4 × 8.29 MB ≈
+33 MB VRAM, `gpu_ring.rs:20-22`) and the video-processor blit writes the ring slot directly (L10,
+2026-12-08); without it, it maps a staging NV12 texture and copies it to memory (`mfdec.rs`). The
+setting is off by default (`settings.rs:225`).
 
 **Receiver-side allocation not pooled**: `LosslessDecoder::decode` allocates a fresh `vec![0u8; w*h*4]`
 per frame (`codec.rs:389`), 8.29 MB × 60 = ~500 MB/s of allocation/first-touch at 1080p60, while JPEG
 and the stream decoder use a `FramePool` (`codec.rs:207-240`, `receiver.rs:707-721`). Worth fixing on
 the receive PC of a lossless link.
+**Fixed (2026-12-08, C6):** the decoder decompresses into a reusable buffer that only grows
+(`codec.rs:456-460`) and hands the picture out with the one copy the frame owns; the per-chunk `Vec`
+and its copy are gone (`decompress_into`, `codec.rs:476-481`). One allocation remains per picture for
+the frame the caller keeps — that one is the payload, not overhead.
 
 ---
 

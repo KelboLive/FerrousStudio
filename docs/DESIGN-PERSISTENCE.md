@@ -54,13 +54,13 @@ The layout is documented at `crates/ferrous-core/src/library.rs:1-8` and impleme
   then renames over the original; a failure removes the temp and leaves the original
   (`paths.rs:23-54`).
 - The egui lifecycle: `FerrousApp::new` loads the active profile and collection before starting the
-  engine with them (`app/src/app.rs:413-431`); scenes are saved after 2 s of changes
-  (`app.rs:714-727`, called from `:910`); settings are saved by autosave and on exit
-  (`app.rs:7167-7181`, `:7185-7200`); a final scenes/settings save runs in `Drop`
-  (`app.rs:7417-7424`).
+  engine with them (`app/src/app/mod.rs:650`); scenes are saved after 2 s of changes
+  (`app/src/app/mod.rs:1131`, called from `:910`); settings are saved by autosave and on exit
+  (`app/src/app/mod.rs:4397`, `:7185-7200`); a final scenes/settings save runs in `Drop`
+  (`app/src/app/mod.rs:4710`).
 - **No inter-process lock and no conflict detection.** `Library` only does atomic replace
   (`library.rs:132-139`, `:145-172`); nothing compares a file fingerprint or takes a lock. Verified
-  by reading `library.rs:56-212` and `app.rs:714-727`; a grep of `ui-qt` for
+  by reading `library.rs:56-212` and `app/src/app/mod.rs:1131`; a grep of `ui-qt` for
   `QLockFile`/`CreateMutex` finds none.
 
 ### 1.2 What `ferrous-migrate-ffi` reads
@@ -178,7 +178,7 @@ active profile/collection; re-running the migration is the explicit re-sync path
 
 Why not share the egui store:
 
-1. **egui has no cooperation point.** It saves after a 2 s debounce (`app.rs:714-727`) and on `Drop`
+1. **egui has no cooperation point.** It saves after a 2 s debounce (`app/src/app/mod.rs:1131`) and on `Drop`
    (`:7417-7424`) with an atomic replace but no lock, no fingerprint and no `active.json` guard
    (`library.rs:132-139`, `:145-172`). A second writer cannot make that safe from the Qt side; the
    only safe fix would be an egui-side lock/compare-and-swap, which is outside this task and would
@@ -314,7 +314,7 @@ timers are single-shot and idle when nothing changed.
 | Trigger | Hook | Debounce | What is written |
 |---|---|---|---|
 | Settings applied | `FERROUS_EV_SETTINGS_APPLIED` (`enginebridge.cpp:2408-2420`) after a **successful** apply | 750 ms | `profiles/<name>.json` from `ferrous_engine_settings_json` (authoritative, includes hotkeys/devices) |
-| Collection edited | after a successful `enqueueMutation`/`processMutations` or `setCollectionJson` (`enginebridge.cpp:1984-2049`, `:1775-1783`) | 2000 ms (matches egui, `app.rs:716`) | `collections/<name>.json` from `ferrous_engine_collection_json` |
+| Collection edited | after a successful `enqueueMutation`/`processMutations` or `setCollectionJson` (`enginebridge.cpp:1984-2049`, `:1775-1783`) | 2000 ms (matches egui, `app/src/app/mod.rs:1131`) | `collections/<name>.json` from `ferrous_engine_collection_json` |
 | Normal exit | `QCoreApplication::aboutToQuit` (as `main.cpp:642-645` does for the layout), plus `QGuiApplication::commitDataRequest` for logoff/shutdown | flush now | any pending settings/collection |
 | Re-scan / probe | before `reset()` in `EngineBridge::probe()` (`enginebridge.cpp:377-379`) | flush now | pending writes, so the re-created engine does not apply a stale profile |
 | Migration finished | `MigrateBridge::finishImport` (`migratebridge.cpp:1102-1130`) | synchronous | `adopt()` + `flush()` **before** `markDone` |
@@ -385,7 +385,7 @@ per retry.
   the shell does not know, treat the file as foreign: load it, but fork on save instead of replacing
   it. Today neither document has such a key; the check is the forward-compatibility hook for when the
   crate adds one (the multiview validator is the existing precedent: it reports
-  `unsupported_schema` at `crates/ferrous-multiview-ffi/src/validate.rs:277-299`).
+  `unsupported_schema` at `crates/ferrous-multiview/src/validate.rs:276-289`).
 
 ### 3.4 Crash contract
 
@@ -489,7 +489,7 @@ What the shell does instead, in order of strength:
 4. **Treat an unknown top-level `schema`/`version` as read-only/foreign** and fork on save. When the
    crate adds a document schema, this check becomes exact; the multiview code is the pattern
    (`ferrous.multiview/1` vs `/2`, absent = `/1`, `unsupported_schema` on an unknown value:
-   `crates/ferrous-multiview-ffi/src/config.rs:12-13`, `:127-165`; `validate.rs:277-299`).
+   `crates/ferrous-multiview/src/config.rs:12-13`, `:127-165`; `validate.rs:276-289`).
 5. **Do not add a shell-invented version field to the document.** The store manifest's
    `store_format` versions the shell's file layout only; it is not written into
    `profiles/*.json` or `collections/*.json`. Adding a `schema` to those documents is a crate

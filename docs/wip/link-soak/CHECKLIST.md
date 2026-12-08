@@ -117,7 +117,9 @@ For reference, the loopback harness reports the video-side hold
   been false for more than 0.5 s;
 - static scene: ~1 encode/s (receiver `frames_decoded`, or the sender's `frames_static_skipped` on the
   FFmpeg Hardware path);
-- `loss_permille` = 0 over TCP; `late_permille` near 0 on a wired link;
+- `loss_permille` = 0 over TCP; `late_permille` near 0 on a wired link (post-L5: it counts pictures
+  that missed their own slot, so up to ~20 ‰ is a healthy run; before 2026-12-07 the same counter read
+  ~500 on a healthy link and must not be compared across that date);
 - `latency_ms` p95 bounded (the loopback uses 250 ms; a WAN-ish link will be worse — record what it
   is, do not silently widen the number);
 - neither process's working set grows monotonically over the 30 minutes (compare the 0/5/10/.../30

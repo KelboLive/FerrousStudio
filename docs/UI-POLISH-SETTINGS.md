@@ -30,8 +30,8 @@ Settings-local geometry the token set does not carry (named once at the top of `
 
 | Name | Value | Why |
 |---|---|---|
-| `LABEL_W` | 168 | the one form-label column width every tab's grid shares. **Hoisting candidate**: a form-grid widget in `theme`/`widgets` would make this a token, not a Settings constant. |
-| `LINE_H` | 18 | one 11 pt line box for a reserved hint/reason/warning line. **Hoisting candidate**: `theme::line_height_micro()`. |
+| `LABEL_W` | 168 | the one form-label column width every tab's grid shares. **Hoisted** to `theme::LABEL_W` (the 168 is asserted there, once). |
+| `LINE_H` | 18 | one 11 pt line box for a reserved hint/reason/warning line. **Hoisted** to `theme::line_height_micro()`. |
 | `HOTKEY_KEY_W` / `HOTKEY_REBIND_W` | 196 / 80 | keycap column and Rebind slot, so keycaps and conflict warnings line up down the Hotkeys tab. |
 | `SHORTCUT_W` | 44 | the reserved `Ctrl+F` slot, so typing never resizes the search field. |
 | `MORE_W` | 132 | the "More" tab's fixed slot (wide enough for "Ferrous Link"). |

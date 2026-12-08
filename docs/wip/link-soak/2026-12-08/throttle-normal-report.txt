@@ -1,0 +1,128 @@
+
+--- Ferrous Link loopback soak ---
+date:        2026-12-08 17:57:06
+binary:      D:\Kelbo AI Dashboard Projects\FerrousStudio\target\debug\examples\link_soak.exe
+run:         180.00 s  1920x1080@60  codec jpeg85  open link
+kill at:     t=10.0 s; receiver samples: 195; memory samples: 141
+throttle:    20000 kbps after 20.0 s for 60.0 s, released at 80.0 s (receiver clock); all-animated so new-picture % is the product signal
+last state:  state live | frames recv 3829 dec 3829 disp 3793 drop 24 late 298 idle 0 stale 4168 | recv->decode p50 13.63 ms / p95 14.55 ms | recv->display p50 46.32 ms / p95 48.32 ms | handoff p50 53.53 ms / p95 54.08 ms / max 54.35 ms (3793 samples) | ring cap 7 (p95 54.083 ms) | audio recv 3412 played 3409 late 447 dropped 1 cut 1920 underruns 214 silence 43614 ms | audio buffer 0 ms (hold 0 ms of jitter 1 ms) | decode backlog 0 | orderer stalls 0 (0 ms) | jitter p95 2.27 ms (std 1.99) | loss 0‰ late 0‰ reorder 0 | decode p50 13.77 / p95 14.55 / p99 15.04 ms | window 4994 ms (300 frames, 300 shown)
+last quality: {"decode_p50_ms":13.77299976348877,"decode_p95_ms":14.545999526977539,"decode_p99_ms":15.038000106811523,"decodes":300,"displayed":300,"jitter_ms_p95":2.265000104904175,"jitter_ms_std":1.9883474111557007,"late_permille":0,"loss_permille":0,"reordered":0,"samples":300,"window_ms":4994.18798828125}
+skips:       0 encode-shed + 0 in-flight = 0 skipped (0 old frames_skipped; sender congested: no)
+quality:     effective 85 of target 85 (floor 60); 7 down / 16 up step(s); busiest 60 s: 3 reversal(s) (19 step(s))
+socket:      estimate 395158 kbps, wire 397175 kbps, max write stall 209 ms
+backlog:     0 KB app queue + 64 KB kernel send + 64 KB kernel receive = 128 KB worst case
+encode:      7077 picture(s) from the YCbCr planes, 0 from BGRA (--nv12); 534476 offered bytes per sent picture (audio/framing included)
+
+throttle phase table (1 Hz, receiver clock; d/u = cumulative controller steps):
+  t(s)  phase      q  d/u    est kbps  wire kbps  stall ms  recv fps  new%
+   15.0  unlimited  78   1/ 0   49642  147309      0    27.0   45.0
+   16.0  unlimited  71   2/ 0   41302   21842      0     0.0    0.0
+   17.0  unlimited  71   2/ 0   28911       0      0     0.0    0.0
+   18.0  unlimited  71   2/ 0   20238       0      0    16.0   26.7
+   19.0  unlimited  64   3/ 0   72035  192895      0    59.9  100.0
+   20.0  throttle   64   3/ 0  120862  234791      0    59.9  100.0
+   21.0  throttle   60   4/ 0  130376  152574    104     6.0   10.0
+   22.0  throttle   60   4/ 0   97899   22119    209     6.0   10.0
+   23.0  throttle   60   4/ 0   73923   17981    209     3.0    5.0
+   24.0  throttle   60   4/ 0   56068   14407    187     6.0   10.0
+   25.0  throttle   60   4/ 0   45712   21545    209     5.0    8.3
+   26.0  throttle   60   4/ 0   37504   18351    209     6.0   10.0
+   27.0  throttle   60   4/ 0   32704   21506    209     4.0    6.7
+   28.0  throttle   60   4/ 0   29372   21596    209     6.0   10.0
+   29.0  throttle   60   4/ 0   26019   18197    209     5.0    8.3
+   30.0  throttle   60   4/ 0   22546   14443    209     4.0    6.7
+   31.0  throttle   60   4/ 0   23315   25110    209     6.0   10.0
+   32.0  throttle   60   4/ 0   22819   21659    209     6.0   10.0
+   33.0  throttle   60   4/ 0   20371   14659    209     3.0    5.0
+   34.0  throttle   60   4/ 0   20723   21544    209     6.0   10.0
+   35.0  throttle   60   4/ 0   19906   18001    209     5.0    8.3
+   36.0  throttle   60   4/ 0   20499   21883    209     4.0    6.7
+   37.0  throttle   60   4/ 0   18672   14407    186     5.0    8.3
+   38.0  throttle   60   4/ 0   19534   21545    209     6.0   10.0
+   39.0  throttle   60   4/ 0   19179   18351    209     5.0    8.3
+   40.0  throttle   60   4/ 0   18807   17940    209     4.0    6.7
+   41.0  throttle   60   4/ 0   19637   21572    209     6.0   10.0
+   42.0  throttle   60   4/ 0   19206   18200    209     5.0    8.3
+   43.0  throttle   60   4/ 0   16698   10846    209     4.0    6.7
+   44.0  throttle   60   4/ 0   20300   28704    209     5.0    8.3
+   45.0  throttle   60   4/ 0   19631   18069    209     6.0   10.0
+   46.0  throttle   60   4/ 0   19217   18251    209     4.0    6.7
+   47.0  throttle   60   4/ 0   19913   21539    209     6.0   10.0
+   48.0  throttle   60   4/ 0   19342   18008    209     5.0    8.3
+   49.0  throttle   60   4/ 0   20103   21878    209     5.0    8.3
+   50.0  throttle   60   4/ 0   19474   18005    209     5.0    8.3
+   51.0  throttle   60   4/ 0   20094   21540    209     6.0   10.0
+   52.0  throttle   60   4/ 0   19568   18340    209     5.0    8.3
+   53.0  throttle   60   4/ 0   20151   21513    209     4.0    6.7
+   54.0  throttle   60   4/ 0   19479   17909    209     6.0   10.0
+   55.0  throttle   60   4/ 0   20199   21879    209     5.0    8.3
+   56.0  throttle   60   4/ 0   18472   14443    209     4.0    6.7
+   57.0  throttle   60   4/ 0   20462   25104    209     6.0   10.0
+   58.0  throttle   60   4/ 0   19734   18035    209     6.0   10.0
+   59.0  throttle   60   4/ 0   19298   18282    209     3.0    5.0
+   60.0  throttle   60   4/ 0   18901   17975    209     6.0   10.0
+   61.0  throttle   60   4/ 0   19702   21572    209     5.0    8.3
+   62.0  throttle   60   4/ 0   20357   21884    209     6.0   10.0
+   63.0  throttle   60   4/ 0   19652   18007    209     4.0    6.7
+   64.0  throttle   60   4/ 0   19149   17974    209     6.0   10.0
+   65.0  throttle   60   4/ 0   19978   21914    209     5.0    8.3
+   66.0  throttle   60   4/ 0   16133    7161    209     4.0    6.7
+   67.0  throttle   60   4/ 0   19896   28677    209     5.0    8.3
+   68.0  throttle   60   4/ 0   19347   18066    209     6.0   10.0
+   69.0  throttle   60   4/ 0   17941   14662    209     3.0    5.0
+   70.0  throttle   60   4/ 0   19020   21538    209     6.0   10.0
+   71.0  throttle   60   4/ 0   19794   21601    209     5.0    8.3
+   72.0  throttle   60   4/ 0   19340   18281    209     4.0    6.7
+   73.0  throttle   60   4/ 0   18932   17978    209     5.0    8.3
+   74.0  throttle   60   4/ 0   19724   21572    209     6.0   10.0
+   75.0  throttle   60   4/ 0   19302   18318    209     5.0    8.3
+   76.0  throttle   60   4/ 0   18904   17976    186     4.0    6.7
+   77.0  throttle   60   4/ 0   18625   17975    209     5.0    8.3
+   78.0  throttle   60   4/ 0   19613   21916    209     6.0   10.0
+   79.0  throttle   60   4/ 0   20180   21503    209     5.0    8.3
+   80.0  release    60   4/ 0   20180   21503    209     5.0    8.3
+   81.0  release    60   4/ 0   19499   17909    209     1.0    1.7
+   82.0  release    60   4/ 0   17982   14443    209     0.0    0.0
+   83.0  release    60   4/ 0   12587       0      0    11.0   18.3
+   84.0  release    60   4/ 0    8811       0      0    60.1  100.0
+   85.0  release    60   4/ 0   58947  175931      0    59.9  100.0
+   86.0  release    60   4/ 0  105887  215412      0    60.1  100.0
+   87.0  release    60   4/ 0  138747  215423      0    59.9  100.0
+   88.0  release    60   4/ 0  161747  215412      0    60.0  100.0
+   89.0  release    60   4/ 0  178919  218986      0    60.0  100.0
+   90.0  release    60   4/ 0  189868  215415      0    60.1  100.0
+
+PASS       connect                                    connected after 0.00 s
+PASS       decoded picture                            mean BGRA 133.8
+PASS       disconnect clears                          cleared after 0.02 s (limit 5.00 s)
+PASS       state flips on a dead transport            first non-live state 'reconnecting' after 0.02 s (limit 2.0 s = 1.5 s stall + 1 Hz sampling)
+PASS       reconnect                                  reconnected after 0.10 s (limit 3.00 s)
+PASS       picture after reconnect                    first new picture 1.00 s after the restart
+FAIL       receiver alive                             the receiver exited at t=142.7 s (exit code -1)
+PASS       stale frame after disconnect               0 poll(s) returned a picture while disconnected
+UNMEASURED static encode rate                         only 0 static window(s) measured; run at least 2 minutes
+FAIL       animated encode rate                       mean 29.45/s (floor 30.00/s): the motion phase is real
+N/A        sender static skips                        JPEG/Lossless use REPEAT; the receiver decode rate is the metric
+FAIL       picture hand-off latency                   p50 37 ms, worst 512-picture p95 670 ms, max 687 ms over 3793 picture(s) (limits p95 250, max 500)
+FAIL       picture latency (scheduled)                p50 29 ms, p95 41 ms, max 684 ms over 52 1 Hz sample(s); the pacer's due time, under-reads the hand-off (limits p95 250, max 500)
+PASS       send-queue depth                           ordered p95 338 KB over 1 client(s), max/client 372 KB (limit 439 KB/client = app budget 375 KB + one chunk); video max 3 of 3 frames/client; now 0 KB / 0 frames; 24 budget cut(s); worst-case backlog 503 KB = app budget + 64 KB kernel send + 64 KB kernel receive (autotuned)
+PASS       picture orderer                            0 skipped sequence(s) at the receiver (longest wait 0 ms), 0 at the sender; a picture that is never produced is skipped, not frozen
+PASS       decoder failures                           0 real decode failure(s); 0 picture(s) skipped because every decoder was busy (backlog, not an error)
+PASS       receiver ring memory                       peak 3 of 33 pictures (cap 32 + the picture shown; 23.7 MB at 1920x1080 BGRA); now 1 pictures / 7.9 MB; cap reason: p95 54.1 ms, display 16.7 ms -> 7 frames
+FAIL       no unexpected disconnect                   22 unexpected drop(s): unexpected end of file
+FAIL       receiver memory                            20.4 -> 78.1 MB (max 78.1), slope 11.26 MB/min (limit 3)
+FAIL       audio reached the sink                     0.542 x nominal PCM over 125.80 s connected (corrected denominator; 16.19 s down time excluded from 141.98 s wall; 27 session(s); need >= 0.990); 1 chunk(s) dropped / 1920 sample(s) cut before the mixer
+FAIL       audio buffer                               depth p95 40 ms (max 40); hold 0 ms of jitter p95 1 ms (the A/V offset the buffer adds); 214 underrun(s), 43614 ms of silence; 447 late chunk(s), newest sink call 0 ms late; drift 0 ppm (queue slope, one clock on loopback)
+PASS       encode shed                                0 picture(s) displaced at the 2-picture cap (0 in-flight skip(s), 0 old frames_skipped over 2 sender run(s))
+PASS       encode plane source                        7077 picture(s) from the YCbCr planes, 0 from BGRA; mode --nv12 (CPU JFIF NV12 planes)
+PASS       quality recovery                           backed off 7 step(s) and recovered 16; effective 85 of target 85 (floor 60)
+PASS       quality flapping                           at most 3 down/up reversal(s) in any 60 s window (limit 4; 19 raw step(s); a recovery burst counts once)
+FAIL       write stall                                longest single write blocked 209 ms (limit 100 = BLOCK_HARD_MS; the path could not take a frame's worth of bytes in time)
+FAIL       audio samples cut                          1920 sample(s) cut by the mixer (limit 0): a post-stall batch larger than the 60 ms it can hold, i.e. an audible gap
+PASS       receiver end state                         last state before the scheduled stop: 'live' at t=141.04 s
+UNMEASURED A/V offset (p95, +/-40 ms)                 audio sink carries no timestamp; proxy (video pacer hold) p95 34 ms
+
+RESULT=FAIL
+exit code: 1
+artifacts:  C:\Users\Administrator\AppData\Local\Temp\opencode\link-soak-throttle-20261208-175442
+json:       C:\Users\Administrator\AppData\Local\Temp\opencode\link-soak-throttle-20261208-175442\report.json

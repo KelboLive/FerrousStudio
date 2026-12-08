@@ -213,7 +213,7 @@ log:
 |---|---|
 | Empty scene + static Hardware Link | Near-zero GPU; the encoder log should count the unchanged frames as `held`. |
 | HDR on vs off | The extra tone-map pass on an HDR display. |
-| Preview on vs off | The preview's render and read-back cost. |
+| Preview on vs off | The preview's render work. It only costs a read-back on the CPU fallback (GPU preview off, or the device cannot be shared); with GPU preview on it samples the compositor's texture. |
 | Static vs moving game | Capture, compositing and encoding work that only appears when the picture changes. |
 | Hardware Link vs JPEG | GPU video encoding versus CPU JPEG encoding, and the copies each path needs. |
 

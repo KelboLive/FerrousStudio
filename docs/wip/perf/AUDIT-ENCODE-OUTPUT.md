@@ -40,16 +40,16 @@ every engine and VRAM stay flat or fall), **rejected**.
 | **E1** | Every zero-copy output has its **video 0.5 s late in the elementary stream** (`es_mux` offsets PTS by 45 000). **Corrected 2026-12-08: the shipped FFmpeg re-bases each input, so this never reached a file — latent, not user-visible** (§E1, §10) | **Low** (was High) | bug, no GPU change | ~10 lines + test | **DONE** (2026-12-07, corrected 2026-12-08) |
 | **E2** | An in-process NVENC output **forces the canvas back to base**, so 4K→1080p pays 4× compose fill, a 33 MB/frame slot copy (2 GB/s) and 75 MB extra VRAM. **Sized 2026-12-08:** the canvas is pinned by the *preview ring* too, and a target change needs an encoder re-attach (replay-buffer loss), so this is a lifecycle change — the measurement gate is the owner's `encode4k` run | **High** | no-increase | large (1.5–2 d, §E2) | **SIZED, not implemented** |
 | **E3** | Stop **drops the encoder's tail**: the hub closes before the EOS flush, so up to `pool−1` = 12 pictures never reach the file; bitstreams are then destroyed possibly uncollected | **High** | bug | ~40 lines | **DONE** (2026-12-07, §E3) |
-| **E4** | A slow sink **silently drops encoded packets for a file** (`DropNewest`, 32 deep); the per-consumer `dropped` counter is never read, so a corrupted file reports success | **High** | bug + reporting | 20–40 lines | **deferred** (see §10) |
+| **E4** | A slow sink **silently drops encoded packets for a file** (`DropNewest`, 32 deep); the per-consumer `dropped` counter is never read, so a corrupted file reports success. **Fixed 2026-12-08:** the counter is read in the drain, carried into `OutputStats`/`StopReport` (`packets_dropped`), published live and in `last_stop`, and a gapped stop gets its own `outcome` + `gap_note` | **High** | bug + reporting | ~40 lines | **DONE** (§E4) |
 | **E5** | NVENC **session init ran on the render thread** (inside the frame loop), holding composition for the whole open/init/pool allocation; the 3 s attach deadline exists because of it. **Fixed 2026-12-08:** the session opens on the encoder thread, the render thread gets "not ready" instead of a stall, and a failed open is the output's start error | **Med-High** | no-increase (removes a stall) | ~220 lines | **DONE** (§E5) |
 | **E6** | NVENC **session exhaustion was classified as a device error and retried 5x** with 1/2/4/8 s backoff, and the FFmpeg fallback failed for the same reason. **Fixed 2026-12-08:** typed at the driver call, vetoed in the engine, no fallback, named cause + fix | **Med-High** | CPU/lifecycle | ~60 lines | **DONE** (§E6) |
-| **E7** | FFmpeg is spawned **with no socket timeout** for stream targets, so a dead connection's stop always ends in the 15 s kill — that is what makes the documented 17 s bound reachable | **Med** | lifecycle | ~10 lines |
+| **E7** | FFmpeg is spawned **with no socket timeout** for stream targets, so a dead connection's stop always ends in the 15 s kill — that is what makes the documented 17 s bound reachable. **Fixed 2026-12-08:** `-rw_timeout 3000000` on stream targets only, a stream stop bound of 4 s, and the log names `socket-timeout` vs `killed` | **Med** | lifecycle | ~10 lines | **DONE** (§E7) |
 | **E8** | `Engine::drop` finalised replay_vertical, replay and record **serially**, each up to 17 s (≈51 s worst case) and never stopped the vertical companion. **Fixed 2026-12-08:** all outputs concurrently against one bound, vertical included, muxers killed on expiry | **Med** | lifecycle | ~120 lines | **DONE** (§E8) |
 | **E9** | The shared NV12 ring **only grew**: stopping a recording left 8-9 spare slots (24-28 MB at 1080p, 95-112 MB at 4K) allocated while another output kept running. **Fixed 2026-12-08:** depth is the deepest live claim, the tail shrinks when it leaves, and a slot being converted is reserved | **Med-Low** | no-increase (VRAM only) | ~120 lines | **DONE** (§E9) |
 | **E10** | A zero-copy encoder + an NV12-taking output on the same canvas convert the same picture **twice** (compositor NV12 pass + VideoProcessorBlt). **Measured 2026-12-08** (`render_bench -- 6 gpu encode-mixed`): `nv12 consumers/frame: encode 1.00, output 1.00`, `nv12 passes 2.00`, `vp blits 1.00`. **Not removed:** the two surfaces are consumed at different times and counts (one Y/UV pair read back one frame late vs a 4–12 slot NVENC ring), so a shared conversion needs a fenced NV12 ring the render lane owns — design in §E10 | **Low** | needs-proof | large; parked with the counter | **INSTRUMENTED, not removed** (§E10) |
 | **E11** | The in-process and FFmpeg NVENC paths are **not the same encoder** for the same settings, and nothing said so. **Fixed 2026-12-08:** one `AppliedConfig` (what NVENC gets) built from the settings, driver limits queried and reported, CQ/QP clamped identically on both paths, preset resolved from one catalog default — table + a test per field per profile (measured IDR cadence = 2.000 s) | **Low** | quality consistency | ~200 lines | **DONE** (§E11) |
-| **E12** | `last_stop` after a **recovered+joined** recording reports the last segment's bytes/frames, not the joined file | **Low** | reporting | ~15 lines |
-| **E13** | The first output start of a process spawns a **whole FFmpeg process to probe `-thread_queue_size`**, and the encoder probe costs ~1.2 s. **Fixed 2026-12-08:** the encoder probe runs once at engine start, cached by binary fingerprint; the start path only reads the cache (96–190 µs). The `-thread_queue_size` probe (16–23 ms) is owed to `ferrous-output` | **Low** | start latency | ~150 lines | **DONE for the encoder probe; one piece owed** (§E13) |
+| **E12** | `last_stop` after a **recovered+joined** recording reports the last segment's bytes/frames, not the joined file. **Fixed 2026-12-08:** the stored report is rewritten to the joined file's bytes/frames/length after a successful join, and the terminal event is re-emitted | **Low** | reporting | ~15 lines | **DONE** (§E12) |
+| **E13** | The first output start of a process spawns a **whole FFmpeg process to probe `-thread_queue_size`**, and the encoder probe costs ~1.2 s. **Fixed 2026-12-08:** the encoder probe runs once at engine start, cached by binary fingerprint; the start path only reads the cache (96–190 µs). **The `-thread_queue_size` probe is now done too:** binary-fingerprint cache, prewarmed at engine start; start path 48–86 µs, one process 29.7 ms, first start no slower than the second | **Low** | start latency | ~150 lines | **DONE** (§E13) |
 | **E14** | The bench has **no row for "4K canvas + in-process encoder"**, which is exactly the shape E2 changes | **Low** (blocks E2's proof) | harness | ~10 lines | **DONE** (`encode4k`) |
 
 ---
@@ -968,24 +968,33 @@ flushing worker on the render thread). Fixing that needs a `feedable()` predicat
 `crates/ferrous-render/src/gpu.rs`, which belongs to the render-pipeline lane's file; the cost is at
 most a few frames of a copy during a stop.
 
-### E12. `last_stop` after a recovered+joined recording describes the last segment
+### E12. `last_stop` after a recovered+joined recording describes the last segment — **DONE**
 
-**Evidence.** `stop_recording` stores the report before the join (`engine/lib.rs:3444`) and the join
-runs afterwards on the same thread (`:3459-3461`), producing a new file
-(`join_finished_recording`, `:8665-8703`). `StopReport.bytes_written` for a file is read from the
-path at stop time (`crates/ferrous-output/src/lifecycle.rs:408-417`), i.e. the last segment.
+**Evidence (original).** `stop_recording` stored the report before the join, and the join ran
+afterwards on the same thread, producing a new file (`join_finished_recording`). A file report's
+`bytes_written` was read from the last segment's path, so after a recovery the UI's
+"RECORD stopped · X MB" was the last segment's size and `frames`/`elapsed` were that segment's.
 
-**Cost.** After a device-loss or network-loss recovery, the UI's "RECORD stopped · X MB" is the last
-segment's size (often a small fraction of the joined file) and `frames`/`elapsed` are that segment's.
-Not a data problem; a trust problem in the one case where the user most needs the number.
+**Fix — landed 2026-12-08.**
+* `ferrous-output/src/join.rs`: `JoinOutcome` gains `frames` (the summed video packets of the
+  segments; a `-c copy` join keeps every one) and `bytes` (the joined file's size on disk).
+  `SegmentProbe` counts the video stream's packets while it is already probing for duration.
+* `ferrous-engine/src/lib.rs`: `joined_stop_report` rewrites `bytes_written`, `frames_written` and
+  `elapsed` from the joined file and keeps every other field as it was; `apply_joined_totals` writes
+  it into the stored `record_last_stop` (or `record_vertical_last_stop`), and
+  `join_finished_recording` re-emits the terminal `Recording saved: <joined file>` event (when the
+  stop was clean) plus a join event naming the segment count, frames and bytes.
 
-**Proof.** Force a device loss in a **debug** build with `FERROUS_FORCE_DEVICE_LOSS=600`
-(`crates/ferrous-render/src/health.rs:136-142`, `:167-170`; debug-only, `engine/lib.rs:4644-4648`)
-during a 60 s record; read `outputs` JSON's `last_stop.bytes` and compare it with
-`Get-Item <joined file>.Length`.
+**Per-segment view.** The original segments are never modified or removed — they stay the record of
+each segment. No per-segment stop report survives the rewrite (only the last segment's was ever
+stored), so the joined totals are the honest summary and the files are the per-segment detail.
 
-**Fix.** When `join_finished_recording` returns `Some(joined)`, overwrite `record_last_stop` (bytes =
-joined file length, plus an `joined_from` segment count) and re-emit the terminal event. ~15 lines.
+**Tests.** `ferrous-engine` lib (`joined_report_tests`): the totals are replaced while
+`status`/`error`/`bytes_piped`/`drift_ms`/`audio_chunks_dropped` and E4's
+`packets_dropped`/`gap_note` are preserved; the main and vertical slots update independently; and a
+real two-segment join (built the way `join.rs`'s tests build segments) reports the joined file's
+`bytes` and every video packet. `ferrous-output`'s three-segment join test asserts the outcome's
+`frames`/`bytes`.
 
 ---
 
@@ -1003,7 +1012,17 @@ joined file length, plus an `joined_from` segment count) and re-emit the termina
   (`engine/lib.rs:9131-9158`, `:4804-4823`).
 * The drain thread, not the render thread, does the blocking muxer send (`engine/lib.rs:1984-2023`).
 
-### E4. A slow sink silently drops encoded packets for a file, and nothing reports it
+### E4. A slow sink silently drops encoded packets for a file, and nothing reports it — **fixed 2026-12-08**
+
+**Fixed 2026-12-08.** The counter is no longer orphaned: `OutputStats::set_packets_dropped` takes
+`Consumer::dropped` from the engine's packet drain (`stats.rs:391-400`, monotonic, `fetch_max`),
+`StopReport` carries `packets_dropped` and a `gap_note`, and `StopOutcome` adds `stopped-with-gaps`
+(`lifecycle.rs:140-160`, `:227`, `:264`). The stop line prints `outcome=` and `packets_dropped=`
+(`lib.rs:987-1026`), `ferrous_outputs_get_json` exposes it live and in `last_stop` (`outputs.rs:1155-1167`,
+`:1219-1246`), and `tools/encode-probe.ps1` gates it (see `docs/ENC-PROBE.md`). Test:
+`the_dropped_packet_counter_only_grows` (`stats.rs:997`); the end-to-end refusal case is
+`a_sink_that_refuses_every_nth_packet_reports_exactly_that_many_packets_dropped` (`lib.rs:4419`). The
+2026-12-07 description below is kept.
 
 **Evidence.**
 - Per output: queue 8 (live) / **32** (file), policy `DropOldest` (live) / **`DropNewest`** (file)
@@ -1085,26 +1104,55 @@ file muxer on a local disk that is pathological; for a **stream** it is normal a
 because FFmpeg is spawned with **no socket timeout** (E7). So the honest statement is: *the bound is
 reached only by the network path, and that path is guaranteed to reach it.*
 
-### E7. No socket timeout on stream targets
+### E7. No socket timeout on stream targets — **DONE**
 
-**Evidence.** Stream args: `lib.rs:505-520` — `-max_muxing_queue_size`, `-flvflags
-no_duration_filesize`, `-f flv <url>`. No `-rw_timeout`, no `-timeout`, no `-reconnect*`. FFmpeg's
-RTMP block therefore waits on the OS TCP timeout; the app's own `PacketSink` gives up after 750 ms
-(`lib.rs:730-735`) and marks the output `Network`, but the *child* keeps blocking until killed.
+**Status:** fixed on 2026-12-08. `ferrous-output` now gives every live target FFmpeg's
+`-rw_timeout` (3 000 000 µs) and bounds its stop with the stream grace instead of the file's 15 s
+finalise grace. No file/replay target's arguments or stop bound changed.
 
-**Cost.** Every stop after a network drop takes the full 15 s before the kill (plus up to 2 s of join
-grace) → the user-visible 17 s, one zombie FFmpeg, and 17 s during which the reconnect (1 s backoff,
-`recovery.rs:23`) is racing a still-running old muxer on the same URL.
+**Verified on the bundled FFmpeg (`ui-qt\build\ffmpeg.exe`, N-129398):** `-rw_timeout` is an AVIO
+option that applies to an output protocol (`-h full`: "Timeout for IO operations (in
+microseconds)"). A local TCP listener that accepts and then stops reading produced:
 
-**Proof.** Start a loopback stream (`cargo run --release -p ferrous-engine --example stream_probe`),
-kill the listener mid-run, then press Stop and time it (`Measure-Command` around the stop call, or
-read the toast). Compare with a listener that stays up (fast stop).
+| run | result |
+|---|---|
+| `-rw_timeout 3000000`, output `tcp://127.0.0.1:19361` | FFmpeg exited after **3.15 s**, `Error number -138` (ETIMEDOUT), no kill |
+| no flag (default `0`) | writes block for the OS TCP timeout (the audit's original 15 s-kill story) |
 
-**Fix.** `-rw_timeout 5000000` (5 s) on stream targets only (~4 lines, `lib.rs:505-520`), and add
-`-reconnect 1 -reconnect_streamed 1` only if the engine wants FFmpeg to retry by itself (it does not
-— the engine owns the retry policy, `recovery.rs:3-12`). Also reduce the grace for an output that has
-**already** recorded a failure: a failed output needs a 2 s stop, not 15 s (`stop_report` can read
-`self.stats.failure().is_some()` and use the short grace — ~5 lines). Expected: 15 s → ~2 s.
+**Value: 3 s.** It sits below the writer's `STALL_BOUND` (5 s), so a blocked socket is normally ended
+by FFmpeg itself and the engine classifies it `Network` and reconnects (1 s backoff, next keyframe);
+the watchdog stays the backstop for a muxer that ignores the option. It is above a normal TCP
+retransmission / Wi-Fi retry burst, so a short hiccup is absorbed by the kernel and the stream
+continues. A stall longer than 3 s **ends the stream** (FFmpeg's write fails) rather than hanging the
+stop — the trade is deliberate: a picture that has been dead for 3 s does not recover by itself, and
+the reconnect's keyframe is better than a frozen stream.
+
+**Stop bounds.**
+
+| target | before | after |
+|---|---|---|
+| healthy stream | FFmpeg exits on EOF (~0.1–0.5 s) | unchanged |
+| dead stream | waited out `STOP_GRACE` = **15 s**, killed (release; 1.5 s under `cfg(test)`) | FFmpeg's socket timeout ≈ **3 s**, then stop is immediate; backstop kill at `STREAM_STOP_GRACE` = **4 s** |
+| file / replay | `STOP_GRACE` 15 s | **unchanged** (`stop_grace_for` returns `STOP_GRACE`) |
+
+**What the log says.** `output stop: … ended=socket-timeout` plus `the stream's network I/O ended it
+(FFmpeg -rw_timeout 3000 ms bounds a blocked socket); the connection was dead, so Stop did not wait
+out the kill`; the report error carries the same note after FFmpeg's own message. A backstop kill
+says `ended=killed … killed (last resort)` and names the stream grace. A healthy stream says
+`ended=exited` and nothing else.
+
+**Tests** (`ferrous-output`): `a_dead_stream_is_ended_by_the_socket_timeout_not_the_kill` (local TCP
+listener accepts and stops reading; high-entropy frames fill the buffers; the stream ends within
+`STREAM_IO_TIMEOUT + 6 s`, the report names the timeout, not the kill), `a_healthy_stream_stops_promptly`
+(a draining local listener; clean stop < 3 s), `a_file_target_keeps_its_grace_and_never_gets_a_socket_timeout`
+(no `-rw_timeout` in a file's args; `stop_grace_for(File/Replay) == STOP_GRACE`; a real recording keeps
+its bytes and stops inside the file grace), `the_stop_line_names_the_socket_path_instead_of_the_kill`.
+
+### E12. `last_stop` after a recovered+joined recording describes the last segment — **DONE**
+
+**Status:** fixed on 2026-12-08 in `ferrous-output` (`JoinOutcome` now carries the joined file's
+`frames` and `bytes`) and the engine (`joined_stop_report` / `apply_joined_totals`, called from
+`join_finished_recording`). See §4 (E12) for the shape and tests.
 
 ### E8. `Engine::drop` finalises outputs serially on the caller's thread — **DONE**
 
@@ -1173,8 +1221,9 @@ the waits are on the quitting thread and the stop threads).
 ### E13. The first output start probes FFmpeg with a whole process — **DONE (the encoder probe); one piece owed to `ferrous-output`**
 
 **Status:** fixed on 2026-12-08 in `ferrous-encode` (cached, single-flight, background probe) and the
-engine's startup/start path. The remaining first-start process — the `-thread_queue_size` probe — is
-private to `ferrous-output`; measured, sized and handed over below.
+engine's startup/start path. **Both halves are done**: the encoder probe runs at engine start, and
+the `-thread_queue_size` probe (private to `ferrous-output`) is cached by binary fingerprint and
+prewarmed at engine start too (see the fix below).
 
 **Measured on this machine (`hardware_probe_ffmpeg_probe_cost -- --ignored --nocapture`).**
 `ferrous_encode::probe` lists `-encoders` and runs one real test encode per candidate:
@@ -1214,12 +1263,29 @@ starts nothing, the wait stops at its bound (40 ms → `None`, then the verdict)
 is definitive. The cache is keyed by fingerprint, so an FFmpeg update invalidates it; the verdict
 carries the version string for the log.
 
-**Owed to the `ferrous-output` lane (their file).** `probe_input_queue_option`
-(`crates/ferrous-output/src/lib.rs:322-353`) runs one FFmpeg process inline in
-`Output::start_with` (`:990`) on the first start of the process, cached in a private `AtomicU8`.
-Fix: add `pub fn prewarm_ffmpeg(ffmpeg: &Path)` that runs it (or pin the answer from the binary's
-version — the shipped build is fixed) and call it from `Engine::start` next to `probe_async`; then
-`tqs()` is a cache read on the start path. 16-23 ms measured, ~8 lines.
+**Owed to the `ferrous-output` lane — DONE 2026-12-08.** `probe_input_queue_option`
+(`crates/ferrous-output/src/lib.rs`) used to run one FFmpeg process inline in `Output::start_with`
+on the first start of the process, cached by path only.
+
+* **Cache shape.** `QueueOptFingerprint` = canonical path + length + mtime (the same shape as
+  `ferrous_encode::probe::Fingerprint`), one process-wide entry, single-flight (the cache mutex is
+  held across the one process). A binary replaced in place is probed again.
+* **Key = binary only on purpose.** `-thread_queue_size` acceptance is a property of the binary's
+  option parser: one option table decides it for every input (raw video, the wrapped ES and the
+  audio TCP input alike), so nothing target-dependent is cached.
+* **Start path = read, never wait.** `use_cached_input_queue_option` stats the binary and reads the
+  entry; on a miss it keeps the historical "assume accepted" for that start and kicks the probe in
+  the background (no blocking). `Engine::start` now calls `prewarm_ffmpeg(&ffmpeg)` next to
+  `probe_async`, so the normal first start is a cache hit.
+* **Measured (this box, bundled/PATH FFmpeg):** one probe process **29.7 ms** (audit: 23 ms cold /
+  16 ms warm); cached start-path read **86 µs** first, **48 µs** per read in a loop; prewarm
+  **30.4 ms**; `Output::start` best-of-3 first **4.48 ms** vs second **4.54 ms** (difference 0 ns,
+  margin 50 ms) — the first start no longer pays the probe.
+* **Tests:** `the_cached_queue_probe_agrees_on_a_second_start_and_spawns_once` (one invocation, the
+  second start spawns none and gets the same answer), `a_replaced_queue_probe_binary_is_probed_again`
+  (different length/mtime), `the_start_path_reads_the_queue_probe_without_spawning` (100 reads,
+  none spawn, 48 µs each), `queue_probe_cost` (prints the numbers), and the pre-existing
+  `prewarm_runs_the_input_queue_probe_once`.
 
 **Invariant at risk:** none; it removes work from the start path and adds a read-only diagnostic to
 it. The gain (`cached_probe`) never blocks and never starts a process.
@@ -1257,16 +1323,19 @@ it. The gain (`cached_probe`) never blocks and never starts a process.
 3. Time a stop with the ingest unreachable (E7) and `ferrous_destroy` with 3 outputs (E8).
 
 **Phase 1 — correctness, no GPU-class change.** ~~E1~~ **done** (the 0.5 s offset). ~~E3~~ **done**
-(the tail is flushed and collected before teardown, bounded at 1 s). Remaining: E4 reporting (+ the
-fail-fast policy), the encoder-health check (§5). Both touch `ferrous-output/src/lib.rs`, which the
-timeline lane owns until it lands.
+(the tail is flushed and collected before teardown, bounded at 1 s). ~~E4~~ **done 2026-12-08**
+(packets_dropped + gap_note + `stopped-with-gaps`, §E4). Remaining: the fail-fast policy and the
+encoder-health check (§5).
 
 **Phase 2 — failure and lifecycle hygiene.** ~~E6~~ **done** (the session limit is typed, not
 retried, and names its fix), ~~E8~~ **done** (one bound for the whole quit, vertical companion
 included, muxers killed on expiry), ~~E13~~ **done for the encoder probe** (1.2 s moved to engine
-start, cached by binary fingerprint; the start path reads it for ~0.1 ms — the `-thread_queue_size`
-probe, 16–23 ms, is owed to `ferrous-output`). Remaining: E7 (`-rw_timeout` + a short grace for an
-already-failed output) and E12 (the joined report), both in `ferrous-output`.
+start, cached by binary fingerprint; the start path reads it for ~0.1 ms) **and for the
+`-thread_queue_size` probe** (cached/prewarmed; one process 29.7 ms, start-path read 48-86 µs, and
+the first start is no slower than the second). ~~E7~~ **done** (`-rw_timeout` 3 s on streams only;
+the dead-stream stop is bounded by it, the log names `socket-timeout` vs `killed`, files unchanged)
+and ~~E12~~ **done** (a joined recording's stored report carries the joined file's bytes/frames;
+the segment files remain the per-segment record).
 
 **Phase 3 — the throughput work, in this order.** ~~E14~~ **done** (the `encode4k` row). ~~E5~~ **done**
 (the session opens on the encoder thread; measured 49-63 ms off the render thread) and ~~E9~~ **done**
@@ -1392,7 +1461,14 @@ ffmpeg -i reference.mkv -i ferrous.mkv -lavfi "[0:v][1:v]libvmaf" -f null -
 * `crates/ferrous-engine/src/lib.rs`: `Engine::start` kicks it; `start_output_on` fails a start whose
   encoder is not listed by this FFmpeg build (with the version), and only that definitive case.
 * Measured: probe **1224 ms cold / 1143 ms warm**; start-path cached read **96 µs / 190 µs**;
-  `-thread_queue_size` probe **23 ms cold / 16 ms warm** (owed to `ferrous-output`).
+  `-thread_queue_size` probe **23 ms cold / 16 ms warm**.
+* **The `-thread_queue_size` half landed 2026-12-08** (`ferrous-output`): `QueueOptFingerprint`
+  (canonical path + length + mtime), one entry, single-flight; `prewarm_ffmpeg` called from
+  `Engine::start`; `use_cached_input_queue_option` is the start path (stat + one entry, no process,
+  no wait). Measured on the bundled/PATH FFmpeg: one probe **29.7 ms**, cached read **86 µs first /
+  48 µs each**, prewarm **30.4 ms**, `Output::start` first **4.48 ms** vs second **4.54 ms**
+  (0 ns difference). Tests: second start spawns none and agrees, a replaced binary re-probes, 100
+  cached reads spawn nothing.
 * Tests: 4 cache tests (single flight, replaced binary, bounded wait, definitive-only) + the
   hardware probe.
 
@@ -1575,7 +1651,13 @@ ffmpeg -i reference.mkv -i ferrous.mkv -lavfi "[0:v][1:v]libvmaf" -f null -
 * The four numbers the audit is waiting on from a real run: `first video pts`, `first audio pts`,
   `E3 encoder - muxer frames`, and the 4K row's `compose` / `vram encoder`.
 
-### Deferred — E4
+### Deferred — E4 — **landed 2026-12-08**
+
+**Landed 2026-12-08.** The collision this section describes was real when it was written; the timeline
+lane has since landed, and E4 went in on top of it: the counter is sampled in the drain
+(`spawn_packet_drain`), carried into `StopReport.packets_dropped`, and surfaced as `outcome` +
+`gap_note` in the stop line and the JSON (see §E4). The deferral reasoning below is kept as the history
+of why it waited.
 
 Held back on the owner's instruction, and the reason is concrete rather than scheduling:
 

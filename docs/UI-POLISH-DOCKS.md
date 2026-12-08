@@ -182,7 +182,7 @@ Until it is installed, the style half above is live but the title stays centred 
 and there is no underline.
 
 **Owed to `app.rs` (spine lane) — one line, in `FerrousApp::dock_area`** (the `DockArea` builder,
-`app.rs:6115` today — `.style(style)` in `fn dock_area(&mut self, ui: &mut egui::Ui)`; the line drifts):
+`app/src/app/mod.rs:3986` today — `.style(style)` in `fn dock_area(&mut self, ui: &mut egui::Ui)`; the line drifts):
 
 ```rust
 egui_stack::DockArea::new(&mut tree)

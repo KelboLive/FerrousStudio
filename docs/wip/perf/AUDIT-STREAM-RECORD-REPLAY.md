@@ -63,7 +63,7 @@ Ranked:
 | # | Finding | Sev | Measured? |
 |---|---|---|---|
 | R-1 | Raw pipes have no timestamps: dropped frames/chunks silently shorten the file and desync A/V (20 s → 9.71 s; video 7.58 s vs audio 9.69 s) | **S1** | Yes (E1,E4,E5) |
-| X-1 | Audio subscriber drops are **silent and uncounted** (200-chunk ≈ 2 s ring, `try_send` drop) | **S1** | Yes (code) + E1/E4 |
+| X-1 | Audio subscriber drops are **silent and uncounted** (200-chunk ≈ 2 s ring, `try_send` drop). **Fixed:** `audio_chunks_dropped` is counted and published (Phase 1, §X-1); since 2026-12-08 the other loss channel — encoded packets the muxer could not take — is `packets_dropped` with a `gap_note` (E4) | **S1** | Yes (code) + E1/E4 |
 | S-2 | A stalled stream has **no watchdog**: `write_all` on FFmpeg's stdin blocks forever, output stays `running`, no reconnect, no event | **S1** — **fixed** §8.1 | Now: 3 s `rw_timeout` + 5 s watchdog, bounded 8-frame queue |
 | R-2 | The "owed frames" repayment writes extra frames *after* the fact, invisible to audio, and can stretch a file past its stop; a deficit at stop is simply lost | **S2** — **fixed** §8.0 | Yes (E2 + code) |
 | P-1 | A replay save reads `seg%03d.ts` while the segment muxer may be **rewriting the same names** (`-segment_wrap`) → corrupt/duplicated clip | **S2** — **fixed** §8.1 | Snapshot + 188-byte alignment, tested under a real wrap |
@@ -210,7 +210,10 @@ fallback as an `EngineEvent::Warning` and a per-output `path: gpu|cpu` field.
 
 **Fixed in Phase 1 (§8.0):** the mixer counts the loss per subscriber, the output copies it into
 `StopReport::audio_chunks_dropped`/`audio_drops`, the writer writes the lost span as silence, and
-the soak gates on it. The finding below is the state before that change.
+the soak gates on it. **Second channel closed 2026-12-08 (E4):** a muxer too slow to take *encoded
+packets* now counts them too — `StopReport.packets_dropped`, `outcome = stopped-with-gaps` and a
+`gap_note` naming the resource — so neither loss is uncounted any more. The finding below is the state
+before both changes.
 
 *Where.* `AudioEngine::subscribe_track` gives each output a **200-chunk (~2 s) bounded** channel
 (`crates/ferrous-audio/src/lib.rs:953-962`). The mixer's per-tick send drops on a full queue and keeps

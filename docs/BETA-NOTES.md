@@ -1,233 +1,149 @@
-# Ferrous Studio beta — notes for testers
+# Ferrous Studio — release notes (classic app)
 
-## 1. What this beta is
+> **DRAFT for the owner's approval — not published, not tagged, not signed and not uploaded.**
+> No release version, release date, artifact commit or hash is set here on purpose: the owner sets
+> them at the freeze. Every claim below is cited to a document, commit or test in this repository.
 
-The new Qt interface around the same engine the 1.1.x app already uses: capture, compositing, NVENC
-encoding, audio and Ferrous Link are real. It is pre-release, a preview not a replacement - keep the
-classic app for anything you need to keep. Scenes and engine settings now persist in the shell's own
-profile (`%APPDATA%\Ferrous\Ferrous Studio Qt Shell`), and the first run can import the classic
-profile and collection; the dock layout, TikTok/VST3/browser state and presets persist as before.
+## 1. What this is
 
-## 2. Install and first run
+Ferrous Studio is the classic egui desktop app (`target\release\ferrous.exe`), and this release is
+that app, not the Qt preview. The Qt shell was frozen on 2026-12-08 at `df857c8`
+(tag `qt-dogfood-2026-12-08-b2`) and is **not part of this release**; the release documents written
+for it (`BETA-RELEASE.md`, `QT-INSTALLER.md`, `QT-PACKAGING.md`) describe that frozen build.
 
-Install with **`FerrousStudio-Qt-<version>-Setup.exe`**: per user, no elevation, into
-`%LOCALAPPDATA%\Programs\Ferrous Studio Beta` (the Beta identity is deliberate: the classic app keeps
-`{autopf}\Ferrous Studio`, and the uninstaller deletes its own `{app}` folder, so the two must not
-share one), with a Start menu folder (the app, **Third-Party Notices**, and the uninstaller) and an
-optional desktop icon. `/ALLUSERS` installs for everyone under `Program Files`. Or extract
-**`FerrousStudio-Qt-<version>-win64.zip`** and run `ferrous_qt.exe`; the zip installs nothing and
-registers nothing, so on Windows 11 the virtual camera needs
-`regsvr32 /s "<folder>\ferrous_vcam.dll"` once, elevated.
+- Licence: **GPL-3.0-or-later** (`LICENSE`). The bundled FFmpeg is GPL; the vendored egui crates are
+  MIT OR Apache-2.0; `WebView2Loader.dll` is the Microsoft WebView2 SDK. Texts ship in `licenses\`.
+- Package: a **portable zip** (`dist\FerrousStudio-<version>-portable-win64.zip`) that you extract and
+  run. There is **no installer** in this path yet (`docs/PACKAGING.md`), so there is no Setup, no
+  Add/Remove entry and no elevation.
+- The app runs the same capture/compositing/encoding engine the 1.1.x users run; this release is the
+  next behavioural step, not a new shell.
 
-**The build is self-signed, on purpose.** SmartScreen will warn on the Setup you downloaded (and on a
-`ferrous_qt.exe` extracted from the zip) and the file will read "Unknown publisher" until you trust
-the certificate published with the download: compare its SHA-256 with the hash published next to the
-download (`Get-FileHash <file> -Algorithm SHA256`), then choose **More info → Run anyway**. Trusting
-the `.cer` (`docs/SIGNING.md`) makes Properties show **Ferrous Studio (Kelbo Live)** and the
-signature read **Valid**; it does **not** remove SmartScreen, because a self-signed certificate has no
-reputation. Never disable SmartScreen or add an exclusion, and if the hash does not match, do not run
-the file. The copy Setup writes into the install folder does not carry the download mark, so the
-installed app normally starts without a warning.
+## 2. What changed since 1.1.6
 
-A clean Windows 10/11 machine may be missing two runtimes. When the **Visual C++ 2015-2022 x64
-runtime** is missing, an all-users install offers it as a task; a per-user install cannot elevate, so
-it keeps `redist\vc_redist.x64.exe` beside the app and says so on the Ready page - run that once as
-administrator if the shell does not start. The **WebView2 runtime** is needed only by the Browser
-dock, and the Ready page names it when it is absent. The **virtual camera** task needs one
-administrator approval because Windows loads the camera source from a machine-wide registration;
-decline it, or install silently per user, and the rest of the install completes but the VIRTUAL CAMERA
-card reports `failed`. The camera API exists only on Windows 11, so the task is not offered on Windows
-10. Only one Ferrous install can own that registration at a time: approving the prompt takes it over
-from the classic app, and uninstalling the preview removes it - re-run the classic app's **Tools -
-Install Virtual Camera** once afterwards if you use it there.
+The current release is 1.1.6 (`Cargo.toml`). This section lists only changes with a number, test or
+measured result in the tree. A change whose measurement is still owed is marked `[unverified]`
+rather than given a number it does not have.
 
-First run offers to import settings and the scene collection from the classic app; nothing changes
-until **Import**, and **Skip** is remembered. State lives in
-`%APPDATA%\Ferrous\Ferrous Studio Qt Shell\`: the dock layout, the profile store (settings and scenes
-in `profiles\` and `collections\` with `active.json`), TikTok sign-in, VST3 state and the browser
-profile; presets are shared with the classic app in `%APPDATA%\Ferrous Studio\`, and the engine log is
-`%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log` with `.1`-`.3` rotations.
+### 2.1 Ferrous Link
 
-Uninstalling asks what user data to remove: settings/profiles/scenes/layout, sign-in state, presets
-(shared with the classic app), caches, logs and temp scratch. Settings, sign-in and presets are kept
-unless you tick them. **Recordings, screenshots, sounds and every output folder are never removed** -
-the uninstaller has no path under your Videos folder and no path to a recording you set in Settings.
+| change | number / evidence | source |
+|---|---|---|
+| One record buffer: the 4-byte length and the body are written once from a reused staging buffer, and the AEAD seals in place; no allocation per message. Previously a >256 KB message bypassed the 256 KB `BufWriter` and wrote the length as its own segment, with 2–3 payload copies per frame. | **1 write per batch, 0 per-message allocations**; the old path had 2–3 copies and one extra segment per large frame. No CPU number was recorded for the change itself. | `AUDIT-LINK.md` status note (2026-12-08); `AUDIT-LINK-FULL.md` L2; `protocol.rs::MessageWriter` |
+| Lossless decode reuses its buffer and decompresses into it; the per-chunk `Vec` and its copy are gone (C6). | **8.29 MB/frame of fresh allocation → one payload allocation** at 1080p (`~500 MB/s` of alloc/first-touch removed at 60 fps). | `AUDIT-LINK-FULL.md` C6; `link-protocol/AUDIT.md` "Fixed (2026-12-08, C6)" |
+| The receive path moves the body to the decoder and recycles it through `BodyPool`; the per-frame `payload.to_vec()` copy is gone (C11). | **0 per-frame payload copies** on the receive path (the body is moved, then reused). | `AUDIT-LINK.md` status note; `receiver.rs` |
+| GPU-resident pictures are decided **per picture**, not once per session: a failed picture falls back for that one and the next tries the GPU, then 250/500/1000/2000 ms; the 6th consecutive failure gives up for the session, a full ring is not a failure, and a CPU consumer's poll re-asserts after 2 s (C8/L9). | **497 of 497** pictures on the GPU and **0** in memory in a 16 s `nvenc:6000` loopback run; **direct 497 / slot copies 0**; failures 0, rebuilds 0. Retry schedule and give-up are unit-tested. | `AUDIT-LINK-FULL.md` §14.17 |
+| The video processor blits **straight into the ring slot**; the private BGRA target and its `CopyResource` are gone, with the old path kept as a driver fallback (L10). | **8.29 MB/frame copy and the 8.29 MB private target removed**; forcing the copy path back costs **+8.5 MiB dedicated VRAM**. Receiver CPU for a 1080p picture: **2.33 → 0.99 ms** (‑1.37 ms, ‑8 % of a core at 60 fps) in the loopback A/B. | `AUDIT-LINK-FULL.md` §14.18, §14.19; `L10-DESIGN.md` |
+| The product default **q92** has numbers for the first time, and the quality controller's floor is visible. | q92 **1037.9 KB/picture, 508.3 Mbps** vs q85 **806.2 KB, 395.5 Mbps**: **+28.7 % bytes, +31.6 % CPU**, hand-off p95 +16.4 ms (contended box). Adaptive floor is **67** at q92, **60** at q85. In the loopback runs the controller took **0 steps** — nothing congested, so this is not evidence that adaptation rescues a real link. | `LINK-QUALITY-MEASURED.md`; `sender.rs` `QualityState` |
+| Quality and audio on/off apply to the **running** sender without a restart (L14). A codec, size, fps or PIN change still needs the restart it always did. | Tests: a quality-only diff is hot, audio-only is hot, a codec/fps change reports rebuild; the code path does not restart the session on a hot apply. The live app A/B is not recorded. | `sender.rs` `ApplyReport`/`diff_config`, tests `diff_config_*` |
+| The sender's accept loop is **blocking with a stop wake-up** instead of a 30 ms poll (C14). | **0 idle polls/s** (was ~33/s) and the 30 ms worst-case accept delay is gone. The idle-CPU acceptance number (<0.05 s/60 s) is not recorded. | `AUDIT-LINK.md` C14 note; `link-reliability/AUDIT.md` |
+| Idle skipping now covers **every** codec, and a lossless link resumes by asking the sender for a keyframe (C5(b), additive `kind::WANT_KEY`). | Lossless 320×180@30, 1 s undrawn: **30 received / 30 skipped / 0 decoded**, picture back **134 ms** after the request. A peer that ignores the request still gets a keyframe every 120 pictures; after 3 s the session reconnects. | `AUDIT-LINK-FULL.md` C5 residual |
+| The earlier Link batch (`d788287`): the 4 MB socket pin is gone, the dead-transport state is real, and the receive ring is adaptive. | Kernel-parked video **0.27–0.44 s → 4.4 ms**; dead transport noticed at **1.5 s** (the 3 s watchdog had never worked on Windows); ring **32 → 5 pictures** on loopback (**273 → 57 MB**); the picture orderer cannot freeze (**1 s** bound); the skipped-frame count is split into in-flight vs encode-queue shed. | `REBUILD-PROGRESS.md` batch row; `AUDIT-LINK-FULL.md` §14.9/14.10/14.12 |
 
-## 3. What works
+### 2.2 Rendering and shell
 
-- **Sources:** the engine's catalog (18 kinds on Windows): display (WGC/DXGI), window, game, camera,
-  application audio, image, media, text, color, test pattern, nested scene, clone, group, native and
-  OBS plugins, browser and Ferrous Link receiver, with the matching pickers.
-- **Scenes:** add, remove, rename, reorder, switch live; nested scenes and clones from an import keep
-  working.
-- **Filters:** the implemented video and audio filters; planned ones are hidden.
-- **Transitions:** all eight kinds, collection default plus per-scene override. On the GPU compositor a
-  transition frame is composed and mixed on the GPU instead of blending on the CPU; a cut still takes
-  the plain single-compose path.
-- **Canvas:** the program and vertical canvases are editable directly - click to select, drag to move
-  with snapping guides, eight resize handles (Shift keeps the aspect), rotate, crop mode, and keyboard
-  nudge/rotate/scale. Program edits are written when the gesture ends; vertical edits are staged behind
-  Apply/Revert like every other vertical change.
-- **Studio Mode:** off by default; when on, the Preview dock shows a live 16:9 preview pane, a preview
-  scene selector and a Fade take. It needs the GPU compositor - on the CPU renderer it reports that it
-  is unavailable and stays off.
-- **Projectors:** program projector windows (up to four, on any display, windowed or fullscreen) draw
-  the same program picture the Preview dock shows; one source projector window can show a single
-  watched source. Multiview-grid and per-scene projectors are refused with a reason.
-- **Soundboard:** pads play audio through the mixer's **SNDBRD** channel (one-shot, loop and hold), with
-  Stop all, a Test action and a level meter. Ducking exists in the engine and is live-only (no dock
-  control yet).
-- **Mixer:** channels, faders, mute, solo, master, loudness, live devices, per-source audio, a master
-  monitor (Off/Only/And output) and a brickwall limiter with gain reduction.
-- **Outputs:** record, stream, replay (start/stop, Save), virtual camera, with real completion; a
-  failed recording recovers into a new file. The Preview dock can also save a PNG snapshot to
-  `Pictures\Ferrous Studio`.
-- **Update check:** About → **Check for updates** reads the latest GitHub release (user-initiated only,
-  no startup request) and links to its page; it never downloads or installs anything.
-- **Encoders:** a fresh NVIDIA profile picks NVENC (`p3`, no B-frames, Balanced effort: 12.2 → 10.0 %
-  3D at 1080p60); the encoder is a picker from the pre-flight probe and **Encoding effort** is
-  Auto/Quality/Balanced. A saved or seeded choice is never overridden.
-- **TikTok LIVE:** sign in, create the room, hand its key to the stream; chat appears in its dock.
-- **OBS import:** one collection per pass; unsupported items are kept as OBS plugin sources.
-- **Layout:** 16 docks, save/restore/reset, three themes.
-- **Interface:** the redesigned shell in Graphite, Studio Glass or Broadcast: app bar with the
-  command field, Scenes tiles, Sources tree, an H|V preview whose Vertical pane is the engine's
-  zero-copy 9:16 frame, tally-key Controls (record/replay/camera are keys, not switches), the data
-  docks, and the recovery dialogs. Source **Properties** and **Filters** open from the Sources row
-  menu (`⋯`) or by double-clicking the source, not from a permanent column.
-- **Remote control:** obs-websocket v5 on `ws://`, 36 request types.
+| change | number / evidence | source |
+|---|---|---|
+| Composing only when due, publishing by copy (R1) | `gpu busy` **1.88–1.99 → 1.13–1.28 ms/s**; render-thread `work mean` **2.57 → 1.21 ms**. | `AUDIT-RENDER-PIPELINE.md` R1; `327e93d` |
+| The published-frame blit no longer clears a target it fully overwrites (R2) | 3D fill per published frame at 1080p: **16.58 → 0 MB** (the 8.29 MB clear + the 8.29 MB quad are replaced by one copy). | `AUDIT-RENDER-PIPELINE.md` R2 |
+| fps and canvas changes apply **in place** at the next frame boundary instead of stopping and rebuilding the render thread (R7) | 1 diff / 1 apply per generation (test), no loop restart; a live ring or encoder defers the half-applied change. The before/after log run is **`[unverified]`** (needs the app and a desktop). | `AUDIT-RENDER-PIPELINE.md` R7f; `5218112` |
+| Non-colour cues and accessible names on colour-only states | **39 cues audited, 9 fixed**: status-bar deferred mode, five stats bars, other encoders, GPU clock, recording-left, audio buffer, perf total/stage, preflight glyphs — each with a word/glyph and a `WidgetInfo` name. NVDA is **`[unverified]`**. | `UI-A11Y.md`; 6 named tests there |
+| `Both` shows **one** live output-mode switch: the canvas that owns it is live, the other echoes the same value read-only | Exactly one live control in every mode (test `each_mode_has_exactly_one_live_switch`); the echo cannot write the value. | `app/mod.rs` `canvas_switch_owner`/`canvas_output_echo_ui`; test |
+| Dragging a source makes the **picture follow the pointer**: the shell publishes a transient transform override; the scene is written once, on release | One scene write per gesture (commit-on-release); the override map is empty outside a drag, one hash/item/frame when idle, and every slot test is in `overrides.rs`. The visual smoothness is **`[unverified]`** (no capture). | `crates/ferrous-render/src/overrides.rs`; `app/preview.rs` `sync_drag_override` |
 
-## 4. Known limits
+### 2.3 Output and audio
 
-- Settings and scenes persist in the shell's own profile (`%APPDATA%\Ferrous\Ferrous Studio Qt
-  Shell`), saved 1 s after an apply and 2 s after a collection edit. Mixer solo/master and a live
-  device switch are runtime-only.
-- Add Source is generated from the engine's own catalogue of eighteen kinds: display capture (two
-  paths - WGC and a DXGI Desktop Duplication prototype), window, game, video device (camera),
-  application audio, image, media, text, colour, test pattern, scene, clone, group, OBS plugin,
-  browser and Ferrous Link receiver. The pickers enumerate real monitors, windows, cameras and
-  audio devices; nothing in that menu is a placeholder.
-- The canvases are direct-editable, with two stated limits: a group moves on canvas but does not
-  resize or rotate there (the engine gives a group no picture box; use Properties for its scale), and a
-  source whose stored size is unknown keeps position-only editing.
-- No multiview **grid** output: the Multiview dock edits configuration and draws a schematic, and only
-  program projectors (and one watched-source projector) render. Scene and multiview-grid projectors
-  refuse with the engine's reason. Studio Mode is implemented and off by default; on the CPU compositor
-  it is unavailable by design.
-- The vertical canvas has a live shared-ring preview, vertical stream destinations and a vertical
-  recording companion (`Settings → Record → Also record a 9:16 file`); no vertical-first workspace
-  and no TikTok RTMP go-live.
-- VST3 routes no audio; plugins run in-process, so a crash takes the shell.
-- No templates, scene doctor, loudness advice, watchdog incidents, stream-key validation, automation,
-  chat rules or Help menu. The update check is the unsigned GitHub releases check only: it has no
-  startup request, no download/install, and the signed-manifest path is not wired.
-- HDR and 10-bit are out of scope; all output is SDR 8-bit.
-- A GPU reset or driver update is detected and recovered: the engine rebuilds its compositors, the
-  shell banners it, and a running recording or stream keeps its output. If a rebuild fails you will
-  see that error instead - restart, and tell us which of the two you saw.
-- No tab reordering or side bars; a floating dock has its own scene graph.
-- Global hotkeys cannot see key-up, so a Soundboard Hold pad bound to a global hotkey fires once; press
-  the on-screen pad for a true hold. Pads play through the SNDBRD mixer channel, but ducking has no dock
-  control yet and the engine has no per-pad stop (a stop re-issues the play with the stop rule).
-- `ffmpeg.exe` ships (pinned GPL build, no `ffprobe`). If it is missing or quarantined, Record and
-  Stream are refused before starting; see View → Pre-flight checks.
-- The virtual camera needs Windows 11 (it is a Media Foundation camera source registered machine-wide),
-  so on Windows 10 the VIRTUAL CAMERA card reports `failed` and setup offers no registration.
-  DirectShow-only apps never see it, at any bitness, and only one Ferrous install owns the
-  registration at a time (uninstall the preview, then re-run the classic app's Tools - Install
-  Virtual Camera).
+| change | number / evidence | source |
+|---|---|---|
+| A stopped output that lost packets is **no longer reported as clean** (E4): the report gains `packets_dropped`, `gap_note` and a `StoppedWithGaps` outcome. | Additive `last_stop` JSON fields and the user sentence; a gapped stop is still a stopped output and nothing retries it. | `OUTPUT-LIFECYCLE.md` (2026-12-08); `ferrous-output/src/lifecycle.rs` |
+| Stop and quit are bounded (E7/E8): a dead stream is ended by FFmpeg's own socket timeout; every output finalises concurrently against one quit bound, the vertical companion included. | Live streams get `-rw_timeout` **3 s**; the quit bound is **17.5 s** (was up to **~51 s** serial, and the vertical file had no bound); a healthy stop flushes the 12 held + 2 in-flight packets within 1 s. | `AUDIT-ENCODE-OUTPUT.md` E7/E8; `REBUILD-PROGRESS.md` `bc6b21f` |
+| The audio device that opens and then errors no longer spins at 10 Hz; a failed device is retried on the 5 s backoff and the fallback is named. | **10 Hz → one attempt per 5 s** (DEVICE_RETRY); the notice/toast names the slot and the fallback. | `44791e0`; `AUDIT-LINK-FULL.md` §14.15 |
 
-## 5. How to report a bug
+## 3. Known issues
 
-Attach:
+These are real limits in this build. None of them is hidden in the release note; each says what to do
+until it is fixed.
 
-1. **The build.** The engine chip text (hover it in the toolbar) and the SHA-256 of `ferrous_qt.exe`.
-2. **The steps and a screenshot.** Numbered, expected versus actual, always or once, plus a picture of
-   the message.
-3. **The logs.** **View → Save diagnostics…** previews every file, then writes one local zip to
-   `Documents\Ferrous Studio\Diagnostics\diagnostics-YYYYMMDD-HHMMSS.zip`. It never uploads; attach it
-   yourself. It holds redacted settings and state, the environment allow-list and the log tail.
-   The log itself is `%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log` with `.1`–`.3` rotations, and the
-   app prints that path at startup as `engine log: …`.
+| # | issue | source | what to do / status |
+|---|---|---|---|
+| 1 | **DPI/zoom is not finished.** At 125/150 % the audit predicts the status bar clipping with a live stream, a 960×600-point minimum that is larger than a 1280×800 screen, a Settings rail that cannot scroll, fixed-size secondary windows wider than the screen, and an unscaled VST3 editor. Twelve `[needs screen]` items are unshot. | `UI-DPI.md` §4–§6 | Do not judge the layout at 150 % until the DPI pass lands; `UI-DPI.md` §5.3 is the checklist. **Code fixes are outstanding**; this is the one beta gate blocked by code. |
+| 2 | **No screen-reader pass.** The colour-cue work is in, but NVDA/Narrator, high contrast and the announcement order are `[needs NVDA]`. | `UI-A11Y.md` §§Residuals/"needs NVDA" | Treat the accessible names as implemented, not verified. |
+| 3 | **OBS plugin sources are unproven against a real OBS.** The type picker and the property form are in the classic app; the only recorded exercise uses the stand-in host. Hosts support OBS 30–32; 33+ needs a rebuilt host. | `KI-30`; `PLUGIN-ISOLATION.md` | Use OBS 30–32; if the host fails, the banner's Retry starts the 5-attempt budget again. |
+| 4 | **HEVC recording uses B-frames as references.** They are on for recordings only and some players and services dislike them. A hardware **Link** using HEVC also needs Windows' HEVC Video Extension on the receiving PC; without it the receiver falls back to FFmpeg. | `PROGRESS.md` (2026-11-17 NVIDIA follow-ups; Link decode notes) | If a recording will not play elsewhere, record H.264 or force B-frames to 0. |
+| 5 | **The preview is an extra pass, not free.** With the GPU preview on, the compositor draws a preview-sized pass; it is much cheaper than the old read-back (5.49 % idle vs 19.29 %, peak 7.92 % vs 27.58 %) but it is not zero. | `GPU-BUDGET.md` S1 | Close the preview, or use the 30 fps cap, when the GPU is needed for a game. |
+| 6 | **Ferrous Link has no real-network number.** Every Link measurement in the repository is loopback, one clock, no NIC. Latency, loss, buffering and reconnect on a real network are `[unverified]`. | `AUDIT-LINK-FULL.md` §0.1–0.3 | Treat Link's latency and reconnect figures as loopback measurements, not a promise on Wi-Fi. |
+| 7 | **Link audio is uncompressed PCM.** It is ~1.54 Mbps whether the audio is loud or silent and dominates a static JPEG link. | `AUDIT-LINK-FULL.md` C13 | A product decision (Opus) is post-beta; lower the Link bitrate or use Hardware if the link is tight. |
+| 8 | **GPU-resident Link pictures are off by default.** The per-picture path is measured on loopback only; the 2070S and the app's compositor are owed, and the app does not show `gpu_state` yet. | `AUDIT-LINK-FULL.md` §14.17–14.19 | Leave the setting off unless a hardware Link is visibly costing CPU; the harness's `gpu_state`/`gpu_direct`/`gpu_slot_copies` say which path a run took. |
+| 9 | **VST3 plugins are hosted and editable but route no audio.** | `KI-13` | Documented limit, not a crash; do not expect a VST3 to change the stream. |
+| 10 | **SDR 8-bit only.** HDR/10-bit are out of scope; the preview is BGRA8 and RGBA16F is refused. | `BETA-RELEASE.md` §1.2; `KI-04` | — |
+| 11 | **No installer.** The beta is a portable zip: no Add/Remove entry, no uninstaller, no elevation. Virtual-camera registration still needs administrator once. | `PACKAGING.md` | Extract and run; delete the folder to remove the app. |
+| 12 | **The 30-minute/2-hour soak, clean-VM run and hardware matrix are not done.** The package's local extract-and-run is not a soak or a clean machine. | `BETA-READINESS.md` §§2–4 | See §6; the soak gates the cut, the rest gate the claims the note makes. |
 
-Set `FERROUS_PERF_LOG=1` (per-frame pipeline line), `FERROUS_GPU_STATS=1` (GPU timings),
-`FERROUS_CAPTURE_STATS=1` (capture delivered/dropped) or `FERROUS_STARTUP_LOG=1` (startup phases)
-before reproducing, and attach the newer log.
+### Not in this build (post-beta, not bugs)
 
-**A recording made with the GPU encoder should hold 60 fps** on the 1080p60 canvas: set the encoder
-to `h264_nvenc` and read Stats. A dropped frame is one the engine skipped because the encoder fell
-behind; Stats reports it as `encoder_drops`, and more than 5 per minute is worth reporting.
+The owner's beta scope excludes these; they must not gate a beta review
+(`CLAUDE.md`, `BETA-RELEASE.md` §1.2):
 
-Never include a stream key, TikTok session, password or PIN.
+| item | state |
+|---|---|
+| Projector output (per-scene and multiview-grid targets) | not in this build; programme/source windows are present as a preview feature and are not gates |
+| Transitions **GPU mix pass** | not in this build; the eight transition kinds use the CPU path |
+| Scene groups | not in this build (design only) |
+| Studio mode's **render half** | not in this build |
 
-## 6. What we are listening for
+HDR/10-bit and the signed update channel are likewise out of scope; the update check is the unsigned
+GitHub releases check only.
 
-1. **Does it stream for thirty minutes without a stall?** Start a recording and a stream, leave them,
-   then stop and wait for both cards to reach `IDLE`. Tell us about a preview that stops updating, a
-   collapsing bitrate, or a file that never finalises.
-2. **Does a source survive a device loss?** Pull a monitor cable, sleep and wake, or let a driver
-   update land while Display Capture is live. It should come back on its own - the engine rebuilds
-   and the shell banners it. Tell us if it does not, and what the banner said.
-3. **Is the layout usable after a restart?** Arrange the docks as you work, close, reopen, and check
-   the workspace came back.
+## 4. How to install and uninstall
 
-## 7. What changed since the last notes (2026-12-07)
+1. Download the portable zip and **extract it** to a folder (not inside Program Files). Run
+   `ferrous.exe` from that folder.
+2. The build is unsigned by default; if the owner signs it, the final note names the certificate.
+   Windows SmartScreen may warn either way. Check the SHA-256 published with the zip before running
+   it. There is no installer, so there is no elevation and no Add/Remove entry.
+3. **What it writes** (verified in `PACKAGING.md` and `crates/ferrous-engine/src/logging.rs`):
+   - settings, scenes, profiles, replay buffers and crash notes: `%APPDATA%\Ferrous Studio`;
+   - logs: `%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log` (plus rotations);
+   - recordings: the folder in Settings → Recording, defaulting to your Videos folder;
+   - nothing in the extracted package folder and nothing in `release/` or `dist/`.
+4. **Uninstall:** close the app and delete the extracted folder. Your settings, scenes and recordings
+   are outside it and stay. Delete `%APPDATA%\Ferrous Studio` yourself if you want a clean profile.
+5. Browser docks need the WebView2 runtime (Windows 11 has it); OBS plugin sources need OBS 30–32
+   installed; the virtual camera needs Windows 11 and a one-time administrator registration.
 
-The previous notes were written against an earlier tree. These are the user-visible changes since
-then; each names the document that carries the detail and the evidence, and what has not been proven
-yet.
+## 5. What to try first
 
-- **Studio Mode implemented** (off by default, 16:9 live preview pane, preview scene selector, Fade
-  take; unavailable on the CPU compositor). Evidence: `docs/wip/ui-parity/STUDIO-MODE.md`, capture
-  `studio-mode-1440x725.png`. Still owed: the on/off `gpu-probe` series on a quiet desktop.
-- **Projector windows implemented**: up to four program projectors on the shared ring (windowed or
-  fullscreen, one lease per window plus the Preview dock, up to the engine's four), and one source
-  projector window. Scene/multiview-grid projectors refuse with a reason. Evidence:
-  `docs/wip/ui-parity/PROJECTOR-OUTPUT.md`, `SOURCE-PROJECTOR.md`; verify cases 165-168 and 446-447.
-  Still owed: a real second display, fullscreen/Esc, unplug-display and the four-state GPU series.
-- **Transitions moved to a GPU mix** on the GPU compositor: three full-canvas passes per transition
-  frame (plus one overlay for a stinger or matte), replacing the CPU blend that read back both frames
-  and re-composed the result; a cut stays single-compose. Evidence:
-  `docs/wip/ui-parity/TRANSITIONS-GPU.md` and its unit tests. Still owed: the live four-state
-  `gpu-probe` series and the owner's GPU-budget product decision (`GPU-BUDGET.md` lists P1-7 as
-  rejected; it was recorded 2026-12-07 as implemented with the reclassification pending, because the
-  counters show fewer read-backs and no CPU round-trip but no per-engine series exists yet).
-- **Canvas editing implemented on both canvases** (select, drag + snapping, eight handles, rotate, crop,
-  keyboard nudges). Groups are move-only on canvas; the vertical surface stages behind Apply. Evidence:
-  `docs/wip/ui-parity/CANVAS-EDITING.md`, captures `canvas-edit-program.png`,
-  `canvas-edit-vertical.png`, smoke 438-447.
-- **Soundboard pads now play audio** through the SNDBRD mixer strip (one-shot/loop/hold, Stop all,
-  Test, meter), with the fake 1.4 s test timer gone and the playing list polled at 4 Hz. Evidence:
-  `docs/wip/ui-parity/SOUNDBOARD-PLAYBACK.md`; `ferrous-ffi` soundboard tests pass and the header is
-  regenerated. Still owed before release: an audible run on a real output device (a pad through the
-  strip, ducking, formats) - the unit tests prove the queue, not the speakers.
-- **Update check shipped** in About: one user-initiated request to the GitHub releases API, a numeric
-  version compare, drafts/prereleases ignored, a complete reason on failure, and an "Open release
-  page" link. No startup request, no download/install. Evidence: `docs/wip/ui-parity/UPDATE-CHECK.md`.
-  The signed-manifest path (`ferrous-update-ffi`) still has no published URL or key.
-- **Snapshot and mixer additions:** the Preview dock can save a PNG to `Pictures\Ferrous Studio`; the
-  mixer gained a master monitor (Off/Only/And output) and a brickwall limiter with gain reduction, so
-  the "no limiter field" row in older notes is stale. Evidence:
-  `docs/wip/ui-parity/AUDIO-MASTER-LIMITER.md`.
+A first run that touches the parts this release changed:
 
-**Scope note (owner decision, not mine):** `docs/BETA-RELEASE.md` §1.2 still lists Studio Mode,
-projector output and the transitions GPU mix as *post-beta*. They are implemented in this tree, but a
-cut ships them only if the owner lifts that decision and re-verifies the packaged build. If the cut
-excludes them, delete the matching paragraphs here rather than shipping a note that promises them.
+1. **Add a source.** Add Source → Display Capture (or Window/Game); pick the monitor or window. Drag
+   it on the canvas: the picture follows the pointer, and the scene is written when you release.
+2. **Check the output mode.** In the canvas header, switch Landscape / Vertical / Both. In `Both`,
+   the header that owns the switch is live and the other one echoes it; the layout follows. The
+   vertical canvas's size is in Settings → Video.
+3. **Bind a hotkey.** Settings → Hotkeys → pick an action → Rebind and press the chord. Close
+   Settings and press it; conflicts and reserved chords are refused with the reason.
+4. **Record for five minutes.** Start Recording, then watch the Stats dock: frame rate vs target,
+   frame time, missed frames, encoder speed (must stay ≥ 1.0x), and the dropped count. Stop; the
+   lifecycle line reports size, drift and any dropped packets/gap.
+5. **Open a Link receiver last** (if you have a second PC). The receiver card shows the session state,
+   hand-off p50/p95, decode failures vs backlog, the ring and audio drops; those are the numbers to
+   send with a report.
 
-**Still owed for the beta** (also in `docs/RELEASE-CHECKLIST.md`): a full `--verify` on the frozen
-packaged build; a 30-minute packaged A/V soak on that artifact; `bench-all` Quick/Full/Soak with a
-recorded baseline; a live RTMP ingest (local listener plus a real service key) with receiver `ffprobe`;
-clean-VM install/uninstall and coexistence; the 30-minute Link soak; and the hardware/a11y matrix
-(AMD/Intel GPUs, real TDR, mixed DPI, 4K, NVDA, Windows 10) where every unrun row is marked **untested**,
-not passed.
+## 6. What is not measured yet
 
-## Sources
+The honest paragraph: the Link has **no real-network number** (loopback, one clock, no NIC); its
+receiver memory over 30 minutes/2 hours, the 3900X/2070S decode and NVENC numbers, 4:4:4/scaled-link
+pictures on the receiving PC, and the adaptive quality under real congestion are unmeasured. The
+clean-VM extract-and-run, a real service ingest (needs a throwaway key), the 30-minute packaged A/V
+soak and the 2-hour memory run, the hardware matrix (Windows 10, AMD/Intel, 4K, a camera, OBS 30–32,
+a virtual-camera consumer), a real TDR, NVDA/high contrast/mixed DPI, and the startup cold/warm split
+are all owed. The package's local extract-and-run proves the zip launches and uses its own FFmpeg; it
+does not prove any of the above. `docs/BETA-READINESS.md` holds the full list and the command that
+would settle each item.
 
-`docs/BETA-RELEASE.md`, `docs/RELEASE-CHECKLIST.md`, `docs/QT-PACKAGING.md`, `docs/QT-INSTALLER.md`,
-`docs/QT-CI.md`, `docs/KNOWN-ISSUES.md`, `docs/REBUILD-PROGRESS.md`, `docs/wip/ui-parity/` (the lane
-docs named above), `README.md`, `ui-qt/ControlsPanel.qml`,
-`ui-qt/MixerPanel.qml`, `ui-qt/FiltersPanel.qml`, `ui-qt/TransitionEditor.qml`,
-`ui-qt/FirstRunDialog.qml`, `ui-qt/Toolbar.qml`, `ui-qt/TikTokChatDock.qml`, `ui-qt/main.cpp`,
-`ui-qt/README.md`, `crates/ferrous-capture/src/wgc.rs`,
-`crates/ferrous-diagnostics-ffi/src/bundle.rs`.
+## 7. If something goes wrong
+
+Attach **View → Save diagnostics…** (it writes one zip and uploads nothing) and the engine log
+`%LOCALAPPDATA%\Ferrous\logs\ferrous-studio.log` (plus `ferrous-studio.1.log`…`.3.log` if present),
+with the exe SHA-256 and the Windows/GPU/driver versions. For an install-free build, also say how you extracted it
+and whether any antivirus quarantined a file. Never post a stream key.

@@ -74,8 +74,8 @@ Chain, with the file:line that owns each hop. "Measured" means a number exists i
 | # | stage | where | measured |
 |---|---|---|---|
 | 1 | engine hands the canvas to the sender | `ferrous-engine/src/lib.rs:6118-6167` (cadence `6129-6133`, `has_clients` gate `6123`) | `Ferrous Link 0.00 ms` in the app soaks only (no link) |
-| 2 | one-frame ingest channel, newest wins | `sender.rs:696`, `push_frame` `1221-1237` | count only (`frames_skipped`) |
-| 3 | JPEG job queue, cap 2, drops the oldest | `sender.rs:233`, `push_jpeg_job:260-268`, dispatcher `789-847` | C4 evidence: 327 skipped at 4K120 |
+| 2 | one-frame ingest channel, newest wins | `sender.rs:696`, `push_frame` `1221-1237` | `frames_skipped_in_flight` (L13) |
+| 3 | JPEG job queue, cap 2, drops the oldest | `sender.rs:233`, `push_jpeg_job:260-268`, dispatcher `789-847` | `frames_encode_shed` (L13) + C4 evidence: 327 shed at 4K120 |
 | 4 | N JPEG workers (14 on a 16-thread background CCD) | `sender.rs:717-767`, `ferrous-core/src/cpu.rs:105-107` | none in-tree — run `codec_stages` |
 | 5 | orderer (BTreeMap by seq) | `sender.rs:768-786` | none |
 | 6 | per-receiver newest-wins deque (3) + wake | `sender.rs:223`, `423-464`, writer `1355-1397` | `queue_frames` ≤ 2 of 3 |
@@ -119,15 +119,15 @@ change to prove that; the A/B is `-MaxLatencyP95Ms` plus `frames_dropped`/`late_
 | C3 hand-off series | **closed** | `receiver.rs:331-367`, `393-401`; gate on the per-picture series `soak-link.ps1:941-986` |
 | C4 stale JPEG jobs | **closed** | `JPEG_JOB_QUEUE:233`, `push_jpeg_job:260-268`, dispatcher `818-844`, tests `1643-1702`; evidence `RESULTS-PERF-BATCH.md:60-67` |
 | C5 idle ring + decode skip | **closed for JPEG only** | `IDLE_AFTER_US:491`, `trim_idle:532-556`, skip `receiver.rs:2062-2065`; lossless/STREAM still decode and only cap the ring (`2059-2061`) |
-| C6 lossless decode allocs | **open** | `codec.rs:389` `vec![0u8; total]`, `codec.rs:403` `decompress_size_prepended` per chunk |
-| C7 AEAD copies | **open** | `protocol.rs:114-122` seals into a new `Vec`; `protocol.rs:167` flush per message → see **L2** for the extra finding |
-| C8 permanent GPU fallback | **open** | `mfdec.rs:224-233` sets `gpu_failed` for the session → **L9** |
+| C6 lossless decode allocs | **closed 2026-12-08** | the decoder decompresses into a reused buffer that only grows (`codec.rs:456-481`) and the per-chunk `Vec` + copy are gone (`decompress_into`); one copy remains for the frame the caller keeps (`codec.rs:497`), which is the payload itself |
+| C7 AEAD copies | **closed 2026-12-08 (L2)** | `protocol.rs::Cipher::seal_region` seals the body **in place** in the writer's staging buffer and appends the tag; `open` decrypts in place (`protocol.rs:128-167`). No per-message `Vec`, no per-message flush (`MessageWriter`) |
+| C8 permanent GPU fallback | **closed (14.17), measured (14.19)** | `gpu_path::GpuPath` decides per picture: a failed publication reads that picture back and the next one retries on a stated schedule; six failures in a row give up **with a counter and a state** (`GpuPathStatus`, `EngineStatus::link_gpu`). `mfdec.rs` no longer has `gpu_failed`. The loopback A/B puts the saving at **-1.4 to -2.0 ms of receiver CPU per 1080p picture**. |
 | C9 audio drop counter | **half closed** | counter exists (`receiver.rs:106`) but is **not published** (`ferrous-engine:78-124`, `outputs.rs:975-993`) → **L12**; second, invisible drop path → **L6** |
 | C10 flat 2 s reconnect | **fixed (Phase 2 of this batch — §14.9)** | `receiver.rs` backoff + state: `retry_delay`/`FAST_RETRY`, `LinkSession`, stall watchdog; blocker L4 already in |
-| C11 per-frame payload copies | **open** | `receiver.rs:2066` `p.to_vec()`; `codec.rs:157` payload copy; `protocol.rs:204` fresh body alloc |
-| C12 CPU downscale in the worker | **open** | engine must produce JFIF only at canvas size `lib.rs:5115-5153`, so a scaled JPEG link falls back to BGRA + `codec::scale` (`sender.rs:753`, `codec.rs:51-87`) → **L3** |
+| C11 per-frame payload copies | **closed 2026-12-08** | `receiver.rs:3684` moves the record body to the decoder (no `to_vec`) and the `BodyPool` recycles it into the next read (`receiver.rs:2982-3110`); `protocol.rs::Cipher::open` decrypts in place, so the read buffer is the payload. The JPEG encoder compresses into its own buffer (`codec.rs:152-155`). |
+| C12 CPU downscale in the worker | **closed (verified here; was fixed in §14.16)** | A Program JPEG link at a non-canvas size now gets the compositor's JFIF pass **at the link's size**: `JpegLinkNeed { size: link, .. }` + `plan_nv12_served` → `Nv12Plan::Scaled(link)` with `jfif = true` (`ferrous-engine/src/lib.rs:821-874`, applied together at `6941-6951`), the render pass writes the NV12 planes at `nv12_size` (`ferrous-render/src/gpu.rs:1140-1171`, `8141-8169`), and the sender proves the plane set by **length**, not by the canvas (`sender.rs:46-70`), so `encode_jfif_nv12`/`encode_jfif_i444` is taken with no BGRA read-back and no `codec::scale`. Measured: `frames_from_gpu_yuv` 600/600, `frames_from_bgra` 0 on both the 720p 4:2:0 and 4:4:4 lanes (§14.16). Still on the CPU for: a **non-Program** link target (`LinkSourceTarget::Scene`/`Source` get no `JpegLinkNeed`), a video consumer winning the single pass, two JPEG links at different sizes, the 4:4:4 side of a mixed 4:2:0/4:4:4 set, and `FERROUS_LINK_GPU_YUV=0`. |
 | C13 PCM 1.54 Mbps | **open (post-beta)** | `sender.rs:167`, `1240-1255` |
-| C14 30 ms accept poll | **open** | `sender.rs:654` |
+| C14 30 ms accept poll | **closed 2026-12-08** | the accept is blocking and a stop wakes it with one loopback connection (`sender.rs:1302-1305`, `:2253-2256`, tests `an_accepted_connection_is_taken_without_a_poll_delay` and `stopping_a_blocked_accept_returns_promptly`), so a join is taken when its SYN arrives instead of within 0–30 ms |
 
 ---
 
@@ -141,22 +141,22 @@ Class: **L** latency, **T** throughput/CPU, **M** memory, **O** observability, *
 | # | finding | class | sev | beta | size |
 |---|---|---|---|---|---|
 | L1 | 4 MB `SO_SNDBUF`/`SO_RCVBUF` pin the socket buffers (no autotuning) and park up to **0.3–0.4 s of 1080p60** in the kernel, outside every counter and outside the newest-wins drop policy | L/T | **S1** | yes | S |
-| L2 | Record layer: >256 KB messages bypass the `BufWriter` and get the 4-byte length as its own segment; 2–3 payload copies per frame (extends C7/C11) | T | S3 | post | M |
+| L2 | ~~Record layer: >256 KB messages bypass the `BufWriter` and get the 4-byte length as its own segment; 2–3 payload copies per frame~~ **fixed 2026-12-08**: one staging buffer per connection, the body copied in once, sealed **in place** (`Cipher::seal_region`/`open`), length filled into the reserved 4 bytes, and a frame's records written in **one** `write_all` (`protocol.rs::MessageWriter`). No `BufWriter`, no per-message flush, no per-frame allocation; handshake records are one `write_all` too (`write_raw`) | T | - | - | - |
 | L3 | A JPEG Link at a non-canvas size, or any 4:4:4 JPEG link, loses the zero-copy YCbCr path: full BGRA read-back **plus** a per-worker CPU box downscale (extends C12) | T | **S1** | yes | M |
 | L4 | The handshake limiter counts *successful* attempts too, so C10's fast retry window would self-lock a healthy receiver in ~3 s | R | **S2** | blocker for C10 | S |
-| L5 | `frames_late`/`late_permille` count "handed over >5 ms after due", which is **smaller than one consumer tick** → the counter saturates at ~0.7 at 60 Hz and cannot gate anything | O | **S2** | yes | S |
+| L5 | ~~`frames_late`/`late_permille` count "handed over >5 ms after due", which is **smaller than one consumer tick** → the counter saturates at ~0.7 at 60 Hz and cannot gate anything~~ **fixed in Phase 1 (§14.3)**: late = "missed its own slot", `age_us > frame_period + 5 ms` (`receiver.rs:682`); the poll phase no longer counts | O | - | - | - |
 | L6 | Link audio batches every due chunk into one sink call; the mixer keeps ≤60 ms and **silently** drops the rest → an audible gap with `audio_chunks_dropped == 0` | R/L | **S2** | yes | S |
 | L7 | `decode_errors` counts decoder-backlog drops as decode failures, and that is the number the engine/FFI/dock call "decode errors" | O | **S2** | yes | S |
 | L8 | Receiver memory with a Link has never been measured; worst case at 1080p BGRA is ~660 MB (pools 398 + timeline 265) on top of the app's ~900 MB | M | **S3** | yes | S→M |
-| L9 | GPU-resident Link pictures are a one-shot decision: permanent fallback, adapter fixed at build, and **any** `latest_frame()` poll disables them process-wide | T/R | S3 | post | M |
-| L10 | GPU Link path does video-processor Blt → BGRA texture → `CopyResource` into the ring slot; one 8.29 MB copy/frame avoidable | T | S4 | post | S/M |
-| L11 | No bandwidth estimate and no quality adaptation; the product default is **q92** while every measured run is **q85** (and the harness cannot express 92) | T | S3 | post | M (+S harness) |
+| L9 | ~~GPU-resident Link pictures are a one-shot decision~~ **fixed (14.17), measured (14.19)**: per-picture decision, retry schedule, adapter follows the compositor's LUID (rebuilt at a keyframe), a poll is a 2 s request the engine re-asserts - and the loopback A/B puts the receiver-side saving at **-1.4 to -2.0 ms per 1080p picture** (~-7 % to -12 % of a core at 60 fps), for +33.7 MiB of VRAM for the ring | T/R | - | - | - |
+| L10 | ~~GPU Link path does video-processor Blt → BGRA texture → `CopyResource` into the ring slot~~ **fixed (14.18), measured (14.19)**: the blit writes the ring slot itself (`direct 1.00/frame`, `slot copies 0.00`), with the old path as a driver fallback; forcing that path back costs **+8.5 MiB of dedicated VRAM** and no measurable CPU (the copy is GPU work) | T | - | - | - |
+| L11 | ~~No bandwidth estimate and no quality adaptation; the product default is **q92** while every measured run is **q85** (and the harness cannot express 92)~~ **closed 2026-12-08 by evidence**: the sender runs a 1 Hz bandwidth EWMA (what the socket accepted vs what was offered) and an adaptive quality controller (`FERROUS_LINK_ADAPT=0` disables it); q92 is measured in `LINK-QUALITY-MEASURED.md` (**+28.7 % bytes, +31 % CPU, no adaptive step** on loopback, contended p95 worse than q85). The default stays q92; whether q92 fits a real 1 GbE link is the pair's (`LINK-PAIR-MATRIX.md`) | T | S3 | post | M (+S harness) |
 | L12 | The Qt/FFI Link entry cannot show what the egui dock shows: no hand-off, no idle/stale, no audio drops, no connect/reconnect | O | S3 | yes | S |
-| L13 | `frames_skipped` now means two different things and the dock's hover text describes one | O | S4 | yes | S |
-| L14 | Any Link settings apply tears down and rebuilds the sender, so every receiver reconnects; quality/fps/audio could hot-apply | R | S3 | yes | M |
+| L13 | ~~`frames_skipped` now means two different things and the dock's hover text describes one~~ **fixed (§14.17, 2026-12-08)**: `frames_skipped_in_flight` (the hand-over slot) and `frames_encode_shed` (a queued picture displaced at the 2-picture cap), both published, the sum kept for the soak's gate, and the dock draws them as two rows | O | - | - | - |
+| L14 | ~~Any Link settings apply tears down and rebuilds the sender, so every receiver reconnects; quality/fps/audio could hot-apply~~ **fixed 2026-12-08**: `sync_links` hot-applies **quality** and the **audio on/off** flag through `apply_link_settings` + `hot_apply_link_audio`, so those no longer reconnect a receiver. The fields that genuinely cannot change under live receivers still restart, by design and with the reason logged: name, codec, size, fps, port, PIN, the encoder source, the target scene/source and the audio track (they are in the Hello/beacon, key material, the encoder command or the mixer subscription) | R | S3 | partial | M |
 | L15 | ~~The hand-off estimate adds rtt/2~~ **withdrawn**: the half-RTT is the sender-sampling correction; subtracting it would under-report latency | O | — | — | — |
 | L16 | Either side's orderer can stall for ever (a dead worker skips one seq) and the picture freezes while `connected` stays true — **fixed (§14.10)**: 1 s bound, `orderer_stalls`, skip to the newest (JPEG) or reconnect for a keyframe (lossless) | R | S3 | yes | S |
-| L17 | Receiver decode/orderer threads ran at **normal** priority while the 3900X also encodes; the sender lowers its own workers — **mechanism in, opt-in (§14.13)**: `FERROUS_LINK_DECODE_PRIORITY=below`, default stays normal until the pair measures it | T | S3 | yes | S |
+| L17 | ~~Receiver decode/orderer threads ran at **normal** priority while the 3900X also encodes~~ **fixed, on by default (§14.13, measured §14.21)**: the decode workers, the orderer/presenter and both hardware-stream decoders run **below normal**, the way the sender's own workers already do; `FERROUS_LINK_DECODE_PRIORITY=normal` (or `0`/`off`) turns it off. The pair still owes the p95/game check, not the switch | T | - | - | - |
 
 Detail follows, grouped by area (§4 scheduling/drops, §5 network, §6 receiver, §7 GPU, §8 quality,
 §9 robustness); the table above is the ranked view. Each item: **Today** (file:line) · **Cost**
@@ -250,7 +250,17 @@ orderer. That is why L16 is the only scheduling finding in this section.
 
 ---
 
-### C5 residual — idle skipping is JPEG-only; lossless and hardware links still hold 32 pictures (S3, M, S)
+### C5 residual — idle skipping is JPEG-only; lossless and hardware links still hold 32 pictures (S3, M, S) — **fixed: C5(b), `kind::WANT_KEY`**
+
+**Fixed (C5(b)).** The skip now covers every codec, and a lossless link can resume without a broken
+chain: `IdleGate` (`receiver.rs`) shares `IDLE_AFTER_US`/`Timeline::trim_idle` so the CPU and ring
+decisions cannot disagree, and after a resume a chained codec drops until a **keyframe** arrives —
+asked for with `kind::WANT_KEY` (protocol 4, additive: both parse paths ignore a kind they do not
+know, proven by `an_unknown_message_kind_is_ignored_and_the_session_keeps_decoding`). A peer that
+ignores the request still makes a keyframe every 120 pictures; past `KEY_WAIT_MAX` (3 s) the session
+reconnects, which forces one on the join path. Hardware streams need no request (a new GOP each
+second). Measured in-process, lossless 320x180@30: **30 received / 30 idle-skipped / 0 decoded in a
+1 s undrawn window, resumed 134 ms after the request**. The pre-fix state follows.
 
 **Today.** The decode skip is gated on the codec:
 
@@ -370,9 +380,23 @@ and the worst-case backlog in the `send-queue depth` line; on the pair at 40 Mbp
 
 ---
 
-### L2 — the record layer's >256 KB special case and its copies (S3, T, M) — extends C7/C11
+### L2 — the record layer's >256 KB special case and its copies (S3, T, M) — **fixed 2026-12-08** — extends C7/C11
 
-**Today.** `MessageWriter` wraps the socket in a 256 KB `BufWriter` (`protocol.rs:155`) and flushes
+**Fixed 2026-12-08.** `MessageWriter` is one staging buffer per connection: `send` reserves 4 bytes,
+copies the body in once, seals it **in place** (`Cipher::seal_region`, `protocol.rs:128-152`), fills the
+length into the reserved bytes, and writes the batch with **one** `write_all` when the picture record
+closes it (`protocol.rs:271-300`). Audio records ride along with the next picture, bounded by
+`BATCH_MAX_BYTES`/`BATCH_MAX_HOLD` (20 ms) so audio-only stretches still leave. There is no
+`BufWriter`, no per-message flush, and no per-frame `Vec`; `Cipher::open` decrypts in place and the
+receive path hands that same buffer to the decoder (`receiver.rs:3684`), with `BodyPool` recycling it.
+The nonce counter stays in lockstep because it advances exactly once per `seal_region`/`open` call
+(`protocol.rs:120-126`), and the wire bytes are unchanged — `seal_and_open_happen_in_place_and_refuse_short_records`,
+`the_nonce_counter_keeps_step_for_plaintext_links`,
+`a_large_sealed_record_goes_out_whole_in_one_write_and_unchanged`, `one_frame_of_messages_costs_one_write`
+and `the_record_buffer_is_reused_across_frames` pin all of it (`protocol.rs:668-850`). The pre-fix
+description below is kept as the reason the change was made.
+
+**Before.** `MessageWriter` wraps the socket in a 256 KB `BufWriter` (`protocol.rs:155`) and flushes
 after **every** message (`protocol.rs:167`). `BufWriter` only buffers writes smaller than its capacity:
 a 1080p q92 frame is frequently **300–600 KB**, and above 256 KB `std::io::BufWriter` writes the slice
 straight through. `write_raw` is two calls (`protocol.rs:180-183`):
@@ -817,7 +841,23 @@ picture against today's box-filter output (a different kernel changes the pictur
 
 ---
 
-### L11 — no bandwidth estimate, no adaptive quality, and the default is untested (S3, T, M)
+### L11 — no bandwidth estimate, no adaptive quality, and the default is untested (S3, T, M) — **closed by evidence 2026-12-08**
+
+**Status 2026-12-08: closed by evidence; the product default is unchanged.** The three facts below are
+the 2026-12-07 state. Since then:
+* the shipped default **is measured**: `link_bench` gained `--quality N` / `--adapt 0` and
+  `docs/wip/perf/LINK-QUALITY-MEASURED.md` records q92 at **+28.7 % bytes and +31 % CPU over q85**
+  (loopback, 30 s and 75 s rows, contention marked). `link_soak` still only knows `jpeg85`/`jpeg95`
+  and the pair matrix stays at q85;
+* the sender is no longer blind: `SenderStats` carries a 1 Hz EWMA of bytes accepted vs offered
+  (`sender.rs` `estimate_kbps`/`wire_kbps`) and a `QualitySteps` up/down counter, and
+  `FERROUS_LINK_ADAPT=0` is the product's escape hatch. On loopback the controller **never stepped**
+  (the socket absorbed ~511 Mbps), which is the honest result: the band protects a saturated socket,
+  not CPU or decode latency;
+* the default stays **q92** — a product call the measurement informs rather than overrides. Whether
+  q92 fits a real 1 GbE link is the pair's question (`docs/wip/perf/LINK-PAIR-MATRIX.md`).
+
+The 2026-12-07 description and its fix plan are kept below.
 
 **Today.**
 
@@ -923,7 +963,7 @@ shows up over hours, not 30 min.
 
 ---
 
-### L17 — receiver CPU contention is the wrong way round (S3, T, S) — **mechanism in, opt-in (§14.13)**
+### L17 - receiver CPU contention is the wrong way round (S3, T, S) - **fixed, on by default (§14.13, measured §14.21)**
 
 **Today.** The sender lowers every encode worker to below-normal priority
 (`sender.rs:732`, `855`, `1013` → `ferrous_core::cpu::background_thread_priority`, `cpu.rs:110-118`).
@@ -949,18 +989,21 @@ decode p95 tail (`p99 13.72 ms` on a faster CPU, `REPORT.md:110`). Not measurabl
 because the decode workers and the encoder share the same box in a loopback run — which is precisely
 why the loopback number is pessimistic *and* cannot be attributed. **[2PC]**.
 
-**Fixed as a mechanism, behind an opt-in (§14.13).** `receiver::WorkerPriority` +
+**Fixed, and on by default (§14.13, measured §14.21).** `receiver::WorkerPriority` +
 `apply_decode_priority()` (thread priority, not process) at the top of the decode workers, the
-presenter/orderer and the two hardware-stream decoders. The default keeps today's **normal** priority
-because the trade cannot be measured on one box; `FERROUS_LINK_DECODE_PRIORITY=below` opts in and the
-pair decides whether it becomes the default.
+presenter/orderer and the two hardware-stream decoders. The default is **below normal** (owner
+decision 2026-12-08): on the pair the receiver is the encoder host, and the sender already backgrounds
+its own workers, so giving way is the right way round. `FERROUS_LINK_DECODE_PRIORITY=normal` (or
+`0`/`off`) turns it off. What was measurable on one machine is in 14.21 (the OS priority of every
+worker kind, and the direction of the trade under contention); the p95/game check is still the pair's.
 
 **Prove [2PC].** Receiver side: `Get-Process link_soak | Select CPU` seconds/min before and after, with
-the app's encoder running, plus `decode_p50/p95/p99` from `FERROUS_PERF_LOG=1`, run once with the env
-unset and once with `below`. Acceptance: p99 down, p50 unchanged (a priority change must not slow the
-common case), no `frames_dropped` increase, and the game/encoder keeps its frame rate.
-**Falsifier:** p50 and p99 unchanged → the contention is elsewhere (the render thread's mutex, above),
-and the opt-in can stay off permanently.
+the app's encoder running, plus `decode_p50/p95/p99` from `FERROUS_PERF_LOG=1`, run once with the switch
+off (`=normal`) and once with the default. Acceptance: p99 not worse, p50 unchanged (a priority change
+must not slow the common case), no `frames_dropped` increase, and the game/encoder keeps its frame
+rate.
+**Falsifier:** p50 and p99 unchanged → the contention is elsewhere (the render thread's mutex, above);
+the default stays on anyway (it costs nothing without contention), but the *gain* claim is withdrawn.
 
 ---
 
@@ -998,7 +1041,7 @@ renders them (one more field read in the QML/plugin).
 
 ---
 
-### L13 — `frames_skipped` is two counters (S4, O, S)
+### L13 — `frames_skipped` is two counters (S4, O, S) — **fixed 2026-12-08**
 
 This tree increments it from the 1-slot ingest channel (`sender.rs:1232-1236`) **and** from the JPEG
 job-queue drop (`sender.rs:834-840`). The dock's hover text describes only the first
@@ -1007,9 +1050,39 @@ reads "327 frames skipped by the sender's newest-wins path" for the job-queue ca
 counter. Fix: `frames_skipped_in_flight` and `frames_encode_shed`, keep the sum for the soak's
 `frames_skipped > 0` gate. One test. **S.**
 
-### L14 — a Link settings apply reconnects every receiver (S3, R, M)
+**Fixed.** The two events are genuinely different, so they were **split**, not renamed:
 
-Any change to `settings.links` calls `sync_links` (`ferrous-engine:2427-2428`), which stops every
+| counter | event | why it is its own number |
+|---|---|---|
+| `frames_skipped_in_flight` | the one-frame hand-over slot still held the previous picture | the encoder never asked for this picture; it was never assigned a sequence number, so nothing downstream expects it |
+| `frames_encode_shed` | a picture already queued for a worker was displaced by a newer one at the 2-picture cap | its sequence is answered with an empty entry, so the wire order still advances; this is the "newest wins" shed C4 measured |
+
+`frames_skipped` stays as their **sum** (both named counters move it), so the soak's
+`frames_skipped > 0` gate, the summary table and any old consumer keep their meaning. Published through
+`SenderStats::stats_line` (`skipped N (in-flight X shed Y)`), `sender_link_json`
+(`frames_skipped_in_flight`, `frames_encode_shed`; additive keys) and `LinkSenderStats`, which is
+`Arc<SenderStats>` so the engine needed no copy. The dock draws them as two rows — `Skipped · newest
+wins` (the hand-over slot, the text that was already there) and `Skipped · queue full` (the queued
+picture) — with distinct hovers. Test: `the_two_skip_events_count_separately_and_still_sum` (a real
+`push_frame` fills the slot and moves only the in-flight counter; the queue-shed path moves only its
+own; the total is the sum).
+
+### L14 — a Link settings apply reconnects every receiver (S3, R, M) — **fixed 2026-12-08**
+
+**Fixed 2026-12-08.** `sync_links` no longer stops a sender whose settings changed: it calls
+`apply_link_settings`, which overlays the live `SenderConfig` and applies it through
+`LinkSender::apply` (`ferrous-engine/src/lib.rs:9549-9583`), plus `hot_apply_link_audio` for the on/off
+flag (`:9585-9600`). The fields that can be absorbed are **quality** and the **audio on/off** flag
+(`sender.rs:164`, `:183`); every other field still reports `needs_rebuild` with its reason — name,
+codec, size, fps, port, PIN, the encoder source (in the Hello/beacon, key material or the encoder
+command), and the engine adds the target scene/source and the audio track before the apply
+(`link_rebuild_reason`, `:9521-9541`). A quality or audio change therefore no longer reconnects a
+receiver, and the warning that names a restart reason is still logged. Evidence: the engine's
+settings-apply comment (`:3294-3298`) and `sync_links`'s hot/restart split (`:9614-9664`); the
+classification is `SenderConfig::apply`'s `ApplyReport`, pinned by `sender.rs:2978-3024`. The pre-fix
+description below is kept.
+
+**Before.** Any change to `settings.links` calls `sync_links` (`ferrous-engine:2427-2428`), which stops every
 sender (`stop_links:7034-7044`, waiting up to 500 ms for the audio thread to release its `Arc`) and
 starts new ones (`7117-7128`). Receivers then reconnect — measured 1.87 s plus 3.00 s to a new picture
 (`RESULTS-PERF-BATCH.md:45`, `REPORT.md:95`). So dragging the quality slider and pressing Apply costs
@@ -1102,13 +1175,13 @@ pair still owes.
 | 3 | **L4** limiter counts failures | **done** | `HandshakeLimiter::check` is read-only; `failed(ip)` is the only spender, called from the sender's handshake error arm. Tests: `twelve_failed_handshakes_per_window_then_a_refusal_with_advice`, `successful_handshakes_never_spend_the_budget` (300 reconnects in a minute, map stays empty). |
 | 4 | **C10** reconnect policy | **done (§14.9)** | 250 ms fast step for the first 10 s, then 250/500/1000/2000 ms with ±20 % jitter; permanent failures (wrong PIN, version) go straight to 2 s so they do not bury the message. New `LinkSession` state (`connecting`/`live`/`recovering`/`stalled`/`reconnecting`/`stopped`), `connected` false from 1.5 s of silence, `attempts`/`retry_in_ms` published. Found and fixed a pre-existing bug on the way: the session's **reader clone kept the handshake's 5 s timeout** (Windows duplicates do not inherit later option changes), so the 3 s silence deadline had never worked on Windows. Tests: fake-transport reconnect (below), `only_transport_failures_use_the_fast_retry`, `the_state_says_recovering_until_a_picture_is_displayed`. **Still owes:** the pair. |
 | 5 | **L15** rtt/2 bias | **withdrawn** | Re-derived: the half-RTT is the sender-sampling correction; subtracting it would *under*-report latency. See §L15. No code. |
-| 6 | **L12** publish audio drops + ring depth, **and draw them** | **done (§14.11)** | Engine/FFI: `audio_chunks_dropped`, `audio_samples_cut`, `decode_backlog_drops`, `timeline_frames/bytes`, `socket_*_bytes`, `state`/`attempts`/`retry_in_ms`/`orderer_stalls`. Dock (`app/src/docks.rs`): a Link health row (state chip + p95 + drops) that opens the detail on hover or on anything warn, the state chip replacing the old connected/not pill, `Decode failures` vs `Decode backlog` as separate rows (red vs amber), `Ring memory` with its `<= 33 pictures` bound, `Orderer stalls`, `Socket receive`, and the sender's `Queue bound`. **Left over, deliberately:** the two audio counters are published and shown in the soak/FFI but not drawn in the dock (the brief for this row listed the six receiver items only); they are one row each when wanted. |
+| 6 | **L12** publish audio drops + ring depth, **and draw them** | **done (§14.11)** | Engine/FFI: `audio_chunks_dropped`, `audio_samples_cut`, `decode_backlog_drops`, `timeline_frames/bytes`, `socket_*_bytes`, `state`/`attempts`/`retry_in_ms`/`orderer_stalls`. Dock (`app/src/docks.rs`): a Link health row (state chip + p95 + drops) that opens the detail on hover or on anything warn, the state chip replacing the old connected/not pill, `Decode failures` vs `Decode backlog` as separate rows (red vs amber), `Ring memory` with its `<= 33 pictures` bound, `Orderer stalls`, `Socket receive`, and the sender's `Queue bound`. **Left over then:** the two audio counters were published and shown in the soak/FFI but not drawn in the dock (this row listed the six receiver items only); they are drawn now as one `Audio drops` row (§14.11). |
 | 7 | **L6** cap the audio batch + count it | **done** | `trim_batch` cuts a post-stall batch to 60 ms (`AUDIO_BATCH_MAX_SAMPLES`/`_SPAN_US`) and counts `audio_samples_cut` + `audio_chunks_dropped`; tests `a_post_stall_batch_is_cut_to_what_the_mixer_holds_and_counted`, `trim_batch_keeps_the_newest_sixty_milliseconds`. The soak now fails on a non-zero cut. |
 | 8 | **L16** orderer watchdog | **done (§14.10)** | Both orderers are now `Orderer`/`SenderOrderer` with a 1 s stall bound, a counted `skip_ahead`, `orderer_stalls`/`orderer_stall_ms` on both stats types, and the receiver's JPEG path clearing the frozen picture and delivering what waited. Lossless reconnects for a keyframe instead of skipping a delta. Tests: `a_missing_picture_is_skipped_and_counted_not_frozen`, `a_missing_encode_sequence_is_skipped_not_frozen`. |
-| 9 | **L13** split `frames_skipped` | **deferred** | The dock text lives in `app/` (another lane). The counter split alone would leave the UI lying worse than it does now. |
-| 10 | **L14** hot-apply quality/audio | **deferred** | Engine-lane file (`sync_links`/`stop_links`) is heavily edited by another lane this batch; needs a rebase to avoid a conflicting hunk. |
-| 11 | **L17** decode/orderer priority | **done, opt-in (§14.13)** | `receiver::WorkerPriority` + `apply_decode_priority()` on the decode workers, the presenter/orderer and the two hardware-stream decoders; `FERROUS_LINK_DECODE_PRIORITY=below` opts in, the **default keeps today's normal priority** because the trade cannot be measured on one box (the loopback decoder and encoder share cores). Sender encode threads were already below normal. Tests read the OS priority back (`GetThreadPriority`) and prove the process class is untouched. **The pair decides whether `below` becomes the default.** |
-| 12 | **C14** 250 ms accept poll | **deferred** | Wants the idle-CPU measurement (60 s sender, no receiver) to justify it; no functional blocker. |
+| 9 | **L13** split `frames_skipped` | **done (§14.17)** | `frames_skipped_in_flight` (the hand-over slot still held the last picture: the encoder never asked) vs `frames_encode_shed` (a queued picture was replaced at the 2-picture cap); `frames_skipped` stays their sum for the soak's gate, both are in `sender_link_json`, and the dock draws two rows. The audio-drop row L12 left over is drawn too (§14.11). |
+| 10 | **L14** hot-apply quality/audio | **done 2026-12-08** | `sync_links` hot-applies through `apply_link_settings` + `hot_apply_link_audio` (`ferrous-engine/src/lib.rs:9549-9600`, `:9614-9664`); a restart is only for a `needs_rebuild` field or a replaced pipeline. A receiver no longer reconnects for a quality or audio change. |
+| 11 | **L17** decode/orderer priority | **done, on by default (§14.13, measured §14.21)** | `receiver::WorkerPriority` + `apply_decode_priority()` on the decode workers, the presenter/orderer and the two hardware-stream decoders; **the default is below-normal** (owner decision 2026-12-08), `FERROUS_LINK_DECODE_PRIORITY=normal`/`0`/`off` disables it, and any unrecognised value keeps the default. Sender encode threads were already below normal. Tests read the OS priority back per worker kind (`GetThreadPriority`) and prove the process class is untouched; a synthetic fully-subscribed run shows the direction (a below-normal worker's CPU share falls). **The pair confirms, or reverts with the switch.** |
+| 12 | **C14** 250 ms accept poll | **done 2026-12-08** | The accept is blocking and a stop wakes it with one loopback connection, so a join is taken when its SYN arrives instead of within 0–30 ms (`sender.rs:1302-1305`, `:2253-2256`; `an_accepted_connection_is_taken_without_a_poll_delay` measures the wake, `stopping_a_blocked_accept_returns_promptly` the stop). No idle-CPU measurement was needed: the new loop sleeps in `accept()` instead of waking 33×/s. |
 | 13a | **audio path** (§14.14) | **done** | Receives: arrival-jitter window (256 chunks), an extra jitter hold `clamp(p95 + 5 ms - video delay, 0, 50 ms)` with raise-at-once/lower-5 ms hysteresis (0 on loopback), counted underruns (`>30 ms` starvation, silence policy), late/played/received counters, published queue depth, drift ppm from the queue slope, and the A/V offset (`audio_hold_ms`, 0 on a clean link). Tests: hold arithmetic, jitter window vs a constant offset, A/V offset constant over 10 min, drift arithmetic, a 120 ms gap that underruns and resumes without repeating, duplicate/old timestamps, depth publication. |
 | 13b | **L8** ring size 32 → adaptive (§14.12) | **done** | The timeline cap is sized from the measured hand-off p95 and the frame period: `ceil(p95 × 1.5 / period) + 2`, floor 4, ceiling 32, with raise-at-once / lower-one-frame-per-second hysteresis. Published as `timeline_cap` + `timeline_cap_p95_ms` (engine, FFI, soak prints "p95 29 ms, display 16.7 ms → 5 frames"); the soak now gates the retained count against the published cap instead of a fixed 33. Tests: the floor/ceiling grid, the settle-without-oscillation simulation, and a quiet link walking 32 → 6. |
 | 14 | **audio device hot-plug** (§14.15) | **done; hardware check owed** | A watchdog on the audio thread: the OS is re-enumerated once a second, a stream error is handled on the next 50 ms tick. The system default is followed **only when the selection is "Default"**; a selected device that disappears **falls back to the default with a named notice** and **returns when it reappears**; a stream error (unplug, driver or format change) **reopens that slot in place** with a resampler built for the new rate (44.1 kHz to 48 kHz is converted, never passed through); the **monitoring device is live-switchable** and no longer restarts the pipeline, so it works while recording or streaming. Every slot publishes `open`/`generation`/`followed`/`lost`/`returned`/`error`, and every automatic change is a serialised `DeviceNotice`. Tests: a fake OS (follow vs explicit selection, unplug to fallback to return with notices, reopen in place, empty enumeration, failed-fallback dedup, 44.1/48 kHz both directions). |
@@ -1125,7 +1198,8 @@ ferrous-engine --lib` (**118/118**), `cargo test -p ferrous-ffi` (119 + 39 + 5, 
 --no-deps` clean, `cargo fmt -p ferrous-link -p ferrous-ffi -p ferrous-engine --check` clean. The soak
 gate (`handoff_ms_p95` not worse, `late_permille` down an order of magnitude, `state flips on a dead
 transport`, `reconnect`, `receiver ring memory` against the published cap) is the operator's run, not
-this batch's, and the L17 priority trade is the pair's to measure (§14.13).
+this batch's, and the L17 priority trade is the pair's to confirm (§14.13, measured where it can be in
+§14.21).
 
 ### Phase 2 — sender CPU and the scaled-link path (2–3 days, crosses lanes)
 
@@ -1187,7 +1261,7 @@ last `handoff_ms_p50`, `decode_ms` percentiles (perf log), `frames_dropped`, `fr
 |---|---|---|
 | 1 | 1 GbE, `jpeg85`, 1080p60, 10 min | the honest baseline for every loopback number in this file |
 | 2 | 1 GbE, `jpeg85`, 720p60 | L3 (sender CPU, `frames_from_gpu_yuv`) |
-| 3 | 1 GbE, `nvenc:20000`, GPU frames on/after phase 4 | L9/L10, and the 2070S decode capability |
+| 3 | 1 GbE, `nvenc:20000`, GPU frames on/after phase 4 — **now `--gpu-frames` (2026-12-08)**: `link_soak` has the flag and row 3 passes it | L9/L10, and the 2070S decode capability |
 | 4 | Wi-Fi, `jpeg85`, 1080p60 | L1 (buffering), the packet-loss recovery time, L15 (rtt/2) |
 | 5 | Wi-Fi, `nvenc:20000` | the product claim "on Wi-Fi use Hardware" |
 | 6 | either, `--pin 1234` | L2's AEAD cost at the real rate |
@@ -1231,8 +1305,10 @@ explicitly (that path is covered at `receiver.rs:661-681`).
 4. **Whether 14 encode workers is the right number on the 7950X3D's X3D split** — `cpu.rs` places Ferrous
    on the frequency CCD, which is what `PERFORMANCE.md:117` documents; the worker count follows the
    background CCD. Measure the sender's CPU at q85 and q92 before changing it.
-5. **GPU frames on the 2070S.** No harness flag exists (§L9), so the feature has never been measured
-   on any machine, let alone the receiver.
+5. **GPU frames on the 2070S.** ~~No harness flag exists (§L9), so the feature has never been measured
+   on any machine, let alone the receiver.~~ **Updated 2026-12-08:** `link_soak` has `--gpu-frames`, and
+   §14.17/§14.19 measured the loopback path (receiver CPU −1.4…−2.0 ms per 1080p picture, +33.7 MiB
+   VRAM). The 2070S itself is still the pair's row 3 (`LINK-PAIR-MATRIX.md`).
 6. **Whether an un-drawn Link source is *stopped* or merely idle** in the real app. The engine stops it
    after `IDLE_GRACE` (`ferrous-engine:1130`, `8450-8476`), which makes C5's 265 MB a narrow case (a
    composed-but-unconsumed source). Confirm by watching `frames_idle_skipped` against `connected` with
@@ -1569,9 +1645,13 @@ cut opens the block even with no receiver on this PC),
 for an unreported socket). `cargo test -p ferrous link` runs them (plus the pre-existing codec/queue
 tests); the whole `docks::tests` module is 22 tests.
 
-**Still owed:** the two audio counters (`audio_chunks_dropped`, `audio_samples_cut`) are published and
-drawn by the soak but not by the dock — one row each when the audio lane's stop-report work settles
-(they are deliberately not invented here: the row states in this batch are the six the brief listed).
+**Audio drops, now drawn (2026-12-08).** The two audio counters (`audio_chunks_dropped`,
+`audio_samples_cut`) were published and drawn by the soak but not by the dock; the receiver card now
+has one compact row, `Audio drops  N chunks · N ms` (the sample count is 48 kHz stereo, 96 a
+millisecond), red as soon as either counter is non-zero, with the hover stating that the playout line
+cuts a post-stall batch to the 60 ms the mixer holds and that the missing time plays as a real gap.
+It sits with the decode rows; the row order is pinned by `receiver_rows_are_ordered_and_counted` and
+the tone by `receiver_rows_flag_audio_drops_only_when_audio_was_lost`.
 
 ### 14.12 L8 — the receive ring is adaptive, not a fixed 32 (**done; numbers for the pair**)
 
@@ -1635,9 +1715,9 @@ pwsh -File tools/soak-link.ps1 -Minutes 10 -Keep
 pwsh -File tools/soak-link.ps1 -Minutes 30 -Keep
 ```
 
-### 14.13 L17 — decode/orderer priority, implemented but **off by default** (**opt-in; pair decides**)
+### 14.13 L17 - decode/orderer priority, now **on by default** (**done 2026-12-08; pair confirms**)
 
-**Mechanism.** `SetThreadPriority` on the **calling worker thread** — thread priority, never process
+**Mechanism.** `SetThreadPriority` on the **calling worker thread** - thread priority, never process
 priority, so only Link's own threads move and the engine's render/compose threads and the user's game
 keep theirs. `receiver::apply_decode_priority()` is called at the top of:
 
@@ -1653,36 +1733,56 @@ ahead), and not on `link-stream-write`. The sender's encode workers were **alrea
 stutter the user feels.* On the 3900X receiving and encoding, the decode workers are the second half
 of the sender's own decision.
 
-**Why the default is still `normal`.** The trade cannot be measured on one machine: a loopback run puts
-the decoder and the encoder on the same cores, so lowering the decode threads starves the encoder too
-and the hand-off p95 moves for the wrong reason. Per the rule "ship a tunable rather than a guess",
-`FERROUS_LINK_DECODE_PRIORITY` (unset/`normal`/`0` = today; `below`/`1` = below-normal) selects the
-policy, read once, and the pair decides whether to make `below` the default.
+**The default is now `below` (owner decision, 2026-12-08).** The reasoning the code states: on the
+product's own pair the receiver **is** the encoder host (the 3900X runs the game and the NVENC feed),
+the sender already backgrounds every encode worker, and the receive side was the one half still asking
+for the same cores at normal priority. Under contention, giving way is the right way round - the worst
+case is a picture that arrives a millisecond or two later on a 16.7 ms tick, in exchange for the game
+and the encoder keeping theirs, which is where a hiccup is visible to the user.
 
-**Tests.** `the_decode_priority_policy_is_opt_in` (the env parsing, including junk and case) and, on
-Windows, `the_decode_priority_moves_the_worker_thread_not_the_process`, which applies each policy in a
-fresh thread and reads `GetThreadPriority` back (`THREAD_PRIORITY_NORMAL` vs
-`THREAD_PRIORITY_BELOW_NORMAL`) and asserts `GetPriorityClass` of the process is unchanged.
+**The switch turns it off:** `FERROUS_LINK_DECODE_PRIORITY=normal` (or `0`, or `off`), read once.
+Any other value - and the variable being unset - leaves the default, below-normal, so a typo cannot
+silently change the policy. Nothing else moved: it is still thread priority (never process priority),
+still not applied to `link-receive`, `link-audio` or `link-stream-write`.
 
-**What the pair must answer.** With the receiver also capturing/encoding (or a game saturating the
-3900X), run the same link twice — `FERROUS_LINK_DECODE_PRIORITY` unset and `=below` — and compare
-`decode_p50/p95/p99`, `handoff_ms_p95`, `frames_dropped`, and the *game's* frame rate. If p95/drops are
-unchanged and the game improves, `below` becomes the default (one-line change); if p95 worsens beyond
-the target, keep `normal` and record it. **No number is claimed for this on one machine.**
+**What it costs when the receiver is the only workload:** nothing in principle. Thread priority is a
+tie-breaker between *runnable* threads; with nothing competing for a core it does not change how much
+CPU a thread gets. **What it would look like if the trade were wrong:** a picture that misses its due
+time exactly when something else on this PC is busy - `handoff_ms_p95` and `frames_dropped` rising with
+the policy on and not with it off, on the same link. That is what the pair run below looks for.
+
+**Tests (all on the kernel's own reading, `GetThreadPriority`).**
+`the_default_is_below_normal_and_the_switch_turns_it_off` (unset/empty/`below`/`1` are below-normal;
+`normal`/`0`/`off`/case/whitespace turn it off; junk keeps the default);
+`every_worker_kind_runs_below_normal_by_default` spawns one thread per worker kind the mechanism claims
+- `link-decode-0`, `link-decode-7`, `link-present`, `link-stream-dec`, `link-native-dec` - and asserts
+each observed priority is `THREAD_PRIORITY_BELOW_NORMAL`;
+`the_off_switch_keeps_every_worker_kind_at_normal_priority` the same with the switch off;
+`the_decode_priority_moves_the_worker_thread_not_the_process` also asserts `GetPriorityClass` of the
+process is unchanged; `the_below_normal_worker_yields_to_a_normal_priority_competitor` is the
+measurement in 14.21.
+
+**What the pair must still confirm (or revert).** With the receiver also capturing/encoding (or a game
+saturating the 3900X), run the same link twice - the switch off and the default on - and compare
+`decode_p50/p95/p99`, `handoff_ms_p95`, `frames_dropped`, and the *game's* frame rate. Acceptance: p50
+unchanged (the common case must not move), p95/p99 not worse than the target, no increase in drops, and
+the game/encoder keeps its frame rate. If p95 worsens, the revert is one environment variable, not a
+rebuild.
 
 **Accept (pair).**
 
 ```powershell
-# receiver PC, first run (today's behaviour)
+# receiver PC, first run (the switch off = the old behaviour)
 $env:FERROUS_PERF_LOG = "1"
+$env:FERROUS_LINK_DECODE_PRIORITY = "normal"
 target\release\examples\link_soak.exe --role receiver --target <sender-ip>:47900 --state D:\link\recv-normal.jsonl --seconds 300 --display-fps 60
-# receiver PC, second run (below-normal decode/orderer), with the game/encoder running for both
-$env:FERROUS_LINK_DECODE_PRIORITY = "below"
+# receiver PC, second run (the default), with the game/encoder running for both
+Remove-Item Env:FERROUS_LINK_DECODE_PRIORITY
 target\release\examples\link_soak.exe --role receiver --target <sender-ip>:47900 --state D:\link\recv-below.jsonl --seconds 300 --display-fps 60
 ```
 
 Compare `decode_p50/p95/p99` and `handoff_ms_p95` from the two JSONLs (and the game's own frame rate);
-on one machine the same pair of runs is **not** evidence — say so in the result, do not average it in.
+on one machine the same pair of runs is **not** evidence - say so in the result, do not average it in.
 
 ### 14.14 The audio path — measured first, then a buffer sized by what it found (**done; drift owed to the pair**)
 
@@ -2289,3 +2389,541 @@ and the sink is the CPU scale by construction. A scaled-link row on the pair has
 4. **GPU budget**: +2 NV12 passes and −1 BGRA read-back per frame for the link, with the compose
    GPU time unchanged in `render_bench` (0.02 ms). A 2070S (the pair's card) should confirm the
    conversion's own GPU time with `FERROUS_GPU_STATS=1`; the pass is two 720p draws.
+
+### 14.17 L13, the audio-drop row, and C12 verified (**done 2026-12-08**)
+
+| item | chosen | why |
+|---|---|---|
+| L13 | **split into two counters**, not renamed | the two events are not the same: the hand-over slot drops a picture the encoder never asked for (no sequence number was ever assigned), while the job queue shed drops a picture that was already sequenced and answers its sequence empty so the wire order advances. One name could not describe both honestly. |
+
+**The counters.** `SenderStats::frames_skipped_in_flight` (the one-frame channel's slot still held the
+previous picture) and `SenderStats::frames_encode_shed` (the 2-picture JPEG job queue displaced a
+queued picture). Each is moved only by its own event; `frames_skipped` remains their **sum** so the
+soak's `frames_skipped > 0` gate, the summary table and old consumers are unchanged (AUDIT-LINK C4).
+`stats_line` prints `skipped N (in-flight X shed Y)`, and `sender_link_json` adds the two keys
+`frames_skipped_in_flight` and `frames_encode_shed` next to the total. The engine publishes them for
+free: `LinkSenderStats` is `(name, port, Arc<SenderStats>)`.
+
+**The dock rows** (`app/src/docks.rs`): `Skipped · newest wins  N  before encoding` now reads the
+in-flight counter and keeps its original hover ("the previous one was still being encoded"); the new
+`Skipped · queue full  N  queued picture replaced` reads the shed counter and says the picture had
+already been queued and its place is answered empty so later pictures still go out in order. The
+receiver card gains `Audio drops  N chunks · N ms   mixer holds 60 ms`, red when either audio counter is
+non-zero; the hover says the playout line cuts a post-stall batch to the 60 ms the mixer can hold and
+that the lost time is a real gap, not slower audio. It is the same `stat_row` grid and tokens as its
+neighbours and allocates nothing per frame (the rows are rebuilt for the dock, not the render loop).
+
+**Tests.** `ferrous-link`: `the_two_skip_events_count_separately_and_still_sum` (a real `push_frame`
+fills the hand-over slot and moves only `frames_skipped_in_flight`; `record_encode_shed` moves only
+`frames_encode_shed`; the total is the sum) plus the existing C4 queue tests; `ferrous-ffi`:
+`a_sender_link_entry_keeps_its_documented_keys` now asserts both published keys; `ferrous` (app):
+`receiver_rows_flag_audio_drops_only_when_audio_was_lost` (tone at 0 / non-zero, sample→ms) and
+`receiver_rows_are_ordered_and_counted` (13 rows, fixed order, the audio row with the decode rows).
+
+**C12 verified closed.** A scaled Program JPEG link takes the GPU path end to end: the engine turns
+each Program JPEG link into `JpegLinkNeed { size: the link's even size }`, and with no video consumer
+`plan_nv12_served` returns `Nv12Plan::Scaled(link)` with `jfif = true` and the 4:2:0/4:4:4 layout; the
+compositor applies size + JFIF + chroma together (`ferrous-engine/src/lib.rs:6861-6875`,
+`6900-6951`), the render pass writes the planes at `nv12_size` (`ferrous-render/src/gpu.rs`
+`set_nv12_size`/`read` at `8141-8169`), and the sender classifies them by plane **length** —
+`w*h*3/2` or `w*h*3` — not by the canvas (`sender.rs` `jpeg_source`), so `encode_jfif_nv12` /
+`encode_jfif_i444` is taken with no BGRA read-back and no `codec::scale`. That is why the L3 lane
+measured `frames_from_gpu_yuv` 600/600 and `frames_from_bgra` 0 on the scaled 4:2:0 and 4:4:4 runs
+(§14.16); `cargo test -p ferrous-link` pins the length/layout rule
+(`a_gpu_yuv_frame_is_taken_at_the_link_size_in_either_chroma_layout`).
+
+**What C12 does not cover** (same section as the C12 status): a link whose target is
+`LinkSourceTarget::Scene` or `Source` never appears in `jpeg_links`, so it keeps the BGRA + CPU scale;
+so does a scaled link while a video consumer (a recording/streaming output or a canvas-sized Hardware
+link) wins the single NV12 pass, one of two JPEG links at different sizes, the 4:4:4 link of a mixed
+4:2:0/4:4:4 set, and any run with `FERROUS_LINK_GPU_YUV=0`.
+
+---
+
+### 14.17 C8/L9 - GPU-resident Link pictures are decided per picture (**done; pair run owed**)
+
+#### What existed before
+
+Four one-shot decisions, each closing a door that could not be reopened:
+
+1. `MfDecoder::build` read `gpu_frames()` once and created its D3D11 device on that adapter. If the
+   compositor had not answered yet, the decoder landed on the default adapter with `luid = None`
+   and was ineligible for the GPU path **for the session** - turning the setting on later did nothing.
+2. One failed `publish_shared` set `gpu_failed = true` (`mfdec.rs:224-233`) and every later picture
+   took the staging copy + `Map` path. A single picture the ring could not take (a consumer three
+   pictures behind, the *normal* case when the fallback is most expensive) disabled the path.
+3. `LinkReceiver::latest_frame` - a consumer that needs readable pixels - called
+   `set_gpu_frames(None)`, a **process-wide** static. One CPU consumer downgraded every hardware Link
+   in the process, permanently (the engine only re-derived the flag on the next device probe, so the
+   two consumers could oscillate).
+4. Nothing was counted or shown: the downgrade was a `warn!` line and a silent flag.
+
+#### What changed
+
+**`crates/ferrous-link/src/gpu_path.rs` (new, 14.17).** `GpuPath` is one decoder's decision state,
+asked for one picture at a time; `GpuPathStatus` is what it publishes for the engine.
+
+* **The retry schedule** (`retry_delay`): the first failure falls back for that picture and the
+  **next picture** tries the GPU again; then 250 ms, 500 ms, 1 s, 2 s; the **6th failure in a row**
+  gives up for the session (`MAX_CONSECUTIVE_FAILURES = 6`, ~3.75 s of retries). A picture that
+  publishes clears the counter. A **full ring** (`SlotsBusy`) is *not* a failure: it is counted
+  separately (`slot_busy`), does not back off and never gives up - it is a consumer a few pictures
+  behind, not a broken GPU.
+* **Give-up is a state, not a flag**: `state = "gave-up"` with `failures`, `consecutive_failures` and
+  `last_error`, published through `ferrous_link::gpu_path::statuses()` and copied by the engine into
+  `EngineStatus::link_gpu` (`LinkGpuState`). Give-up is undone by a **device change** (see below): a
+  new compositor device is a new chance, and after a give-up no rebuild is re-attempted for the
+  *same* adapter (no rebuild loop).
+* **The adapter is not pinned.** `Parts::open` still tries the compositor's adapter first, but the
+  decoder records the adapter its device **actually landed on** (`gpu_ring::adapter_luid`, the same
+  check the ring makes for its own textures) and compares it with `gpu_frames()` **for every
+  picture**. A mismatch is repaired by `MfDecoder::repair_adapter` at the next **keyframe** - a fresh
+  Media Foundation decoder starts clean on an IDR, exactly like a receiver joining the stream, and
+  the sender's hardware stream has a 1 s keyframe interval, so the repair is bounded. Keyframes are
+  recognised from the Annex B NAL type (`is_keyframe`: H.264 type 5, HEVC 19-21). So the decoder
+  follows a compositor that rebuilt on another adapter, and it picks up the compositor's adapter when
+  the setting is turned on after the decoder opened. Repair attempts are on the same failure schedule
+  and counted (`rebuilds`, `last_error`); the picture(s) until the keyframe read back.
+* **The poll rule** (`latest_frame`). The receiver's clear is *not* touched (`receiver.rs` is another
+  lane's this round); what changed is what it means and how long it lasts:
+  - a poll only clears when the picture it took is a **shared GPU one it cannot convert**
+    (`if f.gpu.is_some()`, `receiver.rs:1561-1570`). A poll that gets a JPEG, lossless or CPU-NV12
+    picture never cleared anything and still does not - tested end to end
+    (`a_poll_on_a_cpu_picture_leaves_the_gpu_preference_alone`);
+  - when it does clear, the engine now treats that as **a request for readable pixels**, not the
+    setting being switched off: `LinkGpuWatch` sees the preference cleared while its own intent
+    (`gpu_link`) is still on, shows `"cpu-requested"`, and re-asserts the compositor's adapter after
+    `ferrous_link::PIXELS_REQUEST_GRACE` (**2 s**, the same grace as the media source's `CPU_GRACE`).
+    A consumer that still wants pixels asks again on the next GPU picture; one that stopped asking
+    gets the path back. `cpu_requests` and `rearms` are counted, so a stale oscillation is visible.
+  - **What the API cannot tell** (stated, not guessed): the clear carries no receiver identity, so
+    while any CPU consumer is polling, *every* hardware Link on the machine serves memory pictures.
+    The per-receiver split ("pixels wanted" per `LinkReceiver`) needs the flag to live on the
+    receiver, which this round could not touch; §14.17's engine side is written so that split only
+    changes where the flag is stored, not what the engine does with it.
+* **L10's counters live here too** (see 14.18): `direct` (blits straight into the ring slot) versus
+  `copies` (private target + `CopyResource`), because `GpuOut` can be dropped and recreated while
+  the session counters must survive it.
+
+**`crates/ferrous-link/src/mfdec.rs`.** `gpu_failed`, the build-time `luid` decision and the
+`publish_shared` shape all moved: `Parts` (device + manager + transform) can be reopened,
+`read()` asks `GpuPath::wants_gpu` for every picture, and `publish_shared` returns a typed
+`PublishError` so "every slot is held" and "a Direct3D call failed" are handled differently instead
+of sharing one `anyhow` string. `native.rs`'s contract is unchanged: a *decode* failure still fails
+the session into FFmpeg; a *publication* failure costs one read-back.
+
+**`ferrous-engine`.** `LinkGpuWatch` (the 2 s re-assert) and `link_gpu_state` (the aggregate) run on
+the existing 500 ms supervise tick; the result is `EngineStatus::link_gpu`. The aggregate shows the
+**worst** decoder state, so one path that gave up is never hidden by another that works. **UI hook
+(not wired here)**: `ferrous-ffi` does not carry the field yet (its Link JSON is another lane's in
+this round, and L12 already tracks that gap), so the Qt shell cannot show it until a follow-up adds
+it; the egui shell can read `Engine::status()` directly if a fix is wanted under soft maintenance.
+
+#### The harness can now measure it
+
+`link_soak --gpu-frames` (receiver): turns the path on with this machine's default adapter standing
+in for the compositor's, and polls with `latest_nv12_frame` (what a GPU consumer does - `latest_frame`
+takes a shared picture as pixels it cannot read, and correctly asks for memory pictures instead). The
+state lines then carry `gpu_state`, `gpu_pictures_on_gpu`, `gpu_pictures_in_memory`, `gpu_direct`,
+`gpu_slot_copies`, `gpu_slot_busy`, `gpu_failures`, `gpu_rebuilds`, `gpu_last_error`; with
+`FERROUS_GPU_STATS=1` the decoder also logs
+`link gpu: vp blits 1.00/frame, slot copies 0.00/frame, direct 1.00/frame, ring 4x8.29 MB, ...` every
+five seconds. Without the flag every existing soak run is byte-for-byte the same as before.
+
+#### Evidence on one machine (this box, 4070 Ti SUPER, loopback, debug build, 2026-12-08)
+
+`link_soak` sender `nvenc:6000` + receiver `--gpu-frames`, 16 s:
+
+| field | value |
+|---|---|
+| `gpu_state` | `on` |
+| `gpu_pictures_on_gpu` / `gpu_pictures_in_memory` | **497 / 0** |
+| `gpu_direct` / `gpu_slot_copies` | **497 / 0** |
+| `gpu_slot_busy`, `gpu_failures`, `gpu_rebuilds` | 0, 0, 0 |
+| `frames_displayed` | 495 of 497 |
+
+So the real Media Foundation decode path takes the per-picture GPU decision, publishes every picture
+directly into a ring slot, and never falls back. What this does **not** measure is the CPU/GPU
+saving (the 4070 Ti SUPER is not the pair's 2070S) or the fallback/retry behaviour under a lagging
+consumer - see the owed list.
+
+#### Tests
+
+`cargo test -p ferrous-link` (135 unit + 16 e2e; the counts move with other lanes in this tree):
+
+* `gpu_path::tests::a_failed_picture_falls_back_and_the_next_one_tries_again` - the failed picture
+  goes to memory, the next one publishes, and a second failure in a row waits exactly 250 ms.
+* `gpu_path::tests::the_retry_schedule_is_next_picture_then_250_500_1000_2000_then_give_up` - every
+  step of the schedule, then give-up with `state = "gave-up"`, the counter and the last error.
+* `gpu_path::tests::a_successful_retry_clears_the_counter_and_a_new_adapter_is_a_new_chance` - one
+  good picture zeroes the counter; after a give-up a different compositor adapter re-opens the path.
+* `gpu_path::tests::a_held_slot_is_not_a_failure_and_a_poll_on_a_memory_picture_does_not_disable_the_path`
+  - 20 slot-busy pictures in a row leave `failures == 0`, the state `"on"`, and nothing latched.
+* `gpu_path::tests::an_adapter_mismatch_asks_for_the_compositors_luid_and_re_checks_after_a_rebuild`
+  - `adapter-wait` asks for the compositor's LUID, the rebuild accepts it, and a **second** LUID
+  change is followed again (no stale choice).
+* `gpu_path::tests::statuses_lists_live_decoders_only` - the published list follows the decoders'
+  lifetime.
+* `link_e2e::a_poll_on_a_cpu_picture_leaves_the_gpu_preference_alone` - a real JPEG link polled with
+  `latest_frame`/`latest_nv12_frame` for 10 frames leaves `gpu_frames_wanted()` untouched.
+* `mfdec::tests::a_keyframe_is_recognised_for_both_codecs` - the rebuild gate.
+
+Engine (`cargo test -p ferrous-engine --lib`, 153): `link_gpu_tests::a_poll_is_a_request_for_pixels_not_the_setting_being_turned_off`
+(the 2 s grace, one request not one per tick, one re-assert), `..._a_setting_that_is_off_clears_on_its_own_poll_and_is_never_re_asserted`,
+`..._the_worst_decoder_state_is_what_the_status_shows` (aggregate + counters + `cpu-requested`).
+
+#### What the pair still owes (3900X / RTX 2070S)
+
+The loopback magnitude is now measured (**14.19**: -1.37 ms of receiver CPU per 1080p picture, ~-8 % of
+a core at 60 fps, +33.7 MiB of VRAM for the ring); what is left is the 2070S and the app.
+
+1. **The saving and the fallback under load.** `link_soak --gpu-frames` on the 2070S for 10 min at
+   1080p60 `nvenc:6000`, receiver CPU seconds and working set against the same run without the flag
+   (decoder read-back + upload removed; 14.19 has the loopback shape and the command). Its decode
+   engine and PCIe 3.0 x16 share are what the feature is for - the loopback number is a floor for it.
+2. **The retry under a lagging consumer.** `--pause-poll-at 20 --pause-poll-for 2` (the consumer
+   stops polling, the ring fills): `gpu_slot_busy` must rise, `gpu_failures` must stay 0, and the CPU
+   read-back rate must return within 1 s - the C8 acceptance.
+3. **A real device rebuild.** `gpu-probe.ps1 -Launch` with the setting on: the decoder must log one
+   `Link decoder rebuilt on the compositor's adapter` and `gpu_rebuilds` must be 1, with no read-back
+   after the next keyframe.
+4. **Two PCs, one CPU consumer.** A filtered Link source (a plugin filter) plus a GPU-drawn Link on
+   the same receiver: the documented residual is that both read back while the filter polls. Confirm
+   the cost is the read-back and not a stall, and decide whether the per-receiver split is worth the
+   receiver-side flag (post-beta).
+
+#### Commands that accept it
+
+```powershell
+cargo test -p ferrous-link          # 135 unit + 16 e2e
+cargo test -p ferrous-engine --lib  # 153
+cargo clippy -p ferrous-link --all-targets --no-deps -- -D warnings
+cargo clippy -p ferrous-engine --lib --no-deps -- -D warnings
+cargo fmt -p ferrous-link -p ferrous-engine -- --check
+
+# The path, on one machine (debug is enough for the counters):
+$env:FERROUS_GPU_STATS="1"
+target\debug\examples\link_soak.exe --role sender --port 47900 --codec nvenc:6000 --state $env:TEMP\s.jsonl --seconds 20
+target\debug\examples\link_soak.exe --role receiver --target 127.0.0.1:47900 --state $env:TEMP\r.jsonl --seconds 15 --gpu-frames
+# expect: gpu_state "on", gpu_pictures_in_memory 0, gpu_direct == gpu_pictures_on_gpu, gpu_slot_copies 0
+```
+
+---
+
+### 14.18 L10 - the video processor blits straight into the ring slot (**done; pulled by the same lane**)
+
+Taken from `docs/wip/perf/L10-DESIGN.md`, which the render lane wrote because it could not touch this
+crate; `mfdec.rs` was already open for 14.17, so the two landed together.
+
+**Which came first.** 14.17 first (the per-picture decision, typed `PublishError`, `Parts::reopen`),
+then L10's shape **inside** that attempt: `publish_shared` now asks `GpuOut::publish`, which reserves
+the slot **before** the blit and blits into the slot itself. The two are one function, so they were
+written as one: the ordering change (L10) is what makes a doomed picture cheap, which is precisely
+what the C8 fallback needed.
+
+**What changed** (`mfdec.rs` `GpuOut`, `gpu_ring.rs`):
+
+* `GpuOut` holds **one output view per ring slot** over `Ring::slot_texture(i)` instead of a private
+  BGRA texture, so `VideoProcessorBlt` writes the slot and `publish_current` publishes it with **no
+  `CopyResource`**: 8.29 MB per frame at 1080p (~1 GB/s of VRAM traffic at 60 fps) gone, and the
+  private 8.29 MB target (resident for the decoder's life) with it.
+* **Acquire before the blit.** The old order blitted into the private target and only then found the
+  ring full; a refused picture now costs no GPU work at all and is reported as `SlotsBusy`.
+* **The driver fallback is one line of behaviour, not a failure.** If `CreateVideoProcessorOutputView`
+  refuses a shared texture, `GpuOut::new` (production, `Mode::DirectFirst`) logs once and builds the
+  pre-L10 private target + `Ring::publish` instead, counting `copies`. That degrades to today's
+  behaviour instead of failing the GPU path and dropping the session into the C8 read-back.
+* `gpu_ring::SLOTS` is public (the output views are made per slot) and `gpu_ring::adapter_luid` is
+  `pub(crate)` (14.17 reads the decoder device's adapter with the same check the ring uses).
+* **The counters** are `GpuPathStatus::direct` and `copies` (not `ReceiverStats`: `receiver.rs` is
+  another lane's this round, and `GpuOut` is dropped on a device failure while the session counter
+  must survive). `FERROUS_GPU_STATS=1` prints them per frame every five seconds:
+  `link gpu: vp blits 1.00/frame, slot copies 0.00/frame, direct 1.00/frame, ring 4x8.29 MB, ...`.
+  The soak's `--gpu-frames` state lines carry `gpu_direct` and `gpu_slot_copies` so a script can gate
+  on them without a logger.
+
+**Lifetime** (the design's argument, unchanged): `Ring::acquire` only returns a slot whose
+`SlotGuard` strong count is 1, and `publish_current` clones that `Arc` into the `SharedFrame`, so a
+slot a compositor (or the receiver's timeline, or a projector) still holds is never written again;
+`publish_current` signals the ring's shared fence after the blit and flushes, and the compositor
+already waits on that value. No fence, no extra slot, no new ordering.
+
+#### Tests (`cargo test -p ferrous-link`, on the real device; they print a note and skip without one)
+
+* `mfdec::tests::the_slot_path_and_the_copy_path_produce_the_same_pixels` - a synthetic NV12 picture
+  (luma ramp, two flat chroma planes) through **both** paths on one device, each published texture
+  read back through its NT handle: **byte-for-byte equal**, and not a flat colour.
+* `mfdec::tests::a_slot_a_consumer_holds_is_never_written_again` - publish, hold the picture,
+  scribble black into its slot, publish three more (three slots), then the 5th publication returns
+  `SlotsBusy`; the held picture still reads the scribble and `ring.acquire()` returns `None`.
+* `mfdec::tests::the_stats_line_counts_direct_blits_instead_of_slot_copies` - the line's prefix
+  (`vp blits 1.00/frame, slot copies 0.00/frame, direct 1.00/frame`) and `ring 4x8.29 MB`, and that an
+  interval with no picture prints nothing.
+
+Consumer side unchanged: `cargo test -p ferrous-render --lib` 170 passed, 11 ignored.
+
+#### Evidence
+
+Loopback `nvenc:6000` with `--gpu-frames` (14.17's table): **`gpu_direct` 497, `gpu_slot_copies` 0**
+over 497 published pictures - the real decode path, not just the unit test. The private target is gone
+from the decoder; forcing it back in the A/B (14.19) costs **+8.5 MiB of dedicated VRAM** per 1080p
+hardware Link, measured.
+
+#### What the pair still owes
+
+The design's operator run, unchanged: `pwsh -File tools/gpu-probe.ps1 -Launch` with a hardware Link
+and GPU frames on, before/after per-frame GPU time and frames/s; acceptance `handoff_ms_p95` within
+1 ms, no dropped frames, `slot copies 0.00` for a 10-minute run. The VRAM half is now measured
+(14.19: +8.5 MiB for the copy path); what needs the **2070S** is the GPU time the copy costs, which
+this harness cannot see.
+
+#### What the pair still owes
+
+The design's operator run, unchanged: `pwsh -File tools/gpu-probe.ps1 -Launch` with a hardware Link
+and GPU frames on, before/after per-frame GPU time and frames/s; acceptance `handoff_ms_p95` within
+1 ms, no dropped frames, `slot copies 0.00` for a 10-minute run. Needs the **2070S**: this box's number only
+proves the copy is gone, not what it was worth on the pair's card.
+
+---
+
+### 14.19 What the GPU picture path actually saves - the loopback A/B (**measured 2026-12-08; the 2070S still owed**)
+
+`link_gpu_bench ab [secs] [runs] [WxH]` (new mode; `examples/link_gpu_bench.rs`) runs the A/B 14.17 asked
+for without the app: three arms of one real loopback Link (sender + receiver + the poll loop in one
+process), **interleaved run by run** so a contended box does not reward whichever arm ran in a quiet
+spell.
+
+| arm | what it does |
+|---|---|
+| `cpu` | `set_gpu_frames(None)`: the decoder copies every picture through a staging texture + `Map` and hands back NV12 planes |
+| `gpu` | `set_gpu_frames(Some(default adapter))`: the decoder converts on its device and publishes the ring slot the compositor would open (L10's direct blit) |
+| `gpu-copy` | `gpu` with `gpu_path::force_copy_path(true)`: the pre-L10 shape, VP blit into a private BGRA target then `CopyResource` into the slot |
+
+Same scene (8 animated NV12 frames round-robin), same bitrate, same consumer: **one poll per 60 Hz
+tick with `latest_nv12_frame`, the picture dropped after "drawing"** - so the difference is the
+decoder's own publication work, not a CPU colours conversion the GPU arm would never do.
+
+#### The number (1920x1080, h264_nvenc 6000 kbps, 60 fps, 10 s x 4 runs per arm, RTX 4070 Ti SUPER, debug build)
+
+| arm | process CPU s per 10 s (min..max) | % of a core | **ms per displayed picture** | pictures/s | dedicated VRAM |
+|---|---|---|---|---|---|
+| `cpu` | **1.40** (1.27..1.48) | 14.0 (12.7..14.8) | **2.33** (2.11..2.47) | 60.0 | 34.9 MiB |
+| `gpu` | **0.59** (0.45..0.72) | 5.9 (4.5..7.2) | **0.99** (0.76..1.20) | 59.2 (56.9..60.0) | 68.6 MiB |
+| `gpu-copy` | 0.83 (0.59..1.17) | 8.3 (5.9..11.7) | 1.39 (0.99..1.96) | 60.0 | 77.1 MiB |
+
+**On, minus off: -0.81 s of process CPU per 10 s run (-8.1 % of a core), i.e. -1.37 ms per displayed
+1080p picture** - the receive side's CPU falls from 2.33 to 0.99 ms a picture, so the read-back is
+~58 % of what the decoder costs on this box. Three repeats agree on the shape and not on the
+absolute: 8 s x 3 gave **-1.38 ms (-8.3 %)**, 10 s x 4 gave **-1.36 ms (-7.3 %)**, and a fourth
+session that happened to run its GPU arms in quiet windows gave **-1.95 ms (-11.7 %: cpu 2.41 vs gpu
+0.46 ms a picture)**. So the honest statement is **-1.4 to -2.0 ms per 1080p picture (-7 % to -12 % of
+a core at 60 fps)**, i.e. the GPU path costs a third to a half of the read-back path; which end of that
+range a run lands on tracks how contended the box was, not anything in the code.
+
+Counters from the same runs: `gpu_state "on"`, `on_gpu` 604 of ~610 pictures, `direct` 604,
+`copies` 0, `failures` 0, `rebuilds` 0. VRAM moves the other way: **+33.7 MiB for the GPU path** (the
+4-slot 1080p BGRA ring, 31.6 MiB of storage plus overheads) - it is a new allocation the readback path
+does not need, not a saving.
+
+#### The L10 half, as a number
+
+`gpu-copy` differs from `gpu` in exactly two ways, both readable here:
+
+* **+8.5 MiB of dedicated VRAM** (77.1 vs 68.6 MiB) - the private BGRA target, 7.91 MiB at 1080p plus
+  DXGI's reporting granularity. That is L10's "8.29 MB less VRAM", measured.
+* **The copy itself is not a CPU cost**: -0.05 / +0.00 / +0.25 s across the three sessions, i.e. noise
+  around zero, because `CopyResource` is GPU work. What it costs is 8.29 MB of VRAM traffic per frame
+  (~1 GB/s at 60 fps) and 0.02-0.05 ms of GPU time - numbers this harness cannot see; `gpu-probe.ps1`
+  on the pair is what prices them. The pre-L10 design's claim (an avoidable full-frame copy) stands;
+  the CPU A/B above simply shows no CPU side to it.
+
+#### A finding the harness also exposed: the 4-slot ring vs the timeline
+
+`slot_busy` (pictures that found all four ring slots still referenced and fell back to the read-back)
+was **11-14 of ~610** in these runs but **110-388** in four earlier runs, and `failures` stayed 0
+throughout. The GPU path is therefore 97-98 % direct in the good runs and ~80 % in the worst, not
+100 %. The first guess here - "the timeline holds up to ~17 pictures, so it pins every slot" - was
+wrong in one part and right in the important one: 17 was a startup transient, the steady-state depth
+is 2-4, and it is **the ring being exactly as deep as `TIMELINE_FLOOR`** that turns a normal queue at
+its floor into a full ring. **14.20 measures it** (4 vs 6 vs 8 slots, which pinner, VRAM per slot) and
+its answer is: keep 4, the fallback is cheaper than the VRAM.
+
+#### Limits, stated in the harness output as well
+
+* **One process**: sender, receiver and the poll loop. The encoder is FFmpeg's child and is **not**
+  counted; the pipe write and the loop are, identically in every arm.
+* **Loopback**: no PCIe share, no 1 GbE, no second clock. It shows the receiver-side decoder CPU and
+  which path was taken; it does **not** show the 2070S's decode-engine cost or behaviour on a real
+  network (jitter, retransmission, bufferbloat).
+* **Nothing is drawn**: the compositor's upload of NV12 planes (the fallback's other half) and the draw
+  are absent, so the `cpu` arm is a floor, not the app's full cost.
+* **Contended box**: 2-14 `cargo`/`rustc` processes were alive during these runs (sampled every
+  second, reported per run as `[contended]`). Absolute CPU is `[contended]`; **the on/off delta is the
+  result**.
+
+#### So: what is proven, and what is still owed to the pair
+
+Proven here: (a) the path is taken - every picture is published on the GPU and blitted straight into
+the ring slot; (b) L10's copy and its 8.29 MB target are gone (`copies 0`, -8.5 MiB); (c) the
+receiver-side CPU difference on **this** CPU/GPU is **-1.37 ms per 1080p picture, -8 % of a core at
+60 fps** for one hardware Link.
+
+Still owed to the 3900X / RTX 2070S pair:
+
+1. the same A/B on the 2070S (a different NVDEC generation and a PCIe 3.0 x16 link: the read-back half
+   is the part most likely to be dearer there, so the delta should grow, not shrink);
+2. `gpu-probe.ps1 -Launch` with the setting on, for the GPU time the copy and the VP blit actually
+   cost (this harness can only see process CPU);
+3. the compositor's half: the NV12 upload the fallback needs and the shared-texture draw the GPU path
+   uses, neither of which exists without the app;
+4. 4K (12.4 MB per read-back, 4x the traffic) - and the `slot_busy` ring-depth question above at 60 fps
+   with a real compositor as the consumer.
+
+Command that produced the table (`cargo run -p ferrous-link --example link_gpu_bench -- ab 10 4` is the
+same binary; the dev profile is already optimised):
+
+```powershell
+cargo build -p ferrous-link --example link_gpu_bench
+target\debug\examples\link_gpu_bench.exe ab 10 4 1920x1080
+# expect: gpu on_gpu == pictures, copies 0, failures 0; the delta line around -1.3 ms per picture
+```
+
+---
+
+### 14.20 C8/L9's `slot_busy`: which one pins the ring, and is a deeper ring worth it? (**measured 2026-12-08; keep 4**)
+
+14.19 saw `slot_busy` between 11 and 388 per run and guessed the timeline (then believed to hold ~17
+pictures) was the pinner. That guess was half right and half wrong, so this settles it: what holds a
+slot, whether the timeline is doing anything it should not, and whether 8.29 MB a slot buys the
+fallback back.
+
+#### What the harness now records, per run
+
+`link_gpu_bench ab [secs] [runs] [WxH] [slots]` (the `slots` list makes the ring depth an arm
+dimension: `gpu@4`, `gpu@6`, `gpu-copy@8`, ...; `gpu_ring::set_slots_for_measurement` is the switch,
+the built default stays 4). Per run: `slot_busy` and `direct`/`copies` (the decoder), **the pictures
+the timeline holds sampled every 60 Hz tick** (`timeline_mean`, `timeline_max`, and `timeline_deep` =
+ticks where the timeline alone held enough pictures to fill the ring), the adaptive cap and the p95
+that produced it, VRAM **sampled during the run** (peak, not the end-of-run reading, which lags frees),
+process CPU, working set, and the `cargo`/`rustc` count. A 1.5 s warm-up runs before the clock starts,
+so the pipeline filling is not charged to "max depth", and `busy_after_cap` counts the failures after
+the cap had converged to the floor (the first ~28 s of a session run with the cap still descending
+from 32: one picture per second, by design).
+
+#### Which one pins the slots
+
+| run (1920x1080, 40 s, cap converged to 5) | timeline mean / max | **deep ticks** | `slot_busy` / 1000 | of those, after the cap converged | cpu ms/picture |
+|---|---|---|---|---|---|
+| `gpu@4`, quiet queue | 2.0 / 3 | **0** of 2400 | 17 | - | 1.91 |
+| `gpu@4`, queue at the floor | 3.8 / 4 | **1953** of 2400 | **208** | 108 over 15 s (12 %) | 2.13 |
+| `gpu@6`, same conditions | 3.5 / 4 | **0** | 4 | 0 | 1.62 |
+
+So it is the **timeline's depth**, not its cap: `slot_busy` tracks `timeline_deep` exactly (0 deep
+ticks → <0.5 % busy; 81 % deep ticks → 21 % busy), and the cap was 5 in both. The pinner is not a
+consumer that never releases: the harness drops every picture at once and the timeline still sat at
+4, because 4 is `TIMELINE_FLOOR` - the depth the timeline is *designed* to hold when the pacer's hold
+grows with the measured jitter. The ring is also 4, so at the floor the timeline alone fills it and
+the picture being published has no slot: **ring depth == `TIMELINE_FLOOR` == 4 is the structural
+problem**, and one extra picture in flight is all it takes.
+
+#### The experiment (4 vs 6 vs 8 slots, interleaved, 10 s x 4 runs per arm, 1920x1080)
+
+| arm | cpu ms/picture | `slot_busy` / 1000 | timeline mean / max | deep ticks | VRAM |
+|---|---|---|---|---|---|
+| `cpu` (read-back) | 3.38 | 0 | 3.1 / 7 | - | 34.9 MiB |
+| `gpu@4` | 2.35 | **48** | 2.1 / 8 | 28 | 68.6 MiB |
+| `gpu@6` | 2.06 | **23** | 2.7 / 5 | 0 | 85.5 MiB |
+| `gpu@8` | 2.01 | **17** | 2.6 / 4 | 0 | 102.4 MiB |
+| `gpu-copy@4` | 1.71 | 43 | 2.4 / 5 | - | 77.1 MiB |
+| `gpu-copy@8` | 1.67 | 11 | 2.7 / 6 | - | 110.8 MiB |
+
+**VRAM per slot, measured: +8.44 MiB** (4 -> 6 = +16.9, 4 -> 8 = +33.8, and the copy target is +8.4
+at every depth) - the 7.91 MiB texture plus DXGI's accounting granularity. At 1080p a slot is
+**8.29 MB** and at 3840x2160 it is **33.2 MB** (31.6 MiB), so a 4 -> 6 ring costs **+16.9 MiB at
+1080p and +63 MiB at 4K**, per hardware Link.
+
+Three long (40 s) sessions at `gpu@4` gave 17, 208 and 15 busy per 1000, against 5, 4 and 8 at
+`gpu@6`: **the 4-slot ring is bimodal** (1.5-2 % when the queue sits at 2-3, 21 % when it sits at its
+floor), and 6 slots keep it under 1 % either way. **The CPU difference between the depths is inside
+the run-to-run spread** (1.95 vs 2.17 ms/picture in one pair, 1.78 vs 1.91 in another): the fallback
+is cheap, so 4x fewer fallbacks barely moves the CPU - which is the answer to the question.
+
+#### Recommendation: **keep 4 slots. Do not spend VRAM on this.**
+
+* What 6 slots buys: the 21 % tail becomes 0.4 %, i.e. at most **~0.4 ms of CPU per picture in the
+  bad state** (2.13 -> 1.62) and ~0.05 ms in the common one: between **0.2 % and 2.5 % of one core at
+  60 fps**, and the CPU measurements cannot even resolve it reliably.
+* What it costs: **+16.9 MiB per 1080p hardware Link, +63 MiB per 4K one** (a 4K ring would go from
+  127 MiB to 190 MiB), permanently, in a budget `GPU-BUDGET.md` makes binding. 8 slots is strictly
+  worse value: +16.9 MiB over 6 for `slot_busy` 23 -> 17 per 1000 in a 10 s run and no measurable
+  difference in the 40 s one.
+* What the owner gives up by going to 6: VRAM budget for a sub-3 % core saving, *and* the signal that
+  the ring is undersized for the timeline it is paired with - the 21 % case would be papered over.
+* The **zero-VRAM lever** is in `receiver.rs` (another lane's this round): size the ring from the
+  timeline's cap, or clamp the cap to `ring - 2`, so the queue can never fill the ring by itself. That
+  is the real fix if the tail ever matters on a real link; it costs a dropped picture in the deepest
+  burst instead of 16.9 MB of VRAM.
+* `slot_busy` is published (`EngineStatus::link_gpu`, the soak's `--gpu-frames` lines), so the pair can
+  watch the bad state on a real network before anything is spent.
+
+#### Correctness: is the timeline holding more than it should?
+
+**No.** The depth never exceeded the cap: 4 (or 9 during a burst) against a cap of 5 at the end of a
+40 s run, and the deeper maxima (7-12) happened while the cap was still descending from its start at
+32 - by design, one picture per second, so a session's first ~28 s tolerates a deeper queue than its
+steady state. That is a tuning property, not a bug, and it is *why* short runs look worse than long
+ones. The structural issue that remains is the coincidence `ring == TIMELINE_FLOOR`; the audit's L8
+work made the cap adaptive but left the ring at the floor's value.
+
+---
+
+### 14.21 L17's default, measured where it can be (**2026-12-08; the pair owes the p95/game check**)
+
+14.13 flipped the policy on. Two things are measurable on one machine even though the *Link win* is
+not: that the OS really put every claimed worker below normal, and the **direction** of the trade when
+the cores are contended (a below-normal worker yields to normal-priority work). Neither is evidence of
+a speed-up; both are evidence that the default does what it says.
+
+#### Observed thread priorities (the mechanism's own getter, `GetThreadPriority`)
+
+`cargo test -p ferrous-link --lib receiver::reconnect_tests` spawns one thread per worker kind the
+policy claims and reads its priority back:
+
+| worker thread | policy off (`=normal`) | default (below-normal) |
+|---|---|---|
+| `link-decode-0`, `link-decode-7` (JPEG/lossless workers) | `THREAD_PRIORITY_NORMAL` (0) | `THREAD_PRIORITY_BELOW_NORMAL` (-1) |
+| `link-present` (orderer/presenter) | 0 | -1 |
+| `link-stream-dec` (FFmpeg-fed hardware decoder) | 0 | -1 |
+| `link-native-dec` (in-process Media Foundation decoder) | 0 | -1 |
+| the process's priority class | unchanged | unchanged |
+
+Asserted per thread by `every_worker_kind_runs_below_normal_by_default` and
+`the_off_switch_keeps_every_worker_kind_at_normal_priority`; the process class is asserted unchanged
+by `the_decode_priority_moves_the_worker_thread_not_the_process`. The tests take a lock because the
+policy is one process-wide atomic - a parallel test flipping it between two workers' observations was
+a real failure mode while this was written, not a hypothetical.
+
+#### The direction, under a fully subscribed machine
+
+`the_below_normal_worker_yields_to_a_normal_priority_competitor`: one worker thread (carrying the
+policy, as a decode worker does) against one normal-priority CPU-bound "competitor" per core, on this
+32-thread box, 1 s per arm, work counted as loop iterations:
+
+| arm | worker share of the work |
+|---|---|
+| policy off (normal priority) | **1.7 %** (1 185 957 936 iterations) |
+| default (below normal) | **0.3 %** (234 271 069 iterations) |
+
+The magnitude moves with whatever else the box is doing (an earlier run of the same test read 1.6 %
+vs 0.7 %), but the direction did not: under full subscription the below-normal worker gets roughly a
+fifth to a sixth of the CPU share of the normal one, and the normal-priority threads get the rest.
+That is exactly the trade the default makes, stated in both directions: **the decode worker yields;
+the work at normal priority - the encoder, the game - does not.** With one competitor per core it
+matters; with spare cores it does not, which is why the cost is "nothing in principle" when the
+receiver is the only workload.
+
+**What this is not:** a Link measurement. In a loopback run the competitor *is* the sender's encoder in
+the same process, so the same numbers would "prove" that lowering the decoder starves the encoder -
+true, and irrelevant to the pair, where the encoder/game is a separate workload the user is watching.
+No `decode_p95`, `handoff_ms_p95` or frame-rate claim is made here; 14.13's pair procedure is the test,
+and the switch (`FERROUS_LINK_DECODE_PRIORITY=normal`) is the revert.

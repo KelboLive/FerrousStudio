@@ -27,10 +27,20 @@ below):
 | `bytes` | Historical counter: while running, bytes handed to FFmpeg's input (raw BGRA/YUV or compressed packets; the camera's NV12 bytes for vcam); after a stop, the final file size when known. |
 | `bytes_output` | **Muxed** bytes from FFmpeg's `size=` progress, monotonic, 0 until the first progress line. This is the number the shell shows as "written". |
 | `replay` | `null` unless this is a running replay output; then `{segments, segments_retained, segment_secs, bytes, seconds}` (`seconds` = whole held history). |
-| `last_stop` | `null` until the output stops; then `{status, bytes, frames, elapsed_secs, drift_ms, error}`. |
+| `last_stop` | `null` until the output stops; then `{status, outcome, bytes, frames, elapsed_secs, drift_ms, audio_drops, packets_dropped, gap_note, error}`. `outcome`, `audio_drops`, `packets_dropped` and `gap_note` are additive since 2026-12-08 (E4); older consumers can keep reading `status` alone. |
 | `stop_seq` | Increments exactly once per completed stop. A second stop on an already-stopped output does not change it, so the shell can raise one completion notification per stop. |
 
-`last_stop.status` is `stopped`, `stopped-with-error` or `cancelled`.
+`last_stop.status` is `stopped`, `stopped-with-error` or `cancelled`. `last_stop.outcome` adds
+`stopped-with-gaps`: encoded packets were lost on the way to the muxer (the disk, or the network for a
+stream, could not keep up), so the file is valid but has a gap from each loss until the next keyframe.
+`packets_dropped` counts them, `gap_note` is the user-facing sentence (null when nothing was lost),
+and a gapped stop is **never** reported as a clean one — it is still a stopped output that nothing
+retries.
+
+- `last_stop.audio_drops` is the number of 10 ms audio chunks the mixer discarded for this output
+  (more than ~2 s behind). The file keeps time because the gap is silence, so this is the only field
+  that shows the *output* was overloaded. A different failure from `packets_dropped`, which loses
+  video.
 
 - `last_stop.bytes` is the final file/ring/stream byte count (authoritative; `bytes_output` is the
   live counter).

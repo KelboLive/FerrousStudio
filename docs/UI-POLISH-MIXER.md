@@ -187,9 +187,9 @@ Used, all existing in `theme.rs`:
 Local fixed metrics deliberately not on the spacing scale (they are component sizes, not gaps):
 `METER_W` 7, `METER_GAP` 3, `METER_COL_W` 17, `FADER_COL_W` 20, `SCALE_COL_W` 20,
 `FADER_SCALE_GAP` 8, `STRIP_NAME_H`/`STRIP_CONTROL_H` 20, `STRIP_DB_H` 16, `METER_READOUT_W` 32, the
-3 pt clip lamp and the 4 pt limiter well. If the language wants a `strip_key()` (20) or `meter_bar()`
-token shared with the Qt shell, those are the numbers to lift into `theme.rs`; the mixer does not ask
-for a new colour.
+3 pt clip lamp and the 4 pt limiter well. The 20 pt M/S/monitor key is **`theme::strip_key()`**
+(`mixer::TOGGLE` aliases it, so the header row and `STRIP_MIN_W` cannot drift). `meter_bar()` is still
+the mixer's own; the mixer does not ask for a new colour.
 
 ## Verification
 

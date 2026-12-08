@@ -96,7 +96,7 @@ bar as neutral window chrome and removes the duplicate header *inside* the panel
    referenced nowhere; `A11Y-AUDIT.md` §3.2). The hierarchy is inverted: chrome outranks content.
 3. **Developer state is the loudest element** (D3). The Preview's most prominent chip is
    "ENGINE SHARED TEXTURE" at 8 px bold in an 18 px accent chip (`PreviewPanel.qml:74-103`); the
-   toolbar carries a full engine version string (`Toolbar.qml:484-490`) and a "Child HWND fallback"
+   toolbar carries a full engine version string (`Toolbar.qml`, pre-refresh chip) and a "Child HWND fallback"
    text button (`:492-498`); the status bar is a 13-text run-on that clips its own last item at
    1440 px (`StatusBar.qml:203-208`, visible as "Direct3D 1" in `01-default-texture.png`).
 4. **No state language** (D6). Disabled buttons do not change; empty panels are a sentence; loading
@@ -116,8 +116,8 @@ bar as neutral window chrome and removes the duplicate header *inside* the panel
 | 13 hit targets in one 54 px row, no group separators; two 1 px rules in the whole row (after brand, before status) | `Toolbar.qml:136-140` (spacing 10), separators at `:178-184`, `:467-471` | Groups exist in the code but not on screen: "THEME", "VIEW", "LAYOUT" are 9 px labels (`:223-230`, `:297-304`, `:441-448`) that read as text buttons | C04 |
 | Three unselected theme buttons each get a 1 px border, so the theme row is six vertical borders in 250 px | `Toolbar.qml:232-252`, `FerrousButton.qml:79-88` | Selected and unselected differ only by border colour + 20 % fill | C04, C02 |
 | "Qt shell · connected slice" is permanent 9 px product copy under the brand | `Toolbar.qml:169-175` | Migration slice label never removed | C04 |
-| "engine: GPU · v1.1.6 · 1 scene" in a 22 px chip | `Toolbar.qml:484-490` | One chip carries three facts and a version | C04 |
-| "Child HWND fallback" is a 128 px text button sitting between status and Record | `Toolbar.qml:492-498` | A diagnostic toggle promoted to primary chrome | C04 |
+| "engine: GPU · v1.1.6 · 1 scene" in a 22 px chip | `Toolbar.qml`, pre-refresh chip | One chip carries three facts and a version | C04 |
+| "Child HWND fallback" is a 128 px text button sitting between status and Record | `Toolbar.qml:26` | A diagnostic toggle promoted to primary chrome | C04 |
 | FPS chip elides in the middle and caps at 190 px | `Toolbar.qml:99-128` | `implicitWidth` cap, `ElideMiddle` | C04 |
 | Scene chip: "SCENE" 9 px + name 11 px in a 30 px pill | `Toolbar.qml:187-216` | No control affordance (it is not clickable) | C04 |
 
@@ -774,9 +774,9 @@ none).
 
 | String | Today | Decision |
 |---|---|---|
-| `engine: GPU · v1.1.6 · N scene` | `Toolbar.qml:484-490` | toolbar shows `Ready`; version/GPU/scene count in tooltip + diagnostics |
+| `engine: GPU · v1.1.6 · N scene` | `Toolbar.qml`, pre-refresh chip | toolbar shows `Ready`; version/GPU/scene count in tooltip + diagnostics |
 | fps chip | `Toolbar.qml:473-482` | diagnostics + preview footer |
-| `Child HWND fallback` | `Toolbar.qml:492-498` | View → Diagnostics only |
+| `Child HWND fallback` | `Toolbar.qml:26` | View → Diagnostics only |
 | `4 HZ` | `ControlsPanel.qml:199-232` | removed; state text instead |
 | `3 CH · 38 HZ` | `MixerPanel.qml:110-150` | `3 ch`; rate in tooltip |
 | `FFI ready` | `FiltersPanel.qml` header | removed; warn banner only when unavailable |

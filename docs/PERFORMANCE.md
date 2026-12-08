@@ -82,9 +82,12 @@ one-off measurements so they do not slow CI.
   frame. It used to build the queued value before `try_send` even when the queue was full; it now
   checks `is_full()` first. This is a micro-optimization: `VideoFrame` pixel data is `Arc`-shared,
   so queueing a frame was already an Arc bump, not a pixel copy.
-- **Link: no second copy of the received payload.** The decrypted message body is moved to the
-  decoder (the decoder skips the one-byte message type) instead of copying the payload into a new
-  `Vec`; a 4K lossless frame is tens of megabytes. This one is real: the payload copy was per frame.
+- **Link: no second copy of the received payload, and no per-frame buffer for it.** The record body
+  read off the socket is the buffer that moves to the decoder (the decoder skips the one-byte message
+  type), so the payload is never copied into a new `Vec`; a 4K lossless frame is tens of megabytes.
+  The buffer then comes back to the reader and is read into again, instead of a fresh allocation per
+  message. Both were real: they happened once per frame, and the pool keeps the largest record size
+  it has seen so the reuse does not shrink back.
 - **Bounded discovery memory.** Unauthenticated beacons can no longer grow the remembered-name map
   without bound (128 names) or the live-sender map (64 senders).
 - **A live preview is capped at 30 fps.** While recording or streaming, an uncapped preview is
@@ -114,7 +117,7 @@ quality tests. The built-in benchmark and the exact-pixel Link tests are the fir
 
 | Candidate | Why it is still there | How to decide |
 |---|---|---|
-| Link encoding on the CPU | JPEG and lossless Links encode on worker threads; JPEG uses up to 14 workers (two fewer than the CPUs Ferrous may use, capped at 16), and on a Ryzen X3D with Auto or Always CPU placement those are the frequency CCD's cores, running below normal priority. It can still compete with a game. Hardware Links encode on NVENC and hold an unchanged picture instead of re-encoding it. **A JPEG Link is only "zero-copy" when its size equals the canvas and its chroma is 4:2:0**: the compositor's GPU pass then writes JPEG's YCbCr straight from the picture. A Link scaled to a smaller size, or with "Full colour detail" (4:4:4), needs a full BGRA read-back and (if scaled) a CPU box filter per frame — `frames_from_gpu_yuv` vs `frames_from_bgra` in the sender stats/`ferrous_link_stats` JSON says which path a running Link is on. | Look at the encoding PC's CPU while a Link is live; switch that Link to a Hardware codec if it is visible, or match the Link size to the canvas to keep the zero-copy path. |
+| Link encoding on the CPU | JPEG and lossless Links encode on worker threads; JPEG uses up to 14 workers (two fewer than the CPUs Ferrous may use, capped at 16), and on a Ryzen X3D with Auto or Always CPU placement those are the frequency CCD's cores, running below normal priority. It can still compete with a game. Hardware Links encode on NVENC and hold an unchanged picture instead of re-encoding it. **A JPEG Link is zero-copy when the compositor can give it YCbCr at the Link's own size and chroma**: the GPU pass writes the link's size, and 4:2:0 or full-chroma 4:4:4, so a Program link scaled to 720p — or a 4:4:4 link — no longer pays a BGRA read-back (L3, `AUDIT-LINK-FULL.md` §14.16: `frames_from_bgra` 0, `frames_from_gpu_yuv` 600/600, sender CPU ~36 → ~4.7 ms/frame at 1080p→720p q85). The read-back and CPU box filter remain for: a non-Program link target (Scene/Source), a frame whose single NV12 pass a video consumer took, two JPEG links at different sizes, the 4:4:4 side of a mixed 4:2:0/4:4:4 set, and `FERROUS_LINK_GPU_YUV=0` — `frames_from_gpu_yuv` vs `frames_from_bgra` in the sender stats/`ferrous_link_stats` JSON says which path a running Link is on. | Look at the encoding PC's CPU while a Link is live; switch that Link to a Hardware codec if it is visible. Read the two counters rather than guessing the path from the Link's size — the scaled and 4:4:4 cases are no longer a read-back. |
 | `Engine::perf()` and `Engine::status()` snapshots | They clone small maps/strings once or twice per frame for the docks. | The 400-item comparison suggests this is far below 1 ms; measure before changing the API. |
 | GPU read-back and format conversion | The compositor reads back only the form needed that frame (NV12, JPEG's YCbCr, BGRA for preview/vcam), but 4K read-back is still the dominant cost. | Performance Monitor GPU time and frame budget; WPR/WPA trace. |
 | Browser sources and the OBS host | WebView2 and `libobs` own most of their memory, and their cost depends on the page/plugin. | Watch the helper PIDs in the Performance Monitor; the diagnostics zip records their PIDs. |
@@ -139,7 +142,7 @@ lead, not a verdict: use it to choose the next test rather than assuming that en
 |---|---|
 | Empty scene + static Hardware Link | GPU engines should fall near zero and the encoder log's `held` count should rise. |
 | HDR on vs off | Capture `tone-mapped …/s avg … ms` and the GPU engine split; HDR adds a tone-map pass. |
-| Preview on vs off | GPU engines and `main canvas rendered` in the perf log; the preview adds render and read-back work. |
+| Preview on vs off | GPU engines and `main canvas rendered` in the perf log; the preview adds render work, and a read-back only on the CPU fallback (GPU preview off, or a device that cannot be shared). |
 | Static vs moving game | Capture `delivered`/`accepted`, encoder work and frame time; only a changing picture should raise them. |
 | Hardware Link vs JPEG | GPU `Video Encode` versus CPU encoding cost, plus the copies each path needs. |
 

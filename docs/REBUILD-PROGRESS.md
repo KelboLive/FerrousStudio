@@ -370,3 +370,92 @@ row below is the egui app unless it says otherwise; each carries its measured re
 clean-VM install, an NVDA pass, the cursor probe on a static desktop (unmeasurable while the app
 itself animates the captured screen), and the evidence run's probe/soak stages (the gate, benches and
 budget pass; the probes need a desktop that is not a remote session).
+
+## Batch of 2026-12-08 evening — the Link audit closes, the shell follows
+
+The morning batch made the classic app the product; this one closes the Link audit's remaining
+measured findings and lands the app-side work the morning left in flight. Measured on this box
+(Ryzen 9 7950X3D / RTX 4070 Ti SUPER) unless a row says otherwise; no app launch, no release build.
+Each row names its proof. `BETA-READINESS.md` is the full gate table, and its §4 is the reasoned
+owed list; this section records what changed, not a second copy of that table.
+
+| Landed | Commit | Result |
+|---|---|---|
+| Link transport and decode (L2/C7, C6, C11, C5b, L13, L14, C14) | working tree, 2026-12-08 | The record layer stages a whole batch in one reused buffer, seals in place and writes once — **1 write/batch, 0 per-message allocations**, replacing 2–3 copies and a separate 4-byte segment per >256 KB frame (L2/C7). Lossless decode reuses its buffer: **8.29 MB/frame of fresh allocation → one payload allocation** at 1080p, the per-chunk `Vec` and copy gone (C6); the receive path moves the body into the decoder and recycles it through `BodyPool`, so **0 per-frame payload copies** remain (C11). Idle skipping covers every codec: a lossless 320×180@30 link shows **30 received / 30 skipped / 0 decoded** in a 1 s undrawn window and resumes **134 ms** after the `kind::WANT_KEY` request (C5b). `frames_skipped` is split into in-flight vs encode-queue shed with the total kept, and the dock draws both plus the audio-drop row (L13). Quality and audio on/off hot-apply to the running sender (`ApplyReport`/`diff_config`; a codec/fps change still rebuilds) (L14). The sender's accept is blocking with a stop wake-up: **0 idle polls/s** (was ~33/s) and the 30 ms worst-case accept delay is gone (C14). Proof: `AUDIT-LINK-FULL.md` §14.17–14.19 and its C-series status table. |
+| Link GPU path (C8/L9, L10) | working tree, 2026-12-08 | The picture decision is per picture, not per session: **497/497** pictures on the GPU, **0** in memory, **direct 497 / slot copies 0**, failures 0, rebuilds 0 in a 16 s `nvenc:6000` loopback run; a failed picture retries next/250/500/1000/2000 ms, a full ring is not a failure, and a CPU consumer re-asserts after **2 s** (C8/L9). The video processor blits straight into the ring slot: the **8.29 MB/frame** `CopyResource` and its **8.29 MB** private target are gone (forcing the copy path back costs **+8.5 MiB** dedicated VRAM), and the 1080p receiver A/B is **2.33 → 0.99 ms/picture** (‑1.37 ms, ‑8 % of a core at 60 fps) (L10; `AUDIT-LINK-FULL.md` §14.17–14.19). |
+| Link quality and dock (L11, C12) | working tree, 2026-12-08 | The q92 default has numbers for the first time — see the decision below; the adaptive floor is **67** at q92 / **60** at q85 and the controller took **0 steps** in the measured loopback runs (no congestion). A scaled Program JPEG link is verified on the GPU path: `frames_from_gpu_yuv` **600/600**, `frames_from_bgra` **0**, no BGRA read-back or CPU box scale (C12 closed; `AUDIT-LINK-FULL.md` §14.16 measured, §14.17 implemented). The soak's plane-source pair (`docs/wip/link-soak/2026-12-08/`) shows what the counter means at harness level: `frames_from_gpu_yuv` is a **plane source**, not GPU residency (the soak builds the JFIF planes on the CPU), so `--nv12` reads **1577 from YCbCr / 0 BGRA**, the BGRA control **0 / 1575**, and the chroma path costs **+0.11 %** offered bytes (378,703 vs 378,285 per picture). `LINK-PAIR-MATRIX.md` row 2 is therefore back in scope for a real engine run. |
+| Render: R1, R2, R11, the preview clear, R7 | `327e93d`, `5218112`, working tree | R1: `gpu busy` **1.88–1.99 → 1.13–1.28 ms/s**, render-thread `work mean` **2.57 → 1.21 ms**. R2: the published-frame blit is a copy with no clear — 3D fill **16.58 → 0 MB** per published 1080p frame. R11: honest counters — `compose_draws` next to `compose_passes` (a still tile frame reads **1 pass / 0 draws**), plus `compose_skips`/`ring_publishes`/`ring_gated` and `publication copies/reused`; `pipe/frame` reads e.g. `0.50 passes (0.50 draws)`, `150 published, 151 gated, 150 composes skipped`. The preview pass no longer clears its target (~0.52 MB of dead fill per published 480×270 preview frame; the dock's other sizes scale as `w × h × 4`, and the `preview clears` counter reads 0 with `PREVIEW_CLEAR = false`, geometry-tested at every preview size the dock can ask for). R7 (earlier today, `5218112`): fps and canvas changes apply in place at the next frame boundary; the live app A/B is still owed. R3 (same working tree): a luma wipe uploads its mask **1.000 → 0.000 per frame** — **124 MB/s** of `write_texture` removed at 1080p60 (489 MB/s at 4K) — with `gpu busy` inside run-to-run overlap and the same bytes uploaded once (`AUDIT-RENDER-PIPELINE.md` R3). R9: an idle compositor takes **0 encoder polls and 0 VRAM walks per frame** (1.00 → 0.00 each; the walk itself is 5 ns), and the VRAM gauge now counts the canvas and prefix (**+15.8 MiB** at 1080p, +63.3 MiB at 4K with B4 on) — `the_vram_gauge_counts_the_canvas_the_prefix_the_pool_and_the_transition` pins the terms, `the_summary_keeps_the_pipeline_budget_anchors` pins the budget line (R9). |
+| Output: E4, E7/E8 | working tree, `bc6b21f` | A stopped output that lost packets is no longer "clean": `StopReport` carries `packets_dropped`, `gap_note` and a `StoppedWithGaps` outcome (`OUTPUT-LIFECYCLE.md`, additive `last_stop` JSON). Live streams get `-rw_timeout` **3 s**; quit finalises every output concurrently against one **17.5 s** bound (was up to **~51 s** serial, and the vertical file had no bound); a healthy stop flushes the 12 held + 2 in-flight packets within **1 s** (E7/E8). |
+| App: audio notices, `Both` echo, drag, a11y cues, hoisted tokens, Link dock rows | `44791e0` + working tree | A device that opens and then errors no longer spins at **10 Hz**: one attempt per **5 s** backoff, a named notice and a fallback (`44791e0`; 72 audio tests). `Both` shows exactly **one** live output-mode switch — the owner is live, the other canvas echoes the same value read-only (test `each_mode_has_exactly_one_live_switch`). Dragging a source publishes a transient transform override so the picture follows the pointer and the scene is written **once, on release** (tests in `ferrous-render/src/overrides.rs`). The colour-cue pass audited **39** cues and fixed **9** (status-bar deferred mode, five stats bars, other encoders, GPU clock, recording-left, audio buffer, perf total/stage, preflight glyphs), each with a word/glyph and an accessible name (`UI-A11Y.md`). The three re-derived metrics are hoisted to `theme::LABEL_W` 168, `theme::line_height_micro()` 18 and `theme::strip_key()` 20, aliased by Settings and the mixer, with the numbers asserted once in `theme::tests`. The Link dock draws the split skip counters and the `Audio drops N chunks · N ms` row; the receiver card keeps the existing decode/ring/orderer/socket rows. |
+| Tooling and evidence | `82173e2` + working tree | **sccache 0.21.0** is wired as `RUSTC_WRAPPER` (`.cargo/config.toml`); measured on `ferrous-audio`: 12 compile requests, 6 executed, 1 hit, 5 misses, 955 KiB — incremental units and cdylibs are not cacheable by design (`BUILD-DISCIPLINE.md`). The Link soak gains **six new gates** — encode shed (0 while uncongested), plane source (GPU YCbCr vs BGRA), quality recovery (a down step must come back up), quality flapping (limited reversals per window), write stall (≤ `BLOCK_HARD_MS`), audio samples cut (0) — plus an end-state check. Two passing runs and the plane-source pair are archived at `docs/wip/link-soak/2026-12-08/` (with `PROVENANCE.md` and each run's `report.json`): **120 s at 17:13** and **60 s at 17:16**, both `jpeg85` `RESULT=PASS`; the 60 s run is also the first real reading of `state flips on a dead transport` (**PASS**, 0.01 s), after the 120 s run had reported it UNMEASURED with the old gate. The NV12 run's one red line is the **pre-rework** static-rate rule (mean 2.00/s, max 2.002/s against a 2.00/s ceiling) - the knife-edge in `POLISH-LEDGER.md` - not the plane path, which PASSes in both that run and the BGRA control; the post-fix run (`nv12-postfix-60s-report.txt`, 1.00/s, `RESULT=PASS`) closes that row, and `SUPERSEDED.md` in the same directory says why the earlier static/byte averages are not comparable. `link-pair.ps1` gets the eight D1–D8 fixes: the inverted L3 gate, row 3's missing `--gpu-frames`, the 1.0 vs 3.0 MB/min memory slope, the clock port in the firewall text, row 4's deleted stimulus, row 5's missing gate, a build hash that covers the diff/untracked list, and a build-identity comparison that refuses a mismatched pair (`LINK-PAIR-MATRIX.md` §1.4). `link_bench` gains the quality scenarios (`--quality 92,85,75`, `--adapt`, content rows) and prints luma PSNR/SSIM per row. The q92-vs-q85 table is `LINK-QUALITY-MEASURED.md`. |
+
+### Link findings: closed, and what is still open
+
+| finding | state |
+|---|---|
+| L2 / C7 record-layer copies and writes | **closed** — 1 staging buffer, in-place seal, 1 write per batch, 0 per-message allocations; no CPU number recorded for the change itself. |
+| C6 lossless decode allocations | **closed** — reusable buffer; 8.29 MB/frame allocation → one payload allocation. |
+| C11 receive-side payload copies | **closed** — body moved into the decoder and recycled (`BodyPool`); 0 per-frame copies. |
+| C5(b) idle for non-JPEG codecs | **closed** — `kind::WANT_KEY`, 30/30/0, 134 ms resume; a peer that ignores it still gets a keyframe every 120 pictures. |
+| C8 / L9 GPU-resident pictures | **closed on loopback** — per-picture decision, 497/497, retries, 2 s re-assert; the 2070S and the app's compositor are owed. |
+| L10 direct blit into the ring slot | **closed** — 8.29 MB/frame and 8.29 MB target gone; +8.5 MiB when the copy path is forced; GPU-time price owed to the pair. |
+| L11 adaptive quality | **in, not exercised** — q92/q85 measured; floor 67/60; 0 down steps in the loopback runs, so a real congested link has not been shown to recover. |
+| L13 skipped-frame split | **closed** — `frames_skipped_in_flight` + `frames_encode_shed`, total kept; dock rows. |
+| L14 hot-apply | **in** — quality/audio hot, codec/fps rebuild; the live app A/B is not recorded. |
+| C14 accept poll | **closed** — blocking accept, 0 idle polls/s; idle-CPU gate not recorded. |
+| C12 CPU downscale | **closed** — scaled Program JPEG at the link's size, `frames_from_gpu_yuv` 600/600, `frames_from_bgra` 0; residual CPU paths named in §14.17. The counter's harness-level proof is the archived plane-source pair (1577/0 vs the 0/1575 control, +0.11 % bytes). |
+| **L17 decode priority** | **open, opt-in** — `FERROUS_LINK_DECODE_PRIORITY=below` applies thread priority per worker; the default stays normal because loopback cannot attribute it. The 3900X pair decides. |
+| **C13 PCM audio** | **open, post-beta** — 1.54 Mbps whether loud or silent; Opus needs protocol 5 and the owner's decision. |
+| **L12 FFI half** | **open** — the egui dock reads the full receiver state, but `receiver_link_json` still omits hand-off p50/p95/max, `frames_idle_skipped`, `stale_frame_polls`, `connected_secs`, `connect_ms`/`reconnect_ms`/`reconnects` and `unexpected_disconnects`; additive JSON, no protocol work. |
+
+**Owed:** the two-machine Link/NVENC matrix; receiver memory over 30 min/2 h; the 3900X/2070S decode
+and encode numbers; GPU Link frames on the 2070S with the app's compositor and the lagging-consumer
+retry; a real TDR; a clean-VM extract-and-run; a real service ingest; the 30-minute and 2-hour packaged
+A/V soaks; OBS 30–32 against the real host; NVDA and the DPI screen pass; the hardware matrix (Win10,
+AMD/Intel, 4K, camera, vcam consumer); TikTok live, soundboard/limiter audibly; startup cold/warm.
+L12's FFI half, L17's pair and C13's product decision are the three code/product items still named.
+The full gate table and the exact command for each item live in `BETA-READINESS.md`; do not infer a
+pass from a loopback number.
+
+### In flight (not landed, 2026-12-08 evening)
+
+| item | state |
+|---|---|
+| Ring depth, the `slot_busy` follow-up | **[in progress]** — `gpu_ring::set_slots_for_measurement` (2–16 slots) is in the working tree so `link_gpu_bench` can price 4 against deeper rings; the built default is still **4**, no depth A/B is recorded, and the audit section the hook's comment names (`AUDIT-LINK-FULL.md` §14.20) is not written yet |
+| R3 follow-up | landed and measured (mask uploads 1.000 → 0.000/frame); R3's own fix text lists a mix bind group cached by mask view as the next step, and that is **not** claimed here |
+| R9 third piece | 2 of 3 landed (poll and walk gated to 0/frame, gauge counts canvas + prefix + pool); the audit records the third as deliberately not done |
+| Static-rate soak gate | **measured 1.00/s** (60 s `--nv12`, `RESULT=PASS`) — the harness was encoding twice per static refresh (fresh redraw then the old `static_base`, two `Arc` identities); it now keeps one `static_current` frame and replaces it once a second. The gate uses the documented 1/s target (`REPORT.md:80`/`:170`) with a per-window and whole-run one-frame allowance; the 2/s ceiling is unchanged. Artifacts: `docs/wip/link-soak/2026-12-08/nv12-postfix-60s-report.txt` / `.json`; `SUPERSEDED.md` there explains why the earlier 2.00/s files are not comparable |
+| L12 FFI half, L17 pair, C13 | unchanged tonight — additive receiver JSON, a 3900X pair run, and the PCM/Opus decision respectively |
+
+### Decision outstanding — q92 or q85 as the JPEG Link default
+
+The product default is **q92**; every earlier Link measurement was q85. Two content rows now exist
+(`LINK-QUALITY-MEASURED.md`, loopback 1080p60, 30 s rows, 2 repeats; CPU/p95 **[contended]**). The
+first is the historical **noise** content — a worst case that flatters q92's quality and understates
+its cost:
+
+| metric | q92 | q85 | q92 vs q85 |
+|---|---:|---:|---:|
+| bytes per picture (30 s mean of 4) | **1037.9 KB** | **806.2 KB** | **+28.7 %** |
+| wire rate (30 s mean) | **508.3 Mbps** | **395.5 Mbps** | **+28.5 %** |
+| process CPU (30 s mean of 4) | **167.8 %** of one core | **127.5 %** | **+31.6 %** |
+| hand-off p95 (30 s median) | 66.8 ms | 50.4 ms | +16.4 ms |
+
+The row the decision uses is **photographic content** (D1/D2, 30 s each, adaptation on, no step):
+
+| metric | q92 | q85 | q92 vs q85 |
+|---|---:|---:|---:|
+| bytes per picture | **294.8 KB** | **188.7 KB** | **+56.2 %** |
+| PSNR (luma) | **44.96 dB** | **41.87 dB** | **+3.09 dB** |
+| SSIM (luma, 8×8 box) | **0.9817** | **0.9791** | **+0.0026** |
+| process CPU **[contended]** | 67.5 % of one core | 52.5 % | +28.6 % |
+| hand-off p95 **[contended]** | 50.3 ms | 25.4 ms | +24.9 ms |
+
+**So the 29 % above was the noise row: on content that matters q92 costs +56.2 % bytes for +3.09 dB
+and +0.0026 SSIM.** The PSNR gain is above the 0.5 dB visibility line; the SSIM gain sits exactly on
+the 0.002 line. The adaptive floor is **67** at q92 and **60** at q85, and the controller took **0
+down steps** in every measured run — nothing congested — so adaptation is not a cost control on a
+fast link. The recommendation is: **q85 is the knee** (the value default), **q92 is quality-first** at
+~1.56× the bytes, and **q75** gives back q92's SSIM gain but loses a visible 2.44 dB against q85. Whether q92 fits a real 1 GbE link with game content is still
+the pair's question (`LINK-PAIR-MATRIX.md` row 2 now included). **The product default is still q92
+pending the owner's decision** — the measurement changed no setting.

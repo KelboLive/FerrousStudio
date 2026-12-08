@@ -363,7 +363,7 @@ this note are marked.
 - **Create paths must not use the static default.** `kind.default` for a display is
   `monitor_index: 0` with no id (`ferrous-ffi/src/capture.rs:525-529`), and the Qt bridge hard-wires
   that object (`ui-qt/enginebridge.cpp:1849-1853`); the egui app creates a window from
-  `windows.first()` and a camera from `video_devices.first()` (`app/src/app.rs:2003-2017`,
+  `windows.first()` and a camera from `video_devices.first()` (`app/src/app/sources.rs:930-940`,
   `:2030-2041`) without their ids. Add Source must take the enumeration entry's ready `source`
   (which will carry the id after §7 step 3), not the static default.
 
@@ -614,7 +614,7 @@ Common for Notepad, Explorer and anything that closes its window on "quit" but s
   user choose the second one. The FFI list already carries both (`capture.rs:255-280`); the dedupe
   by friendly name (`mfcam.rs:236-239`) must move to the path (falling back to name when the path
   is absent).
-- The egui shell lists cameras through FFmpeg's dshow names (`app/src/app.rs:2658-2660`,
+- The egui shell lists cameras through FFmpeg's dshow names (`app/src/app/mod.rs:2070`,
   `ffsource.rs:496-497`), while the FFI lists MF friendly names; the two name sets are not
   guaranteed identical. The egui path must either switch to `ferrous_capture::list_cameras()` (MF)
   or resolve the chosen dshow name to an MF path before writing the id. Do not assume they match.
@@ -725,7 +725,7 @@ adjacent audio/scene-doctor work.
 | Engine (thread the id through `create_source`; emit the error event on a text change) | 2–3 | — | no render-thread work, no GPU change |
 | FFI (ids in the three ready `source` objects; new monitor fields; header/README/abi tests) | 5–7 | — | the pickers' `source` is the one place a shell should have to read |
 | UI — Qt (write both on create/apply/re-pick, stale from ids, banner + re-pick, no default substitution) | 9–13 | — | rides the QML/bridge work `DESIGN-SOURCE-EDITOR.md` lands; same probe calls |
-| UI — egui, shipping (same writes; camera list MF/path; keep the classic app honest) | 3–4 | — | `app/src/app.rs:4919-5034`, `:2003-2041` |
+| UI — egui, shipping (same writes; camera list MF/path; keep the classic app honest) | 3–4 | — | `app/src/app/sources.rs`, `:2003-2041` |
 | Docs/release note (including the removed primary fallback) | 1–2 | — | |
 | Audio endpoint ids (settings + `ferrous-audio` + FFI + both shells) | — | 8–12 | cpal `DeviceId` already supports persistence |
 | Scene doctor (`source_device_missing`/`source_device_ambiguous`, `check_devices`, tests) | — | 5–8 | snapshot in, no `ferrous-capture` dependency |

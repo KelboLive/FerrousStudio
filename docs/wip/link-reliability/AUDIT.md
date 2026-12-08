@@ -6,6 +6,15 @@ Read-only audit of `crates/ferrous-link` and its engine/FFI/shell integration, b
 statement below is about what the code *says* it will do. Where a claim needs a measurement I say so
 instead of asserting it.
 
+**Status (2026-12-08): historical.** The C10 reconnect work (`AUDIT-LINK-FULL.md` §14.9) and L5/L16
+(§14.3/§14.10) fixed several of the behaviours below; a dated **Fixed** note marks each. In short: the
+flat 2 s retry is now 250 ms for the first 10 s then 250/500/1000/2000 ms with ±20 % jitter; the
+receiver publishes a `state` (`connecting`/`live`/`recovering`/`stalled`/`reconnecting`/`stopped`)
+and a `retry_in_ms` countdown; a session that ends clears `Timeline::current` as well as the queue, so
+the last picture cannot outlive the connection; the sender's accept is blocking with a stop wake-up
+instead of a 30 ms poll; and the handshake limiter counts outcomes, not attempts. The rest of the
+audit — what the suite does and does not pin down — is still a fair read.
+
 Protocol design, wire format evolution and the PAKE construction are another lane. This one is about
 what happens when the network, the peers and the users misbehave, and what the test suite does and
 does not pin down.
@@ -190,7 +199,7 @@ Engine level (`crates/ferrous-engine/tests/record_e2e.rs`):
 
 | Thread | Owns | Ends when |
 | --- | --- | --- |
-| sender `link-accept` | `TcpListener` | `stop` (30 ms poll) |
+| sender `link-accept` | `TcpListener` | `stop` (a loopback wake-up, C14; the old 30 ms poll is gone) |
 | sender `link-handshake` ×≤8 | the accepted `TcpStream` until the handshake finishes | 5 s timeout / success / error |
 | sender `link-beacon` | `Announcement` | `stop` (100 ms poll) |
 | sender `link-send` (per client) | write-half clone, tx `Cipher`, ordered `rx`, video deque, `wake` | write error or channel close |
@@ -302,20 +311,29 @@ window, and after a drop that window keeps its last values (§7).
   watching.
 * A newly connected client sets `force_key`, and the engine forces one real draw when
   `link_clients_last` flips, so the first picture is a keyframe, not a repeat. Good.
-* Cheap: 2 threads per client, one beacon/s, one accept poll per 30 ms.
+* Cheap: 2 threads per client, one beacon/s, a blocking accept (C14: no poll interval).
 
 **Receiver with no sender**
 
 * Fixed 2 s sleep between attempts (`receiver.rs:515-520`) — no backoff, no jitter, no cap. With a
   `connect_timeout` of 3 s and a DNS lookup it is one attempt every ~2–5 s, forever, on battery too.
+  **Fixed (2026-12-08, C10/§14.9):** a flat 250 ms step for the first 10 s of an outage, then
+  250/500/1000/2000 ms (cap 2 s) with ±20 % jitter; permanent failures (wrong PIN, version mismatch,
+  unusable size) go straight to the 2 s step and are not retried fast.
 * Not a spin: the sleep is a real sleep; nothing is logged per attempt (the sender rate-limits to
   one warning per IP per minute).
 * `connected` is set false only *after* the failed session returns; the error text is replaced on
   every attempt.
+  **Fixed (2026-12-08):** `state` is published while the receiver waits (`connecting`,
+  `recovering`, `stalled`, `reconnecting`, `stopped`) with a `retry_in_ms` countdown, and `stalled`
+  at 1.5 s of silence clears `connected` without ending the session.
 * **It keeps showing the last picture.** `session` ends with `timeline.queue.clear()`
   (`receiver.rs:1290`) but leaves `Timeline::current`. `take_due` returns `current` unconditionally
   (`receiver.rs:403-411`), so `latest_frame()` returns the pre-disconnect frame forever, and the
   engine composes it into the program. This is the frozen-stream failure in §9.
+  **Fixed (2026-12-08):** `Timeline::clear` drops the queue *and* `current`, and the session is
+  bumped so a decoder that outlives it cannot repaint the next one (§14.10's test
+  `2745-2771`). `stale_frame_polls` counts any picture handed over while `connected` is false.
 * The quality window is *not* reset on disconnect (only `begin_quality` at the next successful
   handshake), so the last 300 frames' health persists across a dead link.
 
@@ -398,6 +416,10 @@ receive.
    dock still shows the last quality window. Very likely over a few months of use, and the failure is
    silent to the audience. (Today's tests would pass: `connected` does go false, and nothing asserts
    what `latest_frame` returns.)
+   **Fixed (2026-12-08):** `Timeline::clear` drops `current` as well as the queue, so
+   `latest_frame()` returns `None` after the session ends; `stale_frame_polls` (which the soak gates on)
+   counts any picture handed over while `connected` is false, and the dock's state chip shows
+   `stalled`/`reconnecting` instead of a green "connected".
 2. **A receiver that stops reading is never dropped on a JPEG link.** `broadcast_video` has no byte
    budget and there is no write timeout or keepalive. `queued` only grows from audio/pongs/stream, so
    with audio off a stalled client is invisible; with audio on the 48 MiB budget takes minutes at
@@ -556,6 +578,12 @@ receiver's `Timeline.current` is not cleared when the session ends, so `LinkSour
 keeps returning the stale picture, the engine keeps compositing it into the program, and the Qt Link
 dock keeps showing the last quality window as healthy. The audience gets a frozen picture and the
 owner has nothing on screen that says so.
+
+**Fixed 2026-12-08 (C10 + L16):** the session's teardown calls `Timeline::clear`, which drops `current`
+as well as the queue — `take_due(false)` is `None` after the connection ends, so the stale picture
+cannot be composed. The receiver publishes `stalled` at 1.5 s of silence (before the 3 s session
+deadline) and `reconnecting` with a countdown, so the shell has something to show. The paragraph above
+is the pre-fix state; the test below is the one that now pins it.
 
 **Cheapest test that catches it:** T1's second assertion, or its 8-line `Timeline` unit-test form:
 

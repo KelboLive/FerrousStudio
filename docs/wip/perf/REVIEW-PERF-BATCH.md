@@ -2,6 +2,15 @@
 
 Read-only review of the uncommitted work, 2026-12-07. Nothing was built, run, cargo'd or committed.
 
+**Status note (2026-12-08).** This is a snapshot of the code as it stood on 2026-12-07. Three of its
+findings have since been fixed in `AUDIT-LINK-FULL.md` Phase 1, so the code quoted below is the
+pre-fix state: **P1-2** (idle-trim makes the first picture after a resume read as seconds late) and
+its `age > DISPLAY_LATE_US` line — L5 replaced the rule with "missed its own slot"
+(`age_us > frame_period + 5 ms`, `receiver.rs:682`, §14.3); **P2-3** (`frames_skipped` means two
+things) — split into `frames_skipped_in_flight` / `frames_encode_shed`, with the sum kept (§14.17);
+and the "no `SenderStats` gauge" notes — C2's queue gauge and L8's ring gauge are published. Read the
+audit for current behaviour, not this file.
+
 **What was reviewed** (diffs captured at ~11:07):
 
 - `crates/ferrous-render/src/gpu.rs` — A3 (hoisted Lanczos/bicubic weights) + the A2/A3 tests.

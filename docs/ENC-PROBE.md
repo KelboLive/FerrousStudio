@@ -40,8 +40,9 @@ comes from, and — importantly — **what the probe has already told us about E
    setup (exit 1) and prints the reason the engine gave (`GPU encoder not used (...)`). Every other
    gate is meaningless on the FFmpeg path.
 5. Waits `-Seconds`, sends the hotkey again, and waits for **both**:
-   * the muxer's stop report (`output stop: file … frames=… drift=… audio_drops=…`), which is what
-     finalises the file;
+   * the muxer's stop report (`output stop: file … status=… outcome=… bytes=… frames=… skipped=…
+     elapsed=… drift=… audio_drops=… packets_dropped=…`), which is what finalises the file. The probe's
+     parser still expects the pre-2026-12-08 order — see the note under the sample in §4;
    * the encoder's teardown line (`GPU encoder session … stopped (N frames, …)`) while the app is
      still alive (`-SettleAfterStopSec`, default 5 s). That line is the encoder-side half of E3.
 6. Closes the app with `WM_CLOSE` (30 s, then a forced stop, which is a FAIL), and sweeps
@@ -72,7 +73,7 @@ evidence can be reproduced by hand (§8).
 | `E3b video duration` | the video timeline covers the recorded window (hotkey to hotkey, not the requested seconds) | ±5 % of that window | `soak-app.ps1`'s `MaxRecordDurationDeviationPct`, applied to the **video** timeline (the S2 finding: a container duration is whichever stream is longest) |
 | `E3b stop-report drift` | the engine's own video-minus-audio figure | \|drift\| ≤ 150 ms | `soak-app.ps1`'s `MaxRecordDriftMs` (one 60 fps frame plus a couple of AAC frames) |
 | `drops audio_drops` | no audio chunk the mixer dropped for this output | 0 | §5: a dropped chunk is audible |
-| `drops packets_dropped` | no encoded packet dropped by a full queue | 0 (UNMEASURED until E4 lands) | §E4 |
+| `drops packets_dropped` | no encoded packet dropped by a full queue | 0 — read from the stop line's `packets_dropped` (E4, 2026-12-08). `UNMEASURED` (with the reason printed) only when the line or the field is absent, e.g. a pre-E4 build | §E4 |
 | `4K compose` | the compose size of the 4K row | 3840×2160 (**pre-E2**) *or* 1920×1080 (**post-E2**) | §E2: an in-process encoder pins the canvas to base today |
 | `4K sessions` | one NVENC session for one output | 1 | §1 (P0-1/B1) |
 | `4K slot copies/frame` | one canvas→slot copy per group per frame | 1.000 ± 0.05 | §2.1 (`feed_encoders`) |
@@ -160,12 +161,26 @@ PASS        E3 muxer - file packets  0 (muxed 1207, file 1207)
 PASS        E3b video duration       20.02 s vs 20.1 s window (0.4 %)
 PASS        E3b stop-report drift    3.4 ms         |drift| <= 150 ms
 PASS        drops audio_drops        0 chunk(s)
-UNMEASURED  drops packets_dropped    the stop report has no packets_dropped field yet (E4 not landed)
+UNMEASURED  drops packets_dropped    the stop report has no packets_dropped field yet (E4 not landed)  [that run: pre-E4, 2026-12-07]
 PASS        4K compose               3840x2160      3840x2160 (pre-E2) or 1920x1080 (post-E2)
 PASS        4K sessions              1              1
 PASS        4K slot copies/frame     1.000          1.000 (+-0.05)
 PASS        4K vram encoder          94.9 MiB       94.95 MiB +-10 %
 ```
+
+**The stop line moved on 2026-12-08, and the probe parses both shapes.** E4/E7 landed: the engine's
+line is now `output stop: … status=… outcome=… ended=… bytes=… frames=… skipped=… elapsed=… drift=…
+audio_drops=… packets_dropped=…` (`ferrous-output/src/lib.rs:987-1026`, the `stop_log_line` format),
+and `StopReport` carries `packets_dropped` and `gap_note`. The probe's regex now accepts
+`outcome`/`ended` between `status` and `bytes`, and treats `skipped`, `audio_drops` and
+`packets_dropped` as optional, so a pre-E4 line (e.g. the 2026-12-07 app soaks) still parses.
+
+Proof, run without the app: `-SelfTest` asserts the parser against three lines — a post-E4 line and a
+pre-E4 line copied verbatim from real engine logs, plus a shortened line with the optional fields
+absent — and fails if any field mismatches or a missing counter comes back as 0 instead of `$null`
+(`RESULT=PASS (self-test)`). A genuinely absent field is reported as `UNMEASURED` with the reason
+("the stop line carries no packets_dropped field (a pre-E4 build; the file is probed directly)"), never
+as a silent zero. The sample above is left as the pre-E4 output it was.
 
 ---
 
@@ -197,15 +212,21 @@ pwsh -NoProfile -File tools/encode-probe.ps1 -DryRun                       # pla
 pwsh -NoProfile -File tools/encode-probe.ps1 -SelfTest -OutDir $env:TEMP\enc-selftest
 ```
 
-`-SelfTest` fills the report with synthetic facts, runs the real writer, and asserts the three table
-sections and the JSON fields exist (`RESULT=PASS (self-test)`). It is the only way to exercise the
-report path without a two-minute run, and it caught a Markdown table bug (`|pts| <= …` splitting the
-gate table) before this shipped.
+`-SelfTest` fills the report with synthetic facts, runs the real writer, asserts the three table
+sections and the JSON fields exist, and asserts the stop-line parser against three real/short lines
+(post-E4, pre-E4, optional fields absent) — it fails on a field mismatch or on a missing counter read as
+0 instead of `$null` (`RESULT=PASS (self-test)`). It is the only way to exercise the report path
+without a two-minute run, and it caught a Markdown table bug (`|pts| <= …` splitting the gate table)
+before this shipped.
 
 The parsers were checked against real artefacts: a real `output stop:` line from a hardware run, a
 real `GPU encoder session … stopped (N frames, …)` line, real `ffprobe -count_packets` JSON from a
-zero-copy recording, and a synthetic `encode4k` JSON. A missing `-Exe` writes the report and exits 1,
-which was also exercised.
+zero-copy recording, and a synthetic `encode4k` JSON. On 2026-12-08 the stop-line parser was also
+checked against a **post-E4** line that a real recording wrote
+(`status=stopped outcome=stopped ended=exited … packets_dropped=0`, in
+`%TEMP%\ferrous-ffi-logs-*\ferrous-studio.log`) and against a **pre-E4** line from the 2026-12-07 app
+soaks, both parsed field for field; `-SelfTest` now pins those two shapes. A missing `-Exe` writes the
+report and exits 1, which was also exercised.
 
 ---
 
