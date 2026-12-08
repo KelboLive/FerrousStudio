@@ -3,8 +3,8 @@
 //! Split out of `app` (see `docs/APP-SPLIT-PLAN.md`); the bodies are unchanged.
 
 // Child modules share the parent's imports and private helpers.
-use super::*;
 use super::sources::source_menu;
+use super::*;
 
 /// One canvas gesture: which item it edits and the module state doing the work.
 ///
@@ -127,7 +127,10 @@ fn scene_can_animate(scene: &ferrous_core::Scene, all: &[ferrous_core::Scene], d
 ///
 /// `Preview` comes first so `Layout::open` puts the vertical canvas beside it (its own rule), never
 /// below the whole window.
-pub(super) fn layout_for_mode_change(old: OutputMode, new: OutputMode) -> Option<Vec<crate::layout::Dock>> {
+pub(super) fn layout_for_mode_change(
+    old: OutputMode,
+    new: OutputMode,
+) -> Option<Vec<crate::layout::Dock>> {
     use crate::layout::Dock;
     (old != new).then(|| match new {
         OutputMode::Landscape => vec![Dock::Preview],
@@ -263,7 +266,11 @@ fn replace_dock_in_place(
 /// With *GPU preview* on, lends the window's GPU device to the compositor (before the engine starts),
 /// so the preview is drawn where the window shows it. Only on DX12 on Windows, where capture sharing
 /// and in-process encoding work; otherwise the compositor keeps its own device.
-pub(super) fn share_window_device(cc: &eframe::CreationContext<'_>, settings: &Settings, gpu_preview: bool) {
+pub(super) fn share_window_device(
+    cc: &eframe::CreationContext<'_>,
+    settings: &Settings,
+    gpu_preview: bool,
+) {
     let wanted = gpu_preview && settings.video.renderer != ferrous_core::RendererMode::Cpu;
     let Some(rs) = cc.wgpu_render_state.as_ref().filter(|_| wanted) else {
         ferrous_render::share_window_device(None);

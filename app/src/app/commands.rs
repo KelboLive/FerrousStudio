@@ -3,9 +3,9 @@
 //! Split out of `app` (see `docs/APP-SPLIT-PLAN.md`); the bodies are unchanged.
 
 // Child modules share the parent's imports and private helpers.
-use super::*;
 use super::scenes::Template;
 use super::sources::SourceAction;
+use super::*;
 
 impl FerrousApp {
     /// Everything the command palette can do right now.
@@ -145,19 +145,19 @@ impl FerrousApp {
             if let Some(it) = self.edit_scene().items.iter().find(|i| i.id == id) {
                 v.push(Item::new(
                     Cmd::DuplicateSource,
-                    format!("Duplicate ΓÇ£{}ΓÇ¥", it.name),
+                    format!("Duplicate “{}”", it.name),
                     "Source",
                     "copy clone",
                 ));
                 v.push(Item::new(
                     Cmd::ToggleSourceVisible,
-                    format!("{} ΓÇ£{}ΓÇ¥", if it.visible { "Hide" } else { "Show" }, it.name),
+                    format!("{} “{}”", if it.visible { "Hide" } else { "Show" }, it.name),
                     "Source",
                     "eye visible",
                 ));
                 v.push(Item::new(
                     Cmd::RemoveSource,
-                    format!("Remove ΓÇ£{}ΓÇ¥", it.name),
+                    format!("Remove “{}”", it.name),
                     "Source",
                     "delete",
                 ));

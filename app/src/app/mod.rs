@@ -103,7 +103,7 @@ struct FramePace {
     /// The preview publication serial the last drawn frame made available to egui.
     drawn_preview: AtomicU64,
     /// Whether the picture the preview shows can change on its own (a capture, media, browser,
-    /// test patternΓÇª). A still scene publishes new (identical) rings at the preview rate, so its
+    /// test pattern…). A still scene publishes new (identical) rings at the preview rate, so its
     /// serial alone is not a change signal; it is compared only while this is true.
     preview_live: AtomicBool,
     /// Nanoseconds of the last pointer poll scheduled.
@@ -162,11 +162,11 @@ enum PointerNeed {
 ///
 /// The inputs are the last pass's state, not the new position: egui only sees the new position in
 /// the next frame, so a per-move hit test is not available here. A hover-set change therefore
-/// rides the next sampled frame (it does not escalate the rate ΓÇö chasing every widget crossing
+/// rides the next sampled frame (it does not escalate the rate — chasing every widget crossing
 /// would recreate the 30-60 Hz repaint this exists to stop); `hover_changed` is passed for the
 /// decision's diagnostics and the tests. A drag is immediate; a visible cursor tracker gets 20 Hz;
 /// otherwise the window polls at 20 Hz unless its **last** frame started less than 40 ms ago (a
-/// live preview, a hover animation, Eric) ΓÇö that frame already sampled the pointer and the next
+/// live preview, a hover animation, Eric) — that frame already sampled the pointer and the next
 /// one is close behind. A still window's last frame is old, so it falls through to the poll.
 ///
 /// A tooltip's deadline needs no input here: egui schedules it itself
@@ -443,7 +443,7 @@ pub struct FerrousApp {
     confirm_resize: Option<(u32, u32)>,
     pending_fit: HashSet<u64>,
     add_source: crate::add_source::State,
-    /// Help ΓåÆ Report a problem (see `crate::report`).
+    /// Help → Report a problem (see `crate::report`).
     report: crate::report::State,
     monitors: Vec<MonitorInfo>,
     /// Monitor and GoXLR enumeration wait until the shell has painted once: neither is needed to
@@ -478,7 +478,7 @@ pub struct FerrousApp {
     tick_wait: Option<Duration>,
     /// The modular dock layout (every card is a dock).
     layout: crate::layout::Layout,
-    /// Name typed into View ΓåÆ Saved layouts ΓåÆ Save current.
+    /// Name typed into View → Saved layouts → Save current.
     layout_name: String,
     /// Test-only measurement affordance (`FERROUS_DOCK_SCRUB`): when set, the dock tree is replaced
     /// at startup and the layout is not written back. No user-facing path sets it.
@@ -550,7 +550,7 @@ pub struct FerrousApp {
     tour_step: usize,
     troubleshooting: bool,
     troubleshooting_filter: String,
-    /// The interface zoom last given to egui (to notice Ctrl +/ΓêÆ presses).
+    /// The interface zoom last given to egui (to notice Ctrl +/− presses).
     scale_applied: f32,
     /// Where template sources go once their size is known.
     pending_place: HashMap<u64, Place>,
@@ -984,7 +984,7 @@ impl FerrousApp {
         self.toasts.drain(..extra);
     }
 
-    /// Help ΓåÆ Save diagnostics: asks where to put the zip, then writes it.
+    /// Help → Save diagnostics: asks where to put the zip, then writes it.
     fn save_diagnostics(&mut self) {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1037,7 +1037,7 @@ impl FerrousApp {
     }
 
     /// Items a clone can show: every capturable item in any scene, as
-    /// `(id, "Scene ΓÇ║ name")`. Scenes and other clones are left out.
+    /// `(id, "Scene › name")`. Scenes and other clones are left out.
     fn clonable_items(&self) -> Vec<(u64, String)> {
         self.scenes
             .scenes
@@ -1049,7 +1049,7 @@ impl FerrousApp {
                     SourceConfig::Scene { .. } | SourceConfig::Clone { .. } | SourceConfig::Group
                 )
             })
-            .map(|(s, i)| (i.id, format!("{} ΓÇ║ {}", s.name, i.name)))
+            .map(|(s, i)| (i.id, format!("{} › {}", s.name, i.name)))
             .collect()
     }
 
@@ -1223,7 +1223,7 @@ impl FerrousApp {
         self.place_pending();
         // Cheap (device names only, no stream opened), but it still enumerates every audio device:
         // on a machine that has never had a GoXLR (most of them) there's no reason to do that every
-        // 3 s forever. After a minute of misses, probe once every 30 s instead ΓÇö still enough to
+        // 3 s forever. After a minute of misses, probe once every 30 s instead — still enough to
         // notice one being plugged in later. A GoXLR that is there, or the Settings window being
         // open (where plugging it in shows up), keeps the fast probe.
         let probe_every = self.goxlr_probe_every();
@@ -1239,7 +1239,7 @@ impl FerrousApp {
         // Pad hotkeys are bound from the pad itself (Soundboard dock), not the general hotkeys
         // list, but registered the same way, so a pad's key combo gets the same conflict checking.
         // `sync` is a no-op (one slice comparison, no allocation) once bindings settle, so only
-        // pay for building the merged list on frames where a pad actually has a hotkey bound ΓÇö
+        // pay for building the merged list on frames where a pad actually has a hotkey bound —
         // most users never touch Soundboard hotkeys, and this runs every repaint, not just while
         // a dock is visible.
         let pad_keys = self
@@ -1570,7 +1570,7 @@ impl FerrousApp {
     // ------------------------------------------------------------- top bar
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        // One 28 pt chrome row (docs/UI-POLISH.md ┬º6.2): equal menu padding, the
+        // One 28 pt chrome row (docs/UI-POLISH.md §6.2): equal menu padding, the
         // shared 8 pt inline gap, and the 12 pt body baseline under the 13 pt title.
         ui.spacing_mut().interact_size.y = theme::control_height();
         ui.spacing_mut().button_padding = Vec2::new(theme::SPACE_M, 0.0);
@@ -1680,12 +1680,12 @@ impl FerrousApp {
                     .color(theme::muted())
             };
             ui.menu_button(menu("File"), |ui| {
-                if ui.button("Import from OBS StudioΓÇª").clicked() {
+                if ui.button("Import from OBS Studio…").clicked() {
                     self.obs_wizard = Some(crate::obs_import::Wizard::open());
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("SettingsΓÇª   Ctrl+,").clicked() {
+                if ui.button("Settings…   Ctrl+,").clicked() {
                     self.settings_win.open_with(&self.settings, &self.scenes);
                     ui.close();
                 }
@@ -1728,7 +1728,7 @@ impl FerrousApp {
                             self.layout.close(d);
                         }
                     }
-                    self.toast("Focus mode: reopen panels from View ΓåÆ Docks.", false);
+                    self.toast("Focus mode: reopen panels from View → Docks.", false);
                     ui.close();
                 }
                 ui.separator();
@@ -1746,7 +1746,7 @@ impl FerrousApp {
                 {
                     let dll = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("ferrous_vcam.dll")));
                     let installed = ferrous_vcam::win::installed();
-                    let label = if installed { "Reinstall Virtual CameraΓÇª" } else { "Install Virtual CameraΓÇª" };
+                    let label = if installed { "Reinstall Virtual Camera…" } else { "Install Virtual Camera…" };
                     if ui.add_enabled(dll.as_ref().is_some_and(|d| d.exists()), egui::Button::new(label)).on_hover_text("Registers Ferrous Studio's camera with Windows (asks for administrator rights once)").clicked() {
                         if let Some(d) = &dll {
                             match ferrous_vcam::win::install(d) {
@@ -1759,7 +1759,7 @@ impl FerrousApp {
                     if installed {
                         // Destructive: its own group, after a separator.
                         ui.separator();
-                        if ui.button("Uninstall Virtual CameraΓÇª").clicked() {
+                        if ui.button("Uninstall Virtual Camera…").clicked() {
                             if let Some(d) = &dll {
                                 match ferrous_vcam::win::uninstall(d) {
                                     Ok(()) => self.toast("Virtual camera removed", false),
@@ -1771,11 +1771,11 @@ impl FerrousApp {
                     }
                     ui.separator();
                 }
-                if !simple && ui.button("Setup & BenchmarkΓÇª").clicked() {
+                if !simple && ui.button("Setup & Benchmark…").clicked() {
                     self.setup = Some(crate::setup::Setup::new(&self.settings));
                     ui.close();
                 }
-                if ui.button("Auto-Configuration Wizard (quick, no benchmark)ΓÇª").clicked() {
+                if ui.button("Auto-Configuration Wizard (quick, no benchmark)…").clicked() {
                     self.wizard = Some(crate::wizard::Wizard::new(&self.settings));
                     ui.close();
                 }
@@ -1786,7 +1786,7 @@ impl FerrousApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Search everythingΓÇª   Ctrl+K").clicked() {
+                if ui.button("Search everything…   Ctrl+K").clicked() {
                     self.palette.toggle();
                     ui.close();
                 }
@@ -1800,7 +1800,7 @@ impl FerrousApp {
                     ui.close();
                 }
                 if ui
-                    .button("Save diagnosticsΓÇª")
+                    .button("Save diagnostics…")
                     .on_hover_text("A zip with the log, settings (passwords and keys removed), monitors and encoder list, to attach to a bug report.")
                     .clicked()
                 {
@@ -1808,7 +1808,7 @@ impl FerrousApp {
                     ui.close();
                 }
                 if ui
-                    .button("Report a problemΓÇª")
+                    .button("Report a problem…")
                     .on_hover_text("Explains what a diagnostics bundle is, saves it, and opens the issue tracker. Nothing is uploaded.")
                     .clicked()
                 {
@@ -1816,7 +1816,7 @@ impl FerrousApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button(format!("Check for updatesΓÇª   (v{})", crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
+                if ui.button(format!("Check for updates…   (v{})", crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
                     self.update_check.check_now(ui.ctx());
                     ui.close();
                 }
@@ -2179,7 +2179,7 @@ impl FerrousApp {
         }
         if kind == Kind::Collection {
             ui.separator();
-            if ui.button("Import from OBS StudioΓÇª").clicked() {
+            if ui.button("Import from OBS Studio…").clicked() {
                 self.obs_wizard = Some(crate::obs_import::Wizard::open());
                 ui.close();
             }
@@ -2497,7 +2497,7 @@ impl FerrousApp {
                     self.eric_gate = false;
                     self.eric_advice = None;
                     self.start_in_background(StartKind::Stream, |c| match c.start_streaming() {
-                        Ok(()) => ("Stream startingΓÇª".into(), false),
+                        Ok(()) => ("Stream starting…".into(), false),
                         Err(e) => (format!("Couldn't start stream: {e}"), true),
                     });
                 }
@@ -2683,7 +2683,7 @@ impl FerrousApp {
         let vertical = self.settings.ui.mixer_vertical;
         let mut set_volume: Vec<(String, f32)> = Vec::new();
         let mut open_props = None;
-        // Each channel's monitoring, for its quick toggle (≡ƒÄº).
+        // Each channel's monitoring, for its quick toggle (🎧).
         let mut toggle_monitor: Option<String> = None;
         let monitors: std::collections::HashMap<String, u8> = self.channel_monitors();
         let mut toggle_layout = false;
@@ -2715,11 +2715,11 @@ impl FerrousApp {
                     set_volume.push((ch.id.clone(), 1.0));
                     ui.close();
                 }
-                if ui.button("RenameΓÇª").clicked() {
+                if ui.button("Rename…").clicked() {
                     *start_rename = Some(ch.id.clone());
                     ui.close();
                 }
-                if ui.button("Filters, tracks, monitoringΓÇª").clicked() {
+                if ui.button("Filters, tracks, monitoring…").clicked() {
                     *open_props = Some(ch.id.clone());
                     ui.close();
                 }
@@ -2890,7 +2890,7 @@ impl FerrousApp {
                                 // left (truncated), so nothing overprints when narrow.
                                 let name = ch.name.lock().clone();
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if icon_button(ui, "ΓÜÖ", false)
+                                    if icon_button(ui, "⚙", false)
                                         .on_hover_text("Filters, tracks, monitoring")
                                         .clicked()
                                     {
@@ -3151,11 +3151,11 @@ impl FerrousApp {
                                     self.pads_holding.remove(&pad.id);
                                 }
                                 resp.context_menu(|ui| {
-                                    if ui.button("Γ£Å  Edit").clicked() {
+                                    if ui.button("✏  Edit").clicked() {
                                         self.pad_editor = Some(pad.id.clone());
                                         ui.close();
                                     }
-                                    if ui.button("≡ƒùæ  Remove").clicked() {
+                                    if ui.button("🗑  Remove").clicked() {
                                         remove_pad = Some(i);
                                         ui.close();
                                     }
@@ -3175,7 +3175,7 @@ impl FerrousApp {
                 }
                 let sel = self.pad_editor.clone();
                 if tb
-                    .button(ui, "ΓêÆ", "Remove the selected pad", sel.is_some())
+                    .button(ui, "−", "Remove the selected pad", sel.is_some())
                     .clicked()
                 {
                     if let Some(id) = sel {
@@ -3187,7 +3187,7 @@ impl FerrousApp {
                             .position(|p| p.id == id);
                     }
                 }
-                if tb.button(ui, "Γûá", "Stop all sounds", true).clicked() {
+                if tb.button(ui, "■", "Stop all sounds", true).clicked() {
                     self.engine.soundboard().stop_all();
                 }
             });
@@ -3249,11 +3249,11 @@ impl FerrousApp {
         ui.horizontal(|ui| {
             widgets::section_title(ui, "Edit pad");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Γ£û").on_hover_text("Close").clicked() {
+                if ui.small_button("✖").on_hover_text("Close").clicked() {
                     close = true;
                 }
                 if ui
-                    .small_button("Γû╢")
+                    .small_button("▶")
                     .on_hover_text("Preview this sound")
                     .clicked()
                 {
@@ -3275,7 +3275,7 @@ impl FerrousApp {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "(none)".into());
-                    if ui.small_button("BrowseΓÇª").clicked() {
+                    if ui.small_button("Browse…").clicked() {
                         browse = true;
                     }
                     ui.add(
@@ -3294,9 +3294,9 @@ impl FerrousApp {
                             .hint_text("Ctrl+Shift+1"),
                     );
                     ui.label(if valid {
-                        RichText::new("Γ£ö").color(theme::ok())
+                        RichText::new("✔").color(theme::ok())
                     } else {
-                        RichText::new("Γ£û").color(theme::live())
+                        RichText::new("✖").color(theme::live())
                     });
                 });
                 ui.end_row();
@@ -3426,7 +3426,7 @@ impl FerrousApp {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             if part == PropsPart::All {
-                widgets::dock_title(ui, &format!("Properties ┬╖ {}", item.source.kind_label()));
+                widgets::dock_title(ui, &format!("Properties · {}", item.source.kind_label()));
             }
             if let Some((_, Some(err))) = &info {
                 ui.colored_label(theme::warn(), err);
@@ -3438,14 +3438,14 @@ impl FerrousApp {
                         ui.horizontal(|ui| {
                             let text = monitors
                                 .get(*monitor_index)
-                                .map(|m| format!("{} ({}├ù{})", m.name, m.width, m.height))
+                                .map(|m| format!("{} ({}×{})", m.name, m.width, m.height))
                                 .unwrap_or_else(|| format!("Display {}", *monitor_index + 1));
                             egui::ComboBox::from_id_salt("monitor").selected_text(text).width(200.0).show_ui(ui, |ui| {
                                 for m in &monitors {
-                                    ui.selectable_value(monitor_index, m.index, format!("{} ({}├ù{})", m.name, m.width, m.height));
+                                    ui.selectable_value(monitor_index, m.index, format!("{} ({}×{})", m.name, m.width, m.height));
                                 }
                             });
-                            if ui.small_button("Γƒ│").clicked() {
+                            if ui.small_button("⟳").clicked() {
                                 refresh_monitors = true;
                             }
                         });
@@ -3467,7 +3467,7 @@ impl FerrousApp {
                                         ui.selectable_value(title_contains, w.title.clone(), label);
                                     }
                                 });
-                            if ui.small_button("Γƒ│").clicked() {
+                            if ui.small_button("⟳").clicked() {
                                 refresh_windows = true;
                             }
                         });
@@ -3490,7 +3490,7 @@ impl FerrousApp {
                                         }
                                     }
                                 });
-                            if ui.small_button("Γƒ│").clicked() {
+                            if ui.small_button("⟳").clicked() {
                                 refresh_windows = true;
                             }
                         });
@@ -3502,7 +3502,7 @@ impl FerrousApp {
                     SourceConfig::Image { path } => {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(path.display().to_string()).small());
-                            if ui.small_button("BrowseΓÇª").clicked() {
+                            if ui.small_button("Browse…").clicked() {
                                 if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"]).pick_file() {
                                     *path = p;
                                 }
@@ -3531,7 +3531,7 @@ impl FerrousApp {
                                         ui.selectable_value(device, d.clone(), d);
                                     }
                                 });
-                            if ui.small_button("Γƒ│").clicked() {
+                            if ui.small_button("⟳").clicked() {
                                 refresh_devices = true;
                             }
                         });
@@ -3580,7 +3580,7 @@ impl FerrousApp {
                         ui.horizontal(|ui| {
                             widgets::row_label(ui, "Font");
                             ui.add(egui::TextEdit::singleline(font).hint_text("default (Segoe UI)").desired_width(130.0));
-                            if ui.small_button("ΓÇª").clicked() {
+                            if ui.small_button("…").clicked() {
                                 if let Some(p) = rfd::FileDialog::new().add_filter("Fonts", &["ttf", "otf", "ttc"]).pick_file() {
                                     *font = p.display().to_string();
                                 }
@@ -3619,11 +3619,11 @@ impl FerrousApp {
                         egui::ComboBox::from_id_salt("linksrc").selected_text(if sender.is_empty() { "Select a sender" } else { sender.as_str() }).width(220.0).show_ui(ui, |ui| {
                             for a in &found {
                                 let pc = if a.computer.is_empty() { String::new() } else { format!(" on {}", a.computer) };
-                                let label = format!("{}{pc}  ({}├ù{} {:?}{})", a.name.trim(), a.width, a.height, a.codec, if a.encrypted { ", PIN" } else { "" });
+                                let label = format!("{}{pc}  ({}×{} {:?}{})", a.name.trim(), a.width, a.height, a.codec, if a.encrypted { ", PIN" } else { "" });
                                 ui.selectable_value(sender, a.name.trim().to_string(), label);
                             }
                             if found.is_empty() {
-                                ui.label(RichText::new("No senders found yetΓÇª").small().color(theme::muted()));
+                                ui.label(RichText::new("No senders found yet…").small().color(theme::muted()));
                                 ui.label(
                                     RichText::new("Senders announce themselves on UDP port 47777. If yours never shows up, allow Ferrous Studio through Windows Firewall on both PCs (for Private networks), and make sure Windows sees your network as Private, not Public.")
                                         .small()
@@ -3643,7 +3643,7 @@ impl FerrousApp {
                             use std::sync::atomic::Ordering::Relaxed;
                             if st.connected.load(Relaxed) {
                                 ui.colored_label(theme::ok(), format!(
-                                    "ΓùÅ Connected to {} ({}): {} fps, {:.1} Mbps, ~{} ms latency, {} ms RTT",
+                                    "● Connected to {} ({}): {} fps, {:.1} Mbps, ~{} ms latency, {} ms RTT",
                                     st.sender_name.lock(), st.codec.lock(), st.fps.load(Relaxed),
                                     st.kbps.load(Relaxed) as f32 / 1000.0, st.latency_ms.load(Relaxed), st.rtt_ms.load(Relaxed)
                                 ));
@@ -3678,10 +3678,10 @@ impl FerrousApp {
                         });
                     }
                     SourceConfig::Browser { url, width, height, fps, css } => {
-                        ui.add(egui::TextEdit::singleline(url).hint_text("https://ΓÇª").desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(url).hint_text("https://…").desired_width(f32::INFINITY));
                         ui.horizontal(|ui| {
                             ui.add(egui::DragValue::new(width).range(16..=3840));
-                            ui.label("├ù");
+                            ui.label("×");
                             ui.add(egui::DragValue::new(height).range(16..=2160));
                             ui.add(egui::DragValue::new(fps).range(1..=60).suffix(" fps"));
                         });
@@ -3699,7 +3699,7 @@ impl FerrousApp {
                                         ui.selectable_value(process, a.clone(), a);
                                     }
                                 });
-                            if ui.small_button("Γƒ│").clicked() {
+                            if ui.small_button("⟳").clicked() {
                                 refresh_apps = true;
                             }
                         });
@@ -3708,7 +3708,7 @@ impl FerrousApp {
                     SourceConfig::Media { input, looping, hw_decode } => {
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(input).hint_text("file path or URL").desired_width(190.0));
-                            if ui.small_button("BrowseΓÇª").clicked() {
+                            if ui.small_button("Browse…").clicked() {
                                 if let Some(p) = rfd::FileDialog::new().pick_file() {
                                     *input = p.display().to_string();
                                 }
@@ -3837,7 +3837,7 @@ impl FerrousApp {
         let mut style = crate::layout::style(ui.style().as_ref());
         // The dock tile's left edge shares the chrome's 12 pt gutter, so the
         // status bar's first token lines up with the dock above it
-        // (docs/UI-POLISH.md ┬º6.4). `layout::style` defaults the area to a tighter
+        // (docs/UI-POLISH.md §6.4). `layout::style` defaults the area to a tighter
         // 4; the docks lane owns that default, the call site is here.
         style.dock_area_padding = Some(egui::Margin::same(theme::SPACE_M as i8));
         let locked = self.settings.ui.lock_layout || self.settings.ui.simple_mode;
@@ -3878,7 +3878,7 @@ impl FerrousApp {
             .style(style)
             // The tab strip is chrome, not the crate's default: 12 pt title inset, the close
             // action in a 20 pt column, a 2 pt accent underline under the active tab
-            // (docs/UI-POLISH.md ┬º6.6; the painter lives in `layout.rs`).
+            // (docs/UI-POLISH.md §6.6; the painter lives in `layout.rs`).
             .painter(&painter)
             .hidable_tab_bars(false)
             .tab_context_menus(false)
@@ -3944,7 +3944,7 @@ impl FerrousApp {
                 if url.is_empty() {
                     ui.label(RichText::new("No address set").strong());
                     ui.label(
-                        RichText::new("View ΓåÆ Docks ΓåÆ Custom Browser DocksΓÇª")
+                        RichText::new("View → Docks → Custom Browser Docks…")
                             .small()
                             .color(theme::muted()),
                     );
@@ -3955,7 +3955,7 @@ impl FerrousApp {
                         ui.label(RichText::new(e).small().color(theme::warn()));
                     }
                     None if cfg!(windows) => {
-                        ui.label(RichText::new("LoadingΓÇª").color(theme::muted()));
+                        ui.label(RichText::new("Loading…").color(theme::muted()));
                     }
                     None => {
                         ui.label(
@@ -3984,7 +3984,6 @@ impl FerrousApp {
             layer: ui.layer_id(),
         });
     }
-
 }
 
 /// The beginner-friendly layer: Simple mode, starting points, the
@@ -4098,7 +4097,7 @@ impl FerrousApp {
     /// Per-frame hooks: zoom, Ctrl+K, the palette, pre-flight window, the
     /// tour and troubleshooting.
     fn helpers(&mut self, ctx: &egui::Context) {
-        // Interface zoom: the setting and Ctrl +/ΓêÆ agree with each other.
+        // Interface zoom: the setting and Ctrl +/− agree with each other.
         let z = ctx.zoom_factor();
         if (z - self.scale_applied).abs() > 0.001 {
             self.settings.ui.ui_scale = z.clamp(0.8, 2.0);
@@ -4642,7 +4641,7 @@ fn transition_options(ui: &mut egui::Ui, kind: &mut TransitionKind) {
                         }
                     });
                     ui.separator();
-                    if ui.button("Custom imageΓÇª").clicked() {
+                    if ui.button("Custom image…").clicked() {
                         if let Some(p) = rfd::FileDialog::new()
                             .add_filter("Image", &["png", "jpg", "jpeg", "bmp", "webp"])
                             .pick_file()
@@ -4659,7 +4658,7 @@ fn transition_options(ui: &mut egui::Ui, kind: &mut TransitionKind) {
             ui.checkbox(invert, "Invert");
         }
         TransitionKind::Stinger { path, cut_point_ms } => {
-            if ui.small_button("Choose videoΓÇª").clicked() {
+            if ui.small_button("Choose video…").clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("Video", &["webm", "mov", "mp4", "mkv"])
                     .pick_file()
@@ -4687,7 +4686,7 @@ fn transition_options(ui: &mut egui::Ui, kind: &mut TransitionKind) {
             layout,
             invert,
         } => {
-            if ui.small_button("Choose matte videoΓÇª").clicked() {
+            if ui.small_button("Choose matte video…").clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("Video", &["webm", "mov", "mp4", "mkv"])
                     .pick_file()
@@ -4759,7 +4758,7 @@ fn open_folder(path: &std::path::Path) {
 
 // ------------------------------------------------------------ shell widgets
 //
-// The chrome's shared shapes (docs/UI-POLISH.md ┬º6). They are plain shapes on
+// The chrome's shared shapes (docs/UI-POLISH.md §6). They are plain shapes on
 // an allocated rect: no texture, no extra pass, the same cost class as the
 // widgets they replace.
 
@@ -4991,18 +4990,18 @@ impl egui_stack::TabViewer for DockViewer<'_> {
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         use crate::layout::Dock;
         match tab {
-            Dock::Preview if self.app.studio_mode => "Preview  ┬╖  Program".into(),
-            Dock::Preview if self.app.editing_vertical() => "Preview  ┬╖  Vertical".into(),
+            Dock::Preview if self.app.studio_mode => "Preview  ·  Program".into(),
+            Dock::Preview if self.app.editing_vertical() => "Preview  ·  Vertical".into(),
             Dock::Properties => match self.app.selected.and_then(|id| {
                 self.app
                     .item_mut(id)
                     .map(|i| i.source.kind_label().to_string())
             }) {
-                Some(kind) => format!("Properties ┬╖ {kind}").into(),
+                Some(kind) => format!("Properties · {kind}").into(),
                 None => "Properties".into(),
             },
             Dock::Vertical => match self.app.vertical_size() {
-                Some((w, h)) => format!("Vertical Canvas ┬╖ {}├ù{}", w as u32, h as u32).into(),
+                Some((w, h)) => format!("Vertical Canvas · {}×{}", w as u32, h as u32).into(),
                 None => "Vertical Canvas".into(),
             },
             Dock::Custom(id) => match self
@@ -5105,7 +5104,7 @@ fn group_header_horizontal(
     let all_muted = members.iter().all(|m| m.muted());
     ui.horizontal(|ui| {
         if ui
-            .small_button(if collapsed { "Γû╕" } else { "Γû╛" })
+            .small_button(if collapsed { "▸" } else { "▾" })
             .on_hover_text(if collapsed { "Expand" } else { "Collapse" })
             .clicked()
         {
@@ -5187,7 +5186,7 @@ fn group_header_vertical(
             p.text(
                 rect.center_top() + Vec2::new(0.0, 8.0),
                 Align2::CENTER_CENTER,
-                "≡ƒöç",
+                "🔇",
                 egui::FontId::proportional(12.0),
                 theme::live(),
             );
@@ -5199,7 +5198,7 @@ fn group_header_vertical(
         p.text(
             rect.center_top() + Vec2::new(0.0, 10.0),
             Align2::CENTER_CENTER,
-            format!("Γû╛ {name}"),
+            format!("▾ {name}"),
             egui::FontId::proportional(10.5),
             theme::text(),
         );
@@ -5233,7 +5232,7 @@ fn mute_button(ui: &mut egui::Ui, muted: bool, t: f32) -> egui::Response {
     let fill = theme::surface().lerp_to_gamma(theme::live().linear_multiply(0.55), t);
     ui.add_sized(
         ICON_BUTTON,
-        egui::Button::new(RichText::new(if muted { "≡ƒöç" } else { "≡ƒöè" }).size(11.0)).fill(fill),
+        egui::Button::new(RichText::new(if muted { "🔇" } else { "🔊" }).size(11.0)).fill(fill),
     )
     .on_hover_text(if muted { "Unmute" } else { "Mute" })
 }
@@ -5253,7 +5252,7 @@ fn icon_button(ui: &mut egui::Ui, icon: &str, on: bool) -> egui::Response {
     ui.add_sized(ICON_BUTTON, b)
 }
 
-/// Monitoring on/off (≡ƒÄº), lit while you can hear the channel: like OBS's monitor toggle, it
+/// Monitoring on/off (🎧), lit while you can hear the channel: like OBS's monitor toggle, it
 /// switches between Off and "Monitor and output" (both other modes are in the channel's settings).
 fn monitor_button(ui: &mut egui::Ui, mode: u8) -> egui::Response {
     let tip = match mode {
@@ -5261,7 +5260,7 @@ fn monitor_button(ui: &mut egui::Ui, mode: u8) -> egui::Response {
         2 => "Monitoring: on (you hear it, and it's in the output). Click to turn off.",
         _ => "Monitoring: off. Click to hear this channel through your monitoring device.",
     };
-    icon_button(ui, "≡ƒÄº", mode != 0).on_hover_text(tip)
+    icon_button(ui, "🎧", mode != 0).on_hover_text(tip)
 }
 
 /// "Fit to screen" that respects rotation: the rotated box's bounds are
@@ -5328,6 +5327,185 @@ fn capture_limit_ui_dxgi(ui: &mut egui::Ui, max_fps: &mut u32) {
                 .small()
                 .color(theme::muted()),
         );
+    }
+}
+
+/// The canvas header's whole output-mode control: the `Landscape · Vertical · Both` segments in
+/// their floating area over the header. Returns the mode the user picked, or `None`. Free so the
+/// headless tests can click the real control without building an engine; the header calls exactly
+/// this and then [`apply_output_pick`].
+fn canvas_output_switch_ui(
+    ui: &mut egui::Ui,
+    settings: &Settings,
+    bar: Rect,
+    id: egui::Id,
+) -> Option<OutputMode> {
+    let font = theme::font_ui(theme::TYPE_BODY);
+    let labels = ["Landscape", "Vertical", "Both"];
+    let width = crate::settings_ui::segmented_width(ui, &labels, &font, theme::SPACE_L);
+    let pos = egui::pos2(
+        bar.center().x - width / 2.0,
+        bar.center().y - theme::control_height() / 2.0,
+    );
+    let has_vertical = settings.video.vertical.is_some();
+    let sizes: Vec<String> = OutputMode::ALL
+        .iter()
+        .map(|mode| {
+            if *mode != OutputMode::Landscape && !has_vertical {
+                "Turn on the vertical canvas in Settings → Video → Canvas.".to_string()
+            } else {
+                crate::settings_ui::output_consequence_for(settings, *mode)
+            }
+        })
+        .collect();
+    let tips: Vec<Option<&str>> = sizes.iter().map(|size| Some(size.as_str())).collect();
+    let enabled = [true, has_vertical, has_vertical];
+    let selected = OutputMode::ALL
+        .iter()
+        .position(|mode| *mode == settings.output)
+        .unwrap_or(0);
+    let detail = format!(", {}", crate::settings_ui::output_sessions_text(settings));
+    egui::Area::new(id)
+        .fixed_pos(pos)
+        // Middle, not Foreground: above the dock body it belongs to, below a modal window
+        // (Settings) that may overlap the header.
+        .order(egui::Order::Middle)
+        .show(ui.ctx(), |ui| {
+            ui.set_width(width);
+            crate::settings_ui::segmented(
+                ui,
+                "canvas_header_mode",
+                "Output mode",
+                Some(&detail),
+                &labels,
+                selected,
+                &enabled,
+                &tips,
+                font.clone(),
+                theme::control_height(),
+            )
+        })
+        .inner
+        .map(|index| OutputMode::ALL[index])
+}
+
+/// Writes an output-mode pick into a draft settings document the way the canvas header must before
+/// the engine sees it: the current mode is a no-op, and a mode that needs the vertical canvas is
+/// refused while the profile has none. Returns the mode now selected, or `None` when nothing moved.
+///
+/// [`FerrousApp::set_output_mode`] calls this on the clone it then hands to the engine, so the
+/// headless test exercises the same decision and the same write.
+fn apply_output_pick(settings: &mut Settings, picked: OutputMode) -> Option<OutputMode> {
+    if settings.output == picked {
+        return None;
+    }
+    if picked != OutputMode::Landscape && settings.video.vertical.is_none() {
+        return None;
+    }
+    settings.output = picked;
+    Some(picked)
+}
+
+/// The Sources dock's `Editing: Landscape | Vertical` switch. It only returns the new editing
+/// canvas; navigation state, not a scene write (the caller repaints). Disabled segments explain
+/// themselves through `tips`. Free so the headless tests can click the real control.
+fn canvas_edit_switch_ui(
+    ui: &mut egui::Ui,
+    mode: OutputMode,
+    has_vertical: bool,
+    editing_vertical: bool,
+) -> Option<bool> {
+    // Landscape is the primary in Landscape and Both; Vertical is the primary alone, so the
+    // landscape canvas is not composed then. Land a broken Vertical-with-no-canvas profile on
+    // the canvas that does exist.
+    let landscape_enabled = mode != OutputMode::Vertical || !has_vertical;
+    let vertical_enabled = has_vertical;
+    let tips = [
+        if !landscape_enabled {
+            Some(
+                "This profile outputs the 9:16 canvas only. Choose Both in Settings → Stream \
+                 to edit the 16:9 one.",
+            )
+        } else {
+            None
+        },
+        if !vertical_enabled {
+            Some(
+                "The vertical canvas is off. Turn it on in Settings → Video → Canvas to edit \
+                 it.",
+            )
+        } else if mode == OutputMode::Landscape {
+            Some(
+                "A vertical destination still uses this canvas. Editing it here changes what \
+                 that destination streams.",
+            )
+        } else {
+            None
+        },
+    ];
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+        ui.label(
+            RichText::new("Editing")
+                .font(theme::font_ui(theme::TYPE_MICRO))
+                .color(theme::muted()),
+        )
+        .on_hover_text(
+            "Which canvas the eye and the Transform commands edit. The Preview follows it.",
+        );
+        let selected = usize::from(editing_vertical);
+        picked = crate::settings_ui::segmented(
+            ui,
+            "sources_edit_canvas",
+            "Editing canvas",
+            None,
+            &["Landscape", "Vertical"],
+            selected,
+            &[landscape_enabled, vertical_enabled],
+            &tips,
+            theme::font_ui(theme::TYPE_MICRO),
+            theme::control_height_compact(),
+        )
+        .map(|index| index == 1);
+    });
+    picked
+}
+
+/// The eye's write on the canvas being edited. Vertical toggles that item's
+/// [`ferrous_core::VerticalPlacement`] (created from the automatic layout on first use) and leaves
+/// `SceneItem.visible` alone; landscape is the item's own visible flag and leaves the vertical
+/// placement alone. Returns whether a value was toggled.
+fn toggle_source_visibility(
+    scenes: &mut SceneCollection,
+    edit_scene: usize,
+    id: u64,
+    editing_vertical: bool,
+    vertical: Option<(u32, u32)>,
+    main: (u32, u32),
+) -> bool {
+    if editing_vertical {
+        let Some((vw, vh)) = vertical else {
+            return false;
+        };
+        let Some(scene) = scenes.scenes.get_mut(edit_scene) else {
+            return false;
+        };
+        if let Some(placement) = scene.vertical_placement_mut(id, (vw, vh), main) {
+            placement.visible = !placement.visible;
+            return true;
+        }
+        false
+    } else if let Some(item) = scenes
+        .scenes
+        .iter_mut()
+        .flat_map(|scene| scene.items.iter_mut())
+        .find(|item| item.id == id)
+    {
+        item.visible = !item.visible;
+        true
+    } else {
+        false
     }
 }
 
@@ -5504,5 +5682,314 @@ mod tests {
             hotkey_event(&pad, false),
             Some(HotkeyEvent::Release("p1".to_string()))
         );
+    }
+}
+
+/// Headless egui tests for the two switches that landed without coverage: the canvas header's
+/// `Landscape · Vertical · Both` output switch and the Sources dock's `Editing` switch, plus the
+/// model write the eye performs on the canvas it edits. The controls are painted into a real
+/// `egui::Context` and clicked through their real `segmented` response; no engine, window or GPU.
+#[cfg(test)]
+mod switch_surface_tests {
+    use super::{
+        apply_output_pick, canvas_edit_switch_ui, canvas_output_switch_ui, toggle_source_visibility,
+    };
+    use eframe::egui::{self, pos2, vec2, Pos2, Rect};
+    use ferrous_core::{OutputMode, SceneCollection, Settings, SourceConfig};
+
+    fn screen() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, vec2(900.0, 300.0))
+    }
+
+    fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(screen()),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn click_events(pos: Pos2) -> Vec<egui::Event> {
+        let modifiers = egui::Modifiers::default();
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            },
+        ]
+    }
+
+    fn walk(shape: &egui::Shape, text: &mut Vec<(String, Rect)>, filled: &mut Vec<Rect>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                text.push((t.galley.text().to_owned(), t.visual_bounding_rect()))
+            }
+            egui::Shape::Rect(r) if r.fill == crate::theme::selected_fill() => filled.push(r.rect),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    walk(shape, text, filled);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn painted(out: &egui::FullOutput) -> (Vec<(String, Rect)>, Vec<Rect>) {
+        let (mut text, mut filled) = (Vec::new(), Vec::new());
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut text, &mut filled);
+        }
+        (text, filled)
+    }
+
+    fn label_of(mode: OutputMode) -> &'static str {
+        match mode {
+            OutputMode::Landscape => "Landscape",
+            OutputMode::Vertical => "Vertical",
+            OutputMode::Both => "Both",
+        }
+    }
+
+    fn run_output_switch(
+        ctx: &egui::Context,
+        settings: &Settings,
+        events: Vec<egui::Event>,
+    ) -> (Option<OutputMode>, egui::FullOutput) {
+        // The floating area fades in; with no wall clock in a test the fade would never finish.
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let bar = Rect::from_min_size(pos2(200.0, 40.0), vec2(420.0, 44.0));
+        let mut picked = None;
+        let mut out = ctx.run_ui(raw_input(events), |ui| {
+            ui.allocate_space(vec2(820.0, 140.0));
+            picked =
+                canvas_output_switch_ui(ui, settings, bar, egui::Id::new("switch_test_control"));
+        });
+        out.textures_delta.clear(); // no renderer in a test
+        (picked, out)
+    }
+
+    fn run_edit_switch(
+        ctx: &egui::Context,
+        mode: OutputMode,
+        has_vertical: bool,
+        editing_vertical: bool,
+        events: Vec<egui::Event>,
+    ) -> (Option<bool>, egui::FullOutput) {
+        let mut picked = None;
+        let mut out = ctx.run_ui(raw_input(events), |ui| {
+            ui.set_width(420.0);
+            picked = canvas_edit_switch_ui(ui, mode, has_vertical, editing_vertical);
+        });
+        out.textures_delta.clear(); // no renderer in a test
+        (picked, out)
+    }
+
+    fn find(text: &[(String, Rect)], needle: &str) -> Rect {
+        text.iter()
+            .find(|(label, _)| label == needle)
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("{needle} is not painted"))
+    }
+
+    /// The header paints all three segments, marks the current mode as the selected one, and each
+    /// click writes that mode through `apply_output_pick` (the same handler the app uses).
+    #[test]
+    fn the_canvas_header_switch_paints_three_segments_and_writes_the_pick() {
+        let vertical = Some((1080, 1920));
+        let bar = [
+            OutputMode::Landscape,
+            OutputMode::Vertical,
+            OutputMode::Both,
+        ];
+        for target in bar {
+            let mut settings = Settings::default();
+            settings.video.vertical = vertical;
+            settings.output = if target == OutputMode::Landscape {
+                OutputMode::Both
+            } else {
+                OutputMode::Landscape
+            };
+            let ctx = egui::Context::default();
+            // Warm the floating area: its first pass is still fading in.
+            let _ = run_output_switch(&ctx, &settings, Vec::new());
+            let (picked, out) = run_output_switch(&ctx, &settings, Vec::new());
+            assert!(picked.is_none(), "a paint pass must not pick a mode");
+            let (text, filled) = painted(&out);
+            for mode in bar {
+                find(&text, label_of(mode));
+            }
+            // Exactly one segment carries the selected fill, and it is the current mode's.
+            assert_eq!(filled.len(), 1, "one selected segment");
+            let current = find(&text, label_of(settings.output));
+            assert!(
+                (filled[0].center().x - current.center().x).abs() < 1.5,
+                "{} is not the selected segment",
+                label_of(settings.output)
+            );
+
+            let click = find(&text, label_of(target)).center();
+            let (picked, _) = run_output_switch(&ctx, &settings, click_events(click));
+            assert_eq!(picked, Some(target));
+            assert_eq!(
+                apply_output_pick(&mut settings, picked.unwrap()),
+                Some(target),
+                "the header's pick is written to Settings.output"
+            );
+            assert_eq!(settings.output, target);
+
+            // The next frame paints the new selection from the settings it is given.
+            let (_, out) = run_output_switch(&ctx, &settings, Vec::new());
+            let (text, filled) = painted(&out);
+            let now = find(&text, label_of(target));
+            assert_eq!(filled.len(), 1);
+            assert!(
+                (filled[0].center().x - now.center().x).abs() < 1.5,
+                "the clicked segment became the selected one"
+            );
+        }
+    }
+
+    /// Without a vertical canvas the two modes that need it are painted but not clickable, and the
+    /// same handler refuses the write.
+    #[test]
+    fn the_canvas_header_switch_disables_vertical_modes_without_a_vertical_canvas() {
+        let mut settings = Settings::default();
+        settings.video.vertical = None;
+        settings.output = OutputMode::Landscape;
+        let ctx = egui::Context::default();
+        let _ = run_output_switch(&ctx, &settings, Vec::new()); // fade-in
+        let (_, out) = run_output_switch(&ctx, &settings, Vec::new());
+        let (text, _) = painted(&out);
+        // Still three segments: a disabled choice says why on hover instead of disappearing.
+        for mode in OutputMode::ALL {
+            find(&text, label_of(mode));
+        }
+        for target in [OutputMode::Vertical, OutputMode::Both] {
+            let click = find(&text, label_of(target)).center();
+            let (picked, _) = run_output_switch(&ctx, &settings, click_events(click));
+            assert_eq!(picked, None, "{} must not be pickable", label_of(target));
+            assert_eq!(apply_output_pick(&mut settings, target), None);
+            assert_eq!(settings.output, OutputMode::Landscape);
+        }
+    }
+
+    /// The Sources switch paints `Landscape | Vertical`, returns the new editing canvas, marks the
+    /// current one, and is refused while the vertical canvas does not exist.
+    #[test]
+    fn the_sources_editing_switch_toggles_the_canvas_being_edited() {
+        let ctx = egui::Context::default();
+        let (picked, out) = run_edit_switch(&ctx, OutputMode::Both, true, false, Vec::new());
+        assert!(picked.is_none());
+        let (text, filled) = painted(&out);
+        find(&text, "Editing");
+        let landscape = find(&text, "Landscape");
+        find(&text, "Vertical");
+        assert_eq!(filled.len(), 1);
+        assert!((filled[0].center().x - landscape.center().x).abs() < 1.5);
+
+        let click = find(&text, "Vertical").center();
+        let (picked, _) = run_edit_switch(&ctx, OutputMode::Both, true, false, click_events(click));
+        assert_eq!(picked, Some(true), "Vertical selects the 9:16 canvas");
+        // The caller stores the pick; the next frame paints that selection.
+        let (_, out) = run_edit_switch(&ctx, OutputMode::Both, true, true, Vec::new());
+        let (text, filled) = painted(&out);
+        let vertical = find(&text, "Vertical");
+        assert_eq!(filled.len(), 1);
+        assert!((filled[0].center().x - vertical.center().x).abs() < 1.5);
+
+        let click = find(&text, "Landscape").center();
+        let (picked, _) = run_edit_switch(&ctx, OutputMode::Both, true, true, click_events(click));
+        assert_eq!(picked, Some(false), "Landscape selects the 16:9 canvas");
+        let (_, out) = run_edit_switch(&ctx, OutputMode::Both, true, false, Vec::new());
+        let (text, filled) = painted(&out);
+        let landscape = find(&text, "Landscape");
+        assert_eq!(filled.len(), 1);
+        assert!((filled[0].center().x - landscape.center().x).abs() < 1.5);
+
+        let (_, out) = run_edit_switch(&ctx, OutputMode::Both, false, false, Vec::new());
+        let (text, _) = painted(&out);
+        let click = find(&text, "Vertical").center();
+        let (picked, _) =
+            run_edit_switch(&ctx, OutputMode::Both, false, false, click_events(click));
+        assert_eq!(picked, None, "no vertical canvas, no switch");
+    }
+
+    /// The eye writes to the canvas being edited only: vertical flips that item's
+    /// `VerticalPlacement` and leaves `SceneItem.visible` alone; landscape does the reverse.
+    #[test]
+    fn the_eye_toggles_only_the_editing_canvas_visibility() {
+        let mut scenes = SceneCollection::default();
+        let scene = scenes.add_scene("Main");
+        let color = |bgra| SourceConfig::Color {
+            bgra,
+            width: 16,
+            height: 16,
+        };
+        let a = scenes.add_item_to(scene, "A", color([1, 2, 3, 255]));
+        let b = scenes.add_item_to(scene, "B", color([4, 5, 6, 255]));
+
+        // Vertical: only A's placement flips; B has no placement and neither item's own flag moves.
+        assert!(toggle_source_visibility(
+            &mut scenes,
+            scene,
+            a,
+            true,
+            Some((1080, 1920)),
+            (1920, 1080)
+        ));
+        let placement = |scenes: &SceneCollection, id: u64| {
+            scenes.scenes[scene]
+                .vertical
+                .iter()
+                .find(|p| p.item_id == id)
+                .map(|p| p.visible)
+        };
+        let item_visible = |scenes: &SceneCollection, id: u64| {
+            scenes.scenes[scene]
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.visible)
+                .unwrap()
+        };
+        assert_eq!(placement(&scenes, a), Some(false));
+        assert!(item_visible(&scenes, a), "the landscape item is untouched");
+        assert_eq!(placement(&scenes, b), None, "the other item is untouched");
+        assert!(item_visible(&scenes, b));
+
+        // Landscape: B's own flag flips; A's placement is not touched.
+        assert!(toggle_source_visibility(
+            &mut scenes,
+            scene,
+            b,
+            false,
+            None,
+            (1920, 1080)
+        ));
+        assert!(!item_visible(&scenes, b));
+        assert!(item_visible(&scenes, a));
+        assert_eq!(placement(&scenes, a), Some(false));
+        assert_eq!(placement(&scenes, b), None);
+
+        // A second vertical toggle flips the same placement back.
+        assert!(toggle_source_visibility(
+            &mut scenes,
+            scene,
+            a,
+            true,
+            Some((1080, 1920)),
+            (1920, 1080)
+        ));
+        assert_eq!(placement(&scenes, a), Some(true));
+        assert!(item_visible(&scenes, a));
     }
 }

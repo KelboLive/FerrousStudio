@@ -54,7 +54,7 @@ impl Template {
             Template::Chatting => "Your camera, full screen.",
             Template::Gameplay => "A game with your camera in the corner.",
             Template::Tutorial => "Your screen with your camera in the corner.",
-            Template::StartingSoon => "A colour card with a ΓÇ£Starting soonΓÇ¥ message.",
+            Template::StartingSoon => "A colour card with a “Starting soon” message.",
         }
     }
 }
@@ -96,12 +96,12 @@ impl FerrousApp {
                     }
                     let current = self.edit_index() == i;
                     let live = self.studio_mode && self.scenes.current == i;
-                    let mut label = if live { format!("ΓùÅ {}", self.scenes.scenes[i].name) } else { self.scenes.scenes[i].name.clone() };
+                    let mut label = if live { format!("● {}", self.scenes.scenes[i].name) } else { self.scenes.scenes[i].name.clone() };
                     if self.scenes.scenes[i].transition.is_some() {
-                        label.push_str("  Γçä");
+                        label.push_str("  ⇄");
                     }
                     // One row height, one 8 pt text inset, and the two states the
-                    // language defines (docs/UI-POLISH.md ┬º4): hover is a fill lift,
+                    // language defines (docs/UI-POLISH.md §4): hover is a fill lift,
                     // selected is the accent tint plus the rail. Painted by hand so
                     // the inset is the token instead of a button's padding, and so a
                     // long name ellipsises inside the dock rather than widening it.
@@ -145,27 +145,27 @@ impl FerrousApp {
                     let count = self.scenes.scenes.len();
                     r.context_menu(|ui| {
                         ui.set_min_width(210.0);
-                        if ui.button("Γ£Å  Rename").clicked() {
+                        if ui.button("✏  Rename").clicked() {
                             self.rename = Some(Rename::Scene(i, self.scenes.scenes[i].name.clone()));
                             ui.close();
                         }
-                        if ui.button("Γºë  Duplicate").on_hover_text("Copies the scene. Screens, cameras and other live sources become clones of the originals, so nothing is captured twice.").clicked() {
+                        if ui.button("⧉  Duplicate").on_hover_text("Copies the scene. Screens, cameras and other live sources become clones of the originals, so nothing is captured twice.").clicked() {
                             if let Some(at) = self.scenes.duplicate_scene(i) {
                                 self.history_note_scene_added(at);
                             }
                             ui.close();
                         }
                         ui.separator();
-                        if ui.add_enabled(i > 0, egui::Button::new("Γû▓  Move up")).clicked() {
+                        if ui.add_enabled(i > 0, egui::Button::new("▲  Move up")).clicked() {
                             self.scenes.move_scene(i, -1);
                             ui.close();
                         }
-                        if ui.add_enabled(i + 1 < count, egui::Button::new("Γû╝  Move down")).clicked() {
+                        if ui.add_enabled(i + 1 < count, egui::Button::new("▼  Move down")).clicked() {
                             self.scenes.move_scene(i, 1);
                             ui.close();
                         }
                         ui.separator();
-                        ui.menu_button("Γçä  Transition", |ui| {
+                        ui.menu_button("⇄  Transition", |ui| {
                             ui.set_min_width(250.0);
                             let mut own = self.scenes.scenes[i].transition.is_some();
                             if ui.checkbox(&mut own, "Use a different transition for this scene").on_hover_text("Used whenever this scene goes live.").changed() {
@@ -178,11 +178,11 @@ impl FerrousApp {
                             }
                         });
                         ui.separator();
-                        if ui.add_enabled(count > 1, egui::Button::new(RichText::new("≡ƒùæ  Delete").color(theme::live()))).on_hover_text("Ctrl+Z brings it back.").clicked() {
+                        if ui.add_enabled(count > 1, egui::Button::new(RichText::new("🗑  Delete").color(theme::live()))).on_hover_text("Ctrl+Z brings it back.").clicked() {
                             let name = self.scenes.scenes[i].name.clone();
                             self.scenes.remove_scene(i);
                             self.studio_scene = self.studio_scene.min(self.scenes.scenes.len() - 1);
-                            self.toast_undo(format!("Deleted scene ΓÇ£{name}ΓÇ¥"));
+                            self.toast_undo(format!("Deleted scene “{name}”"));
                             ui.close();
                         }
                     });
@@ -231,7 +231,7 @@ impl FerrousApp {
                     let name = self.scenes.scenes[i].name.clone();
                     self.scenes.remove_scene(i);
                     self.studio_scene = self.studio_scene.min(self.scenes.scenes.len() - 1);
-                    self.toast_undo(format!("Deleted scene ΓÇ£{name}ΓÇ¥"));
+                    self.toast_undo(format!("Deleted scene “{name}”"));
                 }
                 if tb.icon(ui, Icon::ArrowUp, "Move scene up", at > 0).clicked() {
                     if let Some(to) = self.scenes.move_scene(at, -1) {
@@ -247,7 +247,7 @@ impl FerrousApp {
                         }
                     }
                 }
-                if tb.button(ui, "Γ£Å", "Rename (or double-click)", true).clicked() {
+                if tb.button(ui, "✏", "Rename (or double-click)", true).clicked() {
                     let i = self.edit_index();
                     self.rename = Some(Rename::Scene(i, self.scenes.scenes[i].name.clone()));
                 }
@@ -311,7 +311,7 @@ impl FerrousApp {
                     if let Some(it) = self.item_mut(id) {
                         it.name = "Starting soon".into();
                         if let SourceConfig::Text { text, size, .. } = &mut it.source {
-                            *text = "Starting soonΓÇª".into();
+                            *text = "Starting soon…".into();
                             *size = 120.0;
                         }
                     }

@@ -3,8 +3,8 @@
 //! Split out of `app` (see `docs/APP-SPLIT-PLAN.md`); the bodies are unchanged.
 
 // Child modules share the parent's imports and private helpers.
-use super::*;
 use super::sources::SourceAction;
+use super::*;
 
 /// See `FerrousApp::starting`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +28,7 @@ fn stop_summary(what: &str, r: &ferrous_engine::StopReport) -> (String, bool, St
                 None => "no audio, no drift".to_string(),
             };
             (
-                format!("{what} stopped ┬╖ {} ┬╖ {drift}", fmt_bytes(r.bytes_written)),
+                format!("{what} stopped · {} · {drift}", fmt_bytes(r.bytes_written)),
                 false,
                 format!(
                     "Final size {}. {} frames written in {}. Positive drift means the picture ran ahead of the sound.",
@@ -41,7 +41,7 @@ fn stop_summary(what: &str, r: &ferrous_engine::StopReport) -> (String, bool, St
         StopStatus::StoppedWithError => {
             let why = r.error.as_deref().unwrap_or("the output failed");
             (
-                format!("{what} stopped with error ┬╖ {why} ┬╖ not retried"),
+                format!("{what} stopped with error · {why} · not retried"),
                 true,
                 format!(
                     "It wrote {} before it failed. Nothing retries a stop that failed: fix the problem (disk full, folder removed, connection lost) and start again.",
@@ -50,7 +50,7 @@ fn stop_summary(what: &str, r: &ferrous_engine::StopReport) -> (String, bool, St
             )
         }
         StopStatus::Cancelled => (
-            format!("{what} cancelled ┬╖ nothing written"),
+            format!("{what} cancelled · nothing written"),
             false,
             "The start was stopped before its first frame, so no file or connection was left behind."
                 .to_string(),
@@ -119,20 +119,16 @@ impl FerrousApp {
     }
 
     /// Applies a mode chosen in a canvas header: immediately, on the one `Settings.output` value
-    /// that Settings ΓåÆ Stream also edits, and says what actually happened. A live output keeps its
+    /// that Settings → Stream also edits, and says what actually happened. A live output keeps its
     /// canvas, so the toast says "next start" instead of pretending it changed shape.
     fn set_output_mode(&mut self, mode: OutputMode) {
-        if self.settings.output == mode {
-            return;
-        }
-        // A mode that needs the vertical canvas is only selectable once it exists; Settings ΓåÆ
-        // Video ΓåÆ Canvas has the switch and the one-click default.
-        if mode != OutputMode::Landscape && self.settings.video.vertical.is_none() {
-            return;
-        }
         let live = self.live_output_running();
         let mut next = self.settings.clone();
-        next.output = mode;
+        // The same pure handler the headless test drives: it refuses the current mode and a mode
+        // that needs a canvas this profile does not have, and writes the accepted one.
+        let Some(mode) = super::apply_output_pick(&mut next, mode) else {
+            return;
+        };
         match self.engine.apply_settings(next.clone()) {
             Ok(()) => {
                 self.adopt_settings(next);
@@ -149,62 +145,19 @@ impl FerrousApp {
         }
     }
 
-    /// The output-mode switch in a canvas dock's header: `Landscape ┬╖ Vertical ┬╖ Both`, centred in
+    /// The output-mode switch in a canvas dock's header: `Landscape · Vertical · Both`, centred in
     /// the header row between the tab title (left) and the close/grip affordances (right). The
     /// title ellipsises into what the centred control leaves; the control never shrinks or moves
     /// with the selection (equal segments). Sizes and the session count are on hover.
-    pub(super) fn canvas_header_switch(&mut self, ui: &mut egui::Ui, bar: Rect, dock: crate::layout::Dock) {
-        let font = theme::font_ui(theme::TYPE_BODY);
-        let labels = ["Landscape", "Vertical", "Both"];
-        let width = crate::settings_ui::segmented_width(ui, &labels, &font, theme::SPACE_L);
-        let pos = egui::pos2(
-            bar.center().x - width / 2.0,
-            bar.center().y - theme::control_height() / 2.0,
-        );
-        let has_vertical = self.settings.video.vertical.is_some();
-        let sizes: Vec<String> = OutputMode::ALL
-            .iter()
-            .map(|mode| {
-                if *mode != OutputMode::Landscape && !has_vertical {
-                    "Turn on the vertical canvas in Settings ΓåÆ Video ΓåÆ Canvas.".to_string()
-                } else {
-                    crate::settings_ui::output_consequence_for(&self.settings, *mode)
-                }
-            })
-            .collect();
-        let tips: Vec<Option<&str>> = sizes.iter().map(|size| Some(size.as_str())).collect();
-        let enabled = [true, has_vertical, has_vertical];
-        let selected = OutputMode::ALL
-            .iter()
-            .position(|mode| *mode == self.settings.output)
-            .unwrap_or(0);
-        let detail = format!(
-            ", {}",
-            crate::settings_ui::output_sessions_text(&self.settings)
-        );
-        let picked = egui::Area::new(egui::Id::new(("canvas_header_output", dock.id())))
-            .fixed_pos(pos)
-            // Middle, not Foreground: above the dock body it belongs to, below a modal window
-            // (Settings) that may overlap the header.
-            .order(egui::Order::Middle)
-            .show(ui.ctx(), |ui| {
-                ui.set_width(width);
-                crate::settings_ui::segmented(
-                    ui,
-                    "canvas_header_mode",
-                    "Output mode",
-                    Some(&detail),
-                    &labels,
-                    selected,
-                    &enabled,
-                    &tips,
-                    font.clone(),
-                    theme::control_height(),
-                )
-            })
-            .inner;
-        if let Some(index) = picked {
-            self.set_output_mode(OutputMode::ALL[index]);
+    pub(super) fn canvas_header_switch(
+        &mut self,
+        ui: &mut egui::Ui,
+        bar: Rect,
+        dock: crate::layout::Dock,
+    ) {
+        let id = egui::Id::new(("canvas_header_output", dock.id()));
+        if let Some(mode) = super::canvas_output_switch_ui(ui, &self.settings, bar, id) {
+            self.set_output_mode(mode);
         }
     }
 
@@ -242,13 +195,13 @@ impl FerrousApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button("≡ƒôü")
+                        .small_button("📁")
                         .on_hover_text("Recordings: open the folder")
                         .clicked()
                     {
                         open_folder(&self.settings.record.folder);
                     }
-                    if ui.small_button("ΓÜÖ").on_hover_text("Settings").clicked() {
+                    if ui.small_button("⚙").on_hover_text("Settings").clicked() {
                         self.settings_win.open_with(&self.settings, &self.scenes);
                     }
                     if st.recording.active {
@@ -269,7 +222,7 @@ impl FerrousApp {
             });
             let streaming = self.engine.is_streaming();
             let label = if self.is_starting(StartKind::Stream) {
-                "StartingΓÇª"
+                "Starting…"
             } else if streaming {
                 "Stop Streaming"
             } else {
@@ -291,7 +244,7 @@ impl FerrousApp {
             }
             let recording = self.engine.is_recording();
             let label = if self.is_starting(StartKind::Record) {
-                "StartingΓÇª"
+                "Starting…"
             } else if recording {
                 "Stop Recording"
             } else {
@@ -390,11 +343,11 @@ impl FerrousApp {
             };
             let recording = self.engine.is_recording();
             let label = if self.is_starting(Start2::Record) {
-                "ΓÇª  Starting"
+                "…  Starting"
             } else if recording {
-                "Γûá  Stop Recording"
+                "■  Stop Recording"
             } else {
-                "ΓùÅ  Start Recording"
+                "●  Start Recording"
             };
             if big(ui, label, recording)
                 .on_hover_text("Saves a video of what's in the preview.")
@@ -404,7 +357,7 @@ impl FerrousApp {
             }
             let st = self.engine.status();
             let hint = if recording {
-                format!("RecordingΓÇª {}", fmt_duration(st.recording.elapsed))
+                format!("Recording… {}", fmt_duration(st.recording.elapsed))
             } else {
                 format!("Saves to {}", self.settings.record.folder.display())
             };
@@ -412,11 +365,11 @@ impl FerrousApp {
             ui.add_space(theme::row_gap());
             let streaming = self.engine.is_streaming();
             let label = if self.is_starting(Start2::Stream) {
-                "ΓÇª  Starting"
+                "…  Starting"
             } else if streaming {
-                "Γûá  Stop Streaming"
+                "■  Stop Streaming"
             } else {
-                "≡ƒôí  Go Live"
+                "📡  Go Live"
             };
             if big(ui, label, streaming)
                 .on_hover_text("Streams the preview to your streaming service.")
@@ -425,7 +378,7 @@ impl FerrousApp {
                 self.request_start(Start::Stream);
             }
             let hint = if streaming {
-                format!("LiveΓÇª {}", fmt_duration(st.streaming.elapsed))
+                format!("Live… {}", fmt_duration(st.streaming.elapsed))
             } else {
                 format!("To {}", self.settings.stream.service)
             };
@@ -466,7 +419,7 @@ impl FerrousApp {
                 (
                     secondary_action(
                         ui,
-                        Lead::Glyph("ΓÜÖ"),
+                        Lead::Glyph("⚙"),
                         "Settings",
                         false,
                         true,
@@ -475,7 +428,7 @@ impl FerrousApp {
                     .clicked(),
                     secondary_action(
                         ui,
-                        Lead::Glyph("≡ƒôü"),
+                        Lead::Glyph("📁"),
                         "Recordings",
                         false,
                         true,
@@ -489,7 +442,7 @@ impl FerrousApp {
             (
                 secondary_action(
                     ui,
-                    Lead::Glyph("ΓÜÖ"),
+                    Lead::Glyph("⚙"),
                     "Settings",
                     false,
                     true,
@@ -498,7 +451,7 @@ impl FerrousApp {
                 .clicked(),
                 secondary_action(
                     ui,
-                    Lead::Glyph("≡ƒôü"),
+                    Lead::Glyph("📁"),
                     "Recordings",
                     false,
                     true,
@@ -556,7 +509,7 @@ impl FerrousApp {
         };
         let replay = self.engine.is_replay_active();
         let label = if self.is_starting(StartKind::Replay) {
-            "StartingΓÇª"
+            "Starting…"
         } else if replay {
             "Stop Replay Buffer"
         } else {
@@ -602,7 +555,7 @@ impl FerrousApp {
         let vcam = self.engine.virtual_camera_status();
         let label = match vcam {
             None => "Start Virtual Camera".to_string(),
-            Some((true, _)) => "Stop Virtual Camera  ┬╖  in use".to_string(),
+            Some((true, _)) => "Stop Virtual Camera  ·  in use".to_string(),
             Some((false, _)) => "Stop Virtual Camera".to_string(),
         };
         let r = secondary_action(
@@ -614,7 +567,7 @@ impl FerrousApp {
             Vec2::new(ui.available_width(), row_h),
         )
         .on_hover_text(
-            "\"Ferrous Studio Virtual Camera\" (1080p30) for Zoom, Teams, Discord, browsersΓÇª Needs Windows 11 and the camera installed once (Tools ΓåÆ Install Virtual Camera).",
+            "\"Ferrous Studio Virtual Camera\" (1080p30) for Zoom, Teams, Discord, browsers… Needs Windows 11 and the camera installed once (Tools → Install Virtual Camera).",
         );
         if r.clicked() {
             if vcam.is_some() {
@@ -687,7 +640,10 @@ impl FerrousApp {
         }
     }
 
-    pub(super) fn run_preflight(&self, kind: crate::preflight::Kind) -> Vec<crate::preflight::Check> {
+    pub(super) fn run_preflight(
+        &self,
+        kind: crate::preflight::Kind,
+    ) -> Vec<crate::preflight::Check> {
         use crate::preflight::{self, ItemInfo};
         let items = self
             .edit_scene()
@@ -789,7 +745,7 @@ mod tests {
             "recording",
             &report(StopStatus::Stopped, 13_000_000, Some(0.2), None),
         );
-        assert!(text.starts_with("recording stopped ┬╖ "), "{text}");
+        assert!(text.starts_with("recording stopped · "), "{text}");
         assert!(text.contains("12.4 MB"), "{text}");
         assert!(text.contains("drift +0.2 ms"), "{text}");
         assert!(!is_error);
@@ -826,7 +782,7 @@ mod tests {
     fn a_cancelled_start_says_nothing_was_written() {
         let (text, is_error, _) =
             stop_summary("stream", &report(StopStatus::Cancelled, 0, None, None));
-        assert_eq!(text, "stream cancelled ┬╖ nothing written");
+        assert_eq!(text, "stream cancelled · nothing written");
         assert!(!is_error);
     }
 

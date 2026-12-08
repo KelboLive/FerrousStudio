@@ -7537,3 +7537,466 @@ mod output_switch_tests {
         );
     }
 }
+
+/// Headless egui tests for the surfaces that landed without coverage: the rail and page swap, the
+/// Home cards/banner/presets, the pending panel and the footer. A real `egui::Context` runs the
+/// app's own `SettingsWindow::show` and page methods; no window, no GPU, no engine. Assertions read
+/// the recorded text shapes (their wording and positions) and the draft/model the UI produced.
+#[cfg(test)]
+mod egui_surface_tests {
+    use super::*;
+
+    fn screen() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))
+    }
+
+    fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(screen()),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        let modifiers = egui::Modifiers::default();
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            },
+        ]
+    }
+
+    fn collect_texts(out: &egui::FullOutput, into: &mut Vec<(String, egui::Rect)>) {
+        fn walk(shape: &egui::Shape, into: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    into.push((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, into);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            walk(&clipped.shape, into);
+        }
+    }
+
+    fn texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        let mut all = Vec::new();
+        collect_texts(out, &mut all);
+        all
+    }
+
+    fn find_text(out: &egui::FullOutput, needle: &str, x_max: f32) -> Option<egui::Rect> {
+        texts(out)
+            .into_iter()
+            .find(|(text, rect)| text == needle && rect.center().x < x_max)
+            .map(|(_, rect)| rect)
+    }
+
+    /// A fixture whose values differ from every preset, so each preset click really writes rows.
+    fn fixture() -> Settings {
+        let mut s = Settings::default();
+        s.stream.service = "Custom".into();
+        s.stream.server = "rtmp://example.invalid/app".into();
+        s.stream.encoder.encoder = "hevc_nvenc".into();
+        s.stream.encoder.bitrate_kbps = 1234;
+        s.stream.encoder.rate_control = RateControl::Vbr;
+        s.stream.encoder.keyframe_interval_secs = 7;
+        s.video.base_width = 1280;
+        s.video.base_height = 720;
+        s.video.output_width = 1280;
+        s.video.output_height = 720;
+        s.video.fps = 30;
+        s.video.vertical = Some((1080, 1920));
+        s.record.same_as_stream = false;
+        s.record.format = RecordingFormat::Mp4;
+        s.record.encoder.rate_control = RateControl::Cbr;
+        s.record.encoder.bitrate_kbps = 1111;
+        s.record.encoder.quality = 30;
+        s.audio.desktop_device = Some("Speakers (Realtek)".into());
+        s.audio.mic_enabled = false;
+        s.ui.check_updates = false;
+        s.record.folder = std::path::PathBuf::from(r"D:\Clips");
+        s
+    }
+
+    fn known_facts() -> HardwareFacts {
+        HardwareFacts {
+            nvenc: true,
+            adapter: "GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)".into(),
+            vendor: ferrous_core::GpuVendor::Nvidia,
+        }
+    }
+
+    fn window_with(draft: Settings, tab: Tab) -> SettingsWindow {
+        let mut w = SettingsWindow::new();
+        w.open = true;
+        w.draft = draft.clone();
+        w.baseline = Some(settings_diff::Baseline::capture(&draft));
+        w.tab = tab;
+        w
+    }
+
+    fn run_settings(
+        ctx: &egui::Context,
+        w: &mut SettingsWindow,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let probe = ProbeState::Failed("headless: no FFmpeg probe".into());
+        let mut out = ctx.run_pass(raw_input(events), |ctx| {
+            let _ = w.show(ctx, &probe);
+        });
+        out.textures_delta.clear(); // no renderer in a test
+        out
+    }
+
+    fn run_ui(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        mut add: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(raw_input(events), |ui| add(ui));
+        out.textures_delta.clear(); // no renderer in a test
+        out
+    }
+
+    /// Every old horizontal tab is still one rail row, the rail has no `More`, and every row
+    /// opens the page whose header carries the same label. The click goes through `rail_item`'s
+    /// real response; the title assertion reads the painted header text, not a constant.
+    #[test]
+    fn every_rail_item_opens_its_page_and_none_is_more() {
+        let ctx = egui::Context::default();
+        let mut w = window_with(fixture(), Tab::Home);
+        // Two frames: the window settles its position and finishes fading in before it paints
+        // its labels (a first-run area is still animating on the very first pass).
+        let _ = run_settings(&ctx, &mut w, Vec::new());
+        let out = run_settings(&ctx, &mut w, Vec::new());
+        let header_left = texts(&out)
+            .into_iter()
+            .find(|(text, _)| text == "Settings")
+            .map(|(_, rect)| rect.left())
+            .expect("the Settings header is painted");
+        let rail_right = header_left + RAIL_W + theme::SPACE_XL;
+
+        // The rail's order is the page order, and each old tab appears exactly once.
+        let rail_tabs: Vec<Tab> = RAIL
+            .iter()
+            .flat_map(|group| group.items.iter().copied())
+            .collect();
+        assert_eq!(rail_tabs, TAB_ORDER);
+        for old in OLD_TABS {
+            assert_eq!(
+                rail_tabs.iter().filter(|tab| *tab == old).count(),
+                1,
+                "{old:?} is not reachable from the rail"
+            );
+        }
+
+        let mut last = out;
+        for tab in TAB_ORDER {
+            // The rail row clicks through the same response the app uses.
+            let pos = find_text(&last, tab.label(), rail_right)
+                .map(|rect| rect.center())
+                .unwrap_or_else(|| panic!("rail row {:?} is not painted", tab.label()));
+            let _ = run_settings(&ctx, &mut w, click_events(pos));
+            assert_eq!(
+                w.tab,
+                *tab,
+                "clicking {:?} must select its page",
+                tab.label()
+            );
+
+            // And that page paints its own title (same label) in the page column.
+            let page = run_settings(&ctx, &mut w, Vec::new());
+            let title = texts(&page)
+                .into_iter()
+                .find(|(text, rect)| text == tab.label() && rect.center().x > rail_right);
+            assert!(
+                title.is_some(),
+                "{:?} page did not paint its title",
+                tab.label()
+            );
+            assert!(
+                !texts(&page).iter().any(|(text, _)| text == "More"),
+                "the old More tab must not be painted"
+            );
+            last = page;
+        }
+    }
+
+    /// The canvas-header and Settings footer live outside the page body: switching pages keeps the
+    /// pending panel and the footer's widgets and counts identical.
+    #[test]
+    fn switching_pages_keeps_the_pending_panel_and_footer_stable() {
+        let mut w = window_with(fixture(), Tab::Stream);
+        w.draft.stream.service = "YouTube (RTMPS)".into();
+        w.draft.stream.encoder.bitrate_kbps = 4321;
+        w.show_diff = true;
+        let baseline = w.baseline.clone().unwrap();
+        let changes = settings_diff::diff(&baseline, &w.draft);
+        assert_eq!(changes.len(), 2, "two independent fields, two rows");
+        let summary = settings_diff::summary(&changes).to_string();
+
+        let ctx = egui::Context::default();
+        // Warm the window: its first pass is still fading in and paints no labels.
+        let _ = run_settings(&ctx, &mut w, Vec::new());
+        let footer = "Nothing is live until you press OK";
+        let counts = |out: &egui::FullOutput| {
+            let all = texts(out);
+            let count = |label: &str| all.iter().filter(|(text, _)| text == label).count();
+            (
+                all.iter().filter(|(text, _)| *text == summary).count(),
+                count(footer),
+                count("OK"),
+                count("Apply"),
+                count("Cancel"),
+                count("Revert all"),
+            )
+        };
+
+        let mut seen = None;
+        for tab in [Tab::Stream, Tab::Video, Tab::Audio] {
+            w.tab = tab;
+            let out = run_settings(&ctx, &mut w, Vec::new());
+            let here = counts(&out);
+            assert_eq!(
+                here,
+                (1, 1, 1, 1, 1, 2),
+                "{tab:?}: the summary once, the footer line once, the four actions and the \
+                 panel/footer pair of Revert all"
+            );
+            if let Some(before) = seen {
+                assert_eq!(here, before, "a page swap must not move the footer");
+            }
+            seen = Some(here);
+        }
+    }
+
+    /// The Home cards are painted from the fixture: the live values are the strings the person
+    /// reads, and all four cards are present.
+    #[test]
+    fn home_cards_paint_the_fixture_values() {
+        let mut w = window_with(fixture(), Tab::Home);
+        w.facts = known_facts();
+        let ctx = egui::Context::default();
+        let out = run_ui(&ctx, Vec::new(), |ui| w.home_page(ui));
+        let all = texts(&out);
+        let has = |needle: &str| {
+            all.iter().any(|(text, _)| text == needle)
+                || all.iter().any(|(text, _)| text.contains(needle))
+        };
+        for title in ["Hardware", "Output", "Audio", "Files & updates"] {
+            assert!(has(title), "missing {title} card");
+        }
+        assert!(has("NVIDIA GeForce RTX 4070 Ti SUPER"));
+        assert!(has("1280 × 720 · 30 fps"));
+        assert!(has("Custom"));
+        assert!(has("1234 kbps"));
+        assert!(
+            all.iter()
+                .any(|(text, _)| text.starts_with("MP4") && text.contains("1111 kbps")),
+            "the Recording row must read the fixture's container and encoder"
+        );
+        assert!(has("Speakers (Realtek)"));
+        assert!(has("Off"));
+        assert!(has("D:\\Clips"));
+        assert!(has("Manual only"));
+        assert!(has("NVENC available"));
+    }
+
+    /// The recommendation banner is absent exactly while the draft is on the recommendation, and
+    /// appears (with the field and both values) once one recommended field differs.
+    #[test]
+    fn the_recommendation_banner_only_appears_for_a_difference() {
+        let facts = known_facts();
+        let ctx = egui::Context::default();
+        let mut w = window_with(Settings::recommended(&facts), Tab::Home);
+        w.facts = facts.clone();
+        let out = run_ui(&ctx, Vec::new(), |ui| w.home_page(ui));
+        assert!(
+            !texts(&out)
+                .iter()
+                .any(|(text, _)| text.contains("differs from the recommendation")),
+            "an on-recommendation draft must not show the banner"
+        );
+
+        w.draft.stream.encoder.encoder = "libx264".into();
+        let out = run_ui(&ctx, Vec::new(), |ui| w.home_page(ui));
+        let all = texts(&out);
+        assert!(
+            all.iter()
+                .any(|(text, _)| text == "1 setting differs from the recommendation"),
+            "the banner is missing: {:?}",
+            all.iter().map(|(text, _)| text).collect::<Vec<_>>()
+        );
+        assert!(all
+            .iter()
+            .any(|(text, _)| text.contains("stream.encoder.encoder")));
+        assert!(all.iter().any(|(text, _)| text == "Review"));
+    }
+
+    /// The presets row paints five cards, and clicking each card's own button writes exactly the
+    /// rows `settings_diff` predicts for that preset.
+    #[test]
+    fn every_home_preset_paints_and_clicking_it_fills_the_pending_rows() {
+        assert_eq!(presets::all().len(), 5, "five preset cards");
+        let ctx = egui::Context::default();
+        for preset in presets::all() {
+            let base = fixture();
+            let mut w = window_with(base.clone(), Tab::Home);
+            let baseline = w.baseline.clone().unwrap();
+            let expected = settings_diff::diff(&baseline, &preset.applied(&base));
+            assert!(
+                !expected.is_empty(),
+                "{} must write at least one row",
+                preset.name
+            );
+
+            // Paint the row, find this card's button by its name and the button under it.
+            let out = run_ui(&ctx, Vec::new(), |ui| {
+                ui.set_width(1300.0);
+                w.home_presets(ui);
+            });
+            let all = texts(&out);
+            assert!(
+                all.iter().any(|(text, _)| text == preset.name),
+                "{} card is missing",
+                preset.name
+            );
+            let name_rect = all
+                .iter()
+                .find(|(text, _)| text == preset.name)
+                .map(|(_, rect)| *rect)
+                .unwrap();
+            let button = all
+                .iter()
+                .filter(|(text, rect)| {
+                    text == "Preview changes"
+                        && rect.top() > name_rect.bottom()
+                        && (rect.center().x - name_rect.center().x).abs() < 180.0
+                })
+                .min_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("{} has no Preview changes button", preset.name));
+
+            let _ = run_ui(&ctx, click_events(button.center()), |ui| {
+                ui.set_width(1300.0);
+                w.home_presets(ui);
+            });
+            assert_eq!(w.preset_id, Some(preset.id));
+            assert_eq!(
+                settings_diff::diff(&baseline, &w.draft),
+                expected,
+                "{} clicked the wrong pending rows",
+                preset.name
+            );
+        }
+    }
+
+    /// The pending panel is one row per changed field, Revert all restores the baseline, and the
+    /// footer's left text is not a second copy of the count.
+    #[test]
+    fn the_pending_panel_has_one_row_per_change_and_reverts_all() {
+        let mut draft = fixture();
+        let baseline = settings_diff::Baseline::capture(&draft);
+        draft.stream.service = "YouTube (RTMPS)".into();
+        draft.stream.encoder.bitrate_kbps = 4321;
+        let changes = settings_diff::diff(&baseline, &draft);
+        assert_eq!(changes.len(), 2, "one row per changed field");
+
+        let mut w = window_with(fixture(), Tab::Stream);
+        w.draft = draft.clone();
+        w.baseline = Some(baseline.clone());
+        w.show_diff = true;
+
+        let ctx = egui::Context::default();
+        let out = run_ui(&ctx, Vec::new(), |ui| {
+            ui.set_width(900.0);
+            w.pending_bar(ui, &changes);
+        });
+        let all = texts(&out);
+        for change in &changes {
+            assert!(
+                all.iter().any(|(text, _)| text == &change.label),
+                "row {} is missing",
+                change.label
+            );
+        }
+        assert_eq!(
+            all.iter().filter(|(text, _)| text == "→").count(),
+            changes.len(),
+            "the panel paints exactly one row per change"
+        );
+
+        let pos = all
+            .iter()
+            .find(|(text, _)| text == "Revert all")
+            .map(|(_, rect)| rect.center())
+            .expect("the pending panel's Revert all is painted");
+        let after_changes = settings_diff::diff(&baseline, &w.draft);
+        let _ = run_ui(&ctx, click_events(pos), |ui| {
+            ui.set_width(900.0);
+            w.pending_bar(ui, &after_changes);
+        });
+        assert_eq!(
+            w.draft,
+            baseline.settings().clone(),
+            "Revert all restores the baseline"
+        );
+        assert!(settings_diff::diff(&baseline, &w.draft).is_empty());
+        let empty = settings_diff::diff(&baseline, &w.draft);
+        let after = run_ui(&ctx, Vec::new(), |ui| {
+            ui.set_width(900.0);
+            w.pending_bar(ui, &empty);
+        });
+        assert!(
+            !texts(&after).iter().any(|(text, _)| text == "Revert all"),
+            "the panel disappears with nothing left to revert"
+        );
+    }
+
+    /// The footer's left text is its own sentence, never the change count the pending panel shows.
+    #[test]
+    fn the_footer_left_text_is_not_a_second_change_count() {
+        let mut w = window_with(fixture(), Tab::Stream);
+        w.draft.stream.encoder.bitrate_kbps = 4321;
+        let baseline = w.baseline.clone().unwrap();
+        let summary = settings_diff::summary(&settings_diff::diff(&baseline, &w.draft)).to_string();
+
+        let ctx = egui::Context::default();
+        let _ = run_settings(&ctx, &mut w, Vec::new());
+        let out = run_settings(&ctx, &mut w, Vec::new());
+        let all = texts(&out);
+        let footer_text = all
+            .iter()
+            .find(|(text, _)| text == "Nothing is live until you press OK")
+            .map(|(text, _)| text.clone())
+            .expect("the footer should say what OK does");
+        assert_ne!(footer_text, summary, "the footer is not the count again");
+        assert!(
+            !footer_text.contains("change"),
+            "the footer's left text is not a second change count"
+        );
+        assert_eq!(
+            all.iter().filter(|(text, _)| text == &summary).count(),
+            1,
+            "the count appears once, in the pending bar"
+        );
+    }
+}

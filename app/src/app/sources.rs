@@ -3,8 +3,8 @@
 //! Split out of `app` (see `docs/APP-SPLIT-PLAN.md`); the bodies are unchanged.
 
 // Child modules share the parent's imports and private helpers.
-use super::*;
 use super::scenes::Rename;
+use super::*;
 
 /// Choices in a source's right-click menu.
 #[derive(Clone, Copy, PartialEq)]
@@ -96,7 +96,7 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
         if ui
             .add_enabled(
                 m.can_raise,
-                egui::Button::new("Γåæ Raise").min_size(Vec2::new(half, 26.0)),
+                egui::Button::new("↑ Raise").min_size(Vec2::new(half, 26.0)),
             )
             .on_hover_text("Moves this source one layer up, in front of the one above it.")
             .on_disabled_hover_text("This source is already at the top of the list.")
@@ -108,7 +108,7 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
         if ui
             .add_enabled(
                 m.can_lower,
-                egui::Button::new("Γåô Lower").min_size(Vec2::new(half, 26.0)),
+                egui::Button::new("↓ Lower").min_size(Vec2::new(half, 26.0)),
             )
             .on_hover_text("Moves this source one layer down, behind the one below it.")
             .on_disabled_hover_text("This source is already at the bottom of the list.")
@@ -244,8 +244,8 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
         item(ui, "Center Horizontally", SourceAction::CenterHorizontally);
         item(ui, "Center Vertically", SourceAction::CenterVertically);
         ui.separator();
-        item(ui, "Rotate 90┬░ Clockwise", SourceAction::RotateCw);
-        item(ui, "Rotate 90┬░ Counter-clockwise", SourceAction::RotateCcw);
+        item(ui, "Rotate 90° Clockwise", SourceAction::RotateCw);
+        item(ui, "Rotate 90° Counter-clockwise", SourceAction::RotateCcw);
         ui.separator();
         item(ui, "Remove Crop", SourceAction::ResetCrop);
         item(ui, "Reset Transform", SourceAction::ResetTransform);
@@ -317,7 +317,7 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
     maybe(
         ui,
         true,
-        "RenameΓÇª                        F2",
+        "Rename…                        F2",
         SourceAction::Rename,
     );
     ui.separator();
@@ -328,69 +328,21 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
 
 impl FerrousApp {
     /// The Sources dock's editing-canvas switch: it decides which canvas the eye and the source
-    /// menu act on, and which canvas the Preview dock shows. It is not an output switch ΓÇö that is
-    /// the canvas header (or Settings ΓåÆ Stream), and this one can never contradict it: a canvas the
+    /// menu act on, and which canvas the Preview dock shows. It is not an output switch — that is
+    /// the canvas header (or Settings → Stream), and this one can never contradict it: a canvas the
     /// mode cannot output (or that does not exist) is disabled and says why.
     fn canvas_edit_switch(&mut self, ui: &mut egui::Ui) {
-        use ferrous_core::OutputMode;
-        let mode = self.settings.output;
-        let has_vertical = self.vertical_size().is_some();
-        // Landscape is the primary in Landscape and Both; Vertical is the primary alone, so the
-        // landscape canvas is not composed then. Land a broken Vertical-with-no-canvas profile on
-        // the canvas that does exist.
-        let landscape_enabled = mode != OutputMode::Vertical || !has_vertical;
-        let vertical_enabled = has_vertical;
-        let tips = [
-            if !landscape_enabled {
-                Some(
-                    "This profile outputs the 9:16 canvas only. Choose Both in Settings ΓåÆ Stream \
-                     to edit the 16:9 one.",
-                )
-            } else {
-                None
-            },
-            if !vertical_enabled {
-                Some(
-                    "The vertical canvas is off. Turn it on in Settings ΓåÆ Video ΓåÆ Canvas to edit \
-                     it.",
-                )
-            } else if mode == OutputMode::Landscape {
-                Some(
-                    "A vertical destination still uses this canvas. Editing it here changes what \
-                     that destination streams.",
-                )
-            } else {
-                None
-            },
-        ];
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-            ui.label(
-                RichText::new("Editing")
-                    .font(theme::font_ui(theme::TYPE_MICRO))
-                    .color(theme::muted()),
-            )
-            .on_hover_text(
-                "Which canvas the eye and the Transform commands edit. The Preview follows it.",
-            );
-            let selected = usize::from(self.editing_vertical());
-            if let Some(picked) = crate::settings_ui::segmented(
-                ui,
-                "sources_edit_canvas",
-                "Editing canvas",
-                None,
-                &["Landscape", "Vertical"],
-                selected,
-                &[landscape_enabled, vertical_enabled],
-                &tips,
-                theme::font_ui(theme::TYPE_MICRO),
-                theme::control_height_compact(),
-            ) {
-                self.edit_vertical = picked == 1;
-                // Switching is navigation, not a scene write: draw the other canvas this frame.
-                ui.ctx().request_repaint();
-            }
-        });
+        let picked = super::canvas_edit_switch_ui(
+            ui,
+            self.settings.output,
+            self.vertical_size().is_some(),
+            self.editing_vertical(),
+        );
+        if let Some(vertical) = picked {
+            self.edit_vertical = vertical;
+            // Switching is navigation, not a scene write: draw the other canvas this frame.
+            ui.ctx().request_repaint();
+        }
         ui.add_space(theme::SPACE_XS);
     }
 
@@ -630,10 +582,10 @@ impl FerrousApp {
                                 };
                                 let eye_tip = match (vis_here, vis_other) {
                                     (true, Some(false)) => {
-                                        format!("Visible here ┬╖ hidden on {other_name}")
+                                        format!("Visible here · hidden on {other_name}")
                                     }
                                     (false, Some(true)) => {
-                                        format!("Hidden here ┬╖ visible on {other_name}")
+                                        format!("Hidden here · visible on {other_name}")
                                     }
                                     (false, Some(false)) => "Hidden on both canvases".to_string(),
                                     _ => "Show / hide".to_string(),
@@ -700,22 +652,29 @@ impl FerrousApp {
                         if toggle_vertical.is_none() {
                             toggle_vertical = toggle_eye.filter(|_| editing_vertical);
                         }
+                        let edit_scene = self.edit_index();
                         if let Some(id) = toggle_vertical {
-                            if let Some((w, h)) = self.vertical_size() {
-                                let (mw, mh) = self.canvas_size();
-                                if let Some(p) = self.edit_scene_mut().vertical_placement_mut(
-                                    id,
-                                    (w as u32, h as u32),
-                                    (mw as u32, mh as u32),
-                                ) {
-                                    p.visible = !p.visible;
-                                }
-                            }
-                        } else if toggle_eye.is_some() {
+                            let vertical = self.vertical_size().map(|(w, h)| (w as u32, h as u32));
+                            let (mw, mh) = self.canvas_size();
+                            super::toggle_source_visibility(
+                                &mut self.scenes,
+                                edit_scene,
+                                id,
+                                true,
+                                vertical,
+                                (mw as u32, mh as u32),
+                            );
+                        } else if let Some(id) = toggle_eye {
                             // Landscape: the item's own visible flag, as before.
-                            if let Some(item) = self.item_mut(id) {
-                                item.visible = !item.visible;
-                            }
+                            let (mw, mh) = self.canvas_size();
+                            super::toggle_source_visibility(
+                                &mut self.scenes,
+                                edit_scene,
+                                id,
+                                false,
+                                None,
+                                (mw as u32, mh as u32),
+                            );
                         }
                         if let Some(name) = rename_done {
                             if !name.is_empty() {
@@ -784,11 +743,11 @@ impl FerrousApp {
                 {
                     self.move_selected(-1);
                 }
-                if tb.button(ui, "Γå╢", "Undo (Ctrl+Z)", can_undo).clicked() {
+                if tb.button(ui, "↶", "Undo (Ctrl+Z)", can_undo).clicked() {
                     self.undo_edit();
                 }
                 if tb
-                    .button(ui, "Γå╖", "Redo (Ctrl+Shift+Z)", can_redo)
+                    .button(ui, "↷", "Redo (Ctrl+Shift+Z)", can_redo)
                     .clicked()
                 {
                     self.redo_edit();
@@ -799,7 +758,10 @@ impl FerrousApp {
 
     /// A new source of `kind` with sensible defaults. `None` if the user
     /// cancelled a file picker.
-    pub(super) fn make_source(&mut self, kind: &crate::add_source::Kind) -> Option<(String, SourceConfig)> {
+    pub(super) fn make_source(
+        &mut self,
+        kind: &crate::add_source::Kind,
+    ) -> Option<(String, SourceConfig)> {
         use crate::add_source::Kind;
         let (cw, ch) = self.canvas_size();
         Some(match kind {
@@ -1047,7 +1009,7 @@ impl FerrousApp {
                     .unwrap_or_default();
                 self.edit_scene_mut().items.retain(|i| i.id != id);
                 self.selected = None;
-                self.toast_undo(format!("Removed ΓÇ£{name}ΓÇ¥"));
+                self.toast_undo(format!("Removed “{name}”"));
                 if self.props_win == Some(id) {
                     self.props_win = None;
                 }
@@ -1349,21 +1311,21 @@ impl FerrousApp {
         );
         let tiles: [(&str, &str, Kind, &str); 6] = [
             (
-                "≡ƒûÑ",
+                "🖥",
                 "My screen",
                 Kind::Display,
                 "Everything on your monitor.",
             ),
-            ("≡ƒ¬ƒ", "A window", Kind::Window, "One program's window."),
+            ("🪟", "A window", Kind::Window, "One program's window."),
             (
-                "≡ƒÄ«",
+                "🎮",
                 "A game",
                 Kind::Game,
                 "A game that's running (best quality for games).",
             ),
-            ("≡ƒô╖", "Camera", Kind::Camera, "A webcam or capture card."),
-            ("≡ƒöñ", "Text", Kind::Text, "A caption or title."),
-            ("≡ƒû╝", "Picture", Kind::Image, "A logo or any image file."),
+            ("📷", "Camera", Kind::Camera, "A webcam or capture card."),
+            ("🔤", "Text", Kind::Text, "A caption or title."),
+            ("🖼", "Picture", Kind::Image, "A logo or any image file."),
         ];
         let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
         let mut pick = None;
@@ -1411,7 +1373,7 @@ impl FerrousApp {
                 }
             });
         }
-        if ui.small_button("More kindsΓÇª").clicked() {
+        if ui.small_button("More kinds…").clicked() {
             self.open_add_source();
         }
         if let Some(k) = pick {
