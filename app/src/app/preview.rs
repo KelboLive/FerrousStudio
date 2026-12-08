@@ -4,6 +4,7 @@
 
 // Child modules share the parent's imports and private helpers.
 use super::*;
+use super::sources::source_menu;
 
 /// One canvas gesture: which item it edits and the module state doing the work.
 ///
