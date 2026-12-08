@@ -80,6 +80,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $script:KnownStages = @('gate', 'bench', 'budget', 'probe', 'soak', 'summary')
 $script:RepoRoot = Split-Path -Parent $PSScriptRoot
+# GPU cross-check helpers: whole-GPU nvidia-smi plus the process list, and the per-engine sampler
+# the probes use. See the header of tools/lib/gpu.ps1.
+. (Join-Path $PSScriptRoot 'lib\gpu.ps1')
 $script:LogPath = $null
 $script:Checks = New-Object System.Collections.Generic.List[object]
 $script:Results = [ordered]@{}
@@ -742,8 +745,17 @@ function Invoke-ProbeStage {
                 $measured = @([regex]::Matches($out, '(?m)^RESULT=[^\r\n]*') | ForEach-Object { $_.Value }) -join '; '
             }
         }
+        if ($probe.Name -eq 'idle' -or $probe.Name -eq 'hover') {
+            # Every GPU stage records both instruments: the status-checked per-engine counters (with
+            # the discarded count) and the whole-GPU nvidia-smi figure with the other GPU processes.
+            $gpuLines = @([regex]::Matches($out, '(?m)^(gpu method|other GPU processes|whole-GPU|gpu counter validity)[^\r\n]*') |
+                    ForEach-Object { $_.Value } | Select-Object -First 3)
+            if ($gpuLines.Count -gt 0) {
+                $measured = (@($measured, ($gpuLines -join '; ')) | Where-Object { $_ }) -join '; '
+            }
+        }
         if (-not $measured) { $measured = $r.Result }
-        if ($measured.Length -gt 260) { $measured = $measured.Substring(0, 257) + '...' }
+        if ($measured.Length -gt 380) { $measured = $measured.Substring(0, 377) + '...' }
         $shot = if ($r.Shot) { $r.Shot.Path } else { '' }
         $artefact = (@($r.Log, $shot, (Join-Path $dir "$($probe.Name).json")) | Where-Object { $_ }) -join '; '
         Add-Row $stage @($probe.Name, $verdict, ($measured -replace '\|', '/'), $probe.Gate, $artefact)
@@ -913,25 +925,31 @@ function Test-Prerequisites {
     }
     else {
         try {
-            $gpuLine = (& nvidia-smi --query-gpu=name,driver_version,utilization.gpu,utilization.encoder --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
-            $computes = @(& nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>$null)
-            $fields = @($gpuLine -split ',' | ForEach-Object { $_.Trim() })
+            $whole = Read-WholeGpu 0
+            if (-not $whole.Available) { throw $whole.Error }
             $script:GpuInfo = [pscustomobject]@{
-                Name = $fields[0]; Driver = $fields[1]; GpuPercent = $fields[2]; EncoderPercent = $fields[3]
+                Name           = $whole.Name
+                Driver         = $whole.Driver
+                GpuPercent     = $whole.Percent
+                EncoderPercent = $whole.EncoderPercent
+                OnlyUserApp    = $whole.OnlyUserApp
+                OtherProcesses = @($whole.OtherProcesses | ForEach-Object {
+                        [pscustomobject]@{ Pid = $_.Pid; Name = $_.Name; System = $_.IsSystem }
+                    })
             }
-            $busy = @($computes | Where-Object { $_ -and $_ -notmatch '^\s*$' })
-            $enc = 0.0
-            [void][double]::TryParse(($fields[3] -replace '[^0-9.]', ''), [ref]$enc)
-            if ($busy.Count -gt 0) {
-                Add-Check 'GPU idle / NVENC free' 'FAIL' ($busy -join '; ')
-                $failures.Add("GPU has compute processes: $($busy -join '; ')")
+            $otherUsers = @($whole.OtherUserProcesses)
+            if ($otherUsers.Count -gt 0) {
+                $list = (@($otherUsers | Select-Object -First 8 | ForEach-Object { "{0} ({1})" -f $_.Pid, (Split-Path -Leaf $_.Name) }) -join ', ')
+                Add-Check 'GPU idle / NVENC free' 'FAIL' ("other GPU processes: {0}{1}" -f $list, $(if ($otherUsers.Count -gt 8) { " +$($otherUsers.Count - 8) more" } else { '' }))
+                $failures.Add("other GPU processes are running: $list")
             }
-            elseif ($enc -gt 1.0) {
-                Add-Check 'GPU idle / NVENC free' 'FAIL' "encoder utilization $($fields[3]) %"
-                $failures.Add("the GPU encoder is busy ($($fields[3]) %)")
+            elseif ($whole.EncoderPercent -gt 1.0) {
+                Add-Check 'GPU idle / NVENC free' 'FAIL' "encoder utilization $($whole.EncoderPercent) %"
+                $failures.Add("the GPU encoder is busy ($($whole.EncoderPercent) %)")
             }
             else {
-                Add-Check 'GPU idle / NVENC free' 'PASS' "$($fields[0]) $($fields[1]), encoder $($fields[3]) %"
+                Add-Check 'GPU idle / NVENC free' 'PASS' ("{0} {1}, encoder {2} %, whole-GPU {3} %, no other non-system GPU process" -f
+                    $whole.Name, $whole.Driver, $whole.EncoderPercent, $whole.Percent)
             }
         }
         catch {

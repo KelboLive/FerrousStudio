@@ -12,6 +12,10 @@ param(
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 . (Join-Path $PSScriptRoot "lib\window.ps1")
+# GPU sampling: status-checked per-engine counters (instance set re-enumerated every sample,
+# invalid samples discarded and counted) plus whole-GPU nvidia-smi. The old summed
+# `Get-Counter '\GPU Engine(*)'` read produced 88 % for 4 % of work when its instances churned.
+. (Join-Path $PSScriptRoot "lib\gpu.ps1")
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -42,25 +46,43 @@ try {
     [H]::SetForegroundWindow($h) | Out-Null
     $x0 = $win.OriginX; $y0 = $win.OriginY; $w = $win.Width; $hh = $win.Height
     "window: ${w}x${hh} at $x0,$y0"
+    $sampler = New-GpuEngineSampler $p.Id
+    $gpuInfo = Read-WholeGpu $p.Id
+    "gpu method: $(Select-GpuMethod $gpuInfo)"
+    "other GPU processes: $(Format-OtherGpuProcesses $gpuInfo)"
     Start-Sleep -Seconds $SettleSeconds
 
     function Sample-Phase([string]$name, [scriptblock]$move) {
         $vals = New-Object System.Collections.Generic.List[double]
+        $wholeVals = New-Object System.Collections.Generic.List[double]
+        $discarded = 0
+        $engineSamples = 0
         $end = (Get-Date).AddSeconds($SampleSeconds)
         $i = 0
         while ((Get-Date) -lt $end) {
             & $move $i
             $i++
-            $s = (Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples |
-                 Where-Object { $_.InstanceName -like "*pid_$($p.Id)*" } |
-                 Measure-Object -Property CookedValue -Sum
-            $vals.Add([math]::Round($s.Sum, 2))
+            $gpu = Read-GpuEngineSampler $sampler
+            $whole = Read-WholeGpu $p.Id
+            $discarded += $gpu.Invalid
+            $engineSamples += $gpu.Total
+            $vals.Add([math]::Round($gpu.Sum, 2))
+            if ($whole.Available) { $wholeVals.Add($whole.Percent) }
             Start-Sleep -Milliseconds 250
         }
         $m = ($vals | Measure-Object -Average).Average
         $mx = ($vals | Measure-Object -Maximum).Maximum
-        [pscustomobject]@{ phase = $name; samples = $vals.Count; mean = [math]::Round($m, 2); max = $mx }
-        $vals | ForEach-Object { "$name,$_" } | Set-Content (Join-Path $OutDir "samples-$name.csv")
+        $wholeMean = if ($wholeVals.Count -gt 0) { [math]::Round(($wholeVals | Measure-Object -Average).Average, 2) } else { $null }
+        $pct = if ($engineSamples -gt 0) { [math]::Round(100.0 * $discarded / $engineSamples, 2) } else { 100.0 }
+        [pscustomobject]@{
+            phase = $name; samples = $vals.Count; mean = [math]::Round($m, 2); max = $mx
+            wholeGpu = $wholeMean; discarded = $discarded; engineSamples = $engineSamples; invalidPct = $pct
+        }
+        $lines = for ($j = 0; $j -lt $vals.Count; $j++) {
+            $wholeValue = if ($j -lt $wholeVals.Count) { $wholeVals[$j] } else { '' }
+            "$name,$($vals[$j]),$wholeValue"
+        }
+        $lines | Set-Content (Join-Path $OutDir "samples-$name.csv")
     }
 
     $parked = { param($i) }
@@ -88,6 +110,19 @@ try {
     "idle : mean $($idle.mean) %  max $($idle.max) %"
     "hover: mean $($hover.mean) %  max $($hover.max) %"
     "delta: mean $([math]::Round($hover.mean - $idle.mean,2)) pp  max $([math]::Round($hover.max - $idle.max,2)) pp"
+    $discarded = $idle.discarded + $hover.discarded
+    $engineSamples = $idle.engineSamples + $hover.engineSamples
+    $invalidPct = if ($engineSamples -gt 0) { [math]::Round(100.0 * $discarded / $engineSamples, 2) } else { 100.0 }
+    "whole-GPU: idle $($idle.wholeGpu) %  hover $($hover.wholeGpu) % (nvidia-smi)"
+    "gpu counter validity: discarded $discarded of $engineSamples engine samples ($invalidPct %)"
+    if ($invalidPct -gt 5.0) {
+        if ($gpuInfo.OnlyUserApp -and $gpuInfo.Available) {
+            "WARN: per-engine counters are not usable this run; the app is the only non-system GPU process, so use the whole-GPU figures above"
+        } else {
+            "FAIL: more than 5 % of engine samples were invalid and there is no attributable whole-GPU fallback"
+            $script:HoverFail = $true
+        }
+    }
 }
 finally {
     [H]::SetCursorPos(5, 5) | Out-Null
@@ -100,3 +135,4 @@ finally {
         if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     }
 }
+if ($script:HoverFail) { exit 2 }

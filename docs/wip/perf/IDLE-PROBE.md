@@ -148,3 +148,26 @@ pwsh -File tools/idle-probe.ps1 -SelfTest
   active scene uses a WGC Display Capture and the probe needs a DXGI source.
 - `-SelfTest` unchanged: the GPU Engine category is present, this PowerShell pid reads 0 engines /
   0.00 %, DWM is the positive control, and the profile clone takes `preview_enabled=false`.
+
+## Correction (2026-12-08): the per-engine counter is not a share of the GPU
+
+Every percentage in this file was read from `GPU Engine(*)\Utilization Percentage`, which on D3D12 is a
+**scheduling** counter, not card utilisation. Measured together, same run, same window, **0 of 2,736
+samples discarded**:
+
+| phase | per-engine counter | whole-GPU (`nvidia-smi`) |
+|---|---|---|
+| idle, preview closed | 0.18 % | **0.00 %** |
+| idle, preview open | 41.66 % | **2.10 %** |
+| pointer sweep | 56.13 % | **2.42 %** (+0.32 pp) |
+| maximised, live preview | - | **4.0 %** |
+
+So the app's real cost with a live preview is **~2 % windowed and ~4 % maximised**, and the 9.84 % /
+11.85 % / 14.44 % / 49 % figures are **superseded** - they are not percentages of the card. The
+*relative* comparisons they were used for (preview off vs on, still vs live, sweep vs idle) remain
+directionally valid because both sides came from the same counter.
+
+`tools/lib/gpu.ps1` now: reads one `PerformanceCounter` per instance with the instance set
+re-enumerated every sample, validates each sample (provider rejection, delta window < 0.2 s, value
+outside 0..100), **fails a run that discards more than 5 %**, and reports whole-GPU beside it with the
+process list. A probe that cannot measure no longer passes.

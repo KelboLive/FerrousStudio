@@ -109,6 +109,9 @@ $inv = [Globalization.CultureInfo]::InvariantCulture
 
 # The real top-level window: the tray wrapper makes Process.MainWindowHandle the 0x0 helper.
 . (Join-Path $PSScriptRoot "lib\window.ps1")
+# GPU sampling: status-checked per-engine counters, re-enumerated every sample, plus whole-GPU
+# nvidia-smi. See the header of lib/gpu.ps1 for why both are reported.
+. (Join-Path $PSScriptRoot "lib\gpu.ps1")
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -118,6 +121,8 @@ $script:Warn = 0
 $script:Apps = [System.Collections.Generic.List[object]]::new()
 $script:LockPath = Join-Path ([IO.Path]::GetTempPath()) "ferrous-idle-probe.lock"
 $script:SavedCursor = $null
+$script:WholeSeries = $null
+$script:WholeInfo = $null
 $script:OldPerfLog = $null
 $script:OldConfigDir = $null
 
@@ -364,90 +369,95 @@ function Get-ParkPoint($Rect) {
 }
 
 # ---------------------------------------------------------------- GPU counters
-# One PerformanceCounter per GPU Engine instance path, so a stale path only drops that engine
-# instead of aborting a wildcard query (the GPU Engine category does that intermittently).
-
-function Get-InstancePid([string]$Name) {
-    if ($Name -match '^pid_(\d+)_') { return [int]$Matches[1] }
-    return 0
-}
+# The sampler itself is lib/gpu.ps1: one PerformanceCounter per GPU Engine instance path, the
+# instance set re-enumerated on every sample, and every sample validated (provider rejection, short
+# delta window, value outside 0..100) and counted as invalid when discarded. The old summed
+# `Get-Counter '\GPU Engine(*)'` reading is gone: when its instances churned it returned 88 % for a
+# second and 99 % for 4 % of work (docs/wip/perf/IDLE-PROBE.md, "Counter validity").
+# A whole-GPU nvidia-smi series runs beside it (Start-WholeGpuSeries).
 
 function New-GpuCounterSet([int]$ProcessId, [string]$Label) {
-    return [pscustomobject]@{
-        Pid       = $ProcessId
-        Label     = $Label
-        Counters  = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
-        Available = $false
-        LastError = ""
-    }
+    return (New-GpuEngineSampler $ProcessId)
 }
 
 function Update-GpuCounterSet($Set) {
-    if ($Set.Pid -le 0) { return $false }
-    try {
-        $names = @([System.Diagnostics.PerformanceCounterCategory]::new('GPU Engine').GetInstanceNames())
-    } catch {
-        $Set.LastError = $_.Exception.Message
-        return $false
-    }
-    $Set.Available = $true
-    $wanted = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($name in $names) {
-        if ((Get-InstancePid $name) -ne $Set.Pid) { continue }
-        [void]$wanted.Add($name)
-        if ($Set.Counters.ContainsKey($name)) { continue }
-        $counter = $null
-        try {
-            $counter = [System.Diagnostics.PerformanceCounter]::new(
-                'GPU Engine', 'Utilization Percentage', $name, $true)
-            [void]$counter.NextValue()   # prime: the first read has no delta
-            $Set.Counters[$name] = $counter
-        } catch {
-            if ($counter) { try { $counter.Dispose() } catch { } }
-            $Set.LastError = $_.Exception.Message
-        }
-    }
-    foreach ($name in @($Set.Counters.Keys)) {
-        if ($wanted.Contains($name)) { continue }
-        try { $Set.Counters[$name].Dispose() } catch { }
-        [void]$Set.Counters.Remove($name)
-    }
-    return $true
+    return [void](Update-GpuEngineSampler $Set)
 }
 
 function Read-GpuCounterSet($Set) {
-    $sum = 0.0
-    $max = 0.0
-    $engines = 0
-    foreach ($name in @($Set.Counters.Keys)) {
-        $counter = $Set.Counters[$name]
-        try {
-            $value = [double]$counter.NextValue()
-        } catch {
-            try { $counter.Dispose() } catch { }
-            [void]$Set.Counters.Remove($name)
-            continue
-        }
-        if ($value -lt 0 -or $value -gt 100) { continue }
-        $engines++
-        $sum += $value
-        if ($value -gt $max) { $max = $value }
-    }
-    return [pscustomobject]@{
-        Sum       = $sum
-        Max       = $max
-        Engines   = $engines
-        Available = $Set.Available
-        Error     = $Set.LastError
-    }
+    return (Read-GpuEngineSampler $Set)
 }
 
 function Dispose-GpuCounterSet($Set) {
-    if ($null -eq $Set) { return }
-    foreach ($counter in $Set.Counters.Values) {
-        try { $counter.Dispose() } catch { }
+    Dispose-GpuEngineSampler $Set
+}
+
+# ---------------------------------------------------------------- whole-GPU series
+# nvidia-smi cannot be called from the sampling loop without stalling a pointer sweep, so it runs
+# in a job at 1 Hz and the phase stats are taken from its rows inside the phase's sample window.
+
+function Start-WholeGpuSeries([string]$Directory) {
+    $exe = Get-NvidiaSmiPath
+    if (-not $exe) { return $null }
+    $csv = Join-Path $Directory "whole-gpu.csv"
+    if (Test-Path -LiteralPath $csv) { Remove-Item -LiteralPath $csv -Force }
+    $job = Start-Job -ArgumentList $exe, $csv -ScriptBlock {
+        param($smi, $out)
+        'ticks,util,encoder' | Set-Content -LiteralPath $out
+        while ($true) {
+            $util = ''; $enc = ''
+            try {
+                $line = @(& $smi --query-gpu=utilization.gpu,utilization.encoder --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+                if ($line -and $line[0]) {
+                    $f = @($line[0] -split ',' | ForEach-Object { $_.Trim() })
+                    if ($f.Count -ge 2) { $util = $f[0]; $enc = $f[1] }
+                }
+            } catch { }
+            if ($util -ne '') {
+                try {
+                    Add-Content -LiteralPath $out -Value ("{0},{1},{2}" -f [DateTime]::UtcNow.Ticks, $util, $enc)
+                } catch { }
+            }
+            Start-Sleep -Milliseconds 1000
+        }
     }
-    $Set.Counters.Clear()
+    Start-Sleep -Milliseconds 400
+    return [pscustomobject]@{ Job = $job; Csv = $csv; Available = $true }
+}
+
+function Stop-WholeGpuSeries($Series) {
+    if ($null -eq $Series) { return }
+    try { Stop-Job -Job $Series.Job -ErrorAction SilentlyContinue } catch { }
+    try { Remove-Job -Job $Series.Job -Force -ErrorAction SilentlyContinue } catch { }
+}
+
+function Read-WholeGpuSeries($Series) {
+    if ($null -eq $Series -or -not (Test-Path -LiteralPath $Series.Csv)) { return @() }
+    $rows = [System.Collections.Generic.List[object]]::new()
+    foreach ($line in @(Get-Content -LiteralPath $Series.Csv -ErrorAction SilentlyContinue)) {
+        if (-not $line -or $line -match '^ticks') { continue }
+        $f = @($line -split ',')
+        if ($f.Count -lt 2) { continue }
+        $ticks = 0L
+        if (-not [long]::TryParse($f[0], [ref]$ticks)) { continue }
+        $util = 0.0
+        if (-not [double]::TryParse($f[1], [Globalization.NumberStyles]::Float, $inv, [ref]$util)) { continue }
+        $rows.Add([pscustomobject]@{ At = [datetime]::new($ticks, [DateTimeKind]::Utc); Percent = $util })
+    }
+    return $rows
+}
+
+function Get-WholeGpuStats($Series, [datetime]$From, [datetime]$To) {
+    $all = @(Read-WholeGpuSeries $Series)
+    $in = @($all | Where-Object { $_.At -ge $From -and $_.At -le $To })
+    if ($in.Count -eq 0) { return $null }
+    return (Get-Stats ($in | ForEach-Object { $_.Percent }))
+}
+
+function Get-LatestWholeGpu($Series) {
+    $all = @(Read-WholeGpuSeries $Series)
+    if ($all.Count -eq 0) { return $null }
+    return $all[$all.Count - 1]
 }
 
 # ---------------------------------------------------------------- process sampler
@@ -465,7 +475,6 @@ function New-ProcessSampler([int]$ProcessId, [string]$Label) {
         CpuSeconds = $cpu
         At        = [datetime]::UtcNow
         Reads     = 0
-        EnumEvery = 5
         Label     = $Label
     }
 }
@@ -487,9 +496,8 @@ function Read-ProcessSample($Sampler) {
     $Sampler.CpuSeconds = $cpu
     $Sampler.At = $now
     $Sampler.Reads++
-    if (($Sampler.Reads % $Sampler.EnumEvery) -eq 1) {
-        [void](Update-GpuCounterSet $Sampler.Gpu)
-    }
+    # Read-GpuCounterSet re-enumerates the instance set on every call: a churned engine path is
+    # dropped/primed there, which is what keeps an invalid delta out of the sum.
     $gpu = Read-GpuCounterSet $Sampler.Gpu
     $ws = $null
     try { $ws = [Math]::Round($process.WorkingSet64 / 1MB, 2) } catch { }
@@ -499,6 +507,8 @@ function Read-ProcessSample($Sampler) {
         GpuPct     = [Math]::Round($gpu.Sum, 3)
         GpuMaxPct  = [Math]::Round($gpu.Max, 3)
         GpuEngines = $gpu.Engines
+        GpuInvalid = $gpu.Invalid
+        GpuSamples = $gpu.Total
         CpuPct     = if ($null -ne $cpuPct) { [Math]::Round($cpuPct, 3) } else { $null }
         WsMb       = $ws
         Available  = $gpu.Available
@@ -838,12 +848,16 @@ function Measure-Instance($Context, [double]$Seconds, [bool]$Sweep) {
                     $Context.Name, $Context.Sampler.Gpu.LastError)
             }
             $dwmSample = Read-ProcessSample $Context.DwmSampler
+            $whole = Get-LatestWholeGpu $script:WholeSeries
             $rows.Add([pscustomobject]@{
                 Phase      = $Context.Name
                 At         = $sample.At
                 GpuPct     = $sample.GpuPct
                 GpuMaxPct  = $sample.GpuMaxPct
                 GpuEngines = $sample.GpuEngines
+                GpuInvalid = $sample.GpuInvalid
+                GpuSamples = $sample.GpuSamples
+                WholeGpuPct = if ($whole) { $whole.Percent } else { $null }
                 CpuPct     = $sample.CpuPct
                 WsMb       = $sample.WsMb
                 DwmGpuPct  = if ($null -ne $dwmSample) { $dwmSample.GpuPct } else { $null }
@@ -898,6 +912,14 @@ function New-PhaseResult($Context, $Measurement, $LogSummary) {
     $ws = Get-Stats ($rows | ForEach-Object { $_.WsMb })
     $dwm = Get-Stats ($rows | ForEach-Object { $_.DwmGpuPct })
     $engines = Get-Stats ($rows | ForEach-Object { $_.GpuEngines })
+    $whole = Get-Stats ($rows | ForEach-Object { $_.WholeGpuPct })
+    $discarded = 0
+    $engineSamples = 0
+    foreach ($row in $rows) {
+        if ($null -ne $row.GpuInvalid) { $discarded += [int]$row.GpuInvalid }
+        if ($null -ne $row.GpuSamples) { $engineSamples += [int]$row.GpuSamples }
+    }
+    $invalidFraction = if ($engineSamples -gt 0) { [Math]::Round($discarded / $engineSamples, 4) } else { $null }
     $pointerHz = $null
     if ($Measurement.Seconds -gt 0) {
         $pointerHz = [Math]::Round($Measurement.PointerCalls / $Measurement.Seconds, 1)
@@ -916,6 +938,12 @@ function New-PhaseResult($Context, $Measurement, $LogSummary) {
         }
         gpu           = $gpu
         gpuEngines    = $engines
+        gpuInvalid    = [ordered]@{
+            discarded = $discarded
+            engineSamples = $engineSamples
+            fraction  = $invalidFraction
+        }
+        wholeGpu      = $whole
         cpu           = $cpu
         workingSetMB  = $ws
         dwmGpu        = $dwm
@@ -1138,6 +1166,10 @@ try {
     }
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $script:SavedCursor = Save-Cursor
+    # Whole-GPU nvidia-smi at 1 Hz for every phase (the per-process counters are the gate; this is
+    # the independent absolute number, and the process list says whether it can be attributed).
+    $script:WholeSeries = Start-WholeGpuSeries $OutDir
+    $script:WholeInfo = $null
 
     $phases = [System.Collections.Generic.List[object]]::new()
     $allRows = [System.Collections.Generic.List[object]]::new()
@@ -1165,6 +1197,7 @@ try {
     try {
         $openRun = Measure-Instance $openCtx $phaseSeconds $false
         $openLog = Read-LogWindow $openCtx.LogPath $openCtx.LogOffset
+        $script:WholeInfo = Read-WholeGpu $openCtx.Process.Id
         $phases.Add((New-PhaseResult $openCtx $openRun $openLog))
         foreach ($row in $openRun.Rows) { $allRows.Add($row) }
         Write-Host ("  {0} samples, GPU mean {1} %" -f $phases[1].samples, (Format-Num $phases[1].gpu.mean))
@@ -1183,6 +1216,8 @@ try {
     } finally {
         Close-MeasuredInstance $openCtx
     }
+    Stop-WholeGpuSeries $script:WholeSeries
+    $script:WholeSeries = $null
 
     # --- gates
     Write-Host ""
@@ -1193,6 +1228,32 @@ try {
     Add-Check "gpu counters" $(if ($countersOk) { "PASS" } else { "FAIL" }) `
         ("per-process GPU Engine sum read in all three phases ({0}/{1}/{2} samples)" -f
             $closed.samples, $open.samples, $sweep.samples)
+
+    # Counter validity: every per-engine sample is checked before it is used. Discarded are
+    # provider-rejected samples, delta windows under 0.2 s (the churn case that reads 99 % for 4 %
+    # of work) and values outside 0..100. More than 5 % discarded means the run cannot measure.
+    $discarded = [int]$closed.gpuInvalid.discarded + [int]$open.gpuInvalid.discarded + [int]$sweep.gpuInvalid.discarded
+    $engineSamples = [int]$closed.gpuInvalid.engineSamples + [int]$open.gpuInvalid.engineSamples + [int]$sweep.gpuInvalid.engineSamples
+    $invalidPct = if ($engineSamples -gt 0) { 100.0 * $discarded / $engineSamples } else { 100.0 }
+    $validityDetail = ("discarded {0} of {1} engine samples ({2:N1} %); provider rejection, delta window < 0.2 s, value outside 0..100" -f
+        $discarded, $engineSamples, $invalidPct)
+    $wholeUsable = ($script:WholeInfo -and $script:WholeInfo.Available -and $script:WholeInfo.OnlyUserApp)
+    if ($invalidPct -le 5.0) {
+        Add-Check "gpu counter validity" "PASS" $validityDetail
+    } elseif ($wholeUsable) {
+        Add-Check "gpu counter validity" "WARN" ($validityDetail + "; above 5 %, so the whole-GPU nvidia-smi series is the fallback (the app is the only non-system GPU process)")
+    } else {
+        Add-Check "gpu counter validity" "FAIL" ($validityDetail + "; above 5 % and no attributable whole-GPU fallback")
+    }
+
+    Add-Check "gpu method" "INFO" (Select-GpuMethod $script:WholeInfo)
+    $wholeText = if ($script:WholeInfo -and $script:WholeInfo.Available) {
+        "whole-GPU nvidia-smi {0:N0} % during the open phase; other GPU processes: {1}" -f
+            $script:WholeInfo.Percent, (Format-OtherGpuProcesses $script:WholeInfo)
+    } else {
+        "nvidia-smi unavailable ({0})" -f $(if ($script:WholeInfo) { $script:WholeInfo.Error } else { "not sampled" })
+    }
+    Add-Check "whole-GPU cross-check" "INFO" $wholeText
 
     $clientOk = $closed.window.client.width -gt 0 -and $closed.window.client.height -gt 0 -and
         $open.window.client.width -gt 0 -and $open.window.client.height -gt 0 -and
@@ -1246,12 +1307,14 @@ try {
     $deltas = [ordered]@{
         openMinusClosed = [ordered]@{
             gpuMeanPct         = Get-Delta $open $closed "gpu"
+            wholeGpuMeanPct    = Get-Delta $open $closed "wholeGpu"
             cpuMeanPct         = Get-Delta $open $closed "cpu"
             workingSetMeanMB   = Get-Delta $open $closed "workingSetMB"
             dwmGpuMeanPct      = Get-Delta $open $closed "dwmGpu"
         }
         sweepMinusOpen = [ordered]@{
             gpuMeanPct         = Get-Delta $sweep $open "gpu"
+            wholeGpuMeanPct    = Get-Delta $sweep $open "wholeGpu"
             cpuMeanPct         = Get-Delta $sweep $open "cpu"
             workingSetMeanMB   = Get-Delta $sweep $open "workingSetMB"
             dwmGpuMeanPct      = Get-Delta $sweep $open "dwmGpu"
@@ -1266,6 +1329,9 @@ try {
         @{ n = "gpu_pct"; e = { $_.GpuPct } }
         @{ n = "gpu_max_engine_pct"; e = { $_.GpuMaxPct } }
         @{ n = "gpu_engines"; e = { $_.GpuEngines } }
+        @{ n = "gpu_discarded"; e = { $_.GpuInvalid } }
+        @{ n = "gpu_engine_samples"; e = { $_.GpuSamples } }
+        @{ n = "whole_gpu_pct"; e = { $_.WholeGpuPct } }
         @{ n = "cpu_pct"; e = { $_.CpuPct } }
         @{ n = "ws_mb"; e = { $_.WsMb } }
         @{ n = "dwm_gpu_pct"; e = { $_.DwmGpuPct } }
@@ -1304,6 +1370,28 @@ try {
         }
         phases     = $publicPhases
         deltas     = $deltas
+        gpu        = [ordered]@{
+            method   = Select-GpuMethod $script:WholeInfo
+            counters = [ordered]@{
+                discarded     = $discarded
+                engineSamples = $engineSamples
+                fraction      = [Math]::Round($invalidPct / 100.0, 4)
+            }
+            whole    = if ($script:WholeInfo -and $script:WholeInfo.Available) {
+                [ordered]@{
+                    percent            = $script:WholeInfo.Percent
+                    encoderPercent     = $script:WholeInfo.EncoderPercent
+                    name               = $script:WholeInfo.Name
+                    driver             = $script:WholeInfo.Driver
+                    onlyUserApp        = $script:WholeInfo.OnlyUserApp
+                    otherProcesses     = @($script:WholeInfo.OtherProcesses | ForEach-Object {
+                            [ordered]@{ pid = $_.Pid; name = $_.Name; system = $_.IsSystem }
+                        })
+                }
+            } else {
+                [ordered]@{ available = $false; error = $(if ($script:WholeInfo) { $script:WholeInfo.Error } else { 'not sampled' }) }
+            }
+        }
         checks     = @(foreach ($check in $script:Checks) {
                 [ordered]@{ name = $check.name; status = $check.status; detail = $check.detail }
             })
@@ -1342,17 +1430,22 @@ try {
     [void]$md.AppendLine("")
     [void]$md.AppendLine("## Per phase")
     [void]$md.AppendLine("")
-    [void]$md.AppendLine("| Phase | Samples | GPU mean % | GPU median % | GPU max % | CPU mean % | WS mean MB | DWM GPU mean % |")
-    [void]$md.AppendLine("|---|---|---|---|---|---|---|---|")
+    [void]$md.AppendLine("| Phase | Samples | GPU mean % | GPU median % | GPU max % | Whole-GPU mean % | CPU mean % | WS mean MB | DWM GPU mean % |")
+    [void]$md.AppendLine("|---|---|---|---|---|---|---|---|---|")
     foreach ($phase in $phases) {
-        [void]$md.AppendLine(("| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} |" -f
+        [void]$md.AppendLine(("| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} |" -f
             $phase.label, $phase.samples,
             (& $mean $phase.gpu), (& $num $phase.gpu.median "{0:F2}"),
-            (& $num $phase.gpu.max "{0:F2}"), (& $mean $phase.cpu),
+            (& $num $phase.gpu.max "{0:F2}"), (& $mean $phase.wholeGpu),
+            (& $mean $phase.cpu),
             (& $mean $phase.workingSetMB "{0:F1}"), (& $mean $phase.dwmGpu)))
     }
     [void]$md.AppendLine("")
-    [void]$md.AppendLine("GPU is the sum of every ``\GPU Engine(*)\Utilization Percentage`` engine of the app's pid (the 3.9 % vs 0.0 % method), sampled once a second. DWM is context only.")
+    [void]$md.AppendLine(("GPU is the per-process ``GPU Engine(*)\Utilization Percentage`` sum over the app's pid, read one instance counter at a time with the instance set re-enumerated every sample. Every engine sample is validated before it is used: {0} of {1} were discarded ({2:N1} %) across the three phases (provider rejection, delta window under 0.2 s, value outside 0..100). A run discards more than 5 % only when it cannot measure." -f
+        $discarded, $engineSamples, $invalidPct))
+    [void]$md.AppendLine("")
+    [void]$md.AppendLine(("Whole-GPU is ``nvidia-smi --query-gpu=utilization.gpu`` (whole card, 1 s, integer percent), which is the only absolute number that does not depend on the engine counters; it includes every GPU process. Method: **{0}**. Other GPU processes: {1}." -f
+        (Select-GpuMethod $script:WholeInfo), (Format-OtherGpuProcesses $script:WholeInfo)))
     [void]$md.AppendLine("")
     [void]$md.AppendLine("## Deltas")
     [void]$md.AppendLine("")
@@ -1368,6 +1461,10 @@ try {
         (Format-Num $deltas.sweepMinusOpen.cpuMeanPct "{0:+0.00;-0.00;0.00}"),
         (Format-Num $deltas.sweepMinusOpen.workingSetMeanMB "{0:+0.0;-0.0;0.0}"),
         (Format-Num $deltas.sweepMinusOpen.dwmGpuMeanPct "{0:+0.00;-0.00;0.00}")))
+    [void]$md.AppendLine("")
+    [void]$md.AppendLine(("Whole-GPU delta: open - closed {0} pp, sweep - open {1} pp (nvidia-smi, 1 % resolution)." -f
+        (Format-Num $deltas.openMinusClosed.wholeGpuMeanPct "{0:+0.00;-0.00;0.00}"),
+        (Format-Num $deltas.sweepMinusOpen.wholeGpuMeanPct "{0:+0.00;-0.00;0.00}")))
     [void]$md.AppendLine("")
     [void]$md.AppendLine("## App log counters (FERROUS_PERF_LOG=1)")
     [void]$md.AppendLine("")
@@ -1395,13 +1492,14 @@ try {
     [void]$md.AppendLine("")
     [void]$md.AppendLine("## Verdict")
     [void]$md.AppendLine("")
-    [void]$md.AppendLine(("**RESULT={0}** — idle-closed GPU mean {1} % (target 0.0 %); idle-open {2} pp; mouse-sweep {3} pp." -f
+    [void]$md.AppendLine(("**RESULT={0}** - idle-closed GPU mean {1} % (target 0.0 %); idle-open {2} pp; mouse-sweep {3} pp; whole-GPU {4} / {5} / {6} %." -f
         $verdict,
         (& $mean $closed.gpu),
         (Format-Num $deltas.openMinusClosed.gpuMeanPct "{0:+0.00;-0.00;0.00}"),
-        (Format-Num $deltas.sweepMinusOpen.gpuMeanPct "{0:+0.00;-0.00;0.00}")))
+        (Format-Num $deltas.sweepMinusOpen.gpuMeanPct "{0:+0.00;-0.00;0.00}"),
+        (& $mean $closed.wholeGpu), (& $mean $open.wholeGpu), (& $mean $sweep.wholeGpu)))
     [void]$md.AppendLine("")
-    [void]$md.AppendLine("Method: three phases, one ``ui.preview_enabled`` difference for the first two and the same window for the third; per-process GPU Engine sum, CPU % from ``TotalProcessorTime``, working set; ``FERROUS_PERF_LOG=1`` for every phase so the log columns are comparable. ``samples.csv`` has every 1 s row.")
+    [void]$md.AppendLine("Method: three phases, one ``ui.preview_enabled`` difference for the first two and the same window for the third; per-process GPU Engine sum (status-checked, re-enumerated every sample, invalid samples discarded and counted) plus whole-GPU nvidia-smi; CPU % from ``TotalProcessorTime``, working set; ``FERROUS_PERF_LOG=1`` for every phase so the log columns are comparable. ``samples.csv`` has every 1 s row including the discarded-engine count and the whole-GPU value.")
     if (-not $Keep) {
         [void]$md.AppendLine("")
         [void]$md.AppendLine("The cloned phase configs and per-phase app logs were removed (they contain a copy of the profile, stream key included). Use ``-Keep`` to keep them.")
@@ -1418,6 +1516,9 @@ try {
     Write-Host ("deltas: open-closed {0} pp GPU, sweep-open {1} pp GPU" -f
         (Format-Num $deltas.openMinusClosed.gpuMeanPct "{0:+0.00;-0.00;0.00}"),
         (Format-Num $deltas.sweepMinusOpen.gpuMeanPct "{0:+0.00;-0.00;0.00}"))
+    Write-Host ("whole-GPU: closed {0} %, open {1} %, sweep {2} % (nvidia-smi); counters discarded {3}/{4} engine samples" -f
+        (Format-Num $closed.wholeGpu.mean), (Format-Num $open.wholeGpu.mean), (Format-Num $sweep.wholeGpu.mean),
+        $discarded, $engineSamples)
     Write-Host ("json: {0}" -f $jsonPath)
     Write-Host ("md:   {0}" -f $mdPath)
     Write-Host ("csv:  {0}" -f $samplesPath)
@@ -1434,6 +1535,7 @@ try {
     exit 3
 } finally {
     Restore-Cursor $script:SavedCursor
+    Stop-WholeGpuSeries $script:WholeSeries
     foreach ($process in $script:Apps) {
         try {
             if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }

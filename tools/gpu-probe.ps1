@@ -26,8 +26,11 @@
 #
 # Columns: ferrous3d is the busiest 3D engine of the Ferrous process, dwm3d the
 # same for DWM, ferrousAnyMax the busiest engine of any type (3D, Copy, Encode...)
-# for Ferrous, and allProc3dSum the sum of every 3D engine of every process --
-# card-wide context, not Ferrous cost (it can exceed 100 on multi-GPU systems).
+# for Ferrous, wholeGpu the whole card's nvidia-smi utilisation, and invalid/total
+# the per-engine samples the validation discarded. A run that discards more than
+# 5 % of engine samples is not a pass. The old allProc3dSum column is gone: a sum
+# of Windows GPU Engine counters across processes is not a card-wide percentage,
+# and instance churn made it report 88 % for 4 % of work (see lib/gpu.ps1).
 #
 # The executable's path, version, size, SHA-256 and start time are printed at startup
 # and repeated in the summary, so an old copy is visible in the output.
@@ -185,7 +188,7 @@ if ($csvDir -and -not (Test-Path -LiteralPath $csvDir)) {
 $sampleFile = Join-Path $env:TEMP ("ferrous-probe-raw-" + $PID + ".csv")
 $phaseFile = Join-Path $env:TEMP ("ferrous-probe-phases-" + $PID + ".csv")
 Remove-Item -LiteralPath $sampleFile, $phaseFile -ErrorAction SilentlyContinue
-Set-Content -LiteralPath $sampleFile -Value 'time,ferrous3d,ferrousAnyMax,dwm3d,allProc3dSum'
+Set-Content -LiteralPath $sampleFile -Value 'time,ferrous3d,ferrousAnyMax,dwm3d,wholeGpu,invalid,total'
 Set-Content -LiteralPath $phaseFile -Value 'time,label'
 
 $logPath = Join-Path $ConfigDir 'ferrous-studio.log'
@@ -194,8 +197,17 @@ if (-not (Test-Path -LiteralPath $logPath)) {
     if (Test-Path -LiteralPath $alt) { $logPath = $alt }
 }
 
+# The shared sampler (lib/gpu.ps1): per-engine counters, instance set re-enumerated every sample,
+# invalid samples discarded and counted, plus whole-GPU nvidia-smi. The old summed
+# `Get-Counter '\GPU Engine(*)'` read is gone: churn made it report 88 % for 4 % of work.
+$gpuLib = Join-Path $PSScriptRoot 'lib\gpu.ps1'
+. $gpuLib
+$gpuInfo = Read-WholeGpu $ProcessId
+
 Write-Host ""
 Write-Host "Probing pid $ProcessId (DWM $dwmId) every $Interval s for up to $MaxSeconds s."
+Write-Host ("GPU method: {0}" -f (Select-GpuMethod $gpuInfo))
+Write-Host ("Other GPU processes: {0}" -f (Format-OtherGpuProcesses $gpuInfo))
 Write-ExecutableInfo $exeInfo
 Write-Host "Keys: I idle | H hover | D drag | C click | O outside | M mark | Q stop"
 Write-Host "Log:  $logPath"
@@ -243,10 +255,13 @@ Add-Label 'start'
 # of aborting the wildcard query with "The data in one of the performance
 # counter samples is not valid". Paths are re-enumerated every few seconds so
 # a newly engaged engine type is picked up.
-$job = Start-Job -ArgumentList $ProcessId, $dwmId, $sampleFile, ($MaxSeconds + 1), $Interval -ScriptBlock {
-    param($ferrousPid, $dwmPid, $out, $sampleCount, $sampleInterval)
+$job = Start-Job -ArgumentList $ProcessId, $dwmId, $sampleFile, $gpuLib, ($MaxSeconds + 1), $Interval -ScriptBlock {
+    param($ferrousPid, $dwmPid, $out, $lib, $sampleCount, $sampleInterval)
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $ErrorActionPreference = 'Stop'
+    . $lib
+    $ferrousSampler = New-GpuEngineSampler $ferrousPid
+    $dwmSampler = if ($dwmPid -gt 0) { New-GpuEngineSampler $dwmPid } else { $null }
 
     $category = [System.Diagnostics.PerformanceCounterCategory]::new('GPU Engine')
     $counters = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -304,50 +319,26 @@ $job = Start-Job -ArgumentList $ProcessId, $dwmId, $sampleFile, ($MaxSeconds + 1
         return $true
     }
 
-    $needEnumerate = -not (Update-Counters)
     for ($i = 0; $i -lt $sampleCount; $i++) {
         Start-Sleep -Seconds $sampleInterval
-        if ($needEnumerate -or ($counters.Count -eq 0) -or
-            ($i -gt 0 -and ($i % $enumerateEvery) -eq 0)) {
-            $needEnumerate = -not (Update-Counters)
-        }
-
-        $ferrous3d = 0.0; $ferrousMax = 0.0; $dwm3d = 0.0; $all3d = 0.0
-        foreach ($name in @($counters.Keys)) {
-            $entry = $counters[$name]
-            try {
-                $value = [double]$entry.Counter.NextValue()
-            } catch {
-                try { $entry.Counter.Dispose() } catch { }
-                [void]$counters.Remove($name)
-                $needEnumerate = $true
-                continue
-            }
-            if ($value -lt 0 -or $value -gt 100) { continue }
-
-            if ($entry.Is3D) { $all3d += $value }
-            if ($entry.Pid -eq $ferrousPid) {
-                if ($entry.Is3D -and $value -gt $ferrous3d) { $ferrous3d = $value }
-                if ($value -gt $ferrousMax) { $ferrousMax = $value }
-            }
-            if ($entry.Pid -eq $dwmPid -and $entry.Is3D -and $value -gt $dwm3d) {
-                $dwm3d = $value
-            }
-        }
+        $ferrous = Read-GpuEngineSampler $ferrousSampler
+        $dwmSample = if ($dwmSampler) { Read-GpuEngineSampler $dwmSampler } else { $null }
+        $whole = Read-WholeGpu $ferrousPid
 
         $fields = @(
             (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', $inv)
-            $ferrous3d.ToString('F2', $inv)
-            $ferrousMax.ToString('F2', $inv)
-            $dwm3d.ToString('F2', $inv)
-            $all3d.ToString('F2', $inv)
+            $ferrous.Max3D.ToString('F2', $inv)
+            $ferrous.Max.ToString('F2', $inv)
+            ($(if ($dwmSample) { $dwmSample.Max3D } else { 0.0 })).ToString('F2', $inv)
+            $(if ($whole.Available) { $whole.Percent.ToString('F0', $inv) } else { '' })
+            $ferrous.Invalid
+            $ferrous.Total
         )
         Add-Content -LiteralPath $out -Value ($fields -join ',')
     }
 
-    foreach ($entry in $counters.Values) {
-        try { $entry.Counter.Dispose() } catch { }
-    }
+    Dispose-GpuEngineSampler $ferrousSampler
+    if ($dwmSampler) { Dispose-GpuEngineSampler $dwmSampler }
 }
 
 # ---------------------------------------------------------------- key loop
@@ -408,13 +399,15 @@ if (Test-Path -LiteralPath $sampleFile) {
             $line = $_
             if ($line -notmatch '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},') { return }
             $f = $line -split ','
-            if ($f.Count -lt 5) { return }   # partial line from a killed sampler
+            if ($f.Count -lt 7) { return }   # partial line from a killed sampler
             [pscustomobject]@{
                 Time       = [datetime]::ParseExact($f[0], 'yyyy-MM-dd HH:mm:ss', $inv)
                 Ferrous3D  = [double]::Parse($f[1], $inv)
                 FerrousMax = [double]::Parse($f[2], $inv)
                 Dwm3D      = [double]::Parse($f[3], $inv)
-                All3D      = [double]::Parse($f[4], $inv)
+                WholeGpu   = if ($f[4] -ne '') { [double]::Parse($f[4], $inv) } else { $null }
+                Invalid    = [int]::Parse($f[5], $inv)
+                Total      = [int]::Parse($f[6], $inv)
                 Phase      = ''
                 Rate       = $null
                 Causes     = ''
@@ -473,7 +466,9 @@ $csvFields = @(
     @{ n = 'ferrous3d'; e = { $_.Ferrous3D } }
     @{ n = 'ferrousAnyMax'; e = { $_.FerrousMax } }
     @{ n = 'dwm3d'; e = { $_.Dwm3D } }
-    @{ n = 'allProc3dSum'; e = { $_.All3D } }
+    @{ n = 'wholeGpu'; e = { $_.WholeGpu } }
+    @{ n = 'invalid'; e = { $_.Invalid } }
+    @{ n = 'total'; e = { $_.Total } }
     @{ n = 'redraws'; e = { $_.Rate } }
     @{ n = 'causes'; e = { $_.Causes } }
 )
@@ -482,7 +477,7 @@ try {
     if ($samples.Count -gt 0) {
         $samples | Select-Object $csvFields | Export-Csv -LiteralPath $Csv -Encoding utf8
     } else {
-        Set-Content -LiteralPath $Csv -Value 'time,phase,ferrous3d,ferrousAnyMax,dwm3d,allProc3dSum,redraws,causes'
+        Set-Content -LiteralPath $Csv -Value 'time,phase,ferrous3d,ferrousAnyMax,dwm3d,wholeGpu,invalid,total,redraws,causes'
     }
 } catch {
     $csvError = $_.Exception.Message
@@ -522,10 +517,29 @@ if ($samples.Count -eq 0) {
             '3D avg'   = [Math]::Round((($v | Measure-Object -Property Ferrous3D -Average).Average), 1)
             '3D max'   = [Math]::Round((($v | Measure-Object -Property Ferrous3D -Maximum).Maximum), 1)
             'DWM avg'  = [Math]::Round((($v | Measure-Object -Property Dwm3D -Average).Average), 1)
+            'Whole avg' = [Math]::Round((($v | Where-Object { $null -ne $_.WholeGpu } | Measure-Object -Property WholeGpu -Average).Average), 1)
+            'Discarded' = (($v | Measure-Object -Property Invalid -Sum).Sum)
             'Redraws/s' = if ($seen.Count -gt 0) { [Math]::Round((($seen | Measure-Object -Average).Average), 1) } else { $null }
         }
     }
     $rows | Format-Table -AutoSize | Out-String | Write-Host
+
+    # A run that cannot measure is not a PASS: > 5 % discarded engine samples means the
+    # per-process figure cannot be trusted (whole-GPU nvidia-smi is the fallback when the app is
+    # the only non-system GPU process).
+    $discarded = 0
+    $engineSamples = 0
+    foreach ($s in $samples) { $discarded += $s.Invalid; $engineSamples += $s.Total }
+    $invalidPct = if ($engineSamples -gt 0) { 100.0 * $discarded / $engineSamples } else { 100.0 }
+    $validityStatus = if ($invalidPct -le 5.0) { 'PASS' } elseif ($gpuInfo.OnlyUserApp) { 'WARN (whole-GPU fallback)' } else { 'FAIL' }
+    Write-Host ("Counter validity: {0} - discarded {1} of {2} engine samples ({3:N1} %)" -f $validityStatus, $discarded, $engineSamples, $invalidPct)
+    $wholeSeen = @($samples | Where-Object { $null -ne $_.WholeGpu } | ForEach-Object { $_.WholeGpu })
+    if ($wholeSeen.Count -gt 0) {
+        Write-Host ("Whole-GPU nvidia-smi: mean {0:N1} %, max {1:N0} % ({2} samples)" -f
+            ($wholeSeen | Measure-Object -Average).Average, ($wholeSeen | Measure-Object -Maximum).Maximum, $wholeSeen.Count)
+    }
+    Write-Host ("GPU method: {0}" -f (Select-GpuMethod $gpuInfo))
+    Write-Host ("Other GPU processes: {0}" -f (Format-OtherGpuProcesses $gpuInfo))
 
     foreach ($name in $order) {
         $cause = ($byPhase[$name] | Where-Object { $_.Causes } | Select-Object -Last 1).Causes
