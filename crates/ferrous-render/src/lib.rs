@@ -335,6 +335,36 @@ impl Renderer {
         Ok(())
     }
 
+    /// Changes the **logical** (base) canvas size in place (R7 follow-up).
+    ///
+    /// [`Self::set_canvas_size`] is the P0-6 compose size: it never moves the base, so a settings
+    /// change used to need a whole new renderer just to re-author transforms at the new canvas.
+    /// This moves the base itself:
+    ///
+    /// * composing at the base (the normal case, and any session with a ring, an output or a
+    ///   transition) reallocates the canvas now, exactly as the restart used to;
+    /// * composing at a smaller P0-6 size only re-authors the transforms — the surface is already
+    ///   the right size, and the loop's compose-size choice resizes it when it goes back to base;
+    /// * a released canvas (R14) only records the size; its allocation follows on the next
+    ///   [`Self::set_canvas_usage`].
+    ///
+    /// Fails, leaving everything as it was, when a size change cannot happen now: a shared ring or
+    /// an in-process encoder owns surfaces at the old size (`GpuCompositor::reconfigure`'s refusal).
+    /// The render loop treats that as a deferral, not an error, and retries at the next frame
+    /// boundary.
+    pub fn set_base_size(&mut self, width: u32, height: u32) -> anyhow::Result<()> {
+        if (width, height) == self.base {
+            return Ok(());
+        }
+        if self.size() == self.base {
+            // The surface is the base, so it has to move with it (or be recorded for later, when it
+            // is released). At a P0-6 size the surface stays and only the layout changes.
+            self.set_canvas_size(width, height)?;
+        }
+        self.base = (width, height);
+        Ok(())
+    }
+
     /// Tells the compositor which canvas it is for and whether it is in use (R14).
     ///
     /// The engine calls this once a frame with the global pair: the main compositor with
@@ -1882,6 +1912,60 @@ mod tests {
             serial,
             "a fresh start must create a new device"
         );
+    }
+
+    /// R7 follow-up: a base-canvas change is applied in place on the same device, and a canvas a
+    /// ring (or an in-process encoder) owns is refused without moving anything — the render loop
+    /// reads that as "defer", not "error".
+    #[test]
+    fn a_base_size_change_moves_in_place_and_a_ring_defers_it() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (mut r, err) = crate::Renderer::new(64, 48, true);
+        if err.is_some() || !r.is_gpu() {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let serial = r.device_serial();
+        // No consumer: the base moves now, on the same device, and the canvas follows it.
+        r.set_base_size(96, 64).expect("an idle canvas resizes");
+        assert_eq!(r.base_size(), (96, 64));
+        assert_eq!(r.size(), (96, 64));
+        assert_eq!(
+            r.device_serial(),
+            serial,
+            "an in-place resize must not touch the device"
+        );
+        // The transform space moved with it: a full-base layer still covers the canvas.
+        let frame = crate::VideoFrame::solid(32, 32, [9, 8, 7, 255]);
+        let composed = r.compose(&[crate::Layer {
+            frame: &frame,
+            transform: crate::Transform::default(),
+            filters: &[],
+        }]);
+        assert_eq!((composed.width, composed.height), (96, 64));
+        assert_eq!(&composed.data[..4], &[9, 8, 7, 255]);
+
+        // A shared ring owns surfaces at the old size: the resize is refused and nothing moves, so
+        // the loop can keep its applied snapshot and retry later.
+        if let Err(reason) = r.shared_preview_supported() {
+            eprintln!("no shared rings on this device ({reason}); skipping the refusal half");
+            return;
+        }
+        r.enable_shared_target(
+            crate::CanvasTarget::Program,
+            crate::SharedPreviewFormat::Bgra8,
+        )
+        .expect("shared ring");
+        let err = r
+            .set_base_size(128, 96)
+            .expect_err("a ring pins the canvas size");
+        assert!(
+            err.to_string().contains("shared preview ring"),
+            "the refusal names the ring: {err:#}"
+        );
+        assert_eq!(r.base_size(), (96, 64), "the base did not move");
+        assert_eq!(r.size(), (96, 64), "and neither did the canvas");
+        assert_eq!(r.device_serial(), serial);
     }
 
     #[test]

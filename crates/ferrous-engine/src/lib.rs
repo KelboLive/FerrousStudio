@@ -2095,6 +2095,13 @@ struct Shared {
     /// video-settings change that only needs new textures re-initialises on this device instead of
     /// creating a D3D12 one. Written when a render loop exits, taken by the next one.
     render_handoff: Mutex<Option<ferrous_render::DeviceHandoff>>,
+    /// The live `VideoSettings`, replaced (not mutated) by [`Engine::apply_settings`] (R7
+    /// follow-up), so the render loop takes one `Arc` copy per frame instead of being re-spawned
+    /// for an fps or canvas change. Seeded by `spawn_render`.
+    video: Mutex<Arc<ferrous_core::VideoSettings>>,
+    /// Bumped whenever `video` is replaced (while its lock is held, so a reader's pointer and
+    /// generation can never disagree). The loop compares it once a frame and applies the diff.
+    video_generation: AtomicU64,
     /// Studio mode preview scene index, and its rendered frame.
     studio_scene: Mutex<Option<usize>>,
     /// FILTERS-AB: the preview target's other source — one item alone, the pane's comparison. `None`
@@ -2910,6 +2917,8 @@ impl Engine {
             // (`set_system_monitor_active`).
             sysmon: ferrous_sysmon::SystemMonitor::start(),
             render_handoff: Mutex::new(None),
+            video: Mutex::new(Arc::new(settings.video.clone())),
+            video_generation: AtomicU64::new(0),
             studio_scene: Mutex::new(None),
             filter_preview: Mutex::new(None),
             filter_preview_status: Mutex::new(FilterPreviewStatus::default()),
@@ -3011,30 +3020,39 @@ impl Engine {
     ///
     /// # Output lifetime
     ///
-    /// A change to [`VideoSettings`](ferrous_core::VideoSettings) or to the audio devices restarts
-    /// the render thread and the audio engine, so it is refused while **any** output is live:
-    /// recording, streaming (including reconnecting destinations), the replay buffer, or the
-    /// virtual camera. Those outputs hold an encoder attached to the running compositor (or, for
-    /// the camera, are fed by the render loop), and the pipeline must not be taken away under
-    /// them. This is the invariant that lets [`Control`] stay a plain handle instead of having to
-    /// survive a restart: with applies and output commands serialised (as the FFI runs them on one
-    /// worker), no `Control` or output ever spans a pipeline transition. The engine does not
-    /// serialise a start running on another thread against an apply beyond this check, so a caller
-    /// that drives outputs from its own thread must not issue a pipeline apply concurrently.
+    /// An **audio-device** change restarts the render thread and the audio engine, and a change to
+    /// a field that picks the GPU device (`renderer`, `gpu_preview`) re-spawns the render thread on
+    /// that new device. Both are refused while **any** output is live: recording, streaming
+    /// (including reconnecting destinations), the replay buffer, or the virtual camera. Those
+    /// outputs hold an encoder attached to the running compositor (or, for the camera, are fed by
+    /// the render loop), and the pipeline must not be taken away under them. This is the invariant
+    /// that lets [`Control`] stay a plain handle instead of having to survive a restart: with
+    /// applies and output commands serialised (as the FFI runs them on one worker), no `Control` or
+    /// output ever spans a pipeline transition.
+    ///
+    /// The **in-place** fields (R7 follow-up: `fps`, the base canvas size, the vertical canvas and
+    /// the flags in [`VideoActions`]) are *not* refused while an output is live and never restart
+    /// anything: this method publishes them into [`Shared::video`] and the render loop applies the
+    /// diff at its next frame boundary. A resize the compositor cannot take under a live encoder or
+    /// shared ring defers there (the loop retries) rather than moving a surface out from under it.
+    /// The engine does not serialise a start running on another thread against an apply beyond the
+    /// refusal check, so a caller that drives outputs from its own thread must not issue a pipeline
+    /// apply concurrently.
     ///
     /// Applies that leave the pipeline alone (encoder choice, folders, volumes, stream targets,
-    /// scenes, links, …) are allowed with live outputs and keep the same audio engine and
-    /// renderer. They do change the settings a new [`Control`] would use, so a caller that keeps a
-    /// `Control` should re-acquire it after an apply rather than reuse its settings snapshot.
+    /// scenes, links, …) keep the same audio engine and renderer. They do change the settings a new
+    /// [`Control`] would use, so a caller that keeps a `Control` should re-acquire it after an apply
+    /// rather than reuse its settings snapshot.
     pub fn apply_settings(&mut self, settings: Settings) -> anyhow::Result<()> {
-        // R7: most video changes only need new textures, not a new GPU device. The render thread is
-        // re-spawned either way (it holds `VideoSettings` by value), but a `Reconfigure` change lets
-        // it re-initialise on the device the old loop hands over; only a `Rebuild` change (backend,
-        // device ownership) discards that device.
+        // R7: most video changes only need new textures, not a new GPU device. The R7 follow-up
+        // goes one step further: `fps`, the canvas and the vertical canvas are applied *in the
+        // running loop*, so nothing is rebuilt. Only a `Rebuild` change (backend, device owner) or
+        // an audio-device change restarts the thread.
         let video_change = video_change_path(&self.settings.video, &settings.video);
         let audio_changed = audio_devices_changed(&settings, &self.settings);
+        let apply = video_apply(video_change, audio_changed, in_place_video_changes());
         let pipeline_changed = video_change != VideoChange::Same || audio_changed;
-        if pipeline_changed {
+        if apply == VideoApply::Restart {
             if let Some(refusal) = self.shared.outputs.lock().live().restart_refusal() {
                 anyhow::bail!(refusal);
             }
@@ -3063,6 +3081,23 @@ impl Engine {
                 self.audio.clone(),
                 &settings,
             ));
+        } else if apply == VideoApply::InPlace {
+            // The running loop owns the compositor, the sources and the encoder sessions: hand it
+            // the new snapshot and let it diff at the next frame boundary. `spawn_render` publishes
+            // the same way, so the generation always names exactly one picture.
+            publish_video(
+                &self.shared.video,
+                &self.shared.video_generation,
+                settings.video.clone(),
+            );
+            log::info!(
+                "video settings handed to the running render loop: {}x{} @ {} fps, vertical {:?} \
+                 (no thread restart)",
+                settings.video.base_width,
+                settings.video.base_height,
+                settings.video.fps,
+                settings.video.vertical
+            );
         }
         // The monitoring device is live-switchable (§14.15): it never needs a pipeline restart, so
         // unlike the capture devices it can change while anything is recording or streaming. The
@@ -3092,7 +3127,13 @@ impl Engine {
             // their affinity, so a Link restart is not needed.
             ferrous_core::cpu::configure(settings.cpu_mode);
         }
-        if settings.links != self.settings.links || pipeline_changed {
+        // Link senders are restarted when their own settings moved, and when the render pipeline
+        // they were started on was replaced (a device/audio restart). An in-place video change must
+        // **not** go through here: `sync_links` stops and re-starts every sender, which would throw
+        // away a live in-process encoder session for an fps tweak.
+        if settings.links != self.settings.links
+            || (apply == VideoApply::Restart && pipeline_changed)
+        {
             sync_links(&self.shared, &self.audio, &settings);
         }
         self.settings = settings;
@@ -5403,7 +5444,13 @@ fn spawn_render(
     audio: Arc<AudioEngine>,
     settings: &Settings,
 ) -> JoinHandle<()> {
-    let video = settings.video.clone();
+    // R7 follow-up: the new loop's applied snapshot. Publishing it here (rather than handing the
+    // value into `render_loop`) is what lets a later `Reconfigure` apply land in the same loop.
+    publish_video(
+        &shared.video,
+        &shared.video_generation,
+        settings.video.clone(),
+    );
     let ffmpeg = ferrous_encode::ffmpeg::locate(&settings.ffmpeg_path);
     // The render thread that this one replaces published its device when it exited (R7). A change
     // that needs a different device cleared it (`apply_settings`), so whatever is here may be reused.
@@ -5426,8 +5473,8 @@ fn spawn_render(
                 .ok();
             raise_thread_priority();
             match &pool {
-                Some(p) => p.install(|| render_loop(shared, audio, video, ffmpeg, handoff)),
-                None => render_loop(shared, audio, video, ffmpeg, handoff),
+                Some(p) => p.install(|| render_loop(shared, audio, ffmpeg, handoff)),
+                None => render_loop(shared, audio, ffmpeg, handoff),
             }
             drop(pool);
         })
@@ -5928,9 +5975,9 @@ fn gpu_timestamps_from_env() -> bool {
 enum VideoChange {
     /// No video field changed: no restart.
     Same,
-    /// New textures or loop parameters on the **same** device. The render thread is still re-spawned
-    /// (it owns `VideoSettings` by value), but it re-initialises on the device the previous loop
-    /// handed over instead of creating a D3D12 one.
+    /// New textures or loop parameters on the **same** device. R7 reused the device and still
+    /// re-spawned the render thread; the R7 follow-up applies the diff in the running loop instead
+    /// (`VideoActions`), unless `FERROUS_NO_LOOP_RESTART=0` asks for the old restart.
     Reconfigure,
     /// A different device is wanted: create one.
     Rebuild,
@@ -5961,15 +6008,256 @@ fn video_change_path(
     VideoChange::Reconfigure
 }
 
+/// What `apply_settings` does with a video change (R7 follow-up).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoApply {
+    /// The render loop keeps running and is never told: no video field moved.
+    Nothing,
+    /// The running loop gets the new snapshot through `Shared::video`; nothing is torn down.
+    InPlace,
+    /// The render thread is stopped and re-spawned (audio devices, or a device-level change).
+    Restart,
+}
+
+/// The restart decision for one apply. Pure, so the field table stays pinned by tests.
+///
+/// `in_place` is [`in_place_video_changes`]: the R7 follow-up path, on unless
+/// `FERROUS_NO_LOOP_RESTART=0`. An audio-device change always restarts (the loop owns the mixer it
+/// was handed, and the new audio engine must reach `SourceEnv`), and a `Rebuild` always does.
+fn video_apply(change: VideoChange, audio_changed: bool, in_place: bool) -> VideoApply {
+    match change {
+        VideoChange::Same if audio_changed => VideoApply::Restart,
+        VideoChange::Same => VideoApply::Nothing,
+        VideoChange::Reconfigure if audio_changed || !in_place => VideoApply::Restart,
+        VideoChange::Reconfigure => VideoApply::InPlace,
+        VideoChange::Rebuild => VideoApply::Restart,
+    }
+}
+
+/// Whether an fps/canvas/vertical change is applied in the running render loop instead of
+/// re-spawning it (R7 follow-up). **On by default.**
+///
+/// `FERROUS_NO_LOOP_RESTART=0` restores the pre-follow-up behaviour (stop + re-spawn on every
+/// `Reconfigure` change, reusing the device), which is the A/B arm of the hitch measurement: run
+/// the same change twice and compare the `frame` interval/work gap (see the audit's R7 section).
+/// Read once; `apply_settings` is not the hot path, but the switch must not be looked up twice.
+fn in_place_video_changes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var_os("FERROUS_NO_LOOP_RESTART").is_some_and(|v| !v.is_empty() && v == "0")
+    })
+}
+
+/// Exactly what an in-place video change has to do at the next frame boundary (R7 follow-up).
+///
+/// Every field is derived from the two settings and nothing else, so the diff is testable without a
+/// device. `output_width`/`output_height`, `conversion` and `zero_copy_encoding` are deliberately
+/// absent: they are not loop state. Each started output carries the encoder size it was opened
+/// with (`Output::frame_size`), the NV12 plan reads that per frame, and a live output is never
+/// resized under itself — the next start reads the new settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VideoActions {
+    /// `fps`: the loop `period`, the preview divisor and `SourceEnv.fps`.
+    fps: bool,
+    /// `base_width`/`base_height`: the program canvas, in place.
+    canvas: bool,
+    /// `vertical`: rebuild the vertical renderer (or turn it on/off).
+    vertical: bool,
+    /// `gpu_priority` turned **on**; there is no call that lowers it again.
+    gpu_priority: bool,
+    /// `gpu_link_frames`: re-evaluate whether Link pictures stay on the GPU.
+    link_frames: bool,
+}
+
+impl VideoActions {
+    fn any(self) -> bool {
+        self.fps || self.canvas || self.vertical || self.gpu_priority || self.link_frames
+    }
+}
+
+/// The vertical canvas as the loop holds it: the configured pair with both axes rounded down to
+/// even (a BGRA row and 4:2:0 divide evenly), or `None` when it is off.
+fn vertical_size(vertical: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    vertical.map(|(w, h)| (w & !1, h & !1))
+}
+
+/// The diff between two video snapshots (R7 follow-up). Pure.
+fn video_actions(
+    old: &ferrous_core::VideoSettings,
+    new: &ferrous_core::VideoSettings,
+) -> VideoActions {
+    VideoActions {
+        fps: old.fps != new.fps,
+        canvas: (old.base_width, old.base_height) != (new.base_width, new.base_height),
+        vertical: vertical_size(old.vertical) != vertical_size(new.vertical),
+        gpu_priority: !old.gpu_priority && new.gpu_priority,
+        link_frames: old.gpu_link_frames != new.gpu_link_frames,
+    }
+}
+
+/// Reads the render loop's video snapshot and its generation.
+///
+/// The generation is bumped **while the slot is locked** (`publish_video`), so taking the lock and
+/// then reading it makes the pair consistent: a reader can never see generation `g` beside a picture
+/// older than `g` (it can apply the same picture twice — an empty diff — and never miss one).
+/// Copying one `Arc` per frame is the pattern `Shared::scenes` already uses.
+fn read_video(
+    slot: &Mutex<Arc<ferrous_core::VideoSettings>>,
+    generation: &AtomicU64,
+) -> (Arc<ferrous_core::VideoSettings>, u64) {
+    let video = slot.lock().clone();
+    let generation = generation.load(Ordering::Acquire);
+    (video, generation)
+}
+
+/// Replaces the snapshot a running render loop reads (R7 follow-up). The pointer and the generation
+/// move under the same lock, so [`read_video`] can never split them.
+fn publish_video(
+    slot: &Mutex<Arc<ferrous_core::VideoSettings>>,
+    generation: &AtomicU64,
+    video: ferrous_core::VideoSettings,
+) {
+    let mut slot = slot.lock();
+    *slot = Arc::new(video);
+    generation.fetch_add(1, Ordering::Release);
+}
+
+/// The outcome of one frame-boundary check of the video snapshot.
+#[derive(Debug)]
+enum VideoStep {
+    /// The applied snapshot is still the published one.
+    Idle,
+    /// The diff was applied and committed.
+    Applied(VideoActions),
+    /// The compositor refused (a ring or an in-process encoder owns the canvas): **nothing** was
+    /// applied, `applied` still holds the old snapshot, and the same generation is retried next
+    /// frame. This is the "a live output defers" path.
+    Deferred(String),
+}
+
+/// Applies the diff between `applied` and `wanted` exactly once, committing `wanted` only when the
+/// whole diff succeeded (R7 follow-up).
+///
+/// `apply` is the loop's one-step applier; it is called with `(old, new)` and must be safe to call
+/// again with the same arguments after a `Deferred` (every step diffs against the old snapshot, so
+/// a retry repeats nothing that was already done — nothing *was* done).
+fn step_video(
+    applied: &mut Arc<ferrous_core::VideoSettings>,
+    applied_generation: &mut u64,
+    wanted: (Arc<ferrous_core::VideoSettings>, u64),
+    apply: impl FnOnce(
+        &ferrous_core::VideoSettings,
+        &ferrous_core::VideoSettings,
+    ) -> anyhow::Result<VideoActions>,
+) -> VideoStep {
+    if wanted.1 == *applied_generation {
+        return VideoStep::Idle;
+    }
+    match apply(applied, &wanted.0) {
+        Ok(actions) => {
+            *applied = wanted.0;
+            *applied_generation = wanted.1;
+            VideoStep::Applied(actions)
+        }
+        Err(e) => VideoStep::Deferred(format!("{e:#}")),
+    }
+}
+
+/// The vertical renderer for a configured size (`None` = the canvas is off), built the way the loop
+/// builds it at start and after a loss. Both axes are rounded down to even.
+fn vertical_renderer(
+    vertical: Option<(u32, u32)>,
+    prefer_gpu: bool,
+) -> Option<((u32, u32), Renderer)> {
+    vertical_size(vertical).map(|(w, h)| ((w, h), Renderer::new(w, h, prefer_gpu).0))
+}
+
+/// The render-loop state one in-place video change updates (R7 follow-up).
+///
+/// Every field is borrowed from `render_loop`, so [`Self::apply`] is a single call at the frame
+/// boundary and the loop keeps its own locals. The cheap per-frame parameters (`fps`, `period`,
+/// `env.fps`) are updated here because they are one-line diffs; the cached pictures that belong to
+/// a replaced canvas are cleared by the caller, which is the only place that owns them.
+struct VideoTarget<'a> {
+    shared: &'a Shared,
+    compositor: &'a mut Renderer,
+    vertical: &'a mut Option<((u32, u32), Renderer)>,
+    prefer_gpu: bool,
+    gpu_capture: bool,
+    gpu_link: &'a mut bool,
+    env: &'a mut SourceEnv,
+}
+
+impl VideoTarget<'_> {
+    /// Applies one diff. Either every step lands or nothing does: a refused resize returns `Err`
+    /// before any other step, so the loop keeps its old snapshot and retries the whole change.
+    fn apply(
+        &mut self,
+        old: &ferrous_core::VideoSettings,
+        new: &ferrous_core::VideoSettings,
+    ) -> anyhow::Result<VideoActions> {
+        let actions = video_actions(old, new);
+        // An in-process encoder on the vertical canvas owns surfaces at its size, exactly like the
+        // program's (`reconfigure` refuses there itself). Rebuilding the renderer under it would
+        // drop the session mid-stream, so this defers like a program resize does.
+        if actions.vertical
+            && self
+                .vertical
+                .as_ref()
+                .is_some_and(|(_, vr)| vr.gpu_encoder_count() > 0)
+        {
+            anyhow::bail!("an in-process encoder is attached to the vertical canvas");
+        }
+        if actions.canvas {
+            // Fails (and changes nothing) when a ring or an encoder is attached: the caller defers.
+            self.compositor
+                .set_base_size(new.base_width, new.base_height)?;
+        }
+        if actions.vertical {
+            // The engine's publication holds a lease on the old ring; end it before the renderer it
+            // was made on goes, so the ring is retired rather than kept pinned by a dead picture.
+            self.shared.shared_preview.lock()[CanvasTarget::Vertical.index()] = None;
+            *self.vertical = vertical_renderer(new.vertical, self.prefer_gpu);
+            log::info!(
+                "vertical renderer rebuilt in place: {:?}",
+                self.vertical.as_ref().map(|(size, _)| *size)
+            );
+        }
+        if actions.fps {
+            let fps = new.fps.clamp(1, 240);
+            self.env.fps = fps;
+            log::info!("render loop clock now {fps} fps (no thread restart)");
+        }
+        if actions.gpu_priority {
+            log::info!("GPU scheduling priority raised in place");
+            raise_gpu_priority();
+        }
+        if actions.link_frames {
+            // The same rule `probe_compositor` applies at start, re-evaluated once.
+            *self.gpu_link = new.gpu_link_frames && self.gpu_capture;
+            ferrous_link::set_gpu_frames(if *self.gpu_link {
+                self.compositor.adapter_luid()
+            } else {
+                None
+            });
+            log::info!("Link frames on the GPU: {}", *self.gpu_link);
+        }
+        Ok(actions)
+    }
+}
+
 fn render_loop(
     shared: Arc<Shared>,
     audio: Arc<AudioEngine>,
-    video: ferrous_core::VideoSettings,
     ffmpeg_path: PathBuf,
     handoff: Option<ferrous_render::DeviceHandoff>,
 ) {
-    let fps = video.fps.clamp(1, 240);
-    let period = Duration::from_secs_f64(1.0 / fps as f64);
+    // R7 follow-up: the loop owns the *applied* video snapshot, not the settings. `spawn_render`
+    // seeds `Shared::video`, and `apply_settings` publishes into it; the generation is compared once
+    // a frame below, and a change is diffed in place instead of re-spawning this thread.
+    let (mut video, mut video_generation) = read_video(&shared.video, &shared.video_generation);
+    let mut fps = video.fps.clamp(1, 240);
+    let mut period = Duration::from_secs_f64(1.0 / fps as f64);
     let (mut compositor, gpu_error) = Renderer::new_with_handoff(
         handoff,
         video.base_width,
@@ -5998,13 +6286,8 @@ fn render_loop(
     }
     // Read GPU results a frame late instead of waiting for them (always: waiting only adds stalls).
     let mut pipelined_readback = on_gpu;
-    let mut vertical: Option<((u32, u32), Renderer)> = video.vertical.map(|(w, h)| {
-        let (w, h) = (w & !1, h & !1);
-        (
-            (w, h),
-            Renderer::new(w, h, video.renderer != ferrous_core::RendererMode::Cpu).0,
-        )
-    });
+    let prefer_gpu = video.renderer != ferrous_core::RendererMode::Cpu;
+    let mut vertical = vertical_renderer(video.vertical, prefer_gpu);
     // M2: the loss record of every compositor device (program and vertical), read once per frame (one
     // atomic load each), the debug hook that destroys the program device on a chosen frame (debug
     // builds only; see `ForceLoss`) and the rule for when to stop rebuilding on the GPU.
@@ -6015,7 +6298,7 @@ fn render_loop(
     let mut gpu_epoch = 1u64;
     shared.status.lock().gpu_epoch = gpu_epoch;
     let mut cache: HashMap<u64, CachedSource> = HashMap::new();
-    let env = SourceEnv {
+    let mut env = SourceEnv {
         fps,
         ffmpeg: ffmpeg_path.clone(),
         mixer: audio.mixer.clone(),
@@ -6135,6 +6418,9 @@ fn render_loop(
     let mut last_cpu_frame: Option<VideoFrame> = None;
     let mut last_vcpu_frame: Option<VideoFrame> = None;
     let mut last_push = Instant::now();
+    // The applied video generation whose deferral was already logged (R7 follow-up): a live output
+    // keeps the canvas pinned, and the retry must not print a line every frame.
+    let mut video_deferral_logged: Option<u64> = None;
 
     while !shared.stop.load(Ordering::Relaxed) {
         // A lost GPU device: no GPU work of any kind on it from here on (no record, submit, map, unmap,
@@ -6206,6 +6492,78 @@ fn render_loop(
                 },
             );
             continue;
+        }
+        // R7 follow-up: `apply_settings` replaced the video snapshot instead of re-spawning this
+        // thread. This is the frame boundary: diff the published snapshot against the applied one
+        // and apply it in place, once. A compositor that refuses a resize (a ring or an in-process
+        // encoder owns surfaces at the old size) defers it: nothing is applied, the applied
+        // snapshot stays, and the same generation is retried next frame.
+        let wanted = read_video(&shared.video, &shared.video_generation);
+        match step_video(&mut video, &mut video_generation, wanted, |old, new| {
+            VideoTarget {
+                shared: &shared,
+                compositor: &mut compositor,
+                vertical: &mut vertical,
+                prefer_gpu,
+                gpu_capture,
+                gpu_link: &mut gpu_link,
+                env: &mut env,
+            }
+            .apply(old, new)
+        }) {
+            VideoStep::Idle => {}
+            VideoStep::Deferred(why) => {
+                // Once per deferred generation (the applied generation does not move until the
+                // whole diff lands), so a live output does not log this every frame.
+                if video_deferral_logged != Some(video_generation) {
+                    video_deferral_logged = Some(video_generation);
+                    log::info!(
+                        "video change deferred (it retries every frame): {why}; still running \
+                         {}x{} @ {fps} fps",
+                        video.base_width,
+                        video.base_height
+                    );
+                }
+            }
+            VideoStep::Applied(actions) => {
+                video_deferral_logged = None;
+                if actions.fps {
+                    fps = video.fps.clamp(1, 240);
+                    period = Duration::from_secs_f64(1.0 / fps as f64);
+                    // Start the new cadence now rather than after whatever was left of the old
+                    // period's wait.
+                    next = Instant::now();
+                }
+                if actions.canvas {
+                    // A new canvas surface: the cached pictures, the P0-6 grace and the multiview
+                    // sheet belong to the old one. No shared ring can be attached here (the resize
+                    // would have deferred), so there is nothing else to reset.
+                    pending_compose = None;
+                    program_last = None;
+                    preview_src = None;
+                    studio_src = None;
+                    last_cpu_frame = None;
+                    applied_sheet = None;
+                }
+                if actions.vertical {
+                    // The vertical renderer is new: its ring died with the old one, and its cached
+                    // picture is the old size (the ring-only reuse does not size-check it).
+                    applied_shared[CanvasTarget::Vertical.index()] = None;
+                    vertical_last = None;
+                    vpreview_src = None;
+                    last_vcpu_frame = None;
+                    loss_guard.set_health(device_healths(&compositor, &vertical));
+                }
+                if actions.any() {
+                    log::info!(
+                        "video settings applied in place (no thread restart): {}x{} @ {fps} fps, \
+                         vertical {:?} {actions:?}",
+                        video.base_width,
+                        video.base_height,
+                        video.vertical
+                    );
+                }
+            }
         }
         // GPU pass timestamps are collected only while a stats consumer wants them (P1-4). The
         // engine flag is one atomic load per frame; the compositor is toggled only when it changes
@@ -11559,8 +11917,14 @@ mod output_mode_tests {
 /// which only need new textures on the device the old render loop hands over.
 #[cfg(test)]
 mod settings_change_tests {
-    use super::{video_change_path, VideoChange};
+    use super::{
+        publish_video, read_video, step_video, vertical_size, video_actions, video_apply,
+        video_change_path, VideoActions, VideoApply, VideoChange, VideoStep,
+    };
     use ferrous_core::{ConversionMode, RendererMode, VideoSettings};
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
     fn base() -> VideoSettings {
         VideoSettings::default()
@@ -11622,6 +11986,221 @@ mod settings_change_tests {
                 "{name} must reuse the device"
             );
         }
+    }
+
+    /// R7 follow-up: the pure diff names exactly the loop steps a change needs.
+    #[test]
+    fn the_video_diff_names_exactly_the_steps_to_take() {
+        let old = base();
+        let none = video_actions(&old, &old);
+        assert_eq!(none, VideoActions::default(), "neither: no step at all");
+        assert!(!none.any());
+
+        let mut faster = old.clone();
+        faster.fps = 120;
+        assert_eq!(
+            video_actions(&old, &faster),
+            VideoActions {
+                fps: true,
+                ..Default::default()
+            },
+            "fps only moves the clock"
+        );
+
+        let mut bigger = old.clone();
+        bigger.base_width += 2;
+        assert_eq!(
+            video_actions(&old, &bigger),
+            VideoActions {
+                canvas: true,
+                ..Default::default()
+            },
+            "a canvas change resizes the program canvas only"
+        );
+
+        let mut both = bigger.clone();
+        both.fps = 30;
+        assert_eq!(
+            video_actions(&old, &both),
+            VideoActions {
+                fps: true,
+                canvas: true,
+                ..Default::default()
+            },
+            "both: two steps, one frame boundary"
+        );
+
+        // The vertical canvas, including its even rounding: 1921 and 1920 rows are one canvas.
+        let mut odd = old.clone();
+        odd.vertical = Some((1080, 1921));
+        assert!(video_actions(&old, &odd).vertical);
+        let mut even = old.clone();
+        even.vertical = Some((1080, 1920));
+        assert!(
+            !video_actions(&odd, &even).vertical,
+            "an odd row rounds down to the same renderer"
+        );
+        assert_eq!(vertical_size(Some((1080, 1921))), Some((1080, 1920)));
+        assert!(
+            !video_actions(&old, &even).canvas,
+            "the program canvas is untouched"
+        );
+
+        // Not loop state: outputs carry their own size, and conversion/zero-copy are read by the
+        // output that starts next. Changing them in the snapshot alone does nothing.
+        let mut outputs = old.clone();
+        outputs.output_width += 2;
+        outputs.output_height += 2;
+        outputs.conversion = ConversionMode::Ferrous;
+        outputs.zero_copy_encoding = !old.zero_copy_encoding;
+        assert_eq!(video_actions(&old, &outputs), VideoActions::default());
+
+        // Priority is a one-way call: only turning it on is an action.
+        let mut off = old.clone();
+        off.gpu_priority = false;
+        let mut on = off.clone();
+        on.gpu_priority = true;
+        assert!(video_actions(&off, &on).gpu_priority);
+        assert!(
+            !video_actions(&on, &off).gpu_priority,
+            "there is no call that lowers it again"
+        );
+
+        let mut links = old.clone();
+        links.gpu_link_frames = !old.gpu_link_frames;
+        assert!(video_actions(&old, &links).link_frames);
+    }
+
+    /// R7 follow-up, mechanism: a published snapshot is applied once, even though the loop reads
+    /// the slot every frame, and the generation is what decides it.
+    #[test]
+    fn a_generation_bump_is_applied_once() {
+        let slot = Mutex::new(Arc::new(base()));
+        let generation = AtomicU64::new(1);
+        let (mut applied, mut applied_generation) = read_video(&slot, &generation);
+        assert_eq!(applied_generation, 1);
+        assert_eq!(applied.fps, base().fps);
+
+        let mut faster = base();
+        faster.fps = 30;
+        publish_video(&slot, &generation, faster);
+        assert_eq!(generation.load(Ordering::Acquire), 2);
+
+        let (mut diffs, mut applied_steps) = (0u32, 0u32);
+        for _ in 0..5 {
+            let wanted = read_video(&slot, &generation);
+            match step_video(&mut applied, &mut applied_generation, wanted, |old, new| {
+                diffs += 1;
+                Ok(video_actions(old, new))
+            }) {
+                VideoStep::Applied(actions) => {
+                    assert!(actions.fps, "the only diff is the clock");
+                    applied_steps += 1;
+                }
+                VideoStep::Idle => {}
+                VideoStep::Deferred(why) => panic!("nothing refuses here: {why}"),
+            }
+        }
+        assert_eq!(diffs, 1, "the bump is diffed exactly once");
+        assert_eq!(applied_steps, 1);
+        assert_eq!(applied_generation, 2);
+        assert_eq!(applied.fps, 30, "the applied snapshot is the published one");
+    }
+
+    /// R7 follow-up: a resize the compositor refuses (a ring or an in-process encoder owns the
+    /// canvas) applies nothing at all and is retried — it never half-moves the loop.
+    #[test]
+    fn a_refused_canvas_resize_defers_and_is_retried() {
+        let slot = Mutex::new(Arc::new(base()));
+        let generation = AtomicU64::new(1);
+        let (mut applied, mut applied_generation) = read_video(&slot, &generation);
+
+        let mut bigger = base();
+        bigger.base_width = 2560;
+        bigger.base_height = 1440;
+        publish_video(&slot, &generation, bigger);
+
+        // The compositor's answer while a ring is attached (`GpuCompositor::reconfigure`).
+        let refused = step_video(
+            &mut applied,
+            &mut applied_generation,
+            read_video(&slot, &generation),
+            |_old, _new| {
+                anyhow::bail!("a shared preview ring is attached");
+            },
+        );
+        assert!(
+            matches!(refused, VideoStep::Deferred(_)),
+            "a ring-attached resize is a deferral, not an apply: {refused:?}"
+        );
+        assert_eq!(
+            (applied.base_width, applied.base_height),
+            (1920, 1080),
+            "nothing moved while the output owns the canvas"
+        );
+        assert_eq!(applied_generation, 1, "the same generation is retried");
+
+        // Next frame, ring gone: the identical generation now applies, once.
+        let retried = step_video(
+            &mut applied,
+            &mut applied_generation,
+            read_video(&slot, &generation),
+            |old, new| Ok(video_actions(old, new)),
+        );
+        match retried {
+            VideoStep::Applied(actions) => assert!(actions.canvas),
+            other => panic!("the retry must apply the deferred resize: {other:?}"),
+        }
+        assert_eq!((applied.base_width, applied.base_height), (2560, 1440));
+        assert_eq!(applied_generation, 2);
+    }
+
+    /// R7 follow-up: the device/owner fields keep the restart path; everything else applies in the
+    /// running loop, and the A/B switch restores today's restart.
+    #[test]
+    fn a_renderer_or_gpu_preview_change_still_restarts() {
+        let old = base();
+        let mut cpu = old.clone();
+        cpu.renderer = RendererMode::Cpu;
+        let mut preview = old.clone();
+        preview.gpu_preview = !old.gpu_preview;
+        for (name, new) in [("renderer", cpu), ("gpu_preview", preview)] {
+            assert_eq!(
+                video_change_path(&old, &new),
+                VideoChange::Rebuild,
+                "{name}"
+            );
+            assert_eq!(
+                video_apply(video_change_path(&old, &new), false, true),
+                VideoApply::Restart,
+                "{name} picks the device or its owner: it must re-spawn the loop"
+            );
+        }
+
+        let mut faster = old.clone();
+        faster.fps = 30;
+        let path = video_change_path(&old, &faster);
+        assert_eq!(
+            video_apply(path, false, true),
+            VideoApply::InPlace,
+            "an fps change is applied by the running loop"
+        );
+        assert_eq!(
+            video_apply(path, false, false),
+            VideoApply::Restart,
+            "FERROUS_NO_LOOP_RESTART=0 restores the restart arm of the measurement"
+        );
+
+        // Audio devices still restart, and so does an audio change that accompanies a video one.
+        assert_eq!(
+            video_apply(VideoChange::Same, true, true),
+            VideoApply::Restart
+        );
+        assert_eq!(video_apply(path, true, true), VideoApply::Restart);
+        assert_eq!(
+            video_apply(VideoChange::Same, false, true),
+            VideoApply::Nothing
+        );
     }
 }
 

@@ -551,22 +551,24 @@ Two structural facts drive nearly every finding:
 - **Class.** **no-increase** (removes GPU/VRAM churn and compiles; it adds no pass). Note it also removes a
   *user-visible* stall, which is why it is ranked above pure micro-allocations.
 
-> **Status (2026-12-08): LANDED (device reuse; the loop restart remains).**
+> **Status (2026-12-08): LANDED, both halves — device reuse first, then the loop-restart follow-up
+> (§R7f below).**
 >
 > **Triage (`video_change_path`, engine/lib.rs):**
 >
 > | path | fields |
 > |---|---|
 > | **rebuild** (new device) | `renderer` (GPU↔CPU backend), `gpu_preview` (the compositor's own device vs the window's — the field is documented "takes effect on restart", and reusing the old device would silently keep the old owner) |
-> | **reconfigure** (same device) | `base_width`, `base_height`, `output_width`, `output_height`, `fps`, `vertical`, `conversion`, `zero_copy_encoding`, `gpu_priority`, `gpu_link_frames` — and an audio-device-only change |
+> | **reconfigure** (same device) | `base_width`, `base_height`, `output_width`, `output_height`, `fps`, `vertical`, `conversion`, `zero_copy_encoding`, `gpu_priority`, `gpu_link_frames` (an audio-device-only change is *not* in this group: it restarts the loop and the audio engine) |
 > | **same** | nothing changed: no restart |
 >
 > Filters, scenes, layers and sources are not settings at all — they go through `set_scenes`, which never
 > restarted the render thread, so "changing a filter rebuilds the device" (the audit's phrasing) was wrong
 > and is corrected here.
 >
-> **What the cheap path does.** The render thread is still re-spawned (the loop owns `VideoSettings` by
-> value), but the exiting loop publishes `Renderer::device_handoff()` — adapter, device, queue and the
+> **What the cheap path does (the first R7 landing; superseded by §R7f for the loop half).** The render
+> thread was still re-spawned (the loop owned `VideoSettings` by value), but the exiting loop publishes
+> `Renderer::device_handoff()` — adapter, device, queue and the
 > device's process-unique **serial** — into `Shared::render_handoff`, and `spawn_render` hands it to
 > `Renderer::new_with_handoff`, which calls `GpuCompositor::from_handoff` instead of `request_adapter` +
 > `request_device`. A `rebuild` change clears the slot first (`apply_settings`), and a compositor on the
@@ -590,45 +592,98 @@ Two structural facts drive nearly every finding:
 > **Not measured here (owner):** the wall-clock hitch, because it needs the app; the same log lines plus the
 > interval between them give it.
 
-> **R7 follow-up design (2026-12-08, not implemented — the start path is being edited by other lanes).**
-> The device survives a `Reconfigure` change now, but the loop is still re-spawned, so everything derived
-> from `VideoSettings` is rebuilt: the compositor (canvas, rings, caches, PSOs), the vertical renderer, the
-> compositor probe, the source cache (every capture re-opened, every texture re-uploaded), the encoder
-> attachments and any transition/preview state. The hitch is that rebuild, not the device.
-> - **Why the restart is still needed:** `spawn_render` clones `settings.video` (`lib.rs` `spawn_render`) and
->   `render_loop(shared, audio, video: ferrous_core::VideoSettings, ffmpeg, handoff)` owns it **by value**;
->   the loop reads it at construction (fps/period, `base_width/height`, `vertical`, `renderer`,
->   `gpu_priority`, `probe_compositor`, `SourceEnv { fps }`) and again per frame (`base_width` ×16,
->   `base_height` ×4, `fps` ×3, `renderer` ×3, `gpu_link_frames`, `gpu_priority`, `vertical`). `apply_settings`
->   has no channel to change that value in a running loop, so its only lever is stop + spawn.
-> - **Ownership change it needs:** `Shared` gains `video: Mutex<Arc<VideoSettings>>` plus a
->   `video_generation: AtomicU64` (the same `Mutex<Arc<..>>` pattern `scenes` already uses; one pointer clone
->   per frame, not a settings clone). `spawn_render` seeds it and `render_loop` drops its `video` parameter,
->   keeping a local `Arc` + generation. `apply_settings`'s `Reconfigure` arm stores the new `Arc`, bumps the
->   generation instead of calling `stop_render`/`spawn_render`, and returns `Ok` with the existing
->   "applied" message. `renderer` (GPU↔CPU) and `gpu_preview` keep the restart path (different device/owner).
-> - **What the loop does at the next frame boundary:** compare the generation; if it moved, run one
->   `apply_video(&mut state, &old, &new)`:
->   - `fps` → recompute `period`, the preview divisor and `SourceEnv.fps`; nothing else depends on the clock.
->   - canvas `base_width/height` → `compositor.reconfigure(w, h)` (it already refuses with a ring attached or
->     an in-process encoder, so a live output defers the change exactly as today) and re-create the vertical
->     renderer if its size changed.
->   - `output_*`, `conversion`, `zero_copy_encoding` → the per-frame NV12 plan already calls
->     `set_nv12_size`/`set_nv12_filter` from the settings each frame (P1-1), so they simply read the new
->     snapshot.
->   - `gpu_priority`/`gpu_link_frames` → applied once (raise priority / update the link ring depth).
->   - `probe_compositor` and the encoder plan are re-derived only when `renderer`/`gpu_preview` change, which
->     still restarts.
-> - **Measurement that proves the hitch is gone:** the same app run the R7 status already names, plus one
->   addition: the log must show **no** `render thread stopped on device serial N` line for an fps/size change
->   (today it always appears), and the frame line (`FERROUS_PERF_LOG=1`) must show no gap: start a 1080p60
->   stream with a live capture, change fps 60→30 and then the canvas 1080p→1440p from the Video dock, and read
->   the `frame` line's interval/work max across the change (today: a join + rebuild gap; after: ≤ one frame at
->   the new rate). A/B switch: `FERROUS_NO_LOOP_RESTART=1` restoring today's restart, same run. The bench rows
->   cannot trigger a settings change, so this is an app measurement, not a `render_bench` one.
-> - **Why not this pass:** it moves `VideoSettings` ownership across `spawn_render`/`render_loop`/
->   `apply_settings`, which is exactly where the app-integration and encode lanes are working today; landing
->   it without those hunks settled would conflict with both, and the proof needs the app run.
+> **R7f — the loop-restart follow-up. Status (2026-12-08): LANDED.**
+>
+> The device survived a `Reconfigure` change after R7, but the loop was still re-spawned, so everything
+> derived from `VideoSettings` was rebuilt: the compositor (canvas, rings, caches, PSOs), the vertical
+> renderer, the compositor probe, the source cache (every capture re-opened, every texture re-uploaded),
+> the encoder attachments and any transition/preview state. That rebuild — not the device — was the hitch.
+>
+> **Why the restart was needed, and what removed it.** `render_loop(shared, audio, video: VideoSettings,
+> ffmpeg, handoff)` owned the settings **by value**: the loop read them at construction (fps/period,
+> `base_width/height`, `vertical`, `renderer`, `gpu_priority`, `probe_compositor`, `SourceEnv { fps }`) and
+> again per frame, so `apply_settings` had no channel into a running loop and its only lever was stop + spawn.
+>
+> **Ownership (landed).** `Shared` now holds `video: Mutex<Arc<VideoSettings>>` + `video_generation:
+> AtomicU64`. The pointer is replaced (never mutated), so a frame costs one `Arc` clone — the pattern
+> `scenes` already uses. `publish_video` stores the pointer and bumps the generation **under the slot lock**,
+> and `read_video` clones the pointer then reads the generation **under the same lock**, so a reader can
+> apply a change twice (the diff is empty) but can never see generation *g* beside a picture older than *g*.
+> `spawn_render` seeds the slot (a new loop starts with the latest snapshot applied), `render_loop` lost its
+> `video` parameter and keeps a local `Arc` + generation, and `apply_settings`'s `Reconfigure` arm publishes
+> the new snapshot instead of calling stop/join/`spawn_render`. `renderer` (GPU↔CPU) and `gpu_preview` keep
+> the restart path — they change the device or its owner — and an audio-device change still restarts (the
+> loop owns the mixer it was handed). `video_apply(change, audio_changed, in_place)` is the pure decision;
+> `FERROUS_NO_LOOP_RESTART=0` restores the old restart for the A/B arm (default on = the new behaviour).
+>
+> **The diff, applied once at the next frame boundary (`video_actions` → `VideoTarget::apply`):**
+>
+> | `VideoSettings` change | action in the running loop |
+> |---|---|
+> | `fps` | `period` recomputed, `next` reset to now so the new cadence starts at once, `SourceEnv.fps` updated (a capture started later runs at the new rate; a running one is not re-opened). An attached in-process encoder keeps its session: its PTS is the loop's frame number (`set_encode_pts`), so the stream's timing follows the new clock without an IDR or a re-init. |
+> | `base_width`/`base_height` | `Renderer::set_base_size` (new): reconfigures the canvas in place on the same device, re-authoring transforms at the new base; **defers** (nothing applied, retried next frame) while a shared ring or an in-process encoder owns surfaces at the old size, which is `GpuCompositor::reconfigure`'s existing refusal; a released canvas (R14) only records the size instead of allocating one for a frame |
+> | `vertical` | rebuild that renderer only, at the even-rounded size; the vertical ring dies with it (publication lease ended first) and is re-made next frame; deferred while an in-process encoder is attached to the vertical canvas |
+> | `gpu_priority` | raised once when it turns on (there is no call that lowers it) |
+> | `gpu_link_frames` | re-evaluated once with `ferrous_link::set_gpu_frames` (the same rule `probe_compositor` applies at start) |
+> | `output_width`/`output_height`, `conversion`, `zero_copy_encoding` | **no action**: they are not loop state. A started output carries the size it was opened with (`Output::frame_size`) and the per-frame NV12 plan reads that; a live output is never resized under itself, and the next start reads the new settings. |
+> | `renderer`, `gpu_preview` | restart (new device/owner), unchanged |
+>
+> **Deferral is all-or-nothing.** `step_video` calls the applier with `(applied, wanted)` and commits the
+> new `Arc` + generation only when the whole diff succeeded; a refusal returns `Err` before any other step,
+> so a live ring/encoder never sees a half-moved loop. The deferral is logged once per generation (not per
+> frame) and retried every frame; when the ring/encoder goes, the same generation applies.
+> A canvas change clears the pictures and P0-6 grace that belonged to the old surface (`program_last`,
+> `preview_src`, `studio_src`, `last_cpu_frame`, `pending_compose`, the multiview sheet); a vertical rebuild
+> clears `vertical_last` (the ring-only reuse does not size-check it), `vpreview_src`, `last_vcpu_frame` and
+> the vertical ring's `applied_shared` entry.
+>
+> **Link senders are not re-synced by an in-place video change.** `sync_links` stops and re-starts every
+> sender, so calling it on an fps tweak would throw away a live in-process encoder session. It still runs
+> when the link settings themselves change and after a restart.
+>
+> **Tests.**
+> - `the_video_diff_names_exactly_the_steps_to_take` — fps only, size only, both, neither; the vertical's
+>   even rounding (1921 → 1920 is not a change); `output_*`/`conversion`/`zero_copy` produce no step;
+>   priority only when it turns on; `gpu_link_frames`.
+> - `a_generation_bump_is_applied_once` — publish into a slot, read/diff five times: **1** diff, **1** apply,
+>   the applied snapshot is the published one.
+> - `a_refused_canvas_resize_defers_and_is_retried` — the applier refuses (the ring's exact error): the
+>   generation and the applied snapshot stay, then the *same* generation applies when the applier succeeds.
+> - `a_renderer_or_gpu_preview_change_still_restarts` — both `Rebuild` fields force `VideoApply::Restart`;
+>   a `Reconfigure` change is `InPlace` by default and `Restart` with the A/B switch off; audio still restarts.
+> - `a_base_size_change_moves_in_place_and_a_ring_defers_it` (ferrous-render, real device) — base 64×48 →
+>   96×64 in place (same device serial, pixels at the new size), then with a Program ring attached the
+>   resize is refused, the base and canvas stay and the serial is unchanged: the loop's deferral, proven at
+>   the compositor.
+>
+> **Measurement owed (needs the app and the owner's desktop).** Start with `FERROUS_PERF_LOG=1`, a 1080p60
+> stream with a live capture, and change fps 60→30 and then the canvas 1080p→1440p from the Video dock:
+> - the log must show `video settings applied in place (no thread restart)` and **no** `render thread
+>   stopped on device serial N` line (today the latter always appears), and no second `GPU compositor
+>   on <adapter>` line;
+> - read the `frame` line's interval and `work max` across the change: after, it must stay ≤ one frame at
+>   the new rate; today there is a join + full rebuild gap.
+> - A/B: `FERROUS_NO_LOOP_RESTART=0` runs the same scenario on the old path (restart, device reused) — the
+>   two runs are the before/after numbers. Also watch `gpu_epoch` in the status: it must not move for
+>   either change.
+>
+> The exact run (one arm at a time; nothing here needs anything beyond the built app):
+>
+> ```powershell
+> $env:FERROUS_PERF_LOG = "1"          # a "perf: … work avg / max" line every 5 s
+> # A/B arm: $env:FERROUS_NO_LOOP_RESTART = "0"
+> .\ui-qt\build\ferrous_qt.exe         # 1080p60 stream + a live capture;
+>                                      # Video dock: fps 60 -> 30, then canvas 1080p -> 1440p
+> # after the change, from another shell:
+> Select-String -Path "$env:LOCALAPPDATA\Ferrous\logs\*.log" -Pattern `
+>   "applied in place|video change deferred|render thread stopped on device serial|GPU compositor reinitialised|perf:"
+> ```
+>
+> Pass: one "applied in place" per change, no "render thread stopped" line, and the `perf:` lines around
+> the change keep `work avg`/`max` inside one frame at the new rate. Fail: a stopped/reinitialised pair, or
+> a multi-frame hole in the `perf:` cadence.
+>
+> The bench rows cannot trigger a settings change, so this is an app measurement, not a `render_bench` one.
 
 ---
 

@@ -4859,6 +4859,22 @@ impl GpuCompositor {
         }
         #[cfg(not(windows))]
         let _ = same_size;
+        // R14 + the R7 follow-up: a released canvas is not allocated just to record a new size.
+        // Everything sized for a canvas was already dropped by `release_canvas`, so only the two
+        // numbers move; the next `set_canvas_usage(true, ..)` allocates the canvas from them. That
+        // matters when a base-size change lands in a session where this canvas is unused (a
+        // vertical-only run): the resize must not cost one canvas allocation for one frame. A
+        // same-size call is a *reallocation* (`set_canvas_usage` bringing a released canvas back),
+        // which must allocate, so only a genuine size change takes this branch.
+        if self.target.is_none() && !same_size {
+            self.width = width;
+            self.height = height;
+            // The next picture is a new picture at a new size: no ring slot may claim a copy of it
+            // (R2b), even though no ring can exist while the canvas is released.
+            self.canvas_changed();
+            log::info!("GPU compositor resized to {width}x{height} (canvas released)");
+            return Ok(());
+        }
         // Finish what is in flight before the read-back slots and the canvas disappear.
         self.discard_pending();
         for slot in 0..self.slots.len() {
