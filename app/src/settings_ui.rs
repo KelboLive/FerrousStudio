@@ -3352,6 +3352,10 @@ impl SettingsWindow {
             return;
         }
         ui.add_space(theme::SPACE_XS);
+        // The Video page also draws the "Recommended for this machine" card, which names what
+        // the reset would change and owns the action. There, this strip is state only, so the
+        // page has one reset affordance rather than two framings of the same one.
+        let card_on_page = self.tab == Tab::Video;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = theme::SPACE_S;
             let label = ui.label(
@@ -3365,12 +3369,16 @@ impl SettingsWindow {
                     "\u{2022} {path}: {current} (recommended {wanted})\n"
                 ));
             }
-            hover.push_str(
-                "\nReset to recommended fills in the settings still at their default; a value you \
-                 chose stays.",
-            );
+            if !card_on_page {
+                hover.push_str(
+                    "\nReset to recommended fills in the settings still at their default; a value \
+                     you chose stays.",
+                );
+            }
             label.on_hover_text(hover);
-            self.reset_button(ui);
+            if !card_on_page {
+                self.reset_button(ui);
+            }
         });
     }
 

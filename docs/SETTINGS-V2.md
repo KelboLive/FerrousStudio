@@ -124,6 +124,13 @@ left side says `Nothing is live until you press OK` while the draft has changes,
 or `Esc closes without applying` otherwise; a hotkey problem replaces it with the
 one warning that blocks OK.
 
+The reset action has one owner per page. The Video page keeps the
+`Recommended for this machine` card (it names what the reset would change) and
+its top strip is state only: `Custom setup · N settings differ from the
+recommendation`, with the differing fields on hover and no button. Other pages
+have no card, so their strip keeps the button. Home has its own recommendation
+banner with `Review` and no card, so it is also a single affordance.
+
 ## 6. Polish pass
 
 - One separator style only (`rule()`; no `ui.separator()` in the dialog).
