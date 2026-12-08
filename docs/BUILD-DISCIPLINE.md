@@ -50,3 +50,22 @@ The merge adds `cargo test --workspace` and `cargo clippy --workspace` once, on 
 Four lanes queued on one 483 KB file tonight, and several verified with release builds after every
 edit. Neither was necessary: the file split is worth doing, but the build pattern was costing minutes
 per iteration for nothing.
+
+## sccache (installed 2026-12-08)
+
+`cargo install sccache --locked` → **sccache 0.21.0** at `D:\Rust\cargo\bin\sccache.exe` (the
+`CARGO_HOME` bin, not `~/.cargo/bin`), wired in `.cargo/config.toml` as `[build] rustc-wrapper`.
+
+Measured on a single crate (`ferrous-audio`, `cargo clean -p` between runs):
+
+```
+Compile requests 12 · executed 6 · cache hits 1 · misses 5 · errors 0 · cache 955 KiB
+Non-cacheable reasons: incremental 2 · missing input 2 · crate-type (cdylib) 1
+```
+
+So: **incremental units are not cached** (by design), and neither are cdylib crates. That is fine -
+local iteration keeps its incremental speed, and the cache pays off on cold builds, `cargo clean`
+and worktrees, which is the case that hurt tonight (several lanes rebuilding the same dependencies).
+
+If `sccache` is ever missing, cargo refuses to build with the wrapper - remove the `[build]` block,
+or install it again.
