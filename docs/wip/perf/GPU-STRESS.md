@@ -6,6 +6,18 @@
 
 This is the stress run the owner asked for: the shipping egui shell driven the way a user drives it (global hotkeys and obs-websocket scene changes), sampled every second, with the card's 3D, encoder and decoder engines separated and the app's own pipeline counters beside them. Every number below is a sample mean/max/p95 from the run; `UNMEASURED` is written where no sample exists.
 
+> **How to read the 3D column.** The `3D %` figures are Windows' per-engine `GPU Engine(*)\Utilization
+> Percentage`, which is a *scheduling* counter on D3D12 and reads several times higher than the card's
+> actual utilisation - 41.66 % against 2.10 % whole-GPU for the same app, same second, with zero samples
+> discarded. Treat those numbers as **relative** (this scenario vs that one, same instrument). The
+> absolute cost of the app is the `gpu busy ms/s` line added afterwards and measured on the final build:
+> **0.05 ms/s preview closed, 1.71 static preview, 3.12 live preview (0.31 %)**, split ui 1.38 /
+> compose 1.55 / other 0.19. The encoder and decoder columns come from dedicated engines and are real.
+>
+> The run also happened on a desktop with four visible windows and none capturable, and in a remote
+> session, so the capture scenarios describe compositing an almost empty desktop. Re-run with a game or
+> a video on screen and at the machine for representative capture numbers.
+
 ## Environment
 
 | | |
