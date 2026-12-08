@@ -1,4 +1,4 @@
-//! The mouse cursor for DXGI Desktop Duplication capture.
+//! The mouse cursor for DXGI Desktop Duplication capture, as an image the compositor draws.
 //!
 //! Derived from OBS Studio's `plugins/win-capture/cursor-capture.c`
 //! (<https://github.com/obsproject/obs-studio>), Copyright (C) the OBS authors,
@@ -6,82 +6,87 @@
 //! compatible. See `THIRD-PARTY-NOTICES.md`.
 //!
 //! Desktop Duplication hands over the composed desktop *without* the pointer (the pointer is a
-//! separate, hardware-composited plane), so a display capture has to draw it itself. This is a
-//! port of OBS' `cursor-capture.c`:
+//! separate, hardware-composited plane), so a display capture has to draw it itself. [`CursorSource::poll`]
+//! reads the OS cursor every capture tick — pointer-only ticks included — and hands the compositor
+//! a small image plus the position:
 //!
-//! - [`CursorCapture::update`] asks Windows for the cursor position every tick, but only reads the
-//!   shape (`GetIconInfo` + bitmaps) when the cursor handle changes. Animated cursors change handle
-//!   per frame, so they keep working.
-//! - A 32-bpp colour cursor is uploaded as straight-alpha BGRA. Some legacy cursors have a 32-bpp
-//!   colour bitmap with no alpha at all: their transparency comes from the AND mask, so that mask
-//!   supplies the alpha instead.
-//! - A monochrome cursor is a 1-bpp mask two cursor-heights tall: the AND mask above the XOR mask.
-//!   Its four pixel kinds (transparent, black, white, invert-the-desktop) are encoded in a tiny BGRA
-//!   texture and drawn with a blend that inverts the destination for the "invert" kind
-//!   (`INV_DEST_COLOR`), matching the hardware cursor.
+//! - `GetCursorInfo` every tick (a few microseconds) for position, visibility and the `HCURSOR`.
+//! - The shape (and its pixel size) is re-read only when the `HCURSOR` or the size changes.
 //!
-//! Coordinates are physical pixels: the capture process is per-monitor DPI aware and nothing here
-//! scales anything. Drawing allocates nothing; the texture is only rewritten when the shape changes
-//! and is only recreated when the shape's size changes.
+//! ## Size: what Windows actually displays
 //!
-//! Known limitation: the bitmap is drawn 1:1, so Windows' cursor-size setting and per-monitor DPI
-//! scaling are not applied. The hotspot still aligns; only the pointer can look the wrong size on a
-//! scaled or mixed-DPI desktop.
+//! `GetIconInfo` returns the bitmap at the size of the cursor **resource** (typically 32x32,
+//! already scaled to the primary display's DPI), not the size Windows draws. Windows draws the
+//! pointer at `CursorBaseSize * monitorDpi / 96` physical pixels, where `CursorBaseSize` is the
+//! accessibility pointer-size setting (`HKCU\Control Panel\Cursors`, 32 at 100 %, the slider's
+//! values 48, 64, ... up to 256). This module renders the resource at exactly that size with
+//! `DrawIconEx` into a 32-bpp DIB, so a 150 % monitor gets a 48x48 pointer and a 200 % one 64x64,
+//! and a user who picked a bigger pointer gets that bigger pointer.
+//!
+//! The DPI is the captured monitor's effective DPI (`GetDpiForMonitor`), not the primary's: in a
+//! mixed-DPI desktop the pointer size follows the monitor the source covers. The size inputs are
+//! re-read at most once every [`SIZE_REFRESH`]; the expensive render happens only when the result
+//! or the shape changes.
+//!
+//! `DrawIconEx` scales the real bitmap (the resource the user picked) and its output on a zeroed
+//! 32-bpp DIB is **premultiplied** BGRA (GDI's `AC_SRC_OVER`), so the pixels are unpremultiplied
+//! before they become a `VideoFrame` (which is straight-alpha BGRA). Colour cursors take this
+//! path; a legacy colour cursor whose draw leaves no alpha (mask-only) falls back to the AND-mask
+//! extraction below, scaled to the same size. A monochrome cursor has no colour bitmap and draws
+//! with no alpha at all, so its AND/XOR masks are scaled and encoded directly.
+//!
+//! ## Hotspot
+//!
+//! The hotspot is stored in resource pixels; the displayed hotspot is
+//! `round(hotspot * pixel_size / stored_size)`. The overlay draws the scaled image at
+//! `screen_position - capture_origin - displayed_hotspot`, so it lands exactly where Windows puts
+//! the pointer. (DrawIconEx places the image's upper-left corner at the requested point; it does
+//! not use the hotspot, which is why it is scaled here.)
+//!
+//! ## Known limitations
+//!
+//! - **Animated cursors**: `DrawIconEx` draws the frame named by `istepIfAniCur`; Windows exposes
+//!   no API for the frame currently animating (and `GetCursorInfo` keeps one handle), so the
+//!   overlay shows frame 0 of a `.ani` cursor instead of stepping it. OBS' cursor capture is
+//!   static for the same reason. Stepping it would mean parsing the `.ani` from the registry and
+//!   running its own clock; not done.
+//! - A cursor whose scheme sets a large resource but leaves `CursorBaseSize` at 32 is drawn at
+//!   32 * dpi / 96, which may be smaller than the resource Windows chose. `CursorBaseSize` is the
+//!   setting Windows' own pointer-size control writes.
+//! - The bitmap is rendered at the monitor's effective DPI; per-monitor DPI *changes* are picked
+//!   up within [`SIZE_REFRESH`] (the source's captured pixel size does not change with scaling).
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows::core::{s, PCSTR};
-use windows::Win32::Foundation::TRUE;
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
-use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::core::w;
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, RGBQUAD,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW,
+    ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    HDC, HMONITOR, RGBQUAD,
 };
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, HCURSOR, ICONINFO,
+    DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON, ICONINFO,
 };
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-const SHADER: &str = r#"
-Texture2D<float4> cursor : register(t0);
-cbuffer Params : register(b0) {
-    float4 rect;       // left, top, right, bottom, in target pixels
-    float2 target;     // target size in pixels
-    float2 src_offset; // top-left of the visible part, in cursor pixels
-};
-
-float4 vs(uint id : SV_VertexID) : SV_Position {
-    float2 t = float2(id & 1, (id >> 1) & 1);
-    float2 p = float2(lerp(rect.x, rect.z, t.x), lerp(rect.y, rect.w, t.y));
-    return float4(p.x / target.x * 2.0 - 1.0, 1.0 - p.y / target.y * 2.0, 0.0, 1.0);
-}
-
-float4 ps(float4 pos : SV_Position) : SV_Target {
-    // The cursor is copied 1:1, so read the exact texel for this target pixel. Clipping has
-    // already been folded into src_offset.
-    return cursor.Load(int3(int2(pos.xy) + int2(src_offset), 0));
-}
-"#;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Params {
-    /// Left, top, right, bottom of the visible quad, in target pixels.
-    rect: [f32; 4],
-    /// Width and height of the target.
-    target: [f32; 2],
-    /// Top-left of the visible part, in cursor pixels.
-    src_offset: [f32; 2],
-}
+/// How often the pointer size inputs (the monitor DPI and `CursorBaseSize`) are re-read. A display
+/// scaling change or a pointer-size change then re-renders the shape once, not once per tick.
+const SIZE_REFRESH: Duration = Duration::from_secs(2);
+/// The default pointer base size when `CursorBaseSize` cannot be read.
+const DEFAULT_CURSOR_BASE: u32 = 32;
+/// The largest pointer Windows can produce (the accessibility slider's top step).
+const MAX_CURSOR_BASE: u32 = 256;
 
 /// The visible part of a cursor shape after clipping it to the capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 struct Placement {
     /// Destination rectangle in the target.
     x: i32,
@@ -98,6 +103,9 @@ struct Placement {
 /// `hotspot` the bitmap's hotspot, so the bitmap's top-left is `screen_pos - hotspot`.
 ///
 /// A pure function: no OS calls, no GPU. `None` means the cursor is wholly outside the capture.
+/// The compositor draws the image itself (so a partly visible cursor still draws its visible part
+/// by clipping at the canvas edge); this is the testable placement rule the overlay follows.
+#[allow(dead_code)]
 fn placed_rect(
     screen_pos: (i32, i32),
     hotspot: (i32, i32),
@@ -128,37 +136,103 @@ fn placed_rect(
     })
 }
 
-/// The cursor bitmap on the GPU. `srv` keeps the texture alive.
-struct CursorTexture {
-    width: u32,
-    height: u32,
-    tex: ID3D11Texture2D,
-    srv: ID3D11ShaderResourceView,
+/// The physical pixel size the system draws the pointer at, for a monitor at `dpi` and the
+/// accessibility base size.
+///
+/// Windows 10/11 render the cursor at `CursorBaseSize * dpi / 96` pixels (32 at 100 %, 48 at
+/// 150 %, 64 at 200 % for the default base size; the pointer-size slider changes the base). The
+/// result is rounded to nearest and kept inside what Windows can create (8..512).
+fn cursor_pixel_size(base_size: u32, dpi: u32) -> u32 {
+    let base = u64::from(base_size.clamp(8, MAX_CURSOR_BASE));
+    let dpi = u64::from(dpi.clamp(48, 480));
+    (((base * dpi + 48) / 96).clamp(8, 512)) as u32
 }
 
-/// What was last read from the OS. `handle` is compared on every tick; `ok` is false when the
-/// shape could not be read, so a stale texture is never drawn.
+/// The displayed hotspot for a resource rendered at `target` pixels from a `stored`-pixel bitmap.
+///
+/// Windows scales the pointer image and its hotspot together, so this is the same ratio:
+/// `round(hotspot * target / stored)`. The overlay then draws at
+/// `position - capture_origin - displayed_hotspot`.
+fn scale_hotspot(hotspot: i32, stored: u32, target: u32) -> i32 {
+    if stored == 0 {
+        return hotspot.max(0);
+    }
+    let h = i64::from(hotspot);
+    let half = i64::from(stored) / 2;
+    ((h * i64::from(target) + half) / i64::from(stored)) as i32
+}
+
+/// The accessibility pointer-size base (`HKCU\Control Panel\Cursors\CursorBaseSize`), or `None`
+/// when it is missing/unreadable. 32 is the system default; the Windows pointer-size slider writes
+/// 32, 48, 64, ... up to 256.
+fn cursor_base_size() -> Option<u32> {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: `value` and `size` are correctly sized for a REG_DWORD; RegGetValueW writes at most
+    // `size` bytes into `value`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Control Panel\\Cursors"),
+            w!("CursorBaseSize"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    (status == ERROR_SUCCESS && size == size_of::<u32>() as u32)
+        .then_some(value)
+        .filter(|v| (8..=MAX_CURSOR_BASE).contains(v))
+}
+
+/// One cursor shape, ready for the compositor: tightly packed, straight-alpha BGRA rows.
+///
+/// `Arc`-shared so the engine can tell a new shape from the last one by identity and cache its GPU
+/// texture; a moving cursor with an unchanged shape reuses the same image.
+pub struct CursorImage {
+    /// Width in physical pixels: the size Windows draws the pointer at on the captured monitor.
+    pub width: u32,
+    /// Height in physical pixels.
+    pub height: u32,
+    /// The bitmap pixel the OS position points at (top-left is `position - hotspot`), in the same
+    /// physical pixels as `width`/`height`.
+    pub hotspot: (i32, i32),
+    /// A monochrome cursor: the compositor must use the destination-inverting blend described in
+    /// the module docs.
+    pub invert: bool,
+    pub pixels: Vec<u8>,
+}
+
+/// What the compositor draws: where the pointer is and what it looks like.
+#[derive(Clone)]
+pub struct CursorOverlay {
+    /// The pointer's position in desktop (physical pixel) coordinates: the hotspot.
+    pub position: (i32, i32),
+    /// The capture's top-left on the desktop, so `position - origin - hotspot` is the image's
+    /// top-left in capture pixels.
+    pub origin: (i32, i32),
+    pub image: Arc<CursorImage>,
+}
+
+/// What was last read from the OS. `handle` and `pixels` are compared on every tick; a change in
+/// either (a new shape, a moved window between DPI scales, a pointer-size change) re-renders once.
 #[derive(Clone, Copy, Default)]
 struct Shape {
     handle: isize,
-    hotspot: (i32, i32),
-    monochrome: bool,
-    ok: bool,
+    pixels: u32,
 }
 
-/// Draws the Windows cursor into a DXGI desktop-duplication frame.
-pub struct CursorCapture {
-    vs: ID3D11VertexShader,
-    ps: ID3D11PixelShader,
-    cbuf: ID3D11Buffer,
-    /// Straight-alpha blend for colour cursors.
-    blend: ID3D11BlendState,
-    /// Destination-inverting blend for monochrome cursors.
-    invert_blend: ID3D11BlendState,
-    texture: Option<CursorTexture>,
+/// Reads the Windows cursor for a DXGI desktop duplication and hands it to the compositor.
+pub struct CursorSource {
+    image: Option<Arc<CursorImage>>,
     shape: Shape,
-    visible: bool,
-    screen: (i32, i32),
+    /// The captured monitor's effective DPI, re-read at most every [`SIZE_REFRESH`].
+    dpi: u32,
+    monitor: HMONITOR,
+    /// `HKCU\...\CursorBaseSize` (or the last readable value), re-read with the DPI.
+    base_size: u32,
+    next_size_check: Instant,
     /// A shape that failed to load, and when to retry it. Without this a transient GDI failure would
     /// hide the cursor for as long as that handle lives.
     failed_handle: isize,
@@ -166,52 +240,56 @@ pub struct CursorCapture {
     last_warn: Instant,
 }
 
-impl CursorCapture {
-    /// Compiles the draw pipeline. Fails only on real device/shader errors (a missing cursor shape
-    /// is not an error: there simply is nothing to draw until one appears).
-    pub fn new(device: &ID3D11Device) -> Result<Self, BoxError> {
-        let vsb = compile_shader(s!("vs"), s!("vs_5_0"))?;
-        let psb = compile_shader(s!("ps"), s!("ps_5_0"))?;
-        let mut vs = None;
-        let mut ps = None;
-        let mut cbuf = None;
-        let mut blend = None;
-        let mut invert_blend = None;
-        let (color_desc, invert_desc) = (blend_desc(false), blend_desc(true));
-        // SAFETY: creating this object's pipeline from compiled bytecode and plain descriptions;
-        // every output is an independently owned COM reference.
-        unsafe {
-            device.CreateVertexShader(blob_bytes(&vsb), None, Some(&mut vs))?;
-            device.CreatePixelShader(blob_bytes(&psb), None, Some(&mut ps))?;
-            let desc = D3D11_BUFFER_DESC {
-                ByteWidth: size_of::<Params>() as u32,
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                ..Default::default()
-            };
-            device.CreateBuffer(&desc, None, Some(&mut cbuf))?;
-            device.CreateBlendState(&color_desc, Some(&mut blend))?;
-            device.CreateBlendState(&invert_desc, Some(&mut invert_blend))?;
-        }
-        Ok(Self {
-            vs: vs.ok_or("cursor: no vertex shader")?,
-            ps: ps.ok_or("cursor: no pixel shader")?,
-            cbuf: cbuf.ok_or("cursor: no constant buffer")?,
-            blend: blend.ok_or("cursor: no blend state")?,
-            invert_blend: invert_blend.ok_or("cursor: no invert blend state")?,
-            texture: None,
+impl CursorSource {
+    /// `dpi` is the captured monitor's effective DPI and `monitor` that monitor (for re-reading the
+    /// DPI when display scaling changes).
+    pub fn new(dpi: u32, monitor: HMONITOR) -> Self {
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        Self {
+            image: None,
             shape: Shape::default(),
-            visible: false,
-            screen: (0, 0),
+            dpi,
+            monitor,
+            base_size: cursor_base_size().unwrap_or(DEFAULT_CURSOR_BASE),
+            next_size_check: Instant::now() + SIZE_REFRESH,
             failed_handle: 0,
             next_retry: Instant::now(),
             last_warn: Instant::now(),
-        })
+        }
     }
 
-    /// Reads the current OS cursor. Returns true when a cursor is visible and its cached texture is
-    /// ready. The shape is refreshed and re-uploaded only when the cursor handle changes.
-    pub fn update(&mut self, device: &ID3D11Device) -> bool {
+    /// The physical pixel size the pointer is drawn at this tick.
+    fn pixel_size(&self) -> u32 {
+        cursor_pixel_size(self.base_size, self.dpi)
+    }
+
+    /// Re-reads the two inputs at most once every [`SIZE_REFRESH`]. A change is picked up by
+    /// `poll`'s `(handle, pixels)` cache key, which re-renders the shape once.
+    fn refresh_size_inputs(&mut self) {
+        let now = Instant::now();
+        if now < self.next_size_check {
+            return;
+        }
+        self.next_size_check = now + SIZE_REFRESH;
+        let (mut x, mut y) = (0u32, 0u32);
+        // SAFETY: plain query; a failure keeps the last known DPI.
+        if unsafe { GetDpiForMonitor(self.monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_ok()
+            && x > 0
+        {
+            self.dpi = x;
+        }
+        self.base_size = cursor_base_size().unwrap_or(self.base_size);
+    }
+
+    /// Reads the current OS cursor and returns it placed on `origin`'s capture, or `None` while it is
+    /// hidden and before a shape has been read. The shape is refreshed only when the handle or the
+    /// displayed pixel size changes.
+    ///
+    /// Called once per capture tick, including the pointer-only ticks that carry no new desktop
+    /// image: that is what keeps the overlay moving on a static desktop.
+    pub fn poll(&mut self, origin: (i32, i32)) -> Option<CursorOverlay> {
+        self.refresh_size_inputs();
+        let pixels = self.pixel_size();
         let mut ci = CURSORINFO {
             cbSize: size_of::<CURSORINFO>() as u32,
             ..Default::default()
@@ -219,38 +297,46 @@ impl CursorCapture {
         // SAFETY: `ci` is a correctly sized CURSORINFO; GetCursorInfo only writes into it.
         if let Err(e) = unsafe { GetCursorInfo(&mut ci) } {
             self.warn_once(&format!("GetCursorInfo failed: {e}"));
-            self.visible = false;
-            return false;
+            return None;
         }
-        self.screen = (ci.ptScreenPos.x, ci.ptScreenPos.y);
-
         let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0;
+        if !showing || ci.hCursor.is_invalid() {
+            return None;
+        }
         let handle = ci.hCursor.0 as isize;
-        if showing && !ci.hCursor.is_invalid() && handle != self.shape.handle {
-            // A failed load is retried after a short backoff, but the last good shape stays on
+        if self.shape_is_stale(handle, pixels) {
+            // A failed load is retried after a short backoff, but the last good image stays on
             // screen in the meantime (hiding the pointer on one transient GDI failure is worse).
             let waiting = handle == self.failed_handle && Instant::now() < self.next_retry;
             if !waiting {
-                match load_shape(ci.hCursor) {
-                    Ok(shape) => match self.set_shape(device, &shape) {
-                        Ok(()) => {
-                            self.shape = Shape {
-                                handle,
-                                hotspot: shape.hotspot,
-                                monochrome: shape.monochrome,
-                                ok: true,
-                            };
-                            self.failed_handle = 0;
-                        }
-                        Err(e) => self.fail_shape(handle, &format!("uploading: {e}")),
-                    },
+                match load_shape_at(ci.hCursor.into(), pixels) {
+                    Ok(shape) => {
+                        self.image = Some(Arc::new(CursorImage {
+                            width: shape.width,
+                            height: shape.height,
+                            hotspot: shape.hotspot,
+                            invert: shape.monochrome,
+                            pixels: shape.pixels,
+                        }));
+                        self.shape = Shape { handle, pixels };
+                        self.failed_handle = 0;
+                    }
                     Err(e) => self.fail_shape(handle, &format!("reading: {e}")),
                 }
             }
         }
+        let image = self.image.as_ref()?;
+        Some(CursorOverlay {
+            position: (ci.ptScreenPos.x, ci.ptScreenPos.y),
+            origin,
+            image: image.clone(),
+        })
+    }
 
-        self.visible = showing && self.shape.ok && self.texture.is_some();
-        self.visible
+    /// Whether the cached shape must be re-read for `(handle, pixels)`: a new cursor shape, or a
+    /// new displayed size from a DPI / pointer-size change. Same handle and same size never re-read.
+    fn shape_is_stale(&self, handle: isize, pixels: u32) -> bool {
+        shape_is_stale(self.shape, handle, pixels)
     }
 
     fn fail_shape(&mut self, handle: isize, why: &str) {
@@ -265,113 +351,15 @@ impl CursorCapture {
             self.last_warn = Instant::now() + Duration::from_secs(5);
         }
     }
-
-    /// Draws the cached cursor into `rtv` (a BGRA8 target of `width`x`height`). `origin` is the
-    /// screen coordinate of the target's top-left, so the cursor is placed at
-    /// `screen_pos - hotspot - origin`. Clipped at the target's edges; a no-op if not visible.
-    ///
-    /// The caller's pipeline state is not preserved (the target, shaders and blend state are reset
-    /// afterwards), so bind whatever the next pass needs.
-    pub fn draw(
-        &mut self,
-        ctx: &ID3D11DeviceContext,
-        rtv: &ID3D11RenderTargetView,
-        width: u32,
-        height: u32,
-        origin: (i32, i32),
-    ) {
-        if !self.visible {
-            return;
-        }
-        let Some(texture) = self.texture.as_ref() else {
-            return;
-        };
-        let Some(place) = placed_rect(
-            self.screen,
-            self.shape.hotspot,
-            origin,
-            (texture.width, texture.height),
-            (width, height),
-        ) else {
-            return;
-        };
-        let params = Params {
-            rect: [
-                place.x as f32,
-                place.y as f32,
-                (place.x + place.w as i32) as f32,
-                (place.y + place.h as i32) as f32,
-            ],
-            target: [width as f32, height as f32],
-            src_offset: [place.src_x as f32, place.src_y as f32],
-        };
-        let blend = if self.shape.monochrome {
-            &self.invert_blend
-        } else {
-            &self.blend
-        };
-        // SAFETY: all objects are this compositor's own, live past the call, and the constant
-        // buffer is updated with exactly its size. The target is a CPU-side BGRA8 view supplied by
-        // the caller and stays valid for the draw. Everything is unbound again at the end.
-        unsafe {
-            ctx.UpdateSubresource(
-                &self.cbuf,
-                0,
-                None,
-                &params as *const Params as *const c_void,
-                0,
-                0,
-            );
-            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            ctx.IASetInputLayout(None);
-            ctx.VSSetShader(&self.vs, None);
-            ctx.PSSetShader(&self.ps, None);
-            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
-            ctx.PSSetShaderResources(0, Some(&[Some(texture.srv.clone())]));
-            ctx.OMSetBlendState(blend, None, u32::MAX);
-            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: width as f32,
-                Height: height as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]));
-            ctx.Draw(4, 0);
-            ctx.PSSetShaderResources(0, Some(&[None]));
-            ctx.OMSetRenderTargets(None, None);
-            ctx.OMSetBlendState(None, None, u32::MAX);
-        }
-    }
-
-    /// Uploads a shape, reusing the texture when the size is unchanged.
-    fn set_shape(&mut self, device: &ID3D11Device, shape: &LoadedShape) -> Result<(), BoxError> {
-        if let Some(tex) = self.texture.as_ref() {
-            if (tex.width, tex.height) == (shape.width, shape.height) {
-                // SAFETY: `pixels` is a tightly packed `width * height * 4` BGRA buffer and `tex`
-                // is a default-usage texture of exactly that size. The immediate context applies
-                // the copy in command-stream order (the capture thread is the only writer).
-                unsafe {
-                    let ctx = device.GetImmediateContext()?;
-                    ctx.UpdateSubresource(
-                        &tex.tex,
-                        0,
-                        None,
-                        shape.pixels.as_ptr().cast(),
-                        shape.width * 4,
-                        0,
-                    );
-                }
-                return Ok(());
-            }
-        }
-        self.texture = Some(upload(device, shape)?);
-        Ok(())
-    }
 }
 
-/// A shape read from the OS, ready to upload: tightly packed BGRA rows.
+/// The cache rule: a shape is re-read only when the cursor handle or the displayed pixel size
+/// changes. Pure so it is unit-tested.
+fn shape_is_stale(shape: Shape, handle: isize, pixels: u32) -> bool {
+    handle != shape.handle || pixels != shape.pixels
+}
+
+/// A shape read from the OS: tightly packed straight-alpha BGRA rows at the displayed size.
 struct LoadedShape {
     width: u32,
     height: u32,
@@ -397,7 +385,7 @@ impl Drop for IconBitmaps {
     }
 }
 
-/// A screen DC, released on drop. Only needs to exist while GetDIBits copies a bitmap.
+/// A screen DC, released on drop. Only needs to exist while GDI copies or draws a bitmap.
 struct ScreenDc(HDC);
 
 impl ScreenDc {
@@ -439,15 +427,87 @@ impl Mask {
     }
 }
 
-/// Reads a cursor shape from `icon`. The caller owns `icon` (the OS cursor handle is not ours to
-/// destroy, so it is used directly: `GetIconInfo` does not modify or take it).
-fn load_shape(icon: HCURSOR) -> Result<LoadedShape, BoxError> {
+/// Reads a cursor shape from `icon` at the physical size Windows would draw it.
+fn load_shape_at(icon: HICON, target: u32) -> Result<LoadedShape, BoxError> {
     let mut ii = ICONINFO::default();
     // SAFETY: GetIconInfo fills `ii`, whose bitmaps are then owned by us and released by
-    // `IconBitmaps`; `icon` stays valid for the call (it is the current system cursor).
-    unsafe { GetIconInfo(icon.into(), &mut ii)? };
+    // `IconBitmaps`; `icon` stays valid for the call.
+    unsafe { GetIconInfo(icon, &mut ii)? };
     let ii = IconBitmaps(ii);
     let ii = &ii.0;
+    let (stored_w, stored_h) = stored_size(ii).ok_or("cursor: shape has no usable bitmap")?;
+    let hotspot = (
+        scale_hotspot(ii.xHotspot as i32, stored_w, target),
+        scale_hotspot(ii.yHotspot as i32, stored_h, target),
+    );
+
+    // The resource already has the displayed size (a primary-DPI-sized bitmap on a monitor at the
+    // same scale): read it exactly, without a GDI render round trip.
+    if target == stored_w && target == stored_h {
+        let mut shape = read_stored_shape(ii)?;
+        shape.hotspot = hotspot;
+        return Ok(shape);
+    }
+
+    if ii.hbmColor.is_invalid() {
+        // Monochrome: DrawIconEx leaves no alpha for a mask-only cursor, so scale its AND/XOR
+        // halves and keep the four-kind encoding (the compositor's inverting blend).
+        let Some(dc) = ScreenDc::new() else {
+            return Err("cursor: no screen DC".into());
+        };
+        let mask = read_mask(dc.0, ii.hbmMask).ok_or("cursor: shape has no usable bitmap")?;
+        let scaled = scale_mask(&mask, target, target);
+        return Ok(LoadedShape {
+            width: target,
+            height: target,
+            hotspot,
+            monochrome: true,
+            pixels: monochrome_pixels(target, target, &scaled),
+        });
+    }
+
+    // A colour cursor: let GDI scale the real resource (the bitmap the user's cursor scheme
+    // selected, not a naive upscale of one size) and derive straight alpha from its premultiplied
+    // output. `DrawIconEx` places the image's upper-left at (0,0), so the DIB is exactly the quad.
+    if let Some(rendered) = render_colour(icon, target) {
+        if has_alpha(&rendered) {
+            return Ok(LoadedShape {
+                width: target,
+                height: target,
+                hotspot,
+                monochrome: false,
+                pixels: rendered,
+            });
+        }
+    }
+    // A legacy colour cursor with no alpha: GDI used its AND mask and wrote no alpha. Read the
+    // stored bitmap with the mask as alpha, then scale that.
+    let stored = read_stored_shape(ii)?;
+    Ok(LoadedShape {
+        width: target,
+        height: target,
+        hotspot,
+        monochrome: stored.monochrome,
+        pixels: scale_bgra_nearest(&stored.pixels, stored.width, stored.height, target),
+    })
+}
+
+/// The stored bitmap's size in pixels: the colour bitmap, or half the monochrome mask's height
+/// (the mask holds AND above XOR).
+fn stored_size(ii: &ICONINFO) -> Option<(u32, u32)> {
+    if !ii.hbmColor.is_invalid() {
+        if let Some((w, h, _)) = bitmap_size(ii.hbmColor) {
+            if w > 0 && h > 0 {
+                return Some((w as u32, h as u32));
+            }
+        }
+    }
+    let (w, h, _) = bitmap_size(ii.hbmMask)?;
+    (w > 0 && h >= 2).then_some((w as u32, (h / 2) as u32))
+}
+
+/// Reads a shape at its stored size (the legacy exact path).
+fn read_stored_shape(ii: &ICONINFO) -> Result<LoadedShape, BoxError> {
     let Some(dc) = ScreenDc::new() else {
         return Err("cursor: no screen DC".into());
     };
@@ -474,7 +534,7 @@ fn load_shape(icon: HCURSOR) -> Result<LoadedShape, BoxError> {
         // A colour bitmap with no alpha at all is a legacy cursor: the AND mask is the
         // transparency, exactly as OBS derives it.
         match read_mask(dc.0, ii.hbmMask) {
-            Some(mask) => apply_and_mask(&mut pixels, width, &mask),
+            Some(mask) => apply_and_mask(&mut pixels, width, height, &mask),
             None => log::warn!("cursor: colour shape has neither alpha nor a usable mask"),
         }
     }
@@ -485,6 +545,106 @@ fn load_shape(icon: HCURSOR) -> Result<LoadedShape, BoxError> {
         monochrome: false,
         pixels,
     })
+}
+
+/// Renders `icon` into a `size`x`size` 32-bpp DIB with `DrawIconEx` and returns straight-alpha
+/// BGRA. GDI's `AC_SRC_OVER` output is premultiplied, so it is unpremultiplied here.
+fn render_colour(icon: HICON, size: u32) -> Option<Vec<u8>> {
+    if size == 0 || size > 512 {
+        return None;
+    }
+    let dc = ScreenDc::new()?;
+    let mut info = BitmapInfoBuffer {
+        header: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32,
+            // Negative height: top-down rows, matching `VideoFrame`.
+            biHeight: -(size as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        colors: [RGBQUAD::default(); 256],
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `info` is a correctly sized BITMAPINFO for a 32-bpp DIB; the returned section and its
+    // pixel pointer are valid until the bitmap is deleted below.
+    let dib = unsafe {
+        CreateDIBSection(
+            Some(dc.0),
+            std::ptr::from_mut(&mut info).cast::<BITMAPINFO>(),
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )
+    }
+    .ok()?;
+    if bits.is_null() {
+        unsafe {
+            let _ = DeleteObject(dib.into());
+        }
+        return None;
+    }
+    // CreateDIBSection does not promise zeroed memory; a transparent start is required because GDI
+    // alpha-blends the cursor over it.
+    // SAFETY: the section has `size * size * 4` writable bytes.
+    unsafe { std::ptr::write_bytes(bits.cast::<u8>(), 0, (size * size * 4) as usize) };
+    // SAFETY: the DC and bitmaps are ours; the section is selected only for the draw.
+    let mem = unsafe { CreateCompatibleDC(Some(dc.0)) };
+    let drew = unsafe {
+        if mem.is_invalid() {
+            false
+        } else {
+            let old = SelectObject(mem, dib.into());
+            let ok = DrawIconEx(
+                mem,
+                0,
+                0,
+                icon,
+                size as i32,
+                size as i32,
+                0,
+                None,
+                DI_NORMAL,
+            )
+            .is_ok();
+            SelectObject(mem, old);
+            let _ = DeleteDC(mem);
+            ok
+        }
+    };
+    let pixels = if drew {
+        // SAFETY: the section is filled by the draw and `size * size * 4` bytes are readable.
+        let mut pixels =
+            unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), (size * size * 4) as usize) }
+                .to_vec();
+        unpremultiply(&mut pixels);
+        Some(pixels)
+    } else {
+        None
+    };
+    // SAFETY: the section is no longer selected; deleting it releases the pixel pointer.
+    unsafe {
+        let _ = DeleteObject(dib.into());
+    }
+    pixels
+}
+
+/// GDI's alpha-blended draw writes premultiplied colour; `VideoFrame`/the compositor expect straight
+/// alpha. Fully transparent pixels are cleared; opaque ones are left alone.
+fn unpremultiply(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        if a == 0 {
+            px.fill(0);
+        } else if a < 255 {
+            for c in px.iter_mut().take(3) {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
 }
 
 /// Copies a colour bitmap as top-down BGRA rows. GDI converts 24/16-bpp colour cursors to 32 bpp;
@@ -525,12 +685,13 @@ fn read_mask(hdc: HDC, hbm: HBITMAP) -> Option<Mask> {
     })
 }
 
-/// Builds a monochrome cursor's RGBA pixels from its two mask halves.
+/// Builds a monochrome cursor's BGRA pixels from its two mask halves.
 ///
-/// The pixel values are chosen for the destination-inverting blend handed to D3D11, not for
-/// straight-alpha painting: "always white" is white with alpha 0 (the destination colour is
-/// preserved and the source contributes `1 - dest`, giving white), "always black" is black with
-/// alpha 1, and "inverted source" is opaque white so the source contributes `1 - dest`.
+/// The pixel values are chosen for the destination-inverting blend the compositor applies to a
+/// cursor flagged `invert`, not for straight-alpha painting: "always white" is white with alpha 0
+/// (the destination colour is preserved and the source contributes `1 - dest`, giving white),
+/// "always black" is black with alpha 1, and "inverted source" is opaque white so the source
+/// contributes `1 - dest`.
 fn read_monochrome(hdc: HDC, hbm: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     let mask = read_mask(hdc, hbm)?;
     let width = mask.width;
@@ -538,6 +699,11 @@ fn read_monochrome(hdc: HDC, hbm: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     if width == 0 || height == 0 {
         return None;
     }
+    Some((width, height, monochrome_pixels(width, height, &mask)))
+}
+
+/// The pure half of [`read_monochrome`], so the pixel encoding has a unit test.
+fn monochrome_pixels(width: u32, height: u32, mask: &Mask) -> Vec<u8> {
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
     for (y, row) in pixels.chunks_exact_mut(width as usize * 4).enumerate() {
         for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -551,15 +717,63 @@ fn read_monochrome(hdc: HDC, hbm: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
             });
         }
     }
-    Some((width, height, pixels))
+    pixels
+}
+
+/// Scales a two-half 1-bpp mask to `width` x `height` cursor pixels (mask rows = 2 * height) with
+/// nearest sampling. Monochrome cursors are binary shapes, so interpolating them would only blur
+/// the four pixel kinds; the target bit samples the source bit under it.
+fn scale_mask(mask: &Mask, width: u32, height: u32) -> Mask {
+    let rows = height * 2;
+    let stride = dib_stride(width, 1);
+    let mut bits = vec![0u8; stride * rows as usize];
+    if width > 0 && height > 0 && mask.width > 0 && mask.height > 0 {
+        for y in 0..rows {
+            let sy = ((u64::from(y) * u64::from(mask.height)) / u64::from(rows)) as u32;
+            for x in 0..width {
+                let sx = ((u64::from(x) * u64::from(mask.width)) / u64::from(width)) as u32;
+                if mask.bit(sx, sy) {
+                    let p = y as usize * stride * 8 + x as usize;
+                    bits[p / 8] |= 1 << (7 - p % 8);
+                }
+            }
+        }
+    }
+    Mask {
+        width,
+        height: rows,
+        stride,
+        bits,
+    }
+}
+
+/// Nearest-neighbour scale of straight-alpha BGRA to a square `target` (the legacy-cursor
+/// fallback; very rare, so no filter).
+fn scale_bgra_nearest(src: &[u8], src_w: u32, src_h: u32, target: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (target * target * 4) as usize];
+    if src_w == 0 || src_h == 0 || target == 0 {
+        return out;
+    }
+    for y in 0..target {
+        let sy = ((u64::from(y) * u64::from(src_h)) / u64::from(target)) as usize;
+        for x in 0..target {
+            let sx = ((u64::from(x) * u64::from(src_w)) / u64::from(target)) as usize;
+            let s = (sy * src_w as usize + sx) * 4;
+            let d = ((y * target + x) * 4) as usize;
+            if s + 4 <= src.len() && d + 4 <= out.len() {
+                out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+            }
+        }
+    }
+    out
 }
 
 /// Gives every pixel the AND mask's transparency (set = transparent, clear = opaque), leaving the
 /// colour bitmap's colours alone. This is OBS' `apply_mask` without the inversion.
-fn apply_and_mask(pixels: &mut [u8], width: u32, mask: &Mask) {
+fn apply_and_mask(pixels: &mut [u8], width: u32, height: u32, mask: &Mask) {
     for (y, row) in pixels.chunks_exact_mut(width as usize * 4).enumerate() {
         for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            if x as u32 >= mask.width {
+            if x as u32 >= mask.width || y as u32 >= height {
                 continue;
             }
             px[3] = if mask.bit(x as u32, y as u32) { 0 } else { 255 };
@@ -633,112 +847,11 @@ struct BitmapInfoBuffer {
     colors: [RGBQUAD; 256],
 }
 
-/// Uploads a shape to a BGRA8 texture the shader can `Load` from. Recreated only when the shape's
-/// size changes; `set_shape` updates an existing same-size texture instead.
-fn upload(device: &ID3D11Device, shape: &LoadedShape) -> Result<CursorTexture, BoxError> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: shape.width,
-        Height: shape.height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let init = D3D11_SUBRESOURCE_DATA {
-        pSysMem: shape.pixels.as_ptr().cast(),
-        SysMemPitch: shape.width * 4,
-        SysMemSlicePitch: 0,
-    };
-    let mut tex = None;
-    // SAFETY: the shape's pixels are `width * height * 4` bytes with the pitch given, and both
-    // created objects are returned as owned COM references.
-    unsafe {
-        device.CreateTexture2D(&desc, Some(&init), Some(&mut tex))?;
-        let tex = tex.ok_or("cursor: no texture")?;
-        let mut srv = None;
-        device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
-        Ok(CursorTexture {
-            width: shape.width,
-            height: shape.height,
-            tex,
-            srv: srv.ok_or("cursor: no texture view")?,
-        })
-    }
-}
-
-fn blend_desc(invert: bool) -> D3D11_BLEND_DESC {
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: TRUE,
-        // Colour cursors are straight alpha. Monochrome pixels use the destination colour as the
-        // source factor, which turns opaque white into an inversion of the framebuffer.
-        SrcBlend: if invert {
-            D3D11_BLEND_INV_DEST_COLOR
-        } else {
-            D3D11_BLEND_SRC_ALPHA
-        },
-        DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-        BlendOp: D3D11_BLEND_OP_ADD,
-        SrcBlendAlpha: D3D11_BLEND_ONE,
-        DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
-        BlendOpAlpha: D3D11_BLEND_OP_ADD,
-        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-    };
-    desc
-}
-
-fn compile_shader(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob, BoxError> {
-    let mut code = None;
-    let mut errors = None;
-    // SAFETY: the source buffer outlives the call; the returned blobs are owned.
-    let r = unsafe {
-        D3DCompile(
-            SHADER.as_ptr() as *const c_void,
-            SHADER.len(),
-            PCSTR::null(),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = r {
-        let msg = errors
-            .map(|b: ID3DBlob| {
-                // SAFETY: the error blob owns this memory for its lifetime.
-                unsafe {
-                    String::from_utf8_lossy(std::slice::from_raw_parts(
-                        b.GetBufferPointer() as *const u8,
-                        b.GetBufferSize(),
-                    ))
-                    .into_owned()
-                }
-            })
-            .unwrap_or_default();
-        return Err(format!("cursor shader didn't compile: {e} {msg}").into());
-    }
-    code.ok_or_else(|| "cursor shader: no code".into())
-}
-
-fn blob_bytes(b: &ID3DBlob) -> &[u8] {
-    // SAFETY: the blob owns this memory for its lifetime.
-    unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Gdi::CreateBitmap;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon};
 
     fn rect(p: Placement) -> (i32, i32, u32, u32, u32, u32) {
         (p.x, p.y, p.w, p.h, p.src_x, p.src_y)
@@ -802,5 +915,208 @@ mod tests {
         assert_eq!(dib_stride(33, 1), 8);
         assert_eq!(dib_stride(64, 1), 8);
         assert_eq!(dib_stride(65, 1), 12);
+    }
+
+    #[test]
+    fn the_displayed_size_follows_the_monitor_dpi_and_the_pointer_size() {
+        // The default base (32) at the Windows scale steps: 100, 125, 150, 175, 200 %.
+        let sizes: Vec<u32> = [96, 120, 144, 168, 192]
+            .into_iter()
+            .map(|dpi| cursor_pixel_size(32, dpi))
+            .collect();
+        assert_eq!(sizes, [32, 40, 48, 56, 64]);
+        // The accessibility slider's larger bases scale the same way.
+        assert_eq!(cursor_pixel_size(48, 96), 48);
+        assert_eq!(cursor_pixel_size(48, 144), 72);
+        assert_eq!(cursor_pixel_size(64, 192), 128);
+        // 15 (the slider's top) is 256 at 100 %, 512 at 200 %.
+        assert_eq!(cursor_pixel_size(256, 192), 512);
+        // Rounding: 32 * 110 / 96 = 36.67 -> 37.
+        assert_eq!(cursor_pixel_size(32, 110), 37);
+    }
+
+    #[test]
+    fn the_hotspot_scales_with_the_rendered_size() {
+        // A 32-px resource drawn at 48 (150 %): 5 -> 8 (7.5 rounds up), 16 -> 24.
+        assert_eq!(scale_hotspot(0, 32, 48), 0);
+        assert_eq!(scale_hotspot(5, 32, 48), 8);
+        assert_eq!(scale_hotspot(16, 32, 48), 24);
+        // The other direction, 100 % capture of a 150 % primary: 8 -> 5 (5.33 rounds to 5).
+        assert_eq!(scale_hotspot(8, 48, 32), 5);
+        assert_eq!(scale_hotspot(8, 48, 64), 11);
+        // Same size is identity even for a nonzero hotspot.
+        assert_eq!(scale_hotspot(3, 32, 32), 3);
+    }
+
+    /// A synthetic 1-bpp mask: `rows` is one string per mask row, `#` = set (white).
+    fn mask(rows: &[&str]) -> Mask {
+        let width = rows.first().map_or(0, |r| r.len()) as u32;
+        let height = rows.len() as u32;
+        let stride = dib_stride(width, 1);
+        let mut bits = vec![0u8; stride * rows.len()];
+        for (y, row) in rows.iter().enumerate() {
+            for (x, c) in row.chars().enumerate() {
+                if c == '#' {
+                    let p = y * stride * 8 + x;
+                    bits[p / 8] |= 1 << (7 - p % 8);
+                }
+            }
+        }
+        Mask {
+            width,
+            height,
+            stride,
+            bits,
+        }
+    }
+
+    #[test]
+    fn a_synthetic_colour_cursor_is_packed_bgra_with_its_mask_as_alpha() {
+        // A 2x2 colour bitmap with no alpha: the AND mask decides transparency. This is the DIB ->
+        // BGRA conversion the compositor receives (BGRA, top-down).
+        let mut pixels = vec![
+            10, 20, 30, 0, // pixel (0,0): B,G,R,A
+            40, 50, 60, 0, // pixel (1,0)
+            70, 80, 90, 0, // pixel (0,1)
+            100, 110, 120, 0, // pixel (1,1)
+        ];
+        assert!(!has_alpha(&pixels));
+        let and = mask(&["#.", ".#"]);
+        apply_and_mask(&mut pixels, 2, 2, &and);
+        assert_eq!(pixels[3], 0); // (0,0) masked out
+        assert_eq!(pixels[7], 255); // (1,0) opaque
+        assert_eq!(pixels[11], 255); // (0,1) opaque
+        assert_eq!(pixels[15], 0); // (1,1) masked out
+                                   // The colours are untouched: straight-alpha BGRA, not premultiplied.
+        assert_eq!(&pixels[0..3], &[10, 20, 30]);
+        assert_eq!(&pixels[4..7], &[40, 50, 60]);
+    }
+
+    #[test]
+    fn a_synthetic_monochrome_cursor_encodes_all_four_pixel_kinds() {
+        // 2x2 cursor: two mask rows per half. AND above, XOR below.
+        //   and: "#." / ".#"      xor: ".#" / ".#"
+        // kinds: (T=transparent, W=white), (B=black, I=invert).
+        let and = mask(&["#.", ".#", ".#", ".#"]);
+        let pixels = monochrome_pixels(2, 2, &and);
+        let px = |i: usize| -> [u8; 4] { pixels[i * 4..i * 4 + 4].try_into().unwrap() };
+        // (and=1, xor=0): transparent.
+        assert_eq!(px(0), [0, 0, 0, 0]);
+        // (and=0, xor=1): zero-alpha white, which keeps 1 - dst = white.
+        assert_eq!(px(1), [255, 255, 255, 0]);
+        // (and=0, xor=0): opaque black.
+        assert_eq!(px(2), [0, 0, 0, 255]);
+        // (and=1, xor=1): opaque white, which inverts the destination under the invert blend.
+        assert_eq!(px(3), [255, 255, 255, 255]);
+        // 2x2 * 4 bytes, tightly packed.
+        assert_eq!(pixels.len(), 16);
+    }
+
+    #[test]
+    fn a_scaled_mask_keeps_the_two_halves_and_the_kinds() {
+        // 2x2 cursor (mask 4 rows: AND above, XOR below) scaled to 4x4.
+        let and = mask(&["#.", ".#", ".#", ".#"]);
+        let scaled = scale_mask(&and, 4, 4);
+        assert_eq!((scaled.width, scaled.height, scaled.stride), (4, 8, 4));
+        // Top-left 2x2 block is the source pixel (0,0): AND=1, XOR=0 -> transparent.
+        assert!(scaled.bit(0, 0));
+        assert!(!scaled.bit(0, 4));
+        // Source (1,0) (AND=0, XOR=1) lands at x=2,3.
+        assert!(!scaled.bit(2, 0));
+        assert!(scaled.bit(2, 4));
+        // Source (1,1) (AND=1, XOR=1) is the invert kind at x=2,3, y=2,3.
+        assert!(scaled.bit(3, 3));
+        assert!(scaled.bit(3, 7));
+    }
+
+    /// A synthetic 16x16 colour cursor rendered at 48x48: exercises the real `DrawIconEx` DIB path
+    /// (`GetIconInfo` on the cursor, GDI scaling, premultiplied output, unscaled alpha).
+    #[test]
+    fn the_dib_render_scales_a_synthetic_cursor_to_48() {
+        // A solid opaque red 16x16 colour bitmap with a 1-bpp mask (all clear = opaque). Cursor
+        // bitmaps are straight-alpha; GDI blends them premultiplied into the zeroed DIB, so the
+        // decoded result must come back as straight red.
+        let Some(dc) = ScreenDc::new() else {
+            eprintln!("no screen DC; skipping GDI render test");
+            return;
+        };
+        let mut info = BitmapInfoBuffer {
+            header: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 16,
+                biHeight: -16,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            colors: [RGBQUAD::default(); 256],
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the info describes a 16x16 32-bpp top-down DIB; the pointer is written below.
+        let colour = unsafe {
+            CreateDIBSection(
+                Some(dc.0),
+                std::ptr::from_mut(&mut info).cast::<BITMAPINFO>(),
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )
+        }
+        .expect("colour DIB");
+        assert!(!bits.is_null());
+        for px in unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), 16 * 16 * 4) }
+            .as_chunks_mut::<4>()
+            .0
+        {
+            px.copy_from_slice(&[0, 0, 255, 255]); // premultiplied red
+        }
+        // SAFETY: an all-zero (opaque) 1-bpp mask; CreateIconIndirect copies both bitmaps.
+        let mask = unsafe { CreateBitmap(16, 16, 1, 1, None) };
+        assert!(!mask.is_invalid());
+        let ii = ICONINFO {
+            fIcon: false.into(),
+            xHotspot: 2,
+            yHotspot: 3,
+            hbmMask: mask,
+            hbmColor: colour,
+        };
+        // SAFETY: `ii` references our two bitmaps; the created cursor is destroyed below.
+        let cursor = unsafe { CreateIconIndirect(&ii) }.expect("synthetic cursor");
+        let shape = load_shape_at(cursor, 48).expect("rendered at 48");
+        // SAFETY: the cursor and bitmaps are ours and are not used after this point.
+        unsafe {
+            let _ = DestroyIcon(cursor);
+            let _ = DeleteObject(colour.into());
+            let _ = DeleteObject(mask.into());
+        }
+        assert_eq!((shape.width, shape.height), (48, 48));
+        assert!(!shape.monochrome);
+        // 16 -> 48 is 3x, so the (2,3) hotspot is (6,9) in the rendered image.
+        assert_eq!(shape.hotspot, (6, 9));
+        // Solid red, opaque, and unpremultiplied: R=255, G=B=0.
+        let px = &shape.pixels[(24 * 48 + 24) * 4..][..4];
+        assert_eq!(px, [0, 0, 255, 255], "{px:?}");
+        assert!(has_alpha(&shape.pixels));
+        // Every pixel should be covered (the synthetic bitmap is fully opaque).
+        assert!(shape.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn no_second_read_for_the_same_handle_and_size() {
+        // The cache key is (HCURSOR, displayed pixel size): a moving cursor keeps the key, so its
+        // shape is not re-read; a DPI / pointer-size change or a new shape breaks it exactly once.
+        let shape = Shape {
+            handle: 0x1234,
+            pixels: 48,
+        };
+        assert!(!shape_is_stale(shape, 0x1234, 48));
+        // Same handle, different rendered size (display scaling changed): re-read.
+        assert!(shape_is_stale(shape, 0x1234, 64));
+        // Different handle, same size (cursor shape changed): re-read.
+        assert!(shape_is_stale(shape, 0x5678, 48));
+        // A fresh source has no shape yet, so the first tick always reads.
+        assert!(shape_is_stale(Shape::default(), 0x1234, 48));
     }
 }

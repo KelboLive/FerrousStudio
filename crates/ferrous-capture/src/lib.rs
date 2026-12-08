@@ -30,6 +30,8 @@ use ferrous_core::{DisplayId, SourceConfig, VideoFrame, WindowId};
 
 pub use basic::{ColorSource, ImageSource, TestPatternSource};
 #[cfg(windows)]
+pub use cursor::{CursorImage, CursorOverlay};
+#[cfg(windows)]
 mod mfcam;
 #[cfg(windows)]
 mod mfmedia;
@@ -149,6 +151,15 @@ pub trait Source: Send {
     /// Helper processes this source runs (for per-source CPU/GPU accounting).
     fn pids(&self) -> Vec<u32> {
         Vec::new()
+    }
+    /// The cursor to draw over this source's latest frame, when the source does not bake it in.
+    ///
+    /// DXGI desktop duplication returns the composed desktop without the pointer, so it hands the
+    /// compositor a small BGRA image and a position here (updated on pointer-only ticks, when no new
+    /// desktop image arrives). WGC bakes the cursor into its frames and returns `None`.
+    #[cfg(windows)]
+    fn cursor_overlay(&self) -> Option<CursorOverlay> {
+        None
     }
     /// The live Ferrous Link receiver behind this source, when it is a
     /// [`SourceConfig::LinkReceiver`]: the receiver's own stats, including the connection-quality

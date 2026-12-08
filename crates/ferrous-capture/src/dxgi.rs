@@ -29,12 +29,11 @@
 //! answer as a timeout, without the frame.
 //!
 //! The position is not dropped: [`Shared::last_pointer`] keeps the last [`PointerUpdate`] (position,
-//! visibility, the duplication's timestamp and when it was seen) for a cursor overlay that wants to
-//! move without a compose. Nothing draws from it yet because [`CursorCapture`] reads the OS cursor
-//! with `GetCursorInfo` on every captured frame, so the baked-in cursor always uses the live
-//! position and does not need the duplication's copy of it. The consequence is that a cursor baked
-//! into the picture moves on the next frame that has a new image; a desktop with nothing animating
-//! produces only pointer-only frames, so the pointer holds still there and the loop says so.
+//! visibility, the duplication's timestamp and when it was seen), and [`CursorSource`] polls
+//! `GetCursorInfo` on every tick — pointer-only ticks included — so the cursor overlay
+//! ([`DxgiDisplaySource::cursor_overlay`]) keeps moving when the desktop picture does not. The
+//! pointer is no longer baked into the captured texture, so a static desktop with a moving cursor
+//! produces a live cursor over the last published picture instead of a frozen one.
 //!
 //! The first frame of a duplication is taken whatever it reports (some drivers hand the current
 //! desktop over with `LastPresentTime == 0`): there is no earlier picture to repeat, so a source
@@ -77,8 +76,9 @@ use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
-use crate::cursor::CursorCapture;
+use crate::cursor::{CursorOverlay, CursorSource};
 use crate::gpu_ring::{HeldError, HeldRing, Rejected, Ring, SurfaceHold, DXGI_HOLD_LIMIT};
 use crate::hdr::ToneMapper;
 
@@ -94,9 +94,6 @@ const ACQUIRE_WAIT_MS: u32 = 3;
 /// A frame that lands a hair before its slot still counts (same slack as the WGC source).
 const SCHEDULE_SLACK: Duration = Duration::from_millis(1);
 const CPU_GRACE: Duration = Duration::from_secs(2);
-/// How long a pointer-only run may keep the picture from advancing before the loop warns. Only
-/// reachable with a baked-in cursor on a desktop that has stopped presenting.
-const POINTER_STALL_WARN: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
 // Pointer-only updates
@@ -105,9 +102,9 @@ const POINTER_STALL_WARN: Duration = Duration::from_secs(2);
 /// A mouse position the duplication reported, with or without a new desktop image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PointerUpdate {
-    /// The pointer's position as the duplication reported it (`PointerPosition.Position`). Nothing
-    /// converts it to the captured surface's coordinates yet; a consumer must place it exactly as
-    /// `CursorCapture` places `GetCursorInfo`'s position.
+    /// The pointer's position as the duplication reported it (`PointerPosition.Position`). It is in
+    /// the same desktop coordinates as `GetCursorInfo`'s position, which the overlay itself reads
+    /// (the duplication's report carries no shape).
     pub position: (i32, i32),
     /// False when Windows has hidden the pointer: the position is where it would be, not where it is
     /// drawn.
@@ -231,8 +228,12 @@ struct Shared {
     latest: Arc<Mutex<Option<VideoFrame>>>,
     latest_gpu: Arc<Mutex<Option<VideoFrame>>>,
     /// The last pointer report from the duplication, including the ones that carried no new desktop
-    /// image. A cursor overlay can move from this without waiting for (or composing) a frame.
+    /// image. The overlay itself reads `GetCursorInfo` (which also knows the shape); this keeps what
+    /// the duplication already delivered for diagnostics and for a consumer that wants its tick.
     last_pointer: Arc<Mutex<Option<PointerUpdate>>>,
+    /// The cursor image and position the compositor draws over the source's frame. `None` when
+    /// `capture_cursor` is off or the pointer is hidden.
+    cursor: Arc<Mutex<Option<CursorOverlay>>>,
     alive: Arc<AtomicBool>,
     gpu: Arc<AtomicBool>,
     cpu_wanted: Arc<AtomicU64>,
@@ -249,6 +250,7 @@ impl Shared {
             latest: Arc::new(Mutex::new(None)),
             latest_gpu: Arc::new(Mutex::new(None)),
             last_pointer: Arc::new(Mutex::new(None)),
+            cursor: Arc::new(Mutex::new(None)),
             alive: Arc::new(AtomicBool::new(true)),
             gpu: Arc::new(AtomicBool::new(true)),
             cpu_wanted: Arc::new(AtomicU64::new(0)),
@@ -500,6 +502,11 @@ struct Session {
     height: u32,
     format: DXGI_FORMAT,
     origin: (i32, i32),
+    /// The captured monitor, for the cursor's per-monitor DPI.
+    monitor: HMONITOR,
+    /// The monitor's effective DPI: the cursor is drawn at `CursorBaseSize * dpi / 96` physical
+    /// pixels, so a 150 % monitor gets a 48 px pointer, not the 32 px resource.
+    dpi: u32,
     refresh_hz: f64,
     hdr_white: Option<f32>,
     /// False for a 90/180/270° output: the image and cursor would need rotating, which is not done.
@@ -555,7 +562,14 @@ impl Session {
                             Ok(name) => crate::hdr::hdr_display_for(&name),
                             Err(_) => crate::hdr::hdr_display(),
                         };
-                        return Self::from_output(&adapter, &output, desc, hdr_white);
+                        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+                        let dpi =
+                            GetDpiForMonitor(target, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+                                .ok()
+                                .map(|_| dpi_x)
+                                .filter(|dpi| *dpi > 0)
+                                .unwrap_or(96);
+                        return Self::from_output(&adapter, &output, desc, hdr_white, target, dpi);
                     }
                     output_index += 1;
                 }
@@ -576,6 +590,8 @@ impl Session {
         output: &IDXGIOutput,
         desc: windows::Win32::Graphics::Dxgi::DXGI_OUTPUT_DESC,
         hdr_white: Option<f32>,
+        monitor: HMONITOR,
+        dpi: u32,
     ) -> anyhow::Result<Self> {
         let (device, context) = create_device(adapter).context("D3D11CreateDevice")?;
         let mut formats: Vec<DXGI_FORMAT> = Vec::with_capacity(2);
@@ -634,6 +650,8 @@ impl Session {
             height: ddesc.ModeDesc.Height,
             format,
             origin: (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top),
+            monitor,
+            dpi,
             refresh_hz,
             hdr_white,
             rotation_ok: desc.Rotation.0 == 1,
@@ -920,7 +938,7 @@ impl Readback {
 fn prepare(
     session: &Session,
     capture_cursor: bool,
-) -> (Option<Ring>, Option<ToneMapper>, Option<CursorCapture>) {
+) -> (Option<Ring>, Option<ToneMapper>, Option<CursorSource>) {
     let ring = Ring::new(
         &session.device,
         &session.context,
@@ -936,13 +954,9 @@ fn prepare(
     } else {
         None
     };
-    let cursor = if capture_cursor {
-        CursorCapture::new(&session.device)
-            .map_err(|e| log::warn!("DXGI cursor compositor unavailable: {e:#}"))
-            .ok()
-    } else {
-        None
-    };
+    // Reading the cursor is a `GetCursorInfo` per tick; nothing is compiled or allocated here until
+    // the shape changes, so it is safe to set up before the first frame.
+    let cursor = capture_cursor.then(|| CursorSource::new(session.dpi, session.monitor));
     (ring, tonemap, cursor)
 }
 
@@ -995,19 +1009,15 @@ fn run(
             return;
         }
     };
-    // Build the ring, tone mapper and cursor before the first frame: compiling shaders or allocating
-    // four shared textures on the first captured frame would show up as a stutter at source start.
+    // Build the ring and tone mapper before the first frame: compiling shaders or allocating four
+    // shared textures on the first captured frame would show up as a stutter at source start.
     let (mut ring, mut tonemap, mut cursor) =
         prepare(&session, capture_cursor && session.rotation_ok);
     // Held DXGI is opt-in and bounded to one frame: AcquireNextFrame is exclusive, so unlike WGC
-    // there is no pool of 2–3 surfaces. Cursor overlays and HDR stay on the copy ring (the cursor is
-    // drawn into that ring; tone-mapping already targets a ring slot).
+    // there is no pool of 2–3 surfaces. The cursor is an overlay the compositor draws, not part of
+    // the captured texture, so it no longer forces the copy ring (only HDR does).
     let hold_env = std::env::var("FERROUS_CAPTURE_HOLD_DXGI").is_ok_and(|v| v == "1");
-    let mut held_mode = hold_env
-        && crate::gpu_capture()
-        && !session.hdr()
-        && !capture_cursor
-        && session.rotation_ok;
+    let mut held_mode = hold_env && crate::gpu_capture() && !session.hdr() && session.rotation_ok;
     let mut held = if held_mode {
         match HeldRing::new(
             &session.device,
@@ -1030,12 +1040,9 @@ fn run(
             "DXGI capture: copying frames into the ring (AcquireNextFrame is exclusive; set \
              FERROUS_CAPTURE_HOLD_DXGI=1 to try holding the surface)"
         );
-    } else if capture_cursor && !session.hdr() {
-        log::info!("DXGI capture: capturing the cursor, so frames are copied into the ring");
     }
     let mut next_ring_try = Instant::now();
     let mut next_tonemap_try = Instant::now();
-    let mut next_cursor_try = Instant::now();
     if start.send(Ok(session.info())).is_err() {
         return;
     }
@@ -1072,6 +1079,14 @@ fn run(
         let scheduled = next;
         let (w, h) = (session.width, session.height);
 
+        // The pointer is a separate plane and can move without a new desktop image, so its position
+        // is read on every tick, including the pointer-only ones released below. This is what keeps
+        // the compositor's cursor overlay live on a static desktop; it never copies or republishes
+        // the captured picture.
+        if let Some(c) = cursor.as_mut() {
+            *shared.cursor.lock() = c.poll(session.origin);
+        }
+
         let now = Instant::now();
         if ring.as_ref().is_none_or(|r| r.size() != (w, h)) && now >= next_ring_try {
             match Ring::new(&session.device, &session.context, w, h) {
@@ -1101,14 +1116,8 @@ fn run(
                 }
             }
         }
-        if capture_cursor && session.rotation_ok && cursor.is_none() && now >= next_cursor_try {
-            match CursorCapture::new(&session.device) {
-                Ok(c) => cursor = Some(c),
-                Err(e) => {
-                    log::warn!("DXGI cursor compositor unavailable: {e:#}");
-                    next_cursor_try = now + Duration::from_secs(1);
-                }
-            }
+        if capture_cursor && session.rotation_ok && cursor.is_none() {
+            cursor = Some(CursorSource::new(session.dpi, session.monitor));
         }
 
         // DXGI allows one acquired frame at a time. Before acquiring, let go of a held frame whose
@@ -1279,12 +1288,6 @@ fn run(
                                 copied = true;
                             }
                             if ok {
-                                let origin = session.origin;
-                                if let Some(c) = cursor.as_mut() {
-                                    if c.update(&session.device) {
-                                        c.draw(&session.context, &rtv, w, h, origin);
-                                    }
-                                }
                                 // Publish (fence signal + flush) first, then release: the flush
                                 // submits the tone-map/copy that samples the duplication surface,
                                 // so DWM cannot recycle it under a draw that is only recorded, not
@@ -1344,7 +1347,6 @@ fn run(
                         ring = if keep_ring { ring_now } else { None };
                         if !keep_ring {
                             tonemap = None;
-                            cursor = None;
                             // Do not rebuild four shared textures every tick while publish fails.
                             next_ring_try = Instant::now() + Duration::from_secs(1);
                         }
@@ -1355,22 +1357,10 @@ fn run(
                     let pointer_only = session.take_pointer_only();
                     if pointer_only > 0 {
                         // A pointer-only frame carries no picture, so nothing is copied or
-                        // composed: that is the whole point of the filter.
+                        // composed: that is the whole point of the filter. The pointer itself was
+                        // read above (`CursorSource::poll`), so the compositor overlay moved even
+                        // though the picture did not.
                         stats.pointer_only += pointer_only;
-                        // With the cursor baked into the picture, the pointer moves on the next
-                        // frame that has a new image. A desktop that has stopped presenting
-                        // altogether would leave it where it was, so say it rather than hold a
-                        // stale pointer silently.
-                        if cursor.is_some()
-                            && stats
-                                .last_publish
-                                .is_some_and(|at| at.elapsed() >= POINTER_STALL_WARN)
-                        {
-                            warn_rate!(
-                                "DXGI capture: only pointer updates for over {:?}, with no new desktop image; the captured cursor is holding its last position",
-                                POINTER_STALL_WARN
-                            );
-                        }
                     } else {
                         stats.timeouts += 1;
                     }
@@ -1382,7 +1372,6 @@ fn run(
                     log::info!("DXGI capture: {e:#}; recreating ({failures})");
                     ring = None;
                     tonemap = None;
-                    cursor = None;
                     held = None;
                     held_mode = false;
                     *shared.latest_gpu.lock() = None;
@@ -1401,7 +1390,6 @@ fn run(
                     readback = Readback::new();
                     next_ring_try = Instant::now();
                     next_tonemap_try = Instant::now();
-                    next_cursor_try = Instant::now();
                     if let Err(e) = session.reopen() {
                         log::warn!("DXGI capture: reopen failed: {e:#}; restarting the source");
                         shared.alive.store(false, Ordering::Relaxed);
@@ -1460,6 +1448,18 @@ impl DxgiDisplaySource {
     #[allow(dead_code)]
     pub fn last_pointer(&self) -> Option<PointerUpdate> {
         *self.shared.last_pointer.lock()
+    }
+
+    /// The cursor the compositor should draw over this source's latest frame, or `None` when
+    /// `capture_cursor` is off, the pointer is hidden, or no shape has been read yet.
+    ///
+    /// Read on the caller's schedule (the engine reads it once per composition), never from the
+    /// capture thread: [`CursorSource::poll`] has already placed the last OS position there.
+    pub fn latest_cursor(&self) -> Option<CursorOverlay> {
+        if !self.shared.alive.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.shared.cursor.lock().clone()
     }
 
     pub fn monitor(
@@ -1541,6 +1541,10 @@ impl crate::Source for DxgiDisplaySource {
     fn is_alive(&self) -> bool {
         self.shared.alive.load(Ordering::Relaxed)
             && self.thread.as_ref().is_none_or(|t| !t.is_finished())
+    }
+
+    fn cursor_overlay(&self) -> Option<CursorOverlay> {
+        self.latest_cursor()
     }
 }
 
