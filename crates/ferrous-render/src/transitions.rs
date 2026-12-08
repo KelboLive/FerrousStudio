@@ -255,17 +255,51 @@ pub fn luma_mix(
     VideoFrame::new(a.width, a.height, out)
 }
 
-type MapKey = (String, Option<std::path::PathBuf>, u32, u32);
+/// One cached luma map, with the process-unique version its content was created under: a consumer
+/// (the GPU transition pass) re-uploads only when the version changes (R3 of
+/// `AUDIT-RENDER-PIPELINE.md`), so an unchanged wipe costs no PCIe traffic and no key allocation.
+struct MapEntry {
+    wipe: String,
+    image: Option<std::path::PathBuf>,
+    w: u32,
+    h: u32,
+    pixels: std::sync::Arc<Vec<u8>>,
+    version: u64,
+}
+
 static MAPS: std::sync::LazyLock<parking_lot_free::Cache> =
     std::sync::LazyLock::new(Default::default);
 
 mod parking_lot_free {
-    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
-    pub struct Cache(pub Mutex<HashMap<super::MapKey, Arc<Vec<u8>>>>);
+    pub struct Cache(pub Mutex<Vec<super::MapEntry>>);
+
+    impl Cache {
+        /// The cached entry for this key, found without allocating: the stored keys are compared as
+        /// borrowed strings/paths (R3). Sixteen entries at most, so a linear scan is free.
+        pub fn find(
+            &self,
+            wipe: &str,
+            image: Option<&std::path::Path>,
+            size: (u32, u32),
+        ) -> Option<(Arc<Vec<u8>>, u64)> {
+            let cache = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache
+                .iter()
+                .find(|e| e.wipe == wipe && e.image.as_deref() == image && (e.w, e.h) == size)
+                .map(|e| (e.pixels.clone(), e.version))
+        }
+    }
 }
+
+/// Versions handed to cached maps; never reused, so a stale identity can never be mistaken for a
+/// live one after the cache is cleared.
+static NEXT_MAP_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The wipe's luma map at `w x h`, generated (or loaded and scaled) once and cached.
 pub fn luma_map(
@@ -274,14 +308,19 @@ pub fn luma_map(
     w: u32,
     h: u32,
 ) -> std::sync::Arc<Vec<u8>> {
-    let key: MapKey = (wipe.to_string(), image.map(|p| p.to_path_buf()), w, h);
-    if let Some(m) = MAPS
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-    {
-        return m.clone();
+    luma_map_versioned(wipe, image, w, h).0
+}
+
+/// [`luma_map`] with the identity of the map's content: the same `(w, h, version)` means the same
+/// bytes, so a consumer can skip an upload. `version` starts at 1 and is never reused.
+pub fn luma_map_versioned(
+    wipe: &str,
+    image: Option<&std::path::Path>,
+    w: u32,
+    h: u32,
+) -> (std::sync::Arc<Vec<u8>>, u64) {
+    if let Some(hit) = MAPS.find(wipe, image, (w, h)) {
+        return hit;
     }
     let map = image
         .and_then(|p| match image::open(p) {
@@ -297,6 +336,7 @@ pub fn luma_map(
         })
         .unwrap_or_else(|| generate(wipe, w, h));
     let map = std::sync::Arc::new(map);
+    let version = NEXT_MAP_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut cache = MAPS
         .0
         .lock()
@@ -304,8 +344,15 @@ pub fn luma_map(
     if cache.len() > 16 {
         cache.clear();
     }
-    cache.insert(key, map.clone());
-    map
+    cache.push(MapEntry {
+        wipe: wipe.to_string(),
+        image: image.map(|p| p.to_path_buf()),
+        w,
+        h,
+        pixels: map.clone(),
+        version,
+    });
+    (map, version)
 }
 
 /// Smooth value noise in 0..1 (for "cloud").

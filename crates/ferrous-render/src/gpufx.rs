@@ -158,6 +158,16 @@ impl FusedParams {
 
 type Target = ((u32, u32), wgpu::Texture, wgpu::TextureView);
 
+/// The textures a filter bind group binds. The group's parameters live behind a dynamic offset in
+/// one shared buffer, so this is the whole identity of a bind group: a group whose textures did not
+/// change keeps its bind group across frames (R4 of `AUDIT-RENDER-PIPELINE.md`).
+#[derive(PartialEq, Eq, Hash)]
+struct BindKey {
+    src: wgpu::TextureView,
+    lut: wgpu::TextureView,
+    mask: wgpu::TextureView,
+}
+
 /// Filter pipeline plus the textures it needs.
 pub(crate) struct Fx {
     pipeline: wgpu::RenderPipeline,
@@ -174,6 +184,29 @@ pub(crate) struct Fx {
     /// B5: fuse consecutive pointwise filters into one pass. The compositor keeps this in sync with
     /// its own `fx_fusion` (so `FERROUS_NO_FILTER_FUSION=1` gives the per-pass reference).
     fusion: bool,
+    /// The fused parameters of every group in the frame, one aligned slot each, bound through a
+    /// dynamic offset. Created once and grown on demand: a steady frame allocates nothing.
+    params: Option<wgpu::Buffer>,
+    params_stride: u64,
+    params_slots: usize,
+    /// This frame's staged parameters and the bytes last sent, compared to skip an unchanged write.
+    params_staged: Vec<u8>,
+    params_sent: Vec<u8>,
+    /// Slot the next group's parameters go in; reset by [`Fx::begin_frame`].
+    params_slot: usize,
+    /// Bind groups by their textures, kept while a frame still uses them.
+    binds: HashMap<BindKey, wgpu::BindGroup>,
+    binds_used: Vec<BindKey>,
+    /// Per-frame resource counts for the pipeline stats (drained by the compositor).
+    buffers_created: u64,
+    bind_groups_created: u64,
+    param_writes: u64,
+}
+
+/// `v` rounded up to `align` (the dynamic-offset alignment storage bindings need).
+fn align_up(v: u64, align: u64) -> u64 {
+    let align = align.max(1);
+    v.div_ceil(align) * align
 }
 
 fn target_usage() -> wgpu::TextureUsages {
@@ -200,7 +233,9 @@ impl Fx {
                     0,
                     wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
+                        // R4: the parameters of every group in the frame share one buffer, one
+                        // aligned slot each; the draw supplies the offset.
+                        has_dynamic_offset: true,
                         min_binding_size: wgpu::BufferSize::new(
                             std::mem::size_of::<FusedParams>() as u64
                         ),
@@ -296,6 +331,20 @@ impl Fx {
             free: Vec::new(),
             used: Vec::new(),
             fusion,
+            params: None,
+            params_stride: align_up(
+                std::mem::size_of::<FusedParams>() as u64,
+                u64::from(device.limits().min_storage_buffer_offset_alignment),
+            ),
+            params_slots: 0,
+            params_staged: Vec::new(),
+            params_sent: Vec::new(),
+            params_slot: 0,
+            binds: HashMap::new(),
+            binds_used: Vec::new(),
+            buffers_created: 0,
+            bind_groups_created: 0,
+            param_writes: 0,
         }
     }
 
@@ -304,12 +353,27 @@ impl Fx {
         self.fusion = on;
     }
 
+    /// Bytes the filter pool owns: its free and in-use intermediate targets, plus the shared
+    /// parameter buffer (R9). LUT 3D textures are not counted. This is what the compositor's VRAM
+    /// gauge was missing whenever a filter ran.
+    pub(crate) fn vram_bytes(&self) -> u64 {
+        self.free
+            .iter()
+            .chain(self.used.iter())
+            .map(|(size, ..)| u64::from(size.0) * u64::from(size.1) * 4)
+            .sum::<u64>()
+            + self.params.as_ref().map_or(0, |b| b.size())
+    }
+
     /// Call once per frame before any [`Fx::run`]: last frame's targets are free again, and LUTs
     /// no longer in use are dropped.
     pub(crate) fn begin_frame(&mut self, live_luts: &[usize]) {
         self.free.append(&mut self.used);
         self.free.truncate(12);
         self.luts.retain(|k, _| live_luts.contains(k));
+        // R4: this frame's parameters start at slot 0; `finish_frame` drops the bind groups it did
+        // not use.
+        self.params_slot = 0;
     }
 
     fn target(
@@ -576,32 +640,71 @@ impl Fx {
                     _ => None,
                 })
                 .unwrap_or_else(|| self.dummy_mask.clone());
-            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("fx params"),
-                contents: bytemuck::bytes_of(&fused),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("fx"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&cur),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&lut),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&mask),
-                    },
-                ],
+            // R4: stage this group's parameters into its own slot of the shared buffer instead of
+            // creating a buffer (and a bind group) per group per frame. The write happens once, in
+            // `finish_frame`, and only if the bytes changed.
+            let slot = self.params_slot;
+            self.params_slot += 1;
+            self.ensure_params(device, queue, self.params_slot);
+            let at = slot as u64 * self.params_stride;
+            let bytes = bytemuck::bytes_of(&fused);
+            let base = at as usize;
+            self.params_staged[base..base + bytes.len()].copy_from_slice(bytes);
+            let bind = match self.binds.get(&BindKey {
+                src: cur.clone(),
+                lut: lut.clone(),
+                mask: mask.clone(),
+            }) {
+                Some(bind) => bind.clone(),
+                None => {
+                    let params_buf = self.params.as_ref().expect("ensure_params made it");
+                    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("fx"),
+                        layout: &self.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                // One slot's worth of parameters: the draw's dynamic offset picks
+                                // which. Binding the whole buffer would forbid any offset (wgpu
+                                // checks the offset against the binding's size).
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: params_buf,
+                                    offset: 0,
+                                    size: std::num::NonZeroU64::new(
+                                        std::mem::size_of::<FusedParams>() as u64,
+                                    ),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&cur),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&lut),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(&mask),
+                            },
+                        ],
+                    });
+                    self.bind_groups_created += 1;
+                    self.binds.insert(
+                        BindKey {
+                            src: cur.clone(),
+                            lut: lut.clone(),
+                            mask: mask.clone(),
+                        },
+                        bind.clone(),
+                    );
+                    bind
+                }
+            };
+            self.binds_used.push(BindKey {
+                src: cur.clone(),
+                lut,
+                mask,
             });
             let (_tex, out) = self.target(device, size);
             {
@@ -624,12 +727,74 @@ impl Fx {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &bind, &[]);
+                pass.set_bind_group(0, &bind, &[at as u32]);
                 pass.draw(0..3, 0..1);
             }
             cur = out;
             passes += 1;
         }
         (cur, passes)
+    }
+
+    /// Makes the shared parameter buffer hold at least `slots` slots (growing it on demand).
+    fn ensure_params(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slots: usize) {
+        if self.params.is_some() && slots <= self.params_slots {
+            return;
+        }
+        // Growing *mid-frame*: the passes already recorded this frame bind the old buffer, so send
+        // their staged parameters to it before switching (the new buffer is zeroed, and
+        // `finish_frame` re-sends every slot — including those — into it, so both are right).
+        let staged = self.params_slot.saturating_sub(1) * self.params_stride as usize;
+        if staged > 0 {
+            if let Some(old) = &self.params {
+                queue.write_buffer(old, 0, &self.params_staged[..staged]);
+            }
+        }
+        let slots = slots.next_power_of_two().max(8);
+        let size = slots as u64 * self.params_stride;
+        self.params = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fx params"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        self.params_slots = slots;
+        // Keep what was staged so far; the new buffer starts zeroed, like `params_sent`.
+        let mut staged_now = vec![0; size as usize];
+        let kept = self.params_staged.len().min(size as usize);
+        staged_now[..kept].copy_from_slice(&self.params_staged[..kept]);
+        self.params_staged = staged_now;
+        self.params_sent = vec![0; size as usize];
+        self.binds.clear();
+        self.buffers_created += 1;
+    }
+
+    /// Ends the frame's filter work: sends this frame's parameters **only if they changed**, drops
+    /// bind groups for textures the frame no longer uses, and resets the slot counter.
+    pub(crate) fn finish_frame(&mut self, queue: &wgpu::Queue) {
+        let used = self.params_slot * self.params_stride as usize;
+        if used > 0 && self.params_staged[..used] != self.params_sent[..used] {
+            if let Some(buf) = &self.params {
+                queue.write_buffer(buf, 0, &self.params_staged[..used]);
+                self.params_sent[..used].copy_from_slice(&self.params_staged[..used]);
+                self.param_writes += 1;
+            }
+        }
+        self.binds.retain(|k, _| self.binds_used.contains(k));
+        self.binds_used.clear();
+        self.params_slot = 0;
+    }
+
+    /// The resource counts since the last call: (buffers created, bind groups created, param writes).
+    pub(crate) fn take_counts(&mut self) -> (u64, u64, u64) {
+        let counts = (
+            self.buffers_created,
+            self.bind_groups_created,
+            self.param_writes,
+        );
+        self.buffers_created = 0;
+        self.bind_groups_created = 0;
+        self.param_writes = 0;
+        counts
     }
 }

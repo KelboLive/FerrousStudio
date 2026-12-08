@@ -21,8 +21,9 @@ pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
 pub use gpu::{
     prune_retired_shared_rings, rebuild_experiments, retired_shared_rings, share_window_device,
-    CanvasTarget, DeviceTeardown, EncoderAttachment, EncoderGroupKey, EncoderGroupOptions,
-    EncoderSlotFormat, GpuCompositor, MultiviewTile, PipelineCounters, RetiredRingInfo,
+    CanvasTarget, DeviceHandoff, DeviceTeardown, EncoderAttachment, EncoderGroupKey,
+    EncoderGroupOptions, EncoderSlotFormat, GpuCompositor, MultiviewTile, PipelineCounters,
+    RetiredRingInfo,
 };
 pub use health::{
     classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
@@ -65,6 +66,8 @@ pub struct Renderer {
     bgra: bool,
     /// See [`Renderer::set_nv12_jfif`].
     nv12_jfif: bool,
+    /// See [`Renderer::set_nv12_chroma`]: JPEG chroma at full resolution (4:4:4).
+    nv12_full_chroma: bool,
     /// See [`Renderer::set_nv12_size`].
     nv12_size: Option<(u32, u32)>,
     /// See [`Renderer::set_nv12_filter`].
@@ -122,6 +125,17 @@ fn same_inputs(inputs: &Inputs, layers: &[Layer<'_>]) -> bool {
         })
 }
 
+/// Bytes an NV12/JFIF frame at `size` carries: 3/2 per pixel for 4:2:0, 3 for 4:4:4. The sender
+/// reads the same invariant from the frame's length (a 4:4:4 plane set is twice the chroma rows).
+fn nv12_bytes(size: (u32, u32), full_chroma: bool) -> usize {
+    let n = size.0 as usize * size.1 as usize;
+    if full_chroma {
+        n * 3
+    } else {
+        n * 3 / 2
+    }
+}
+
 /// Each filtered layer's frame with its filters run on the CPU (`None` for an unfiltered layer), for
 /// compositors that can't run them as GPU passes.
 fn bake_filters(layers: &[Layer<'_>]) -> Vec<Option<VideoFrame>> {
@@ -159,27 +173,83 @@ impl Renderer {
     /// `prefer_gpu = false` forces the CPU path.
     pub fn new(width: u32, height: u32, prefer_gpu: bool) -> (Self, Option<String>) {
         let (backend, err) = Self::backend(width, height, prefer_gpu);
-        (
-            Self {
-                backend,
-                base: (width, height),
-                memo: Memo::default(),
-                pool: FramePool::default(),
-                pipelined: false,
-                nv12: false,
-                bgra: true,
-                nv12_jfif: false,
-                nv12_size: None,
-                nv12_filter: ferrous_core::ScaleFilter::Auto,
-                preview: None,
-                memoized: false,
-                force_draw: false,
-                preview_inputs: None,
-                in_flight: None,
-                sheet_space: false,
-            },
-            err,
-        )
+        (Self::with_backend(backend, width, height), err)
+    }
+
+    /// [`Self::new`], reusing a device a previous renderer handed over (R7).
+    ///
+    /// A video-settings change re-spawns the render thread (the loop owns `VideoSettings` by
+    /// value), but only the fields that pick a *device* need a new one. Everything else — canvas
+    /// size, fps, the vertical size, encoder sizes, capture flags — re-initialises its textures on
+    /// the same device, which is the expensive part saved. Falls back to a fresh device when the
+    /// GPU is not wanted any more or the hand-off cannot be used.
+    pub fn new_with_handoff(
+        handoff: Option<crate::DeviceHandoff>,
+        width: u32,
+        height: u32,
+        prefer_gpu: bool,
+    ) -> (Self, Option<String>) {
+        if prefer_gpu {
+            if let Some(handoff) = handoff {
+                let serial = handoff.serial;
+                match GpuCompositor::from_handoff(handoff, width, height) {
+                    Ok(g) => {
+                        log::info!(
+                            "GPU compositor re-initialised on its device (serial {serial}): a \
+                             settings change reused the device"
+                        );
+                        return (
+                            Self::with_backend(Backend::Gpu(Box::new(g)), width, height),
+                            None,
+                        );
+                    }
+                    Err(e) => log::warn!(
+                        "could not re-initialise on the handed-over device ({e}); creating one"
+                    ),
+                }
+            }
+        }
+        Self::new(width, height, prefer_gpu)
+    }
+
+    fn with_backend(backend: Backend, width: u32, height: u32) -> Self {
+        Self {
+            backend,
+            base: (width, height),
+            memo: Memo::default(),
+            pool: FramePool::default(),
+            pipelined: false,
+            nv12: false,
+            bgra: true,
+            nv12_jfif: false,
+            nv12_full_chroma: false,
+            nv12_size: None,
+            nv12_filter: ferrous_core::ScaleFilter::Auto,
+            preview: None,
+            memoized: false,
+            force_draw: false,
+            preview_inputs: None,
+            in_flight: None,
+            sheet_space: false,
+        }
+    }
+
+    /// The device this renderer runs on, for the renderer that replaces it (R7). `None` on the CPU
+    /// backend, on the window's device, and on a lost device.
+    pub fn device_handoff(&self) -> Option<crate::DeviceHandoff> {
+        match &self.backend {
+            Backend::Gpu(g) => g.device_handoff(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
+    /// [`GpuCompositor::device_serial`]: equal across a re-init means the same device (0 on the CPU
+    /// backend).
+    pub fn device_serial(&self) -> u64 {
+        match &self.backend {
+            Backend::Gpu(g) => g.device_serial(),
+            Backend::Cpu(_) => 0,
+        }
     }
 
     fn backend(width: u32, height: u32, prefer_gpu: bool) -> (Backend, Option<String>) {
@@ -373,6 +443,33 @@ impl Renderer {
     /// (BT.709 limited); frames say which in `nv12_jfif`. No effect on the CPU path.
     pub fn set_nv12_jfif(&mut self, on: bool) {
         self.nv12_jfif = on;
+    }
+
+    /// Make the JPEG YCbCr's chroma full resolution (4:4:4) instead of 4:2:0: the chroma pass writes
+    /// one Cb/Cr pair per pixel, so the frame's `nv12` is `n * 3` bytes (not `n * 3/2`) and the
+    /// sender can encode a 4:4:4 JPEG from it without a BGRA read-back. Only meaningful with
+    /// [`Self::set_nv12_jfif`]; the two are the Link's format and the engine sets them together.
+    pub fn set_nv12_chroma(&mut self, full: bool) {
+        if self.nv12_full_chroma != full {
+            self.nv12_full_chroma = full;
+            // A memoised picture carries the NV12 format it was made in.
+            self.force_draw = true;
+        }
+    }
+
+    /// The NV12 format last requested (for the engine's pair assertions and tests).
+    pub fn nv12_jfif(&self) -> bool {
+        self.nv12_jfif
+    }
+
+    /// Whether the JPEG chroma is 4:4:4 (see [`Self::set_nv12_chroma`]).
+    pub fn nv12_full_chroma(&self) -> bool {
+        self.nv12_full_chroma
+    }
+
+    /// The NV12 pass size last requested (`None` = the canvas).
+    pub fn nv12_size(&self) -> Option<(u32, u32)> {
+        self.nv12_size
     }
 
     /// Size of the GPU's NV12 planes when it differs from the canvas: the fused output scale
@@ -619,6 +716,16 @@ impl Renderer {
         }
     }
 
+    /// On the window's own device (see [`share_window_device`]): the slot the multiview sheet last
+    /// published, as a texture the window samples directly, and its generation. `None` on a
+    /// compositor with its own device, before the first sheet and after the grid is withdrawn.
+    pub fn window_multiview_sheet(&self) -> Option<(wgpu::Texture, u64)> {
+        match &self.backend {
+            Backend::Gpu(g) => g.window_multiview_sheet(),
+            Backend::Cpu(_) => None,
+        }
+    }
+
     /// Whether a window holds the multiview sheet ring.
     pub fn multiview_sheet_held(&self) -> bool {
         matches!(&self.backend, Backend::Gpu(g) if g.multiview_sheet_held())
@@ -699,6 +806,13 @@ impl Renderer {
     /// layers by covered area (an estimate, flagged as such). A memo hit
     /// reports zero cost, because nothing was drawn.
     pub fn compose_timed(&mut self, layers: &[Layer<'_>]) -> Composed {
+        self.compose_timed_sprites(layers, &[])
+    }
+
+    /// [`Renderer::compose_timed`] with sprites drawn over their layers at compose time (the
+    /// cursor overlay). Sprites move independently of the layer set, so a composition with any
+    /// sprite never uses the memo: the memo key is the layer set alone.
+    pub fn compose_timed_sprites(&mut self, layers: &[Layer<'_>], sprites: &[Sprite]) -> Composed {
         // A memoised frame only counts if it has what this frame needs.
         let gpu = matches!(self.backend, Backend::Gpu(_));
         self.memoized = false;
@@ -722,14 +836,22 @@ impl Renderer {
         // A live shared preview must draw every composition: a memo hit would skip the queue submit
         // the Qt consumer waits on (and the first frame would never reach the ring).
         let shared_live = matches!(&self.backend, Backend::Gpu(g) if g.shared_preview_live());
-        if !forced && !shared_live {
+        if sprites.is_empty() && !forced && !shared_live {
             if let Some(frame) = self
                 .memo
                 .get(false, layers)
                 .filter(|_| preview_ready && preview_matches)
                 .filter(|f| {
                     (!need_bgra || !f.data.is_empty())
-                        && (!need_nv12 || (f.nv12.is_some() && f.nv12_jfif == self.nv12_jfif))
+                        && (!need_nv12
+                            || f.nv12.as_ref().is_some_and(|n| {
+                                f.nv12_jfif == self.nv12_jfif
+                                    && n.len()
+                                        == nv12_bytes(
+                                            self.nv12_size.unwrap_or(self.base),
+                                            self.nv12_full_chroma,
+                                        )
+                            }))
                 })
             {
                 self.memoized = true;
@@ -745,7 +867,7 @@ impl Renderer {
             Backend::Cpu(c) => {
                 let baked = bake_filters(layers);
                 let plain = baked_layers(layers, &baked);
-                let (frame, cpu_ms) = c.compose_timed_with(&plain, &mut self.pool);
+                let (frame, cpu_ms) = c.compose_timed_with_sprites(&plain, sprites, &mut self.pool);
                 Composed {
                     frame,
                     cpu_ms,
@@ -758,6 +880,7 @@ impl Renderer {
                 let (w, h) = g.size();
                 g.set_want_bgra(self.bgra);
                 g.set_nv12_jfif(self.nv12_jfif);
+                g.set_nv12_chroma(self.nv12_full_chroma);
                 g.set_nv12_size(self.nv12_size);
                 g.set_nv12_filter(self.nv12_filter);
                 g.set_preview_width(self.preview);
@@ -767,23 +890,35 @@ impl Renderer {
                     (Vec::new(), false)
                 };
                 let frame = if self.pipelined {
-                    let (frame, is_current) = g.compose_pipelined(layers, buf, self.nv12);
+                    let (frame, is_current) =
+                        g.compose_pipelined_sprites(layers, sprites, buf, self.nv12);
                     // The frame that came back belongs to the inputs it was
-                    // submitted with; remember it under those.
-                    let owner = if is_current {
-                        Some(inputs_of(layers))
+                    // submitted with; remember it under those. A sprite-bearing
+                    // picture is never memoised: the cursor moved since it was
+                    // drawn.
+                    if sprites.is_empty() {
+                        let owner = if is_current {
+                            Some(inputs_of(layers))
+                        } else {
+                            self.in_flight.take()
+                        };
+                        if let Some(inputs) = owner {
+                            self.memo.put_inputs(false, inputs, &frame);
+                        }
+                        self.in_flight = Some(inputs_of(layers));
                     } else {
-                        self.in_flight.take()
-                    };
-                    if let Some(inputs) = owner {
-                        self.memo.put_inputs(false, inputs, &frame);
+                        self.in_flight = None;
                     }
-                    self.in_flight = Some(inputs_of(layers));
                     frame
                 } else {
-                    g.discard_pending();
+                    // R13: a synchronous composition keeps the frame the pipeline has in flight —
+                    // it lives in a read-back slot this call will not use (`compose_into_sprites`
+                    // picks the other one), and its canvas pixels are already captured by the copy
+                    // enqueued with its own submit. The Renderer no longer knows which inputs that
+                    // frame belongs to, so it is handed back without being memoised (the memo is a
+                    // cache, not a correctness path).
                     self.in_flight = None;
-                    g.compose_into(layers, buf, self.nv12)
+                    g.compose_into_sprites(layers, sprites, buf, self.nv12)
                 };
                 let wall = t.elapsed().as_secs_f32() * 1000.0;
                 let areas: Vec<f32> = layers
@@ -807,7 +942,7 @@ impl Renderer {
                 }
             }
         };
-        if !self.pipelined || matches!(self.backend, Backend::Cpu(_)) {
+        if sprites.is_empty() && (!self.pipelined || matches!(self.backend, Backend::Cpu(_))) {
             self.memo.put(false, layers, &out.frame);
         }
         // A passed-through source frame isn't ours to recycle.
@@ -1035,6 +1170,25 @@ pub struct Layer<'a> {
     pub filters: &'a [filters::GpuFilter],
 }
 
+/// A small picture drawn over a layer at compose time, after that layer and before the next one.
+///
+/// The display capture uses it for the mouse pointer: the capture hands over the cursor image and
+/// position, and the compositor draws it, so a cursor moving over a desktop that stopped presenting
+/// still moves. `transform` is already in canvas pixels (the caller applies the source's own scale,
+/// crop and rotation), so a sprite is just another quad.
+#[derive(Clone)]
+pub struct Sprite {
+    /// Index of the layer it belongs to: it draws right after that layer, under every later one.
+    pub after: usize,
+    /// The sprite's picture, in BGRA (a cursor image is a few kilobytes).
+    pub frame: VideoFrame,
+    /// Placement and scale on the canvas.
+    pub transform: Transform,
+    /// Monochrome cursor: draw with the destination-inverting blend (`src * (1 - dst) + dst * (1 -
+    /// srcA)`), which turns its white pixels into an inversion of the desktop.
+    pub invert: bool,
+}
+
 pub struct Compositor {
     width: u32,
     height: u32,
@@ -1076,28 +1230,41 @@ impl Compositor {
         layers: &[Layer<'_>],
         pool: &mut FramePool,
     ) -> (VideoFrame, Vec<f32>) {
+        self.compose_timed_with_sprites(layers, &[], pool)
+    }
+
+    /// [`Compositor::compose_timed_with`] plus sprites drawn over their layers (the cursor overlay).
+    pub fn compose_timed_with_sprites(
+        &self,
+        layers: &[Layer<'_>],
+        sprites: &[Sprite],
+        pool: &mut FramePool,
+    ) -> (VideoFrame, Vec<f32>) {
         let (cw, ch) = (self.width as usize, self.height as usize);
         // An opaque, unscaled, full-canvas bottom layer (a camera or display
         // capture at canvas size) hides the background completely: start
         // from it instead of painting and then overdrawing every pixel, and
-        // when it's the only layer, pass its buffer through untouched.
-        if let Some(first) = layers.first() {
-            let t0 = std::time::Instant::now();
-            if self.covers_opaquely(first) {
-                let mut times = vec![0.0; layers.len()];
-                if layers.len() == 1 {
+        // when it's the only layer, pass its buffer through untouched. A
+        // sprite drawn over it rules both shortcuts out.
+        if sprites.is_empty() {
+            if let Some(first) = layers.first() {
+                let t0 = std::time::Instant::now();
+                if self.covers_opaquely(first) {
+                    let mut times = vec![0.0; layers.len()];
+                    if layers.len() == 1 {
+                        times[0] = t0.elapsed().as_secs_f32() * 1000.0;
+                        return (first.frame.clone(), times);
+                    }
+                    let (mut canvas, _) = pool.take(cw * ch * 4);
+                    canvas.copy_from_slice(&first.frame.data);
                     times[0] = t0.elapsed().as_secs_f32() * 1000.0;
-                    return (first.frame.clone(), times);
+                    for (layer, ms) in layers.iter().zip(times.iter_mut()).skip(1) {
+                        let t = std::time::Instant::now();
+                        self.draw(&mut canvas, layer);
+                        *ms = t.elapsed().as_secs_f32() * 1000.0;
+                    }
+                    return (VideoFrame::new(self.width, self.height, canvas), times);
                 }
-                let (mut canvas, _) = pool.take(cw * ch * 4);
-                canvas.copy_from_slice(&first.frame.data);
-                times[0] = t0.elapsed().as_secs_f32() * 1000.0;
-                for (layer, ms) in layers.iter().zip(times.iter_mut()).skip(1) {
-                    let t = std::time::Instant::now();
-                    self.draw(&mut canvas, layer);
-                    *ms = t.elapsed().as_secs_f32() * 1000.0;
-                }
-                return (VideoFrame::new(self.width, self.height, canvas), times);
             }
         }
         // A fresh buffer is already zeroed (transparent); a recycled one, or
@@ -1111,9 +1278,12 @@ impl Compositor {
             });
         }
         let mut times = Vec::with_capacity(layers.len());
-        for layer in layers {
+        for (i, layer) in layers.iter().enumerate() {
             let t = std::time::Instant::now();
             self.draw(&mut canvas, layer);
+            for sprite in sprites.iter().filter(|s| s.after == i) {
+                self.draw_sprite(&mut canvas, sprite);
+            }
             times.push(t.elapsed().as_secs_f32() * 1000.0);
         }
         (VideoFrame::new(self.width, self.height, canvas), times)
@@ -1338,6 +1508,112 @@ fn bilerp(
 }
 
 impl Compositor {
+    /// Draws one sprite over the canvas: the normal layer path for a colour cursor, the
+    /// destination-inverting path for a monochrome one.
+    fn draw_sprite(&self, canvas: &mut [u8], sprite: &Sprite) {
+        if sprite.invert {
+            self.draw_sprite_inverted(canvas, sprite);
+            return;
+        }
+        self.draw(
+            canvas,
+            &Layer {
+                frame: &sprite.frame,
+                transform: sprite.transform,
+                filters: &[],
+            },
+        );
+    }
+
+    /// A monochrome cursor under the destination-inverting blend. The mapping is the rotated-layer
+    /// one (which reduces to the axis-aligned case when `rotation` is zero), sampled bilinearly;
+    /// only the blend differs.
+    fn draw_sprite_inverted(&self, canvas: &mut [u8], sprite: &Sprite) {
+        let f = &sprite.frame;
+        let t = &sprite.transform;
+        let src_w = f.width as usize;
+        let src_h = f.height as usize;
+        if src_w == 0 || src_h == 0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 || t.opacity <= 0.0 {
+            return;
+        }
+        let (w, h) = t.output_size(f.width, f.height);
+        let (bx0, by0, bx1, by1) = t.bounds(f.width, f.height);
+        let x0 = (bx0.floor() as i64 - 1).max(0) as usize;
+        let y0 = (by0.floor() as i64 - 1).max(0) as usize;
+        let x1 = ((bx1.ceil() as i64 + 1).min(self.width as i64)).max(0) as usize;
+        let y1 = ((by1.ceil() as i64 + 1).min(self.height as i64)).max(0) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let (cx, cy) = (t.x + w / 2.0, t.y + h / 2.0);
+        let (c, s) = t.rotation_cs();
+        let (hw, hh) = (w / 2.0, h / 2.0);
+        let (inv_sx, inv_sy) = (1.0 / t.scale_x, 1.0 / t.scale_y);
+        let cw = self.width as usize;
+        let src = f.data.as_slice();
+        let opacity = t.opacity.clamp(0.0, 1.0);
+        canvas
+            .par_chunks_exact_mut(cw * 4)
+            .enumerate()
+            .skip(y0)
+            .take(y1 - y0)
+            .for_each(|(y, row)| {
+                let dy = y as f32 + 0.5 - cy;
+                for x in x0..x1 {
+                    let dx = x as f32 + 0.5 - cx;
+                    // Inverse rotation into the sprite's own frame (origin at its centre).
+                    let lx = dx * c + dy * s;
+                    let ly = -dx * s + dy * c;
+                    let cover = ((hw - lx.abs()).min(hh - ly.abs()) + 0.5).clamp(0.0, 1.0);
+                    if cover <= 0.0 {
+                        continue;
+                    }
+                    let sx = ((lx + hw) * inv_sx - 0.5).clamp(0.0, (src_w - 1) as f32);
+                    let sy = ((ly + hh) * inv_sy - 0.5).clamp(0.0, (src_h - 1) as f32);
+                    let (ix, iy) = (sx.floor() as usize, sy.floor() as usize);
+                    let (fx, fy) = (
+                        ((sx - ix as f32) * 256.0) as u32,
+                        ((sy - iy as f32) * 256.0) as u32,
+                    );
+                    let jx = (ix + 1).min(src_w - 1);
+                    let jy = (iy + 1).min(src_h - 1);
+                    let r0 = iy * src_w * 4;
+                    let r1 = jy * src_w * 4;
+                    let mut px = [0u32; 4];
+                    for ch in 0..4 {
+                        let top = src[r0 + ix * 4 + ch] as u32 * (256 - fx)
+                            + src[r0 + jx * 4 + ch] as u32 * fx;
+                        let bot = src[r1 + ix * 4 + ch] as u32 * (256 - fx)
+                            + src[r1 + jx * 4 + ch] as u32 * fx;
+                        px[ch] = (top * (256 - fy) + bot * fy) >> 16;
+                    }
+                    let alpha = ((px[3] as f32) * opacity * cover).round() as u32;
+                    blend_invert(&mut row[x * 4..x * 4 + 4], px, alpha.min(255));
+                }
+            });
+    }
+}
+
+/// The hardware cursor's "invert the desktop" blend: `src * (1 - dst) + dst * (1 - srcA)`.
+///
+/// With the monochrome encoding in `ferrous_capture::cursor`, opaque white becomes `1 - dst`
+/// (inversion), black stays black, and zero-alpha white leaves the destination alone.
+fn blend_invert(out: &mut [u8], px: [u32; 4], alpha: u32) {
+    if alpha == 0 {
+        return;
+    }
+    let a = alpha as f32 / 255.0;
+    for c in 0..3 {
+        let s = px[c] as f32 / 255.0;
+        let d = out[c] as f32 / 255.0;
+        let v = s * (1.0 - d) + d * (1.0 - a);
+        out[c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    let oa = a + (out[3] as f32 / 255.0) * (1.0 - a);
+    out[3] = (oa.clamp(0.0, 1.0) * 255.0).round() as u8;
+}
+
+impl Compositor {
     /// Rotated layers: every canvas pixel in the rotated box's bounds is
     /// mapped back into the box, sampled bilinearly, and its alpha scaled by
     /// how much of the pixel the box covers, so edges are antialiased.
@@ -1510,6 +1786,50 @@ pub fn preview_rgba(frame: &VideoFrame, max_width: u32) -> (u32, u32, Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    /// R7 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: a settings re-init that only needs new
+    /// textures keeps the GPU device (same serial, new size); a change that wants a different
+    /// device — here a fresh start, which is what an adapter-level change does — creates one.
+    #[test]
+    fn a_reinitialised_renderer_keeps_its_device_and_a_fresh_start_does_not() {
+        std::env::set_var("FERROUS_FORCE_GPU", "1");
+        let (r, err) = crate::Renderer::new(64, 48, true);
+        if err.is_some() || !r.is_gpu() {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let serial = r.device_serial();
+        assert_ne!(serial, 0, "a compositor's own device has a serial");
+        let handoff = r.device_handoff().expect("own device, not lost");
+        let (mut r2, err2) = crate::Renderer::new_with_handoff(Some(handoff), 96, 64, true);
+        assert!(
+            err2.is_none(),
+            "re-init on the handed-over device: {err2:?}"
+        );
+        assert!(r2.is_gpu());
+        assert_eq!(
+            r2.device_serial(),
+            serial,
+            "a size-only re-init must reuse the device"
+        );
+        assert_eq!(r2.size(), (96, 64), "and run at the new size");
+        // Pixels are composed as usual on the reused device.
+        let frame = crate::VideoFrame::solid(32, 32, [1, 2, 3, 255]);
+        let layer = [crate::Layer {
+            frame: &frame,
+            transform: crate::Transform::default(),
+            filters: &[],
+        }];
+        assert_eq!(&r2.compose(&layer).data[..4], &[1, 2, 3, 255]);
+        // A fresh start (an adapter-level change) creates a new device.
+        let (r3, _) = crate::Renderer::new(96, 64, true);
+        assert!(r3.is_gpu());
+        assert_ne!(
+            r3.device_serial(),
+            serial,
+            "a fresh start must create a new device"
+        );
+    }
+
     #[test]
     fn pipelined_renderer_settles_on_the_current_scene_and_memoises_it() {
         std::env::set_var("FERROUS_FORCE_GPU", "1");
@@ -2435,5 +2755,84 @@ mod tests {
                 drop(out); // let the pool have it back
             }
         }
+    }
+
+    /// The cursor overlay: a sprite drawn over a static layer changes the picture at the cursor and
+    /// nowhere else, and its position moves between compositions. This is the CPU half of the
+    /// "static desktop, moving cursor" fix (the capture-side pointer-only test lives in
+    /// `ferrous-capture`).
+    #[test]
+    fn a_moving_cursor_sprite_repaints_only_the_cursor() {
+        let base = VideoFrame::solid(64, 64, [20, 20, 20, 255]);
+        let cursor = VideoFrame::solid(4, 4, [0, 0, 255, 255]);
+        let layers = [Layer {
+            frame: &base,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        let at = |x: f32| {
+            vec![Sprite {
+                after: 0,
+                frame: cursor.clone(),
+                transform: Transform {
+                    x,
+                    y: 10.0,
+                    ..Transform::default()
+                },
+                invert: false,
+            }]
+        };
+        let c = Compositor::new(64, 64);
+        let a = c
+            .compose_timed_with_sprites(&layers, &at(10.0), &mut FramePool::default())
+            .0;
+        let b = c
+            .compose_timed_with_sprites(&layers, &at(40.0), &mut FramePool::default())
+            .0;
+        let px = |f: &VideoFrame, x: usize, y: usize| -> [u8; 4] {
+            f.data[(y * 64 + x) * 4..][..4].try_into().unwrap()
+        };
+        // The pointer is visible at its new place in each picture…
+        assert_eq!(px(&a, 11, 11), [0, 0, 255, 255]);
+        assert_eq!(px(&b, 41, 11), [0, 0, 255, 255]);
+        // …and the other picture has the desktop there, so a compose really changed.
+        assert_eq!(px(&a, 41, 11), [20, 20, 20, 255]);
+        assert_eq!(px(&b, 11, 11), [20, 20, 20, 255]);
+    }
+
+    /// A monochrome cursor's white pixels invert the desktop under them (the hardware cursor's
+    /// blend), which the ordinary alpha "over" would get wrong.
+    #[test]
+    fn a_monochrome_cursor_inverts_the_desktop_under_it() {
+        let base = VideoFrame::solid(16, 16, [60, 120, 200, 255]); // B, G, R
+        let cursor = VideoFrame::solid(4, 4, [255, 255, 255, 255]);
+        let layers = [Layer {
+            frame: &base,
+            transform: Transform::default(),
+            filters: &[],
+        }];
+        let sprites = [Sprite {
+            after: 0,
+            frame: cursor,
+            transform: Transform {
+                x: 5.0,
+                y: 5.0,
+                ..Transform::default()
+            },
+            invert: true,
+        }];
+        let out = Compositor::new(16, 16)
+            .compose_timed_with_sprites(&layers, &sprites, &mut FramePool::default())
+            .0;
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            out.data[(y * 16 + x) * 4..][..4].try_into().unwrap()
+        };
+        // 255 - 60, 255 - 120, 255 - 200 (with the invert blend's rounding).
+        let p = at(6, 6);
+        assert!((p[0] as i32 - 195).abs() <= 1, "{p:?}");
+        assert!((p[1] as i32 - 135).abs() <= 1, "{p:?}");
+        assert!((p[2] as i32 - 55).abs() <= 1, "{p:?}");
+        // Outside the cursor the desktop is untouched.
+        assert_eq!(at(0, 0), [60, 120, 200, 255]);
     }
 }
