@@ -1,0 +1,150 @@
+// Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
+use super::*;
+
+impl FerrousApp {
+    #[allow(deprecated)]
+    pub(super) fn library_menu(&mut self, ui: &mut egui::Ui, kind: ferrous_core::library::Kind) {
+        use ferrous_core::library::Kind;
+        let (names, current) = match kind {
+            Kind::Profile => (self.library.profiles(), self.active.profile.clone()),
+            Kind::Collection => (self.library.collections(), self.active.collection.clone()),
+        };
+        for n in &names {
+            if ui.selectable_label(*n == current, n).clicked() && *n != current {
+                self.switch_library(kind, n.clone());
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("New").clicked() {
+            let name = self.library.unique_name(
+                kind,
+                if kind == Kind::Profile {
+                    "Profile"
+                } else {
+                    "Scenes"
+                },
+            );
+            match kind {
+                Kind::Profile => {
+                    let _ = self.library.save_profile(&name, &Settings::default());
+                }
+                Kind::Collection => {
+                    let _ = self
+                        .library
+                        .save_collection(&name, &SceneCollection::default());
+                }
+            }
+            self.switch_library(kind, name);
+            ui.close();
+        }
+        if widgets::tip(ui.button("Duplicate"), "Duplicate").clicked() {
+            let name = self.library.unique_name(kind, &format!("{current} copy"));
+            match kind {
+                Kind::Profile => {
+                    let _ = self.library.save_profile(&name, &self.settings);
+                }
+                Kind::Collection => {
+                    let _ = self.library.save_collection(&name, &self.scenes);
+                }
+            }
+            self.switch_library(kind, name);
+            ui.close();
+        }
+        ui.menu_button("Rename", |ui| {
+            let id = egui::Id::new(("rename_lib", kind == Kind::Profile));
+            let mut buf = ui
+                .data_mut(|d| d.get_temp::<String>(id))
+                .unwrap_or_else(|| current.clone());
+            let r = ui.text_edit_singleline(&mut buf);
+            ui.data_mut(|d| d.insert_temp(id, buf.clone()));
+            if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || widgets::tip(ui.button("Rename"), "Rename").clicked()
+            {
+                self.save_scenes_if_changed(true);
+                match self.library.rename(kind, &current, &buf) {
+                    Ok(new) => {
+                        match kind {
+                            Kind::Profile => self.active.profile = new,
+                            Kind::Collection => self.active.collection = new,
+                        }
+                        let _ = self.library.set_active(&self.active);
+                    }
+                    Err(e) => self.toast(format!("Rename failed: {e}"), true),
+                }
+                ui.data_mut(|d| d.remove::<String>(id));
+                ui.close();
+            }
+        });
+        if ui
+            .add_enabled(names.len() > 1, egui::Button::new("Remove"))
+            .clicked()
+        {
+            if let Err(e) = self.library.remove(kind, &current) {
+                self.toast(e.to_string(), true);
+            } else {
+                let next = names
+                    .iter()
+                    .find(|n| **n != current)
+                    .cloned()
+                    .unwrap_or_default();
+                self.switch_library_unsaved(kind, next);
+            }
+            ui.close();
+        }
+        if kind == Kind::Collection {
+            ui.separator();
+            if ui.button("Import from OBS Studio…").clicked() {
+                self.obs_wizard = Some(crate::obs_import::Wizard::open());
+                ui.close();
+            }
+        }
+    }
+
+    pub(super) fn switch_library(&mut self, kind: ferrous_core::library::Kind, name: String) {
+        // Save the one we're leaving first.
+        match kind {
+            ferrous_core::library::Kind::Profile => {
+                let _ = self
+                    .library
+                    .save_profile(&self.active.profile, &self.settings);
+            }
+            ferrous_core::library::Kind::Collection => self.save_scenes_if_changed(true),
+        }
+        self.switch_library_unsaved(kind, name);
+    }
+
+    pub(super) fn switch_library_unsaved(
+        &mut self,
+        kind: ferrous_core::library::Kind,
+        name: String,
+    ) {
+        match kind {
+            ferrous_core::library::Kind::Profile => {
+                let s = self.library.load_profile(&name);
+                match self.engine.apply_settings(s.clone()) {
+                    Ok(()) => {
+                        self.settings = s;
+                        self.layout = crate::layout::Layout::load_migrated(&mut self.settings.ui);
+                        self.active.profile = name;
+                        // The dedup cache belongs to the profile we just left.
+                        self.saved_settings = None;
+                    }
+                    Err(e) => {
+                        self.toast(format!("Can't switch profile now: {e}"), true);
+                        return;
+                    }
+                }
+            }
+            ferrous_core::library::Kind::Collection => {
+                self.scenes = self.library.load_collection(&name);
+                self.saved_scenes = self.scenes.clone();
+                self.history.reset(&self.scenes);
+                self.active.collection = name;
+                self.selected = None;
+                self.studio_scene = self.scenes.current;
+            }
+        }
+        let _ = self.library.set_active(&self.active);
+    }
+}

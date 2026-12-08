@@ -1,0 +1,252 @@
+// Moved verbatim from app/mod.rs (APP-SPLIT-PLAN-2, commit 3).
+use super::*;
+
+/// The window's frame cap, shared with the threads that wake the UI (the engine's preview
+/// frames).
+///
+/// The cap used to be a `std::thread::sleep` on the UI thread at the start of every frame, which
+/// held input, window resizes and shutdown back by up to a frame. It is now a deadline: a frame
+/// that starts too soon asks egui to wake it again when the cap has elapsed instead of sleeping,
+/// and the preview notifier asks for that delayed repaint rather than an immediate one, so
+/// background frames can't redraw the window faster than `max_fps`.
+pub(super) struct FramePace {
+    /// Nanoseconds from `base` to the last frame that started (0 until the first).
+    last: AtomicU64,
+    /// Nanoseconds between the last two frames, for the UI-rate log line.
+    frame_gap: AtomicU64,
+    /// `ui.max_fps`; 0 = the display rate (60).
+    max_fps: AtomicU32,
+    /// The preview publication serial the last drawn frame made available to egui.
+    drawn_preview: AtomicU64,
+    /// Whether the picture the preview shows can change on its own (a capture, media, browser,
+    /// test pattern…). A still scene publishes new (identical) rings at the preview rate, so its
+    /// serial alone is not a change signal; it is compared only while this is true.
+    preview_live: AtomicBool,
+    /// Nanoseconds of the last pointer poll scheduled.
+    pointer_last: AtomicU64,
+    /// The last pass's pointer state, read by the pointer-move hook.
+    pointer_down: AtomicBool,
+    pointer_tracking: AtomicBool,
+    /// Whether the hovered widget set changed in the last pass (diagnostics and the pure decision).
+    pointer_hover: AtomicBool,
+    base: Instant,
+}
+
+/// The shortest wait `FramePace` will ask for.
+///
+/// It used to be 1 ms, which turned an overrun into a spin: a frame that took longer than its
+/// interval scheduled the next one "already due" and went straight back round. 4 ms keeps the clock
+/// from asking faster than 250 Hz while leaving room for a genuinely fast frame.
+pub(super) const MIN_WAKE: Duration = Duration::from_millis(4);
+
+/// The rate `frame_interval` describes when `max_fps` is 0 (uncapped): the display rate.
+pub(super) const UNCAPPED_FPS: u32 = 60;
+
+/// The slowest a still window samples the pointer while it keeps moving, in milliseconds.
+///
+/// Pointer motion cannot be hit-tested against the last pass's widgets from the window thread
+/// (the new position only reaches egui with the next frame), so a moving pointer is sampled: one
+/// frame per 50 ms (20 Hz) keeps hover entry under a frame on a 240 Hz display while costing far
+/// less than the frame-cap repaint. Hover *animations* and tooltip deadlines request their own
+/// frames from egui.
+pub(super) const POINTER_POLL_MS: u64 = 50;
+
+/// If the window already draws faster than this, a pointer move adds no frame: the frames that
+/// are coming sample the pointer anyway (a live preview at 30 fps, a hover animation, a drag, a
+/// visible Eric at 60 fps). It sits just below the poll (40 ms = 25 Hz) so the poll's own 50 ms
+/// frames do not suppress the next poll; at the old 10 Hz poll it was 75 ms, and keeping that
+/// value at 20 Hz would let one frame stop every later poll.
+pub(super) const POINTER_SUPPRESS_MS: u64 = POINTER_POLL_MS - 10;
+
+/// Eric's card tracks the cursor with its pupils; while it is visible and nothing else draws,
+/// sample at 20 Hz. Decorative motion, capped on purpose (the same rate as the poll).
+pub(super) const POINTER_TRACK_MS: u64 = 50;
+
+/// What one pointer move asks the frame clock for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PointerNeed {
+    /// The pointer is sampled by a frame that is already coming (or by one due sooner than the
+    /// poll): this move cannot change that frame, so it asks for nothing.
+    None,
+    /// Draw no sooner than this many milliseconds (the poll / the cursor tracker).
+    After(u64),
+    /// Draw at the window's cap: a drag, or the poll deadline already being due.
+    Now,
+}
+
+/// Whether a pointer move needs a frame.
+///
+/// The inputs are the last pass's state, not the new position: egui only sees the new position in
+/// the next frame, so a per-move hit test is not available here. A hover-set change therefore
+/// rides the next sampled frame (it does not escalate the rate — chasing every widget crossing
+/// would recreate the 30-60 Hz repaint this exists to stop); `hover_changed` is passed for the
+/// decision's diagnostics and the tests. A drag is immediate; a visible cursor tracker gets 20 Hz;
+/// otherwise the window polls at 20 Hz unless its **last** frame started less than 40 ms ago (a
+/// live preview, a hover animation, Eric) — that frame already sampled the pointer and the next
+/// one is close behind. A still window's last frame is old, so it falls through to the poll.
+///
+/// A tooltip's deadline needs no input here: egui schedules it itself
+/// (`containers/tooltip.rs`, `request_repaint_after_secs(time_til_tooltip)`), so the tooltip frame
+/// is already requested at the moment it is due and our `After` cannot move it later (egui keeps
+/// the earliest request).
+pub(super) fn pointer_need(
+    hover_changed: bool,
+    dragging: bool,
+    tracking: bool,
+    since_frame: Duration,
+    poll_wait: Duration,
+) -> PointerNeed {
+    if dragging {
+        return PointerNeed::Now;
+    }
+    if tracking && since_frame >= Duration::from_millis(POINTER_TRACK_MS) {
+        return PointerNeed::After(POINTER_TRACK_MS);
+    }
+    // A frame started less than 40 ms ago: a live preview (30 fps), a hover animation or Eric's
+    // 60 fps frames are delivering the pointer. A still window's last frame is older and falls
+    // through. This must be "time since the last frame", not the historic frame gap: with the gap,
+    // one fast pair of frames (startup, a tooltip) suppressed the poll until something else drew,
+    // which is exactly the 2-3 redraws/s a real sweep measured before this fix.
+    if since_frame < Duration::from_millis(POINTER_SUPPRESS_MS) {
+        return PointerNeed::None;
+    }
+    // A hover change is drawn by the poll frame that samples it; it never asks for an extra one.
+    let _ = hover_changed;
+    if poll_wait.is_zero() {
+        PointerNeed::Now
+    } else {
+        PointerNeed::After(poll_wait.as_millis().min(u64::MAX as u128) as u64)
+    }
+}
+
+impl FramePace {
+    pub(super) fn new() -> Self {
+        Self {
+            last: AtomicU64::new(0),
+            frame_gap: AtomicU64::new(0),
+            max_fps: AtomicU32::new(0),
+            drawn_preview: AtomicU64::new(0),
+            preview_live: AtomicBool::new(false),
+            pointer_last: AtomicU64::new(0),
+            pointer_down: AtomicBool::new(false),
+            pointer_tracking: AtomicBool::new(false),
+            pointer_hover: AtomicBool::new(false),
+            base: Instant::now(),
+        }
+    }
+
+    pub(super) fn set_max_fps(&self, max_fps: u32) {
+        self.max_fps.store(max_fps, Ordering::Relaxed);
+    }
+
+    /// One frame at the current cap. Uncapped means the display rate, not "as fast as possible":
+    /// a 0 here used to be a 1 ms interval, which made the preview notifier an unthrottled loop.
+    pub(super) fn frame_interval(&self) -> Duration {
+        let max_fps = self.max_fps.load(Ordering::Relaxed);
+        let fps = if max_fps == 0 { UNCAPPED_FPS } else { max_fps };
+        Duration::from_secs_f64(1.0 / f64::from(fps))
+    }
+
+    /// Records the frame that is starting.
+    pub(super) fn present(&self) {
+        let now = self.now_nanos();
+        let prev = self.last.swap(now, Ordering::Relaxed);
+        if prev != 0 {
+            self.frame_gap
+                .store(now.saturating_sub(prev), Ordering::Relaxed);
+        }
+    }
+
+    /// The measured gap between the last two frames, for the UI-rate log line.
+    pub(super) fn frame_gap(&self) -> Duration {
+        Duration::from_nanos(self.frame_gap.load(Ordering::Relaxed))
+    }
+
+    /// Time since the frame that is currently being drawn started (`Duration::MAX` before the
+    /// first frame). The pointer hook uses this, not [`Self::frame_gap`]: a still window must poll
+    /// even if some earlier pair of frames happened to land 16 ms apart.
+    pub(super) fn since_last_frame(&self) -> Duration {
+        let last = self.last.load(Ordering::Relaxed);
+        if last == 0 {
+            Duration::MAX
+        } else {
+            Duration::from_nanos(self.now_nanos().saturating_sub(last))
+        }
+    }
+
+    /// The preview publication serial the last drawn frame made available to egui.
+    pub(super) fn drawn_preview(&self) -> u64 {
+        self.drawn_preview.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn mark_preview_drawn(&self, serial: u64) {
+        self.drawn_preview.store(serial, Ordering::Relaxed);
+    }
+
+    pub(super) fn preview_live(&self) -> bool {
+        self.preview_live.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_preview_live(&self, live: bool) {
+        self.preview_live.store(live, Ordering::Relaxed);
+    }
+
+    /// Nanoseconds since this pace was created.
+    pub(super) fn now_nanos(&self) -> u64 {
+        self.base.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+    }
+
+    /// Asks for the next frame no sooner than `interval` from **now**.
+    ///
+    /// Anchoring the deadline to the start of the frame that is already over (`due = last +
+    /// interval`) turned every slow frame into a 1 ms spin: the deadline had passed, so the next
+    /// frame was requested immediately and the rate became "as fast as this machine presents".
+    /// A rate asked from now cannot be pulled forward by a frame that overran. Callers in the same
+    /// pass still coalesce, because egui keeps the *minimum* of every request.
+    pub(super) fn wake_in(&self, ctx: &egui::Context, interval: Duration) {
+        ctx.request_repaint_after(interval.max(MIN_WAKE));
+    }
+
+    /// Wakes the UI as soon as the cap allows (preview frames arrive through this).
+    pub(super) fn wake(&self, ctx: &egui::Context) {
+        self.wake_in(ctx, self.frame_interval());
+    }
+
+    /// One pointer move: schedule a frame only when the next frame would not otherwise sample the
+    /// pointer. See [`pointer_need`].
+    pub(super) fn pointer_move(&self, ctx: &egui::Context) {
+        let now = self.now_nanos();
+        let since_poll =
+            Duration::from_nanos(now.saturating_sub(self.pointer_last.load(Ordering::Relaxed)));
+        let poll_wait = Duration::from_millis(POINTER_POLL_MS).saturating_sub(since_poll);
+        let need = pointer_need(
+            self.pointer_hover.load(Ordering::Relaxed),
+            self.pointer_down.load(Ordering::Relaxed),
+            self.pointer_tracking.load(Ordering::Relaxed),
+            self.since_last_frame(),
+            poll_wait,
+        );
+        match need {
+            PointerNeed::None => {}
+            PointerNeed::Now => {
+                self.pointer_last.store(now, Ordering::Relaxed);
+                self.wake(ctx);
+            }
+            PointerNeed::After(ms) => {
+                self.pointer_last.store(now, Ordering::Relaxed);
+                self.wake_in(ctx, Duration::from_millis(ms));
+            }
+        }
+    }
+
+    /// Records the last pass's pointer state for [`Self::pointer_move`].
+    pub(super) fn set_pointer_state(&self, down: bool, tracking: bool) {
+        self.pointer_down.store(down, Ordering::Relaxed);
+        self.pointer_tracking.store(tracking, Ordering::Relaxed);
+    }
+
+    /// Records whether the hovered widget set changed in the last pass.
+    pub(super) fn set_pointer_hover(&self, changed: bool) {
+        self.pointer_hover.store(changed, Ordering::Relaxed);
+    }
+}
