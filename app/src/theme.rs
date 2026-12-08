@@ -344,6 +344,32 @@ pub fn icon_column() -> f32 {
     20.0
 }
 
+/// The one form-label column every Settings field grid shares: 168 pt, left-aligned.
+///
+/// Hoisted from `settings_ui.rs` (its `LABEL_W`) at the settings lane's request:
+/// `docs/UI-POLISH-SETTINGS.md` §1 calls it "the one form-label column on every page", and the
+/// control column starts exactly one [`SPACE_L`] after it.
+pub const LABEL_W: f32 = 168.0;
+
+/// One reserved micro line (a hint, a reason or a warning) under a control: the 18 pt box an
+/// 11 pt [`TYPE_MICRO`] line occupies.
+///
+/// Hoisted from `settings_ui.rs` (its `LINE_H`) at the settings lane's request; see
+/// `docs/UI-POLISH-SETTINGS.md` §1. A `const fn` so a caller's own `const` can alias it.
+pub const fn line_height_micro() -> f32 {
+    18.0
+}
+
+/// Edge of a mute/solo/monitor key on a mixer strip: the design's 20 pt key.
+///
+/// Hoisted from `mixer::TOGGLE` at the mixer lane's request (`docs/UI-POLISH-MIXER.md`), which is
+/// the strip's header control row and its minimum-width arithmetic. It happens to equal
+/// [`icon_column`], but the two are separate metrics (a key vs. an action's gutter) and may move
+/// independently.
+pub const fn strip_key() -> f32 {
+    20.0
+}
+
 /// The top chrome bar's height, in points.
 pub fn top_bar_height() -> f32 {
     46.0
@@ -1224,6 +1250,16 @@ mod tests {
         assert_eq!(icon_column(), 20.0);
         assert_eq!(gap(), SPACE_S);
         assert_eq!(pad(), SPACE_M);
+    }
+
+    /// The metrics the settings and mixer lanes kept re-deriving are defined here once. The numbers
+    /// are asserted here and nowhere else, so changing one is a deliberate edit that fails this
+    /// test; the call sites alias the token instead of copying it.
+    #[test]
+    fn the_hoisted_lane_metrics_are_defined_once() {
+        assert_eq!(LABEL_W, 168.0);
+        assert_eq!(line_height_micro(), 18.0);
+        assert_eq!(strip_key(), 20.0);
     }
 
     /// The type ramp is integers only (a fractional size renders nothing on some

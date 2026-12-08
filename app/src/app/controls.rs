@@ -18,10 +18,47 @@ pub(super) enum StartKind {
 ///
 /// Kept separate from the widget so the wording (and the "not retried" promise) can be tested
 /// without an egui frame.
+///
+/// The four outcomes are four different sentences: a clean stop, a **valid file with a gap** (E4:
+/// the muxer could not keep up, the packets are gone, nothing is retried), a failed stop (the
+/// low-space guard is one), and a cancelled start. A gapped stop uses the engine's own `gap_note`
+/// and its closing promise verbatim — the same words the stop event/toast carries — so the dock and
+/// the toast cannot describe the same file differently. `text` is what the label shows *and* what
+/// the screen reader announces; colour is only an extra cue.
 fn stop_summary(what: &str, r: &ferrous_engine::StopReport) -> (String, bool, String) {
-    use ferrous_engine::StopStatus;
-    match r.status {
-        StopStatus::Stopped => {
+    use ferrous_engine::StopOutcome;
+    match r.outcome() {
+        StopOutcome::StoppedWithGaps => {
+            // The engine builds this sentence at stop time (`gap_note_for`): it names the resource
+            // that could not keep up, the lost-packet count and what that means for the output. Use
+            // it verbatim rather than phrasing the same fact a second way. The fallback covers a
+            // hand-built report and is the engine's own clause without the resource noun.
+            let note = match r.gap_note.as_deref().filter(|n| !n.is_empty()) {
+                Some(note) => note.to_string(),
+                None => format!(
+                    "{} encoded packets were lost, so the file is valid but has a gap",
+                    r.packets_dropped
+                ),
+            };
+            // The engine's own lead: a file is "saved with gaps", a stream "ended with gaps".
+            let verb = if what == "stream" { "ended" } else { "saved" };
+            (
+                format!(
+                    "{what} {verb} with gaps · {} · {note}. Nothing was truncated or deleted.",
+                    fmt_bytes(r.bytes_written)
+                ),
+                // A valid, kept file is not the error colour, but it is not silent either: the
+                // sentence says "saved with gaps", and the warning ink makes the row findable.
+                true,
+                format!(
+                    "Final size {}. {} frames written in {}. {note}. Nothing was truncated or deleted.",
+                    fmt_bytes(r.bytes_written),
+                    r.frames_written,
+                    fmt_duration(r.elapsed)
+                ),
+            )
+        }
+        StopOutcome::Stopped => {
             let drift = match r.drift_ms {
                 Some(ms) => format!("drift {ms:+.1} ms"),
                 // A video-only output has no audio timeline, so its drift would be made up.
@@ -38,7 +75,7 @@ fn stop_summary(what: &str, r: &ferrous_engine::StopReport) -> (String, bool, St
                 ),
             )
         }
-        StopStatus::StoppedWithError => {
+        StopOutcome::StoppedWithError => {
             let why = r.error.as_deref().unwrap_or("the output failed");
             (
                 format!("{what} stopped with error · {why} · not retried"),
@@ -49,7 +86,7 @@ fn stop_summary(what: &str, r: &ferrous_engine::StopReport) -> (String, bool, St
                 ),
             )
         }
-        StopStatus::Cancelled => (
+        StopOutcome::Cancelled => (
             format!("{what} cancelled · nothing written"),
             false,
             "The start was stopped before its first frame, so no file or connection was left behind."
@@ -469,9 +506,9 @@ impl FerrousApp {
     }
 
     /// One line under the Controls buttons for the last output that stopped: what it wrote, the
-    /// A/V drift at the stop, and whether the stop was clean or failed. It reads the engine's
-    /// `OutputStatus` (a `last_stop` report exists only while that output is stopped, since a start
-    /// clears it), which this dock already polls every frame: no timer, no extra state.
+    /// A/V drift at the stop, and whether the stop was clean, saved with gaps, or failed. It reads
+    /// the engine's `OutputStatus` (a `last_stop` report exists only while that output is stopped,
+    /// since a start clears it), which this dock already polls every frame: no timer, no extra state.
     fn output_lifecycle_line(&self, ui: &mut egui::Ui, st: &ferrous_engine::EngineStatus) {
         let report = st
             .recording
@@ -483,20 +520,24 @@ impl FerrousApp {
             return;
         };
         let (text, is_error, tip) = stop_summary(what, r);
+        // The accessible name is the whole reading ("recording saved with gaps — the disk could not
+        // keep up …"), not just a label: the state word is in the sentence, so colour is never the
+        // only cue.
+        let spoken = text.clone();
         ui.add_space(2.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(text)
-                    .font(theme::font_ui(10.5))
-                    .color(if is_error {
+        let resp =
+            ui.add(
+                egui::Label::new(RichText::new(text).font(theme::font_ui(10.5)).color(
+                    if is_error {
                         theme::warn()
                     } else {
                         theme::muted()
-                    }),
-            )
-            .truncate(),
-        )
-        .on_hover_text(tip);
+                    },
+                ))
+                .truncate(),
+            );
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, spoken.clone()));
+        resp.on_hover_text(tip);
     }
 
     /// Instant replay and the virtual camera, stacked full width in the design. Both are the one
@@ -735,7 +776,19 @@ mod tests {
             elapsed: Duration::from_secs(2),
             drift_ms,
             audio_chunks_dropped: 0,
+            packets_dropped: 0,
+            gap_note: None,
             error: error.map(str::to_string),
+        }
+    }
+
+    /// E4's shape: a stopped output that lost encoded packets, so `outcome()` is
+    /// `StoppedWithGaps`, with the engine's note (built by `gap_note_for`).
+    fn gapped_report(bytes_written: u64, lost: u64, note: &str) -> StopReport {
+        StopReport {
+            packets_dropped: lost,
+            gap_note: Some(note.to_string()),
+            ..report(StopStatus::Stopped, bytes_written, Some(0.2), None)
         }
     }
 
@@ -745,11 +798,68 @@ mod tests {
             "recording",
             &report(StopStatus::Stopped, 13_000_000, Some(0.2), None),
         );
-        assert!(text.starts_with("recording stopped · "), "{text}");
-        assert!(text.contains("12.4 MB"), "{text}");
-        assert!(text.contains("drift +0.2 ms"), "{text}");
+        assert_eq!(text, "recording stopped · 12.4 MB · drift +0.2 ms");
+        assert!(
+            !text.contains("gap"),
+            "a clean stop must not mention gaps: {text}"
+        );
+        assert!(
+            !text.contains("truncated"),
+            "a clean stop must not mention truncation: {text}"
+        );
         assert!(!is_error);
         assert!(tip.contains("120 frames"));
+    }
+
+    /// E4 in the Controls dock: a valid file with a hole is not a clean stop. The line says
+    /// "saved with gaps", names the count via the engine's own `gap_note`, and keeps the engine's
+    /// "Nothing was truncated or deleted." promise verbatim. It never says "failed".
+    #[test]
+    fn a_gapped_recording_says_it_was_saved_with_gaps_and_not_truncated() {
+        let note = "the disk could not keep up: 4 encoded packets were lost, so the file is valid \
+                    but has a gap";
+        let (text, is_error, tip) = stop_summary("recording", &gapped_report(13_000_000, 4, note));
+        assert_eq!(
+            text,
+            "recording saved with gaps · 12.4 MB · the disk could not keep up: 4 encoded packets \
+             were lost, so the file is valid but has a gap. Nothing was truncated or deleted."
+        );
+        assert!(text.contains("saved with gaps"), "{text}");
+        assert!(text.contains("4 encoded packets were lost"), "{text}");
+        assert!(text.contains("the file is valid"), "{text}");
+        assert!(text.contains("Nothing was truncated or deleted."), "{text}");
+        assert!(
+            !text.contains("failed"),
+            "a gapped file did not fail: {text}"
+        );
+        assert!(is_error, "a gap is not silent");
+        assert!(tip.contains(note), "{tip}");
+        assert!(tip.contains("Nothing was truncated or deleted."), "{tip}");
+        assert!(tip.contains("120 frames"), "{tip}");
+    }
+
+    /// The engine's lead differs for a stream: "ended with gaps", not "saved".
+    #[test]
+    fn a_gapped_stream_says_it_ended_with_gaps() {
+        let note =
+            "the network could not keep up: 2 encoded packets were lost, so the stream lost \
+                    pictures";
+        let (text, is_error, _) = stop_summary("stream", &gapped_report(1_048_576, 2, note));
+        assert!(text.starts_with("stream ended with gaps · "), "{text}");
+        assert!(text.contains(note), "{text}");
+        assert!(text.contains("Nothing was truncated or deleted."), "{text}");
+        assert!(is_error);
+    }
+
+    /// Even a hand-built report (no note) still names the count instead of going quiet.
+    #[test]
+    fn a_gapped_report_without_a_note_still_names_the_count() {
+        let mut r = gapped_report(0, 3, "");
+        r.gap_note = None;
+        let (text, _, _) = stop_summary("recording", &r);
+        assert!(text.contains("3 encoded packets were lost"), "{text}");
+        assert!(text.contains("the file is valid but has a gap"), "{text}");
+        assert!(text.contains("Nothing was truncated or deleted."), "{text}");
     }
 
     #[test]
@@ -775,6 +885,10 @@ mod tests {
         assert!(text.contains("stopped with error"), "{text}");
         assert!(text.contains("No space left on device"), "{text}");
         assert!(text.ends_with("not retried"), "{text}");
+        assert!(
+            !text.contains("saved with gaps"),
+            "a failed stop is not a saved one: {text}"
+        );
         assert!(is_error);
     }
 
@@ -784,6 +898,44 @@ mod tests {
             stop_summary("stream", &report(StopStatus::Cancelled, 0, None, None));
         assert_eq!(text, "stream cancelled · nothing written");
         assert!(!is_error);
+    }
+
+    /// The three outcomes a user must tell apart without the log: each has its own opening, and
+    /// none of the sentences is another one. (The return value is also the accessible name — the
+    /// lifecycle label announces this exact string.)
+    #[test]
+    fn a_clean_stop_a_gapped_stop_and_a_low_space_stop_read_differently() {
+        let clean = stop_summary(
+            "recording",
+            &report(StopStatus::Stopped, 1_048_576, Some(0.0), None),
+        )
+        .0;
+        let gaps = stop_summary(
+            "recording",
+            &gapped_report(
+                1_048_576,
+                4,
+                "the disk could not keep up: 4 encoded packets were lost, so the file is valid but \
+                 has a gap",
+            ),
+        )
+        .0;
+        let low = stop_summary(
+            "recording",
+            &report(
+                StopStatus::StoppedWithError,
+                1_048_576,
+                None,
+                Some("No space left on device"),
+            ),
+        )
+        .0;
+        assert!(clean.starts_with("recording stopped · "), "{clean}");
+        assert!(gaps.starts_with("recording saved with gaps · "), "{gaps}");
+        assert!(low.starts_with("recording stopped with error · "), "{low}");
+        assert_ne!(clean, gaps);
+        assert_ne!(clean, low);
+        assert_ne!(gaps, low);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, ComboBox, DragValue, RichText};
+use eframe::egui::{self, ComboBox, DragValue, RichText, Vec2};
 use ferrous_core::capability::{Capability, EncoderClass};
 use ferrous_core::{
     AudioCodec, Canvas, EncoderSettings, HardwareFacts, OutputMode, RateControl, RecordingFormat,
@@ -30,16 +30,18 @@ const HIGHLIGHT_FOR: Duration = Duration::from_millis(1500);
 //
 // The language, its tokens and the state shapes live in `docs/UI-POLISH.md` and `theme.rs`; this
 // lane uses `theme::SPACE_*`, `theme::radius_control()/radius_panel()`, `theme::TYPE_*`,
-// `theme::control_height()`, `theme::icon_column()` and the state functions directly. What is left
-// here is dialog geometry the token set does not carry - named once, used everywhere below, and
-// reported so it can be hoisted if another surface needs it.
+// `theme::control_height()`, `theme::icon_column()` and the state functions directly. The form
+// label column and the reserved micro line are tokens too (`theme::LABEL_W`,
+// `theme::line_height_micro()`); what is left here is dialog geometry the token set does not carry -
+// named once, used everywhere below, and reported so it can be hoisted if another surface needs it.
 
 /// A reserved micro line (a hint, a reason or a warning) under a control: one 11 pt line box.
-const LINE_H: f32 = 18.0;
+/// The value is `theme::line_height_micro()` — named there once so it cannot drift.
+const LINE_H: f32 = theme::line_height_micro();
 /// The label column every field grid shares, so rows line up across pages. Wider than any label in
-/// the dialog, so nothing truncates at the normal width. The control column starts exactly one
-/// section gap after it (`CONTROL_X`), on every page.
-const LABEL_W: f32 = 168.0;
+/// the dialog, so nothing truncates at the normal width. The value is `theme::LABEL_W`; the control
+/// column starts exactly one section gap after it (`CONTROL_X`), on every page.
+const LABEL_W: f32 = theme::LABEL_W;
 /// The one x every field control starts at: the label column plus its grid gap. Pages do not get
 /// their own value; this is the alignment contract.
 const CONTROL_X: f32 = LABEL_W + theme::SPACE_L;
@@ -64,6 +66,35 @@ const HOTKEY_REBIND_W: f32 = 80.0;
 const SHORTCUT_W: f32 = 44.0;
 /// The search field's reserved width in the header row. The title and search share one baseline.
 const SEARCH_W: f32 = 360.0;
+
+/// The dialog's designed minimum size, in points: a *preferred* floor, which [`settings_floor`]
+/// clamps to the work area.
+const MIN_W: f32 = 760.0;
+const MIN_H: f32 = 420.0;
+
+/// The dialog's floor in points: the 760 × 420 design minimum, never larger than the work area it
+/// opens on. At `ui_scale` 2.0 on a 1280 × 800 display the work area is 640 × 400 pt, and a fixed
+/// 760 pt floor could not fit at all; at 150 % the work area is ≈ 853 × 501 pt, so the design floor
+/// stands.
+fn settings_floor(work_area: Option<Vec2>) -> Vec2 {
+    let design = Vec2::new(MIN_W, MIN_H);
+    match work_area {
+        Some(area) => Vec2::new(design.x.min(area.x), design.y.min(area.y)),
+        None => design,
+    }
+}
+
+/// The GPU-priority hover, named once so the test asserts the shipped sentence. The engine raises
+/// the process's GPU scheduling priority when the setting is applied while turning on
+/// (`video_actions().gpu_priority`, `raise_gpu_priority()`); Windows has no call that lowers it
+/// again, so turning it off only takes effect on restart.
+const GPU_PRIORITY_TIP: &str = "Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Turn it off if you would rather the game get the GPU and Ferrous tolerate a dropped frame. Applies immediately: turning it on raises the process's GPU scheduling priority when you press OK. Windows has no call that lowers it again, so turning it off takes effect on restart.";
+
+/// The GPU-frames hover, named once so the test asserts the shipped sentence (and the old promise
+/// is asserted absent). Since C8/L9 the picture-on-GPU decision is per picture and the adapter
+/// follows the compositor, re-evaluated in `apply_settings` (`video_actions().link_frames`), so no
+/// reconnect or restart is involved.
+const GPU_LINK_FRAMES_TIP: &str = "A Link picture decoded by the graphics card is converted to colour and drawn without being copied to system memory and back, which saves memory traffic and a little GPU work. Only for hardware (H.264/HEVC) Links with the GPU renderer, on the same graphics card. Anything that goes wrong uses the normal path by itself. Applies to the next picture: the compositor re-evaluates it when the setting changes, so no reconnect is needed.";
 
 /// The panel shows six rows before "Show all"; past that it scrolls instead of growing.
 const DIFF_VISIBLE_ROWS: usize = 6;
@@ -1990,6 +2021,11 @@ pub struct SettingsWindow {
     /// until the app sets it (`docs/SETTINGS-DEFAULTS.md` §4): with nothing known the dialog says
     /// nothing about hardware and the reset stays disabled, rather than guessing.
     pub facts: HardwareFacts,
+    /// The primary monitor's work area in points, set by the app while the window is open (like
+    /// `link_ports`/`goxlr`). The dialog's floor and default size are clamped to it, so a 150 %
+    /// display or a raised UI zoom cannot produce a dialog larger than the screen. `None` falls back
+    /// to the window's own content rect, which is never larger than the screen either.
+    pub work_area: Option<Vec2>,
 }
 
 pub enum SettingsAction {
@@ -2026,6 +2062,7 @@ impl SettingsWindow {
             hotkey_capture_error: None,
             hotkey_status: Vec::new(),
             facts: HardwareFacts::unknown(),
+            work_area: None,
         }
     }
 
@@ -2146,14 +2183,24 @@ impl SettingsWindow {
             .fill(theme::panel())
             .corner_radius(egui::CornerRadius::same(theme::radius_panel() as u8))
             .inner_margin(egui::Margin::same(theme::SPACE_L as i8));
-        // Fit the screen the dialog is opening on: at 125 % the same 1280 x 800 display is 1024 x
-        // 640 points, and a fixed 1240 pt window would be clipped before the rail could scroll.
+        // Fit the screen the dialog is opening on. The design sizes are *preferred*, not fixed: at
+        // 125 % a 1280 × 800 display is 1024 × 640 points, and the work area (or, before the app has
+        // reported it, the window itself) is the ceiling, so a raised UI zoom cannot open the dialog
+        // larger than the screen. The floor is `settings_floor`: 760 × 420, clamped to the work area.
         let screen = ctx.content_rect().size();
-        let want_w = (screen.x - theme::SPACE_XL * 2.0).clamp(760.0, 1400.0);
-        let want_h = (screen.y - theme::SPACE_XL * 2.0).clamp(480.0, 860.0);
+        let work = self.work_area.unwrap_or(screen);
+        let want = egui::vec2(
+            (screen.x - theme::SPACE_XL * 2.0).clamp(MIN_W, 1400.0),
+            (screen.y - theme::SPACE_XL * 2.0).clamp(480.0, 860.0),
+        );
+        let size = egui::vec2(want.x.min(work.x), want.y.min(work.y));
+        // The floor is clamped to the same area the default is: the work area when the app has
+        // reported it, otherwise the window itself, so it is never larger than what is visible.
+        let floor = settings_floor(Some(work));
+        let min_h = (size.y - 120.0).max(floor.y).min(work.y);
         let default_pos = egui::pos2(
-            ((screen.x - want_w) / 2.0).max(0.0),
-            ((screen.y - want_h) / 2.0).max(0.0),
+            ((screen.x - size.x) / 2.0).max(0.0),
+            ((screen.y - size.y) / 2.0).max(0.0),
         );
         egui::Window::new("Settings")
             .open(&mut open)
@@ -2161,8 +2208,8 @@ impl SettingsWindow {
             .drag_area(egui::WindowDrag::Anywhere)
             .frame(frame)
             .default_pos(default_pos)
-            .default_size([want_w, want_h])
-            .min_size([760.0, (want_h - 120.0).max(420.0)])
+            .default_size([size.x, size.y])
+            .min_size([floor.x, min_h])
             .collapsible(false)
             .show(ctx, |ui| {
                 // A hotkey row in capture mode takes the next key anywhere in the dialog, so Esc
@@ -2209,7 +2256,7 @@ impl SettingsWindow {
                 // Size the body from the window we asked for, not from `ui.available_height()`:
                 // in an auto-sized Window that is a circular dependency and the first frame's
                 // small value would lock the dialog short.
-                let body_h = (want_h - 120.0).max(260.0);
+                let body_h = (size.y - 120.0).max(260.0);
                 if searching {
                     egui::ScrollArea::vertical()
                         .id_salt("settings_search")
@@ -2466,53 +2513,70 @@ impl SettingsWindow {
 
     /// The left rail: Home, then the three groups. One page at a time, a badge for a page with
     /// pending changes, and a search highlight ring when a row click landed here.
-    fn rail(&mut self, ui: &mut egui::Ui, changes: &[settings_diff::Change]) {
+    ///
+    /// The rail is a fixed 240 pt column, so only its height can run out. A vertical `ScrollArea`
+    /// (the style's floating bar allocates no width, so the rows keep their 240 pt) keeps the last
+    /// group reachable where the dialog body is shorter than the eight rows — at 150 % on a
+    /// 1280 × 800 display, and at `ui_scale` 2.0 by a lot. The viewport output is returned so a
+    /// headless test can assert whether the rail had to scroll.
+    fn rail(
+        &mut self,
+        ui: &mut egui::Ui,
+        changes: &[settings_diff::Change],
+    ) -> egui::scroll_area::ScrollAreaOutput<()> {
         ui.allocate_ui_with_layout(
             egui::vec2(RAIL_W, ui.available_height()),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_width(RAIL_W);
-                ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
-                for (index, group) in RAIL.iter().enumerate() {
-                    if index > 0 {
-                        ui.add_space(theme::SPACE_M);
-                    }
-                    if !group.title.is_empty() {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(RAIL_W, LINE_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.add_space(RAIL_INSET);
-                                ui.label(
-                                    RichText::new(group.title)
-                                        .font(theme::font_ui(theme::TYPE_MICRO))
-                                        .color(theme::faint()),
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_rail")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(RAIL_W);
+                        ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
+                        for (index, group) in RAIL.iter().enumerate() {
+                            if index > 0 {
+                                ui.add_space(theme::SPACE_M);
+                            }
+                            if !group.title.is_empty() {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(RAIL_W, LINE_H),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_space(RAIL_INSET);
+                                        ui.label(
+                                            RichText::new(group.title)
+                                                .font(theme::font_ui(theme::TYPE_MICRO))
+                                                .color(theme::faint()),
+                                        );
+                                    },
                                 );
-                            },
-                        );
-                        ui.add_space(theme::SPACE_XS);
-                    }
-                    for tab in group.items {
-                        let badge = changes
-                            .iter()
-                            .filter(|change| change.section.tab_key() == tab.key())
-                            .count();
-                        let (_, clicked) = rail_item(
-                            ui,
-                            tab.label(),
-                            tab.icon(),
-                            self.tab == *tab,
-                            badge,
-                            self.is_tab_highlighted(tab.key()),
-                        );
-                        if clicked {
-                            self.tab = *tab;
-                            self.sub = 0;
+                                ui.add_space(theme::SPACE_XS);
+                            }
+                            for tab in group.items {
+                                let badge = changes
+                                    .iter()
+                                    .filter(|change| change.section.tab_key() == tab.key())
+                                    .count();
+                                let (_, clicked) = rail_item(
+                                    ui,
+                                    tab.label(),
+                                    tab.icon(),
+                                    self.tab == *tab,
+                                    badge,
+                                    self.is_tab_highlighted(tab.key()),
+                                );
+                                if clicked {
+                                    self.tab = *tab;
+                                    self.sub = 0;
+                                }
+                            }
                         }
-                    }
-                }
+                    })
             },
-        );
+        )
+        .inner
     }
 
     /// The page's title, one-line subtitle, and its sub-nav where the page declares sections.
@@ -3779,7 +3843,7 @@ impl SettingsWindow {
                 ui.end_row();
                 crate::widgets::row_label(ui, "GPU priority");
                 let gpu_priority = ui.checkbox(&mut v.gpu_priority, "Schedule Ferrous Studio's GPU work ahead of other programs")
-                    .on_hover_text("Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Turn it off if you would rather the game get the GPU and Ferrous tolerate a dropped frame. Takes effect on restart.");
+                    .on_hover_text(GPU_PRIORITY_TIP);
                 focus_mark(ui, gpu_priority, "video.gpu_priority", focus);
                 ui.end_row();
                 crate::widgets::row_label(ui, "Zero-copy encoding");
@@ -3789,7 +3853,7 @@ impl SettingsWindow {
                 ui.end_row();
                 crate::widgets::row_label(ui, "Link pictures");
                 let link_frames = ui.checkbox(&mut v.gpu_link_frames, "Keep Ferrous Link pictures on the GPU (experimental)")
-                    .on_hover_text("A Link picture decoded by the graphics card is converted to colour and drawn without being copied to system memory and back, which saves memory traffic and a little GPU work. Only for hardware (H.264/HEVC) Links with the GPU renderer, on the same graphics card. Anything that goes wrong uses the normal path by itself. Takes effect when the Link reconnects or on restart.");
+                    .on_hover_text(GPU_LINK_FRAMES_TIP);
                 focus_mark(ui, link_frames, "video.gpu_link_frames", focus);
                 ui.end_row();
                 crate::widgets::row_label(ui, "GPU preview");
@@ -7173,7 +7237,9 @@ mod navigation_tests {
     fn rail_and_form_columns_are_named_constants() {
         assert_eq!(RAIL_W, 240.0);
         assert_eq!(RAIL_ICON_W, theme::icon_column());
-        assert_eq!(LABEL_W, 168.0);
+        // The 168 pt number is asserted once, in `theme`; here it is only the same token.
+        assert_eq!(LABEL_W, theme::LABEL_W);
+        assert_eq!(LINE_H, theme::line_height_micro());
         assert_eq!(CONTROL_X, LABEL_W + theme::SPACE_L);
         assert_eq!(RAIL_LABEL_X, RAIL_INSET + RAIL_ICON_W + ICON_LABEL_GAP);
         assert_eq!(ICON_LABEL_GAP, 8.0);
@@ -7997,6 +8063,275 @@ mod egui_surface_tests {
             all.iter().filter(|(text, _)| text == &summary).count(),
             1,
             "the count appears once, in the pending bar"
+        );
+    }
+
+    // ------------------------------------------------------ DPI: rail scroll, floor, hover
+
+    fn raw_input_on(screen: egui::Rect, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn run_settings_on(
+        ctx: &egui::Context,
+        w: &mut SettingsWindow,
+        screen: egui::Rect,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let probe = ProbeState::Failed("headless: no FFmpeg probe".into());
+        let mut out = ctx.run_pass(raw_input_on(screen, events), |ctx| {
+            let _ = w.show(ctx, &probe);
+        });
+        out.textures_delta.clear(); // no renderer in a test
+        out
+    }
+
+    /// A wheel notch over `pos`; negative moves the content up (scrolls down).
+    fn wheel(pos: egui::Pos2, dy: f32) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]
+    }
+
+    /// Text that is actually inside its clip rect: a row of a scroll area is only on screen when
+    /// its own rect lies within the viewport it was clipped to.
+    fn visible_texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, clip: egui::Rect, into: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = text.visual_bounding_rect();
+                    if clip.contains_rect(rect) {
+                        into.push((text.galley.text().to_owned(), rect));
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, clip, into);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, clipped.clip_rect, &mut all);
+        }
+        all
+    }
+
+    fn is_visible(out: &egui::FullOutput, needle: &str) -> bool {
+        visible_texts(out).iter().any(|(text, _)| text == needle)
+    }
+
+    /// The rail is a fixed 240 pt column with a vertical scroll: it scrolls when its eight rows do
+    /// not fit the dialog body and does not when they do. Asserted through egui's own
+    /// `ScrollAreaOutput`, not a screenshot.
+    #[test]
+    fn the_rail_scrolls_only_when_its_rows_do_not_fit() {
+        let ctx = egui::Context::default();
+        let mut w = window_with(fixture(), Tab::Home);
+        let rail_at = |ctx: &egui::Context, w: &mut SettingsWindow, height: f32| {
+            let mut got = None;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(RAIL_W, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        got = Some(w.rail(ui, &[]));
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            got.expect("the rail lays out once")
+        };
+
+        // A tall body: every row fits and the rail has nothing to scroll.
+        let tall = rail_at(&ctx, &mut w, 600.0);
+        assert!(
+            tall.content_size.y <= tall.inner_rect.height() + 0.5,
+            "content {} pt in a {} pt viewport must not scroll",
+            tall.content_size.y,
+            tall.inner_rect.height()
+        );
+
+        // 150 % on 1280×800 leaves a 365 pt body; the eight rows do not fit and the rail scrolls.
+        let short = rail_at(&ctx, &mut w, 300.0);
+        assert!(
+            short.content_size.y > short.inner_rect.height() + 0.5,
+            "content {} pt in a {} pt viewport should scroll",
+            short.content_size.y,
+            short.inner_rect.height()
+        );
+        assert_eq!(short.state.offset().y, 0.0, "the rail opens at the top");
+        // The last row is part of the content, so reaching it is a scroll rather than a lost row.
+        assert!(short.content_size.y >= 8.0 * theme::control_height());
+    }
+
+    /// The dialog's floor is the 760 × 420 design minimum clamped to the work area: on a 150 %
+    /// 1280 × 800 display it is the design floor, at `ui_scale 2.0` it is the work area.
+    #[test]
+    fn the_settings_floor_never_exceeds_the_work_area() {
+        assert_eq!(
+            settings_floor(Some(Vec2::new(853.0, 501.0))),
+            egui::vec2(760.0, 420.0),
+            "the design floor fits a 150 % work area"
+        );
+        assert_eq!(
+            settings_floor(Some(Vec2::new(640.0, 400.0))),
+            egui::vec2(640.0, 400.0),
+            "ui_scale 2.0: the floor is the work area"
+        );
+        // Per axis, like the main window's floor.
+        assert_eq!(
+            settings_floor(Some(Vec2::new(640.0, 900.0))),
+            egui::vec2(640.0, 420.0)
+        );
+        assert_eq!(settings_floor(None), egui::vec2(760.0, 420.0));
+        for area in [
+            Vec2::new(320.0, 240.0),
+            Vec2::new(853.0, 501.0),
+            Vec2::new(1024.0, 640.0),
+            Vec2::new(1920.0, 1040.0),
+        ] {
+            let floor = settings_floor(Some(area));
+            assert!(floor.x <= area.x + 0.01 && floor.y <= area.y + 0.01);
+            assert_eq!(
+                floor,
+                egui::vec2(760.0f32.min(area.x), 420.0f32.min(area.y))
+            );
+        }
+    }
+
+    /// The GPU-frames hover states the per-picture behaviour, and the old reconnect/restart promise
+    /// is gone from the shipped sentence and from the tooltip the checkbox actually shows.
+    #[test]
+    fn the_link_gpu_hover_says_the_setting_applies_to_the_next_picture() {
+        assert!(GPU_LINK_FRAMES_TIP.contains(
+            "Applies to the next picture: the compositor re-evaluates it when the setting changes, so no reconnect is needed."
+        ));
+        assert!(
+            !GPU_LINK_FRAMES_TIP.contains("Takes effect when the Link reconnects or on restart.")
+        );
+        assert!(!GPU_LINK_FRAMES_TIP.contains("on restart"));
+
+        let ctx = egui::Context::default();
+        let mut w = window_with(fixture(), Tab::Video);
+        // The GPU rows live under Video → Performance (the page's fourth section).
+        w.sub = 3;
+        // Tall enough that the whole section is on screen, so the checkbox can be hovered.
+        let tall = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1600.0));
+        // Warm the window's fade-in: the first pass paints `Shape::Noop` while its opacity is 0.
+        let _ = run_settings_on(&ctx, &mut w, tall, Vec::new());
+        let _ = run_settings_on(&ctx, &mut w, tall, Vec::new());
+        let first = run_settings_on(&ctx, &mut w, tall, Vec::new());
+        let label = "Keep Ferrous Link pictures on the GPU (experimental)";
+        let at = find_text(&first, label, f32::INFINITY).unwrap_or_else(|| {
+            panic!(
+                "the GPU-frames checkbox is painted; saw {:?}",
+                texts(&first)
+            )
+        });
+        let center = at.center();
+        // Hover it and keep the pointer still past `tooltip_delay` (0.5 s at the headless dt).
+        let mut out = run_settings_on(&ctx, &mut w, tall, vec![egui::Event::PointerMoved(center)]);
+        for _ in 0..50 {
+            out = run_settings_on(&ctx, &mut w, tall, Vec::new());
+        }
+        assert!(
+            visible_texts(&out)
+                .iter()
+                .any(|(text, _)| text.contains("no reconnect is needed")),
+            "the checkbox's tooltip shows the new sentence"
+        );
+    }
+
+    /// The GPU-priority hover says the raise happens on apply, matching the engine
+    /// (`video_actions().gpu_priority` → `raise_gpu_priority()`), and that turning it off waits for
+    /// a restart because Windows cannot lower it again. Asserted on the shipped string and on the
+    /// tooltip the checkbox actually shows.
+    #[test]
+    fn the_gpu_priority_hover_says_it_applies_immediately() {
+        assert!(GPU_PRIORITY_TIP.contains(
+            "Applies immediately: turning it on raises the process's GPU scheduling priority when you press OK."
+        ));
+        assert!(GPU_PRIORITY_TIP.contains("turning it off takes effect on restart"));
+        assert!(!GPU_PRIORITY_TIP.contains("Takes effect on restart."));
+        assert!(!GPU_PRIORITY_TIP.contains("Takes effect on restart"));
+
+        let ctx = egui::Context::default();
+        let mut w = window_with(fixture(), Tab::Video);
+        w.sub = 3;
+        let tall = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1600.0));
+        let _ = run_settings_on(&ctx, &mut w, tall, Vec::new());
+        let _ = run_settings_on(&ctx, &mut w, tall, Vec::new());
+        let first = run_settings_on(&ctx, &mut w, tall, Vec::new());
+        let label = "Schedule Ferrous Studio's GPU work ahead of other programs";
+        let at = find_text(&first, label, f32::INFINITY).unwrap_or_else(|| {
+            panic!(
+                "the GPU-priority checkbox is painted; saw {:?}",
+                texts(&first)
+            )
+        });
+        let mut out = run_settings_on(
+            &ctx,
+            &mut w,
+            tall,
+            vec![egui::Event::PointerMoved(at.center())],
+        );
+        for _ in 0..50 {
+            out = run_settings_on(&ctx, &mut w, tall, Vec::new());
+        }
+        assert!(
+            visible_texts(&out)
+                .iter()
+                .any(|(text, _)| text.contains("Applies immediately")),
+            "the checkbox's tooltip says the raise happens on apply"
+        );
+    }
+
+    /// With a long page in a 150 % window body, scrolling reaches its last row while the rail stays
+    /// at the top: the new rail scroll did not steal the page's height or scroll. The Hotkeys page
+    /// is the longest single-scroll form and ends with "+ Add hotkey" and its hint.
+    #[test]
+    fn a_long_page_reaches_its_last_row_with_the_rail_at_the_top() {
+        let ctx = egui::Context::default();
+        let mut w = window_with(fixture(), Tab::Hotkeys);
+        w.work_area = Some(egui::vec2(853.0, 501.0));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(853.0, 533.0));
+        let _ = run_settings_on(&ctx, &mut w, screen, Vec::new());
+        // The body sits right of the 240 pt rail.
+        let body = egui::pos2(520.0, 300.0);
+        let reached = |out: &egui::FullOutput| {
+            is_visible(out, "+ Add hotkey")
+                && visible_texts(out)
+                    .iter()
+                    .any(|(text, _)| text.contains("Registered means Windows accepted the chord"))
+        };
+        let mut out = run_settings_on(&ctx, &mut w, screen, wheel(body, -600.0));
+        for _ in 0..60 {
+            if reached(&out) {
+                break;
+            }
+            out = run_settings_on(&ctx, &mut w, screen, wheel(body, -600.0));
+        }
+        assert!(
+            reached(&out),
+            "the form scrolls to its last row (+ Add hotkey and its hint)"
+        );
+        assert!(
+            is_visible(&out, "Home"),
+            "the rail is still at the top while the page scrolls"
         );
     }
 }

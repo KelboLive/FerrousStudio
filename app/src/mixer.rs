@@ -1809,8 +1809,9 @@ pub mod loudness {
 /// width instead of drawing through itself.
 pub const STRIP_MIN_W: f32 = 85.0;
 pub const STRIP_MAX_W: f32 = 110.0;
-/// Edge of a mute/solo/monitor button's square hit area: the design's 20 pt key.
-pub const TOGGLE: f32 = 20.0;
+/// Edge of a mute/solo/monitor button's square hit area: the design's 20 pt key. The value is
+/// [`theme::strip_key`], named once in the theme so the header row and `STRIP_MIN_W` cannot drift.
+pub const TOGGLE: f32 = theme::strip_key();
 
 /// Card padding: 8 on every side (the design's `.strip` padding).
 const STRIP_PAD: f32 = theme::SPACE_S;

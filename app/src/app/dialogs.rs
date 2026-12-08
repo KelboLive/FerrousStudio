@@ -126,12 +126,15 @@ impl FerrousApp {
         if !self.projector_open {
             return;
         }
+        // 960 × 540 pt is 1440 × 810 px at 150 %, wider than a 1280-wide screen: scale it down to
+        // the work area, keeping the 16:9 shape.
+        let size = crate::fit_to_area(egui::vec2(960.0, 540.0), self.work_area);
         let mut close = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("ferrous-projector"),
             egui::ViewportBuilder::default()
                 .with_title("Ferrous Studio Projector")
-                .with_inner_size([960.0, 540.0])
+                .with_inner_size([size.x, size.y])
                 .with_min_inner_size([320.0, 180.0]),
             |root, _| {
                 let ctx = root.ctx().clone();
@@ -942,7 +945,19 @@ impl FerrousApp {
             None => {}
         }
     }
+}
 
+/// The preflight row's cue: the visible glyph and the word its accessible name carries. The glyph is
+/// the visible, non-colour cue; the word is what a screen reader hears, so the red/amber ink is
+/// never the only signal.
+fn preflight_cue(severity: crate::preflight::Severity) -> (&'static str, &'static str) {
+    match severity {
+        crate::preflight::Severity::Error => ("⛔", "error"),
+        crate::preflight::Severity::Warn => ("⚠", "warning"),
+    }
+}
+
+impl FerrousApp {
     pub(super) fn preflight_window(&mut self, ctx: &egui::Context) {
         use crate::preflight::{Kind, Severity};
         let Some((kind, checks)) = &self.preflight else {
@@ -972,13 +987,16 @@ impl FerrousApp {
             );
             ui.add_space(4.0);
             for c in &checks {
-                let (icon, color) = if c.severity == Severity::Error {
-                    ("⛔", theme::live())
+                let (glyph, word) = preflight_cue(c.severity);
+                let color = if c.severity == Severity::Error {
+                    theme::live()
                 } else {
-                    ("⚠", theme::warn())
+                    theme::warn()
                 };
                 ui.horizontal_top(|ui| {
-                    ui.label(RichText::new(icon).color(color).size(18.0));
+                    let icon = ui.label(RichText::new(glyph).color(color).size(18.0));
+                    // The glyph is the visible cue; the word is what is announced.
+                    icon.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, word));
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&c.title).strong());
                         ui.label(RichText::new(&c.detail).small().color(theme::muted()));
@@ -1031,5 +1049,19 @@ impl FerrousApp {
                 Some((kind, again))
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preflight::Severity;
+
+    /// The preflight row's glyph and the word it announces: the red/amber ink is never the only cue,
+    /// and a screen reader hears a word instead of a punctuation glyph.
+    #[test]
+    fn preflight_cues_carry_a_word() {
+        assert_eq!(preflight_cue(Severity::Error), ("⛔", "error"));
+        assert_eq!(preflight_cue(Severity::Warn), ("⚠", "warning"));
     }
 }

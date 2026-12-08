@@ -15,6 +15,10 @@ pub(super) struct Drag {
     src_size: (u32, u32),
     /// Which canvas the drag started on.
     vert: bool,
+    /// The scene it started on. A gesture never crosses scenes: if the edit scene changes under it
+    /// (a switch, a load, a hotkey), the drag is dropped instead of writing a placement into a
+    /// document the pointer is no longer over.
+    scene: String,
     kind: DragKind,
 }
 
@@ -82,6 +86,15 @@ fn canvas_kind(vert: bool) -> crate::canvas_drag::CanvasKind {
         crate::canvas_drag::CanvasKind::Vertical
     } else {
         crate::canvas_drag::CanvasKind::Program
+    }
+}
+
+/// The engine's name for the canvas a pane draws.
+fn canvas_target(vert: bool) -> ferrous_render::CanvasTarget {
+    if vert {
+        ferrous_render::CanvasTarget::Vertical
+    } else {
+        ferrous_render::CanvasTarget::Program
     }
 }
 
@@ -738,11 +751,66 @@ impl FerrousApp {
         }
     }
 
+    /// Publishes the live gesture's draft transform to the compositor as a transient override, so
+    /// the picture follows the pointer while the scene is still untouched (release writes the one
+    /// `set_layout`). Called every frame a pane draws with a gesture on it: a refreshed entry never
+    /// expires, and the compositor's override map is the only place the draft reaches the picture.
+    fn sync_drag_override(&mut self, vert: bool) {
+        let draft = self
+            .drag
+            .as_ref()
+            .filter(|d| d.vert == vert)
+            .map(|d| (d.id, d.current_transform()));
+        match draft {
+            Some((id, t)) => {
+                self.engine
+                    .set_transform_override(canvas_target(vert), id, Some(t));
+                self.drag_override = Some((vert, id));
+            }
+            // No gesture on this pane: drop what this pane published, if anything.
+            None => {
+                if self.drag_override.is_some_and(|(v, _)| v == vert) {
+                    self.clear_drag_override();
+                }
+            }
+        }
+    }
+
+    /// Takes the transient override away again. The scene already says either the committed
+    /// placement (release) or the press-time one (Escape), so no write is needed.
+    fn clear_drag_override(&mut self) {
+        if let Some((vert, id)) = self.drag_override.take() {
+            self.engine
+                .set_transform_override(canvas_target(vert), id, None);
+        }
+    }
+
+    /// Ends a gesture without writing the scene (Escape, or the edit scene changing under it).
+    fn cancel_drag(&mut self) {
+        if let Some(mut drag) = self.drag.take() {
+            match &mut drag.kind {
+                DragKind::Move(state) => state.cancel(),
+                DragKind::Handles(state) => state.cancel(),
+            }
+        }
+        self.clear_drag_override();
+    }
+
     fn preview(&mut self, ui: &mut egui::Ui, avail: Rect) {
         self.canvas_pane(ui, avail, false)
     }
 
     fn canvas_pane(&mut self, ui: &mut egui::Ui, avail: Rect, vert: bool) {
+        // A gesture belongs to the scene it started on. If the edit scene changed under it (a
+        // switch, a load, a hotkey, compaction) drop it and its override: writing a placement into a
+        // document the pointer never touched is worse than losing the gesture.
+        let scene_changed = self
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.scene != self.edit_scene().name);
+        if scene_changed {
+            self.cancel_drag();
+        }
         let (cw, ch) = if vert {
             self.vertical_size().unwrap_or((1080.0, 1920.0))
         } else {
@@ -930,6 +998,7 @@ impl FerrousApp {
                         )
                     });
                 let body = hit(cp);
+                let drag_scene = self.edit_scene().name.clone();
                 match press_start(grip, body.map(|it| it.0)) {
                     PressStart::Handle(handle) => {
                         if let Some((id, _, src, t)) = selected_item {
@@ -937,6 +1006,7 @@ impl FerrousApp {
                                 id,
                                 src_size: src,
                                 vert,
+                                scene: drag_scene,
                                 kind: DragKind::Handles(crate::canvas_handles::HandleDrag::new(
                                     handle,
                                     mode,
@@ -957,6 +1027,7 @@ impl FerrousApp {
                                 id,
                                 src_size: it.2,
                                 vert,
+                                scene: drag_scene,
                                 kind: DragKind::Move(crate::canvas_drag::DragState::new(
                                     cp,
                                     it.3,
@@ -1038,6 +1109,7 @@ impl FerrousApp {
         }
         if resp.drag_stopped() && self.drag.as_ref().is_some_and(|d| d.vert == vert) {
             if let Some(mut drag) = self.drag.take() {
+                self.clear_drag_override();
                 let (id, src, vert) = (drag.id, drag.src_size, drag.vert);
                 let committed = match &mut drag.kind {
                     DragKind::Move(state) => {
@@ -1057,18 +1129,20 @@ impl FerrousApp {
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             // Nothing has been written during the gesture, so dropping the
-            // draft restores the press-time transform.
-            if let Some(mut drag) = self.drag.take() {
-                match &mut drag.kind {
-                    DragKind::Move(state) => state.cancel(),
-                    DragKind::Handles(state) => state.cancel(),
-                }
-            }
+            // draft (and its override) restores the press-time transform.
+            self.cancel_drag();
         }
 
-        // Selection outline, grips and the live gesture's feedback. The scene
-        // is not written until release, so the draft transform is what moves
-        // here: the picture stays and the box follows the pointer.
+        // The picture follows the gesture. The draft transform goes to the compositor as a
+        // transient override — never to the scene — every frame the gesture is live (refreshing it
+        // is also what keeps it from expiring); release and Escape above took it away first, so
+        // this frame draws the committed (or restored) placement instead of one more draft.
+        self.sync_drag_override(vert);
+
+        // Selection outline, grips and the live gesture's feedback. The scene is not written until
+        // release: the draft transform is what moves here, and it is also what the picture above
+        // was drawn with (through the engine's transient override), so the box and the picture
+        // agree for the whole gesture.
         if let Some((id, locked, src, scene_t)) = self.selected.and_then(|id| {
             self.edit_scene()
                 .items

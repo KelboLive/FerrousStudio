@@ -326,6 +326,86 @@ pub(super) fn source_menu(ui: &mut egui::Ui, m: MenuState) -> Option<SourceActio
     pick.get()
 }
 
+/// The one grid a source row draws on: an optional error-marker gutter, the name block, and the two
+/// fixed icon slots at the right edge.
+///
+/// The slots are sized from the compact row height and laid out **from the right edge**, so a long
+/// name, a `(hidden)` suffix or the error marker cannot move them. The lock's slot is reserved even
+/// when no lock icon is shown (the eye is the slot before it), and the marker has its own gutter
+/// inside the row's text inset, before the name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SourceRowLayout {
+    /// The error marker's `icon_column()` gutter; `None` on a healthy row. The name starts one
+    /// `SPACE_S` after it.
+    marker: Option<egui::Rect>,
+    /// Where the name draws, ellipsised before the eye slot.
+    name: egui::Rect,
+    /// The eye's slot: one `slot` in from the row's text inset.
+    eye: egui::Rect,
+    /// The lock's slot, the rightmost; reserved whether or not the lock is shown.
+    lock: egui::Rect,
+}
+
+/// Lay out one source row at `row` with fixed icon `slot` (24 pt, the compact control height).
+/// `errored` only selects the marker gutter and where the name starts; the two icon slots are
+/// always the same two cells, which is what keeps the eye at one x down a list of mixed rows.
+///
+/// The 8 pt gaps are the global `item_spacing.x` (`theme::SPACE_S`) the row's right-to-left layout
+/// used before this became explicit, so the eye and lock keep the x they had.
+fn source_row_layout(row: egui::Rect, slot: f32, errored: bool) -> SourceRowLayout {
+    let content = row.shrink2(Vec2::new(theme::SPACE_S, 0.0));
+    let gap = theme::SPACE_S;
+    let top = row.center().y - slot / 2.0;
+    let lock = egui::Rect::from_min_size(
+        egui::Pos2::new(content.right() - slot, top),
+        Vec2::splat(slot),
+    );
+    let eye = egui::Rect::from_min_size(
+        egui::Pos2::new(lock.left() - gap - slot, top),
+        Vec2::splat(slot),
+    );
+    let (marker, name_left) = if errored {
+        let gutter = theme::icon_column();
+        let marker = egui::Rect::from_min_size(
+            egui::Pos2::new(content.left(), top),
+            Vec2::new(gutter, slot),
+        );
+        (Some(marker), marker.right() + gap)
+    } else {
+        (None, content.left())
+    };
+    let name = egui::Rect::from_min_max(
+        egui::Pos2::new(name_left, content.top()),
+        egui::Pos2::new(eye.left() - gap, content.bottom()),
+    );
+    SourceRowLayout {
+        marker,
+        name,
+        eye,
+        lock,
+    }
+}
+
+/// The short text marker a failed source row shows in its fixed left gutter. One glyph, so it is
+/// always visible (a long name can truncate a suffix) and it fits the `icon_column()` gutter; the
+/// word is announced instead of the glyph.
+const SOURCE_ERROR_MARKER: &str = "!";
+
+/// The word a screen reader hears for [`SOURCE_ERROR_MARKER`], and the state word
+/// [`source_row_name`] adds, so the warn tint is never the only cue.
+const SOURCE_ERROR_WORD: &str = "error";
+
+/// The accessible name of one source row: its name plus the state words the row shows, so "hidden"
+/// and "failed" are not carried by colour alone. A healthy, visible row is just the name.
+fn source_row_name(name: &str, hidden: bool, errored: bool) -> String {
+    match (hidden, errored) {
+        (false, false) => name.to_string(),
+        (true, false) => format!("{name} (hidden)"),
+        (false, true) => format!("{name} ({SOURCE_ERROR_WORD})"),
+        (true, true) => format!("{name} (hidden, {SOURCE_ERROR_WORD})"),
+    }
+}
+
 impl FerrousApp {
     /// The Sources dock's editing-canvas switch: it decides which canvas the eye and the source
     /// menu act on, and which canvas the Preview dock shows. It is not an output switch — that is
@@ -365,7 +445,10 @@ impl FerrousApp {
                         self.empty_sources(ui);
                     }
                     for (row_idx, id) in ids.iter().copied().enumerate() {
-                        let errored = self.engine.source_info(id).and_then(|(_, e)| e).is_some();
+                        // The engine's reason a source failed to start (or was lost). Kept as the
+                        // marker's hover so the row explains itself, not just "error".
+                        let source_error = self.engine.source_info(id).and_then(|(_, e)| e);
+                        let errored = source_error.is_some();
                         let selected = self.selected == Some(id);
                         let mut rename_done = None;
                         let mut toggle_vertical = None;
@@ -427,12 +510,9 @@ impl FerrousApp {
                         };
                         // A hidden source says so in words as well as in colour: the eye
                         // icon is the same shape on and off, so colour would be the only
-                        // cue (and the accessible name already carries "(hidden)").
-                        let row_name = if vis_here {
-                            item.name.clone()
-                        } else {
-                            format!("{} (hidden)", item.name)
-                        };
+                        // cue. A failed source likewise says "error" and shows the `!`
+                        // marker; the accessible name carries both states.
+                        let row_name = source_row_name(&item.name, !vis_here, errored);
                         resp.widget_info(|| {
                             egui::WidgetInfo::selected(
                                 egui::Role::Button,
@@ -493,144 +573,173 @@ impl FerrousApp {
                                 });
                             }
                         }
-                        ui.scope_builder(
-                            egui::UiBuilder::new()
-                                .max_rect(row.shrink2(Vec2::new(theme::SPACE_S, 0.0)))
-                                .layout(Layout::right_to_left(Align::Center)),
-                            |ui| {
-                                // Two slots, always reserved, so the eye does not move when the
-                                // lock appears: the right-hand column is fixed (left-to-right:
-                                // eye, lock) and the name ellipsises before it. Per-canvas
-                                // visibility is the eye's tooltip, not a second icon.
-                                let slot = theme::control_height_compact();
-                                let icon = |ui: &mut egui::Ui,
-                                            ic: Icon,
-                                            on: bool,
-                                            dim: bool,
-                                            tip: &str|
-                                 -> bool {
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(Vec2::splat(slot), Sense::click());
-                                    let radius = theme::radius_control();
-                                    let p = ui.painter();
-                                    if resp.hovered() {
-                                        p.rect_filled(rect, radius, theme::hover_fill());
-                                    }
-                                    let side = rect.width().min(rect.height()).min(14.0);
-                                    icons::paint(
-                                        p,
-                                        egui::Rect::from_center_size(
-                                            rect.center(),
-                                            Vec2::splat(side),
-                                        ),
-                                        ic,
-                                        if !on {
-                                            theme::disabled(theme::muted())
-                                        } else if dim {
-                                            // On here, hidden on the other canvas.
-                                            theme::muted()
-                                        } else {
-                                            theme::text()
-                                        },
-                                        1.7,
-                                    );
-                                    if resp.has_focus() {
-                                        p.rect_stroke(
-                                            rect,
-                                            radius,
-                                            theme::focus_ring(),
-                                            StrokeKind::Inside,
-                                        );
-                                    }
-                                    resp.widget_info(|| {
-                                        egui::WidgetInfo::selected(
-                                            egui::Role::CheckBox,
-                                            true,
-                                            on,
-                                            tip,
-                                        )
-                                    });
-                                    resp.on_hover_text(tip).clicked()
-                                };
-                                // The lock is the source's, not a canvas's: the model has one
-                                // lock per item and it gates dragging on either canvas.
-                                let row_active = selected || resp.hovered();
-                                let lock_shown = row_active || item.locked;
-                                if lock_shown
-                                    && icon(
-                                        ui,
-                                        if item.locked {
-                                            Icon::Lock
-                                        } else {
-                                            Icon::Unlock
-                                        },
-                                        item.locked,
-                                        false,
-                                        "Lock position (both canvases)",
-                                    )
-                                {
-                                    item.locked = !item.locked;
-                                } else if !lock_shown {
-                                    ui.allocate_space(Vec2::splat(slot));
-                                }
-                                // One eye for the canvas being edited, dimmed when the source is
-                                // hidden on the other one; the tooltip says which.
-                                let other_name = if editing_vertical {
-                                    "Landscape"
+                        // One explicit grid: an optional error-marker gutter, the name block, and
+                        // the two fixed 24 pt slots at the right edge (left to right: eye, lock).
+                        // The lock's slot is reserved even when hidden, so the eye sits at the
+                        // same x in every row whatever the name length or state; per-canvas
+                        // visibility is the eye's tooltip, not a second icon.
+                        let slot = theme::control_height_compact();
+                        let cols = source_row_layout(row, slot, errored);
+                        let icon_at = |ui: &egui::Ui,
+                                       rect: egui::Rect,
+                                       key: (&'static str, u64),
+                                       ic: Icon,
+                                       on: bool,
+                                       dim: bool,
+                                       tip: &str|
+                         -> bool {
+                            let resp = ui.interact(rect, ui.id().with(key), Sense::click());
+                            let radius = theme::radius_control();
+                            let p = ui.painter();
+                            if resp.hovered() {
+                                p.rect_filled(rect, radius, theme::hover_fill());
+                            }
+                            let side = rect.width().min(rect.height()).min(14.0);
+                            icons::paint(
+                                p,
+                                egui::Rect::from_center_size(rect.center(), Vec2::splat(side)),
+                                ic,
+                                if !on {
+                                    theme::disabled(theme::muted())
+                                } else if dim {
+                                    // On here, hidden on the other canvas.
+                                    theme::muted()
                                 } else {
-                                    "Vertical"
-                                };
-                                let eye_tip = match (vis_here, vis_other) {
-                                    (true, Some(false)) => {
-                                        format!("Visible here · hidden on {other_name}")
-                                    }
-                                    (false, Some(true)) => {
-                                        format!("Hidden here · visible on {other_name}")
-                                    }
-                                    (false, Some(false)) => "Hidden on both canvases".to_string(),
-                                    _ => "Show / hide".to_string(),
-                                };
-                                if icon(ui, Icon::Eye, vis_here, vis_other == Some(false), &eye_tip)
-                                {
-                                    toggle_eye = Some(id);
-                                }
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    if let Some(Rename::Item(rid, buf)) = rename {
-                                        if *rid == id {
-                                            let r = ui.add(
-                                                egui::TextEdit::singleline(buf)
-                                                    .desired_width(ui.available_width()),
-                                            );
-                                            if !r.has_focus() && !r.lost_focus() {
-                                                r.request_focus();
-                                            }
-                                            if r.lost_focus() {
-                                                let cancelled =
-                                                    ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                                rename_done = Some(if cancelled {
-                                                    String::new()
-                                                } else {
-                                                    buf.trim().to_string()
-                                                });
-                                            }
-                                            return;
-                                        }
-                                    }
-                                    let mut text = RichText::new(&row_name);
-                                    if !vis_here {
-                                        text = text.color(theme::muted());
-                                    }
-                                    if errored {
-                                        text = text.color(theme::warn());
-                                    }
-                                    ui.add(
+                                    theme::text()
+                                },
+                                1.7,
+                            );
+                            if resp.has_focus() {
+                                p.rect_stroke(
+                                    rect,
+                                    radius,
+                                    theme::focus_ring(),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, tip)
+                            });
+                            resp.on_hover_text(tip).clicked()
+                        };
+                        // The lock is the source's, not a canvas's: the model has one lock per
+                        // item and it gates dragging on either canvas.
+                        let row_active = selected || resp.hovered();
+                        let lock_shown = row_active || item.locked;
+                        if lock_shown
+                            && icon_at(
+                                ui,
+                                cols.lock,
+                                ("source_lock", id),
+                                if item.locked {
+                                    Icon::Lock
+                                } else {
+                                    Icon::Unlock
+                                },
+                                item.locked,
+                                false,
+                                "Lock position (both canvases)",
+                            )
+                        {
+                            item.locked = !item.locked;
+                        }
+                        // One eye for the canvas being edited, dimmed when the source is hidden
+                        // on the other one; the tooltip says which.
+                        let other_name = if editing_vertical {
+                            "Landscape"
+                        } else {
+                            "Vertical"
+                        };
+                        let eye_tip = match (vis_here, vis_other) {
+                            (true, Some(false)) => {
+                                format!("Visible here · hidden on {other_name}")
+                            }
+                            (false, Some(true)) => {
+                                format!("Hidden here · visible on {other_name}")
+                            }
+                            (false, Some(false)) => "Hidden on both canvases".to_string(),
+                            _ => "Show / hide".to_string(),
+                        };
+                        if icon_at(
+                            ui,
+                            cols.eye,
+                            ("source_eye", id),
+                            Icon::Eye,
+                            vis_here,
+                            vis_other == Some(false),
+                            &eye_tip,
+                        ) {
+                            toggle_eye = Some(id);
+                        }
+                        // The non-colour cue for a failed source: a warn `!` in its fixed gutter,
+                        // with the engine's reason on hover. The row's accessible name carries
+                        // "(error)" too, so neither the marker nor the tint is the only cue.
+                        if let Some(rect) = cols.marker {
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                                |ui| {
+                                    let mark = ui.add(
                                         egui::Label::new(
-                                            text.font(theme::font_ui(theme::TYPE_BODY)),
+                                            RichText::new(SOURCE_ERROR_MARKER)
+                                                .font(theme::font_ui(theme::TYPE_MICRO))
+                                                .color(theme::warn()),
                                         )
-                                        .truncate()
                                         .selectable(false),
                                     );
-                                });
+                                    // The glyph is the cue; the word is what is announced.
+                                    mark.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::Label,
+                                            true,
+                                            SOURCE_ERROR_WORD,
+                                        )
+                                    });
+                                    if let Some(error) = source_error.as_deref() {
+                                        mark.on_hover_text(error);
+                                    }
+                                },
+                            );
+                        }
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(cols.name)
+                                .layout(Layout::left_to_right(Align::Center)),
+                            |ui| {
+                                if let Some(Rename::Item(rid, buf)) = rename {
+                                    if *rid == id {
+                                        let r = ui.add(
+                                            egui::TextEdit::singleline(buf)
+                                                .desired_width(ui.available_width()),
+                                        );
+                                        if !r.has_focus() && !r.lost_focus() {
+                                            r.request_focus();
+                                        }
+                                        if r.lost_focus() {
+                                            let cancelled =
+                                                ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                            rename_done = Some(if cancelled {
+                                                String::new()
+                                            } else {
+                                                buf.trim().to_string()
+                                            });
+                                        }
+                                        return;
+                                    }
+                                }
+                                let mut text = RichText::new(&row_name);
+                                if !vis_here {
+                                    text = text.color(theme::muted());
+                                }
+                                if errored {
+                                    text = text.color(theme::warn());
+                                }
+                                ui.add(
+                                    egui::Label::new(text.font(theme::font_ui(theme::TYPE_BODY)))
+                                        .truncate()
+                                        .selectable(false),
+                                );
                             },
                         );
                         let state = MenuState {
@@ -1380,5 +1489,85 @@ impl FerrousApp {
             self.add_source_kind(k);
         }
         ui.add_space(4.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row() -> egui::Rect {
+        egui::Rect::from_min_size(
+            egui::Pos2::new(40.0, 100.0),
+            Vec2::new(260.0, theme::control_height()),
+        )
+    }
+
+    /// A failed source says "error" in its accessible name, not just in the warn tint; a healthy
+    /// row says nothing extra, and a hidden row keeps the `(hidden)` string it had before.
+    #[test]
+    fn a_failed_source_row_carries_the_error_marker_and_the_word() {
+        assert_eq!(source_row_name("Gaming PC", false, false), "Gaming PC");
+        assert_eq!(
+            source_row_name("Gaming PC", false, true),
+            "Gaming PC (error)"
+        );
+        assert_eq!(
+            source_row_name("Gaming PC", true, false),
+            "Gaming PC (hidden)"
+        );
+        assert_eq!(
+            source_row_name("Gaming PC", true, true),
+            "Gaming PC (hidden, error)"
+        );
+        assert_eq!(SOURCE_ERROR_MARKER, "!");
+        assert_eq!(SOURCE_ERROR_WORD, "error");
+        assert!(source_row_name("Cam", false, true).contains(SOURCE_ERROR_WORD));
+        assert!(!source_row_name("Cam", false, false).contains(SOURCE_ERROR_WORD));
+
+        // The row's grid gives a failed source the marker gutter; a healthy row has none.
+        let (slot, row) = (theme::control_height_compact(), row());
+        assert!(source_row_layout(row, slot, true).marker.is_some());
+        assert!(source_row_layout(row, slot, false).marker.is_none());
+    }
+
+    /// The fixed column contract: the eye and lock slots are the same two 24 pt cells whether the
+    /// error marker is drawn or not. Only the name's left edge moves, by the marker's gutter and
+    /// gap, and the name always ends before the eye.
+    #[test]
+    fn the_error_marker_cannot_move_the_eye_or_lock_slots() {
+        let (slot, row) = (theme::control_height_compact(), row());
+        let healthy = source_row_layout(row, slot, false);
+        let errored = source_row_layout(row, slot, true);
+
+        assert_eq!(
+            healthy.eye, errored.eye,
+            "the eye does not move for a marker"
+        );
+        assert_eq!(
+            healthy.lock, errored.lock,
+            "the lock does not move for a marker"
+        );
+
+        // Two slots, right-aligned inside the 8 pt text inset with the row's 8 pt item gap:
+        // lock at the edge, the eye one gap before it, and the name one gap before that.
+        let gap = theme::SPACE_S;
+        assert_eq!(healthy.eye.width(), slot);
+        assert_eq!(healthy.lock.width(), slot);
+        assert_eq!(errored.lock.right(), row.right() - theme::SPACE_S);
+        assert_eq!(errored.eye.right(), errored.lock.left() - gap);
+        assert_eq!(
+            errored.eye.left(),
+            row.right() - theme::SPACE_S - 2.0 * slot - gap
+        );
+
+        // The marker sits in the 20 pt gutter at the text inset; the name starts after it.
+        let marker = errored.marker.expect("a failed row has a marker");
+        assert_eq!(marker.left(), row.left() + theme::SPACE_S);
+        assert_eq!(marker.width(), theme::icon_column());
+        assert_eq!(healthy.name.left(), row.left() + theme::SPACE_S);
+        assert_eq!(errored.name.left(), marker.right() + gap);
+        assert_eq!(errored.name.right(), errored.eye.left() - gap);
+        assert!(errored.name.width() > 0.0);
     }
 }

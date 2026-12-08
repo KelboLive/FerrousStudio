@@ -512,10 +512,22 @@ fn stat_row_with(
     resp
 }
 
+/// The sentence a stat row announces: its label, its value and its note. The value/note carry the
+/// state word, so the accessible name is the whole reading rather than just the label.
+fn stat_sentence(label: &str, value: &str, note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("{label}: {value}, {note}"),
+        None => format!("{label}: {value}"),
+    }
+}
+
 fn stat_row(ui: &mut egui::Ui, label: &str, value: RichText, note: Option<&str>) -> egui::Response {
     let tone = value.color_override().unwrap_or_else(theme::text);
     let text = value.text().to_owned();
-    stat_row_with(ui, label, move |ui| {
+    // The row's accessible name is the whole reading, so a screen reader hears the state word the
+    // value or note carries (the label alone would drop it).
+    let spoken = stat_sentence(label, &text, note);
+    let resp = stat_row_with(ui, label, move |ui| {
         ui.add(egui::Label::new(value_widget(&text, tone)).truncate());
         if let Some(n) = note {
             ui.add(
@@ -527,32 +539,110 @@ fn stat_row(ui: &mut egui::Ui, label: &str, value: RichText, note: Option<&str>)
                 .truncate(),
             );
         }
-    })
+    });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, spoken.clone()));
+    resp
+}
+
+/// How far a reading is past its thresholds. The colour and this word come from one function, so a
+/// tinted value cannot exist without its non-colour cue (colour is never the only cue).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    Normal,
+    High,
+    Over,
+}
+
+impl Level {
+    /// The level of `v` against `warn` and `bad`, in the same units as both.
+    fn of(v: f32, warn: f32, bad: f32) -> Self {
+        if v >= bad {
+            Self::Over
+        } else if v >= warn {
+            Self::High
+        } else {
+            Self::Normal
+        }
+    }
+
+    /// The word the row shows past a threshold; `None` at normal.
+    fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::High => Some("high"),
+            Self::Over => Some("very high"),
+        }
+    }
+
+    /// The one-glyph cue for a cell too tight for a word. The word still goes on hover and in the
+    /// accessible name, so the glyph is never the whole cue.
+    fn glyph(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::High | Self::Over => Some("!"),
+        }
+    }
+
+    /// The ink the level is drawn in; `normal` is the reading's own colour.
+    fn ink(self, normal: Color32) -> Color32 {
+        match self {
+            Self::Normal => normal,
+            Self::High => theme::warn(),
+            Self::Over => theme::live(),
+        }
+    }
+}
+
+/// A caption with its threshold word, e.g. `"40% of one core · high"`. At normal the caption is
+/// returned unchanged, so a healthy row reads exactly as it did before.
+fn level_caption(caption: &str, level: Level) -> String {
+    match level.word() {
+        Some(word) => format!("{caption} · {word}"),
+        None => caption.to_string(),
+    }
+}
+
+/// A performance card's headline, e.g. `"12.34 ms total · high"`; normal is unchanged.
+fn perf_total_text(total: f32, level: Level) -> String {
+    level_caption(&format!("{total:.2} ms total"), level)
+}
+
+/// The accessible name of a tight performance-stage cell, e.g. `"Capture, high"`.
+fn figure_name(label: &str, level: Level) -> String {
+    match level.word() {
+        Some(word) => format!("{label}, {word}"),
+        None => label.to_string(),
+    }
 }
 
 /// A readout with a level: label left, value and caption right, and the
-/// progress meter along the row's bottom hairline.
+/// progress meter along the row's bottom hairline. The caption gains the level's word (the colour is
+/// never the only cue) and the accessible name carries it too.
 fn stat_bar_row(
     ui: &mut egui::Ui,
     label: &str,
-    value: RichText,
+    value: String,
     caption: &str,
     frac: f32,
-    color: Color32,
+    normal: Color32,
+    level: Level,
 ) -> egui::Response {
-    let tone = value.color_override().unwrap_or_else(theme::text);
-    let text = value.text().to_owned();
+    let tone = level.ink(theme::text());
+    let text = value;
+    let caption = level_caption(caption, level);
+    let spoken = stat_sentence(label, &text, Some(&caption));
     let resp = stat_row_with(ui, label, move |ui| {
         ui.add(egui::Label::new(value_widget(&text, tone)).truncate());
         ui.add(
             egui::Label::new(
-                RichText::new(caption)
+                RichText::new(&caption)
                     .font(theme::font_mono(theme::TYPE_MICRO))
                     .color(theme::faint()),
             )
             .truncate(),
         );
     });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, spoken.clone()));
     let rect = resp.rect;
     let track = egui::Rect::from_min_max(
         Pos2::new(rect.left(), rect.bottom() - 2.0),
@@ -563,7 +653,7 @@ fn stat_bar_row(
     let w = track.width() * frac.clamp(0.0, 1.0);
     if w > 0.5 {
         let fill = egui::Rect::from_min_max(track.min, Pos2::new(track.left() + w, track.bottom()));
-        ui.painter().rect_filled(fill, 1.0, color);
+        ui.painter().rect_filled(fill, 1.0, level.ink(normal));
     }
     resp
 }
@@ -572,8 +662,9 @@ fn stat_bar_row(
 enum Stat {
     /// Label, value, optional note on the right (muted).
     Pair(String, RichText, Option<String>),
-    /// Label, value, caption, fill 0..1, colour.
-    Bar(String, String, String, f32, Color32),
+    /// Label, value, caption, fill 0..1, the bar's normal colour, and the threshold level (whose
+    /// word goes in the caption, so the colour is never the only cue).
+    Bar(String, String, String, f32, Color32, Level),
     /// Frames missed by rendering: red when any were.
     Missed(u64),
     Hinted(Box<Stat>, &'static str),
@@ -589,15 +680,8 @@ impl Stat {
             Stat::Pair(label, value, note) => {
                 stat_row(ui, label, value.clone(), note.as_deref());
             }
-            Stat::Bar(label, value, caption, frac, color) => {
-                stat_bar_row(
-                    ui,
-                    label,
-                    RichText::new(value.clone()),
-                    caption,
-                    *frac,
-                    *color,
-                );
+            Stat::Bar(label, value, caption, frac, color, level) => {
+                stat_bar_row(ui, label, value.clone(), caption, *frac, *color, *level);
             }
             Stat::Missed(n) => {
                 let tone = if *n > 0 { theme::live() } else { theme::ok() };
@@ -619,14 +703,49 @@ impl Stat {
     }
 }
 
-/// The normal colour, amber from `warn`, red from `bad` (all in percent).
-fn bar_color(v: f32, warn: f32, bad: f32, normal: Color32) -> Color32 {
-    if v >= bad {
-        theme::live()
-    } else if v >= warn {
-        theme::warn()
+/// The GPU/clock/encoders rows: each value states its own problem in words, so the red ink is
+/// emphasis rather than the only cue.
+fn other_encoders_text(names: &[String]) -> String {
+    format!("{} · sharing the encoder", names.join(", "))
+}
+
+fn gpu_clock_text(now: u32, max: u32, low: bool) -> String {
+    if low {
+        format!("{now} of {max} MHz · low clock")
     } else {
-        normal
+        format!("{now} of {max} MHz")
+    }
+}
+
+fn recording_left_text(secs: f32) -> String {
+    let base = format!(
+        "~{} h {:02} min",
+        (secs / 3600.0) as u32,
+        (secs / 60.0) as u32 % 60
+    );
+    if secs < 1800.0 {
+        format!("{base} · low")
+    } else {
+        base
+    }
+}
+
+/// The audio-buffer row's level: past the 60 ms the mixer can hold (the old `> 50 ms` threshold,
+/// kept exactly so the colour does not change).
+fn audio_buffer_level(ms: f32) -> Level {
+    if ms > 50.0 {
+        Level::High
+    } else {
+        Level::Normal
+    }
+}
+
+/// The audio-buffer row's value: the queue depth plus "high" past the 60 ms the mixer can hold.
+fn audio_buffer_text(ms: f32) -> String {
+    let base = format!("{ms:.0} ms queued");
+    match audio_buffer_level(ms).word() {
+        Some(word) => format!("{base} · {word}"),
+        None => base,
     }
 }
 
@@ -864,8 +983,8 @@ fn link_peer_receiver<'a>(
 
 /// The one-line health summary and its tone. `compact` is false as soon as anything asks for
 /// attention (a non-live session, a decode failure or backlog, a ring past its bound, an orderer
-/// stall, an unexpected disconnect, a queue cut or an over-budget queue), which is what opens the
-/// detail block without a click.
+/// stall, an unexpected disconnect, a queue cut or an over-budget queue, or a sender backing off its
+/// picture quality), which is what opens the detail block without a click.
 #[derive(Clone, Debug, PartialEq)]
 struct LinkHealth {
     compact: bool,
@@ -875,18 +994,23 @@ struct LinkHealth {
 }
 
 fn link_health(senders: &[LinkSenderStats], receivers: &[LinkReceiverQuality]) -> LinkHealth {
+    // A sender that has stepped its quality below the setting is never "all fine": opening the
+    // detail is how the user reads *why* the picture got softer (the Quality row).
+    let sender_backing_off = senders.iter().any(|(_, _, st)| link_sender_backing_off(st));
     if receivers.is_empty() {
         // This PC only sends: its own session state is unknown by design, so it must not be green.
         let clients: u32 = senders
             .iter()
             .map(|(_, _, st)| st.clients.load(Relaxed))
             .sum();
-        let sending = senders.iter().any(|(_, _, st)| {
-            st.queue_budget_bytes.load(Relaxed) > 0
-                && st.queue_bytes_max.load(Relaxed) > st.queue_budget_bytes.load(Relaxed)
-        }) || senders
-            .iter()
-            .any(|(_, _, st)| st.queue_cuts.load(Relaxed) > 0);
+        let sending = sender_backing_off
+            || senders.iter().any(|(_, _, st)| {
+                st.queue_budget_bytes.load(Relaxed) > 0
+                    && st.queue_bytes_max.load(Relaxed) > st.queue_budget_bytes.load(Relaxed)
+            })
+            || senders
+                .iter()
+                .any(|(_, _, st)| st.queue_cuts.load(Relaxed) > 0);
         let chip = LinkStateChip {
             label: "Sending",
             detail: None,
@@ -952,7 +1076,7 @@ fn link_health(senders: &[LinkSenderStats], receivers: &[LinkReceiverQuality]) -
         _ => LinkTone::Alert,
     };
     LinkHealth {
-        compact: max_severity < 2,
+        compact: max_severity < 2 && !sender_backing_off,
         chip,
         text,
         tone,
@@ -1062,7 +1186,8 @@ fn link_health_row(ui: &mut egui::Ui, health: &LinkHealth) -> egui::Response {
     resp.on_hover_text(
         "The worst Link session on this PC. The detail below opens on hover, and always when \
          something asks for attention (a session that is not live, a decode failure or backlog, a \
-         ring past its bound, an orderer stall, an unexpected disconnect, a queue cut).",
+         ring past its bound, an orderer stall, an unexpected disconnect, a queue cut, or a sender \
+         backing off its picture quality).",
     )
 }
 
@@ -1110,29 +1235,294 @@ fn link_codec_short(codec: Option<SenderCodec>, quality: u32) -> String {
 
 const LINK_CODEC_HINT: &str = "The codec, chroma mode, wire size and advertised frame rate the sender published when this Link started: the size and rate it actually sends, not the canvas.";
 
-/// The ordered-queue gauge against its published budget, plus the pictures waiting in the
-/// per-receiver newest-wins slots, e.g. `"4 of 192 KB · 1 picture"`.
-///
-/// The byte budget is `SenderStats::queue_budget_bytes`. The picture slots' own cap (`VIDEO_QUEUE`
-/// in `ferrous-link`) is still private, so the picture count has no denominator yet.
-fn link_queue_line(used: u64, budget: u64, frames: u32) -> String {
-    let kb = |b: u64| b.div_ceil(1024);
-    let pictures = if frames == 1 {
+/// The picture-slot part of the backlog note: `"1 picture"` / `"3 pictures"`. The slots' own cap
+/// (`VIDEO_QUEUE` in `ferrous-link`) is still private, so the count has no denominator yet.
+fn link_pictures(frames: u32) -> String {
+    if frames == 1 {
         "1 picture".to_string()
     } else {
         format!("{frames} pictures")
-    };
-    format!("{} of {} KB · {pictures}", kb(used), kb(budget))
+    }
 }
 
-const LINK_QUEUE_HINT: &str = "Bytes waiting for the receivers' writers (audio, replies and, on a hardware Link, the video stream) against the queue budget this Link runs with, sampled once a second; plus pictures in each receiver's newest-wins slot. A receiver whose own queue passes the budget is cut and rejoins on a fresh keyframe; the note counts those cuts.";
+/// The app-side backlog row's value: the ordered queue plus the bytes the record layer has accepted
+/// but not yet written (it stages audio until the next picture), e.g. `"38 KB queued + 2 KB staged"`.
+fn link_backlog_line(queued: u64, staged: u64) -> String {
+    format!(
+        "{} KB queued + {} KB staged",
+        queued.div_ceil(1024),
+        staged.div_ceil(1024)
+    )
+}
+
+/// The backlog note: the per-receiver budget and video slots the row used to show, plus the deepest
+/// single receiver's queue and the budget cuts.
+fn link_backlog_note(budget: u64, frames: u32, peak: u64, cuts: u64) -> String {
+    format!(
+        "of {} KB · {} · peak {} KB · {cuts} cuts",
+        budget.div_ceil(1024),
+        link_pictures(frames),
+        peak.div_ceil(1024)
+    )
+}
+
+/// The throughput row's value: the sender's smoothed estimate of what the socket accepted and the
+/// longest single write in the last second, e.g. `"148 Mbps · 7 ms stall"`. A whole megabit rounds to
+/// Mbps; below one it stays kbps so a nearly idle link does not read "0 Mbps".
+fn link_throughput_line(kbps: u32, stall_ms: u32) -> String {
+    let rate = if kbps >= 1_000 {
+        format!("{:.0} Mbps", kbps as f32 / 1000.0)
+    } else {
+        format!("{kbps} kbps")
+    };
+    format!("{rate} · {stall_ms} ms stall")
+}
+
+/// Whether the adaptive controller has stepped this sender below the user's setting. One decision,
+/// shared by the health line (which opens the detail) and the Quality row (which explains it), so the
+/// two can never disagree.
+fn link_sender_backing_off(st: &ferrous_link::SenderStats) -> bool {
+    let target = st.quality_target.load(Relaxed);
+    target > 0 && st.quality.load(Relaxed) < target
+}
 
 const LINK_DROPS_HINT: &str = "Left: pictures the sender replaced in a receiver's newest-wins slot (that receiver was behind). Right: pictures the sender skipped because the encoder was still busy (newest wins). Both keep the newest picture and drop the stale one; neither is a decode error.";
 
-/// One Link output's telemetry under the summary table: the send queue and the two newest-wins drop
-/// paths, the worst-case backlog bound, the encode orderer, plus the codec the sender published.
-/// Everything here is a `SenderStats` field (and, for the backing loss, the matched receiver's own
-/// socket figure when this PC also receives it).
+/// One sender-card readout, built as data and drawn in the same [`stat_row`] grid as a receiver row.
+/// The hint is owned because the adaptive row names the band and the step counts, which change.
+#[derive(Clone, Debug, PartialEq)]
+struct LinkSenderRow {
+    label: &'static str,
+    value: String,
+    note: Option<String>,
+    tone: Color32,
+    hint: String,
+}
+
+/// The adaptive-quality row. `None` for a Link with no quality knob (lossless, hardware), whose
+/// published target stays 0.
+///
+/// Shown even at target: a row that appeared only when it moved would reflow the card under the
+/// pointer exactly when the user is reading it, and `"92 of 92"` answers "is the wire on my setting?"
+/// at a glance. A backing-off state carries the word, not only amber (colour is never the only cue).
+fn link_quality_row(st: &ferrous_link::SenderStats) -> Option<LinkSenderRow> {
+    let target = st.quality_target.load(Relaxed);
+    if target == 0 {
+        return None;
+    }
+    let quality = st.quality.load(Relaxed);
+    let floor = st.quality_floor.load(Relaxed);
+    let down = st.quality_down_steps.load(Relaxed);
+    let up = st.quality_up_steps.load(Relaxed);
+    let backing_off = link_sender_backing_off(st);
+    let value = if backing_off {
+        format!("{quality} of {target} · backing off")
+    } else {
+        format!("{quality} of {target}")
+    };
+    Some(LinkSenderRow {
+        label: "Quality",
+        value,
+        note: Some(format!("floor {floor}")),
+        tone: if backing_off {
+            theme::warn()
+        } else {
+            theme::text()
+        },
+        hint: format!(
+            "The JPEG quality actually on the wire against the setting. Quality is read per picture \
+             and a JPEG carries its own quantisation tables, so a receiver decodes a change with no \
+             reconnect. When the socket struggles the adaptive band backs off no lower than floor \
+             {floor} under your {target} setting: steps down {down}, up {up} so far, and it climbs \
+             back three points a second after ten clean seconds. `backing off` means the band is \
+             below your setting right now."
+        ),
+    })
+}
+
+/// The sender's own throughput: what the socket accepted (not what was offered) and the longest
+/// single record write in the last second.
+fn link_throughput_row(st: &ferrous_link::SenderStats) -> LinkSenderRow {
+    let kbps = st.estimate_kbps.load(Relaxed);
+    let stall = st.write_stall_ms.load(Relaxed);
+    let tone = if stall >= 100 {
+        // The same line the quality controller treats as hard congestion: a write that had to wait
+        // for the kernel for a tenth of a second is asking for attention.
+        theme::warn()
+    } else if kbps == 0 {
+        theme::muted()
+    } else {
+        theme::text()
+    };
+    LinkSenderRow {
+        label: "Link",
+        value: link_throughput_line(kbps, stall),
+        note: Some("accepted · per receiver".into()),
+        tone,
+        hint: "What this socket actually accepted over the last second: a smoothed per-receiver rate \
+               of the bytes the writers put on the wire, not what the encoder offered. A socket that \
+               cannot keep up shows here before the picture does. The stall is the longest single \
+               record write in that second — time spent waiting for the kernel to take the bytes. \
+               0 kbps means nothing has been written yet (no receiver, or a still picture)."
+            .to_string(),
+    }
+}
+
+/// The app-side backlog: the ordered queue plus the record layer's staged bytes. This is the one
+/// row that carries `staged_bytes`; the adaptation deliberately leaves it out of its congestion
+/// signal, so the user can still see it.
+fn link_backlog_row(st: &ferrous_link::SenderStats) -> LinkSenderRow {
+    let budget = st.queue_budget_bytes.load(Relaxed);
+    let queued = st.queue_bytes.load(Relaxed);
+    let staged = st.staged_bytes.load(Relaxed);
+    let peak = st.queue_bytes_max.load(Relaxed);
+    let cuts = st.queue_cuts.load(Relaxed);
+    let frames = st.queue_frames.load(Relaxed);
+    // Red when the deepest receiver's queue passed its budget (it will be cut), amber once a cut has
+    // happened: like the Stats dock's cumulative "missed frames", a cut stays worth seeing.
+    let tone = if budget > 0 && peak > budget {
+        theme::live()
+    } else if cuts > 0 {
+        theme::warn()
+    } else {
+        theme::text()
+    };
+    LinkSenderRow {
+        label: "Backlog",
+        value: link_backlog_line(queued, staged),
+        note: Some(link_backlog_note(budget, frames, peak, cuts)),
+        tone,
+        hint: "Bytes waiting in the ordered queue (audio, replies and, on a hardware Link, the video \
+               stream) plus the bytes the record layer has accepted but not yet written: an audio \
+               record is staged until the next picture (up to 20 ms), so the queue alone under-reports \
+               by up to one frame. Both figures are summed over receivers while the budget is per \
+               receiver, so with several receivers the sum can read past the budget without any one of \
+               them being over it; the note's peak is the deepest single receiver, and that (not the \
+               sum) is what a cut compares. The queue is sampled once a second and the staged bytes \
+               are live. A receiver whose own queue passes the budget is cut and rejoins on a fresh \
+               keyframe; the note counts those cuts."
+            .to_string(),
+    }
+}
+
+/// One Link output's detail rows, in drawing order. Empty when the sender has not published its
+/// start facts: a defaulted [`ferrous_link::SenderStats`] is what a stopped (or never-started) Link
+/// looks like, and nothing here may invent a card for it. The dock only calls this for an entry of
+/// `StatsInput::links`, which the engine fills with running senders.
+fn link_sender_rows(
+    st: &ferrous_link::SenderStats,
+    peer: Option<&LinkReceiverQuality>,
+) -> Vec<LinkSenderRow> {
+    if st.codec().is_none() {
+        return Vec::new();
+    }
+    let mut rows = Vec::with_capacity(9);
+    if let Some(row) = link_quality_row(st) {
+        rows.push(row);
+    }
+    rows.push(link_throughput_row(st));
+    rows.push(link_backlog_row(st));
+    // The real worst-case backlog (AUDIT-LINK-FULL L1): what the app may hold + the kernel send
+    // buffer + the receiving PC's kernel receive buffer. The third term only exists when this PC
+    // also runs the receiver for this Link, so show `-` rather than a sum of invented zeros.
+    let budget = st.queue_budget_bytes.load(Relaxed);
+    let send = st.kernel_sndbuf_bytes.load(Relaxed);
+    let recv = peer.map(|r| r.state.socket_recv_bytes).unwrap_or(0);
+    let budget_kb = budget.div_ceil(1024);
+    let send_kb = send.div_ceil(1024);
+    let recv_kb = recv.div_ceil(1024);
+    let bound = link_backlog_bound(budget, send, recv);
+    let (bound_value, bound_tone) = match bound {
+        Some(total) => (
+            format!(
+                "{budget_kb} + {send_kb} + {recv_kb} = {} KB",
+                total.div_ceil(1024)
+            ),
+            theme::text(),
+        ),
+        None if send_kb > 0 => (format!("{budget_kb} + {send_kb} + - KB"), theme::muted()),
+        None => ("-".to_string(), theme::muted()),
+    };
+    rows.push(LinkSenderRow {
+        label: "Queue bound",
+        value: bound_value,
+        note: Some("worst case: app + kernel send + kernel receive".into()),
+        tone: bound_tone,
+        hint: "The real worst-case backlog of this Link: the app-level queue budget (what the sender \
+               may hold for this receiver) + this connection's kernel send buffer + the receiving PC's \
+               kernel receive buffer. The kernel numbers are capacity, not occupancy: no TCP stack \
+               reports how many bytes are actually queued, and with autotuning the window can grow past \
+               the value shown. The receive term is only visible here when this PC also runs the \
+               receiver for this Link (it is published on the receiving PC), so it shows `-` rather \
+               than a sum of zeros."
+            .to_string(),
+    });
+    rows.push(LinkSenderRow {
+        label: "Skipped · newest wins",
+        value: st.frames_skipped_in_flight.load(Relaxed).to_string(),
+        note: Some("before encoding".into()),
+        tone: theme::text(),
+        hint: "Pictures the sender gave up because the previous one was still being encoded. The \
+               encoder always takes the newest picture and the stale one is dropped, so an overloaded \
+               sender sheds to live instead of parking pictures for half a second. This is the count \
+               that rises under load, not an error."
+            .to_string(),
+    });
+    rows.push(LinkSenderRow {
+        label: "Skipped · queue full",
+        value: st.frames_encode_shed.load(Relaxed).to_string(),
+        note: Some("queued picture replaced".into()),
+        tone: theme::text(),
+        hint: "Pictures that had already been queued for an encode worker and were replaced by a \
+               newer picture because the two-picture encode queue was full. The dropped picture's \
+               place in the wire order is answered with an empty entry, so the pictures after it \
+               still go out in order. Newest wins, and this is not a decode error."
+            .to_string(),
+    });
+    rows.push(LinkSenderRow {
+        label: "Dropped · receiver behind",
+        value: st.frames_dropped.load(Relaxed).to_string(),
+        note: Some("per receiver, summed".into()),
+        tone: theme::text(),
+        hint: "Pictures the sender replaced in a receiver's newest-wins slot because that receiver \
+               had not taken the previous one yet. Counted per receiver and summed, so two slow \
+               receivers add two per picture. The receiver sees the newest picture, never a backlog."
+            .to_string(),
+    });
+    let stalls = st.orderer_stalls.load(Relaxed);
+    rows.push(LinkSenderRow {
+        label: "Orderer stalls",
+        value: stalls.to_string(),
+        note: Some("skipped sequence(s)".into()),
+        tone: if stalls > 0 {
+            theme::warn()
+        } else {
+            theme::text()
+        },
+        hint: "Times the encode orderer waited a second for a picture that never came back from a \
+               worker and skipped it, so every receiver kept moving. Non-zero means an encode worker \
+               died (a panic or an allocation failure), not that the encoder is slow."
+            .to_string(),
+    });
+    rows.push(LinkSenderRow {
+        label: "Unchanged · not re-encoded",
+        value: st.frames_static_skipped.load(Relaxed).to_string(),
+        note: Some("hardware links".into()),
+        tone: theme::text(),
+        hint:
+            "Hardware (FFmpeg) Links only: a picture that did not change is not fed to the encoder \
+               again and the receiver repeats the last one. JPEG and lossless Links send a small \
+               repeat message instead, counted as sent."
+                .to_string(),
+    });
+    rows
+}
+
+/// One Link output's telemetry under the summary table: the adaptive quality, the sender's own
+/// throughput, the app backlog (queue + staged records), the worst-case backlog bound, the two
+/// newest-wins drop paths, the encode orderer, plus the codec the sender published. Everything here
+/// is a `SenderStats` field (and, for the bound, the matched receiver's own socket figure when this
+/// PC also receives it).
 fn link_detail(
     ui: &mut egui::Ui,
     name: &str,
@@ -1141,47 +1531,8 @@ fn link_detail(
     peer: Option<&LinkReceiverQuality>,
 ) {
     let clients = st.clients.load(Relaxed);
-    let budget = st.queue_budget_bytes.load(Relaxed);
-    let queue = link_queue_line(
-        st.queue_bytes.load(Relaxed),
-        budget,
-        st.queue_frames.load(Relaxed),
-    );
-    let peak = st.queue_bytes_max.load(Relaxed);
-    let cuts = st.queue_cuts.load(Relaxed);
-    // Red when the deepest receiver's queue passed its budget (it will be cut), amber once a cut
-    // has happened: like the Stats dock's cumulative "missed frames", a cut stays worth seeing.
-    let queue_tone = if budget > 0 && peak > budget {
-        theme::live()
-    } else if cuts > 0 {
-        theme::warn()
-    } else {
-        theme::text()
-    };
-    // The real worst-case backlog (AUDIT-LINK-FULL L1): what the app may hold + the kernel send
-    // buffer + the receiving PC's kernel receive buffer. The third term only exists when this PC
-    // also runs the receiver for this Link, so show `-` rather than a sum of invented zeros.
-    let send_kb = st.kernel_sndbuf_bytes.load(Relaxed).div_ceil(1024);
-    let recv = peer.map(|r| r.state.socket_recv_bytes).unwrap_or(0);
-    let recv_kb = recv.div_ceil(1024);
-    let budget_kb = budget.div_ceil(1024);
-    let bound = link_backlog_bound(budget, st.kernel_sndbuf_bytes.load(Relaxed), recv);
-    let bound_value = match bound {
-        Some(total) => format!(
-            "{budget_kb} + {send_kb} + {recv_kb} = {} KB",
-            total.div_ceil(1024)
-        ),
-        None if send_kb > 0 => format!("{budget_kb} + {send_kb} + - KB"),
-        None => "-".to_string(),
-    };
-    let bound_tone = if bound.is_some() {
-        theme::text()
-    } else {
-        theme::muted()
-    };
     let quality = st.quality.load(Relaxed);
     let codec = st.codec();
-    let stalls = st.orderer_stalls.load(Relaxed);
     ui.add_space(theme::SPACE_M);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = theme::SPACE_S;
@@ -1215,62 +1566,15 @@ fn link_detail(
         )
         .on_hover_text(LINK_CODEC_HINT);
     });
-    stat_row(
-        ui,
-        "Send queue",
-        RichText::new(queue).color(queue_tone),
-        Some(&format!(
-            "peak {} KB/client · {cuts} budget cuts",
-            peak / 1024
-        )),
-    )
-    .on_hover_text(LINK_QUEUE_HINT);
-    stat_row(
-        ui,
-        "Queue bound",
-        RichText::new(bound_value).color(bound_tone),
-        Some("worst case: app + kernel send + kernel receive"),
-    )
-    .on_hover_text(
-        "The real worst-case backlog of this Link: the app-level queue budget (what the sender may \
-         hold for this receiver) + this connection's kernel send buffer + the receiving PC's kernel \
-         receive buffer. The kernel numbers are capacity, not occupancy: no TCP stack reports how \
-         many bytes are actually queued, and with autotuning the window can grow past the value \
-         shown. The receive term is only visible here when this PC also runs the receiver for this \
-         Link (it is published on the receiving PC), so it shows `-` rather than a sum of zeros.",
-    );
-    stat_row(
-        ui,
-        "Skipped · newest wins",
-        RichText::new(st.frames_skipped.load(Relaxed).to_string()),
-        Some("before encoding"),
-    )
-    .on_hover_text("Pictures the sender gave up because the previous one was still being encoded. The encoder always takes the newest picture and the stale one is dropped, so an overloaded sender sheds to live instead of parking pictures for half a second. This is the count that rises under load, not an error.");
-    stat_row(
-        ui,
-        "Dropped · receiver behind",
-        RichText::new(st.frames_dropped.load(Relaxed).to_string()),
-        Some("per receiver, summed"),
-    )
-    .on_hover_text("Pictures the sender replaced in a receiver's newest-wins slot because that receiver had not taken the previous one yet. Counted per receiver and summed, so two slow receivers add two per picture. The receiver sees the newest picture, never a backlog.");
-    stat_row(
-        ui,
-        "Orderer stalls",
-        RichText::new(stalls.to_string()).color(if stalls > 0 {
-            theme::warn()
-        } else {
-            theme::text()
-        }),
-        Some("skipped sequence(s)"),
-    )
-    .on_hover_text("Times the encode orderer waited a second for a picture that never came back from a worker and skipped it, so every receiver kept moving. Non-zero means an encode worker died (a panic or an allocation failure), not that the encoder is slow.");
-    stat_row(
-        ui,
-        "Unchanged · not re-encoded",
-        RichText::new(st.frames_static_skipped.load(Relaxed).to_string()),
-        Some("hardware links"),
-    )
-    .on_hover_text("Hardware (FFmpeg) Links only: a picture that did not change is not fed to the encoder again and the receiver repeats the last one. JPEG and lossless Links send a small repeat message instead, counted as sent.");
+    for row in link_sender_rows(st, peer) {
+        stat_row(
+            ui,
+            row.label,
+            RichText::new(row.value).color(row.tone),
+            row.note.as_deref(),
+        )
+        .on_hover_text(&row.hint);
+    }
 }
 
 /// One receiver readout, detached from egui so its text, note and colour are testable.
@@ -1281,6 +1585,12 @@ struct LinkRow {
     note: Option<String>,
     tone: Color32,
     hint: &'static str,
+}
+
+/// The Link audio the mixer refused, as `"N chunks · N ms"`. The cut sample count is interleaved
+/// 48 kHz stereo, i.e. 96 samples a millisecond; a non-zero cut therefore never rounds to `0 ms`.
+fn link_audio_drop_line(chunks: u64, samples_cut: u64) -> String {
+    format!("{chunks} chunks · {} ms", samples_cut.div_ceil(96))
 }
 
 /// The receiving half of one Link, in rows. The hand-off numbers are the pacer's scheduled latency
@@ -1370,6 +1680,20 @@ fn link_receiver_rows(state: &LinkReceiverState) -> Vec<LinkRow> {
                 theme::text()
             },
             hint: "Pictures skipped because every decode worker was busy and the job queue was full: this PC cannot decode this fast. The decoder did nothing wrong, which is why this is amber and not red.",
+        },
+        LinkRow {
+            label: "Audio drops",
+            value: link_audio_drop_line(
+                state.audio_chunks_dropped,
+                state.audio_samples_cut,
+            ),
+            note: Some("mixer holds 60 ms".into()),
+            tone: if state.audio_chunks_dropped > 0 || state.audio_samples_cut > 0 {
+                theme::live()
+            } else {
+                theme::text()
+            },
+            hint: "Link audio the playout line had to cut before handing it to the mixer: the mixer keeps at most 60 ms per channel, so a post-stall batch is trimmed here rather than discarded there in silence. The missing time is real — it plays as a gap, not as slower audio — and the numbers are the chunks dropped and the milliseconds lost.",
         },
         LinkRow {
             label: "Ring memory",
@@ -1631,7 +1955,7 @@ pub fn stats_dock(
         }
         if on("frame_time") {
             let frac = ft / budget;
-            g.push(Stat::Bar("Frame time".into(), format!("{ft:.1} ms"), format!("of {budget:.1} ms budget"), frac, bar_color(frac * 100.0, 70.0, 100.0, theme::accent2())));
+            g.push(Stat::Bar("Frame time".into(), format!("{ft:.1} ms"), format!("of {budget:.1} ms budget"), frac, theme::accent2(), Level::of(frac * 100.0, 70.0, 100.0)));
         }
         if on("renderer") {
             g.push(Stat::Pair("Compositor".into(), RichText::new(st.renderer.clone()), None));
@@ -1647,11 +1971,11 @@ pub fn stats_dock(
         let mut g = Vec::new();
         if on("ember_cpu") {
             let v = smooth.get("own_cpu", sys.own.cpu / sys.cores.max(1) as f32);
-            g.push(Stat::Bar("CPU".into(), format!("{v:.1}%"), format!("{:.0}% of one core", sys.own.cpu), v / 100.0, bar_color(v, 50.0, 80.0, theme::accent())));
+            g.push(Stat::Bar("CPU".into(), format!("{v:.1}%"), format!("{:.0}% of one core", sys.own.cpu), v / 100.0, theme::accent(), Level::of(v, 50.0, 80.0)));
         }
         if on("ember_mem") {
             let frac = sys.own.mem_bytes as f32 / sys.sys_mem_total.max(1) as f32;
-            g.push(Stat::Bar("Memory".into(), fmt_bytes(sys.own.mem_bytes), format!("{:.1}% of system memory", frac * 100.0), frac, theme::accent().lerp_to_gamma(theme::accent2(), 0.5)));
+            g.push(Stat::Bar("Memory".into(), fmt_bytes(sys.own.mem_bytes), format!("{:.1}% of system memory", frac * 100.0), frac, theme::accent().lerp_to_gamma(theme::accent2(), 0.5), Level::Normal));
         }
         groups.push(("Ferrous Studio", g));
 
@@ -1660,7 +1984,7 @@ pub fn stats_dock(
             match sys.gpu {
                 Some(v) => {
                     let v = smooth.get("gpu", v);
-                    g.push(Stat::Bar("GPU".into(), format!("{v:.0}%"), "busiest engine".into(), v / 100.0, bar_color(v, 80.0, 95.0, theme::ok())));
+                    g.push(Stat::Bar("GPU".into(), format!("{v:.0}%"), "busiest engine".into(), v / 100.0, theme::ok(), Level::of(v, 80.0, 95.0)));
                 }
                 None => g.push(Stat::Pair("GPU".into(), RichText::new("n/a on this system"), None)),
             }
@@ -1668,13 +1992,13 @@ pub fn stats_dock(
                 g.push(Stat::Pair("GPU priority".into(), RichText::new("limited (not administrator)").color(theme::live()), None).hint("Windows only gives a program the top GPU scheduling priority when it runs as administrator. When a game uses the whole GPU, Ferrous Studio can then fall behind. Close it and start it again with right-click, Run as administrator."));
             }
             if !sys.other_encoders.is_empty() {
-                g.push(Stat::Pair("Other encoders".into(), RichText::new(sys.other_encoders.join(", ")).color(theme::live()), None).hint("These programs are using the graphics card's video encoder at the same time as Ferrous Studio (screen sharing, GeForce Experience recording, another recorder). They share one encoder chip, so each slows the others down. Close them if frames are dropping."));
+                g.push(Stat::Pair("Other encoders".into(), RichText::new(other_encoders_text(&sys.other_encoders)).color(theme::live()), None).hint("These programs are using the graphics card's video encoder at the same time as Ferrous Studio (screen sharing, GeForce Experience recording, another recorder). They share one encoder chip, so each slows the others down. Close them if frames are dropping."));
             }
             // A card that is busy but held at a low clock (NVIDIA's "Optimal power" mode does this
             // to programs that encode) reads as heavy load and drops frames.
             if let (Some((now, max)), Some(load)) = (sys.gpu_clock, sys.gpu) {
                 let low = load >= 10.0 && (now as f32) < max as f32 * 0.6;
-                let mut row = Stat::Pair("GPU clock".into(), RichText::new(format!("{now} of {max} MHz")).color(if low { theme::live() } else { theme::text() }), None);
+                let mut row = Stat::Pair("GPU clock".into(), RichText::new(gpu_clock_text(now, max, low)).color(if low { theme::live() } else { theme::text() }), None);
                 if low {
                     row = row.hint("The graphics card is running at a low clock while busy, which makes it slower and look more loaded than it is. In the NVIDIA Control Panel, Manage 3D settings, Program Settings, add Ferrous Studio and set Power management mode to Prefer maximum performance.");
                 }
@@ -1688,11 +2012,11 @@ pub fn stats_dock(
         }
         if on("sys_cpu") {
             let v = smooth.get("sys_cpu", sys.sys_cpu);
-            g.push(Stat::Bar("System CPU".into(), format!("{v:.1}%"), format!("{} threads", sys.cores), v / 100.0, bar_color(v, 70.0, 90.0, theme::accent())));
+            g.push(Stat::Bar("System CPU".into(), format!("{v:.1}%"), format!("{} threads", sys.cores), v / 100.0, theme::accent(), Level::of(v, 70.0, 90.0)));
         }
         if on("sys_mem") {
             let pct = sys.sys_mem_used as f32 / sys.sys_mem_total.max(1) as f32 * 100.0;
-            g.push(Stat::Bar("System memory".into(), format!("{pct:.0}%"), format!("{} of {}", fmt_bytes(sys.sys_mem_used), fmt_bytes(sys.sys_mem_total)), pct / 100.0, bar_color(pct, 80.0, 92.0, theme::accent2())));
+            g.push(Stat::Bar("System memory".into(), format!("{pct:.0}%"), format!("{} of {}", fmt_bytes(sys.sys_mem_used), fmt_bytes(sys.sys_mem_total)), pct / 100.0, theme::accent2(), Level::of(pct, 80.0, 92.0)));
         }
         if on("vram") {
             g.push(Stat::Pair("GPU memory".into(), RichText::new(sys.vram_used.map(fmt_bytes).unwrap_or_else(|| "n/a".into())), None));
@@ -1707,7 +2031,7 @@ pub fn stats_dock(
             let kbps = if st.recording.active && st.recording.bitrate_kbps > 0.0 { st.recording.bitrate_kbps } else { s.record_kbps_setting as f32 };
             let left = sys.disk_free.map(|b| b as f32 * 8.0 / 1000.0 / kbps.max(1.0));
             g.push(Stat::Pair("Recording time left".into(), match left {
-                Some(secs) => RichText::new(format!("~{} h {:02} min", (secs / 3600.0) as u32, (secs / 60.0) as u32 % 60)).color(if secs < 1800.0 { theme::live() } else { theme::text() }),
+                Some(secs) => RichText::new(recording_left_text(secs)).color(if secs < 1800.0 { theme::live() } else { theme::text() }),
                 None => RichText::new("unknown"),
             }, Some(format!("at {:.1} Mbps", kbps / 1000.0))));
         }
@@ -1856,8 +2180,8 @@ pub fn stats_dock(
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (name, ms, active) in &s.channels {
                     let value = if *active {
-                        RichText::new(format!("{ms:.0} ms queued"))
-                            .color(if *ms > 50.0 { theme::warn() } else { theme::text() })
+                        RichText::new(audio_buffer_text(*ms))
+                            .color(audio_buffer_level(*ms).ink(theme::text()))
                     } else {
                         RichText::new("no input").color(theme::muted())
                     };
@@ -2309,21 +2633,34 @@ fn perf_cards(
             );
         });
     });
-    let figure = |ui: &mut egui::Ui, label: &str, value: String, col: Color32| {
+    let figure = |ui: &mut egui::Ui, label: &str, value: String, level: Level, normal: Color32| {
+        // A stage cell is three across a 330 pt card, so there is no room for a word: the label
+        // takes the one-glyph cue and the word goes on hover and in the accessible name.
+        let shown = match level.glyph() {
+            Some(glyph) => format!("{label} {glyph}"),
+            None => label.to_string(),
+        };
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
-            ui.label(
-                RichText::new(label)
+            let name = ui.label(
+                RichText::new(&shown)
                     .font(theme::font_ui(theme::TYPE_MICRO))
                     .color(theme::faint()),
             );
+            if let Some(word) = level.word() {
+                let spoken = figure_name(label, level);
+                name.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Label, true, spoken.clone())
+                });
+                name.on_hover_text(format!("{word}: past this stage's time threshold."));
+            }
             // Tabular figures for the numbers, body ink for words ("CPU path").
             let font = if starts_numeric(&value) {
                 theme::font_mono(theme::TYPE_BODY)
             } else {
                 theme::font_ui(theme::TYPE_BODY)
             };
-            ui.label(RichText::new(value).font(font).color(col));
+            ui.label(RichText::new(value).font(font).color(level.ink(normal)));
         });
     };
     let hist =
@@ -2348,12 +2685,13 @@ fn perf_cards(
                     let src = smooth.get(&format!("s{}", r.id), r.perf.source_ms);
                     let comp = smooth.get(&format!("c{}", r.id), r.perf.composite_ms);
                     let total = src + comp;
+                    let total_level = Level::of(total, 6.0, 14.0);
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(RichText::new(&r.name).strong()).truncate());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!("{total:.2} ms total"))
-                                    .color(level(total, 6.0, 14.0)),
+                                RichText::new(perf_total_text(total, total_level))
+                                    .color(total_level.ink(theme::text())),
                             );
                         });
                     });
@@ -2367,22 +2705,31 @@ fn perf_cards(
                             &mut c[0],
                             "Capture",
                             format!("{src:.2}"),
-                            level(src, 4.0, 10.0),
+                            Level::of(src, 4.0, 10.0),
+                            theme::text(),
                         );
                         figure(
                             &mut c[1],
                             "Compositing",
                             format!("{comp:.2}"),
-                            level(comp, 4.0, 10.0),
+                            Level::of(comp, 4.0, 10.0),
+                            theme::text(),
                         );
                         match r.perf.gpu_ms {
                             Some(ms) => figure(
                                 &mut c[2],
                                 "GPU est.",
                                 format!("{:.3}", smooth.get(&format!("g{}", r.id), ms)),
+                                Level::Normal,
                                 theme::text(),
                             ),
-                            None => figure(&mut c[2], "GPU", "CPU path".into(), theme::muted()),
+                            None => figure(
+                                &mut c[2],
+                                "GPU",
+                                "CPU path".into(),
+                                Level::Normal,
+                                theme::muted(),
+                            ),
                         }
                     });
                     let helpers: Vec<_> = r
@@ -2441,16 +2788,29 @@ fn perf_cards(
                             .color(theme::faint()),
                     );
                     ui.columns(3, |c| {
-                        figure(&mut c[0], "CPU", format!("{:.0}%", p.cpu), theme::text());
+                        figure(
+                            &mut c[0],
+                            "CPU",
+                            format!("{:.0}%", p.cpu),
+                            Level::Normal,
+                            theme::text(),
+                        );
                         figure(
                             &mut c[1],
                             "GPU",
                             p.gpu
                                 .map(|g| format!("{g:.0}%"))
                                 .unwrap_or_else(|| "-".into()),
+                            Level::Normal,
                             theme::text(),
                         );
-                        figure(&mut c[2], "Memory", fmt_bytes(p.mem_bytes), theme::text());
+                        figure(
+                            &mut c[2],
+                            "Memory",
+                            fmt_bytes(p.mem_bytes),
+                            Level::Normal,
+                            theme::text(),
+                        );
                     });
                     let w = ui.available_width();
                     hist(
@@ -4045,16 +4405,194 @@ mod tests {
     }
 
     #[test]
-    fn link_queue_line_reads_the_published_budget() {
-        assert_eq!(link_queue_line(0, 196_608, 0), "0 of 192 KB · 0 pictures");
+    fn the_backlog_and_throughput_lines_read_the_published_numbers() {
+        // Queued + staged. A part kilobyte rounds up, so a non-empty queue never reads "0 KB".
+        assert_eq!(link_backlog_line(0, 0), "0 KB queued + 0 KB staged");
         assert_eq!(
-            link_queue_line(4 * 1024, 196_608, 1),
-            "4 of 192 KB · 1 picture"
+            link_backlog_line(38 * 1024, 2 * 1024),
+            "38 KB queued + 2 KB staged"
         );
-        // A part kilobyte rounds up, so a non-empty queue never reads "0 KB".
         assert_eq!(
-            link_queue_line(100, 64 * 1024, 2),
-            "1 of 64 KB · 2 pictures"
+            link_backlog_line(100, 64 * 1024),
+            "1 KB queued + 64 KB staged"
+        );
+        assert_eq!(link_pictures(1), "1 picture");
+        assert_eq!(link_pictures(3), "3 pictures");
+        assert_eq!(
+            link_backlog_note(196_608, 1, 40 * 1024, 0),
+            "of 192 KB · 1 picture · peak 40 KB · 0 cuts"
+        );
+        // Mbps once it is a whole megabit, kbps below that (a nearly idle link must not read 0 Mbps).
+        assert_eq!(link_throughput_line(148_000, 7), "148 Mbps · 7 ms stall");
+        assert_eq!(link_throughput_line(480, 0), "480 kbps · 0 ms stall");
+    }
+
+    /// A running sender with the start facts published (`codec()` is what `link_sender_rows` gates
+    /// on). `quality` is the effective value and `target` the setting.
+    fn sender_fixture(
+        kind: CodecKind,
+        quality: u32,
+        target: u32,
+    ) -> std::sync::Arc<ferrous_link::SenderStats> {
+        let st = std::sync::Arc::new(ferrous_link::SenderStats::default());
+        st.codec_kind.store(kind.as_u8(), Relaxed);
+        st.quality.store(quality, Relaxed);
+        st.quality_target.store(target, Relaxed);
+        st.quality_floor.store(67, Relaxed);
+        st
+    }
+
+    fn srow<'a>(rows: &'a [LinkSenderRow], label: &str) -> &'a LinkSenderRow {
+        rows.iter()
+            .find(|r| r.label == label)
+            .unwrap_or_else(|| panic!("no {label:?} row in {rows:?}"))
+    }
+
+    /// The adaptive row is honest in both states: no state word at target, the word (and the
+    /// accessible sentence) the moment the band steps down. The hover names the band and the steps.
+    #[test]
+    fn the_quality_row_says_when_the_band_is_backing_off() {
+        let st = sender_fixture(CodecKind::Jpeg, 92, 92);
+        let rows = link_sender_rows(&st, None);
+        let q = srow(&rows, "Quality");
+        assert_eq!(q.value, "92 of 92");
+        assert_eq!(q.note.as_deref(), Some("floor 67"));
+        assert_eq!(q.tone, theme::text());
+        let at_target = stat_sentence(q.label, &q.value, q.note.as_deref());
+        assert!(!at_target.contains("backing off"), "{at_target}");
+
+        st.quality.store(78, Relaxed);
+        st.quality_down_steps.store(2, Relaxed);
+        let rows = link_sender_rows(&st, None);
+        let q = srow(&rows, "Quality");
+        assert_eq!(q.value, "78 of 92 · backing off");
+        assert_eq!(
+            q.tone,
+            theme::warn(),
+            "amber, but the word carries the state"
+        );
+        let spoken = stat_sentence(q.label, &q.value, q.note.as_deref());
+        assert_eq!(spoken, "Quality: 78 of 92 · backing off, floor 67");
+        assert!(q.hint.contains("floor 67"), "{}", q.hint);
+        assert!(q.hint.contains("steps down 2, up 0"), "{}", q.hint);
+        assert!(q.hint.contains("ten clean seconds"), "{}", q.hint);
+    }
+
+    /// Throughput: the accepted rate (not the offered one) and the worst single write, in the units
+    /// the row promises.
+    #[test]
+    fn the_throughput_row_reads_the_estimate_and_the_stall() {
+        let st = sender_fixture(CodecKind::Jpeg, 92, 92);
+        st.estimate_kbps.store(148_000, Relaxed);
+        st.write_stall_ms.store(7, Relaxed);
+        let rows = link_sender_rows(&st, None);
+        let link = srow(&rows, "Link");
+        assert_eq!(link.value, "148 Mbps · 7 ms stall");
+        assert_eq!(link.note.as_deref(), Some("accepted · per receiver"));
+        assert_eq!(link.tone, theme::text());
+        assert!(link.hint.contains("actually accepted"), "{}", link.hint);
+        assert!(
+            link.hint.contains("longest single record write"),
+            "{}",
+            link.hint
+        );
+
+        st.write_stall_ms.store(120, Relaxed);
+        assert_eq!(
+            srow(&link_sender_rows(&st, None), "Link").tone,
+            theme::warn(),
+            "a 120 ms write stall asks for attention"
+        );
+    }
+
+    /// The backlog row carries the staged bytes the adaptation leaves out of its congestion signal,
+    /// and its note still says the per-receiver budget, slots, peak and cuts.
+    #[test]
+    fn the_backlog_row_adds_the_staged_bytes_to_the_queue() {
+        let st = sender_fixture(CodecKind::Jpeg, 92, 92);
+        st.queue_budget_bytes.store(192 * 1024, Relaxed);
+        st.queue_bytes.store(38 * 1024, Relaxed);
+        st.staged_bytes.store(2 * 1024, Relaxed);
+        st.queue_bytes_max.store(40 * 1024, Relaxed);
+        st.queue_frames.store(1, Relaxed);
+        let rows = link_sender_rows(&st, None);
+        let b = srow(&rows, "Backlog");
+        assert_eq!(b.value, "38 KB queued + 2 KB staged");
+        assert_eq!(
+            b.note.as_deref(),
+            Some("of 192 KB · 1 picture · peak 40 KB · 0 cuts")
+        );
+        assert_eq!(b.tone, theme::text());
+        assert!(
+            b.hint.contains("staged until the next picture"),
+            "{}",
+            b.hint
+        );
+        assert!(b.hint.contains("summed over receivers"), "{}", b.hint);
+        assert!(b.hint.contains("per receiver"), "{}", b.hint);
+    }
+
+    /// A Link that is not running has no card: a stopped sender's stats are the defaulted ones (no
+    /// published codec), and the dock builds cards only from the engine's running-sender list.
+    #[test]
+    fn a_stopped_link_draws_none_of_the_sender_rows() {
+        assert!(
+            link_sender_rows(&ferrous_link::SenderStats::default(), None).is_empty(),
+            "a sender that never published its facts draws nothing"
+        );
+        let stopped: Vec<LinkSenderStats> = Vec::new();
+        let rows: Vec<LinkSenderRow> = stopped
+            .iter()
+            .flat_map(|(_, _, st)| link_sender_rows(st, None))
+            .collect();
+        assert!(rows.is_empty(), "no running sender, no rows");
+        // ...and a running one does draw them, so the assertion above is not vacuous.
+        let running = sender_fixture(CodecKind::Jpeg, 92, 92);
+        assert!(!link_sender_rows(&running, None).is_empty());
+    }
+
+    /// The sender card's row list: one fixed order, the adaptive rows first, and Quality only where a
+    /// JPEG link publishes a target. (The receiver card's own order assertion further down is
+    /// unchanged.)
+    #[test]
+    fn the_sender_rows_are_ordered_and_counted() {
+        let jpeg = sender_fixture(CodecKind::Jpeg, 85, 85);
+        let labels: Vec<&str> = link_sender_rows(&jpeg, None)
+            .iter()
+            .map(|r| r.label)
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Quality",
+                "Link",
+                "Backlog",
+                "Queue bound",
+                "Skipped · newest wins",
+                "Skipped · queue full",
+                "Dropped · receiver behind",
+                "Orderer stalls",
+                "Unchanged · not re-encoded",
+            ]
+        );
+        let lossless = sender_fixture(CodecKind::Lossless, 0, 0);
+        let labels: Vec<&str> = link_sender_rows(&lossless, None)
+            .iter()
+            .map(|r| r.label)
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Link",
+                "Backlog",
+                "Queue bound",
+                "Skipped · newest wins",
+                "Skipped · queue full",
+                "Dropped · receiver behind",
+                "Orderer stalls",
+                "Unchanged · not re-encoded",
+            ],
+            "a codec with no quality knob has no Quality row"
         );
     }
 
@@ -4411,6 +4949,23 @@ mod tests {
         cut.queue_cuts.store(1, Relaxed);
         let senders: Vec<LinkSenderStats> = vec![("Broadcast".into(), 47_778, cut)];
         assert!(!link_health(&senders, &[]).compact);
+
+        // A sender backing off its picture quality opens the detail too: the reader has to be able to
+        // see *why* the picture got softer, not only that the health line changed.
+        let backing = sender_fixture(CodecKind::Jpeg, 78, 92);
+        let senders: Vec<LinkSenderStats> = vec![("Broadcast".into(), 47_778, backing)];
+        assert!(!link_health(&senders, &[]).compact);
+
+        // The same rule when this PC also receives: the receiver is fine, and the detail still opens
+        // so the sender's Quality row is visible.
+        let fine = receiver_fixture("live");
+        let health = link_health(&senders, std::slice::from_ref(&fine));
+        assert!(!health.compact);
+        assert_eq!(
+            health.tone,
+            LinkTone::Ok,
+            "the receiver is fine; only the sender adapted"
+        );
     }
 
     #[test]
@@ -4471,5 +5026,148 @@ mod tests {
         );
         // A socket buffer the engine has not reported shows a dash, never 0 KB.
         assert_eq!(row(&rows, "Socket receive").value, "-");
+    }
+
+    /// The audio row: quiet at zero, red the moment the mixer lost audio, and the sample count
+    /// reads as milliseconds (48 kHz stereo = 96 samples a millisecond).
+    #[test]
+    fn receiver_rows_flag_audio_drops_only_when_audio_was_lost() {
+        let quiet = LinkReceiverState {
+            connected: true,
+            ..Default::default()
+        };
+        let quiet_rows = link_receiver_rows(&quiet);
+        let quiet_row = row(&quiet_rows, "Audio drops");
+        assert_eq!(quiet_row.value, "0 chunks · 0 ms");
+        assert_eq!(quiet_row.tone, theme::text());
+
+        let gap = LinkReceiverState {
+            connected: true,
+            audio_chunks_dropped: 24,
+            audio_samples_cut: 23_040,
+            ..Default::default()
+        };
+        let gap_rows = link_receiver_rows(&gap);
+        let gap_row = row(&gap_rows, "Audio drops");
+        assert_eq!(gap_row.value, "24 chunks · 240 ms");
+        assert_eq!(gap_row.tone, theme::live(), "lost audio is red");
+        assert_eq!(gap_row.note.as_deref(), Some("mixer holds 60 ms"));
+
+        // The queue-cap path counts a chunk without cutting samples: still red, and it does not
+        // invent milliseconds.
+        let queued = LinkReceiverState {
+            connected: true,
+            audio_chunks_dropped: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            row(&link_receiver_rows(&queued), "Audio drops").value,
+            "1 chunks · 0 ms"
+        );
+    }
+
+    /// The receiver card's row list: one row per published number, in one fixed order, so a new row
+    /// cannot silently move or replace another. The audio row sits with the decode rows.
+    #[test]
+    fn receiver_rows_are_ordered_and_counted() {
+        let state = LinkReceiverState::default();
+        let labels: Vec<&str> = link_receiver_rows(&state).iter().map(|r| r.label).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Hand-off latency",
+                "Decode failures",
+                "Decode backlog",
+                "Audio drops",
+                "Ring memory",
+                "Orderer stalls",
+                "Socket receive",
+                "Dropped · not shown",
+                "Idle skipped · not drawn",
+                "Stale polls · same picture",
+                "Connected",
+                "Connect · reconnect",
+                "Unexpected disconnects",
+            ]
+        );
+    }
+
+    /// A threshold's colour and its word come from one decision; a healthy caption is byte-identical
+    /// to what it was before this pass.
+    #[test]
+    fn bar_thresholds_have_words() {
+        assert_eq!(Level::of(10.0, 50.0, 80.0).word(), None);
+        assert_eq!(Level::of(50.0, 50.0, 80.0).word(), Some("high"));
+        assert_eq!(Level::of(80.0, 50.0, 80.0).word(), Some("very high"));
+        assert_eq!(
+            level_caption("40% of one core", Level::Normal),
+            "40% of one core"
+        );
+        assert_eq!(
+            level_caption("40% of one core", Level::High),
+            "40% of one core · high"
+        );
+        assert_eq!(
+            level_caption("40% of one core", Level::Over),
+            "40% of one core · very high"
+        );
+        assert_eq!(
+            Level::of(50.0, 50.0, 80.0).ink(theme::text()),
+            theme::warn(),
+            "the ink and the word are the same decision"
+        );
+        // The accessible name is the whole reading, state word included.
+        assert_eq!(
+            stat_sentence("Audio buffers", "62 ms queued · high", None),
+            "Audio buffers: 62 ms queued · high"
+        );
+        assert_eq!(
+            stat_sentence("CPU", "82.0%", Some("82% of one core · high")),
+            "CPU: 82.0%, 82% of one core · high"
+        );
+        assert_eq!(figure_name("Capture", Level::High), "Capture, high");
+        assert_eq!(figure_name("Capture", Level::Normal), "Capture");
+    }
+
+    /// The GPUs's problem rows say what is wrong instead of only going red.
+    #[test]
+    fn the_gpu_rows_say_what_is_wrong() {
+        assert_eq!(
+            other_encoders_text(&["OBS".into(), "NVIDIA Share".into()]),
+            "OBS, NVIDIA Share · sharing the encoder"
+        );
+        assert_eq!(gpu_clock_text(210, 2100, false), "210 of 2100 MHz");
+        assert_eq!(
+            gpu_clock_text(210, 2100, true),
+            "210 of 2100 MHz · low clock"
+        );
+        assert_eq!(recording_left_text(7200.0), "~2 h 00 min");
+        assert_eq!(recording_left_text(600.0), "~0 h 10 min · low");
+    }
+
+    /// The mixer's queue depth says "high" past the 60 ms the mixer holds; the healthy string is
+    /// unchanged.
+    #[test]
+    fn audio_buffer_says_high() {
+        assert_eq!(audio_buffer_text(12.0), "12 ms queued");
+        assert_eq!(audio_buffer_text(62.0), "62 ms queued · high");
+        // The threshold is the old one, strictly greater than 50 ms: the colour did not move.
+        assert_eq!(audio_buffer_level(50.0), Level::Normal);
+        assert_eq!(audio_buffer_level(50.1), Level::High);
+    }
+
+    /// A performance card names its threshold state; the tight stage cell takes the glyph (the word
+    /// is its hover and accessible name).
+    #[test]
+    fn performance_cards_say_high() {
+        assert_eq!(perf_total_text(5.5, Level::Normal), "5.50 ms total");
+        assert_eq!(perf_total_text(8.0, Level::High), "8.00 ms total · high");
+        assert_eq!(
+            perf_total_text(20.0, Level::Over),
+            "20.00 ms total · very high"
+        );
+        assert_eq!(Level::High.glyph(), Some("!"));
+        assert_eq!(Level::Over.glyph(), Some("!"));
+        assert_eq!(Level::Normal.glyph(), None);
     }
 }

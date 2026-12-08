@@ -119,6 +119,11 @@ pub enum Preset {
     /// The Simple mode: the Ferrous layout with room for the big buttons.
     /// Not offered in the presets menu.
     Simple,
+    /// Ferrous with wider side columns and a narrower canvas, for windows below
+    /// [`NARROW_LAYOUT_BELOW_W`]. Not offered in the presets menu.
+    Narrow,
+    /// [`Preset::Simple`] with the narrow side columns. Not offered either.
+    SimpleNarrow,
 }
 
 pub const PRESETS: [Preset; 4] = [
@@ -128,6 +133,51 @@ pub const PRESETS: [Preset; 4] = [
     Preset::Vertical,
 ];
 
+/// The window (content) width below which the built-in layout uses [`Preset::Narrow`].
+///
+/// Arithmetic, in points. The side columns hold fixed rows, so they have a real minimum; the canvas
+/// does not (it is a picture).
+///
+/// * The left column is the wider one: the Sources toolbar is 6 buttons at the compact control
+///   height plus 5 gaps (`6 × 24 + 5 × 4 = 164`), inside the dock body's two 12 pt paddings, so its
+///   pane must be [`SIDE_COLUMN_MIN_W`]. The Scenes toolbar (5 buttons) needs 160.
+/// * The right column holds the Controls stack and the Mixer: the widest Controls label at the
+///   11 pt shrink floor is "Start Streaming" (≈ 120 pt with the icon gutter), the footer stacks
+///   itself below 220, and the Mixer's one strip plus padding needs 109, so
+///   [`CONTROLS_COLUMN_MIN_W`].
+/// * The Ferrous preset gives the left column 19 % of the dock area (the window minus the dock
+///   area's two 12 pt paddings): `0.19 × (1014 − 24) = 188.1`, i.e. the toolbar's own minimum with
+///   no margin. A 12 pt margin for sub-pixel rounding puts the breakpoint below where the normal
+///   preset is still 200 pt wide on that column.
+pub const NARROW_LAYOUT_BELOW_W: f32 =
+    (SIDE_COLUMN_MIN_W + 12.0) / NORMAL_SIDE_FRAC + 2.0 * theme::SPACE_M;
+
+/// The normal preset's left column share.
+const NORMAL_SIDE_FRAC: f32 = 0.19;
+
+/// The narrow preset's share for the left column. 0.26 × (853 − 24) = 215.5 pt at the smallest
+/// supported window (150 % on 1280 × 800), above the 188 pt minimum; the right column keeps its
+/// normal 26 % (159.5 pt here, above its 144 pt minimum) and the canvas takes what is left
+/// (454 pt), which is a picture and can take it (`Both` stacks, below its own 2 × 260 threshold).
+const NARROW_SIDE_FRAC: f32 = 0.26;
+
+/// The right column's share in every built-in preset: 26 % of the centre, as the design has it.
+const RIGHT_SIDE_FRAC: f32 = 0.26;
+
+/// The left column's content minimum (see [`NARROW_LAYOUT_BELOW_W`]): the Sources toolbar
+/// (`6 × 24` pt buttons plus `5 × 4` pt gaps) inside the dock body's two 12 pt paddings.
+pub const SIDE_COLUMN_MIN_W: f32 =
+    6.0 * theme::CONTROL_HEIGHT_COMPACT + 5.0 * theme::SPACE_XS + 2.0 * theme::SPACE_M;
+
+/// The right column's content minimum: the Controls column's widest action label at the 11 pt floor
+/// with its icon gutter and the body padding (the footer stacks itself below 220 pt).
+#[cfg(test)]
+pub const CONTROLS_COLUMN_MIN_W: f32 = 120.0 + 2.0 * theme::SPACE_M;
+
+/// The mixer's one strip (`mixer::STRIP_MIN_W` 85) plus the body padding.
+#[cfg(test)]
+pub const MIXER_COLUMN_MIN_W: f32 = crate::mixer::STRIP_MIN_W + 2.0 * theme::SPACE_M;
+
 impl Preset {
     pub fn label(self) -> &'static str {
         match self {
@@ -136,18 +186,35 @@ impl Preset {
             Preset::Analytics => "Analytics",
             Preset::Vertical => "Vertical / TikTok",
             Preset::Simple => "Simple",
+            Preset::Narrow => "Narrow",
+            Preset::SimpleNarrow => "Simple (narrow)",
         }
+    }
+
+    /// Whether this is a narrow-window shape.
+    fn is_narrow(self) -> bool {
+        matches!(self, Preset::Narrow | Preset::SimpleNarrow)
     }
 
     pub fn build(self) -> DockState<Dock> {
         let mut s = DockState::new(vec![Dock::Preview]);
         let t = s.main_surface_mut();
         let root = NodeIndex::root();
-        let controls = if self == Preset::Simple { 0.40 } else { 0.30 };
+        let controls = if matches!(self, Preset::Simple | Preset::SimpleNarrow) {
+            0.40
+        } else {
+            0.30
+        };
+        let side = if self.is_narrow() {
+            NARROW_SIDE_FRAC
+        } else {
+            0.19
+        };
         let ember = |t: &mut egui_stack::Tree<Dock>| -> NodeIndex {
-            let [center, left] = t.split_left(root, 0.19, vec![Dock::Scenes]);
+            let [center, left] = t.split_left(root, side, vec![Dock::Scenes]);
             t.split_below(left, 0.42, vec![Dock::Sources]);
-            let [center, right] = t.split_right(center, 0.74, vec![Dock::Controls]);
+            let [center, right] =
+                t.split_right(center, 1.0 - RIGHT_SIDE_FRAC, vec![Dock::Controls]);
             // Properties open from a source's right-click menu (as in OBS);
             // the dock is still in View → Docks for anyone who wants it.
             t.split_below(right, controls, vec![Dock::Mixer]);
@@ -155,6 +222,9 @@ impl Preset {
         };
         match self {
             Preset::Ferrous | Preset::Simple => {
+                ember(t);
+            }
+            Preset::Narrow | Preset::SimpleNarrow => {
                 ember(t);
             }
             Preset::Classic => {
@@ -871,6 +941,44 @@ impl Layout {
         }
         self.mark_dirty();
     }
+
+    /// The built-in layout for this window width: the normal preset above
+    /// [`NARROW_LAYOUT_BELOW_W`], the narrow one below (the constant has the arithmetic). Replaces
+    /// the whole tree; the caller re-applies the canvas docks the output mode needs.
+    pub fn fit_width(&mut self, width: f32, simple: bool) {
+        let narrow = width < NARROW_LAYOUT_BELOW_W;
+        *self = Self::from_preset(match (simple, narrow) {
+            (true, true) => Preset::SimpleNarrow,
+            (true, false) => Preset::Simple,
+            (false, true) => Preset::Narrow,
+            (false, false) => Preset::Ferrous,
+        });
+    }
+
+    /// Whether the open docks are the built-in five (plus a vertical canvas), one per pane and none
+    /// floating: an arrangement the built-in presets also make, so reflowing its widths cannot lose
+    /// a custom placement. A layout with docks tabbed together, closed, added or floated is the
+    /// user's own and is left alone.
+    pub fn is_builtin_shape(&self) -> bool {
+        let mut docks: Vec<Dock> = self.tree.iter_all_tabs().map(|(_, d)| *d).collect();
+        docks.sort();
+        let mut want = vec![
+            Dock::Preview,
+            Dock::Scenes,
+            Dock::Sources,
+            Dock::Controls,
+            Dock::Mixer,
+        ];
+        if self.is_open(Dock::Vertical) {
+            want.push(Dock::Vertical);
+        }
+        want.sort();
+        let floating = self
+            .tree
+            .iter_surfaces_indexed()
+            .any(|(i, s)| !i.is_main() && s.iter_all_tabs().next().is_some());
+        docks == want && !floating && self.tree.iter_leaves().count() == docks.len()
+    }
 }
 
 #[cfg(test)]
@@ -1162,5 +1270,179 @@ mod tests {
                 p.label()
             );
         }
+    }
+
+    // ------------------------------------------------- the small-window layout fit
+
+    /// A minimal `TabViewer`: real tab bars and bodies, no engine.
+    struct PlainDocks;
+
+    impl egui_stack::TabViewer for PlainDocks {
+        type Tab = Dock;
+
+        fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+            egui::Id::new(("plain-dock", tab.id()))
+        }
+
+        fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+            tab.title().into()
+        }
+
+        fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+            ui.label(format!("{} body", tab.title()));
+        }
+    }
+
+    /// Runs the dock area at the envelope the app gives it for a `width × height` window: the top
+    /// bar (46), status bar (30) and the dock area's own 12 pt padding are reserved, as in `ui()`.
+    /// Returns the last pass and the laid-out tree.
+    fn dock_area_at(
+        preset: Preset,
+        width: f32,
+        height: f32,
+    ) -> (egui::FullOutput, DockState<Dock>, egui::Rect) {
+        let ctx = egui::Context::default();
+        let mut tree = preset.build();
+        let dock_rect = egui::Rect::from_min_size(
+            egui::pos2(theme::SPACE_M, theme::top_bar_height() + theme::SPACE_M),
+            egui::vec2(
+                width - 2.0 * theme::SPACE_M,
+                height
+                    - theme::top_bar_height()
+                    - theme::status_bar_height()
+                    - 2.0 * theme::SPACE_M,
+            ),
+        );
+        let mut last = None;
+        for _ in 0..3 {
+            let style = style(&egui::Style::default());
+            let mut viewer = PlainDocks;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(dock_rect), |ui| {
+                        egui_stack::DockArea::new(&mut tree)
+                            .id(egui::Id::new(("dpi-layout", width as i32, height as i32)))
+                            .style(style.clone())
+                            .show_inside(ui, &mut viewer);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            last = Some(out);
+        }
+        (last.expect("three passes"), tree, dock_rect)
+    }
+
+    /// At the three gate sizes the built-in layout keeps every side column at the width its fixed
+    /// rows need (the sidebar's toolbar, the Controls stack, the mixer's strip), measured from the
+    /// laid-out panes rather than the fractions. This is the case that forced the narrow preset:
+    /// at 150 % on 1280 × 800 the window is 853 pt wide, and the Ferrous preset's 19 % left column
+    /// (157 pt) is below the Sources toolbar's 188 pt.
+    #[test]
+    fn the_builtin_layout_keeps_each_pane_at_its_docks_minimum() {
+        // Pane width minus the dock body's 2 × 12 pt padding and its 1 pt border on each side.
+        let body = |w: f32| w - 2.0 * theme::SPACE_M - 2.0;
+        for (width, height) in [(853.0, 501.0), (1024.0, 600.0), (1280.0, 800.0)] {
+            let preset = if width < NARROW_LAYOUT_BELOW_W {
+                Preset::Narrow
+            } else {
+                Preset::Ferrous
+            };
+            let (_, tree, _) = dock_area_at(preset, width, height);
+            let pane = |dock: Dock| {
+                let path = tree
+                    .find_tab(&dock)
+                    .unwrap_or_else(|| panic!("{dock:?} missing"));
+                tree.leaf(path.node_path()).expect("a leaf").rect().width()
+            };
+            let sources = body(pane(Dock::Sources));
+            let scenes = body(pane(Dock::Scenes));
+            let controls = body(pane(Dock::Controls));
+            let mixer = body(pane(Dock::Mixer));
+            assert!(
+                sources >= 6.0 * theme::CONTROL_HEIGHT_COMPACT + 5.0 * theme::SPACE_XS,
+                "{width}: Sources body {sources} pt cannot hold its 6-button toolbar"
+            );
+            assert!(
+                scenes >= 5.0 * theme::CONTROL_HEIGHT_COMPACT + 4.0 * theme::SPACE_XS,
+                "{width}: Scenes body {scenes} pt cannot hold its 5-button toolbar"
+            );
+            assert!(controls >= 120.0, "{width}: Controls body {controls} pt");
+            assert!(
+                mixer >= crate::mixer::STRIP_MIN_W,
+                "{width}: Mixer body {mixer} pt"
+            );
+            assert!(
+                pane(Dock::Preview) >= 300.0,
+                "{width}: the canvas is a sliver"
+            );
+        }
+    }
+
+    /// Every painted shape (tab strips, bodies, splitter grips) lies inside the dock area the app
+    /// gives it at each gate size, and the area is inside the screen. A widget laid out past the
+    /// window would show up as a shape whose rect leaves the envelope.
+    #[test]
+    fn the_builtin_layout_paints_inside_its_envelope_at_the_gate_sizes() {
+        for (width, height) in [(853.0, 501.0), (1024.0, 600.0), (1280.0, 800.0)] {
+            let preset = if width < NARROW_LAYOUT_BELOW_W {
+                Preset::Narrow
+            } else {
+                Preset::Ferrous
+            };
+            let (out, _, dock_rect) = dock_area_at(preset, width, height);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            assert!(screen.contains_rect(dock_rect));
+            for clipped in &out.shapes {
+                let rect = clipped.shape.visual_bounding_rect();
+                if !rect.is_finite() || rect.is_negative() {
+                    continue;
+                }
+                assert!(
+                    dock_rect.contains_rect(rect),
+                    "{width}×{height}: {rect:?} is outside the layout envelope {dock_rect:?} \
+                     (clip {:?})",
+                    clipped.clip_rect
+                );
+            }
+        }
+    }
+
+    /// The narrow preset's breakpoint: the normal one reaches the left column's minimum only with
+    /// margin, and the narrow one holds it at the smallest supported window.
+    #[test]
+    fn the_narrow_preset_is_where_the_normal_one_stops_fitting() {
+        let body = |w: f32| w - 2.0 * theme::SPACE_M;
+        // The breakpoint leaves the normal left column its minimum plus the rounding margin.
+        assert!(0.19 * body(NARROW_LAYOUT_BELOW_W) >= SIDE_COLUMN_MIN_W + 11.99);
+        // The Ferrous preset's 19 % left column is what the narrow one replaces…
+        assert!(0.19 * body(853.0) < SIDE_COLUMN_MIN_W);
+        // …and the narrow fraction holds it, with the right column and a usable canvas left over.
+        let left = NARROW_SIDE_FRAC * body(853.0);
+        assert!(left >= SIDE_COLUMN_MIN_W, "{left}");
+        let centre = body(853.0) - left;
+        let right = centre * RIGHT_SIDE_FRAC;
+        assert!(right >= CONTROLS_COLUMN_MIN_W, "{right}");
+        assert!(right >= MIXER_COLUMN_MIN_W, "{right}");
+        assert!(centre - right >= 300.0);
+    }
+
+    #[test]
+    fn the_narrow_preset_is_the_same_arrangement_as_ferrous() {
+        // Same docks, same tree shape, only the side fractions differ: a width reflow cannot lose a
+        // dock or a mode's canvas.
+        let mut f = Layout::from_preset(Preset::Ferrous);
+        let mut n = Layout::from_preset(Preset::Narrow);
+        f.close(Dock::Vertical);
+        n.close(Dock::Vertical);
+        assert_eq!(docks(&f), docks(&n));
+        assert_eq!(f.tree.iter_leaves().count(), n.tree.iter_leaves().count());
     }
 }

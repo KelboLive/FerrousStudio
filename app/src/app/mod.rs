@@ -384,8 +384,6 @@ pub struct FerrousApp {
     pace: Arc<FramePace>,
     /// Whether the Stats/Performance docks are open (the system monitor samples only then).
     sysmon_active: bool,
-    /// The restored window size has been checked (a tiny saved size is replaced, once).
-    window_checked: bool,
     selected: Option<u64>,
     /// Which canvas the Sources list's eye/transform commands edit (the Preview dock follows it).
     /// The output mode's primary at launch, and only where a canvas exists; see
@@ -425,6 +423,9 @@ pub struct FerrousApp {
     toasts: Vec<Toast>,
     update_check: crate::update::Checker,
     drag: Option<Drag>,
+    /// The transient placement `sync_drag_override` last published: (vertical, item). Kept so the
+    /// end of a gesture can take exactly that entry away again; the engine also expires it.
+    drag_override: Option<(bool, u64)>,
     rename: Option<Rename>,
     /// The audio mixer channel being renamed (its id) and the name being typed.
     mixer_rename: Option<(String, String)>,
@@ -478,6 +479,12 @@ pub struct FerrousApp {
     tick_wait: Option<Duration>,
     /// The modular dock layout (every card is a dock).
     layout: crate::layout::Layout,
+    /// The (narrow, simple) shape the built-in layout was last built for (`None` = never). A change
+    /// of either reflows it: a width class change, or Simple↔Advanced (which builds a preset).
+    shaped_for: Option<(bool, bool)>,
+    /// The loaded layout was the built-in default, not a saved one: only then is it reflowed by
+    /// width (a saved arrangement is the user's).
+    layout_from_preset: bool,
     /// Name typed into View → Saved layouts → Save current.
     layout_name: String,
     /// Test-only measurement affordance (`FERROUS_DOCK_SCRUB`): when set, the dock tree is replaced
@@ -552,6 +559,17 @@ pub struct FerrousApp {
     troubleshooting_filter: String,
     /// The interface zoom last given to egui (to notice Ctrl +/− presses).
     scale_applied: f32,
+    /// The zoom the OS window minimum was last sent for. `MinInnerSize` is translated to physical
+    /// pixels when it is sent, so a zoom change has to send it again (see `helpers`).
+    min_sent_for: f32,
+    /// The primary monitor's work area in points at startup: the ceiling for the window's default
+    /// and minimum sizes, and for the secondary windows. `None` when it could not be read.
+    work_area: Option<Vec2>,
+    /// The point minimum the window may keep: 960 × 600, or the work area where that is smaller.
+    window_floor: Vec2,
+    /// When the squeezed-window restore was last sent, so the per-frame check cannot repeat the
+    /// command while the OS applies it.
+    restored_at: Option<Instant>,
     /// Where template sources go once their size is known.
     pending_place: HashMap<u64, Place>,
     /// Last GoXLR detection (device names only; cheap to re-check periodically) and when it ran.
@@ -559,6 +577,13 @@ pub struct FerrousApp {
     goxlr_checked: std::time::Instant,
     /// Misses in a row: after a minute of them detection slows down (see `GOXLR_MISSES_BEFORE_BACKOFF`).
     goxlr_misses: u32,
+    /// The last audio-device notice the shell turned into a toast (see `device_notice_toasts`), so
+    /// a device that keeps failing says so once instead of every time the engine reports it again.
+    last_device_notice: Option<(ferrous_audio::DeviceKind, String)>,
+    /// The engine's per-slot device errors, in `device_states` order (input, output, monitoring).
+    /// Refreshed when a notice says one changed and while one is up; the mixer's built-in strips
+    /// show them (`audio_slot`). All `None` on a healthy machine.
+    audio_device_errors: [Option<String>; 3],
     /// The Soundboard pad being edited (its id), and a staged color-picker string.
     pad_editor: Option<String>,
     /// "While held" pads whose mouse button is down right now, to notice when it's released.
@@ -606,8 +631,27 @@ fn prefer_gpu_encoder(settings: &mut ferrous_core::Settings) {
     }
 }
 
+/// Keeps the OS window minimum in step with the point floor: sends `MinInnerSize(floor)` when the
+/// zoom the window is drawn at differs from the one the minimum was last translated with, and
+/// returns the zoom it is now sent for. One comparison per frame; a command only on a change.
+///
+/// egui translates `MinInnerSize` to physical pixels (`points × pixels_per_point`) when it is sent
+/// and never rescales it, so after a zoom change the OS minimum would still be the old ppp's — at
+/// 150 % a 960×600 pt floor would silently become 640×400 pt of content.
+fn sync_min_inner_size(ctx: &egui::Context, zoom: f32, sent_for: f32, floor: Vec2) -> f32 {
+    if (zoom - sent_for).abs() <= 0.001 {
+        return sent_for;
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(floor));
+    zoom
+}
+
 impl FerrousApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        work_area: Option<Vec2>,
+        window_floor: Vec2,
+    ) -> Self {
         let library = ferrous_core::library::Library::default_root();
         let active = library.active();
         let mut settings = library.load_profile(&active.profile);
@@ -675,8 +719,14 @@ impl FerrousApp {
         // the window is asleep (see `mixer::MeterWake` for why it is not a UI probe).
         let meter_wake = crate::mixer::MeterWake::spawn(cc.egui_ctx.clone(), engine.mixer());
         let layout = crate::layout::Layout::load_migrated(&mut settings.ui);
+        // A profile that has never saved a layout gets the width-appropriate built-in one on the
+        // first frame; an existing custom layout is the user's and is not reflowed (Simple mode,
+        // which is locked to the preset, always is). See `fit_builtin_layout`.
+        let layout_from_preset = settings.ui.layout.is_none();
         let mut app = Self {
             layout,
+            shaped_for: None,
+            layout_from_preset,
             layout_name: String::new(),
             dock_scrub: None,
             preview_px: (0, 0),
@@ -698,7 +748,6 @@ impl FerrousApp {
             last_scene_save: Instant::now(),
             ui_rate: None,
             pace,
-            window_checked: false,
             selected: None,
             edit_vertical,
             viewport: Vec2::new(1440.0, 880.0),
@@ -719,6 +768,7 @@ impl FerrousApp {
             toasts: Vec::new(),
             update_check: Default::default(),
             drag: None,
+            drag_override: None,
             rename: None,
             mixer_rename: None,
             clip_item: None,
@@ -782,10 +832,16 @@ impl FerrousApp {
             troubleshooting: false,
             troubleshooting_filter: String::new(),
             scale_applied: 1.0,
+            min_sent_for: 0.0,
+            work_area,
+            window_floor,
+            restored_at: None,
             pending_place: HashMap::new(),
             goxlr,
             goxlr_checked: std::time::Instant::now(),
             goxlr_misses,
+            last_device_notice: None,
+            audio_device_errors: [None, None, None],
             // The engine starts the monitor active; the first UI frame pauses it when no dock needs it.
             sysmon_active: true,
             pad_editor: None,
@@ -925,6 +981,8 @@ impl FerrousApp {
         if self.monitors.is_empty() {
             self.monitors = ferrous_capture::list_monitors();
         }
+        // A fixed 780 × 470 pt frame does not fit a 150 % display's work area; the dialog clamps it.
+        self.add_source.max_size = self.work_area;
         self.add_source.open();
     }
 
@@ -1175,6 +1233,26 @@ impl FerrousApp {
                 // egui drives studio mode itself and reads the engine's state directly.
                 EngineEvent::StudioModeStateChanged { .. }
                 | EngineEvent::CurrentPreviewSceneChanged { .. } => {}
+            }
+        }
+        // Audio-device notices (the engine's hot-plug watchdog): a device that was lost and fell
+        // back, came back, a refused switch, or one that kept failing and was given up on. Drained
+        // on every pass rather than on a timer of its own: the engine pushes one only when
+        // something changed, an empty drain allocates nothing, and a toast already arms the next
+        // wake. A hidden or minimised window keeps the engine's bounded queue until it is back.
+        let notices = self.engine.take_audio_device_notices();
+        let refresh_errors =
+            !notices.is_empty() || self.audio_device_errors.iter().any(Option::is_some);
+        for (text, error) in device_notice_toasts(notices, &mut self.last_device_notice) {
+            self.toast(text, error);
+        }
+        // The per-slot errors the mixer's strips explain themselves with. Every error the engine
+        // sets or clears publishes a notice, so the slots are read only when one arrived - and
+        // while an error is up, because a successful user switch clears one without a notice.
+        // A healthy frame therefore takes neither the read nor its allocation.
+        if refresh_errors {
+            for state in self.engine.mixer().device_states() {
+                self.audio_device_errors[audio_slot(state.kind)] = state.state.error;
             }
         }
         if let Some(outcome) = self.update_check.poll() {
@@ -1428,15 +1506,50 @@ impl FerrousApp {
         self.log_ui_rate(ctx);
     }
 
-    /// Writes how fast the window is being redrawn to the log every 15 s (a diagnostic for GPU use).
-    /// The window's size and position are restored from the last run. If that was saved while the
-    /// window was minimised or squeezed (a remote-desktop session can do it), Ferrous came back as a
-    /// 64x64 window in the corner every time: replace any size below the minimum with the default,
-    /// centred on the monitor.
-    fn fix_tiny_window(&mut self, ctx: &egui::Context) {
-        if self.window_checked {
+    /// Shapes the built-in layout for the window width, so nothing is cut at the small end of the
+    /// DPI range (150 % on 1280 × 800 leaves 853 × 501 pt). Below
+    /// [`crate::layout::NARROW_LAYOUT_BELOW_W`] the side columns get the width their fixed rows need
+    /// and the canvas gives up the rest.
+    ///
+    /// Only a built-in layout is touched: Simple mode is locked to the preset and always adapts; in
+    /// Advanced the first frame adapts a profile that never saved its own layout, and an existing
+    /// arrangement is adapted only while it still has the built-in shape (one dock per pane, none
+    /// floating) — a custom layout is the user's. Runs on the first frame, a width-class change and
+    /// a Simple↔Advanced switch; the steady state is one comparison per frame.
+    fn fit_builtin_layout(&mut self) {
+        let narrow = self.viewport.x < crate::layout::NARROW_LAYOUT_BELOW_W;
+        let simple = self.settings.ui.simple_mode;
+        if self.shaped_for == Some((narrow, simple)) {
             return;
         }
+        let first = self.shaped_for.is_none();
+        self.shaped_for = Some((narrow, simple));
+        let may = simple || (first && self.layout_from_preset) || self.layout.is_builtin_shape();
+        if !may {
+            return;
+        }
+        self.layout.fit_width(self.viewport.x, simple);
+        // The preset has no canvas for the mode; re-apply the docks the output mode wants (the same
+        // pair `layout_for_mode_change` gives on a mode switch).
+        let want = match self.settings.output {
+            OutputMode::Landscape => vec![crate::layout::Dock::Preview],
+            OutputMode::Vertical => vec![crate::layout::Dock::Vertical],
+            OutputMode::Both => vec![crate::layout::Dock::Preview, crate::layout::Dock::Vertical],
+        };
+        set_canvas_layout(&mut self.layout, &want, self.viewport.x);
+        log::info!(
+            "layout shaped for a {:.0} pt window: {}",
+            self.viewport.x,
+            if narrow { "narrow" } else { "default" }
+        );
+    }
+
+    /// Keeps the window at or above the point floor. The floor is `min(960×600, work area)`; the
+    /// OS minimum is in physical pixels, and a saved UI zoom or a move to a higher-DPI monitor can
+    /// leave the window below it in points (the zoom change re-sends `MinInnerSize`; this is the
+    /// guard for the frames before that lands, and for a window the desktop squeezed). A comparison
+    /// every frame; a viewport command only while it is below, at most once every two seconds.
+    fn fix_tiny_window(&mut self, ctx: &egui::Context) {
         let (inner, monitor, minimized) = ctx.input(|i| {
             (
                 i.viewport().inner_rect,
@@ -1445,25 +1558,42 @@ impl FerrousApp {
             )
         });
         let Some(r) = inner else { return };
-        self.window_checked = true;
-        if minimized == Some(true) || (r.width() >= 960.0 && r.height() >= 600.0) {
+        if minimized == Some(true) {
+            self.restored_at = None;
             return;
         }
-        let size = egui::vec2(1440.0, 860.0);
+        let floor = self.window_floor;
+        if r.width() + 0.5 >= floor.x && r.height() + 0.5 >= floor.y {
+            self.restored_at = None;
+            return;
+        }
+        if self
+            .restored_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.restored_at = Some(Instant::now());
+        // Restore to the default, clamped to the work area and never below the floor: the same
+        // points the floor is expressed in (1440 × 860 pt would be 2160 × 1290 px at a 150 % zoom).
+        let size = crate::clamp_size(egui::vec2(1440.0, 860.0), self.work_area).max(floor);
         log::info!(
-            "window restored at {:.0}x{:.0}; resetting it to {:.0}x{:.0}",
+            "window at {:.0}x{:.0} pt is below the {:.0}x{:.0} pt floor; restoring to {:.0}x{:.0}",
             r.width(),
             r.height(),
+            floor.x,
+            floor.y,
             size.x,
             size.y
         );
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-        if let Some(m) = monitor {
+        if let Some(m) = monitor.filter(|m| m.x.is_finite() && m.y.is_finite()) {
             let pos = ((m - size) / 2.0).max(egui::Vec2::ZERO);
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
         }
     }
 
+    /// Writes how fast the window is being redrawn to the log every 15 s (a diagnostic for GPU use).
     fn log_ui_rate(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let passes = ctx.cumulative_pass_nr();
@@ -2689,6 +2819,11 @@ impl FerrousApp {
         let mut toggle_layout = false;
         let mut toggle_group: Option<String> = None;
         let mut start_rename: Option<String> = None;
+        // The engine's per-slot device errors, for the built-in strips: a mic the engine gave up on
+        // is otherwise just silent, and "no device" does not say why. Taken before the card's
+        // closure because a strip's `&mut` borrow covers `self.strips`; all `None` on a healthy
+        // frame, so the clone allocates nothing.
+        let device_errors = self.audio_device_errors.clone();
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             widgets::dock_title(ui, "Audio Mixer");
@@ -2918,7 +3053,22 @@ impl FerrousApp {
                                         .size()
                                         .x
                                     });
-                                    if !ch.active() && ui.available_width() > name_w + 70.0 {
+                                    // A slot the engine gave up on explains itself here: without
+                                    // this the strip is just silent (the report was "silence with
+                                    // no explanation"). The hover carries the slot's own error
+                                    // sentence; "no device" is what is left when there is none.
+                                    let slot_error = strip_audio_slot(&ch.id)
+                                        .and_then(|slot| device_errors[slot].as_deref());
+                                    if let Some(error) = slot_error {
+                                        if ui.available_width() > name_w + 70.0 {
+                                            ui.label(
+                                                RichText::new("device error")
+                                                    .small()
+                                                    .color(theme::warn()),
+                                            )
+                                            .on_hover_text(error);
+                                        }
+                                    } else if !ch.active() && ui.available_width() > name_w + 70.0 {
                                         ui.label(
                                             RichText::new("no device")
                                                 .small()
@@ -4107,6 +4257,11 @@ impl FerrousApp {
             ctx.set_zoom_factor(want);
             self.scale_applied = want;
         }
+        // The floor is in points and the OS minimum in physical pixels: egui translates
+        // `MinInnerSize` when it is sent and never rescales it, so without this the point floor
+        // silently shrinks at 150 %. Re-sent whenever the zoom the window is actually drawn at
+        // changes, and once at startup; every other frame this is one comparison, not a command.
+        self.min_sent_for = sync_min_inner_size(ctx, z, self.min_sent_for, self.window_floor);
         // Animations Off also stops fades and sliding (it used to be a separate "Reduce motion").
         theme::sync_access(
             ctx,
@@ -4279,6 +4434,7 @@ impl eframe::App for FerrousApp {
         self.frames_seen = self.frames_seen.saturating_add(1);
         self.tick_wait = None;
         self.viewport = ui.ctx().content_rect().size();
+        self.fit_builtin_layout();
         self.fix_tiny_window(ui.ctx());
         // The window redraws at most `max_fps` times a second, however many things ask for a
         // repaint (preview frames, meters, input): on a 240 Hz display it otherwise drew ~190
@@ -4368,6 +4524,9 @@ impl eframe::App for FerrousApp {
                 .collect();
             self.settings_win.goxlr = self.goxlr.clone();
             self.settings_win.hotkey_status = self.hotkeys.status();
+            // The dialog's floor and default size are clamped to the display's usable area, so a
+            // 150 % display or a raised UI zoom cannot make it larger than the screen.
+            self.settings_win.work_area = self.work_area;
             // What this PC can do, for "reset to recommended" and the canvas warning. Cached inside
             // the engine (one probe per process), so this is a cheap read every frame.
             self.settings_win.facts = self.engine.hardware_facts();
@@ -5034,7 +5193,22 @@ impl egui_stack::TabViewer for DockViewer<'_> {
                 egui::pos2(body.left() - pad, body.top() - pad - theme::tab_height()),
                 egui::pos2(body.right() + pad, body.top() - pad),
             );
-            self.app.canvas_header_switch(ui, bar, *tab);
+            // One live control for the one `Settings.output`: the Preview owns it whenever that
+            // dock is open (in `Both` both headers are on screen), otherwise the canvas that is
+            // (a vertical-only layout closes the Preview). The other header echoes the same value
+            // read-only, so the two can never disagree - both read the one settings value.
+            let owner =
+                canvas_switch_owner(*tab, self.app.layout.is_open(crate::layout::Dock::Preview));
+            if owner == *tab {
+                self.app.canvas_header_switch(ui, bar, *tab);
+            } else {
+                canvas_output_echo_ui(
+                    ui,
+                    &self.app.settings,
+                    bar,
+                    egui::Id::new(("canvas_header_output_echo", tab.id())),
+                );
+            }
         }
         // The tab body paints the flat glass film; this adds the concept's top-to-bottom falloff
         // and lit top/left edge before the content, so it sits behind rows and controls.
@@ -5330,6 +5504,29 @@ fn capture_limit_ui_dxgi(ui: &mut egui::Ui, max_fps: &mut u32) {
     }
 }
 
+/// The hover sentence on a canvas header that only echoes the output-mode switch: the Preview
+/// dock's copy owns the control (see [`canvas_switch_owner`]).
+const CANVAS_ECHO_TIP: &str = "Change this in the Preview dock";
+
+/// The three segments' hover text in an echo header: one sentence, on every segment.
+const CANVAS_ECHO_TIPS: [Option<&str>; 3] = [Some(CANVAS_ECHO_TIP); 3];
+
+/// Which canvas dock's header carries the **live** output-mode switch while `canvas` is drawing:
+/// the Preview whenever it is open, otherwise the canvas itself (a vertical-only layout closes the
+/// Preview, and that header then owns the control).
+///
+/// Exactly one open canvas header owns it in every mode, so `Both` never has two live controls for
+/// one value. The other header draws [`canvas_output_echo_ui`]: the same `Settings.output`, read
+/// from the same settings, with no way to write it back.
+fn canvas_switch_owner(canvas: crate::layout::Dock, preview_open: bool) -> crate::layout::Dock {
+    use crate::layout::Dock;
+    if canvas == Dock::Preview || !preview_open {
+        canvas
+    } else {
+        Dock::Preview
+    }
+}
+
 /// The canvas header's whole output-mode control: the `Landscape · Vertical · Both` segments in
 /// their floating area over the header. Returns the mode the user picked, or `None`. Free so the
 /// headless tests can click the real control without building an engine; the header calls exactly
@@ -5340,6 +5537,26 @@ fn canvas_output_switch_ui(
     bar: Rect,
     id: egui::Id,
 ) -> Option<OutputMode> {
+    canvas_output_control(ui, settings, bar, id, false)
+}
+
+/// The read-only echo in the canvas header that does not own the switch: the same segments and the
+/// same selected mode, every segment disabled, and one hover sentence saying where the control is.
+/// It returns nothing, so it cannot write `Settings.output`; both headers read that one value, so
+/// they cannot disagree.
+fn canvas_output_echo_ui(ui: &mut egui::Ui, settings: &Settings, bar: Rect, id: egui::Id) {
+    let _ = canvas_output_control(ui, settings, bar, id, true);
+}
+
+/// [`canvas_output_switch_ui`]'s body; `echo` paints the same control read-only (see
+/// [`canvas_output_echo_ui`]).
+fn canvas_output_control(
+    ui: &mut egui::Ui,
+    settings: &Settings,
+    bar: Rect,
+    id: egui::Id,
+    echo: bool,
+) -> Option<OutputMode> {
     let font = theme::font_ui(theme::TYPE_BODY);
     let labels = ["Landscape", "Vertical", "Both"];
     let width = crate::settings_ui::segmented_width(ui, &labels, &font, theme::SPACE_L);
@@ -5348,18 +5565,28 @@ fn canvas_output_switch_ui(
         bar.center().y - theme::control_height() / 2.0,
     );
     let has_vertical = settings.video.vertical.is_some();
-    let sizes: Vec<String> = OutputMode::ALL
-        .iter()
-        .map(|mode| {
-            if *mode != OutputMode::Landscape && !has_vertical {
-                "Turn on the vertical canvas in Settings → Video → Canvas.".to_string()
-            } else {
-                crate::settings_ui::output_consequence_for(settings, *mode)
-            }
-        })
-        .collect();
-    let tips: Vec<Option<&str>> = sizes.iter().map(|size| Some(size.as_str())).collect();
-    let enabled = [true, has_vertical, has_vertical];
+    // A live control lists each choice's size; the echo has nothing to choose, so it builds none.
+    let sizes: Vec<String> = if echo {
+        Vec::new()
+    } else {
+        OutputMode::ALL
+            .iter()
+            .map(|mode| {
+                if *mode != OutputMode::Landscape && !has_vertical {
+                    "Turn on the vertical canvas in Settings → Video → Canvas.".to_string()
+                } else {
+                    crate::settings_ui::output_consequence_for(settings, *mode)
+                }
+            })
+            .collect()
+    };
+    let sized_tips: Vec<Option<&str>> = sizes.iter().map(|size| Some(size.as_str())).collect();
+    let tips: &[Option<&str>] = if echo { &CANVAS_ECHO_TIPS } else { &sized_tips };
+    let enabled = if echo {
+        [false, false, false]
+    } else {
+        [true, has_vertical, has_vertical]
+    };
     let selected = OutputMode::ALL
         .iter()
         .position(|mode| *mode == settings.output)
@@ -5380,7 +5607,7 @@ fn canvas_output_switch_ui(
                 &labels,
                 selected,
                 &enabled,
-                &tips,
+                tips,
                 font.clone(),
                 theme::control_height(),
             )
@@ -5472,6 +5699,52 @@ fn canvas_edit_switch_ui(
     picked
 }
 
+/// Which of the three device slots `kind` is, in `Mixer::device_states` order: the audio crate's
+/// own `DeviceKind::index` is private to it.
+fn audio_slot(kind: ferrous_audio::DeviceKind) -> usize {
+    use ferrous_audio::DeviceKind;
+    match kind {
+        DeviceKind::Input => 0,
+        DeviceKind::Output => 1,
+        DeviceKind::Monitor => 2,
+    }
+}
+
+/// The device slot a mixer strip plays from, for the two built-in channels.
+fn strip_audio_slot(id: &str) -> Option<usize> {
+    match id {
+        "mic" => Some(audio_slot(ferrous_audio::DeviceKind::Input)),
+        "desktop" => Some(audio_slot(ferrous_audio::DeviceKind::Output)),
+        _ => None,
+    }
+}
+
+/// The toasts one drained batch of engine device notices becomes: each notice's **own sentence**, in
+/// the order the engine published them, with a notice identical to the one shown last collapsed to
+/// nothing. `shown` is carried across frames by the shell, not reset per batch, so a device that
+/// keeps failing is reported once - and the first report for it is never dropped, because it is the
+/// one that sets `shown`.
+///
+/// Only a notice's own text is produced (one clone per notice to carry it in `shown`); an empty
+/// batch returns an empty `Vec` without touching the heap, which is the ordinary frame.
+fn device_notice_toasts(
+    notices: Vec<ferrous_audio::DeviceNotice>,
+    shown: &mut Option<(ferrous_audio::DeviceKind, String)>,
+) -> Vec<(String, bool)> {
+    let mut toasts = Vec::new();
+    for notice in notices {
+        if shown
+            .as_ref()
+            .is_some_and(|(kind, message)| *kind == notice.kind && *message == notice.message)
+        {
+            continue;
+        }
+        *shown = Some((notice.kind, notice.message.clone()));
+        toasts.push((notice.message, notice.error));
+    }
+    toasts
+}
+
 /// The eye's write on the canvas being edited. Vertical toggles that item's
 /// [`ferrous_core::VerticalPlacement`] (created from the automatic layout on first use) and leaves
 /// `SceneItem.visible` alone; landscape is the item's own visible flag and leaves the vertical
@@ -5512,9 +5785,95 @@ fn toggle_source_visibility(
 #[cfg(test)]
 mod tests {
     use super::{
-        hotkey_event, mixer_strip_row, pointer_need, HotkeyEvent, PointerNeed, MIXER_STRIP_MAX_W,
+        audio_slot, device_notice_toasts, hotkey_event, mixer_strip_row, pointer_need,
+        strip_audio_slot, HotkeyEvent, PointerNeed, MIXER_STRIP_MAX_W,
     };
     use std::time::Duration;
+
+    /// One engine device notice becomes exactly one toast, in the engine's own words. A repeat of
+    /// the notice already shown - in the same batch or on a later frame - is collapsed, so a
+    /// device that keeps failing is reported once and its **first** report is the one kept.
+    #[test]
+    fn a_device_notice_becomes_one_toast_and_a_repeat_is_collapsed() {
+        use ferrous_audio::{DeviceKind, DeviceNotice};
+        let failing = DeviceNotice {
+            kind: DeviceKind::Input,
+            message: "\"USB Microphone\" keeps returning a stream error after 5 reopens in a row; \
+                      not reopening it again. Check it in Windows sound settings, or choose \
+                      another device in Settings (microphone)"
+                .to_string(),
+            error: true,
+            serial: 7,
+        };
+        let mut shown = None;
+        // The engine collapses a consecutive run in its own ring; a repeat that survives a take
+        // (the ring was empty when the device failed the same way again) is still one report.
+        let toasts = device_notice_toasts(vec![failing.clone(), failing.clone()], &mut shown);
+        assert_eq!(toasts, vec![(failing.message.clone(), true)]);
+        // A later frame's repeat is the same report, not a second toast.
+        assert!(device_notice_toasts(vec![failing.clone()], &mut shown).is_empty());
+        // What was shown is the notice's own sentence, still naming the device.
+        let (kind, message) = shown.expect("the first notice is the one kept");
+        assert_eq!(kind, DeviceKind::Input);
+        assert!(message.contains("USB Microphone"), "{message}");
+    }
+
+    /// A notice that names a device keeps that label, and two devices' notices are two toasts: the
+    /// collapse is on the whole notice, never on the slot alone.
+    #[test]
+    fn a_notice_with_a_device_label_is_not_swallowed() {
+        use ferrous_audio::{DeviceKind, DeviceNotice};
+        let notice = |kind: DeviceKind, message: &str, serial: u64| DeviceNotice {
+            kind,
+            message: message.to_string(),
+            error: true,
+            serial,
+        };
+        let mic = notice(
+            DeviceKind::Input,
+            "\"USB Microphone\" was disconnected; using the system default \"Speakers\" until it \
+             comes back",
+            1,
+        );
+        let desk = notice(
+            DeviceKind::Output,
+            "\"Headphones (Realtek Audio)\" was disconnected; using the system default \
+             \"Speakers\" until it comes back",
+            2,
+        );
+        let mut shown = None;
+        let toasts = device_notice_toasts(vec![mic.clone(), desk.clone()], &mut shown);
+        assert_eq!(
+            toasts,
+            vec![(mic.message.clone(), true), (desk.message.clone(), true)],
+            "in the engine's order, one toast each"
+        );
+        assert!(toasts[0].0.contains("USB Microphone"));
+        assert!(toasts[1].0.contains("Headphones (Realtek Audio)"));
+    }
+
+    /// The mixer's two built-in strips are the two device slots; a soundboard or an extra input
+    /// has no engine slot of its own and never borrows one.
+    #[test]
+    fn the_mixers_device_rows_map_to_the_engine_slots() {
+        use ferrous_audio::DeviceKind;
+        assert_eq!(strip_audio_slot("mic"), Some(audio_slot(DeviceKind::Input)));
+        assert_eq!(
+            strip_audio_slot("desktop"),
+            Some(audio_slot(DeviceKind::Output))
+        );
+        assert_eq!(strip_audio_slot("soundboard"), None);
+        assert_eq!(strip_audio_slot("goxlr-1"), None);
+        // The three slots are distinct, so one error cannot land on another row.
+        assert_ne!(
+            audio_slot(DeviceKind::Input),
+            audio_slot(DeviceKind::Output)
+        );
+        assert_ne!(
+            audio_slot(DeviceKind::Output),
+            audio_slot(DeviceKind::Monitor)
+        );
+    }
 
     /// The source row's toggle column is fixed: three compact slots plus the 8 pt
     /// insets on both sides leave a name even in a narrow dock (the old layout let
@@ -5692,7 +6051,8 @@ mod tests {
 #[cfg(test)]
 mod switch_surface_tests {
     use super::{
-        apply_output_pick, canvas_edit_switch_ui, canvas_output_switch_ui, toggle_source_visibility,
+        apply_output_pick, canvas_edit_switch_ui, canvas_output_control, canvas_output_switch_ui,
+        canvas_switch_owner, toggle_source_visibility,
     };
     use eframe::egui::{self, pos2, vec2, Pos2, Rect};
     use ferrous_core::{OutputMode, SceneCollection, Settings, SourceConfig};
@@ -5793,6 +6153,35 @@ mod switch_surface_tests {
         (picked, out)
     }
 
+    /// The two canvas headers of `Both` in one pass: the Preview's live control and the Vertical's
+    /// read-only echo, at two separate places on screen.
+    const LIVE_BAR: Rect = Rect {
+        min: Pos2 { x: 40.0, y: 40.0 },
+        max: Pos2 { x: 460.0, y: 84.0 },
+    };
+    const ECHO_BAR: Rect = Rect {
+        min: Pos2 { x: 500.0, y: 200.0 },
+        max: Pos2 { x: 960.0, y: 244.0 },
+    };
+
+    fn run_both_headers(
+        ctx: &egui::Context,
+        settings: &Settings,
+        events: Vec<egui::Event>,
+    ) -> ((Option<OutputMode>, Option<OutputMode>), egui::FullOutput) {
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut picks = (None, None);
+        let mut out = ctx.run_ui(raw_input(events), |ui| {
+            ui.allocate_space(vec2(1000.0, 320.0));
+            picks.0 =
+                canvas_output_control(ui, settings, LIVE_BAR, egui::Id::new("live_test"), false);
+            picks.1 =
+                canvas_output_control(ui, settings, ECHO_BAR, egui::Id::new("echo_test"), true);
+        });
+        out.textures_delta.clear(); // no renderer in a test
+        (picks, out)
+    }
+
     fn find(text: &[(String, Rect)], needle: &str) -> Rect {
         text.iter()
             .find(|(label, _)| label == needle)
@@ -5856,6 +6245,103 @@ mod switch_surface_tests {
                 "the clicked segment became the selected one"
             );
         }
+    }
+
+    /// Exactly one open canvas header owns the live switch in every mode: the Preview's whenever it
+    /// is on screen (`Both`, or a vertical canvas opened by hand), otherwise the vertical canvas's
+    /// (the vertical-only layout closes the Preview). That is what makes two live controls for one
+    /// value impossible.
+    #[test]
+    fn each_mode_has_exactly_one_live_switch() {
+        use crate::layout::Dock;
+        let cases: [(OutputMode, &[Dock]); 3] = [
+            (OutputMode::Landscape, &[Dock::Preview]),
+            (OutputMode::Vertical, &[Dock::Vertical]),
+            (OutputMode::Both, &[Dock::Preview, Dock::Vertical]),
+        ];
+        for (mode, open) in cases {
+            let preview_open = open.contains(&Dock::Preview);
+            let owners: Vec<Dock> = open
+                .iter()
+                .copied()
+                .filter(|dock| canvas_switch_owner(*dock, preview_open) == *dock)
+                .collect();
+            assert_eq!(owners.len(), 1, "{mode:?}: one live control, not two");
+            if preview_open {
+                assert_eq!(owners[0], Dock::Preview, "{mode:?}");
+            }
+        }
+        // A vertical canvas reopened by hand next to the Preview: still the Preview's control.
+        let owners: Vec<Dock> = [Dock::Preview, Dock::Vertical]
+            .into_iter()
+            .filter(|dock| canvas_switch_owner(*dock, true) == *dock)
+            .collect();
+        assert_eq!(owners, vec![Dock::Preview]);
+    }
+
+    /// `Both`: the Preview header owns the switch, the Vertical header echoes it. The echo is not
+    /// clickable and both headers paint the one `Settings.output`, whatever it is.
+    #[test]
+    fn the_echo_header_shows_the_same_mode_and_cannot_write_it() {
+        let mut settings = Settings::default();
+        settings.video.vertical = Some((1080, 1920));
+        for mode in OutputMode::ALL {
+            settings.output = mode;
+            let ctx = egui::Context::default();
+            // Warm the floating areas: their first pass is still fading in.
+            let _ = run_both_headers(&ctx, &settings, Vec::new());
+            let (picked, out) = run_both_headers(&ctx, &settings, Vec::new());
+            assert_eq!(picked, (None, None), "a paint pass picks nothing");
+            let (text, filled) = painted(&out);
+            // One control per header: every segment is painted twice.
+            for label in ["Landscape", "Vertical", "Both"] {
+                let painted = text.iter().filter(|(text, _)| text == label).count();
+                assert_eq!(painted, 2, "{label} is painted once per header");
+            }
+            // Each header marks the same mode, and it is `Settings.output`.
+            for bar in [LIVE_BAR, ECHO_BAR] {
+                let here: Vec<Rect> = filled
+                    .iter()
+                    .copied()
+                    .filter(|rect| bar.contains(rect.center()))
+                    .collect();
+                assert_eq!(here.len(), 1, "{mode:?}: one selected segment per header");
+                let current = text
+                    .iter()
+                    .find(|(label, rect)| *label == label_of(mode) && bar.contains(rect.center()))
+                    .map(|(_, rect)| *rect)
+                    .expect("the selected mode's label");
+                assert!(
+                    (here[0].center().x - current.center().x).abs() < 1.5,
+                    "{mode:?}: both headers select the same mode"
+                );
+            }
+        }
+
+        // The echo's own segment writes nothing; the Preview's copy is the one live control.
+        let ctx = egui::Context::default();
+        settings.output = OutputMode::Both;
+        let _ = run_both_headers(&ctx, &settings, Vec::new());
+        let (_, out) = run_both_headers(&ctx, &settings, Vec::new());
+        let (text, _) = painted(&out);
+        let echo_landscape = text
+            .iter()
+            .find(|(label, rect)| label == "Landscape" && ECHO_BAR.contains(rect.center()))
+            .map(|(_, rect)| *rect)
+            .expect("the echo paints its segments");
+        let (picked, _) = run_both_headers(&ctx, &settings, click_events(echo_landscape.center()));
+        assert_eq!(picked, (None, None), "the echo is not a control");
+        let live_landscape = text
+            .iter()
+            .find(|(label, rect)| label == "Landscape" && LIVE_BAR.contains(rect.center()))
+            .map(|(_, rect)| *rect)
+            .expect("the live switch paints its segments");
+        let (picked, _) = run_both_headers(&ctx, &settings, click_events(live_landscape.center()));
+        assert_eq!(
+            picked,
+            (Some(OutputMode::Landscape), None),
+            "the Preview's copy writes the pick"
+        );
     }
 
     /// Without a vertical canvas the two modes that need it are painted but not clickable, and the
@@ -5991,5 +6477,59 @@ mod switch_surface_tests {
         ));
         assert_eq!(placement(&scenes, a), Some(true));
         assert!(item_visible(&scenes, a));
+    }
+}
+
+/// The window minimum is in points and the OS translates it to pixels once, at send time. These
+/// drive a real `egui::Context` and read the viewport commands it would hand to the window, so the
+/// "a zoom change re-applies the floor" rule is asserted without a window.
+#[cfg(test)]
+mod window_floor_tests {
+    use super::sync_min_inner_size;
+    use eframe::egui::{self, Vec2};
+
+    /// How many `MinInnerSize(floor)` commands this pass produced.
+    fn min_commands(out: &egui::FullOutput, floor: Vec2) -> usize {
+        out.viewport_output
+            .values()
+            .flat_map(|v| &v.commands)
+            .filter(|c| matches!(c, egui::ViewportCommand::MinInnerSize(size) if *size == floor))
+            .count()
+    }
+
+    fn pass(ctx: &egui::Context, sent: &mut f32, zoom: f32, floor: Vec2) -> egui::FullOutput {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            *sent = sync_min_inner_size(ui.ctx(), zoom, *sent, floor);
+        });
+        out.textures_delta.clear(); // no renderer in a test
+        out
+    }
+
+    /// Startup sends the floor once; an unchanged zoom sends nothing; any zoom change (Ctrl +/− or
+    /// the setting) sends it again with the same point value, which is what makes the floor stay
+    /// 960 × 600 pt at 150 % instead of shrinking to 640 × 400.
+    #[test]
+    fn a_zoom_change_re_sends_the_point_floor() {
+        let ctx = egui::Context::default();
+        let floor = Vec2::new(853.0, 501.0);
+        let mut sent = 0.0;
+
+        let out = pass(&ctx, &mut sent, 1.0, floor);
+        assert_eq!(min_commands(&out, floor), 1, "sent once at startup");
+        assert_eq!(sent, 1.0);
+
+        let out = pass(&ctx, &mut sent, 1.0, floor);
+        assert_eq!(min_commands(&out, floor), 0, "a comparison, not a command");
+
+        let out = pass(&ctx, &mut sent, 1.5, floor);
+        assert_eq!(min_commands(&out, floor), 1, "re-sent at 150 %");
+        assert_eq!(sent, 1.5);
+
+        let out = pass(&ctx, &mut sent, 1.5, floor);
+        assert_eq!(min_commands(&out, floor), 0);
+
+        let out = pass(&ctx, &mut sent, 1.0, floor);
+        assert_eq!(min_commands(&out, floor), 1, "re-sent back at 100 %");
+        assert_eq!(sent, 1.0);
     }
 }

@@ -175,6 +175,9 @@ pub struct State {
     picked: Option<u64>,
     pub name: String,
     pub visible: bool,
+    /// The area the fixed frame may use, in points (the primary monitor's work area). `None` = not
+    /// reported, and the frame keeps its designed size.
+    pub max_size: Option<Vec2>,
 }
 
 impl Default for State {
@@ -185,6 +188,7 @@ impl Default for State {
             picked: None,
             name: String::new(),
             visible: true,
+            max_size: None,
         }
     }
 }
@@ -244,7 +248,9 @@ pub fn show(ctx: &egui::Context, st: &mut State, cat: &Catalog) -> Outcome {
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .fixed_size([780.0, 470.0])
+        // A fixed 780 × 470 pt frame is 1170 × 705 px at 150 %; scale it down to the work area,
+        // keeping its shape.
+        .fixed_size(crate::fit_to_area(Vec2::new(780.0, 470.0), st.max_size))
         .show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 // ---- left: the list of types
