@@ -55,6 +55,37 @@ fn internal_entries_have_reasons() {
     }
 }
 
+/// The fields this build added to `Settings`: the helper's three toggles are real controls (the
+/// schema has them, as booleans with the window's labels), and the two markers are internal.
+#[test]
+fn the_new_settings_fields_are_registered() {
+    let labels = |path: &str| schema::schema().find(path).map(|f| f.label);
+    for (path, label, default) in [
+        ("ui.eric_dismissed", "Show Eric", false),
+        ("ui.eric_animated", "Animate Eric", true),
+        ("ui.eric_quips", "Eric's quips", true),
+    ] {
+        let field = schema::schema()
+            .find(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(field.kind, Kind::Bool, "{path}");
+        assert_eq!(labels(path), Some(label), "{path}");
+        assert_eq!(field.default, json!(default), "{path}");
+        assert!(!field.help.is_empty(), "{path} needs help text");
+        assert!(!field.keywords.is_empty(), "{path} needs search words");
+    }
+    // Markers, not controls: the schema marker and the first-run flag.
+    for path in ["schema_version", "ui.onboarding_done"] {
+        assert!(Schema::is_internal(path), "{path} must be internal");
+        assert!(
+            schema::schema().find(path).is_none(),
+            "{path} must have no control"
+        );
+    }
+    let internal = schema::schema_json()["internal"].as_array().unwrap().len();
+    assert_eq!(internal, INTERNAL.len());
+}
+
 #[test]
 fn defaults_come_from_settings_default() {
     let root = default_json();

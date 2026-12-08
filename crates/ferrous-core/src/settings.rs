@@ -114,6 +114,119 @@ impl EncoderSettings {
     }
 }
 
+/// One encoder family's presets: the FFmpeg names that share them, the names they accept, and the
+/// one a new profile gets. Mirrors `ferrous_encode::catalog` (which cannot be used from here: the
+/// catalog depends on this crate, not the other way round); `app/src/settings_ui.rs` has a parity
+/// test that fails the build if the two ever disagree.
+pub struct PresetFamily {
+    pub encoders: &'static [&'static str],
+    pub presets: &'static [&'static str],
+    pub default: &'static str,
+}
+
+const X26X_PRESETS: &[&str] = &[
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+];
+const NVENC_PRESETS: &[&str] = &["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+const QSV_PRESETS: &[&str] = &[
+    "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow",
+];
+const AMF_PRESETS: &[&str] = &["speed", "balanced", "quality"];
+const AMF_AV1_PRESETS: &[&str] = &["speed", "balanced", "quality", "high_quality"];
+const SVT_PRESETS: &[&str] = &[
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13",
+];
+const AOM_PRESETS: &[&str] = &["0", "1", "2", "3", "4", "5", "6", "7", "8"];
+const NO_PRESETS: &[&str] = &[];
+
+/// Every encoder `ferrous_encode::catalog` knows, with its presets and default.
+pub const PRESET_FAMILIES: &[PresetFamily] = &[
+    PresetFamily {
+        encoders: &["h264_nvenc", "hevc_nvenc", "av1_nvenc"],
+        presets: NVENC_PRESETS,
+        default: "p5",
+    },
+    PresetFamily {
+        encoders: &["h264_amf", "hevc_amf"],
+        presets: AMF_PRESETS,
+        default: "quality",
+    },
+    PresetFamily {
+        encoders: &["av1_amf"],
+        presets: AMF_AV1_PRESETS,
+        default: "quality",
+    },
+    PresetFamily {
+        encoders: &["h264_qsv", "hevc_qsv", "av1_qsv"],
+        presets: QSV_PRESETS,
+        default: "medium",
+    },
+    PresetFamily {
+        encoders: &[
+            "h264_d3d12va",
+            "hevc_d3d12va",
+            "av1_d3d12va",
+            "h264_vulkan",
+            "hevc_vulkan",
+            "av1_vulkan",
+            "h264_mf",
+            "hevc_mf",
+        ],
+        presets: NO_PRESETS,
+        default: "",
+    },
+    PresetFamily {
+        encoders: &["libx264"],
+        presets: X26X_PRESETS,
+        default: "veryfast",
+    },
+    PresetFamily {
+        encoders: &["libx265"],
+        presets: X26X_PRESETS,
+        default: "fast",
+    },
+    PresetFamily {
+        encoders: &["libsvtav1"],
+        presets: SVT_PRESETS,
+        default: "8",
+    },
+    PresetFamily {
+        encoders: &["libaom-av1"],
+        presets: AOM_PRESETS,
+        default: "6",
+    },
+];
+
+/// The presets `encoder` accepts and its default, or `None` for an encoder this build has no
+/// opinion on (a name the catalog does not know).
+pub fn preset_family(encoder: &str) -> Option<&'static PresetFamily> {
+    PRESET_FAMILIES
+        .iter()
+        .find(|family| family.encoders.contains(&encoder))
+}
+
+/// The preset `encoder` should use instead of `preset`, or `None` when there is nothing to correct.
+///
+/// A preset belongs to an encoder family: `p5` is not a name x264 knows and `veryfast` is not one
+/// NVENC does, yet both are what the other family's default writes. Empty means "the encoder's
+/// default" (`ferrous_encode::catalog::preset_number`), which is valid for every encoder, and an
+/// encoder this build does not know is left alone.
+pub fn preset_correction(encoder: &str, preset: &str) -> Option<&'static str> {
+    if preset.trim().is_empty() {
+        return None;
+    }
+    let family = preset_family(encoder)?;
+    (!family.presets.contains(&preset)).then_some(family.default)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioCodec {
     Aac,
@@ -264,7 +377,10 @@ impl Default for VideoSettings {
             conversion: ConversionMode::Auto,
             gpu_priority: true,
             zero_copy_encoding: true,
-            gpu_preview: false,
+            // The serde default (`default = "yes"`) has been `true` since the read-back path was
+            // measured at 19.3 % idle; this literal is what a *new* profile is created with, so it
+            // must agree with it (it lagged behind when the serde default changed).
+            gpu_preview: true,
             gpu_link_frames: false,
         }
     }
@@ -630,9 +746,157 @@ impl RecordingPreset {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// The profile format this build writes, and the marker [`Settings::schema_version`] carries.
+///
+/// `0` is every profile saved by a build that predates the marker: it has never been migrated.
+/// A document **newer** than this constant is never reinterpreted (a newer build may know defaults
+/// this one does not).
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// What this machine can do, for the few defaults whose right answer is not the same on every PC.
+///
+/// Filled by the engine (`Engine::hardware_facts`), which is the only place that can probe: the
+/// compositor knows the adapter, and `ferrous-nvenc`'s `Api::load` says whether NVIDIA's encoder
+/// driver is present. `ferrous-core` never probes anything itself, so a shell or a test can pass
+/// [`HardwareFacts::unknown`] and get exactly [`Settings::default`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HardwareFacts {
+    /// NVIDIA's encoder API loaded: the NVENC driver is present and new enough for this build. It
+    /// does not by itself prove a session will open (that needs the compositor's device), which is
+    /// why the first-run sheet still asks.
+    pub nvenc: bool,
+    /// The adapter the compositor draws on, as the renderer names it (`"GPU: NVIDIA GeForce RTX 4070
+    /// Ti SUPER (Dx12)"`, or `"CPU"`).
+    pub adapter: String,
+    /// The adapter's vendor, classified from that name.
+    pub vendor: GpuVendor,
+}
+
+impl HardwareFacts {
+    /// Nothing detected: no NVENC, no adapter name. This is the machine-independent profile
+    /// ([`Settings::default`]) and the answer for a caller that has not probed.
+    pub const fn unknown() -> Self {
+        Self {
+            nvenc: false,
+            adapter: String::new(),
+            vendor: GpuVendor::Unknown,
+        }
+    }
+
+    /// The vendor of an adapter from the renderer's description. A name match because the renderer
+    /// exposes the adapter's name and backend, not wgpu's vendor id.
+    pub fn vendor_of(adapter: &str) -> GpuVendor {
+        let name = adapter.to_ascii_lowercase();
+        if name.contains("nvidia") {
+            GpuVendor::Nvidia
+        } else if name.contains("amd") || name.contains("radeon") {
+            GpuVendor::Amd
+        } else if name.contains("intel") {
+            GpuVendor::Intel
+        } else if name.contains("microsoft") || name.contains("basic render") {
+            GpuVendor::Microsoft
+        } else if name.is_empty() || name.contains("cpu") {
+            GpuVendor::Unknown
+        } else {
+            GpuVendor::Other
+        }
+    }
+}
+
+/// The GPU vendor behind [`HardwareFacts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    /// Microsoft's software adapter (WARP / Basic Render Driver): no hardware encoder at all.
+    Microsoft,
+    Other,
+    /// Not probed, or the CPU compositor.
+    #[default]
+    Unknown,
+}
+
+impl GpuVendor {
+    /// The vendor's name for the first-run sheet.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nvidia => "NVIDIA",
+            Self::Amd => "AMD",
+            Self::Intel => "Intel",
+            Self::Microsoft => "Microsoft (software)",
+            Self::Other => "another vendor",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Whether `path` holds a profile file. A first run has none (`Settings::load_or_default` returns a
+/// fresh profile for a missing file), which is how the shell tells a new user from an existing one
+/// before the profile is ever written (see [`Settings::wants_onboarding`]).
+pub fn profile_exists(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// One schema migration a load applied to a profile (see [`Settings::load_or_default`]).
+///
+/// It is a note for the session, not part of the document: the log line and
+/// [`Settings::migration_note`] are how the shell tells the user, once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsMigration {
+    /// The version the document was written at.
+    pub from: u32,
+    /// The version this build writes ([`SCHEMA_VERSION`]).
+    pub to: u32,
+    /// The settings it moved to the new default, as `("key", "value")` pairs.
+    pub changed: Vec<(&'static str, &'static str)>,
+}
+
+impl SettingsMigration {
+    /// The log line's tail: `gpu_preview=true preview_max_fps=30`, or `no settings changed`.
+    pub fn summary(&self) -> String {
+        if self.changed.is_empty() {
+            return "no settings changed".to_string();
+        }
+        self.changed
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The same changes as a sentence, for [`Settings::migration_note`].
+    fn sentence(&self) -> String {
+        let mut parts = Vec::with_capacity(self.changed.len());
+        for (key, _) in &self.changed {
+            parts.push(match *key {
+                "gpu_preview" => "GPU preview is now on (the old default was off)",
+                "preview_max_fps" => {
+                    "the preview is now capped at 30 fps (the old default was uncapped)"
+                }
+                "stream.encoder.preset" => "the stream preset now matches its encoder",
+                "record.encoder.preset" => "the recording preset now matches its encoder",
+                other => return format!("{other} now has this version's default"),
+            });
+        }
+        parts.join(", ")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// The profile format this document was written at ([`SCHEMA_VERSION`]); `0` (an absent key)
+    /// means it predates the marker, so it has never been migrated.
+    ///
+    /// The field default is deliberately `0`: serde's container `default` would otherwise take the
+    /// value from `Settings::default()` (the *current* version) and an old file would look new.
+    #[serde(default)]
+    pub schema_version: u32,
+    /// What the last load migrated, if it had to. In memory only — a note for this session, never
+    /// written to the profile (see [`Settings::migration_note`]).
+    #[serde(skip)]
+    pub migration: Option<SettingsMigration>,
     pub video: VideoSettings,
     pub stream: StreamSettings,
     pub record: RecordSettings,
@@ -662,6 +926,30 @@ pub struct Settings {
     pub recording_presets: Vec<RecordingPreset>,
     #[serde(default)]
     pub soundboard: SoundboardSettings,
+}
+
+impl Default for Settings {
+    /// A profile this build creates is already at [`SCHEMA_VERSION`], so it is never migrated.
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            migration: None,
+            video: VideoSettings::default(),
+            stream: StreamSettings::default(),
+            record: RecordSettings::default(),
+            audio: AudioSettings::default(),
+            ffmpeg_path: String::new(),
+            replay: ReplaySettings::default(),
+            hotkeys: Vec::new(),
+            remote: RemoteSettings::default(),
+            destinations: Vec::new(),
+            links: Vec::new(),
+            cpu_mode: crate::cpu::CpuMode::default(),
+            ui: UiSettings::default(),
+            recording_presets: Vec::new(),
+            soundboard: SoundboardSettings::default(),
+        }
+    }
 }
 
 /// How a pad behaves on repeated presses (ignored by `Hold`).
@@ -833,8 +1121,22 @@ pub struct UiSettings {
     pub reduce_motion: bool,
     /// The first-run tour has been finished or skipped.
     pub tour_done: bool,
+    /// The first-run onboarding sheet (hardware, quality, summary) has been finished or skipped,
+    /// or this profile predates it: never shown again. A profile this build *creates* starts with
+    /// it false, so the sheet shows once; see `Settings::wants_onboarding`.
+    #[serde(default)]
+    pub onboarding_done: bool,
     /// Check for common problems when Start Recording / Start Streaming is clicked.
     pub preflight: bool,
+    /// Eric's "Don't show this again": his warnings and tips stay hidden, blockers never do.
+    #[serde(default)]
+    pub eric_dismissed: bool,
+    /// Draw Eric's idle sway, blinking and twitches. Off freezes him in a still pose.
+    #[serde(default = "yes")]
+    pub eric_animated: bool,
+    /// Show Eric's one-line quips above the plain explanation. Off leaves the plain text only.
+    #[serde(default = "yes")]
+    pub eric_quips: bool,
     /// The most times a second the Ferrous window redraws itself; 0 = no limit. Doesn't change the
     /// video's frame rate, only how often the interface (and its preview) is drawn.
     pub max_fps: u32,
@@ -888,7 +1190,11 @@ impl Default for UiSettings {
             meter_patterns: false,
             reduce_motion: false,
             tour_done: false,
+            onboarding_done: false,
             preflight: true,
+            eric_dismissed: false,
+            eric_animated: true,
+            eric_quips: true,
             max_fps: 60,
             mixer_collapsed_groups: Vec::new(),
             check_updates: true,
@@ -997,18 +1303,61 @@ impl Default for RemoteSettings {
 }
 
 impl Settings {
-    /// Loads settings, falling back to defaults (and logging) on any error so
-    /// a corrupt file never prevents the app from starting.
+    /// Loads settings, migrating an older profile **once** and falling back to defaults (and
+    /// logging) on any error so a corrupt file never prevents the app from starting.
+    ///
+    /// The migration marker is [`Settings::schema_version`]; a profile that predates it (`0`) is
+    /// brought to [`SCHEMA_VERSION`] and the migrated document is written back atomically (previous
+    /// save kept as `.json.bak`), so the next load is a plain read. A document already at (or
+    /// newer than) this build's version is never rewritten.
     pub fn load_or_default(path: &Path) -> Self {
-        let mut s = match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                // The last good save, if there is one, beats starting from scratch.
+        let mut s = Self::read_profile(path);
+        s.sanitize();
+        s
+    }
+
+    /// [`Self::load_or_default`] before `sanitize`, so every branch (including the previous-save
+    /// fallback) goes through the same range fixes.
+    fn read_profile(path: &Path) -> Self {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            // No profile yet: a fresh one is created at the current version, nothing to migrate.
+            Err(_) => return Self::default(),
+        };
+        match migration::load(&text) {
+            Ok((settings, write)) => {
+                if let Some((migrated, change)) = write {
+                    // Replace the file only through the atomic writer: a crash cannot leave half a
+                    // profile, and the pre-migration document is kept as the `.bak` (the same rule
+                    // as `save`). A failed write leaves the old file; the profile still loads
+                    // migrated and the next start migrates it again (the migration is idempotent).
+                    match crate::paths::write_atomic(path, &migrated, Some("json.bak")) {
+                        Ok(()) if change.from == change.to => {
+                            log::info!("settings: repaired: {}", change.summary())
+                        }
+                        Ok(()) => log::info!(
+                            "settings: migrated v{} -> v{}: {}",
+                            change.from,
+                            change.to,
+                            change.summary()
+                        ),
+                        Err(error) => log::warn!(
+                            "settings: could not write the migrated profile ({error}); \
+                             the old file is untouched and it will be migrated again next start"
+                        ),
+                    }
+                }
+                settings
+            }
+            Err(error) => {
+                // The last good save, if there is one, beats starting from scratch. It is migrated
+                // in memory only: the damaged file below is deliberately left alone.
                 if let Some(old) = std::fs::read_to_string(path.with_extension("json.bak"))
                     .ok()
-                    .and_then(|t| serde_json::from_str::<Self>(&t).ok())
+                    .and_then(|backup| migration::load(&backup).ok().map(|(s, _)| s))
                 {
                     let _ = std::fs::copy(path, path.with_extension("json.bad"));
-                    log::warn!("settings file is invalid ({e}); restored the previous save");
+                    log::warn!("settings file is invalid ({error}); restored the previous save");
                     return old;
                 }
                 // Keep the damaged file instead of silently overwriting it
@@ -1016,7 +1365,7 @@ impl Settings {
                 let bad = path.with_extension("json.bad");
                 let kept = std::fs::copy(path, &bad).is_ok();
                 log::warn!(
-                    "settings file is invalid ({e}); using defaults{}",
+                    "settings file is invalid ({error}); using defaults{}",
                     if kept {
                         format!(", the old file is kept as {}", bad.display())
                     } else {
@@ -1024,11 +1373,150 @@ impl Settings {
                     }
                 );
                 Self::default()
-            }),
-            Err(_) => Self::default(),
-        };
-        s.sanitize();
-        s
+            }
+        }
+    }
+
+    /// What the last load migrated, as one sentence the shell can show once, or `None` when the
+    /// profile was already current (or only its marker moved).
+    pub fn migration_note(&self) -> Option<String> {
+        let migration = self.migration.as_ref()?;
+        if migration.changed.is_empty() {
+            return None;
+        }
+        if migration.from == migration.to {
+            // A value repair at the current version (an encoder whose preset it does not accept):
+            // nothing moved between schema versions, so do not claim one did.
+            return Some(format!(
+                "Ferrous Studio corrected this profile: {}. Change it back in Settings if you had \
+                 set it yourself.",
+                migration.sentence()
+            ));
+        }
+        Some(format!(
+            "This profile was updated to version {}: {}. Change it back in Settings if you had set \
+             it yourself.",
+            migration.to,
+            migration.sentence()
+        ))
+    }
+
+    /// Applies the schema migration to this profile and to `document` in place: the version marker
+    /// is written and every value the migration moves changes in both, so a caller that hands a
+    /// profile to another shell writes exactly what [`Self::load_or_default`] would have.
+    ///
+    /// `None` when the document is already at this build's version, or **newer** than it (a newer
+    /// document is never reinterpreted: the caller decides whether to refuse it or leave it alone).
+    ///
+    /// This is the one implementation: `load_or_default` calls it, and the Qt shell's profile import
+    /// (`ferrous-migrate-ffi`) calls it instead of re-deriving the defaults, so the two shells can
+    /// never disagree about what a profile version means.
+    pub fn migrate(&mut self, document: &mut serde_json::Value) -> Option<SettingsMigration> {
+        migration::apply(self, document)
+    }
+
+    /// The encoder family and preset a machine with/without NVENC should use. The one place the
+    /// pair is decided, so [`Self::recommended`], [`Self::restore_recommended`] and the first-run
+    /// sheet cannot disagree.
+    ///
+    /// `h264_nvenc` + `p5` when NVIDIA's encoder is there: the measured zero-copy path (in-process
+    /// NVENC, no CPU conversion, no read-back — `PIPELINE-REBUILD-BRIEF` D1/D2, `GPU-BUDGET`). Plain
+    /// `libx264` + `veryfast` otherwise: the portable choice that works on every machine and is the
+    /// one this build has always shipped. HEVC/AV1 are offered in Settings, not chosen for you:
+    /// H.264 plays everywhere and every streaming service accepts it.
+    pub const fn encoder_for(nvenc: bool) -> (&'static str, &'static str) {
+        if nvenc {
+            ("h264_nvenc", "p5")
+        } else {
+            ("libx264", "veryfast")
+        }
+    }
+
+    /// The profile a **new machine** gets: [`Self::default`] with the hardware-gated fields set for
+    /// `facts`. Pure — the caller probes the machine (the engine's `hardware_facts`) and passes the
+    /// answer in; nothing here touches the engine, the GPU or a file.
+    ///
+    /// Only the encoder family and its preset differ by machine (both outputs); everything else in
+    /// the profile is the same on every PC. `recommended(&HardwareFacts::unknown())` is exactly
+    /// [`Self::default`], so a caller with no probe gets today's profile.
+    pub fn recommended(facts: &HardwareFacts) -> Self {
+        let mut settings = Self::default();
+        settings.set_encoder_for(facts.nvenc);
+        settings
+    }
+
+    /// Whether this profile should get the first-run onboarding sheet. `profile_existed` is
+    /// [`profile_exists`]'s answer for the profile file at startup: an existing profile is never
+    /// shown the sheet (it predates it), and a profile it was finished or skipped on is not either.
+    pub fn wants_onboarding(&self, profile_existed: bool) -> bool {
+        !profile_existed && !self.ui.onboarding_done
+    }
+
+    /// Rewrites a preset the encoder does not accept to that encoder's catalog default, and returns
+    /// the paths it changed with the values they now hold.
+    ///
+    /// This is the same rule the Settings editor applies when the encoder changes
+    /// ([`preset_correction`]); the load path runs it once for profiles saved while the two could
+    /// drift (`h264_nvenc` with x264's `veryfast`: FFmpeg then rejects `-preset veryfast`, and the
+    /// recording dies at start). A preset the encoder lists, and an empty preset ("the encoder's
+    /// default"), are left alone.
+    pub fn repair_encoder_presets(&mut self) -> Vec<(&'static str, &'static str)> {
+        let mut changed = Vec::new();
+        for (path, encoder) in [
+            ("stream.encoder.preset", &mut self.stream.encoder),
+            ("record.encoder.preset", &mut self.record.encoder),
+        ] {
+            if let Some(default) = preset_correction(&encoder.encoder, &encoder.preset) {
+                encoder.preset = default.to_string();
+                changed.push((path, default));
+            }
+        }
+        changed
+    }
+
+    /// Moves the hardware-gated fields that are **still at the portable default** to this machine's
+    /// recommended value, and leaves everything else alone: a value the user has chosen (a different
+    /// encoder, a preset of their own) is never touched. Returns the paths it changed, for the
+    /// "Restored: …" line.
+    ///
+    /// This is the existing-user counterpart of [`Self::recommended`]: opt-in, from Settings, and
+    /// limited to the fields a machine can change the right answer for.
+    pub fn restore_recommended(&mut self, facts: &HardwareFacts) -> Vec<&'static str> {
+        let (encoder, preset) = Self::encoder_for(facts.nvenc);
+        let portable = Self::default();
+        let mut changed = Vec::new();
+        for (path, current, default) in [
+            (
+                "stream.encoder",
+                &mut self.stream.encoder,
+                &portable.stream.encoder,
+            ),
+            (
+                "record.encoder",
+                &mut self.record.encoder,
+                &portable.record.encoder,
+            ),
+        ] {
+            let untouched = current.encoder == default.encoder && current.preset == default.preset;
+            let different = current.encoder != encoder || current.preset != preset;
+            if untouched && different {
+                current.encoder = encoder.to_string();
+                current.preset = preset.to_string();
+                changed.push(path);
+            }
+        }
+        changed
+    }
+
+    /// Sets the hardware-gated pair on both outputs (see [`Self::encoder_for`]): what
+    /// [`Self::recommended`] applies and what the first-run sheet re-applies when the answer to
+    /// "do you have an NVIDIA GPU?" changes.
+    pub fn set_encoder_for(&mut self, nvenc: bool) {
+        let (encoder, preset) = Self::encoder_for(nvenc);
+        for output in [&mut self.stream.encoder, &mut self.record.encoder] {
+            output.encoder = encoder.to_string();
+            output.preset = preset.to_string();
+        }
     }
 
     /// Puts hand-edited or damaged values back into a range the rest of the
@@ -1174,6 +1662,772 @@ pub const STREAM_SERVICES: &[(&str, &str)] = &[
     ("TikTok LIVE", ""),
     ("Custom", ""),
 ];
+
+/// The settings schema: one idempotent step per profile version.
+///
+/// **Why a version and not a per-field "have I migrated this?" flag.** A field default cannot tell
+/// "never written" from "written with the old default", and a flag per field would multiply. One
+/// integer on the document answers "has this profile been through the current migration?" in one
+/// place, is written with the document, and a build that knows a newer version refuses to touch it.
+///
+/// **The presence rule.** The marker is only half of it: whether a *value* was ever chosen needs the
+/// raw JSON, because `serde`'s `default` cannot tell an absent key from a present one. `load` keeps
+/// the parsed document (`serde_json::Value`) beside the `Settings` and asks it
+/// (`/video/gpu_preview`, `/ui/preview_max_fps`) for **presence**:
+///
+/// | in a `v0` profile | reads as | migrated to | recorded |
+/// |---|---|---|---|
+/// | key absent | never expressed a preference (serde's own default is already the new value) | the new default | no |
+/// | key present, old default (`false` / `0`) | what the old build wrote on **every** save | the new default | yes |
+/// | key present, anything else | the user's own value | untouched | no |
+///
+/// A pre-marker profile cannot be read any other way: the old build serialised the whole struct, so
+/// its `gpu_preview` was `false` whether the box was never touched or deliberately unticked, and the
+/// two files are byte-identical. The migration therefore moves the *old default* (the measured
+/// read-back path, `GPU-BUDGET.md`, `POLISH-LEDGER.md` §1) and says so: one `log::info!` line and
+/// [`Settings::migration_note`], which the shell can show once with the Settings page behind it.
+/// Once the marker is written the value is the user's for good: a `v1` profile keeps
+/// `gpu_preview: false` and `preview_max_fps: 0` exactly as written.
+mod migration {
+    use super::{preset_correction, Settings, SettingsMigration, SCHEMA_VERSION};
+    use serde_json::Value;
+
+    /// Parses `text` and applies every migration and repair the document needs. `Some` carries the
+    /// text to write back and what changed.
+    pub(super) fn load(
+        text: &str,
+    ) -> Result<(Settings, Option<(String, SettingsMigration)>), serde_json::Error> {
+        let mut document: Value = serde_json::from_str(text)?;
+        let mut settings: Settings = serde_json::from_str(text)?;
+        let Some(change) = apply(&mut settings, &mut document) else {
+            return Ok((settings, None));
+        };
+        settings.migration = Some(change.clone());
+        // The document, not the struct, is written: an unknown key a hand-edited (or newer) profile
+        // carries survives the migration, and the app's own next save normalises it.
+        let text = serde_json::to_string_pretty(&document)?;
+        Ok((settings, Some((text, change))))
+    }
+
+    /// v0 -> v1 and any later step, plus the encoder/preset repair (which is not version-gated).
+    /// `None` when the document is already current (or newer) and nothing needed repairing.
+    pub(super) fn apply(
+        settings: &mut Settings,
+        document: &mut Value,
+    ) -> Option<SettingsMigration> {
+        let from = settings.schema_version;
+        if from > SCHEMA_VERSION {
+            // A newer document is never reinterpreted.
+            return None;
+        }
+        let mut changed: Vec<(&'static str, &'static str)> = Vec::new();
+        if from < 1 {
+            // v1: the two defaults the measurements moved (`a98b95d`). Each is migrated only when it
+            // is the old default, and only when the key exists to say so is it reported as changed.
+            //
+            // A `false` here is the old default: the old build serialised the whole struct, so it is
+            // what a profile that never touched the box holds *and* what a deliberate off holds. It
+            // moves (the measurements above make it the product default) and is reported, so the
+            // user can put it back. An absent key needs no work: serde's `default = "yes"` already
+            // read it as this version's value and no preference was ever expressed to report.
+            if let Some(Value::Bool(false)) = document.pointer("/video/gpu_preview") {
+                settings.video.gpu_preview = true;
+                put(document, &["video", "gpu_preview"], Value::Bool(true));
+                changed.push(("gpu_preview", "true"));
+            }
+            // `0` is the old default ("follow the canvas"); any other cap is the user's and stays.
+            if document
+                .pointer("/ui/preview_max_fps")
+                .and_then(Value::as_u64)
+                == Some(0)
+            {
+                settings.ui.preview_max_fps = 30;
+                put(document, &["ui", "preview_max_fps"], Value::from(30));
+                changed.push(("preview_max_fps", "30"));
+            }
+        }
+        // Not version-gated: a preset its encoder does not accept is wrong at every version (the
+        // engine's start funnel now patches it, but the profile must not hold the pairing either).
+        for (root, path, encoder) in [
+            (
+                "stream",
+                "stream.encoder.preset",
+                &mut settings.stream.encoder,
+            ),
+            (
+                "record",
+                "record.encoder.preset",
+                &mut settings.record.encoder,
+            ),
+        ] {
+            if let Some(default) = preset_correction(&encoder.encoder, &encoder.preset) {
+                encoder.preset = default.to_string();
+                put(document, &[root, "encoder", "preset"], Value::from(default));
+                changed.push((path, default));
+            }
+        }
+        if from == SCHEMA_VERSION && changed.is_empty() {
+            // Nothing moved and the version is already current: the document is not rewritten.
+            return None;
+        }
+        settings.schema_version = SCHEMA_VERSION;
+        if let Some(object) = document.as_object_mut() {
+            object.insert("schema_version".into(), Value::from(SCHEMA_VERSION));
+        }
+        Some(SettingsMigration {
+            from,
+            to: SCHEMA_VERSION,
+            changed,
+        })
+    }
+
+    /// Writes `value` at `path` in `document`, when that parent object is there (it always is for a
+    /// value that was just read from it).
+    fn put(document: &mut Value, path: &[&str], value: Value) {
+        let Some((last, parents)) = path.split_last() else {
+            return;
+        };
+        let mut here = document;
+        for key in parents {
+            let Some(next) = here.get_mut(*key) else {
+                return;
+            };
+            here = next;
+        }
+        if let Some(object) = here.as_object_mut() {
+            object.insert((*last).into(), value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    /// A profile file in a directory of its own (tests run in parallel).
+    fn profile(tag: &str, text: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ferrous-migrate-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Default.json");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn on_disk(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn no_temp_file(path: &Path) {
+        let name = format!("{}.tmp", path.file_name().unwrap().to_string_lossy());
+        assert!(
+            !path.with_file_name(name).exists(),
+            "the atomic write left a .tmp file behind"
+        );
+    }
+
+    /// A profile from before the marker (`v0`) whose keys are absent: nobody ever expressed a
+    /// preference there, and `serde`'s own defaults are already the new ones. The marker is what
+    /// moves, and the document gains nothing else.
+    #[test]
+    fn a_v0_profile_without_the_keys_moves_to_the_current_version() {
+        let path = profile(
+            "absent",
+            r#"{"video":{"fps":50},"ui":{"preview_enabled":true}}"#,
+        );
+        let s = Settings::load_or_default(&path);
+        assert_eq!(s.schema_version, SCHEMA_VERSION);
+        assert!(s.video.gpu_preview, "absent: serde's `default = \"yes\"`");
+        assert_eq!(s.ui.preview_max_fps, 30, "absent: the new default");
+        assert_eq!(s.video.fps, 50, "everything else is kept");
+        let migration = s.migration.as_ref().expect("the marker moved");
+        assert_eq!((migration.from, migration.to), (0, SCHEMA_VERSION));
+        assert!(migration.changed.is_empty(), "nothing a user had was moved");
+        assert!(
+            s.migration_note().is_none(),
+            "nothing to tell the user: no value moved"
+        );
+        let disk = on_disk(&path);
+        assert_eq!(disk["schema_version"].as_u64(), Some(SCHEMA_VERSION as u64));
+        assert_eq!(disk["video"]["fps"], 50);
+        assert!(
+            disk["video"].get("gpu_preview").is_none(),
+            "an absent key is not materialised by the migration"
+        );
+        no_temp_file(&path);
+    }
+
+    /// The case this exists for: a real pre-marker profile. The old build wrote `false` and `0` on
+    /// every save, so those are the old defaults - they move, and the move is reported (log line and
+    /// [`Settings::migration_note`]), because the file alone cannot prove a deliberate `false`.
+    #[test]
+    fn the_old_defaults_are_migrated_and_reported() {
+        let path = profile(
+            "old-defaults",
+            r#"{"video":{"gpu_preview":false,"fps":60},"ui":{"preview_max_fps":0}}"#,
+        );
+        let s = Settings::load_or_default(&path);
+        assert!(s.video.gpu_preview);
+        assert_eq!(s.ui.preview_max_fps, 30);
+        let migration = s.migration.as_ref().expect("migrated");
+        assert_eq!(
+            migration.changed,
+            vec![("gpu_preview", "true"), ("preview_max_fps", "30")]
+        );
+        assert_eq!(migration.summary(), "gpu_preview=true preview_max_fps=30");
+        let note = s.migration_note().expect("a note the shell can show once");
+        assert!(note.contains("GPU preview"), "{note}");
+        assert!(note.contains("30 fps"), "{note}");
+        let disk = on_disk(&path);
+        assert_eq!(disk["video"]["gpu_preview"], true);
+        assert_eq!(disk["ui"]["preview_max_fps"], 30);
+        assert_eq!(disk["video"]["fps"], 60);
+        assert_eq!(disk["schema_version"].as_u64(), Some(SCHEMA_VERSION as u64));
+        no_temp_file(&path);
+    }
+
+    /// Each key is judged on its own: the value already at the new default is not reported, and a
+    /// value that is not the old default is never touched.
+    #[test]
+    fn each_key_is_judged_on_its_own() {
+        // gpu_preview absent (nothing to report), the fps cap at its old default 0 (migrated).
+        let s = Settings::load_or_default(&profile(
+            "fps-only",
+            r#"{"video":{"fps":60},"ui":{"preview_max_fps":0}}"#,
+        ));
+        assert!(s.video.gpu_preview);
+        assert_eq!(s.ui.preview_max_fps, 30);
+        assert_eq!(
+            s.migration.as_ref().unwrap().changed,
+            vec![("preview_max_fps", "30")]
+        );
+
+        // The old `false` (migrated), a cap the user set (kept).
+        let s = Settings::load_or_default(&profile(
+            "gpu-only",
+            r#"{"video":{"gpu_preview":false},"ui":{"preview_max_fps":144}}"#,
+        ));
+        assert!(s.video.gpu_preview);
+        assert_eq!(s.ui.preview_max_fps, 144, "a cap the user set is kept");
+        assert_eq!(
+            s.migration.as_ref().unwrap().changed,
+            vec![("gpu_preview", "true")]
+        );
+    }
+
+    /// Once the marker is written, an explicit `false` (or an explicit `0`) is the user's: a `v1`
+    /// profile is read exactly as written and never rewritten.
+    #[test]
+    fn a_current_profile_is_never_rewritten() {
+        let text = format!(
+            r#"{{"schema_version":{SCHEMA_VERSION},"video":{{"gpu_preview":false}},"ui":{{"preview_max_fps":0}}}}"#
+        );
+        let path = profile("current", &text);
+        let s = Settings::load_or_default(&path);
+        assert!(!s.video.gpu_preview, "a deliberate off stays off");
+        assert_eq!(s.ui.preview_max_fps, 0, "a deliberate 0 stays 0");
+        assert!(s.migration.is_none());
+        assert!(s.migration_note().is_none());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            text,
+            "a current profile is not rewritten"
+        );
+    }
+
+    /// A profile from a newer build is not reinterpreted by this one.
+    #[test]
+    fn a_newer_profile_is_not_reinterpreted() {
+        let text = format!(
+            r#"{{"schema_version":{},"video":{{"gpu_preview":false}}}}"#,
+            SCHEMA_VERSION + 1
+        );
+        let path = profile("newer", &text);
+        let s = Settings::load_or_default(&path);
+        assert!(!s.video.gpu_preview);
+        assert!(s.migration.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// A damaged profile falls back (to current defaults) without losing the file.
+    #[test]
+    fn a_damaged_profile_keeps_its_file() {
+        let path = profile("damaged", "{ this is not json");
+        let s = Settings::load_or_default(&path);
+        assert_eq!(s.schema_version, SCHEMA_VERSION);
+        assert!(s.video.gpu_preview);
+        assert_eq!(s.ui.preview_max_fps, 30);
+        assert!(s.migration.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{ this is not json",
+            "the damaged file is not overwritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("json.bad")).unwrap(),
+            "{ this is not json",
+            "and it is kept as .bad"
+        );
+        no_temp_file(&path);
+    }
+
+    /// Migrating once is enough: the second load is a plain read and writes nothing.
+    #[test]
+    fn the_migration_is_idempotent() {
+        let path = profile(
+            "once",
+            r#"{"video":{"gpu_preview":false},"ui":{"preview_max_fps":0}}"#,
+        );
+        let first = Settings::load_or_default(&path);
+        let migrated = std::fs::read_to_string(&path).unwrap();
+        let second = Settings::load_or_default(&path);
+        assert!(
+            second.migration.is_none(),
+            "the second load is a plain read"
+        );
+        assert!(second.migration_note().is_none());
+        assert_eq!(second.video.gpu_preview, first.video.gpu_preview);
+        assert_eq!(second.ui.preview_max_fps, first.ui.preview_max_fps);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            migrated,
+            "the file is not rewritten a second time"
+        );
+        no_temp_file(&path);
+    }
+
+    /// The write is the atomic one and keeps the pre-migration document as the `.bak`.
+    #[test]
+    fn the_write_is_atomic_and_keeps_the_previous_save() {
+        let before = r#"{"video":{"gpu_preview":false},"ui":{"preview_max_fps":0}}"#;
+        let path = profile("backup", before);
+        let _ = Settings::load_or_default(&path);
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("json.bak")).unwrap(),
+            before,
+            "the pre-migration profile is the backup"
+        );
+        no_temp_file(&path);
+    }
+
+    /// A key this build does not know survives: the migration edits the document, not the struct.
+    #[test]
+    fn unknown_keys_survive_the_migration() {
+        let path = profile(
+            "unknown",
+            r#"{"video":{"gpu_preview":false},"ui":{"preview_max_fps":0},"from_the_future":{"x":[1,2]}}"#,
+        );
+        let _ = Settings::load_or_default(&path);
+        let disk = on_disk(&path);
+        assert_eq!(disk["from_the_future"]["x"][1], 2);
+        assert_eq!(disk["video"]["gpu_preview"], true);
+    }
+
+    /// A profile that pairs an encoder with another family's preset is corrected once, reported
+    /// through the one-time note, and written back; the second load is a plain read.
+    #[test]
+    fn a_mismatched_preset_is_corrected_once_and_reported() {
+        let text = format!(
+            r#"{{"schema_version":{SCHEMA_VERSION},"stream":{{"encoder":{{"encoder":"h264_nvenc","preset":"veryfast"}}}},"record":{{"encoder":{{"encoder":"libx264","preset":"p5"}}}}}}"#
+        );
+        let path = profile("preset", &text);
+        let s = Settings::load_or_default(&path);
+        assert_eq!(s.stream.encoder.preset, "p5");
+        assert_eq!(s.record.encoder.preset, "veryfast");
+        assert_eq!(s.schema_version, SCHEMA_VERSION);
+        let migration = s.migration.as_ref().expect("repaired");
+        assert_eq!(
+            (migration.from, migration.to),
+            (SCHEMA_VERSION, SCHEMA_VERSION),
+            "a value repair at the current version does not claim a version move"
+        );
+        assert_eq!(
+            migration.changed,
+            vec![
+                ("stream.encoder.preset", "p5"),
+                ("record.encoder.preset", "veryfast")
+            ]
+        );
+        let note = s.migration_note().expect("the note");
+        assert!(
+            note.starts_with("Ferrous Studio corrected this profile"),
+            "{note}"
+        );
+        assert!(
+            note.contains("the stream preset now matches its encoder"),
+            "{note}"
+        );
+        assert!(
+            note.contains("the recording preset now matches its encoder"),
+            "{note}"
+        );
+        let disk = on_disk(&path);
+        assert_eq!(disk["stream"]["encoder"]["preset"], "p5");
+        assert_eq!(disk["record"]["encoder"]["preset"], "veryfast");
+        assert_eq!(disk["schema_version"].as_u64(), Some(SCHEMA_VERSION as u64));
+
+        // Once: the second load changes nothing and does not rewrite the file.
+        let repaired = std::fs::read_to_string(&path).unwrap();
+        let again = Settings::load_or_default(&path);
+        assert!(again.migration.is_none());
+        assert!(again.migration_note().is_none());
+        assert_eq!(again.stream.encoder.preset, "p5");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), repaired);
+        no_temp_file(&path);
+    }
+
+    /// A profile whose presets already match their encoders is not rewritten at all.
+    #[test]
+    fn a_matching_profile_is_not_rewritten() {
+        let text = format!(
+            r#"{{"schema_version":{SCHEMA_VERSION},"stream":{{"encoder":{{"encoder":"h264_nvenc","preset":"p5"}}}},"record":{{"encoder":{{"encoder":"libx264","preset":"veryfast"}}}}}}"#
+        );
+        let path = profile("preset-ok", &text);
+        let s = Settings::load_or_default(&path);
+        assert!(s.migration.is_none());
+        assert!(s.migration_note().is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        no_temp_file(&path);
+    }
+
+    /// A preset the new encoder *does* list is not a mismatch, and an empty preset means "the
+    /// encoder's default", which every encoder accepts.
+    #[test]
+    fn a_listed_or_empty_preset_is_kept() {
+        let text = format!(
+            r#"{{"schema_version":{SCHEMA_VERSION},"stream":{{"encoder":{{"encoder":"libx265","preset":"veryfast"}}}},"record":{{"encoder":{{"encoder":"h264_nvenc","preset":""}}}}}}"#
+        );
+        let path = profile("preset-listed", &text);
+        let s = Settings::load_or_default(&path);
+        assert_eq!(
+            s.stream.encoder.preset, "veryfast",
+            "libx265 lists veryfast"
+        );
+        assert_eq!(s.record.encoder.preset, "", "empty = the encoder's default");
+        assert!(s.migration.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// A pre-marker profile needing both the v1 defaults and the preset repair gets one note.
+    #[test]
+    fn a_v0_profile_gets_the_defaults_and_the_preset_in_one_note() {
+        let path = profile(
+            "preset-v0",
+            r#"{"stream":{"encoder":{"encoder":"h264_nvenc","preset":"veryfast"}}}"#,
+        );
+        let s = Settings::load_or_default(&path);
+        assert_eq!(s.stream.encoder.preset, "p5");
+        assert_eq!(s.schema_version, SCHEMA_VERSION);
+        let migration = s.migration.as_ref().expect("migrated");
+        assert_eq!((migration.from, migration.to), (0, SCHEMA_VERSION));
+        assert_eq!(
+            migration.changed,
+            vec![("stream.encoder.preset", "p5")],
+            "the v1 defaults were already right, so only the preset moved"
+        );
+        let note = s.migration_note().expect("the note");
+        assert!(note.contains("updated to version"), "{note}");
+        assert!(note.contains("the stream preset"), "{note}");
+        assert_eq!(on_disk(&path)["stream"]["encoder"]["preset"], "p5");
+    }
+
+    #[test]
+    fn a_missing_profile_is_current_and_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("ferrous-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("New.json");
+        let s = Settings::load_or_default(&path);
+        assert_eq!(s.schema_version, SCHEMA_VERSION);
+        assert!(
+            s.video.gpu_preview,
+            "a fresh profile gets the measured default"
+        );
+        assert_eq!(s.ui.preview_max_fps, 30);
+        assert!(s.migration.is_none());
+        assert!(!path.exists(), "loading a missing profile writes nothing");
+        // And what it saves is already the current version, with no session note in the document.
+        s.save(&path).unwrap();
+        let disk = on_disk(&path);
+        assert_eq!(disk["schema_version"].as_u64(), Some(SCHEMA_VERSION as u64));
+        assert!(
+            disk.get("migration").is_none(),
+            "the migration note is never written to the profile"
+        );
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+
+    /// The family rule: a preset is a name its own encoder knows; another family's preset is
+    /// corrected to the default, a listed or empty one is kept, an unknown encoder is left alone.
+    #[test]
+    fn a_preset_belongs_to_an_encoder_family() {
+        assert_eq!(preset_correction("h264_nvenc", "p5"), None);
+        assert_eq!(preset_correction("h264_nvenc", "veryfast"), Some("p5"));
+        assert_eq!(preset_correction("hevc_nvenc", "p7"), None);
+        assert_eq!(preset_correction("libx264", "veryfast"), None);
+        assert_eq!(preset_correction("libx264", "p5"), Some("veryfast"));
+        assert_eq!(
+            preset_correction("libx265", "veryfast"),
+            None,
+            "libx265 lists veryfast even though its default is fast"
+        );
+        assert_eq!(preset_correction("libx265", "ultrafast"), None);
+        assert_eq!(preset_correction("h264_qsv", "medium"), None);
+        assert_eq!(preset_correction("h264_amf", "veryfast"), Some("quality"));
+        assert_eq!(preset_correction("av1_amf", "high_quality"), None);
+        assert_eq!(
+            preset_correction("h264_d3d12va", "p5"),
+            Some(""),
+            "an encoder with no presets at all"
+        );
+        assert_eq!(
+            preset_correction("h264_nvenc", ""),
+            None,
+            "empty means the encoder's default, which every encoder accepts"
+        );
+        assert_eq!(
+            preset_correction("some_new_encoder", "p5"),
+            None,
+            "an encoder this build does not know is left alone"
+        );
+    }
+
+    #[test]
+    fn every_family_is_coherent() {
+        let mut seen: Vec<&str> = Vec::new();
+        for family in PRESET_FAMILIES {
+            assert!(!family.encoders.is_empty(), "a family with no encoders");
+            assert!(
+                family.presets.contains(&family.default)
+                    || (family.presets.is_empty() && family.default.is_empty()),
+                "the default must be one of the presets: {:?}",
+                family.encoders
+            );
+            for encoder in family.encoders {
+                assert!(!seen.contains(encoder), "{encoder} is listed twice");
+                seen.push(encoder);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod defaults_tests {
+    use super::*;
+
+    /// The profile a **new user** gets, reviewed by hand. Every literal in `Default` is in here,
+    /// so a field that drifts from the intended first-run profile fails this test instead of
+    /// shipping silently: edit the fixture only together with the docs that justify it.
+    const NEW_USER: &str = include_str!("../tests/fixtures/new-user.json");
+    /// The same profile on a machine with NVIDIA's encoder (the one hardware-gated pair differs).
+    const NEW_USER_NVENC: &str = include_str!("../tests/fixtures/new-user-nvenc.json");
+
+    fn nvenc() -> HardwareFacts {
+        HardwareFacts {
+            nvenc: true,
+            adapter: "GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)".into(),
+            vendor: GpuVendor::Nvidia,
+        }
+    }
+
+    /// The fixture with the one machine-dependent field (the recording folder) put back, so the
+    /// golden test runs on any PC.
+    fn golden(text: &str) -> Settings {
+        let mut s: Settings = serde_json::from_str(text).expect("the fixture parses");
+        assert!(
+            s.record.folder.as_os_str().is_empty(),
+            "the fixture keeps a placeholder folder"
+        );
+        s.record.folder = Settings::default().record.folder;
+        s
+    }
+
+    fn paths(v: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, child) in map {
+                    let key = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    paths(child, &key, out);
+                }
+            }
+            _ => out.push(prefix.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_new_profile_is_the_reviewed_golden_profile() {
+        assert_eq!(Settings::default(), golden(NEW_USER));
+        // And the fixture names every field the type has: a field added later without updating the
+        // reviewed profile fails here rather than being silently defaulted for new users.
+        let mut want = Vec::new();
+        let mut have = Vec::new();
+        paths(
+            &serde_json::to_value(Settings::default()).unwrap(),
+            "",
+            &mut want,
+        );
+        paths(&serde_json::from_str(NEW_USER).unwrap(), "", &mut have);
+        want.sort();
+        have.sort();
+        assert_eq!(have, want, "the golden profile lists every settings field");
+    }
+
+    #[test]
+    fn the_recommended_profile_for_nvidia_is_the_reviewed_one() {
+        let recommended = Settings::recommended(&nvenc());
+        assert_eq!(recommended, golden(NEW_USER_NVENC));
+        // It differs from the portable profile in the hardware-gated fields and nowhere else.
+        let (a, b) = (Settings::default(), recommended);
+        assert_eq!(a.stream.encoder.encoder, "libx264");
+        assert_eq!(b.stream.encoder.encoder, "h264_nvenc");
+        assert_eq!(b.stream.encoder.preset, "p5");
+        let mut portable = serde_json::to_value(a).unwrap();
+        let mut nvidia = serde_json::to_value(b).unwrap();
+        for (doc, encoder, preset) in [
+            (&mut portable, "libx264", "veryfast"),
+            (&mut nvidia, "h264_nvenc", "p5"),
+        ] {
+            for output in ["stream", "record"] {
+                assert_eq!(doc[output]["encoder"]["encoder"], encoder);
+                assert_eq!(doc[output]["encoder"]["preset"], preset);
+            }
+        }
+        let (mut pa, mut pb) = (Vec::new(), Vec::new());
+        paths(
+            &serde_json::to_value(Settings::default()).unwrap(),
+            "",
+            &mut pa,
+        );
+        paths(
+            &serde_json::to_value(Settings::recommended(&nvenc())).unwrap(),
+            "",
+            &mut pb,
+        );
+        assert_eq!(pa, pb, "the same fields, hardware values only");
+    }
+
+    #[test]
+    fn unknown_facts_recommend_the_portable_profile() {
+        assert_eq!(
+            Settings::recommended(&HardwareFacts::unknown()),
+            Settings::default(),
+            "a caller that has not probed gets today's profile, never a guess"
+        );
+    }
+
+    #[test]
+    fn the_encoder_pair_is_the_one_the_evidence_names() {
+        assert_eq!(Settings::encoder_for(true), ("h264_nvenc", "p5"));
+        assert_eq!(Settings::encoder_for(false), ("libx264", "veryfast"));
+        let s = Settings::recommended(&nvenc());
+        for e in [&s.stream.encoder, &s.record.encoder] {
+            assert_eq!(
+                (e.encoder.as_str(), e.preset.as_str()),
+                ("h264_nvenc", "p5")
+            );
+            // Everything the encoder pair does not own is untouched.
+            assert_eq!(e.keyframe_interval_secs, 2);
+            assert_eq!(e.b_frames, 2);
+        }
+        assert_eq!(s.stream.encoder.rate_control, RateControl::Cbr);
+        assert_eq!(s.record.encoder.rate_control, RateControl::Quality);
+        assert!(s.video.zero_copy_encoding && s.video.gpu_preview);
+        assert_eq!(s.ui.preview_max_fps, 30);
+    }
+
+    #[test]
+    fn restore_recommended_leaves_a_chosen_encoder_alone() {
+        let mut s = Settings::default();
+        // A value the user chose (a different encoder) is never touched.
+        s.stream.encoder.encoder = "hevc_nvenc".into();
+        s.stream.encoder.preset = "p7".into();
+        assert_eq!(
+            s.restore_recommended(&nvenc()),
+            vec!["record.encoder"],
+            "only the untouched output moves"
+        );
+        assert_eq!(s.stream.encoder.encoder, "hevc_nvenc");
+        assert_eq!(s.record.encoder.encoder, "h264_nvenc");
+        // A preset of their own keeps the pair: the two are set together.
+        let mut s = Settings::default();
+        s.record.encoder.preset = "medium".into();
+        assert_eq!(s.restore_recommended(&nvenc()), vec!["stream.encoder"]);
+        assert_eq!(s.record.encoder.preset, "medium");
+        // Nothing to do on the portable profile, and nothing to do when already recommended.
+        assert!(Settings::default()
+            .restore_recommended(&HardwareFacts::unknown())
+            .is_empty());
+        assert!(Settings::recommended(&nvenc())
+            .restore_recommended(&nvenc())
+            .is_empty());
+    }
+
+    #[test]
+    fn the_first_run_sheet_is_for_new_profiles_only_and_only_once() {
+        let fresh = Settings::default();
+        assert!(
+            fresh.wants_onboarding(false),
+            "a new profile gets the sheet"
+        );
+        assert!(
+            !fresh.wants_onboarding(true),
+            "an existing profile never sees the sheet"
+        );
+        let mut done = fresh.clone();
+        done.ui.onboarding_done = true;
+        assert!(
+            !done.wants_onboarding(false),
+            "finished or skipped: never again"
+        );
+    }
+
+    #[test]
+    fn the_vendor_comes_from_the_adapter_name() {
+        assert_eq!(
+            HardwareFacts::vendor_of("GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)"),
+            GpuVendor::Nvidia
+        );
+        assert_eq!(
+            HardwareFacts::vendor_of("GPU: AMD Radeon RX 7900 XTX (Dx12)"),
+            GpuVendor::Amd
+        );
+        assert_eq!(
+            HardwareFacts::vendor_of("GPU: Intel(R) Arc(TM) A770 Graphics (Dx12)"),
+            GpuVendor::Intel
+        );
+        assert_eq!(
+            HardwareFacts::vendor_of("GPU: Microsoft Basic Render Driver (Dx12)"),
+            GpuVendor::Microsoft
+        );
+        assert_eq!(HardwareFacts::vendor_of("CPU"), GpuVendor::Unknown);
+        assert_eq!(HardwareFacts::vendor_of(""), GpuVendor::Unknown);
+        assert_eq!(
+            HardwareFacts::vendor_of("GPU: Apple M2 (Vulkan)"),
+            GpuVendor::Other
+        );
+    }
+
+    #[test]
+    fn a_profile_file_has_to_exist_to_count_as_an_existing_user() {
+        let dir = std::env::temp_dir().join(format!("ferrous-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Default.json");
+        assert!(!profile_exists(&path));
+        std::fs::write(&path, "{}").unwrap();
+        assert!(profile_exists(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 
 #[cfg(test)]
 mod tests {

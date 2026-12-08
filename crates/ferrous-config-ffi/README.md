@@ -162,9 +162,13 @@ Rules, in the order they are applied:
    (`not_an_option`), text limits (`too_long`, `control_chars`), multiselect masks
    (`empty_selection`, track bits 1 to 6), `size` pairs, list length (at most 64) and list items.
    Unknown paths are `unknown_field`.
-2. **Typed model**: the document must deserialise as `Settings`; failures are pinned to the deepest
+2. **Schema marker**: `schema_version` is an internal field (a document marker, not a control). A
+   profile from before the current schema is accepted - `ferrous-core` migrates it on its next load -
+   and a profile from a **newer** build is refused with `newer_version` on `schema_version`, naming
+   both versions, instead of silently dropping the fields this build does not know.
+3. **Typed model**: the document must deserialise as `Settings`; failures are pinned to the deepest
    path that breaks (`type`).
-3. **Cross-field**:
+4. **Cross-field**:
    - frame rate in `24 25 30 48 50 60 120 144`;
    - even width and height for the base, output, vertical, recording-size, destination and Link
      sizes (`odd_dimension`);

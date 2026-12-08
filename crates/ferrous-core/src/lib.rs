@@ -1,5 +1,6 @@
 //! Shared types for Ferrous: video frames, the scene model and user settings.
 
+pub mod capability;
 pub mod cpu;
 pub mod filters;
 pub mod frame;

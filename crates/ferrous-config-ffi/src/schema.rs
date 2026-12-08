@@ -220,6 +220,12 @@ pub struct Tab {
 /// Settings paths with no control in the Settings window, and why. Together with the schema this
 /// covers every leaf of `Settings::default()` exactly once.
 pub const INTERNAL: &[(&str, &str)] = &[
+    (
+        "schema_version",
+        "Settings schema marker (`ferrous_core::settings::SCHEMA_VERSION`): written and migrated by \
+         the core, not a setting. A newer one is refused by the validator, an older one is migrated \
+         on the next load.",
+    ),
     ("audio.desktop_volume", "Mixer fader, not a Settings control"),
     ("audio.mic_volume", "Mixer fader, not a Settings control"),
     ("audio.desktop_name", "Renamed from the mixer strip"),
@@ -266,6 +272,7 @@ pub const INTERNAL: &[(&str, &str)] = &[
     ("ui.simple_mode", "Simple/Advanced toggle in the shell"),
     ("ui.advanced_layout", "Parked layout while Simple mode is on"),
     ("ui.tour_done", "First-run flag"),
+    ("ui.onboarding_done", "First-run flag: the onboarding sheet was finished or skipped"),
     ("ui.mixer_collapsed_groups", "Mixer group collapse state"),
 ];
 
@@ -547,6 +554,21 @@ fn build_tabs() -> Vec<Tab> {
                         .help("Asks GitHub for the latest release shortly after launch.")
                         .affects(Restart)
                         .kw("upgrade newer version release github network startup"),
+                    // The helper (Eric) toggles. `show Eric` is the inverse of `ui.eric_dismissed`
+                    // in the window (the stored flag is "dismissed"), the same shape as OBS's
+                    // "don't show again" flags.
+                    Field::new("ui.eric_dismissed", "Show Eric", Kind::Bool)
+                        .help("Draw the helper in the corner of the window. Off hides him and his tips.")
+                        .affects(Cosmetic)
+                        .kw("eric helper character mascot hide show dismissed"),
+                    Field::new("ui.eric_animated", "Animate Eric", Kind::Bool)
+                        .help("Idle sway, blinking and twitches. Off freezes him in a still pose.")
+                        .affects(Cosmetic)
+                        .kw("eric helper animation motion idle sway blink"),
+                    Field::new("ui.eric_quips", "Eric's quips", Kind::Bool)
+                        .help("A one-line remark above the plain explanation. Off leaves the plain text only.")
+                        .affects(Cosmetic)
+                        .kw("eric helper quips remarks hints words"),
                 ],
             },
         ],

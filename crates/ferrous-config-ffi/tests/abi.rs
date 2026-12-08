@@ -269,6 +269,63 @@ fn unknown_fields_are_errors() {
     assert_eq!(errors_at(&r, "video.warp_drive"), ["unknown_field"]);
     let r = validate(&json!({"nonsense": 1}));
     assert_eq!(errors_at(&r, "nonsense"), ["unknown_field"]);
+    // Registering the settings fields this build added must not turn the validator into "anything
+    // goes": a near-miss of a real field and a made-up one under `ui` are still refused.
+    let r = validate(&json!({"ui": {"not_a_real_setting": true}}));
+    assert_eq!(
+        errors_at(&r, "ui.not_a_real_setting"),
+        ["unknown_field"],
+        "{r}"
+    );
+    let r = validate(&json!({"ui": {"eric_animate": true}}));
+    assert_eq!(errors_at(&r, "ui.eric_animate"), ["unknown_field"], "{r}");
+}
+
+/// A profile's settings schema marker: this build's version and older ones validate (the core
+/// migrates an older one on its next load); a newer one is refused with the version named, instead
+/// of silently dropping the fields this build does not know.
+#[test]
+fn the_settings_schema_version_is_accepted_old_and_refused_new() {
+    let current = ferrous_core::settings::SCHEMA_VERSION;
+    // This build's own defaults carry the current marker and validate.
+    let mut doc = defaults();
+    assert_eq!(doc["schema_version"], current);
+    assert_eq!(validate(&doc)["ok"], true);
+
+    // A profile from before the marker (or an older one): accepted, nothing to say.
+    doc["schema_version"] = json!(0);
+    assert_eq!(validate(&doc)["ok"], true, "{}", validate(&doc));
+    doc["schema_version"] = json!(current);
+    assert_eq!(validate(&doc)["ok"], true);
+
+    // A profile from a newer build: an explicit error naming both versions.
+    doc["schema_version"] = json!(current + 1);
+    let r = validate(&doc);
+    assert_eq!(r["ok"], false);
+    assert_eq!(errors_at(&r, "schema_version"), ["newer_version"], "{r}");
+    let message = r["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == "schema_version")
+        .unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        message.contains(&format!("schema {}", current + 1))
+            && message.contains(&format!("writes {current}")),
+        "{message}"
+    );
+
+    // A marker of the wrong type is the typed model's error, not an unknown field.
+    doc["schema_version"] = json!("one");
+    let r = validate(&doc);
+    assert_eq!(r["ok"], false);
+    assert!(
+        !errors_at(&r, "schema_version").contains(&"unknown_field".to_string()),
+        "{r}"
+    );
 }
 
 #[test]

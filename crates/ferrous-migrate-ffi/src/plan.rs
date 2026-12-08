@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use ferrous_core::settings::SCHEMA_VERSION;
+
 use crate::error::*;
 use crate::io::{self, Entry, Loaded, Locations, ReadFail};
 use crate::{collection, layout, ron, settings};
@@ -225,10 +227,16 @@ pub fn plan(
             match settings::convert(&l.text) {
                 Ok(c) => {
                     settings_sec["legacy_version"] = json!({
+                        "schema_version": c.schema_version,
+                        "current_schema_version": SCHEMA_VERSION,
                         "layout_rev": c.layout_rev,
                         "current_layout_rev": settings::KNOWN_LAYOUT_REV,
-                        "note": "Settings carry no schema version; ui.layout_rev is the only revision counter."
                     });
+                    settings_sec["migrated"] = json!(c
+                        .migrated
+                        .iter()
+                        .map(|(p, n)| json!({"path": p, "note": n}))
+                        .collect::<Vec<_>>());
                     settings_sec["will_default"] = json!(c.defaulted);
                     settings_sec["will_drop"] = json!(c.unknown);
                     settings_sec["invalid"] = json!(c.invalid);

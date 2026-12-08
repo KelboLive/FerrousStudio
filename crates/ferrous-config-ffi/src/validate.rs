@@ -87,6 +87,9 @@ struct Context {
 /// Keys that older files carry but that are not part of the serialised form any more.
 const LEGACY_ACCEPTED: &[&str] = &["ui.reduce_motion", "video.conversion"];
 
+/// The settings schema this build writes (`ferrous_core::settings::SCHEMA_VERSION`).
+const CURRENT_SCHEMA: u32 = ferrous_core::settings::SCHEMA_VERSION;
+
 /// Validates `text`, which must be a JSON object.
 pub fn validate_text(text: &str) -> Report {
     let mut r = Report::default();
@@ -122,6 +125,22 @@ pub fn validate_text(text: &str) -> Report {
     }
     let s = schema();
     walk_object(s, &value, "", &mut r);
+    // The profile's schema marker (an internal field, so `walk_object` accepted it). A profile from
+    // before the current schema is fine: `ferrous-core` migrates it on its next load, including the
+    // defaults the older build wrote. A profile from a **newer** build is refused here rather than
+    // silently losing the fields this build does not know.
+    if let Some(v) = value.get("schema_version").and_then(Value::as_u64) {
+        if v > u64::from(CURRENT_SCHEMA) {
+            r.err(
+                "schema_version",
+                "newer_version",
+                format!(
+                    "this profile was saved by a newer Ferrous Studio (settings schema {v}; this \
+                     build writes {CURRENT_SCHEMA}). Update Ferrous Studio to use it."
+                ),
+            );
+        }
+    }
     if !r.errors.is_empty() {
         return r;
     }

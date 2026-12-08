@@ -279,6 +279,70 @@ fn a_newer_version_is_refused_not_guessed() {
     assert!(!e.message.contains("LEGACY"));
 }
 
+/// The settings schema marker survives the round-trip: a document at this build's version comes out
+/// at the same version, with no session note (`Settings::migration`) anywhere in the output.
+#[test]
+fn the_settings_schema_version_survives_the_round_trip() {
+    let text = r#"{"schema_version":1,"video":{"gpu_preview":false,"fps":30}}"#;
+    let c = settings_of(text);
+    assert_eq!(c.schema_version, 1);
+    assert!(c.migrated.is_empty(), "nothing to migrate");
+    let out = serde_json::to_value(&c.settings).unwrap();
+    assert_eq!(out["schema_version"], 1);
+    assert!(
+        out.get("migration").is_none(),
+        "the session note is never carried"
+    );
+    // And the report says the same thing.
+    let report = c.report();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["current_schema_version"], serde_json::json!(1));
+}
+
+/// A profile from before the marker is brought to this build's version by the **same** step the egui
+/// shell runs: the converted settings are byte-identical to what `Settings::load_or_default` makes of
+/// the same file, and the two moved values are listed for the consent dialog.
+#[test]
+fn a_v0_profile_is_migrated_the_same_way_the_core_does() {
+    let c = settings_of(SETTINGS_REALISTIC);
+    assert_eq!(c.schema_version, 0, "the fixture predates the marker");
+    let paths: Vec<&str> = c.migrated.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(paths, ["video.gpu_preview", "ui.preview_max_fps"]);
+
+    // The egui shell's own load of the same bytes.
+    let dir = tmp("parity");
+    let path = put(&dir, "Default.json", SETTINGS_REALISTIC);
+    let core = Settings::load_or_default(&path);
+    assert_eq!(
+        serde_json::to_value(&c.settings).unwrap(),
+        serde_json::to_value(&core).unwrap(),
+        "the Qt import applies exactly the profile the egui shell would run with"
+    );
+    assert!(c.settings.video.gpu_preview);
+    assert_eq!(c.settings.ui.preview_max_fps, 30);
+    assert_eq!(c.settings.schema_version, 1);
+
+    // A second conversion of the converted output reports nothing and changes nothing.
+    let again = settings_of(&serde_json::to_string(&c.settings).unwrap());
+    assert!(again.migrated.is_empty() && again.adjusted.is_empty());
+    assert_eq!(again.schema_version, 1);
+    assert_eq!(
+        serde_json::to_value(&again.settings).unwrap(),
+        serde_json::to_value(&c.settings).unwrap()
+    );
+}
+
+/// A profile from a newer settings schema is refused, not reinterpreted: this converter drops the
+/// fields it does not know, which is the loss `Settings::load_or_default` refuses to risk.
+#[test]
+fn a_newer_settings_schema_is_refused() {
+    let e = settings::convert(r#"{"schema_version":99,"video":{"fps":30}}"#)
+        .err()
+        .unwrap();
+    assert_eq!(e.code, FERROUS_MIGRATE_E_VERSION);
+    assert!(e.message.contains("settings schema 99"), "{}", e.message);
+}
+
 #[test]
 fn corrupt_and_non_object_settings_are_refused() {
     let e = settings::convert(SETTINGS_CORRUPT).err().unwrap();
