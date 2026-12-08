@@ -25,7 +25,7 @@ base64.workspace = true
 rand = "0.10"
 url = "2"
 keyring = { version = "3", optional = true, features = ["windows-native"] }
-egui = { version = "0.37", default-features = false, optional = true }
+egui = { version = "0.38", default-features = false, optional = true }
 image = { workspace = true, optional = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
 prost = { version = "0.14", optional = true }
