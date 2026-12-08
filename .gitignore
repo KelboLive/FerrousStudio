@@ -21,3 +21,7 @@
 *.pfx
 *.pvk
 *.cer
+
+# WebView2 user-data written by the probes' throwaway profiles (cookies, storage) - never commit
+docs/wip/perf/**/webview/
+docs/wip/perf/**/crash-*.txt
