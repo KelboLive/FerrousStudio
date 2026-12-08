@@ -25,6 +25,8 @@ pub enum Cmd {
     OpenRecordings,
     Tour,
     Troubleshooting,
+    ReportProblem,
+    PasteImage,
     DuplicateSource,
     ToggleSourceVisible,
     RemoveSource,

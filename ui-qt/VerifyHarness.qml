@@ -3075,10 +3075,11 @@ Item {
                 break
             case 184:
                 // ---- Vertical canvas editor: plan, edit, validate, apply ----
-                // A dedicated two-source scene keeps the evidence deterministic:
+                // A dedicated three-source scene keeps the evidence deterministic:
                 // a test pattern (a graphic, placed as the background) below a
-                // display capture (the main picture). Both get a visible
-                // placement in `fit` mode.
+                // display capture (the main picture), plus a text source the plan
+                // cannot size (the "no picture yet" box the report was about).
+                // All three get a placement in `fit` mode.
                 dockLayout.dockPanel("mixer")
                 engineBridge.addScene("Vertical Verify")
                 {
@@ -3086,6 +3087,12 @@ Item {
                     engineBridge.setActiveScene(fixture)
                     engineBridge.addSource("test_pattern", "Vertical Bars")
                     engineBridge.addSource("display_capture", "Vertical Screen")
+                    // A source the plan cannot size (text is a graphic with no native size):
+                    // its row is the "no picture yet" state the owner's blank box was in, so
+                    // case 185 can prove it is drawn as a placeholder and stays pickable. If
+                    // the add is refused the case logs it and skips that assertion.
+                    console.log("[verify] vertical sizeless source:",
+                                engineBridge.addSource("text", "Vertical Caption"))
                     engineBridge.refreshCollection()
                     console.log("[verify] vertical fixture:", engineBridge.activeSceneName,
                                 "| scene:", fixture,
@@ -3129,6 +3136,127 @@ Item {
                                 "| canApply:", verticalBridge.canApply)
                     console.log("[verify] vertical moved placement:",
                                 verticalBridge.placementJson(root.verifyVerticalId))
+
+                    // The canvas the owner drags on. The overlay's own hit test
+                    // has to find the placed box at its centre: a drag that
+                    // lands on nothing (and therefore clears the selection) is
+                    // exactly what "can't move any vertical source" looked like.
+                    {
+                        const moved = verticalBridge.placements.filter(function (row) {
+                            return Number(row.itemId) === Number(root.verifyVerticalId)
+                        })
+                        const box = moved.length > 0 ? moved[0] : null
+                        const hasBox = box !== null && Number(box.width) > 0
+                                       && Number(box.height) > 0
+                                       && Number(box.visibleFraction) > 0
+                        if (hasBox) {
+                            const probeX = Math.min(
+                                Math.max(Number(box.x) + Number(box.width) / 2, 0),
+                                verticalBridge.canvasWidth - 1)
+                            const probeY = Math.min(
+                                Math.max(Number(box.y) + Number(box.height) / 2, 0),
+                                verticalBridge.canvasHeight - 1)
+                            const hitId = ctx.verticalPanel.canvasHitId(probeX, probeY)
+                            verifyAssert("vertical canvas: a drag inside the box reaches it ("
+                                         + Math.round(box.width) + "x"
+                                         + Math.round(box.height) + " at "
+                                         + Math.round(box.x) + "," + Math.round(box.y)
+                                         + " -> id " + hitId + ")",
+                                         hitId === Number(root.verifyVerticalId))
+                        } else {
+                            console.log("[verify] vertical canvas: no sized box to hit-test |",
+                                        box !== null
+                                        ? (box.hiddenReason + " " + Math.round(box.width) + "x"
+                                           + Math.round(box.height))
+                                        : "no row")
+                        }
+
+                        // The editor is told to treat the plan's states as
+                        // placement states: a row the plan leaves out, and a row
+                        // with no size yet, stay pickable (this is the fix; the
+                        // program canvas keeps hidden sources unhittable).
+                        const state = ctx.verticalPanel.canvasEditorState()
+                        verifyAssert("vertical canvas: the editor edits plan rows and can "
+                                     + "remove one (" + JSON.stringify(state) + ")",
+                                     state.editable && state.editPlacements && state.removable)
+                        const placeholder = ctx.verticalPanel.placeholderBox()
+                        verifyAssert("vertical canvas: a size-less placement has a drawable "
+                                     + "placeholder (" + placeholder.width + "x"
+                                     + placeholder.height + ")",
+                                     placeholder.width > 0 && placeholder.height > 0
+                                     && placeholder.width <= verticalBridge.canvasWidth
+                                     && placeholder.height <= verticalBridge.canvasHeight)
+                        // The blank box the report was about: a row the plan cannot size.
+                        // Its placeholder rect is what the surface draws and what the
+                        // overlay hit-tests, so the "no picture yet" box can be dragged.
+                        const sizeless = verticalBridge.placements.filter(function (row) {
+                            return row.hasSize !== true
+                        })
+                        if (sizeless.length > 0) {
+                            const row = sizeless[0]
+                            const hit = ctx.verticalPanel.canvasHitId(
+                                            Number(row.x) + placeholder.width / 2,
+                                            Number(row.y) + placeholder.height / 2)
+                            verifyAssert("vertical canvas: a placement with no picture yet is "
+                                         + "drawn and pickable (" + row.name + ", "
+                                         + placeholder.width + "x" + placeholder.height
+                                         + " at " + Math.round(row.x) + "," + Math.round(row.y)
+                                         + " -> id " + hit + ")",
+                                         hit === Number(row.itemId))
+                        } else {
+                            console.log("[verify] vertical canvas: the fixture has no size-less "
+                                        + "row; the placeholder hit path is not proven here")
+                        }
+                    }
+
+                    // Remove: the x in the box header, Delete/Backspace and the
+                    // row's Remove all stage the scene's own `visible: false`
+                    // (the plan is derived from the scene, so a placement cannot
+                    // be deleted; this is the representable "off this canvas").
+                    // Staged, so Apply writes it and Revert restores it.
+                    verifyAssert("vertical canvas: remove stages the placement off the canvas",
+                                      verticalBridge.setPlacementVisible(
+                                          root.verifyVerticalId, false)
+                                      && verticalBridge.dirty
+                                      && verticalBridge.placements.filter(function (row) {
+                                          return Number(row.itemId)
+                                                 === Number(root.verifyVerticalId)
+                                                 && row.visible === false
+                                                 && row.hiddenReason
+                                                    === "hidden_by_placement"
+                                      }).length === 1)
+                    // The removed box has to stay pickable: being stuck with an
+                    // invisible, un-draggable box is the state the owner's blank
+                    // canvas was in. The overlay re-hits it while it is hidden.
+                    {
+                        const removed = verticalBridge.placements.filter(function (row) {
+                            return Number(row.itemId) === Number(root.verifyVerticalId)
+                        })
+                        const box = removed.length > 0 ? removed[0] : null
+                        if (box !== null && Number(box.width) > 0 && Number(box.height) > 0) {
+                            const probeX = Math.min(
+                                Math.max(Number(box.x) + Number(box.width) / 2, 0),
+                                verticalBridge.canvasWidth - 1)
+                            const probeY = Math.min(
+                                Math.max(Number(box.y) + Number(box.height) / 2, 0),
+                                verticalBridge.canvasHeight - 1)
+                            verifyAssert("vertical canvas: a removed placement is still "
+                                         + "hit-testable on the canvas",
+                                         ctx.verticalPanel.canvasHitId(probeX, probeY)
+                                         === Number(root.verifyVerticalId))
+                        }
+                    }
+                    verifyAssert("vertical canvas: the placement comes back when it is shown",
+                                      verticalBridge.setPlacementVisible(
+                                          root.verifyVerticalId, true)
+                                      && verticalBridge.placements.filter(function (row) {
+                                          return Number(row.itemId)
+                                                 === Number(root.verifyVerticalId)
+                                                 && row.visible === true
+                                      }).length === 1)
+                    console.log("[verify] vertical canvas editor:", JSON.stringify(
+                                    ctx.verticalPanel.canvasEditorState()),
+                                "| dirty:", verticalBridge.dirty)
 
                     // The Preview's Vertical mode must be the same editable
                     // surface the dock uses, not a read-only ring: entering it

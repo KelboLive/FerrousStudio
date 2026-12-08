@@ -1208,10 +1208,13 @@ Rectangle {
                             }
 
                             // The scene name, centred (`.scr .nm`, ui-studio-v4.html:88):
-                            // 18 px, 650 weight, -0.02 em, #eaf1ff.
+                            // 18 px, 650 weight, -0.02 em, #eaf1ff. It names the PROGRAM scene, so
+                            // it is hidden in Vertical mode: there it sat on top of the vertical
+                            // ring's own label ("the vertical ring is ... delivering frames") and
+                            // read as a giant caption over the canvas.
                             Text {
                                 anchors.centerIn: parent
-                                visible: root.textureLive && !root.nativeFallback
+                                visible: root.textureLive && !root.nativeFallback && !root.verticalCanvas
                                 text: root.sceneName
                                 color: Theme.mockInk
                                 font.family: Theme.uiFont

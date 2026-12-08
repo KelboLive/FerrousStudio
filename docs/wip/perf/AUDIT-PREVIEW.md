@@ -619,3 +619,111 @@ ui-qt\build\ferrous_qt.exe --verify --verify-dir ui-qt\build\verify            #
 phases, `pipeline-budget` PASS with no new regression, `--verify` (full) green including the GPU
 reset (250-259), vertical ring and canvas-edit cases, and `docs/GPU-BUDGET.md` §5/§6 updated with
 the before/after numbers. A candidate that cannot show its line going the right way is not landed.
+
+---
+
+## S1 status — can the egui shell take the preview off the CPU read-back? (spike, 2026-12-07)
+
+**Question:** make the classic egui shell's program pane sample the engine's GPU picture behind
+`FERROUS_GPU_PREVIEW=1`, as the Qt pane does, instead of `take_preview()` + an egui texture upload.
+
+**Answer, in three parts.**
+
+1. **The wgpu/D3D12 import is feasible and stable here.** wgpu is **30.0.2** (`cargo tree -p
+   ferrous -i wgpu`: `eframe 0.37` → `egui-wgpu 0.37` → `wgpu 30.0.2`, the same crate
+   `ferrous-render` uses). There is no `open_shared_*` helper, but the pieces are public:
+   `wgpu::hal` is re-exported (`pub extern crate wgpu_hal as hal`),
+   `wgpu::hal::dx12::Device::texture_from_raw(ID3D12Resource, format, dimension, size, mips,
+   samples)` (`wgpu-hal-30.0.2/src/dx12/device.rs:465`), and `wgpu::Device::create_texture_from_hal::
+   <hal::api::Dx12>(hal_texture, &desc, initial_state)` (`wgpu-30.0.2/src/api/device.rs:341`, behind
+   `wgpu_core`, i.e. native). Opening the NT handle is the caller's job:
+   `ID3D12Device::OpenSharedHandle` (windows crate) for both the texture and the per-consumer fence,
+   then `hal::dx12::CommandQueue::add_wait_fence` / `add_signal_fence` on the app's own queue.
+   Requirements: **same adapter** (compare `SharedPreview::luid` with `GetAdapterLuid()`),
+   **read-only usage** (`TEXTURE_BINDING` only — an opened shared resource is not a render target or
+   copy destination), `initial_state = TextureUses::UNINITIALIZED` so the first barrier is
+   `COMMON → PIXEL_SHADER_RESOURCE` (legal because the ring texture has `ALLOW_SIMULTANEOUS_ACCESS`),
+   the producer's `signal_value` waited before the sampling submit and `free_value` signalled after
+   it, and the borrowed handles never closed.
+   **Proved, not assumed:** `crates/ferrous-render/src/shared.rs` `d3d12_import::
+   a_second_device_samples_a_published_slot_through_its_nt_handles` — a second wgpu D3D12 device on
+   the same adapter opens a published slot's texture and fence handles, wraps it, waits, samples it
+   into an 8×8 RGBA target, reads back exactly the red the producer cleared, and its `free` signal
+   reaches the fence (`cargo test -p ferrous-render --lib shared::d3d12_import`). The code is inside
+   that test module on purpose: nothing in the app or the compositor calls it, so the tree carries
+   no half-switch — it is the evidence for a later decision, not a dead path.
+
+2. **The saving S1 asks for already exists in the egui shell, without the ring.** With
+   `settings.video.gpu_preview` on, `share_window_device` lends eframe's adapter/device/queue to the
+   compositor *before* `Engine::start`; the compositor then draws `PreviewPass` (preview-sized, not
+   canvas-sized) on that device and the shell registers it with `register_native_texture`
+   (`app.rs` `register_window_preview`, the `window_preview` slot). That path has **0 read-backs and
+   0 uploads** by construction — `ferrous-render/src/lib.rs:708` drops the BGRA read-back when the
+   preview is on the window's device. It is off only because the setting defaults to `false`
+   (`docs/STARTUP-UI-BUDGET.md` S1). What was missing was a way to A/B it without editing a profile,
+   so the spike adds `FERROUS_GPU_PREVIEW=1|0` (launch-only override; the profile is not written).
+
+3. **The ring route is worse for egui, measured by what it costs:**
+   - the program ring is allocated at **canvas size**, three slots: ~24 MB VRAM at 1080p, ~96 MB at
+     4K, against one preview-sized texture for `PreviewPass`;
+   - a live ring **turns the compositor's memo off** (`ferrous-render/src/gpu.rs`,
+     `shared_preview_live`: a memo hit would skip the submit a consumer waits on), so a still scene
+     composes and publishes every frame instead of being reused — a regression against "idle stays
+     idle" and B4, which the window-device path keeps;
+   - `publish_shared_preview` does not call `frame_notify` (the Qt shell polls), so the egui shell
+     would need an engine-side wake per publication;
+   - eframe has **no post-submit hook** (egui submits inside `run`, after `App::ui`), so the lease's
+     `free` signal has to ride the *next* frame's submit. Correct, but a UI that stops painting
+     leaves three slots held and back-pressures the producer, which then needs the demanding "turn
+     the request off when the pane is not painted" rule.
+
+**Status:** stopped at (1). The app change is the flag over the existing window-device path, default
+off, CPU/window fallbacks untouched. The ring stays Qt-only until it has a "publish only when the
+picture changed" gate and a canvas-sized ring is shown to be cheaper than one preview-sized pass.
+
+**A1/B4 for egui:** A1 does **not** apply — it keys on the *Preview* target's consumers, and the
+egui shell never enables that target; studio mode's CPU preview still needs the program picture, so
+with `gpu_preview` on that read-back is still paid. B4 applies in its window-device form: an unchanged
+scene returns no new publication, `window_preview()` returns `None`, the pane keeps the last egui
+texture and nothing is uploaded (the `side_memo` atlas itself is preview-target only).
+
+**Measure (owner).** `FERROUS_PERF_LOG=1` prints the engine's 5 s pipeline line (`readbacks X (bgra
+Y)`) and, new, the app's `program preview: N uploads/s, M MB/s from the CPU`; the launch log shows
+`GPU preview: the compositor draws on the window's Dx12 device` with the flag on. Both counters must
+read `0` with `FERROUS_GPU_PREVIEW=1`, and `readbacks`/`bgra_readbacks` stay at the read-back rate
+with it off. The flag is a *process* switch: it moves the compositor onto the window's device, so the
+per-PID GPU rows (not only the counters) are the real check:
+
+```powershell
+# A/B the same 30 s idle preview, one launch per state, same scene/profile:
+#   off: (nothing)                     on: $env:FERROUS_GPU_PREVIEW = "1"
+$env:FERROUS_PERF_LOG = "1"; <exe>     # or the built ferrous.exe
+
+# per-engine GPU for that process over 30 s (3D / Copy / VideoDecode / VideoEncode / VideoProcessing)
+$p = Get-Process ferrous; $end = (Get-Date).AddSeconds(30)
+$rows = while ((Get-Date) -lt $end) {
+  (Get-Counter '\GPU Engine(*)\Utilization Percentage').CounterSamples |
+    Where-Object { $_.InstanceName -like "*pid_$($p.Id)_*" } |
+    ForEach-Object { [pscustomobject]@{ engine = ($_.InstanceName -split '_')[-1]; pct = $_.CookedValue } }
+  Start-Sleep -Milliseconds 250
+}
+$rows | Group-Object engine | ForEach-Object {
+  [pscustomobject]@{ engine = $_.Name; meanPct = [math]::Round(($_.Group.pct | Measure-Object -Average).Average, 2) }
+} | Sort-Object meanPct -Descending | Format-Table
+
+# dedicated VRAM for the same process
+(Get-Counter '\GPU Process Memory(*)\Dedicated Usage').CounterSamples |
+  Where-Object { $_.InstanceName -like "*pid_$($p.Id)_*" } |
+  Select-Object InstanceName, @{n='MB';e={[math]::Round($_.CookedValue/1MB,1)}}
+```
+
+Accept: 3D and Copy fall or stay flat (one device instead of two, no preview texture upload), VRAM
+falls by the second device's footprint, and the CPU read-back is gone. Falsifier: a *raise* in 3D or
+in `VideoProcessing` on the same scene means the device share costs more than the read-back saved and
+the flag stays off by default (the CPU path is still the profile default).
+
+Tests: `cargo test -p ferrous-render --lib shared::d3d12_import` (the cross-device import above) and
+`cargo test -p ferrous-engine --test shared_preview_lease` (lease acquire/release/refusal, the
+publication hold, and `readbacks`/`bgra_readbacks` flat for a ring-served pane).
+
+

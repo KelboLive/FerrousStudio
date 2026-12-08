@@ -25,6 +25,15 @@ import QtQuick.Layouts
 // readable over the picture. Selection (the 8 handles) is local UI state only:
 // it never touches the placement model, and the bridge remains the source of
 // truth for every number on this page.
+//
+// Every plan row is drawn, whatever state it is in: a source the plan leaves out
+// of the vertical canvas (`visible: false`) is a faded box, and a source whose
+// size is not known yet is a placeholder box with its name and "no picture yet"
+// instead of nothing at all. The overlay is told `editPlacements`, so the same
+// boxes stay selectable and draggable in those states (CanvasEditor.qml); the
+// remove affordance (x in the box header, Delete/Backspace, the row's Remove)
+// stages `visible: false` through the bridge, so Apply still writes it and
+// Revert still restores it.
 Rectangle {
     id: root
 
@@ -49,22 +58,65 @@ Rectangle {
     // stands down so the live overlay box is the only one moving.
     property bool canvasGestureActive: false
 
-    // The selected placement, or the first one that has a faithful box, so the
-    // editor always shows the design's selected state after a re-plan.
+    // The selected placement, or the first one that can be drawn, so the editor
+    // always shows the design's selected state after a re-plan. Every row is
+    // drawable now (a removed row is a faded box, a size-less row is a
+    // placeholder), so a selection exists even on a scene whose only source the
+    // plan left out: before this, a hidden row made the selection -1 and the
+    // whole canvas un-draggable.
     function activePlacementId() {
         const rows = verticalBridge.placements
         for (let i = 0; i < rows.length; ++i) {
-            if (rows[i].itemId === selectedId && rows[i].hasSize)
-                return selectedId
+            if (Number(rows[i].itemId) === Number(selectedId))
+                return Number(rows[i].itemId)
         }
         for (let i = 0; i < rows.length; ++i) {
-            if (rows[i].hasSize && rows[i].visible)
-                return rows[i].itemId
+            if (rows[i].visible === true)
+                return Number(rows[i].itemId)
         }
-        return -1
+        return rows.length > 0 ? Number(rows[0].itemId) : -1
     }
 
     readonly property real activeId: activePlacementId()
+
+    // The box a placement whose source has no known size is drawn (and dragged)
+    // as. Preview geometry only: nothing writes a scale or a crop for it, and
+    // the real size replaces it as soon as the engine reports one.
+    function placeholderBox() {
+        const canvasWidth = Math.max(1, verticalBridge.canvasWidth)
+        const canvasHeight = Math.max(1, verticalBridge.canvasHeight)
+        // 42 % of the canvas width at 16:9: big enough to read a name and grab,
+        // small enough to stay out of the way until the real box replaces it.
+        const width = Math.min(canvasWidth, Math.max(24, Math.round(canvasWidth * 0.42)))
+        const height = Math.min(canvasHeight, Math.max(24, Math.round(width * 9 / 16)))
+        return { width: width, height: height }
+    }
+
+    // A row with a real box. The plan reports `hasSize` from the size array, so
+    // a plan that assumed 0×0 would otherwise draw a 2 px box that cannot be
+    // hit: treat that as "no picture yet" too.
+    function rowSized(row) {
+        return row !== null && row !== undefined && row.hasSize === true
+               && Number(row.width) > 0 && Number(row.height) > 0
+    }
+
+    // The verify harness reads the overlay's own hit test so it can prove the
+    // drag path without synthesising mouse events.
+    function canvasHitId(cx, cy) {
+        const hit = verticalCanvasEditor.itemAt(Number(cx), Number(cy))
+        return hit === null ? 0 : Number(hit.id)
+    }
+
+    // ...and its flags (plan-aware hit test, remove affordance) for the same
+    // reason: the case asserts what the canvas was told, not a pixel.
+    function canvasEditorState() {
+        return {
+            editable: verticalCanvasEditor.editable,
+            editPlacements: verticalCanvasEditor.editPlacements,
+            removable: verticalCanvasEditor.removable,
+            items: verticalCanvasEditor.items.length
+        }
+    }
 
     // A source locked in the Sources panel is not editable on the canvas either.
     // The plan rows do not carry the flag, so read the collection the tree uses.
@@ -80,12 +132,16 @@ Rectangle {
 
     // The plan's placements as CanvasEditor's model: canvas pixels, float
     // precision kept (the plan stores floats), crop and native size included.
+    // A row without a real box carries the placeholder rect the surface draws,
+    // so the overlay hit-tests exactly what the owner sees.
     readonly property var canvasItems: {
         const rows = verticalBridge.placements
         const locked = root.lockedSourceIds
+        const placeholder = root.placeholderBox()
         const items = []
         for (let i = 0; i < rows.length; ++i) {
             const row = rows[i]
+            const sized = root.rowSized(row)
             items.push({
                 id: Number(row.itemId),
                 name: String(row.name !== undefined ? row.name : ""),
@@ -100,7 +156,9 @@ Rectangle {
                 cropBottom: Number(row.cropBottom || 0),
                 sourceWidth: Number(row.sourceWidth || 0),
                 sourceHeight: Number(row.sourceHeight || 0),
-                hasSize: row.hasSize === true,
+                placeholderWidth: sized ? 0 : placeholder.width,
+                placeholderHeight: sized ? 0 : placeholder.height,
+                hasSize: sized,
                 visible: row.visible === true,
                 locked: locked[String(row.itemId)] === true,
                 isGroup: String(row.kind || "") === "group"
@@ -577,19 +635,29 @@ Rectangle {
                                 required property var modelData
 
                                 readonly property real scale: root.fitScale
-                                readonly property bool active: root.activeId === modelData.itemId
+                                readonly property bool active: root.activeId === Number(modelData.itemId)
+                                readonly property bool sized: root.rowSized(modelData)
+                                readonly property var placeholder: root.placeholderBox()
                                 readonly property color boxColor: modelData.offCanvas ? Theme.warn
                                                                                        : Theme.accent
+                                // The box the overlay hit-tests: the plan's own box, or the
+                                // placeholder for a source that has not reported a size yet.
+                                readonly property real boxWidth: sized ? modelData.width
+                                                                       : placeholder.width
+                                readonly property real boxHeight: sized ? modelData.height
+                                                                        : placeholder.height
 
                                 x: modelData.x * scale
                                 y: modelData.y * scale
-                                width: Math.max(2, modelData.width * scale)
-                                height: Math.max(2, modelData.height * scale)
+                                width: Math.max(2, boxWidth * scale)
+                                height: Math.max(2, boxHeight * scale)
                                 // The active placement stands down while a gesture is in
                                 // flight: the shared overlay draws the live box and this
-                                // schematic would otherwise sit still under it.
-                                visible: modelData.visible
-                                         && !(placementItem.active && root.canvasGestureActive)
+                                // schematic would otherwise sit still under it. A row the
+                                // plan leaves out of the canvas is drawn faded rather than
+                                // dropped: it is still a placement, and it has to stay
+                                // visible (and draggable) to be brought back.
+                                visible: !(placementItem.active && root.canvasGestureActive)
                                 opacity: modelData.visible ? 1 : 0.45
                                 transform: Rotation {
                                     origin.x: placementItem.width / 2
@@ -597,11 +665,11 @@ Rectangle {
                                     angle: modelData.rotation
                                 }
 
-                                // Sources without a known native size have no faithful box:
-                                // a dot marks their placement point instead.
+                                // A source with no size yet keeps its placement point marked,
+                                // and the placeholder box around it is what the owner drags.
                                 Rectangle {
                                     anchors.centerIn: parent
-                                    visible: !modelData.hasSize
+                                    visible: !placementItem.sized
                                     width: 8
                                     height: 8
                                     radius: 4
@@ -613,9 +681,10 @@ Rectangle {
                                 // Selected: accent edge + 18 % wash. Quiet: a faint
                                 // outline so the layer stack stays legible. Dirty keeps
                                 // its accent2 edge (the bridge's state, not the design's).
+                                // A row the plan leaves out (or that was removed here) keeps
+                                // a dashed muted edge: it is still there, just not on air.
                                 Rectangle {
                                     anchors.fill: parent
-                                    visible: modelData.hasSize
                                     color: Qt.rgba(placementItem.boxColor.r,
                                                    placementItem.boxColor.g,
                                                    placementItem.boxColor.b,
@@ -625,27 +694,58 @@ Rectangle {
                                     border.width: modelData.dirty ? Theme.focusWidth : Theme.borderWidth
                                     border.color: placementItem.active
                                                   ? placementItem.boxColor
-                                                  : (modelData.offCanvas
-                                                     ? Qt.rgba(Theme.warn.r, Theme.warn.g,
-                                                               Theme.warn.b, 0.70)
-                                                     : (modelData.dirty
-                                                        ? Theme.accent2
-                                                        : Qt.rgba(Theme.muted.r, Theme.muted.g,
-                                                                  Theme.muted.b, 0.35)))
+                                                  : (!modelData.visible
+                                                     ? Qt.rgba(Theme.muted.r, Theme.muted.g,
+                                                               Theme.muted.b, 0.70)
+                                                     : (modelData.offCanvas
+                                                        ? Qt.rgba(Theme.warn.r, Theme.warn.g,
+                                                                  Theme.warn.b, 0.70)
+                                                        : (modelData.dirty
+                                                           ? Theme.accent2
+                                                           : Qt.rgba(Theme.muted.r, Theme.muted.g,
+                                                                     Theme.muted.b, 0.35))))
                                     radius: Theme.radiusXs
                                 }
 
+                                // The label follows the box, and it is never the thing that
+                                // goes missing: a small placement elides its name, it does not
+                                // disappear (a bare rectangle reads as a bug). The scrim keeps
+                                // 9 px legible over a bright live frame. It is a sibling, not a
+                                // Column child: sizing it from the Column's height inside the
+                                // Column would be a binding loop.
+                                Rectangle {
+                                    x: Theme.space3 - Theme.space1
+                                    y: Theme.space3 - Theme.space1
+                                    width: boxLabel.width + Theme.space2
+                                    height: boxLabel.height + Theme.space2
+                                    visible: boxLabel.visible
+                                    radius: Theme.radiusXs
+                                    color: Qt.rgba(Theme.scrim.r, Theme.scrim.g,
+                                                   Theme.scrim.b, 0.45)
+                                }
+
                                 Column {
+                                    id: boxLabel
+
                                     x: Theme.space3
                                     y: Theme.space3
-                                    width: Math.max(0, parent.width - Theme.space3 * 2)
+                                    // The selected box also carries the x in its header (drawn by
+                                    // the overlay); the label reserves that square so the name
+                                    // never runs under it.
+                                    width: Math.max(0, parent.width - Theme.space3 * 2
+                                                    - (placementItem.active
+                                                       ? Theme.scaled(20) : 0))
                                     spacing: 0
-                                    visible: parent.height > 14
+                                    visible: parent.height > 10
 
                                     Text {
                                         width: parent.width
                                         text: modelData.name
+                                              + (!placementItem.sized ? " · no picture yet" : "")
+                                              + (!modelData.visible ? " · removed" : "")
                                               + (modelData.offCanvas ? " · off canvas" : "")
+                                              + (root.lockedSourceIds[String(modelData.itemId)]
+                                                 === true ? " · locked" : "")
                                         color: placementItem.active ? Theme.text : Theme.muted
                                         font.family: Theme.monoFont
                                         font.pixelSize: Theme.fontMicro
@@ -655,7 +755,9 @@ Rectangle {
                                     Text {
                                         width: parent.width
                                         visible: placementItem.height > 34
-                                        text: modelData.role + " · " + modelData.behaviour
+                                        text: placementItem.sized
+                                              ? modelData.role + " · " + modelData.behaviour
+                                              : "drag to place it; the picture sizes it"
                                         color: Theme.faint
                                         font.family: Theme.monoFont
                                         font.pixelSize: Theme.fontMicro
@@ -668,15 +770,22 @@ Rectangle {
                         // One shared overlay (CanvasEditor.qml) owns every gesture on
                         // this canvas: click to select, drag to move, the eight handles
                         // to resize, the handle above to rotate, crop mode, snapping
-                        // guides and keyboard nudge. It draws above the live texture and
-                        // the schematic boxes (this is the last child of the frame) and
-                        // every commit still goes through the plan, so Apply stays the
-                        // only engine write.
+                        // guides, keyboard nudge and the remove affordance (the x in the
+                        // selected box's header, Delete/Backspace). It draws above the
+                        // live texture and the schematic boxes (this is the last child of
+                        // the frame) and every commit still goes through the plan, so
+                        // Apply stays the only engine write.
                         CanvasEditor {
                             id: verticalCanvasEditor
                             objectName: "verticalCanvasEditor"
                             anchors.fill: parent
                             editable: verticalBridge.available && root.hasPlan
+                            // The plan is the model: a row it leaves out, or one whose
+                            // source has no size yet, is still a placement the owner has to
+                            // be able to pick up (this was why the canvas could not be
+                            // dragged at all on such a scene).
+                            editPlacements: true
+                            removable: verticalBridge.available && root.hasPlan
                             canvasWidth: verticalBridge.canvasWidth
                             canvasHeight: verticalBridge.canvasHeight
                             items: root.canvasItems
@@ -706,6 +815,16 @@ Rectangle {
                             }
                             onCropCommitted: function (id, left, top, right, bottom) {
                                 root.commitPlacementCrop(id, left, top, right, bottom)
+                            }
+                            // Removing a placement is not representable: the plan is derived
+                            // from the scene, and the FFI has no "delete a vertical placement"
+                            // call. What the scene *does* model is "this source is not on the
+                            // vertical canvas" - `visible: false` in the scene's `vertical`
+                            // array - so the x, Delete/Backspace and the row's Remove stage
+                            // exactly that, through the same setter the row's toggle uses.
+                            // Apply writes it, Revert restores the saved plan.
+                            onRemoveRequested: function (id) {
+                                verticalBridge.setPlacementVisible(id, false)
                             }
                         }
                     }
@@ -975,6 +1094,37 @@ Rectangle {
                                                 checked: modelData.visible
                                                 onClicked: verticalBridge.setPlacementVisible(
                                                                modelData.itemId, checked)
+
+                                                FerrousToolTip {
+                                                    text: modelData.visible
+                                                          ? "Hide this source on the vertical canvas "
+                                                            + "(staged; Apply writes it)"
+                                                          : "Show this source on the vertical canvas "
+                                                            + "again"
+                                                    shown: parent.hovered && !verifyMode
+                                                }
+                                            }
+
+                                            // A visible remove affordance, not only a menu: "not on
+                                            // the vertical canvas" is a flag the scene owns
+                                            // (`visible` in its `vertical` array), so this hides the
+                                            // placement from the plan instead of deleting the source.
+                                            // Staged like every other edit: Apply writes it, Revert
+                                            // restores the saved plan.
+                                            FerrousButton {
+                                                text: "Remove"
+                                                compact: true
+                                                enabled: verticalBridge.available
+                                                         && modelData.visible
+                                                onClicked: verticalBridge.setPlacementVisible(
+                                                               modelData.itemId, false)
+
+                                                FerrousToolTip {
+                                                    text: "Take this source off the vertical canvas "
+                                                          + "(the scene keeps the source; Apply writes "
+                                                          + "it, Revert restores it)"
+                                                    shown: parent.hovered && !verifyMode
+                                                }
                                             }
 
                                             FerrousButton {
@@ -1152,14 +1302,17 @@ Rectangle {
                                             Layout.fillWidth: true
                                             text: {
                                                 const parts = []
-                                                parts.push("box " + Math.round(modelData.width)
-                                                           + "×" + Math.round(modelData.height)
-                                                           + " px")
+                                                if (modelData.hasSize)
+                                                    parts.push("box "
+                                                               + Math.round(modelData.width)
+                                                               + "×" + Math.round(modelData.height)
+                                                               + " px")
                                                 if (modelData.hasSize)
                                                     parts.push("source " + modelData.sourceWidth
                                                                + "×" + modelData.sourceHeight)
                                                 else
-                                                    parts.push("size unknown")
+                                                    parts.push("no picture yet · the canvas draws a "
+                                                               + "placeholder you can move")
                                                 if (modelData.hasSize)
                                                     parts.push(Math.round(
                                                                    modelData.visibleFraction

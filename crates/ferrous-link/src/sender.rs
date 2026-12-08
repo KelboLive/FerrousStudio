@@ -4,7 +4,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -33,6 +33,23 @@ pub struct SenderConfig {
     pub external_stream: bool,
 }
 
+/// The codec facts a UI needs to name what this sender puts on the wire. Published once at
+/// [`LinkSender::start`] and read back through [`SenderStats::codec`]; the counters that change per
+/// message stay as atomics on [`SenderStats`] itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SenderCodec {
+    /// JPEG, lossless (LZ4 delta/key), or a hardware (in-process/FFmpeg) MPEG-TS stream.
+    pub kind: CodecKind,
+    /// JPEG only: 4:4:4 chroma instead of 4:2:0. Always false for the other kinds.
+    pub full_chroma: bool,
+    /// Width of the picture sent on the wire, in pixels.
+    pub width: u32,
+    /// Height of the picture sent on the wire, in pixels.
+    pub height: u32,
+    /// Frame rate the sender advertises in its handshake, frames per second.
+    pub fps: u32,
+}
+
 /// Live numbers for the UI and the stats dock.
 #[derive(Default)]
 pub struct SenderStats {
@@ -52,6 +69,22 @@ pub struct SenderStats {
     pub kbps: AtomicU32,
     /// JPEGs made straight from the GPU's YCbCr (no BGRA read-back, no colour conversion).
     pub frames_from_gpu_yuv: AtomicU64,
+
+    /// The ordered-queue cap this Link runs with, in bytes: `queue_budget(&SenderConfig)` at start
+    /// (2 s of video + 1 s of audio on a hardware Link, 2 s of PCM on JPEG/lossless, minimum 64 KB).
+    /// A client whose `queue_bytes` passes this is cut (`queue_cuts`). Published so a UI or soak can
+    /// compare the gauge against the real budget instead of re-deriving it.
+    pub queue_budget_bytes: AtomicU64,
+    /// Wire codec kind, in [`CodecKind::as_u8`] form; `0` until the sender is started.
+    pub codec_kind: AtomicU8,
+    /// JPEG: 4:4:4 chroma instead of 4:2:0.
+    pub full_chroma: AtomicBool,
+    /// Wire picture width, pixels (0 until started).
+    pub width: AtomicU32,
+    /// Wire picture height, pixels (0 until started).
+    pub height: AtomicU32,
+    /// Advertised frame rate, frames per second (0 until started).
+    pub fps: AtomicU32,
 
     /// Bytes waiting for each client's writer in the ordered queue (audio, the Hardware codec's
     /// MPEG-TS, PONGs), summed over clients. **Sampled once a second** by the bandwidth meter
@@ -73,6 +106,18 @@ pub struct SenderStats {
 }
 
 impl SenderStats {
+    /// The codec facts this sender was started with, or `None` before [`LinkSender::start`] published
+    /// them. Cheap: five relaxed atomic loads; read it from a UI timer, not the send path.
+    pub fn codec(&self) -> Option<SenderCodec> {
+        Some(SenderCodec {
+            kind: CodecKind::from_u8(self.codec_kind.load(Ordering::Relaxed))?,
+            full_chroma: self.full_chroma.load(Ordering::Relaxed),
+            width: self.width.load(Ordering::Relaxed),
+            height: self.height.load(Ordering::Relaxed),
+            fps: self.fps.load(Ordering::Relaxed),
+        })
+    }
+
     /// One line with the sender counters, matching the receiver's [`crate::ReceiverStats::stats_line`]
     /// for the `FERROUS_PERF_LOG` timer. Formats (allocates) only when called.
     pub fn stats_line(&self) -> String {
@@ -140,6 +185,31 @@ fn queue_budget(cfg: &SenderConfig) -> u64 {
         _ => audio * 2,
     };
     budget.max(64 * 1024)
+}
+
+/// Publishes the fixed per-session facts (codec, wire size, fps, ordered-queue budget) into
+/// [`SenderStats`]. Split out of [`LinkSender::start`] so the publication itself is testable without
+/// binding a port or spawning encoder threads.
+fn publish_facts(stats: &SenderStats, cfg: &SenderConfig, queue_budget: u64) {
+    stats
+        .queue_budget_bytes
+        .store(queue_budget, Ordering::Relaxed);
+    stats
+        .codec_kind
+        .store(codec_kind(&cfg.codec).as_u8(), Ordering::Relaxed);
+    stats.full_chroma.store(
+        matches!(
+            &cfg.codec,
+            LinkCodec::Jpeg {
+                full_chroma: true,
+                ..
+            }
+        ),
+        Ordering::Relaxed,
+    );
+    stats.width.store(cfg.width, Ordering::Relaxed);
+    stats.height.store(cfg.height, Ordering::Relaxed);
+    stats.fps.store(cfg.fps, Ordering::Relaxed);
 }
 
 /// FFmpeg Hardware path: how often an unchanged picture is re-sent. One per second keeps the
@@ -474,6 +544,10 @@ impl LinkSender {
         let force_key = Arc::new(AtomicBool::new(false));
         // The ordered queue's cap is derived from this Link's codec/bitrate (`queue_budget`).
         let queue_budget = queue_budget(&cfg);
+        // Publish the fixed facts once, so the UI can name the codec and compare the live queue
+        // gauge against the budget the sender actually enforces (AUDIT-LINK C2 / the receiver-side
+        // telemetry pass).
+        publish_facts(&stats, &cfg, queue_budget);
         let perf_name = cfg.name.clone();
         // The PAKE runs per connection with fresh ephemeral secrets; the record keys are derived
         // from its session key, so a reused key (and nonce sequence) cannot happen.
@@ -1434,6 +1508,70 @@ mod tests {
             rx,
             woken,
         )
+    }
+
+    /// The published codec facts and queue budget: the dock can name the codec and compare the live
+    /// gauge against the budget the sender really enforces, without re-deriving either.
+    #[test]
+    fn publishes_the_codec_facts_and_the_queue_budget() {
+        let mut cfg = SenderConfig {
+            name: "Facts".into(),
+            codec: LinkCodec::Jpeg {
+                quality: 85,
+                full_chroma: true,
+            },
+            width: 1280,
+            height: 720,
+            fps: 60,
+            port: 0,
+            pin: String::new(),
+            audio: true,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            external_stream: false,
+        };
+        let stats = SenderStats::default();
+        assert_eq!(
+            stats.codec(),
+            None,
+            "a stats object that was never started must not claim a codec"
+        );
+
+        let budget = queue_budget(&cfg);
+        assert_eq!(
+            budget,
+            2 * AUDIO_BYTES_PER_SEC,
+            "JPEG queues only audio, so the budget is 2 s of PCM"
+        );
+        publish_facts(&stats, &cfg, budget);
+        assert_eq!(
+            stats.codec(),
+            Some(SenderCodec {
+                kind: CodecKind::Jpeg,
+                full_chroma: true,
+                width: 1280,
+                height: 720,
+                fps: 60,
+            })
+        );
+        assert_eq!(stats.queue_budget_bytes.load(Ordering::Relaxed), budget);
+
+        // A hardware link's budget is 2 s of its video plus 1 s of audio, and it is not JPEG chroma.
+        cfg.codec = LinkCodec::Hardware {
+            encoder: "h264_nvenc".into(),
+            bitrate_kbps: 6000,
+            preset: 6,
+        };
+        let budget = queue_budget(&cfg);
+        assert_eq!(budget, 6000 * 1000 / 8 * 2 + AUDIO_BYTES_PER_SEC);
+        publish_facts(&stats, &cfg, budget);
+        let codec = stats.codec().expect("published");
+        assert_eq!(codec.kind, CodecKind::Stream);
+        assert!(!codec.full_chroma);
+        assert_eq!(
+            (codec.width, codec.height, codec.fps),
+            (1280, 720, 60),
+            "the wire size and fps are the configured ones"
+        );
     }
 
     /// C2: the gauge rises while a receiver is not taking messages and falls back when its writer

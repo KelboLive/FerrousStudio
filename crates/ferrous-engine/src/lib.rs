@@ -69,9 +69,11 @@ pub struct LinkReceiverQuality {
 
 /// A receiver's live session state and counters at one instant.
 ///
-/// Every field comes from the link crate's public [`ferrous_link::ReceiverStats`]; nothing new is
-/// measured here. The link crate exposes no queue-depth figure on the receiving side (its bounded
-/// queues are internal), so the buffer side is told by `frames_dropped`/`frames_late` instead.
+/// Every field comes from the link crate's public [`ferrous_link::ReceiverStats`] or one of its
+/// accessors ([`ferrous_link::ReceiverStats::handoff_latency`],
+/// [`ferrous_link::ReceiverStats::connected_secs`]); nothing new is measured here. The link crate
+/// exposes no queue-depth figure on the receiving side (its bounded queues are internal), so the
+/// buffer side is told by `frames_dropped`/`frames_late` instead.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LinkReceiverState {
     /// The receiver has a session right now. False while connecting/retrying, and after a drop.
@@ -90,8 +92,35 @@ pub struct LinkReceiverState {
     pub frames_dropped: u64,
     /// Pictures that missed their due time in the pacer.
     pub frames_late: u64,
+    /// Pictures dropped without being decoded because nothing was drawing the source (C5).
+    pub frames_idle_skipped: u64,
+    /// Polls handed the same picture as the previous poll, i.e. no new serial had come due.
+    pub stale_frame_polls: u64,
     /// Decode attempts that failed.
     pub decode_errors: u64,
+
+    /// End-to-end picture latency at the actual hand-off (the pacer's scheduled latency plus how
+    /// late the consumer took the picture), p50 over the receiver's newest 512 pictures, ms.
+    pub handoff_ms_p50: f32,
+    /// The same series, p95, ms.
+    pub handoff_ms_p95: f32,
+    /// The same series, worst of the newest 512 pictures, ms.
+    pub handoff_ms_max: f32,
+
+    /// Seconds the current session has been connected; 0 while not connected.
+    pub connected_secs: u64,
+    /// Time from the start of the latest connection attempt to its first message, ms. Includes
+    /// address resolve, TCP connect and the handshake; excludes the retry interval.
+    pub connect_ms: u32,
+    /// Time from the end of the previous session to the latest session's first message, ms. Includes
+    /// the fixed 2 s retry interval; 0 until the receiver has reconnected once.
+    pub reconnect_ms: u32,
+    /// Successful connections after the first one.
+    pub reconnects: u64,
+    /// Sessions that reached a live session (the first message arrived) and then ended while the
+    /// receiver was not being stopped (sender restart, cable pull, watchdog timeout). Failed attempts
+    /// are not counted.
+    pub unexpected_disconnects: u64,
 }
 
 /// Why a Link receiver's quality could not be read.
@@ -143,6 +172,7 @@ impl LinkQualitySource for ferrous_link::ReceiverStats {
     }
 
     fn state(&self) -> LinkReceiverState {
+        let handoff = self.handoff_latency().unwrap_or_default();
         LinkReceiverState {
             connected: self.connected.load(Ordering::Relaxed),
             error: self.error.lock().clone(),
@@ -152,7 +182,17 @@ impl LinkQualitySource for ferrous_link::ReceiverStats {
             kbps: self.kbps.load(Ordering::Relaxed),
             frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
             frames_late: self.frames_late.load(Ordering::Relaxed),
+            frames_idle_skipped: self.frames_idle_skipped.load(Ordering::Relaxed),
+            stale_frame_polls: self.stale_frame_polls.load(Ordering::Relaxed),
             decode_errors: self.decode_errors.load(Ordering::Relaxed),
+            handoff_ms_p50: handoff.p50_us as f32 / 1000.0,
+            handoff_ms_p95: handoff.p95_us as f32 / 1000.0,
+            handoff_ms_max: handoff.max_us as f32 / 1000.0,
+            connected_secs: self.connected_secs(),
+            connect_ms: self.connect_ms.load(Ordering::Relaxed),
+            reconnect_ms: self.reconnect_ms.load(Ordering::Relaxed),
+            reconnects: self.reconnects.load(Ordering::Relaxed),
+            unexpected_disconnects: self.unexpected_disconnects.load(Ordering::Relaxed),
         }
     }
 
@@ -164,6 +204,10 @@ impl LinkQualitySource for ferrous_link::ReceiverStats {
 /// Running Link receivers by scene item id. Published by the render thread (which owns the
 /// sources) and read by the UI thread; a receiver leaves the map when its source stops.
 pub(crate) type LinkReceivers = HashMap<u64, Arc<dyn LinkQualitySource>>;
+
+/// One running Link output as the engine publishes it: its display name, its port, and the live
+/// sender stats (queue, drops, published codec facts).
+pub type LinkSenderStats = (String, u16, Arc<ferrous_link::SenderStats>);
 
 /// What the UI wants from the preview: whether to make one at all, how
 /// often (every rendered frame, or a lower cap), and how wide (the size it
@@ -2833,13 +2877,26 @@ impl Engine {
     }
 
     /// Running Ferrous Link outputs: name, port, live stats.
-    pub fn link_stats(&self) -> Vec<(String, u16, Arc<ferrous_link::SenderStats>)> {
+    ///
+    /// The sender half of the Link telemetry. [`SenderStats`] now also carries the ordered-queue
+    /// budget (`queue_budget_bytes`) and the codec facts (`SenderStats::codec`: kind, full chroma,
+    /// wire size, advertised fps). The receiver half is [`Engine::link_receivers`]; use
+    /// [`Engine::link_telemetry`] to read both lists in one call.
+    pub fn link_stats(&self) -> Vec<LinkSenderStats> {
         self.shared
             .links
             .lock()
             .iter()
             .map(|l| (l.cfg.name.clone(), l.sender.port, l.sender.stats.clone()))
             .collect()
+    }
+
+    /// Both published halves of the Link telemetry at one instant: the running senders
+    /// ([`Engine::link_stats`]) and the running receivers with their live state and counters
+    /// ([`Engine::link_receivers`]). This is the pair the Stats dock binds; the two narrow accessors
+    /// remain for callers that only need one side, and the FFI's `link` array already combines them.
+    pub fn link_telemetry(&self) -> (Vec<LinkSenderStats>, Vec<LinkReceiverQuality>) {
+        (self.link_stats(), self.link_receivers())
     }
 
     /// One running Ferrous Link receiver's live state and connection-quality window, by scene item
@@ -6156,13 +6213,15 @@ fn render_loop(
         let preview_ring_ready = preview_ring_serves_pane(
             applied_shared[CanvasTarget::Preview.index()].is_some(),
             shared.shared_preview_support.lock().supported,
-            compositor.shared_target_consumers(CanvasTarget::Preview).max(
-                // The A/B pane's lease lives for one frame, so a request sampled between two of
-                // its frames would otherwise read "no consumer" and never compose: the pane would
-                // wait for a publication that the gate is withholding. A live request *is* the
-                // consumer intent for this target (FILTERS-AB section 10.3).
-                usize::from(shared.filter_preview.lock().is_some()),
-            ),
+            compositor
+                .shared_target_consumers(CanvasTarget::Preview)
+                .max(
+                    // The A/B pane's lease lives for one frame, so a request sampled between two of
+                    // its frames would otherwise read "no consumer" and never compose: the pane would
+                    // wait for a publication that the gate is withholding. A live request *is* the
+                    // consumer intent for this target (FILTERS-AB section 10.3).
+                    usize::from(shared.filter_preview.lock().is_some()),
+                ),
         );
         // A target nobody holds must not compose. The first frame of a generation is the exception:
         // nothing can acquire a ring that has no publication yet, so one frame is composed to make
@@ -10582,7 +10641,17 @@ mod idle_tests {
             kbps: 14_200,
             frames_dropped: 2,
             frames_late: 1,
+            frames_idle_skipped: 3,
+            stale_frame_polls: 4,
             decode_errors: 0,
+            handoff_ms_p50: 24.5,
+            handoff_ms_p95: 30.25,
+            handoff_ms_max: 31.0,
+            connected_secs: 42,
+            connect_ms: 95,
+            reconnect_ms: 2_100,
+            reconnects: 2,
+            unexpected_disconnects: 1,
         };
         let mut receivers: LinkReceivers = HashMap::new();
         receivers.insert(
@@ -10618,7 +10687,13 @@ mod idle_tests {
         stats.latency_ms.store(42, Ordering::Relaxed);
         stats.frames_dropped.store(5, Ordering::Relaxed);
         stats.frames_late.store(3, Ordering::Relaxed);
+        stats.frames_idle_skipped.store(2, Ordering::Relaxed);
+        stats.stale_frame_polls.store(11, Ordering::Relaxed);
         stats.decode_errors.store(1, Ordering::Relaxed);
+        stats.connect_ms.store(87, Ordering::Relaxed);
+        stats.reconnect_ms.store(2_050, Ordering::Relaxed);
+        stats.reconnects.store(4, Ordering::Relaxed);
+        stats.unexpected_disconnects.store(2, Ordering::Relaxed);
 
         let source: &dyn LinkQualitySource = &stats;
         let state = source.state();
@@ -10634,7 +10709,19 @@ mod idle_tests {
         assert_eq!(state.latency_ms, 42);
         assert_eq!(state.frames_dropped, 5);
         assert_eq!(state.frames_late, 3);
+        assert_eq!(state.frames_idle_skipped, 2);
+        assert_eq!(state.stale_frame_polls, 11);
         assert_eq!(state.decode_errors, 1);
+        assert_eq!(state.connect_ms, 87);
+        assert_eq!(state.reconnect_ms, 2_050);
+        assert_eq!(state.reconnects, 4);
+        assert_eq!(state.unexpected_disconnects, 2);
+        // No displayed picture and no `record_connected` in this synthetic setup: the accessors
+        // report "nothing measured" rather than a fabricated number.
+        assert_eq!(state.handoff_ms_p50, 0.0);
+        assert_eq!(state.handoff_ms_p95, 0.0);
+        assert_eq!(state.handoff_ms_max, 0.0);
+        assert_eq!(state.connected_secs, 0);
     }
 
     #[test]

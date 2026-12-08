@@ -13,14 +13,18 @@
 //! - strip chrome, header, footer and mute/solo/monitor buttons follow the
 //!   selected shell's radii and spacing (see `theme::radius_sm`, `theme::gap`);
 //! - [`strip`] draws the design's vertical channel card: name, M/S tags, fader
-//!   with a dB scale, two 7 pt gradient meters and a dB/monitor footer.
+//!   with a dB scale, two 7 pt gradient meters and a dB/monitor footer;
+//! - [`master_loudness`] draws the master's plain-language loudness verdict
+//!   (`Loudness: on target`, `… too quiet`, `… too loud`, `no reading yet`),
+//!   the ±1 LU target band with its notch, the target chip and the peaks
+//!   warning; the raw INT/TP/LRA numbers live behind its `Details` header.
 
 use std::time::Instant;
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
-use ferrous_audio::Levels;
+use ferrous_audio::{Levels, LoudnessSnapshot};
 
 use crate::theme;
 
@@ -728,6 +732,529 @@ pub fn fmt_db(gain: f32) -> String {
     }
 }
 
+// ------------------------------------------------------------------ loudness
+//
+// The master strip speaks about loudness in plain words first and numbers
+// second, the same semantics as the Qt shell's mixer (docs/wip/ui-parity/
+// AUDIO-MASTER-LIMITER.md §5): the verdict is derived from the engine's
+// integrated reading, an absent or stale reading is `no reading yet` and never
+// a fabricated "on target", and INT/TP/LRA keep their engine names only inside
+// the Details section, under human labels.
+//
+// The block is self-contained so the mixer dock's wiring is one call:
+// `mixer::loudness::master_loudness(ui, reading, clock)`. `allow(dead_code)` is
+// temporary: the call site is in `app.rs` (owned by the main session), so until
+// that one line lands this is a complete but unreferenced widget.
+#[allow(dead_code)]
+pub mod loudness {
+    use super::*;
+
+    /// Loudness presets, in the order the chip cycles them.
+    pub const LOUDNESS_STREAMING_TARGET: i32 = -14;
+    pub const LOUDNESS_BROADCAST_TARGET: i32 = -23;
+    /// The Custom preset starts here; dragging its number replaces it.
+    pub const LOUDNESS_CUSTOM_DEFAULT: i32 = -18;
+    /// The range the Custom number may take, in LUFS.
+    pub const LOUDNESS_TARGET_MIN: i32 = -40;
+    pub const LOUDNESS_TARGET_MAX: i32 = -5;
+    /// "On target" is ±1 LU around the target (the same band the meter draws).
+    pub const LOUDNESS_ON_TARGET_LU: f32 = 1.0;
+    /// True peaks above this are worth a warning.
+    pub const LOUDNESS_CLIP_DBTP: f32 = -1.0;
+    /// A reading older than this (engine clock) is treated as unavailable.
+    pub const LOUDNESS_FRESH_MS: u64 = 5_000;
+    /// The meter's domain, LUFS: the target range plus the silence floor.
+    pub const LOUDNESS_MIN_LUFS: f32 = -40.0;
+    pub const LOUDNESS_MAX_LUFS: f32 = 0.0;
+
+    /// Stable id for the persisted target/preset pair. It lives in egui's persisted
+    /// memory, the same eframe store that already keeps dock sizes and floating
+    /// window positions between runs; nothing new is written by this module.
+    const LOUDNESS_TARGET_ID: &str = "ferrous.mixer.loudness_target";
+
+    /// Where the chip sits in its Streaming → Broadcast → Custom cycle.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LoudnessPreset {
+        Streaming,
+        Broadcast,
+        Custom,
+    }
+
+    impl LoudnessPreset {
+        pub fn index(self) -> u8 {
+            match self {
+                Self::Streaming => 0,
+                Self::Broadcast => 1,
+                Self::Custom => 2,
+            }
+        }
+
+        fn from_index(i: u8) -> Self {
+            match i {
+                1 => Self::Broadcast,
+                2 => Self::Custom,
+                _ => Self::Streaming,
+            }
+        }
+
+        fn next(self) -> Self {
+            match self {
+                Self::Streaming => Self::Broadcast,
+                Self::Broadcast => Self::Custom,
+                Self::Custom => Self::Streaming,
+            }
+        }
+    }
+
+    /// The master loudness target: a preset (Streaming -14, Broadcast -23) or a
+    /// Custom number. Persisted through [`LoudnessTarget::load`]/[`store`] so a
+    /// click is remembered across restarts without a new settings file.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[serde(default)]
+    pub struct LoudnessTarget {
+        preset_index: u8,
+        /// The Custom value only; Streaming/Broadcast ignore it. Kept, so cycling
+        /// back to Custom restores the number the user last chose.
+        custom: i32,
+    }
+
+    impl Default for LoudnessTarget {
+        fn default() -> Self {
+            Self {
+                preset_index: LoudnessPreset::Streaming.index(),
+                custom: LOUDNESS_CUSTOM_DEFAULT,
+            }
+        }
+    }
+
+    impl LoudnessTarget {
+        pub fn preset(self) -> LoudnessPreset {
+            LoudnessPreset::from_index(self.preset_index)
+        }
+
+        /// The target in LUFS for the current preset.
+        pub fn target(self) -> i32 {
+            match self.preset() {
+                LoudnessPreset::Streaming => LOUDNESS_STREAMING_TARGET,
+                LoudnessPreset::Broadcast => LOUDNESS_BROADCAST_TARGET,
+                LoudnessPreset::Custom => self.custom(),
+            }
+        }
+
+        /// The Custom number, clamped to the editor's range.
+        pub fn custom(self) -> i32 {
+            self.custom.clamp(LOUDNESS_TARGET_MIN, LOUDNESS_TARGET_MAX)
+        }
+
+        /// The chip's text: `Streaming -14`, `Broadcast -23`, `Custom -18`.
+        pub fn label(self) -> String {
+            match self.preset() {
+                LoudnessPreset::Streaming => format!("Streaming {LOUDNESS_STREAMING_TARGET}"),
+                LoudnessPreset::Broadcast => format!("Broadcast {LOUDNESS_BROADCAST_TARGET}"),
+                LoudnessPreset::Custom => format!("Custom {}", self.custom()),
+            }
+        }
+
+        /// Streaming → Broadcast → Custom → Streaming.
+        pub fn cycle(&mut self) {
+            self.preset_index = self.preset().next().index();
+        }
+
+        /// A number typed into the Custom editor; writing one selects Custom.
+        pub fn set_custom(&mut self, lufs: i32) {
+            self.custom = lufs.clamp(LOUDNESS_TARGET_MIN, LOUDNESS_TARGET_MAX);
+            self.preset_index = LoudnessPreset::Custom.index();
+        }
+
+        pub fn load(ctx: &egui::Context) -> Self {
+            let saved: Option<Self> =
+                ctx.data_mut(|d| d.get_persisted(egui::Id::new(LOUDNESS_TARGET_ID)));
+            saved.unwrap_or_default()
+        }
+
+        pub fn store(self, ctx: &egui::Context) {
+            ctx.data_mut(|d| d.insert_persisted(egui::Id::new(LOUDNESS_TARGET_ID), self));
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LoudnessState {
+        OnTarget,
+        Quiet,
+        Loud,
+        /// No fresh integrated reading: never guessed.
+        Unknown,
+    }
+
+    /// The plain verdict, plus the numbers behind it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct LoudnessVerdict {
+        pub state: LoudnessState,
+        pub integrated: Option<f32>,
+        /// `integrated - target`, signed LU; 0 while unknown.
+        pub delta: f32,
+    }
+
+    impl LoudnessVerdict {
+        pub fn text(self) -> String {
+            match self.state {
+                LoudnessState::Unknown => "Loudness: no reading yet".into(),
+                LoudnessState::OnTarget => "Loudness: on target".into(),
+                LoudnessState::Quiet => format!("Loudness: {} too quiet", self.magnitude()),
+                LoudnessState::Loud => format!("Loudness: {} too loud", self.magnitude()),
+            }
+        }
+
+        /// Whole LU, never 0 while off target (the band covers ±1).
+        fn magnitude(self) -> i32 {
+            self.delta.abs().round().max(1.0) as i32
+        }
+    }
+
+    /// Whether a snapshot was published recently enough to show. `clock_ms` is the
+    /// mixer's loudness clock (`Mixer::loudness_clock_ms`), not wall time.
+    fn loudness_fresh(snapshot: &LoudnessSnapshot, clock_ms: u64) -> bool {
+        snapshot.updated_ms > 0 && clock_ms.saturating_sub(snapshot.updated_ms) <= LOUDNESS_FRESH_MS
+    }
+
+    /// The verdict for `target` at `clock_ms`. Absent/stale/still-gated readings are
+    /// [`LoudnessState::Unknown`].
+    pub fn loudness_verdict(
+        snapshot: Option<&LoudnessSnapshot>,
+        target: i32,
+        clock_ms: u64,
+    ) -> LoudnessVerdict {
+        let integrated = snapshot
+            .filter(|s| loudness_fresh(s, clock_ms))
+            .and_then(|s| s.integrated_lufs);
+        let Some(integrated) = integrated else {
+            return LoudnessVerdict {
+                state: LoudnessState::Unknown,
+                integrated: None,
+                delta: 0.0,
+            };
+        };
+        let delta = integrated - target as f32;
+        let state = if delta.abs() <= LOUDNESS_ON_TARGET_LU {
+            LoudnessState::OnTarget
+        } else if delta < 0.0 {
+            LoudnessState::Quiet
+        } else {
+            LoudnessState::Loud
+        };
+        LoudnessVerdict {
+            state,
+            integrated: Some(integrated),
+            delta,
+        }
+    }
+
+    /// True only while a fresh true peak is above -1 dBTP.
+    pub fn loudness_peaks_clipping(snapshot: Option<&LoudnessSnapshot>, clock_ms: u64) -> bool {
+        snapshot
+            .filter(|s| loudness_fresh(s, clock_ms))
+            .and_then(|s| s.true_peak_dbtp)
+            .is_some_and(|tp| tp > LOUDNESS_CLIP_DBTP)
+    }
+
+    /// The three lines behind Details, in the user's words. Each line says
+    /// `no reading yet` on its own when the reading is absent or stale.
+    pub fn loudness_details(snapshot: Option<&LoudnessSnapshot>, clock_ms: u64) -> [String; 3] {
+        let fresh = snapshot.filter(|s| loudness_fresh(s, clock_ms));
+        [
+            detail_line(
+                "Average loudness",
+                fresh.and_then(|s| s.integrated_lufs),
+                "LUFS",
+            ),
+            detail_line(
+                "Highest peaks",
+                fresh.and_then(|s| s.true_peak_dbtp),
+                "dBTP",
+            ),
+            detail_line("Volume variation", fresh.and_then(|s| s.lra_lu), "LU"),
+        ]
+    }
+
+    fn detail_line(label: &str, value: Option<f32>, unit: &str) -> String {
+        match value {
+            Some(v) => format!("{label}: {v:.1} {unit}"),
+            None => format!("{label}: no reading yet"),
+        }
+    }
+
+    fn loudness_colour(state: LoudnessState) -> Color32 {
+        match state {
+            LoudnessState::OnTarget => theme::ok(),
+            LoudnessState::Quiet => theme::accent(),
+            LoudnessState::Loud => theme::warn(),
+            LoudnessState::Unknown => theme::muted(),
+        }
+    }
+
+    fn lufs_to_t(lufs: f32) -> f32 {
+        ((lufs - LOUDNESS_MIN_LUFS) / (LOUDNESS_MAX_LUFS - LOUDNESS_MIN_LUFS)).clamp(0.0, 1.0)
+    }
+
+    /// The 9 pt loudness meter: the reading filled from the floor, the ±1 LU
+    /// target band, an accent notch at the target and a bright notch at the
+    /// reading, so both are visible without reading a number.
+    fn loudness_meter(
+        ui: &mut egui::Ui,
+        width: f32,
+        verdict: &LoudnessVerdict,
+        target: i32,
+    ) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 9.0), Sense::hover());
+        let p = ui.painter_at(rect.expand(2.0));
+        let r = bar_radius(rect);
+        p.rect_filled(
+            rect,
+            CornerRadius::from(r),
+            theme::bg().lerp_to_gamma(theme::surface(), 0.30),
+        );
+        if let Some(integrated) = verdict.integrated {
+            let t = lufs_to_t(integrated);
+            let fill = Rect::from_min_max(
+                rect.min,
+                Pos2::new(rect.left() + t * rect.width(), rect.bottom()),
+            );
+            p.rect_filled(
+                fill,
+                CornerRadius::from(r),
+                loudness_colour(verdict.state).linear_multiply(0.60),
+            );
+        }
+        let band = Rect::from_min_max(
+            Pos2::new(
+                rect.left() + lufs_to_t(target as f32 - LOUDNESS_ON_TARGET_LU) * rect.width(),
+                rect.top(),
+            ),
+            Pos2::new(
+                rect.left() + lufs_to_t(target as f32 + LOUDNESS_ON_TARGET_LU) * rect.width(),
+                rect.bottom(),
+            ),
+        );
+        p.rect_filled(
+            band,
+            CornerRadius::same(0),
+            theme::accent().linear_multiply(0.30),
+        );
+        let tx = rect.left() + lufs_to_t(target as f32) * rect.width();
+        p.line_segment(
+            [
+                Pos2::new(tx, rect.top() - 1.0),
+                Pos2::new(tx, rect.bottom() + 1.0),
+            ],
+            Stroke::new(2.0, theme::accent()),
+        );
+        if let Some(integrated) = verdict.integrated {
+            let x = rect.left() + lufs_to_t(integrated) * rect.width();
+            p.line_segment(
+                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                Stroke::new(1.5, theme::text()),
+            );
+        }
+        p.rect_stroke(
+            rect,
+            CornerRadius::from(r),
+            Stroke::new(1.0, theme::line_soft()),
+            StrokeKind::Inside,
+        );
+
+        let label = match verdict.integrated {
+            Some(v) => format!("Master loudness {v:.1} LUFS, target {target} LUFS"),
+            None => "Master loudness, no reading".to_owned(),
+        };
+        resp.widget_info(|| {
+            let mut info = egui::WidgetInfo::new(egui::Role::Meter);
+            info.label = Some(label.clone());
+            info.value = verdict.integrated.map(f64::from);
+            info
+        });
+        resp
+    }
+
+    /// A compact chip: visible text, its screen-reader name, a tone and a tooltip.
+    fn loudness_chip(
+        ui: &mut egui::Ui,
+        text: &str,
+        accessible: &str,
+        tone: Color32,
+        tip: &str,
+    ) -> egui::Response {
+        let font = theme::font_ui(10.5);
+        let galley = ui.painter().layout_no_wrap(text.to_owned(), font, tone);
+        let size = Vec2::new(galley.size().x + 14.0, 18.0);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let r = CornerRadius::from(theme::radius_sm().min(size.y * 0.5));
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id, resp.hovered(), 0.1);
+        let p = ui.painter_at(rect.expand(1.0));
+        let fill =
+            theme::surface().lerp_to_gamma(theme::surface().lerp_to_gamma(tone, 0.14), hover_t);
+        p.rect_filled(rect, r, fill);
+        p.rect_stroke(
+            rect,
+            r,
+            Stroke::new(1.0, theme::border().lerp_to_gamma(tone, 0.55)),
+            StrokeKind::Inside,
+        );
+        let ink = tone.lerp_to_gamma(theme::text(), hover_t * 0.25);
+        p.galley(
+            Pos2::new(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            ink,
+        );
+        if resp.has_focus() {
+            p.rect_stroke(rect, r, crate::widgets::focus_stroke(), StrokeKind::Inside);
+        }
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, accessible));
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        resp.on_hover_text(tip)
+    }
+
+    /// The master strip's loudness block: one verdict line with the signed delta and
+    /// the target-band meter, the target chip (with the Custom editor), a peaks
+    /// warning only while the true peak is over -1 dBTP, and the plain-numbered
+    /// details behind a `Details` header.
+    ///
+    /// `snapshot` is `Mixer::master_loudness()` and `clock_ms` is
+    /// `Mixer::loudness_clock_ms()` — both are atomic reads the caller already has,
+    /// so this adds no timer and no FFI rate. It is a vertical block inside the
+    /// strip: a row, an optional warning chip and a collapsible header.
+    ///
+    /// This entry point persists the target in egui's own store (the eframe file
+    /// that already keeps dock sizes and floating windows) and returns the value
+    /// it now holds, so a one-line call is enough. A caller that already keeps
+    /// [`LoudnessTarget`] in `Settings` should call
+    /// [`master_loudness_with`] instead and persist it there.
+    pub fn master_loudness(
+        ui: &mut egui::Ui,
+        snapshot: Option<&LoudnessSnapshot>,
+        clock_ms: u64,
+    ) -> LoudnessTarget {
+        let mut target = LoudnessTarget::load(ui.ctx());
+        let before = target;
+        master_loudness_with(ui, snapshot, clock_ms, &mut target);
+        if target != before {
+            target.store(ui.ctx());
+        }
+        target
+    }
+
+    /// [`master_loudness`] without touching egui's store: the caller owns and
+    /// persists `target` (e.g. in the profile's `UiSettings`).
+    pub fn master_loudness_with(
+        ui: &mut egui::Ui,
+        snapshot: Option<&LoudnessSnapshot>,
+        clock_ms: u64,
+        target: &mut LoudnessTarget,
+    ) {
+        let verdict = loudness_verdict(snapshot, target.target(), clock_ms);
+        let clipping = loudness_peaks_clipping(snapshot, clock_ms);
+        let mut open_details = false;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let meter_w = (ui.available_width() * 0.30).clamp(48.0, 110.0);
+            loudness_meter(ui, meter_w, &verdict, target.target()).on_hover_ui(|ui| {
+                // The same numbers as Details, without opening it: the Qt
+                // shell puts them on the meter's tooltip too.
+                ui.label(verdict.text());
+                for line in loudness_details(snapshot, clock_ms) {
+                    ui.label(line);
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = target.label();
+                let chip = loudness_chip(
+                    ui,
+                    &label,
+                    &format!("Loudness target: {label}"),
+                    theme::accent(),
+                    "Loudness target. Click to cycle Streaming -14, Broadcast -23 and Custom. Choose Custom to type a number.",
+                );
+                if chip.clicked() {
+                    target.cycle();
+                }
+                if target.preset() == LoudnessPreset::Custom {
+                    let mut custom = target.custom();
+                    let edit = ui.add(
+                        egui::DragValue::new(&mut custom)
+                            .range(LOUDNESS_TARGET_MIN..=LOUDNESS_TARGET_MAX)
+                            .speed(0.25)
+                            .suffix(" LUFS"),
+                    );
+                    if edit.changed() {
+                        target.set_custom(custom);
+                    }
+                }
+            });
+        });
+        // The verdict gets its own full-width row: the mixer dock is ~250 px wide and the meter,
+        // sentence and target chip on one row truncated it to "Loudness: no readi...".
+        // One wrapped line on its own row; the delta is part of the text so a ~250 px dock cannot
+        // truncate the sentence to "Loudness: 12 to".
+        let mut line = verdict.text().to_string();
+        if verdict.state != LoudnessState::Unknown {
+            line.push_str(&format!("  ({:+.1} LU)", verdict.delta));
+        }
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(line)
+                    .font(theme::font_ui(11.5))
+                    .color(loudness_colour(verdict.state)),
+            )
+            .wrap(),
+        );
+
+        if clipping {
+            ui.add_space(2.0);
+            let chip = loudness_chip(
+                ui,
+                "Peaks clipping",
+                "Peaks clipping: true peak above -1 dBTP",
+                theme::warn(),
+                "The highest peaks are above -1 dBTP. Click for the numbers.",
+            );
+            if chip.clicked() {
+                open_details = true;
+            }
+        }
+
+        let id = ui.make_persistent_id("mixer_loudness_details");
+        let mut state =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        if open_details {
+            state.set_open(true);
+        }
+        state
+            .show_header(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Details")
+                        .font(theme::font_ui(10.5))
+                        .color(theme::muted()),
+                );
+            })
+            .body(|ui| {
+                for line in loudness_details(snapshot, clock_ms) {
+                    ui.label(
+                        egui::RichText::new(line)
+                            .font(theme::font_ui(10.5))
+                            .color(theme::muted()),
+                    );
+                }
+            });
+    }
+} // mod loudness
+
 // ------------------------------------------------------------- strip chrome
 
 /// Smallest and largest width one channel strip may take, so a narrow dock
@@ -1232,6 +1759,7 @@ pub fn strip(ui: &mut egui::Ui, rect: Rect, state: &mut StripState<'_>) -> Strip
 
 #[cfg(test)]
 mod tests {
+    use super::loudness::*;
     use super::*;
 
     fn lv(peak: f32, rms: f32) -> Option<Levels> {
@@ -1348,5 +1876,146 @@ mod tests {
         assert_eq!(fmt_db(1.0), "0.0 dB");
         assert_eq!(fmt_db(0.5), "-6.0 dB");
         assert_eq!(fmt_db(0.0), "-inf dB");
+    }
+
+    fn reading(integrated: Option<f32>, peak: Option<f32>, lra: Option<f32>) -> LoudnessSnapshot {
+        LoudnessSnapshot {
+            integrated_lufs: integrated,
+            short_term_lufs: integrated,
+            true_peak_dbtp: peak,
+            lra_lu: lra,
+            updated_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn loudness_verdict_speaks_plainly_and_uses_the_band() {
+        let s = reading(Some(-14.0), Some(-3.0), Some(2.0));
+        let v = loudness_verdict(Some(&s), -14, 2_000);
+        assert_eq!(v.state, LoudnessState::OnTarget);
+        assert_eq!(v.text(), "Loudness: on target");
+        assert!(v.delta.abs() < 1e-4);
+
+        let s = reading(Some(-26.0), None, None);
+        let v = loudness_verdict(Some(&s), -14, 2_000);
+        assert_eq!(v.state, LoudnessState::Quiet);
+        assert_eq!(v.text(), "Loudness: 12 too quiet");
+        assert!((v.delta + 12.0).abs() < 1e-4);
+
+        let s = reading(Some(-9.0), None, None);
+        let v = loudness_verdict(Some(&s), -14, 2_000);
+        assert_eq!(v.state, LoudnessState::Loud);
+        assert_eq!(v.text(), "Loudness: 5 too loud");
+
+        // Just inside/outside the ±1 LU band.
+        let band = reading(Some(-15.0), None, None);
+        assert_eq!(
+            loudness_verdict(Some(&band), -14, 2_000).state,
+            LoudnessState::OnTarget
+        );
+        let outside = reading(Some(-15.1), None, None);
+        assert_eq!(
+            loudness_verdict(Some(&outside), -14, 2_000).state,
+            LoudnessState::Quiet
+        );
+
+        // No snapshot, no integrated value, and a stale reading are all unknown.
+        let unknown = loudness_verdict(None, -14, 2_000);
+        assert_eq!(unknown.state, LoudnessState::Unknown);
+        assert_eq!(unknown.text(), "Loudness: no reading yet");
+        assert_eq!(unknown.delta, 0.0);
+        assert_eq!(
+            loudness_verdict(Some(&reading(None, None, None)), -14, 2_000).state,
+            LoudnessState::Unknown
+        );
+        assert_eq!(
+            loudness_verdict(Some(&s), -14, 1_000 + LOUDNESS_FRESH_MS + 1).state,
+            LoudnessState::Unknown
+        );
+        // Boundary: exactly 5 s old still counts.
+        assert_eq!(
+            loudness_verdict(Some(&s), -14, 1_000 + LOUDNESS_FRESH_MS).state,
+            LoudnessState::Loud
+        );
+    }
+
+    #[test]
+    fn loudness_peaks_warn_only_above_minus_one_and_only_when_fresh() {
+        let at = reading(Some(-14.0), Some(LOUDNESS_CLIP_DBTP), None);
+        assert!(!loudness_peaks_clipping(Some(&at), 2_000));
+        let over = reading(Some(-14.0), Some(-0.9), None);
+        assert!(loudness_peaks_clipping(Some(&over), 2_000));
+        assert!(!loudness_peaks_clipping(None, 2_000));
+        assert!(!loudness_peaks_clipping(
+            Some(&over),
+            1_000 + LOUDNESS_FRESH_MS + 1
+        ));
+    }
+
+    #[test]
+    fn loudness_target_cycles_presets_and_remembers_custom() {
+        let mut t = LoudnessTarget::default();
+        assert_eq!(t.label(), "Streaming -14");
+        assert_eq!(t.target(), LOUDNESS_STREAMING_TARGET);
+
+        t.cycle();
+        assert_eq!(t.preset(), LoudnessPreset::Broadcast);
+        assert_eq!(t.label(), "Broadcast -23");
+        assert_eq!(t.target(), LOUDNESS_BROADCAST_TARGET);
+
+        t.cycle();
+        assert_eq!(t.preset(), LoudnessPreset::Custom);
+        assert_eq!(t.label(), "Custom -18");
+        assert_eq!(t.target(), LOUDNESS_CUSTOM_DEFAULT);
+
+        t.set_custom(-20);
+        assert_eq!(t.label(), "Custom -20");
+        assert_eq!(t.target(), -20);
+
+        // Cycling away and back restores the custom number.
+        t.cycle();
+        assert_eq!(t.preset(), LoudnessPreset::Streaming);
+        t.cycle();
+        t.cycle();
+        assert_eq!(t.label(), "Custom -20");
+
+        // The editor clamps rather than accepting a nonsense target.
+        t.set_custom(-100);
+        assert_eq!(t.target(), LOUDNESS_TARGET_MIN);
+        t.set_custom(10);
+        assert_eq!(t.target(), LOUDNESS_TARGET_MAX);
+    }
+
+    #[test]
+    fn loudness_details_use_human_labels_and_admit_missing_readings() {
+        let s = reading(Some(-26.0), Some(-1.5), Some(6.0));
+        let d = loudness_details(Some(&s), 2_000);
+        assert_eq!(d[0], "Average loudness: -26.0 LUFS");
+        assert_eq!(d[1], "Highest peaks: -1.5 dBTP");
+        assert_eq!(d[2], "Volume variation: 6.0 LU");
+
+        // Every line says so on its own rather than borrowing a neighbour.
+        for line in loudness_details(Some(&s), 1_000 + LOUDNESS_FRESH_MS + 1) {
+            assert!(line.ends_with("no reading yet"), "{line}");
+        }
+        for line in loudness_details(None, 2_000) {
+            assert!(line.ends_with("no reading yet"), "{line}");
+        }
+    }
+
+    #[test]
+    fn loudness_target_survives_serialization_and_missing_fields() {
+        let mut t = LoudnessTarget::default();
+        t.cycle();
+        t.set_custom(-19);
+        let json = serde_json::to_string(&t).expect("target serializes");
+        let back: LoudnessTarget = serde_json::from_str(&json).expect("target deserializes");
+        assert_eq!(back, t);
+        assert_eq!(back.label(), "Custom -19");
+
+        // An old profile without the fields gets the documented default.
+        let back: LoudnessTarget = serde_json::from_str("{}").expect("empty object is valid");
+        assert_eq!(back, LoudnessTarget::default());
+        assert_eq!(back.label(), "Streaming -14");
     }
 }

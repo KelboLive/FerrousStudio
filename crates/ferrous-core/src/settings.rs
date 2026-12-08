@@ -220,8 +220,12 @@ pub struct VideoSettings {
     #[serde(default = "yes")]
     pub zero_copy_encoding: bool,
     /// The compositor draws on the window's own GPU device and the window shows the preview straight
-    /// from it (as OBS does), with nothing copied to the CPU. Experimental; takes effect on restart.
-    #[serde(default)]
+    /// from it (as OBS does), with nothing copied to the CPU. On by default: the alternative is a
+    /// full BGRA read-back plus texture upload per frame. Measured on the 4070 Ti SUPER, that path
+    /// costs 19.3 % GPU idle vs 5.5 % with the shared device, and a moving pointer adds ~1.8 pp with
+    /// the read-back and nothing without it. share_window_device falls back to the CPU path by
+    /// itself when the device cannot be shared (not D3D12, driver refusal). Takes effect on restart.
+    #[serde(default = "yes")]
     pub gpu_preview: bool,
     /// Ferrous Link pictures decoded by the GPU stay there: converted to colour and handed to the compositor
     /// without being copied to memory and back. Off until it has been proven on more machines.
@@ -870,7 +874,7 @@ impl Default for UiSettings {
             mixer_vertical: true,
             custom_docks: Vec::new(),
             preview_enabled: true,
-            preview_max_fps: 0,
+            preview_max_fps: 30,
             vertical_preview_detail: 0,
             preview_slow_when_inactive: true,
             layout_rev: 0,

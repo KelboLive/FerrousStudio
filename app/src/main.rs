@@ -6,6 +6,7 @@
 mod add_source;
 mod app;
 mod brand;
+mod clipboard_image;
 mod crash;
 mod diagnostics;
 mod docks;
@@ -23,6 +24,7 @@ mod palette;
 mod preflight;
 mod presets_ui;
 mod remote;
+mod report;
 mod settings_ui;
 mod setup;
 mod starter_sounds;

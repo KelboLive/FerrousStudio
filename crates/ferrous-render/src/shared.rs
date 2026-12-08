@@ -888,3 +888,370 @@ mod tests {
         assert!(preview.for_consumer(2).is_none());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Spike: can a *second* wgpu D3D12 device in this process open a published
+// slot's NT handle, wrap it with `create_texture_from_hal`, wait on the slot's
+// shared fence and sample it? This is the shape the egui shell would need to
+// show the preview without a read-back (see docs/wip/perf/AUDIT-PREVIEW.md S1).
+// It is the go/no-go for that switch, and the only part wgpu cannot tell us
+// from its types.
+// ---------------------------------------------------------------------------
+#[cfg(all(test, windows))]
+mod d3d12_import {
+    use super::dx12::SharedCanvasRing;
+    use super::SharedPreviewFormat;
+    use windows::Win32::Foundation::{HANDLE, LUID};
+    use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
+
+    const RED: wgpu::Color = wgpu::Color {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+
+    /// Deliberately not the preview shader: one tap, no derivatives, so a failure is about the
+    /// import and not about the filter.
+    const SAMPLE_SHADER: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+struct V {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> V {
+    let x = f32(i & 1u);
+    let y = f32((i >> 1u) & 1u);
+    var o: V;
+    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
+}
+@fragment
+fn fs(v: V) -> @location(0) vec4<f32> {
+    return textureSample(src, samp, v.uv);
+}
+"#;
+
+    fn luid_value(luid: LUID) -> i64 {
+        (i64::from(luid.HighPart) << 32) | i64::from(luid.LowPart)
+    }
+
+    fn device(adapter: &wgpu::Adapter, label: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
+        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some(label),
+            ..Default::default()
+        })) {
+            Ok(pair) => Some(pair),
+            Err(error) => {
+                eprintln!("skip D3D12 import test: no device ({error})");
+                None
+            }
+        }
+    }
+
+    fn adapter() -> Option<wgpu::Adapter> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            flags: wgpu::InstanceFlags::debugging(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            ..Default::default()
+        })) {
+            Ok(adapter) => Some(adapter),
+            Err(error) => {
+                eprintln!("skip D3D12 import test: no DX12 adapter ({error})");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_device_samples_a_published_slot_through_its_nt_handles() {
+        let _creating = crate::gpu::device_creation_lock();
+        let Some(adapter) = adapter() else { return };
+        let Some((producer_device, producer_queue)) = device(&adapter, "ring producer") else {
+            return;
+        };
+        let Some((consumer_device, consumer_queue)) = device(&adapter, "ring consumer") else {
+            return;
+        };
+        drop(_creating);
+
+        // Producer: one shared ring, one slot cleared to red and published with its fence value.
+        let mut ring = match SharedCanvasRing::new(
+            &producer_device,
+            (16, 16),
+            SharedPreviewFormat::Bgra8,
+            99,
+            1,
+        ) {
+            Ok(ring) => ring,
+            Err(error) => {
+                eprintln!("skip D3D12 import test: no shared ring ({error:#})");
+                return;
+            }
+        };
+        let slot = ring.prepare(&producer_queue).expect("prepare slot");
+        {
+            let mut encoder = producer_device.create_command_encoder(&Default::default());
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear slot"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: ring.slot_view(slot),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(RED),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            producer_queue.submit([encoder.finish()]);
+        }
+        let meta = ring.publish(slot);
+
+        // Consumer: open both NT handles on its own device. Same adapter is required, so the test
+        // asserts the LUID the app would have to check.
+        let (resource, fence) = {
+            let hal = unsafe { consumer_device.as_hal::<wgpu::hal::api::Dx12>() }
+                .expect("consumer is a D3D12 device");
+            let raw = hal.raw_device();
+            let luid = luid_value(unsafe { raw.GetAdapterLuid() });
+            assert_eq!(
+                luid, meta.luid,
+                "producer and consumer are the same adapter"
+            );
+            let mut resource: Option<ID3D12Resource> = None;
+            unsafe { raw.OpenSharedHandle(HANDLE(meta.handle as *mut _), &mut resource) }
+                .expect("OpenSharedHandle(texture)");
+            let mut fence: Option<ID3D12Fence> = None;
+            unsafe { raw.OpenSharedHandle(HANDLE(meta.fence_handle as *mut _), &mut fence) }
+                .expect("OpenSharedHandle(fence)");
+            (resource.expect("texture resource"), fence.expect("fence"))
+        };
+
+        // Wrap it as a sampled-only wgpu texture: an opened shared resource is read-only, so no
+        // render attachment and no copy destination is allowed here.
+        let size = wgpu::Extent3d {
+            width: meta.width,
+            height: meta.height,
+            depth_or_array_layers: 1,
+        };
+        let desc = wgpu::TextureDescriptor {
+            label: Some("imported preview"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        };
+        let hal_texture = unsafe {
+            wgpu::hal::dx12::Device::texture_from_raw(
+                resource.clone(),
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::TextureDimension::D2,
+                size,
+                1,
+                1,
+            )
+        };
+        let scope = consumer_device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let imported = unsafe {
+            consumer_device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
+                hal_texture,
+                &desc,
+                wgpu::TextureUses::UNINITIALIZED,
+            )
+        };
+        assert!(
+            pollster::block_on(scope.pop()).is_none(),
+            "wgpu rejected the imported texture"
+        );
+        let view = imported.create_view(&Default::default());
+
+        // Sample it into 8x8 RGBA8 and copy that back.
+        let target = consumer_device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sample target"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+        let module = consumer_device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sample"),
+            source: wgpu::ShaderSource::Wgsl(SAMPLE_SHADER.into()),
+        });
+        let layout = consumer_device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sample"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout =
+            consumer_device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("sample"),
+                bind_group_layouts: &[Some(&layout)],
+                ..Default::default()
+            });
+        let pipeline = consumer_device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sample"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = consumer_device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let bind_group = consumer_device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sample"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let readback = consumer_device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sample readback"),
+            size: 256 * 8,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        // The consumer's wait is staged on its queue before the submit that samples the slot, and
+        // its free signal after that submit, exactly as the Qt path does.
+        {
+            let hal = unsafe { consumer_queue.as_hal::<wgpu::hal::api::Dx12>() }
+                .expect("consumer queue is D3D12");
+            hal.add_wait_fence(fence.clone(), meta.signal_value);
+        }
+        let mut encoder = consumer_device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sample slot"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+        );
+        // The protocol stages both fence operations before the submit: wgpu-hal enqueues the wait
+        // before the command lists and the signal after them, so `free_value` is reached only once
+        // the sampling commands have completed on the GPU.
+        {
+            let hal = unsafe { consumer_queue.as_hal::<wgpu::hal::api::Dx12>() }
+                .expect("consumer queue is D3D12");
+            hal.add_signal_fence(fence.clone(), meta.free_value);
+        }
+        consumer_queue.submit([encoder.finish()]);
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = consumer_device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(10)),
+        });
+        {
+            let data = readback.slice(..).get_mapped_range().expect("mapped range");
+            let pixel = &data[0..4];
+            assert_eq!(
+                pixel,
+                &[255, 0, 0, 255],
+                "the imported slot samples as the red the producer cleared"
+            );
+        }
+        readback.unmap();
+
+        // The consumer's free signal is the lease release the producer waits on before reusing the
+        // slot: the fence must have reached the value without the CPU waiting on the GPU.
+        let completed = unsafe { fence.GetCompletedValue() };
+        assert!(
+            completed >= meta.free_value,
+            "consumer signalled free_value {completed} >= {}",
+            meta.free_value
+        );
+
+        // Second frame on the same slot: the producer can reuse it because the consumer freed it.
+        let slot = ring.prepare(&producer_queue).expect("prepare second slot");
+        assert_ne!(slot, meta.slot as usize, "round-robin moved on");
+    }
+}

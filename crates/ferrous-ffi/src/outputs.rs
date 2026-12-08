@@ -2062,6 +2062,7 @@ mod tests {
             frames_dropped: 2,
             frames_late: 1,
             decode_errors: 0,
+            ..Default::default()
         };
         let info = ferrous_engine::LinkReceiverQuality {
             id: 12,

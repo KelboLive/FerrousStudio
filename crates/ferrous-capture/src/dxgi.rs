@@ -17,6 +17,28 @@
 //! Acquisition is a short bounded wait (`AcquireNextFrame(3 ms)`) on a 60 Hz schedule: the wait
 //! catches a present that lands just after the tick, but is far below the frame slot, so a late frame
 //! can never eat the next slot's wake-up.
+//!
+//! ## Pointer-only updates
+//!
+//! `AcquireNextFrame` hands out a frame for mouse movement and cursor-shape changes as well as for a
+//! new desktop image. A frame whose `LastPresentTime` is zero is a pointer-only update: the pointer
+//! is a separate, hardware-composited plane, so it can move without the duplication surface
+//! changing. Copying and composing an unchanged desktop at the pointer's event rate is pure waste
+//! (a 1000 Hz mouse is ~16× the display's frame rate), so [`Session::acquire`] releases those frames
+//! immediately, counts them as `pointer-only` in the stats and reports "no new picture" — the same
+//! answer as a timeout, without the frame.
+//!
+//! The position is not dropped: [`Shared::last_pointer`] keeps the last [`PointerUpdate`] (position,
+//! visibility, the duplication's timestamp and when it was seen) for a cursor overlay that wants to
+//! move without a compose. Nothing draws from it yet because [`CursorCapture`] reads the OS cursor
+//! with `GetCursorInfo` on every captured frame, so the baked-in cursor always uses the live
+//! position and does not need the duplication's copy of it. The consequence is that a cursor baked
+//! into the picture moves on the next frame that has a new image; a desktop with nothing animating
+//! produces only pointer-only frames, so the pointer holds still there and the loop says so.
+//!
+//! The first frame of a duplication is taken whatever it reports (some drivers hand the current
+//! desktop over with `LastPresentTime == 0`): there is no earlier picture to repeat, so a source
+//! opened on a static desktop still shows it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -42,7 +64,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput5,
     IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_DESC,
+    DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::timeBeginPeriod;
@@ -72,6 +94,134 @@ const ACQUIRE_WAIT_MS: u32 = 3;
 /// A frame that lands a hair before its slot still counts (same slack as the WGC source).
 const SCHEDULE_SLACK: Duration = Duration::from_millis(1);
 const CPU_GRACE: Duration = Duration::from_secs(2);
+/// How long a pointer-only run may keep the picture from advancing before the loop warns. Only
+/// reachable with a baked-in cursor on a desktop that has stopped presenting.
+const POINTER_STALL_WARN: Duration = Duration::from_secs(2);
+
+// ---------------------------------------------------------------------------
+// Pointer-only updates
+// ---------------------------------------------------------------------------
+
+/// A mouse position the duplication reported, with or without a new desktop image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerUpdate {
+    /// The pointer's position as the duplication reported it (`PointerPosition.Position`). Nothing
+    /// converts it to the captured surface's coordinates yet; a consumer must place it exactly as
+    /// `CursorCapture` places `GetCursorInfo`'s position.
+    pub position: (i32, i32),
+    /// False when Windows has hidden the pointer: the position is where it would be, not where it is
+    /// drawn.
+    pub visible: bool,
+    /// The duplication's `LastMouseUpdateTime` (QPC ticks), so two reports can be compared without
+    /// trusting `seen`: it advances on movement and on a shape change.
+    pub desktop_tick: i64,
+    /// When this process read the report. For pacing an overlay, not for ordering (use the tick).
+    pub seen: Instant,
+}
+
+/// What one successful `AcquireNextFrame` turned out to be. Split from the DXGI call so the rule is
+/// testable without a duplication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameDecision {
+    /// `LastPresentTime` is set: the desktop changed, so copy/stream it.
+    NewImage,
+    /// Pointer-only: the image did not change, so release the frame and publish nothing.
+    PointerOnly,
+}
+
+/// True when `AcquireNextFrame`'s frame info describes a **new desktop image**.
+///
+/// `LastPresentTime` is the time stamp of the last desktop-image update and is zero when the image
+/// did not change; whether the pointer moved is reported separately by `LastMouseUpdateTime`. That
+/// is the rule: present time set = new picture.
+///
+/// `AccumulatedFrames` (how many frames were accumulated for this call) does not change it.
+/// Microsoft documents it as only valid when `LastPresentTime` is non-zero, so a pointer-only frame
+/// that happens to carry a count is still pointer-only. In the other direction, a present time with
+/// zero accumulated frames is treated as a **new image**: the present time is authoritative, and a
+/// zero count there means the driver had no accumulated/coalesced frames to report (a flip or
+/// full-frame present), not that nothing was presented. Reading it the other way would drop real
+/// presents on those drivers.
+fn frame_has_new_image(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
+    info.LastPresentTime != 0
+}
+
+/// The decision for one successful `AcquireNextFrame`, from its frame info alone.
+fn classify(info: &DXGI_OUTDUPL_FRAME_INFO) -> FrameDecision {
+    if frame_has_new_image(info) {
+        FrameDecision::NewImage
+    } else {
+        FrameDecision::PointerOnly
+    }
+}
+
+/// The pointer report carried by a frame, if the pointer moved or changed shape for it.
+///
+/// `LastMouseUpdateTime` is zero when the frame says nothing new about the pointer, and the position
+/// fields are only meaningful when it is set (a stale `PointerPosition` must not be mistaken for a
+/// fresh one).
+fn pointer_update(info: &DXGI_OUTDUPL_FRAME_INFO, seen: Instant) -> Option<PointerUpdate> {
+    (info.LastMouseUpdateTime != 0).then_some(PointerUpdate {
+        position: (
+            info.PointerPosition.Position.x,
+            info.PointerPosition.Position.y,
+        ),
+        visible: info.PointerPosition.Visible.0 != 0,
+        desktop_tick: info.LastMouseUpdateTime,
+        seen,
+    })
+}
+
+/// What the capture thread remembers about the duplication's pointer reports between ticks.
+#[derive(Default)]
+struct PointerTrack {
+    /// This tick's report, waiting to be handed to `Shared::last_pointer`.
+    pending: Option<PointerUpdate>,
+    /// Frames that reported a pointer update but no new desktop image since the last read.
+    pointer_only: u64,
+}
+
+impl PointerTrack {
+    /// Records one `AcquireNextFrame` result and decides whether it carries a new picture.
+    ///
+    /// This is the whole rule `acquire` applies apart from the DXGI call and the `ReleaseFrame` it
+    /// runs on the pointer-only path, which a unit test cannot drive (a duplication needs a real
+    /// output and may only be open once per output per process).
+    ///
+    /// `have_picture` is false until a frame has carried an image. A duplication's *first* frame is
+    /// taken even when it reports no present: some drivers hand the current desktop over with
+    /// `LastPresentTime == 0`, and there is no earlier picture to repeat, so filtering it would
+    /// leave a source opened on a static desktop showing nothing.
+    fn observe(
+        &mut self,
+        info: &DXGI_OUTDUPL_FRAME_INFO,
+        seen: Instant,
+        have_picture: bool,
+    ) -> FrameDecision {
+        if let Some(pointer) = pointer_update(info, seen) {
+            self.pending = Some(pointer);
+        }
+        let decision = if have_picture {
+            classify(info)
+        } else {
+            FrameDecision::NewImage
+        };
+        if decision == FrameDecision::PointerOnly {
+            self.pointer_only += 1;
+        }
+        decision
+    }
+
+    /// Takes this tick's pointer report, if the duplication sent one.
+    fn take_report(&mut self) -> Option<PointerUpdate> {
+        self.pending.take()
+    }
+
+    /// Takes the pointer-only count since the last read.
+    fn take_pointer_only(&mut self) -> u64 {
+        std::mem::take(&mut self.pointer_only)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Shared state
@@ -80,6 +230,9 @@ const CPU_GRACE: Duration = Duration::from_secs(2);
 struct Shared {
     latest: Arc<Mutex<Option<VideoFrame>>>,
     latest_gpu: Arc<Mutex<Option<VideoFrame>>>,
+    /// The last pointer report from the duplication, including the ones that carried no new desktop
+    /// image. A cursor overlay can move from this without waiting for (or composing) a frame.
+    last_pointer: Arc<Mutex<Option<PointerUpdate>>>,
     alive: Arc<AtomicBool>,
     gpu: Arc<AtomicBool>,
     cpu_wanted: Arc<AtomicU64>,
@@ -95,6 +248,7 @@ impl Shared {
         Self {
             latest: Arc::new(Mutex::new(None)),
             latest_gpu: Arc::new(Mutex::new(None)),
+            last_pointer: Arc::new(Mutex::new(None)),
             alive: Arc::new(AtomicBool::new(true)),
             gpu: Arc::new(AtomicBool::new(true)),
             cpu_wanted: Arc::new(AtomicU64::new(0)),
@@ -125,11 +279,16 @@ impl Shared {
 
 #[derive(Default)]
 struct Stats {
+    /// Frames taken as a new picture. Pointer-only frames are not counted here; see `pointer_only`,
+    /// so `acquired + pointer_only` is what `AcquireNextFrame` actually returned.
     acquired: u64,
     published: u64,
     dropped: u64,
     timeouts: u64,
     lost: u64,
+    /// Frames `AcquireNextFrame` returned that carried no new desktop image: the pointer moved, the
+    /// picture did not. Released without any copy or compose (target: all mouse-only ticks).
+    pointer_only: u64,
     gpu_path: u64,
     held_path: u64,
     cpu_path: u64,
@@ -163,7 +322,7 @@ fn stats_line(size: (u32, u32), s: &Stats, elapsed: Duration, hdr: bool) -> Stri
         _ => "cpu",
     };
     let mut line = format!(
-        "dxgi capture: {}x{} acquired {:.0}/s, published {:.0}/s, dropped {:.0}/s, timeouts {:.0}/s, lost {:.0}/s, copies {copies_per_frame:.1}/frame, held max {}, stalls {:.0}/s, forced {}, fallbacks {}",
+        "dxgi capture: {}x{} acquired {:.0}/s, published {:.0}/s, dropped {:.0}/s, timeouts {:.0}/s, lost {:.0}/s, pointer-only {:.0}/s, copies {copies_per_frame:.1}/frame, held max {}, stalls {:.0}/s, forced {}, fallbacks {}",
         size.0,
         size.1,
         per(s.acquired),
@@ -171,6 +330,7 @@ fn stats_line(size: (u32, u32), s: &Stats, elapsed: Duration, hdr: bool) -> Stri
         per(s.dropped),
         per(s.timeouts),
         per(s.lost),
+        per(s.pointer_only),
         s.held_max,
         per(s.held_stalls),
         s.held_forced,
@@ -347,6 +507,12 @@ struct Session {
     holding: bool,
     /// The surface acquired by `AcquireNextFrame`, when a frame is held.
     acquired: Option<ID3D11Texture2D>,
+    /// The pointer reports seen since the last read, and the count of frames that carried only
+    /// those. See `frame_has_new_image`.
+    pointer: PointerTrack,
+    /// A frame has carried an image since the duplication was created, so a pointer-only frame can
+    /// be filtered (a first frame cannot: there would be nothing to repeat).
+    have_picture: bool,
 }
 
 struct Info {
@@ -473,6 +639,8 @@ impl Session {
             rotation_ok: desc.Rotation.0 == 1,
             holding: false,
             acquired: None,
+            pointer: PointerTrack::default(),
+            have_picture: false,
         })
     }
 
@@ -490,7 +658,9 @@ impl Session {
         self.format == DXGI_FORMAT_R16G16B16A16_FLOAT
     }
 
-    /// Acquire with a short bounded wait. `None` means no new desktop image in this tick.
+    /// Acquire with a short bounded wait. `None` means no new desktop image in this tick: either
+    /// nothing arrived (`DXGI_ERROR_WAIT_TIMEOUT`) or the duplication handed over a pointer-only
+    /// update, which is released here without being copied (see `frame_has_new_image`).
     fn acquire(&mut self, timeout_ms: u32) -> anyhow::Result<Option<ID3D11Texture2D>> {
         let Some(duplication) = self.duplication.as_ref() else {
             return Err(anyhow!("no DXGI duplication"));
@@ -500,17 +670,45 @@ impl Session {
         // SAFETY: the duplication is live and both out-parameters are valid.
         match unsafe { duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) } {
             Ok(()) => {
+                // Keep the pointer position even when the picture did not change: it is what a
+                // cursor overlay would need to move without a compose.
+                let decision = self
+                    .pointer
+                    .observe(&info, Instant::now(), self.have_picture);
+                if decision == FrameDecision::PointerOnly {
+                    // No new desktop image: do not take the surface, do not copy it. Release now —
+                    // DXGI allows exactly one frame out, so keeping it would stall the next present.
+                    drop(resource);
+                    match unsafe { duplication.ReleaseFrame() } {
+                        Ok(()) => return Ok(None),
+                        Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                            return Err(anyhow!("access lost"))
+                        }
+                        Err(e) => return Err(anyhow!("ReleaseFrame: {e}")),
+                    }
+                }
                 self.holding = true;
                 let resource = resource.ok_or_else(|| anyhow!("no DXGI frame resource"))?;
                 // SAFETY: the resource is the desktop image for this frame.
                 let texture: ID3D11Texture2D = resource.cast()?;
                 self.acquired = Some(texture.clone());
+                self.have_picture = true;
                 Ok(Some(texture))
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => Err(anyhow!("access lost")),
             Err(e) => Err(anyhow!("AcquireNextFrame: {e}")),
         }
+    }
+
+    /// Takes this tick's pointer report, if the duplication sent one.
+    fn take_pointer_report(&mut self) -> Option<PointerUpdate> {
+        self.pointer.take_report()
+    }
+
+    /// Takes the count of frames released as pointer-only since the last read.
+    fn take_pointer_only(&mut self) -> u64 {
+        self.pointer.take_pointer_only()
     }
 
     fn release(&mut self) -> anyhow::Result<()> {
@@ -552,6 +750,9 @@ impl Session {
         self.duplication = None;
         self.holding = false;
         self.acquired = None;
+        // A fresh duplication restarts the picture: its first frame must be taken whatever it
+        // reports, exactly like the first frame of a new session.
+        self.have_picture = false;
         let mut formats: Vec<DXGI_FORMAT> = Vec::with_capacity(2);
         if self.hdr_white.is_some() {
             formats.push(DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -952,7 +1153,13 @@ fn run(
         if skip_acquire {
             next = next_after_timeout(scheduled, Instant::now(), interval);
         } else {
-            match session.acquire(ACQUIRE_WAIT_MS) {
+            let acquired = session.acquire(ACQUIRE_WAIT_MS);
+            // Pointer reports arrive on real frames too, not just on the ones released below, so the
+            // handoff is unconditional and cheap (one uncontended lock only when the pointer moved).
+            if let Some(pointer) = session.take_pointer_report() {
+                *shared.last_pointer.lock() = Some(pointer);
+            }
+            match acquired {
                 Ok(Some(texture)) => {
                     failures = 0;
                     stats.acquired += 1;
@@ -1145,7 +1352,28 @@ fn run(
                     }
                 }
                 Ok(None) => {
-                    stats.timeouts += 1;
+                    let pointer_only = session.take_pointer_only();
+                    if pointer_only > 0 {
+                        // A pointer-only frame carries no picture, so nothing is copied or
+                        // composed: that is the whole point of the filter.
+                        stats.pointer_only += pointer_only;
+                        // With the cursor baked into the picture, the pointer moves on the next
+                        // frame that has a new image. A desktop that has stopped presenting
+                        // altogether would leave it where it was, so say it rather than hold a
+                        // stale pointer silently.
+                        if cursor.is_some()
+                            && stats
+                                .last_publish
+                                .is_some_and(|at| at.elapsed() >= POINTER_STALL_WARN)
+                        {
+                            warn_rate!(
+                                "DXGI capture: only pointer updates for over {:?}, with no new desktop image; the captured cursor is holding its last position",
+                                POINTER_STALL_WARN
+                            );
+                        }
+                    } else {
+                        stats.timeouts += 1;
+                    }
                     next = next_after_timeout(scheduled, Instant::now(), interval);
                 }
                 Err(e) => {
@@ -1194,6 +1422,7 @@ fn run(
                 stats.dropped = 0;
                 stats.timeouts = 0;
                 stats.lost = 0;
+                stats.pointer_only = 0;
                 stats.gpu_path = 0;
                 stats.held_path = 0;
                 stats.cpu_path = 0;
@@ -1223,6 +1452,16 @@ pub struct DxgiDisplaySource {
 }
 
 impl DxgiDisplaySource {
+    /// The last pointer report the duplication sent, including one that carried no new desktop
+    /// image. Kept for a cursor overlay that moves without a compose; nothing in the capture path
+    /// draws from it (the baked-in cursor reads the OS position directly), so the position is
+    /// recorded rather than used — deleting it would throw away what the duplication already
+    /// delivered and make a pointer-only tick unrecoverable.
+    #[allow(dead_code)]
+    pub fn last_pointer(&self) -> Option<PointerUpdate> {
+        *self.shared.last_pointer.lock()
+    }
+
     pub fn monitor(
         index: usize,
         display_id: Option<ferrous_core::DisplayId>,
@@ -1389,5 +1628,180 @@ mod tests {
         assert!(line.contains("copies 0.0/frame"), "{line}");
         assert!(line.contains("held max 1"), "{line}");
         assert!(line.ends_with("path held"), "{line}");
+    }
+
+    #[test]
+    fn pointer_only_updates_are_counted_apart_from_timeouts() {
+        // A moving mouse over a static desktop: no picture, but the ticks are not timeouts either.
+        let moving = Stats {
+            pointer_only: 60,
+            ..Stats::default()
+        };
+        let line = stats_line((1920, 1080), &moving, Duration::from_secs(1), false);
+        assert!(line.contains("pointer-only 60/s"), "{line}");
+        assert!(line.contains("published 0/s"), "{line}");
+        assert!(line.contains("timeouts 0/s"), "{line}");
+    }
+
+    /// A frame info as the duplication fills it. `Default` is the pointer-only shape (no present),
+    /// which is exactly what a mouse move over an unchanged desktop produces.
+    fn frame_info(
+        present: i64,
+        accumulated: u32,
+        mouse: i64,
+        position: (i32, i32),
+    ) -> DXGI_OUTDUPL_FRAME_INFO {
+        DXGI_OUTDUPL_FRAME_INFO {
+            LastPresentTime: present,
+            AccumulatedFrames: accumulated,
+            LastMouseUpdateTime: mouse,
+            PointerPosition: windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_POINTER_POSITION {
+                Position: windows::Win32::Foundation::POINT {
+                    x: position.0,
+                    y: position.1,
+                },
+                Visible: windows::core::BOOL(1),
+            },
+            ..DXGI_OUTDUPL_FRAME_INFO::default()
+        }
+    }
+
+    #[test]
+    fn a_present_time_marks_a_new_image() {
+        // A real present, with and without a coalesced-frame count.
+        assert!(frame_has_new_image(&frame_info(1, 1, 0, (0, 0))));
+        assert!(frame_has_new_image(&frame_info(1, 0, 0, (0, 0))));
+        // A driver may report a present time and no accumulated frames; the time is authoritative, so
+        // it is a new image, not a pointer-only update.
+        assert_eq!(
+            classify(&frame_info(9_999, 0, 0, (0, 0))),
+            FrameDecision::NewImage
+        );
+    }
+
+    #[test]
+    fn a_zero_present_time_marks_a_pointer_only_update() {
+        assert!(!frame_has_new_image(&frame_info(0, 0, 1234, (400, 300))));
+        // AccumulatedFrames is only valid when a present time is set, so it cannot turn a
+        // mouse-only frame into a picture.
+        assert_eq!(
+            classify(&frame_info(0, 7, 1234, (400, 300))),
+            FrameDecision::PointerOnly
+        );
+    }
+
+    #[test]
+    fn acquire_bookkeeping_releases_pointer_only_updates_and_keeps_the_position() {
+        // `Session::acquire` cannot be driven here: a duplication needs a real output and only one may
+        // be open per output per process, so the DXGI call and its `ReleaseFrame` are not unit
+        // testable. `PointerTrack::observe` is the whole decision `acquire` applies around that call,
+        // so it is what the test drives: it must report "no picture" and count the tick.
+        let mut pointer = PointerTrack::default();
+        let seen = Instant::now();
+
+        let decision = pointer.observe(&frame_info(0, 0, 55, (640, 480)), seen, true);
+        assert_eq!(decision, FrameDecision::PointerOnly);
+        assert_eq!(pointer.take_pointer_only(), 1);
+        let report = pointer
+            .take_report()
+            .expect("pointer position is not dropped");
+        assert_eq!(report.position, (640, 480));
+        assert_eq!(report.desktop_tick, 55);
+        assert!(report.visible);
+        assert_eq!(report.seen, seen);
+        // The report is handed over once, not re-published on every later tick.
+        assert!(pointer.take_report().is_none());
+        assert_eq!(pointer.take_pointer_only(), 0);
+
+        // A frame with a new image is not counted as pointer-only, but still carries the pointer.
+        let decision = pointer.observe(&frame_info(77, 1, 56, (641, 480)), seen, true);
+        assert_eq!(decision, FrameDecision::NewImage);
+        assert_eq!(pointer.take_pointer_only(), 0);
+        assert_eq!(pointer.take_report().map(|p| p.position), Some((641, 480)));
+
+        // A timeout never reaches this: `AcquireNextFrame` returned no frame, so there is no frame
+        // info to classify and the loop counts it as a timeout, not as pointer-only.
+        assert!(!frame_has_new_image(&DXGI_OUTDUPL_FRAME_INFO::default()));
+    }
+
+    #[test]
+    fn the_first_frame_is_taken_even_without_a_present_time() {
+        // Some drivers hand the current desktop over with `LastPresentTime == 0`; there is no
+        // earlier picture to repeat, so a source opened on a static desktop must still get one.
+        let mut pointer = PointerTrack::default();
+        let decision = pointer.observe(&frame_info(0, 0, 12, (800, 600)), Instant::now(), false);
+        assert_eq!(decision, FrameDecision::NewImage);
+        assert_eq!(pointer.take_pointer_only(), 0);
+        // The pointer report still rides along.
+        assert_eq!(pointer.take_report().map(|p| p.position), Some((800, 600)));
+
+        // Once a picture exists, the same frame info is filtered.
+        let decision = pointer.observe(&frame_info(0, 0, 13, (801, 600)), Instant::now(), true);
+        assert_eq!(decision, FrameDecision::PointerOnly);
+        assert_eq!(pointer.take_pointer_only(), 1);
+    }
+
+    #[test]
+    fn a_stale_pointer_position_is_not_reported_as_fresh() {
+        // `PointerPosition` is only meaningful when `LastMouseUpdateTime` is set; a frame that repeats
+        // an old position must not look like a move.
+        let info = frame_info(1, 1, 0, (10, 20));
+        assert!(pointer_update(&info, Instant::now()).is_none());
+    }
+
+    /// The one thing a unit test cannot answer: what this desktop actually reports. Run by hand.
+    ///
+    /// ```text
+    /// cargo test -p ferrous-capture --lib -- --ignored --nocapture a_duplication
+    /// ```
+    #[test]
+    #[ignore = "needs a Windows desktop and a GPU; run with --ignored --nocapture"]
+    fn a_duplication_starts_with_a_picture_and_a_static_desktop_keeps_it() {
+        let mut session = match Session::open(0, None) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("dxgi: no output to duplicate here ({e:#}); nothing to measure");
+                return;
+            }
+        };
+        // A duplication's first frame must carry the desktop, whatever it reports.
+        let first = session.acquire(100).expect("first acquire");
+        eprintln!("dxgi: first frame carried a picture: {}", first.is_some());
+        assert!(first.is_some(), "a new duplication must yield a picture");
+        session.release().expect("release");
+
+        // One second of the real schedule, without touching the mouse: how many ticks carry a new
+        // picture, a pointer update only, or nothing at all.
+        let started = Instant::now();
+        let (mut pictures, mut pointer_only, mut timeouts) = (0u32, 0u32, 0u32);
+        while started.elapsed() < Duration::from_secs(1) {
+            match session.acquire(ACQUIRE_WAIT_MS) {
+                Ok(Some(_)) => {
+                    pictures += 1;
+                    session.release().expect("release");
+                }
+                Ok(None) => {
+                    if session.take_pointer_only() > 0 {
+                        pointer_only += 1;
+                    } else {
+                        timeouts += 1;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("dxgi: stopped after {e:#}");
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        eprintln!(
+            "dxgi: 1 s at {}x{} @ {:.0} Hz: {pictures} pictures, {pointer_only} pointer-only, {timeouts} timeouts",
+            session.width, session.height, session.refresh_hz
+        );
+        if pictures == 0 {
+            // Informative, not a failure: this desktop did not present at all while nothing changed,
+            // which is the case the cursor caveat in the module docs describes.
+            eprintln!("dxgi: no picture in 1 s — the desktop did not present unchanged");
+        }
     }
 }

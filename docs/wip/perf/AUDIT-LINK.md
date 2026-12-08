@@ -615,3 +615,43 @@ claiming a number.
    decides whether C5 is a 265 MB bug or a guard. Answer by watching `frames_dropped` and the working
    set with such a source configured (no harness change needed for the observation, only for the
    assertion).
+
+---
+
+## 6. Published telemetry (implemented 2026-12-07)
+
+The docks can now bind both Link halves. The sender list is `Engine::link_stats()`, the receiver
+list is `Engine::link_receivers()`; `Engine::link_telemetry()` returns the pair in one call. The
+FFI `link` array and the egui Stats dock are separate lanes; the names and units below are what a
+consumer should read (no re-derivation).
+
+### Sender — `SenderStats` (`Engine::link_stats()`, elements are `LinkSenderStats` = name/port/stats)
+
+| field | unit | meaning |
+|---|---|---|
+| `queue_budget_bytes` | bytes | the ordered-queue cap this Link runs with (`queue_budget(cfg)`); `queue_bytes` above it cuts a client (`queue_cuts`) |
+| `codec()` → `SenderCodec.kind` | `CodecKind` | `Jpeg`, `Lossless` or `Stream` (hardware MPEG-TS); `None` before `start` |
+| `codec()` → `.full_chroma` | bool | JPEG 4:4:4 instead of 4:2:0; false for other kinds |
+| `codec()` → `.width`, `.height` | pixels | the size actually sent on the wire (not the canvas) |
+| `codec()` → `.fps` | frames/s | the frame rate advertised in the handshake |
+| `codec_kind` / `full_chroma` / `width` / `height` / `fps` | raw atomics | the same facts behind `codec()` (`codec_kind` is 1/2/3, 0 = not published) |
+
+### Receiver — `LinkReceiverState.state` (`Engine::link_receivers()` / `link_telemetry()`)
+
+| field | unit | meaning |
+|---|---|---|
+| `handoff_ms_p50`, `handoff_ms_p95`, `handoff_ms_max` | ms (f32) | end-to-end picture latency at the consumer's actual poll (`ReceiverStats::handoff_latency`), newest 512 pictures; 0 before the first picture |
+| `frames_dropped` | count | pictures discarded before display (decode failure, decoder backlog, superseded) — already published |
+| `frames_idle_skipped` | count | of those, pictures dropped without decoding because nobody drew the source (C5) |
+| `stale_frame_polls` | count | polls handed the same picture serial as the previous poll (no new picture due); normal when the consumer polls faster than the link, a burst after a disconnect means a picture outlived the link |
+| `connected_secs` | seconds | how long the current session has been up; 0 while disconnected |
+| `connect_ms` | ms | latest attempt start (resolve + TCP + handshake) → first message; excludes the retry interval |
+| `reconnect_ms` | ms | previous session end → latest session's first message; includes the fixed 2 s retry interval; 0 until the first reconnect |
+| `reconnects` | count | successful connections after the first one |
+| `unexpected_disconnects` | count | sessions that had reached a live session (first message) and ended while the receiver was not being stopped (sender restart, cable pull, watchdog) |
+
+The app's `StatsInput.links` is sender-only today. To show the receiver half it should call
+`Engine::link_telemetry()` and add a `Vec<LinkReceiverQuality>` (read `.state` for the fields above,
+`.quality` for jitter/loss/late/decode); `StatsInput.links` itself can stay the `link_stats()` list and
+also read `queue_budget_bytes` / `stats.codec()` from each `SenderStats`.
+

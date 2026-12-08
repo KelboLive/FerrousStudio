@@ -37,6 +37,29 @@ pub enum CodecKind {
     Stream,
 }
 
+impl CodecKind {
+    /// Stable one-byte form for the lock-free `SenderStats` readout. **Not** the wire encoding:
+    /// the handshake serializes the enum by name with serde. `0` is reserved for "not published yet",
+    /// so a default `SenderStats` does not claim to be JPEG.
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Jpeg => 1,
+            Self::Lossless => 2,
+            Self::Stream => 3,
+        }
+    }
+
+    /// Inverse of [`CodecKind::as_u8`]; `None` for `0` and any unknown byte.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Jpeg),
+            2 => Some(Self::Lossless),
+            3 => Some(Self::Stream),
+            _ => None,
+        }
+    }
+}
+
 /// First message, sent in the clear by the sender. The whole serialized message is the associated
 /// data for the PAKE, so changing a field breaks the key confirmation.
 #[derive(Clone, Debug, Serialize, Deserialize)]

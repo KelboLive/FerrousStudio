@@ -253,6 +253,10 @@ pub struct FerrousApp {
     window_preview: Option<(u64, egui::TextureId)>,
     /// The same for the vertical canvas.
     window_vertical: Option<(u64, egui::TextureId)>,
+    /// Program-preview pictures uploaded to egui since launch (updates, bytes) and the sample point
+    /// for the rate line. Both stay flat while the preview comes from the compositor's texture.
+    preview_uploads: (u64, u64),
+    preview_rate: Option<(u64, u64)>,
     settings_win: SettingsWindow,
     probe: SharedProbe,
     toasts: Vec<Toast>,
@@ -276,6 +280,8 @@ pub struct FerrousApp {
     confirm_resize: Option<(u32, u32)>,
     pending_fit: HashSet<u64>,
     add_source: crate::add_source::State,
+    /// Help → Report a problem (see `crate::report`).
+    report: crate::report::State,
     monitors: Vec<MonitorInfo>,
     /// Monitor and GoXLR enumeration wait until the shell has painted once: neither is needed to
     /// draw the window, and both can block on a sleeping display or a slow audio driver.
@@ -419,7 +425,19 @@ impl FerrousApp {
         let scenes = library.load_collection(&active.collection);
         let probe = settings_ui::start_probe(&settings.ffmpeg_path, cc.egui_ctx.clone());
         ferrous_link::discovery::start_listening();
-        share_window_device(cc, &settings);
+        // `FERROUS_GPU_PREVIEW` forces the GPU preview for this launch without writing the choice
+        // into the profile (a launch-time experiment switch, like `FERROUS_SHARED_CANVAS`).
+        let gpu_preview = match gpu_preview_override() {
+            Some(on) => {
+                log::info!(
+                    "GPU preview forced {} by FERROUS_GPU_PREVIEW (the profile's setting is unchanged)",
+                    if on { "on" } else { "off" }
+                );
+                on
+            }
+            None => settings.video.gpu_preview,
+        };
+        share_window_device(cc, &settings, gpu_preview);
         // A saved "use TikTok for the next stream" has to work without opening the dock first.
         let tiktok_enabled = crate::tiktok::saved_enabled();
         // GoXLR and monitor enumeration are deferred until after the first frame (see `tick`):
@@ -468,6 +486,8 @@ impl FerrousApp {
             render_state: cc.wgpu_render_state.clone(),
             window_preview: None,
             window_vertical: None,
+            preview_uploads: (0, 0),
+            preview_rate: None,
             settings_win: SettingsWindow::new(),
             probe,
             toasts: Vec::new(),
@@ -483,6 +503,7 @@ impl FerrousApp {
             confirm_resize: None,
             pending_fit: HashSet::new(),
             add_source: Default::default(),
+            report: Default::default(),
             monitors: Vec::new(),
             startup_scan_done: false,
             frames_seen: 0,
@@ -658,6 +679,47 @@ impl FerrousApp {
         match crate::diagnostics::save(&inputs, &path) {
             Ok(()) => self.toast(format!("Diagnostics saved to {}", path.display()), false),
             Err(e) => self.toast(format!("Couldn't save diagnostics: {e}"), true),
+        }
+    }
+
+    /// Help → Report a problem. The bundle is written only when the dialog asks for it, so the
+    /// probe and the engine status are not collected on every frame.
+    fn report_window(&mut self, ctx: &egui::Context) {
+        if crate::report::report_problem_window(ctx, &mut self.report)
+            != crate::report::ReportAction::SaveBundle
+        {
+            return;
+        }
+        // The inputs borrow `self`; collect the result before touching `self` again.
+        let result = {
+            let probe = self.probe.lock().clone();
+            let ffmpeg = ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path);
+            let status = self.engine.status();
+            let inputs = crate::diagnostics::Inputs {
+                settings: &self.settings,
+                probe: &probe,
+                monitors: &self.monitors,
+                scenes: &self.scenes.scenes,
+                renderer: &status.renderer,
+                fps: status.fps,
+                lagged_frames: status.lagged_frames,
+                recording: status.recording.active,
+                recording_path: status.recording_path.as_deref(),
+                streaming: status.streaming.active,
+                ffmpeg: &ffmpeg,
+            };
+            crate::report::save_bundle(&inputs)
+        };
+        match result {
+            Ok(path) => {
+                self.toast(format!("Diagnostics saved to {}", path.display()), false);
+                self.report.set_saved(path);
+            }
+            Err(e) => {
+                let msg = format!("Couldn't save diagnostics: {e}");
+                self.toast(msg.clone(), true);
+                self.report.set_error(msg);
+            }
         }
     }
 
@@ -911,6 +973,10 @@ impl FerrousApp {
         }
         self.engine.set_scenes(&self.scenes);
         self.save_scenes_if_changed(false);
+        // Filters A/B: the pump enables the preview ring while a comparison is live, sends the
+        // staged chain and reads the status back. It draws the frame the window already samples,
+        // so it costs no extra texture path.
+        crate::filters_ui::preview_frame(&self.engine, self.selected, self.program_texture());
 
         // Previews are always opaque, where premultiplied == straight alpha,
         // so the cheaper constructor (no per-pixel conversion) is exact.
@@ -926,6 +992,8 @@ impl FerrousApp {
         if let Some(p) = self.engine.preview() {
             if p.serial != self.preview_serial {
                 self.preview_serial = p.serial;
+                self.preview_uploads.0 += 1;
+                self.preview_uploads.1 += u64::from(p.width) * u64::from(p.height) * 4;
                 let img = ColorImage::from_rgba_premultiplied(
                     [p.width as usize, p.height as usize],
                     &p.rgba,
@@ -1095,6 +1163,18 @@ impl FerrousApp {
                 ctx.pixels_per_point(),
                 ctx.fonts(|f| f.font_image_size())
             );
+            if perf {
+                // The S1 evidence: with the preview on the GPU this must stay at 0 uploads/s.
+                let (updates, bytes) = self.preview_uploads;
+                let (u0, b0) = self.preview_rate.take().unwrap_or((0, 0));
+                log::info!(
+                    "program preview: {:.1} uploads/s, {:.2} MB/s from the CPU ({} uploads since launch)",
+                    (updates - u0) as f32 / dt,
+                    (bytes - b0) as f32 / dt / 1.0e6,
+                    updates
+                );
+                self.preview_rate = Some((updates, bytes));
+            }
             self.ui_rate = Some((now, passes));
         }
     }
@@ -1334,6 +1414,14 @@ impl FerrousApp {
                     self.save_diagnostics();
                     ui.close();
                 }
+                if ui
+                    .button("Report a problem…")
+                    .on_hover_text("Explains what a diagnostics bundle is, saves it, and opens the issue tracker. Nothing is uploaded.")
+                    .clicked()
+                {
+                    self.report.open();
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button(format!("Check for updates…   (v{})", crate::update::CURRENT)).on_hover_text("Asks GitHub for the latest release.").clicked() {
                     self.update_check.check_now(ui.ctx());
@@ -1456,6 +1544,111 @@ impl FerrousApp {
                     )
                     .on_hover_text(
                         "Encoder speed vs real time. Below 1.0x means the encoder is overloaded.",
+                    );
+                }
+            }
+            // Session health, one line: the mixer's loudness verdict, frames the encoders could not
+            // take, the stream link and the encoder in use. All of it is already polled by this
+            // frame (engine status, the mixer's atomic loudness reading), so no new timer.
+            let room = ui.available_width();
+            // The four labelled chips need about 420 px; loudness and dropped alone about 200.
+            // Narrower than that, the row collapses to those two (and nothing at all in a truly
+            // cramped bar, where the per-output blocks above already say the most).
+            let full = room > 430.0;
+            if room > 200.0 {
+                let mixer = self.engine.mixer();
+                let reading = mixer.master_loudness();
+                let target = crate::mixer::loudness::LoudnessTarget::load(ui.ctx()).target();
+                let verdict = crate::mixer::loudness::loudness_verdict(
+                    Some(&reading),
+                    target,
+                    mixer.loudness_clock_ms(),
+                );
+                let text = verdict.text();
+                let short = text
+                    .strip_prefix("Loudness: ")
+                    .unwrap_or(&text)
+                    .to_string();
+                sep(ui);
+                ui.label(dim("loudness".to_string()));
+                ui.label(
+                    RichText::new(short)
+                        .font(theme::font_ui(10.5))
+                        .color(match verdict.state {
+                            crate::mixer::loudness::LoudnessState::OnTarget => theme::ok(),
+                            crate::mixer::loudness::LoudnessState::Quiet => theme::accent(),
+                            crate::mixer::loudness::LoudnessState::Loud => theme::warn(),
+                            crate::mixer::loudness::LoudnessState::Unknown => theme::muted(),
+                        }),
+                )
+                .on_hover_text(format!(
+                    "Master loudness against the {target} LUFS target. The Audio Mixer has the meter, the target chip and the exact numbers."
+                ));
+                let dropped = st.recording.frames_skipped + st.streaming.frames_skipped;
+                sep(ui);
+                ui.label(dim("dropped".to_string()));
+                ui.label(
+                    RichText::new(dropped.to_string())
+                        .font(theme::font_mono(10.5))
+                        .strong()
+                        .color(if dropped == 0 {
+                            theme::ok()
+                        } else {
+                            theme::warn()
+                        }),
+                )
+                .on_hover_text(format!(
+                    "Frames an encoder could not take: recording {} · stream {}.{}",
+                    st.recording.frames_skipped,
+                    st.streaming.frames_skipped,
+                    if full {
+                        ""
+                    } else {
+                        " Network and encoder appear when the window is wide enough."
+                    }
+                ));
+                if full {
+                    let (net, tone) = if st.streaming.reconnecting {
+                        ("reconnecting".to_string(), theme::warn())
+                    } else if st.streaming.active {
+                        let slow = st.streaming.speed > 0.0 && st.streaming.speed < 0.97;
+                        (
+                            format!("{:.0} kb/s", st.streaming.bitrate_kbps),
+                            if slow { theme::warn() } else { theme::text() },
+                        )
+                    } else {
+                        ("offline".to_string(), theme::muted())
+                    };
+                    let net_tip = if st.streaming.reconnecting {
+                        "The stream dropped and is recovering. The encoder keeps running while it retries."
+                            .to_string()
+                    } else if st.streaming.active {
+                        format!(
+                            "Streaming at {:.0} kb/s, {:.2}x real time. Change it in Settings → Stream.",
+                            st.streaming.bitrate_kbps, st.streaming.speed
+                        )
+                    } else {
+                        "Not streaming. The live bitrate appears here while you are on air."
+                            .to_string()
+                    };
+                    sep(ui);
+                    ui.label(dim("network".to_string()));
+                    ui.label(
+                        RichText::new(net)
+                            .font(theme::font_mono(10.5))
+                            .strong()
+                            .color(tone),
+                    )
+                    .on_hover_text(net_tip);
+                    let encoder = if st.streaming.active {
+                        self.settings.stream.encoder.encoder.as_str()
+                    } else {
+                        self.settings.effective_record_encoder().encoder.as_str()
+                    };
+                    sep(ui);
+                    ui.label(dim("encoder".to_string()));
+                    ui.label(value(encoder.to_string())).on_hover_text(
+                        "The encoder this session uses. Hardware encoders barely touch the CPU; x264 uses it instead.",
                     );
                 }
             }
@@ -3202,6 +3395,7 @@ impl FerrousApp {
                         .map(|c| (c.name.lock().clone(), c.buffered_ms(), c.active()))
                         .collect(),
                     links: self.engine.link_stats(),
+                    receivers: self.engine.link_receivers(),
                     remote_clients: self.remote.as_ref().map(|r| r.server.client_count()),
                     fps_target: self.settings.video.fps,
                 };
@@ -3837,6 +4031,7 @@ impl FerrousApp {
                 self.request_start(crate::preflight::Kind::Record);
             }
             self.replay_and_vcam(ui);
+            self.output_lifecycle_line(ui, &st);
             let mut more = egui::CollapsingHeader::new(
                 RichText::new("More").small().color(theme::muted()),
             )
@@ -3929,6 +4124,7 @@ impl FerrousApp {
                 format!("To {}", self.settings.stream.service)
             };
             ui.label(RichText::new(hint).small().color(theme::muted()));
+            self.output_lifecycle_line(ui, &st);
             ui.add_space(8.0);
             self.settings_and_recordings(ui);
             egui::CollapsingHeader::new(RichText::new("More").small().color(theme::muted()))
@@ -3979,6 +4175,37 @@ impl FerrousApp {
         if recordings {
             open_folder(&self.settings.record.folder);
         }
+    }
+
+    /// One line under the Controls buttons for the last output that stopped: what it wrote, the
+    /// A/V drift at the stop, and whether the stop was clean or failed. It reads the engine's
+    /// `OutputStatus` (a `last_stop` report exists only while that output is stopped, since a start
+    /// clears it), which this dock already polls every frame: no timer, no extra state.
+    fn output_lifecycle_line(&self, ui: &mut egui::Ui, st: &ferrous_engine::EngineStatus) {
+        let report = st
+            .recording
+            .last_stop
+            .as_ref()
+            .map(|r| ("recording", r))
+            .or_else(|| st.streaming.last_stop.as_ref().map(|r| ("stream", r)));
+        let Some((what, r)) = report else {
+            return;
+        };
+        let (text, is_error, tip) = stop_summary(what, r);
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(text)
+                    .font(theme::font_ui(10.5))
+                    .color(if is_error {
+                        theme::warn()
+                    } else {
+                        theme::muted()
+                    }),
+            )
+            .truncate(),
+        )
+        .on_hover_text(tip);
     }
 
     /// Instant replay and the virtual camera, stacked full width as in the design.
@@ -4164,6 +4391,12 @@ impl FerrousApp {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             widgets::dock_title(ui, "Audio Mixer");
+            // Loudness verdict: one plain line, a +/-1 LU target band on the meter and the target
+            // chip; the raw INT/TP/LRA numbers live behind Details. Reads the mixer the dock already
+            // polls - no timer, no extra state.
+            let loudness = mixer_handle.master_loudness();
+            mixer::loudness::master_loudness(ui, Some(&loudness), mixer_handle.loudness_clock_ms());
+            ui.separator();
             let strip_menu = |ui: &mut egui::Ui,
                               ch: &ferrous_audio::AudioChannel,
                               set_volume: &mut Vec<(String, f32)>,
@@ -6680,11 +6913,38 @@ impl FerrousApp {
         r.retain(|k| *k != kind.key());
         r.insert(0, kind.key());
         r.truncate(8);
+        let id = self.add_configured_source(name, cfg);
+        Some(id)
+    }
+
+    /// Adds a ready-made source to the scene being edited: the tail of [`add_source_kind`], shared
+    /// with "Paste image as source" and the other callers that already have a `SourceConfig`.
+    fn add_configured_source(&mut self, name: String, cfg: SourceConfig) -> u64 {
         let target = self.edit_index();
         let id = self.scenes.add_item_to(target, name, cfg);
         self.pending_fit.insert(id);
         self.selected = Some(id);
-        Some(id)
+        id
+    }
+
+    /// A picture on the clipboard becomes an Image source. The clipboard module writes the PNG
+    /// into the config folder first, so the source survives a restart like any picked file.
+    fn paste_image_as_source(&mut self) {
+        match crate::clipboard_image::paste_image_as_source() {
+            Ok(path) => {
+                let key = crate::add_source::Kind::Image.key();
+                let r = &mut self.settings.ui.recent_sources;
+                r.retain(|k| *k != key);
+                r.insert(0, key);
+                r.truncate(8);
+                self.add_configured_source(
+                    crate::clipboard_image::source_name().to_string(),
+                    SourceConfig::Image { path },
+                );
+                self.toast("Pasted image added as a source", false);
+            }
+            Err(e) => self.toast(e, true),
+        }
     }
 
     /// The Sources list of an empty scene: big tiles for the common things.
@@ -6944,6 +7204,18 @@ impl FerrousApp {
                 "help problem fix black screen no sound lag",
             ),
             Item::new(
+                Cmd::ReportProblem,
+                "Report a problem",
+                "Help",
+                "bug issue diagnostics crash support feedback",
+            ),
+            Item::new(
+                Cmd::PasteImage,
+                "Paste image as source",
+                "Source",
+                "clipboard screenshot snipping png pasted",
+            ),
+            Item::new(
                 Cmd::Presets,
                 "Recording presets and benchmark",
                 "Action",
@@ -7052,6 +7324,8 @@ impl FerrousApp {
                 self.settings.ui.tour_done = false;
             }
             Cmd::Troubleshooting => self.troubleshooting = true,
+            Cmd::ReportProblem => self.report.open(),
+            Cmd::PasteImage => self.paste_image_as_source(),
             Cmd::DuplicateSource | Cmd::ToggleSourceVisible | Cmd::RemoveSource => {
                 let Some(id) = self.selected else { return };
                 match cmd {
@@ -7101,6 +7375,16 @@ impl FerrousApp {
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             self.settings_win.open_with(&self.settings, &self.scenes);
+        }
+        // Ctrl+Shift+V: a picture on the clipboard becomes a source. Plain Ctrl+V still pastes
+        // text into text fields.
+        if ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::V,
+            )
+        }) {
+            self.paste_image_as_source();
         }
         if self.palette.open {
             let items = self.palette_items();
@@ -7417,6 +7701,7 @@ impl eframe::App for FerrousApp {
         self.multiview_window(&ctx);
         self.history_tick(&ctx);
         self.add_source_window(&ctx);
+        self.report_window(&ctx);
         self.toasts_overlay(&ctx);
         self.custom_docks_window(&ctx);
         // Last, once everything that could cover a page has been drawn.
@@ -7634,6 +7919,60 @@ fn open_folder(path: &std::path::Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
     #[cfg(not(windows))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+/// A file size the way the Controls line says it: `12.4 MB`, `1.2 GB` above a thousand MB.
+fn fmt_bytes(bytes: u64) -> String {
+    let gb = bytes as f64 / 1_073_741_824.0;
+    if gb >= 1.0 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    }
+}
+
+/// The Controls line for one finished output: `(text, is_error, hover)`.
+///
+/// Kept separate from the widget so the wording (and the "not retried" promise) can be tested
+/// without an egui frame.
+fn stop_summary(what: &str, r: &ferrous_engine::StopReport) -> (String, bool, String) {
+    use ferrous_engine::StopStatus;
+    match r.status {
+        StopStatus::Stopped => {
+            let drift = match r.drift_ms {
+                Some(ms) => format!("drift {ms:+.1} ms"),
+                // A video-only output has no audio timeline, so its drift would be made up.
+                None => "no audio, no drift".to_string(),
+            };
+            (
+                format!("{what} stopped · {} · {drift}", fmt_bytes(r.bytes_written)),
+                false,
+                format!(
+                    "Final size {}. {} frames written in {}. Positive drift means the picture ran ahead of the sound.",
+                    fmt_bytes(r.bytes_written),
+                    r.frames_written,
+                    fmt_duration(r.elapsed)
+                ),
+            )
+        }
+        StopStatus::StoppedWithError => {
+            let why = r.error.as_deref().unwrap_or("the output failed");
+            (
+                format!("{what} stopped with error · {why} · not retried"),
+                true,
+                format!(
+                    "It wrote {} before it failed. Nothing retries a stop that failed: fix the problem (disk full, folder removed, connection lost) and start again.",
+                    fmt_bytes(r.bytes_written)
+                ),
+            )
+        }
+        StopStatus::Cancelled => (
+            format!("{what} cancelled · nothing written"),
+            false,
+            "The start was stopped before its first frame, so no file or connection was left behind."
+                .to_string(),
+        ),
+    }
 }
 
 /// Which corner of the preview a HUD badge sits in.
@@ -8319,9 +8658,8 @@ fn fit_rotated(t: &Transform, src_w: u32, src_h: u32, cw: f32, ch: f32) -> Trans
 /// With *GPU preview* on, lends the window's GPU device to the compositor (before the engine starts),
 /// so the preview is drawn where the window shows it. Only on DX12 on Windows, where capture sharing
 /// and in-process encoding work; otherwise the compositor keeps its own device.
-fn share_window_device(cc: &eframe::CreationContext<'_>, settings: &Settings) {
-    let wanted =
-        settings.video.gpu_preview && settings.video.renderer != ferrous_core::RendererMode::Cpu;
+fn share_window_device(cc: &eframe::CreationContext<'_>, settings: &Settings, gpu_preview: bool) {
+    let wanted = gpu_preview && settings.video.renderer != ferrous_core::RendererMode::Cpu;
     let Some(rs) = cc.wgpu_render_state.as_ref().filter(|_| wanted) else {
         ferrous_render::share_window_device(None);
         return;
@@ -8352,6 +8690,23 @@ fn share_window_device(cc: &eframe::CreationContext<'_>, settings: &Settings) {
         rs.device.clone(),
         rs.queue.clone(),
     )));
+    // Evidence for the S1 measurement (`docs/wip/perf/AUDIT-PREVIEW.md`): a launch that logs this
+    // line must show `0` preview uploads and no preview read-back in the pipeline counters.
+    log::info!(
+        "GPU preview: the compositor draws on the window's {backend:?} device; the preview pane samples its texture (no read-back, no upload)"
+    );
+}
+
+/// `FERROUS_GPU_PREVIEW=1` / `=0`: force *GPU preview* for this launch. `1`/`on`/`true`/anything
+/// else turns it on, `0`/`off`/`false` turns it off, unset (or empty) leaves the profile's setting
+/// alone. Read once, before the engine starts, because it decides the device topology.
+fn gpu_preview_override() -> Option<bool> {
+    let value = std::env::var("FERROUS_GPU_PREVIEW").ok()?;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "0" | "off" | "false" => Some(false),
+        _ => Some(true),
+    }
 }
 
 /// Registers (or re-points, after a size change) a compositor texture with egui so the window can
@@ -8431,5 +8786,83 @@ fn capture_limit_ui_dxgi(ui: &mut egui::Ui, max_fps: &mut u32) {
                 .small()
                 .color(theme::muted()),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fmt_bytes, stop_summary};
+    use ferrous_engine::{StopReport, StopStatus};
+    use std::time::Duration;
+
+    fn report(
+        status: StopStatus,
+        bytes_written: u64,
+        drift_ms: Option<f32>,
+        error: Option<&str>,
+    ) -> StopReport {
+        StopReport {
+            status,
+            bytes_written,
+            bytes_piped: 0,
+            frames_written: 120,
+            elapsed: Duration::from_secs(2),
+            drift_ms,
+            error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_clean_stop_says_size_and_drift() {
+        let (text, is_error, tip) = stop_summary(
+            "recording",
+            &report(StopStatus::Stopped, 13_000_000, Some(0.2), None),
+        );
+        assert!(text.starts_with("recording stopped · "), "{text}");
+        assert!(text.contains("12.4 MB"), "{text}");
+        assert!(text.contains("drift +0.2 ms"), "{text}");
+        assert!(!is_error);
+        assert!(tip.contains("120 frames"));
+    }
+
+    #[test]
+    fn a_video_only_stop_does_not_invent_a_drift() {
+        let (text, _, _) = stop_summary(
+            "recording",
+            &report(StopStatus::Stopped, 1_048_576, None, None),
+        );
+        assert!(text.contains("no audio, no drift"), "{text}");
+    }
+
+    #[test]
+    fn a_disk_error_says_it_is_not_retried() {
+        let (text, is_error, _) = stop_summary(
+            "recording",
+            &report(
+                StopStatus::StoppedWithError,
+                1_048_576,
+                None,
+                Some("No space left on device"),
+            ),
+        );
+        assert!(text.contains("stopped with error"), "{text}");
+        assert!(text.contains("No space left on device"), "{text}");
+        assert!(text.ends_with("not retried"), "{text}");
+        assert!(is_error);
+    }
+
+    #[test]
+    fn a_cancelled_start_says_nothing_was_written() {
+        let (text, is_error, _) =
+            stop_summary("stream", &report(StopStatus::Cancelled, 0, None, None));
+        assert_eq!(text, "stream cancelled · nothing written");
+        assert!(!is_error);
+    }
+
+    #[test]
+    fn sizes_use_mb_below_a_gigabyte_and_gb_above() {
+        assert_eq!(fmt_bytes(13_000_000), "12.4 MB");
+        assert_eq!(fmt_bytes(1_200_000_000), "1.1 GB");
+        assert_eq!(fmt_bytes(0), "0.0 MB");
     }
 }

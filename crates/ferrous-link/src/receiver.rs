@@ -96,10 +96,31 @@ pub struct ReceiverStats {
     /// the source is configured but not being drawn. They are also counted in `frames_dropped`;
     /// this counter attributes the subset that skipped the decoder entirely.
     pub frames_idle_skipped: AtomicU64,
+    /// Polls that were handed the picture the previous poll already got (the same timeline serial):
+    /// no new picture had come due. Normal when the consumer polls faster than the link; a burst
+    /// after a disconnect would mean a picture outlived the connection (the soak's stale-frame gate).
+    pub stale_frame_polls: AtomicU64,
     /// Audio chunks the playout line discarded to keep A/V latency bounded (the 0.4 s / 64 000
     /// sample queue caps, or a due time too far in the future). Cumulative across sessions; the
     /// counter C9 was missing, so an audio gap can be explained instead of guessed at.
     pub audio_chunks_dropped: AtomicU64,
+
+    /// How long the *current* session has been connected (0 when not connected). The monotonic start
+    /// instant is also what [`ReceiverStats::connected_secs`] subtracts; it is cleared on disconnect.
+    connected_since: Mutex<Option<Instant>>,
+    /// Time from the start of a connection attempt (resolve + TCP connect + handshake) to the first
+    /// message of the session, ms. Latched per connection.
+    pub connect_ms: AtomicU32,
+    /// Time from the end of the previous session to this session's first message, ms (includes the
+    /// fixed reconnect retry interval). Latched per reconnection; 0 until the first one.
+    pub reconnect_ms: AtomicU32,
+    /// Successful connections after the first one (every one of them latches `reconnect_ms`).
+    pub reconnects: AtomicU64,
+    /// Sessions that had reached a live session (the first message arrived) and then ended while the
+    /// receiver was not being stopped: a sender restart, a cable pull, a watchdog timeout. A session
+    /// that never connected (refused, wrong PIN, protocol mismatch) is a failed attempt, not a
+    /// disconnect.
+    pub unexpected_disconnects: AtomicU64,
 
     /// Most recent receive-stage stamp (receiver monotonic clock, µs).
     pub last_received_us: AtomicU64,
@@ -145,7 +166,13 @@ impl Default for ReceiverStats {
             frames_dropped: AtomicU64::new(0),
             frames_late: AtomicU64::new(0),
             frames_idle_skipped: AtomicU64::new(0),
+            stale_frame_polls: AtomicU64::new(0),
             audio_chunks_dropped: AtomicU64::new(0),
+            connected_since: Mutex::new(None),
+            connect_ms: AtomicU32::new(0),
+            reconnect_ms: AtomicU32::new(0),
+            reconnects: AtomicU64::new(0),
+            unexpected_disconnects: AtomicU64::new(0),
             last_received_us: AtomicU64::new(0),
             last_decoded_us: AtomicU64::new(0),
             last_displayed_us: AtomicU64::new(0),
@@ -250,6 +277,54 @@ impl ReceiverStats {
         self.frames_idle_skipped.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A poll was handed the same picture (timeline serial) as the previous poll. Allocation-free.
+    #[inline]
+    pub(crate) fn record_stale_poll(&self) {
+        if !self.timing_enabled() {
+            return;
+        }
+        self.stale_frame_polls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A connection attempt reached its first message: latch how long it took, start the session's
+    /// connected clock, and count it as a reconnection when a previous session had ended.
+    pub(crate) fn record_connected(
+        &self,
+        now: Instant,
+        attempt_start: Instant,
+        reconnect_from: Option<Instant>,
+    ) {
+        self.connect_ms.store(
+            millis_u32(now.saturating_duration_since(attempt_start)),
+            Ordering::Relaxed,
+        );
+        *self.connected_since.lock() = Some(now);
+        if let Some(from) = reconnect_from {
+            self.reconnect_ms.store(
+                millis_u32(now.saturating_duration_since(from)),
+                Ordering::Relaxed,
+            );
+            self.reconnects.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The session ended (any reason): the connected clock stops here. The caller decides whether
+    /// the end counts as an [`ReceiverStats::unexpected_disconnects`] event.
+    pub(crate) fn mark_disconnected(&self) {
+        self.connected.store(false, Ordering::Relaxed);
+        *self.connected_since.lock() = None;
+    }
+
+    /// Seconds the current session has been connected, 0 when it is not. Read by the UI; not a
+    /// measurement of the socket, just the monotonic time since the first message of the session.
+    pub fn connected_secs(&self) -> u64 {
+        if !self.connected.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let since = *self.connected_since.lock();
+        since.map_or(0, |since| since.elapsed().as_secs())
+    }
+
     /// A new picture was handed to the consumer at `displayed_us`. Called from `Timeline`, never
     /// from the socket/decode hot loop. Allocation-free.
     #[inline]
@@ -332,13 +407,14 @@ impl ReceiverStats {
         let (p50, p95) = self.recv_to_display_percentiles().unwrap_or((0, 0));
         let handoff = self.handoff_latency().unwrap_or_default();
         format!(
-            "frames recv {} dec {} disp {} drop {} late {} idle {} | recv->decode p50 {:.2} ms / p95 {:.2} ms | recv->display p50 {:.2} ms / p95 {:.2} ms | handoff p50 {:.2} ms / p95 {:.2} ms / max {:.2} ms ({} samples) | audio dropped {} | {}",
+            "frames recv {} dec {} disp {} drop {} late {} idle {} stale {} | recv->decode p50 {:.2} ms / p95 {:.2} ms | recv->display p50 {:.2} ms / p95 {:.2} ms | handoff p50 {:.2} ms / p95 {:.2} ms / max {:.2} ms ({} samples) | audio dropped {} | {}",
             self.frames_received.load(Ordering::Relaxed),
             self.frames_decoded.load(Ordering::Relaxed),
             self.frames_displayed.load(Ordering::Relaxed),
             self.frames_dropped.load(Ordering::Relaxed),
             self.frames_late.load(Ordering::Relaxed),
             self.frames_idle_skipped.load(Ordering::Relaxed),
+            self.stale_frame_polls.load(Ordering::Relaxed),
             d50 as f64 / 1000.0,
             d95 as f64 / 1000.0,
             p50 as f64 / 1000.0,
@@ -556,6 +632,11 @@ impl Timeline {
                 if let Some(stats) = &self.stats {
                     stats.record_displayed(stamp, now);
                 }
+            } else if let Some(stats) = &self.stats {
+                // The same picture as the previous poll: no new serial was handed out. A consumer
+                // that polls faster than the link does this every tick by design; the counter exists
+                // so a picture that outlives a disconnect (the soak's stale-frame gate) is visible.
+                stats.record_stale_poll();
             }
             Some(frame.clone())
         } else {
@@ -770,11 +851,30 @@ impl LinkReceiver {
         let thread = thread::Builder::new()
             .name("link-receive".into())
             .spawn(move || {
-                // Reconnect loop.
+                // Reconnect loop. `last_ended` and `ever_connected` are what turn a bare retry into
+                // observability: the time from the previous session's end to the next first message
+                // is the reconnect latency (it includes the fixed retry interval), and a session
+                // that had connected and then ended while we were not asked to stop is an
+                // unexpected disconnect rather than a failed attempt.
+                let mut last_ended: Option<Instant> = None;
+                let mut ever_connected = false;
                 while !st2.load(Ordering::Relaxed) {
+                    let attempt_start = Instant::now();
+                    let reconnect_from = if ever_connected { last_ended } else { None };
                     match resolve(&t) {
                         Some(addr) => {
-                            if let Err(e) = session(&addr, &p, &ffmpeg, audio.clone(), &s2, &l2, &st2, &sm2) {
+                            if let Err(e) = session(
+                                &addr,
+                                &p,
+                                &ffmpeg,
+                                audio.clone(),
+                                &s2,
+                                &l2,
+                                &st2,
+                                &sm2,
+                                attempt_start,
+                                reconnect_from,
+                            ) {
                                 *s2.error.lock() = Some(explain(&addr, &e));
                             }
                         }
@@ -785,7 +885,17 @@ impl LinkReceiver {
                             ))
                         }
                     }
-                    s2.connected.store(false, Ordering::Relaxed);
+                    // `session` leaves `connected` true if it ever delivered a message, so read it
+                    // before clearing the live state.
+                    let was_connected = s2.connected.load(Ordering::Relaxed);
+                    s2.mark_disconnected();
+                    if was_connected {
+                        ever_connected = true;
+                        last_ended = Some(Instant::now());
+                        if !st2.load(Ordering::Relaxed) {
+                            s2.unexpected_disconnects.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     for _ in 0..20 {
                         if st2.load(Ordering::Relaxed) {
                             return;
@@ -1614,6 +1724,11 @@ fn pair_failed(name: &str, e: anyhow::Error) -> anyhow::Error {
     )
 }
 
+/// Saturating `Duration` → whole milliseconds, for the latched connect/reconnect fields.
+fn millis_u32(d: Duration) -> u32 {
+    d.as_millis().min(u128::from(u32::MAX)) as u32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn session(
     addr: &str,
@@ -1624,6 +1739,8 @@ fn session(
     timeline: &Arc<Mutex<Timeline>>,
     stop: &AtomicBool,
     stream_slot: &Mutex<Option<TcpStream>>,
+    attempt_start: Instant,
+    reconnect_from: Option<Instant>,
 ) -> anyhow::Result<()> {
     let sock = addr
         .to_socket_addrs()?
@@ -1915,6 +2032,7 @@ fn session(
         if first {
             first = false;
             stats.connected.store(true, Ordering::Relaxed);
+            stats.record_connected(Instant::now(), attempt_start, reconnect_from);
         }
         // A zero-length message is legal framing: it must not index past the end.
         let Some((&k, p)) = body.split_first() else {
@@ -2198,6 +2316,51 @@ mod receive_timing_tests {
             "the last picture must not outlive the connection"
         );
     }
+    #[test]
+    fn a_duplicate_acquire_counts_a_stale_poll() {
+        let stats = Arc::new(ReceiverStats::default());
+        let mut timeline = Timeline::with_stats(Some(stats.clone()));
+        let base = timeline.now_us();
+        let stamp = FrameStamp {
+            received_us: base,
+            decoded_us: base,
+            due_us: 0,
+            sched_lat_us: 0,
+            late: false,
+            seq: 0,
+        };
+        timeline.push(0, Some(frame()), stamp);
+        assert!(timeline.take_due(false).is_some(), "first poll: picture");
+        assert_eq!(
+            stats.stale_frame_polls.load(Ordering::Relaxed),
+            0,
+            "a picture handed out for the first time is not a stale poll"
+        );
+        assert_eq!(stats.frames_displayed.load(Ordering::Relaxed), 1);
+
+        // No new picture came due: the same serial is handed out again.
+        assert!(
+            timeline.take_due(false).is_some(),
+            "repeat poll: same picture"
+        );
+        assert_eq!(
+            stats.stale_frame_polls.load(Ordering::Relaxed),
+            1,
+            "the duplicate serial is a stale poll"
+        );
+        assert_eq!(
+            stats.frames_displayed.load(Ordering::Relaxed),
+            1,
+            "a duplicate is not a second displayed picture"
+        );
+
+        // A new picture has a new serial: the counter stops moving.
+        timeline.push(0, Some(frame()), stamp);
+        assert!(timeline.take_due(false).is_some());
+        assert_eq!(stats.stale_frame_polls.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.frames_displayed.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn decode_and_display_samples_aggregate_without_allocating_per_frame() {
         let stats = ReceiverStats::default();

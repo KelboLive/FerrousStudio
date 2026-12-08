@@ -65,6 +65,20 @@ Item {
     property bool snapping: true
     property real minScale: 0.01
     property real maxScale: 16
+    // A derived plan (the vertical canvas) uses `visible: false` to mean "the
+    // plan leaves this source out of this canvas" and has no box at all for a
+    // source that has not reported a size yet. Those are states of the
+    // *placement*, not of the editor: with `editPlacements` the same box stays
+    // hit-testable, so it can be selected, moved and brought back. The surface
+    // draws it (the panel's row carries placeholderWidth/Height for a size-less
+    // row); this overlay only gives it a real hit rect. Off by default, so the
+    // program canvas keeps its rule that a hidden source is not hit-testable.
+    property bool editPlacements: false
+    // The source can take a placement off its plan (the Vertical dock hides it
+    // through the bridge's staged setter). Draws the small x in the box header
+    // and accepts Delete/Backspace. Off by default: Delete does nothing on the
+    // program canvas.
+    property bool removable: false
 
     // ------------------------------------------------------------ outputs
     signal moveCommitted(real id, real x, real y)
@@ -73,6 +87,10 @@ Item {
     signal cropCommitted(real id, real left, real top, real right, real bottom)
     signal selectionRequested(real id)
     signal selectionCleared()
+    // The owner asked for this placement to come off the canvas (the x in the
+    // header or Delete/Backspace). The surface decides what that means; the
+    // vertical one stages `visible: false`, so Apply still writes it.
+    signal removeRequested(real id)
     // `C` in the surface: the surface owns the crop chip, so it decides.
     signal cropModeRequested(bool on)
 
@@ -80,6 +98,10 @@ Item {
     readonly property int handlePx: Math.max(6, Theme.scaled(7))
     readonly property int handleHitPx: Math.max(8, Theme.scaled(10))
     readonly property int rotateGapPx: Theme.scaled(22)
+    // The x in the box header (and its hit rect): one small square, inset from
+    // the top-right corner so the top-right resize handle keeps its own target.
+    readonly property int removePx: Math.max(12, Theme.scaled(14))
+    readonly property int removeInset: Math.max(4, Theme.scaled(5))
     readonly property int guidePx: Theme.borderWidth
     // 1 canvas pixel, the spec's snap threshold.
     readonly property real snapPx: 1
@@ -108,6 +130,20 @@ Item {
     readonly property bool handlesVisible: editable && effectiveItem !== null
                                            && effectiveItem.locked !== true
                                            && hasSize(effectiveItem)
+    // The selection is drawn for a placeholder box too (a plan row whose source
+    // has no size yet): it is draggable, just not resizable.
+    readonly property bool boxVisible: editable && effectiveItem !== null
+                                       && shownBox !== null
+                                       && (shownBox.hasSize || shownBox.placeholder)
+    // The x needs room inside the box, or it would cover the whole thing and the
+    // box could not be dragged any more: below that the row's Remove and the
+    // Delete key are the affordances.
+    readonly property bool removeVisible: boxVisible && removable && cropActive === false
+                                          && shownBox !== null
+                                          && shownBox.w * root.fit >= root.removePx
+                                             + root.removeInset * 3
+                                          && shownBox.h * root.fit >= root.removePx
+                                             + root.removeInset * 2
     readonly property bool rotateVisible: handlesVisible && cropActive === false
                                           && canRotate(effectiveItem)
     // The rotation handle sits above the box, but a box against the top edge has
@@ -139,6 +175,17 @@ Item {
                    || (Number(item.sourceWidth) > 0 && Number(item.sourceHeight) > 0))
     }
 
+    // A plan row whose source has not reported a size yet. The surface that
+    // owns the plan gives it the box to draw (placeholderWidth/Height); this
+    // overlay uses the same rect for hit-testing and for the selection, so the
+    // owner can move a placement before its picture exists. Nothing is written
+    // but x/y: resize, rotate and crop stay refused until a real size arrives.
+    function isPlaceholder(item) {
+        return root.editPlacements && item !== null && item !== undefined
+               && !hasSize(item)
+               && Number(item.placeholderWidth) > 0 && Number(item.placeholderHeight) > 0
+    }
+
     function canEdit(item) {
         return root.editable && item !== null && item !== undefined
                && item.locked !== true
@@ -161,12 +208,15 @@ Item {
         const right = Number(item.cropRight || 0)
         const bottom = Number(item.cropBottom || 0)
         const sized = hasSize(item)
-        const baseW = sized ? Math.max(0, Number(item.sourceWidth || 0) - left - right) : 0
-        const baseH = sized ? Math.max(0, Number(item.sourceHeight || 0) - top - bottom) : 0
+        const placeholder = !sized && isPlaceholder(item)
+        const baseW = sized ? Math.max(0, Number(item.sourceWidth || 0) - left - right)
+                            : (placeholder ? Number(item.placeholderWidth) : 0)
+        const baseH = sized ? Math.max(0, Number(item.sourceHeight || 0) - top - bottom)
+                            : (placeholder ? Number(item.placeholderHeight) : 0)
         const sx = Number(item.scaleX !== undefined ? item.scaleX : 1)
         const sy = Number(item.scaleY !== undefined ? item.scaleY : 1)
-        const w = baseW * sx
-        const h = baseH * sy
+        const w = placeholder ? baseW : baseW * sx
+        const h = placeholder ? baseH : baseH * sy
         const x = Number(item.x || 0)
         const y = Number(item.y || 0)
         return {
@@ -178,6 +228,7 @@ Item {
             cy: y + h / 2,
             rot: Number(item.rotation || 0),
             hasSize: sized,
+            placeholder: placeholder,
             baseW: baseW,
             baseH: baseH,
             sx: sx,
@@ -200,6 +251,10 @@ Item {
             cropBottom: Number(item.cropBottom || 0),
             sourceWidth: Number(item.sourceWidth || 0),
             sourceHeight: Number(item.sourceHeight || 0),
+            // A placeholder box survives the drag: the draft is what is drawn
+            // and what boxOf() measures until the commit.
+            placeholderWidth: Number(item.placeholderWidth || 0),
+            placeholderHeight: Number(item.placeholderHeight || 0),
             hasSize: hasSize(item),
             isGroup: item.isGroup === true,
             locked: item.locked === true,
@@ -243,15 +298,20 @@ Item {
             const item = list[i]
             if (item === null || item === undefined)
                 continue
-            if (item.visible === false || item.effectiveVisible === false)
+            // A derived plan's `visible: false` is "left out of this canvas",
+            // not "not there": the surface draws it faded and it has to stay
+            // draggable, or the owner can never bring it back into frame.
+            if (!root.editPlacements
+                    && (item.visible === false || item.effectiveVisible === false))
                 continue
             if (item.locked === true)
                 continue
             const box = root.boxOf(item)
             if (box === null)
                 continue
-            if (!box.hasSize) {
-                // A size-less item is its placement dot (the vertical schematic).
+            if (!box.hasSize && !box.placeholder) {
+                // A size-less item is its placement dot (a plan row with no
+                // placeholder box, i.e. the program canvas).
                 const tol = root.handleHitPx / root.fit
                 if (Math.abs(cx - box.x) <= tol && Math.abs(cy - box.y) <= tol)
                     return item
@@ -263,6 +323,25 @@ Item {
                 return item
         }
         return null
+    }
+
+    // The x is the same rect in the drawn selection and in the hit test: inset
+    // from the box's own top-right corner (in the box's unrotated frame), in
+    // canvas pixels.
+    function removeRectX(box) {
+        if (box === null || box.w <= 0)
+            return 0
+        return Math.max(0, box.w - (root.removePx + root.removeInset) / root.fit)
+    }
+
+    function removeHit(vx, vy) {
+        if (!root.removeVisible || root.shownBox === null)
+            return false
+        const p = root.localOf(root.shownBox, root.toCanvas(vx, vy).x, root.toCanvas(vx, vy).y)
+        const x0 = root.removeRectX(root.shownBox)
+        const y0 = root.removeInset / root.fit
+        const size = root.removePx / root.fit
+        return p.x >= x0 && p.x <= x0 + size && p.y >= y0 && p.y <= y0 + size
     }
 
     // Handle centres in the selection item's own (unrotated) view space.
@@ -319,7 +398,8 @@ Item {
                 continue
             if (Number(item.id) === Number(root.effectiveItem ? root.effectiveItem.id : -1))
                 continue
-            if (item.visible === false || item.effectiveVisible === false)
+            if (!root.editPlacements
+                    && (item.visible === false || item.effectiveVisible === false))
                 continue
             const box = root.boxOf(item)
             if (box === null || !box.hasSize)
@@ -379,6 +459,14 @@ Item {
             return
         root.modifiers = mods
         root.forceActiveFocus()
+        // The x first: a small box would otherwise spend the press on a handle
+        // or on the move gesture under it.
+        if (root.removeHit(vx, vy)) {
+            const target = root.shownBox !== null ? root.effectiveItem : null
+            if (target !== null && root.canEdit(target))
+                root.removeRequested(Number(target.id))
+            return
+        }
         const handle = root.handleAt(vx, vy)
         if (handle !== "") {
             root.beginGesture(handle, vx, vy, root.selectedItem)
@@ -691,7 +779,7 @@ Item {
         const name = item.name !== undefined && item.name !== "" ? item.name
                                                                 : qsTr("source")
         if (box === null || !box.hasSize)
-            return qsTr("Selected source, %1, at %2, %3")
+            return qsTr("Selected source, %1, no picture yet, at %2, %3")
                 .arg(name).arg(Math.round(box.x)).arg(Math.round(box.y))
         return qsTr("Selected source, %1, %2 by %3 pixels, at %4, %5")
             .arg(name).arg(Math.round(box.w)).arg(Math.round(box.h))
@@ -705,11 +793,13 @@ Item {
             return qsTr("A group has no picture box on the canvas: drag it or use the arrow keys "
                         + "to move it. Its scale is on the Properties panel; it cannot be rotated "
                         + "or cropped here.")
+        const remove = root.removable ? qsTr("Delete removes the placement from this canvas. ")
+                                      : ""
         return qsTr("Arrow keys move by 1 pixel, Shift with an arrow by 10. "
                     + "Alt with Left or Right rotates by 1 degree, Shift Alt by 15. "
                     + "Plus and Minus scale. C toggles crop. Escape clears the selection. "
                     + "Drag the box to move, its edge and corner handles to resize, "
-                    + "the handle above it to rotate.")
+                    + "the handle above it to rotate. ") + remove
     }
 
     Keys.onPressed: function (event) {
@@ -725,6 +815,12 @@ Item {
         const item = root.effectiveItem
         if (!root.canEdit(item))
             return
+        if (root.removable
+                && (event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace)) {
+            root.removeRequested(Number(item.id))
+            event.accepted = true
+            return
+        }
         const shift = (event.modifiers & Qt.ShiftModifier) !== 0
         const alt = (event.modifiers & Qt.AltModifier) !== 0
         if (event.key === Qt.Key_C) {
@@ -810,7 +906,8 @@ Item {
 
         Rectangle {
             anchors.fill: parent
-            visible: root.shownBox !== null && root.shownBox.hasSize
+            visible: root.shownBox !== null
+                     && (root.shownBox.hasSize || root.shownBox.placeholder)
             color: root.cropActive
                    ? Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.06)
                    : "transparent"
@@ -821,10 +918,12 @@ Item {
             Accessible.ignored: true
         }
 
-        // A size-less item is a point until its source reports a size.
+        // A size-less item with no placeholder box (the program canvas) is a
+        // point until its source reports a size.
         Rectangle {
             anchors.centerIn: parent
             visible: root.shownBox !== null && !root.shownBox.hasSize
+                     && !root.shownBox.placeholder
             width: Theme.scaled(8)
             height: Theme.scaled(8)
             radius: width / 2
@@ -832,6 +931,33 @@ Item {
             border.width: Theme.borderWidth
             border.color: Theme.text
             Accessible.ignored: true
+        }
+
+        // The remove affordance: a small x in the box header, inset from the
+        // top-right corner so the top-right resize handle keeps its own target,
+        // and checked before the handles in pressAt(). It is the rect
+        // `removeHit()` tests, drawn rotated with the box.
+        Rectangle {
+            visible: root.removeVisible
+            x: root.shownBox !== null
+               ? Math.max(0, selection.width - root.removePx - root.removeInset) : 0
+            y: root.removeInset
+            width: root.removePx
+            height: root.removePx
+            radius: Theme.radiusXs
+            color: Qt.rgba(Theme.scrim.r, Theme.scrim.g, Theme.scrim.b, 0.72)
+            border.width: Theme.borderWidth
+            border.color: Qt.rgba(Theme.text.r, Theme.text.g, Theme.text.b, 0.55)
+
+            Text {
+                anchors.centerIn: parent
+                text: "\u00D7"
+                color: Theme.text
+                font.family: Theme.uiFont
+                font.pixelSize: Theme.fontTable
+                font.bold: true
+                Accessible.ignored: true
+            }
         }
 
         Text {
@@ -938,6 +1064,8 @@ Item {
     function cursorAt(vx, vy) {
         if (!root.editable)
             return Qt.ArrowCursor
+        if (root.removeHit(vx, vy))
+            return Qt.PointingHandCursor
         const handle = root.handleAt(vx, vy)
         if (handle !== "")
             return handle === "rot" ? Qt.CrossCursor : root.handleCursor(handle)

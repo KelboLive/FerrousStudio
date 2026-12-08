@@ -26,12 +26,18 @@ env_logger.workspace = true
 eframe.workspace = true
 egui-winit = { version = "0.37", default-features = false }
 rfd.workspace = true
+# Clipboard pictures for "Paste image as source". arboard is already compiled in through
+# eframe's clipboard support; this makes it callable directly. No new crate, no lock change.
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 parking_lot.workspace = true
 ferrous-vst3.workspace = true
 ferrous-vcam.workspace = true
 ferrous-obs.workspace = true
 global-hotkey.workspace = true
 ferrous-remote.workspace = true
+# The signed-update-manifest verifier: Ed25519 over the exact manifest bytes, before any parsing.
+# It does no network, no execution and no install; `app/src/update.rs` only reads a verdict.
+ferrous-update-ffi = { path = "../crates/ferrous-update-ffi" }
 serde_json.workspace = true
 serde.workspace = true
 egui_stack.workspace = true
@@ -50,3 +56,10 @@ windows = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win
 
 [build-dependencies]
 embed-resource = "3.0.12"
+
+[dev-dependencies]
+# app/src/update.rs tests sign their own `ferrous.update/1` fixtures with a throwaway key and
+# check the compiled-in key id; nothing here ships in the app.
+base64.workspace = true
+ed25519-dalek = "3"
+sha2.workspace = true

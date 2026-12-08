@@ -48,6 +48,7 @@ These either remove GPU work or touch only CPU/disk/lifetime:
 
 | Task | Why it is safe |
 |---|---|
+| S1 GPU preview **implemented + default (2026-12-07)** | The compositor draws on the window's device and the preview samples it. Measured A/B, per-process GPU, 4 Hz sampling, 20 s idle + 20 s dwell-hover: read-back path **19.29 % idle / 21.09 % hover (+1.80 pp)**; shared device **5.49 % / 5.21 % (-0.28 pp)**; default run (no env override) **7.83 % / 7.44 % (-0.39 pp)**. Peak drops 27.58 % to 7.92 %. The CPU read-back stays as the automatic fallback when the device cannot be shared. |
 | S1 GPU preview default on DX12 | Removes the preview readback and the egui texture upload; the preview pass itself already exists. Verify per-engine before/after. |
 | S2 lazy blend pipelines | Compiles fewer PSOs at startup; runtime draws unchanged. |
 | S3 pipeline cache | Removes repeated shader/PSO compilation; runtime unchanged. |

@@ -451,6 +451,76 @@ fn receiver_survives_a_hostile_sender() {
     drop(rx);
 }
 
+/// The receiver-side connection counters the dock publishes: a sender that hangs up is one
+/// unexpected disconnect, and a sender that comes back on the same port is a reconnect with its
+/// latency latched (from the end of the previous session, including the retry interval).
+#[test]
+fn a_dropped_sender_counts_an_unexpected_disconnect_and_the_next_one_a_reconnect() {
+    let codec = || LinkCodec::Jpeg {
+        quality: 80,
+        full_chroma: false,
+    };
+    let s = LinkSender::start(cfg("Counting", codec(), "")).unwrap();
+    let port = s.port;
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{port}"),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
+    let f = frame(90);
+    assert!(
+        pump(&s, &r, &f, 10).is_some(),
+        "the receiver never showed the sender's picture"
+    );
+    assert!(r.stats.connected.load(Ordering::Relaxed));
+    assert_eq!(
+        r.stats.unexpected_disconnects.load(Ordering::Relaxed),
+        0,
+        "a healthy session is not a disconnect"
+    );
+    assert!(
+        r.stats.connect_ms.load(Ordering::Relaxed) < 10_000,
+        "the connect latency is latched in ms"
+    );
+    assert!(
+        r.stats.handoff_latency().is_some(),
+        "the picture the consumer took is a hand-off sample"
+    );
+
+    drop(s); // deliberate hang-up: from the receiver this is an unexpected disconnect
+
+    let end = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < end && r.stats.unexpected_disconnects.load(Ordering::Relaxed) == 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        r.stats.unexpected_disconnects.load(Ordering::Relaxed),
+        1,
+        "the hung-up session counts exactly one unexpected disconnect"
+    );
+    assert!(!r.stats.connected.load(Ordering::Relaxed));
+    assert_eq!(r.stats.connected_secs(), 0, "the connected clock stops");
+
+    // A new sender on the same port: the receiver retries every 2 s and must count the reconnect.
+    let mut c = cfg("Counting", codec(), "");
+    c.port = port;
+    let s2 = LinkSender::start(c).unwrap();
+    let end = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < end && r.stats.reconnects.load(Ordering::Relaxed) == 0 {
+        s2.push_frame(&f);
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    assert!(
+        r.stats.reconnects.load(Ordering::Relaxed) >= 1,
+        "the receiver did not reconnect after the sender returned"
+    );
+    assert!(
+        r.stats.reconnect_ms.load(Ordering::Relaxed) > 0,
+        "the reconnect latency includes the retry interval and must be latched"
+    );
+}
+
 fn read_pake_share(port: u16) -> Vec<u8> {
     use std::io::Read;
     let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();

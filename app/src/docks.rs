@@ -7,7 +7,11 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Pos2, RichText, Sense, Shape, Stroke, Vec2};
 use ferrous_core::UiSettings;
-use ferrous_engine::{EngineStatus, SourcePerf};
+use ferrous_engine::{
+    EngineStatus, LinkReceiverQuality, LinkReceiverState, LinkSenderStats, SourcePerf,
+};
+use ferrous_link::protocol::CodecKind;
+use ferrous_link::sender::SenderCodec;
 use ferrous_sysmon::Snapshot;
 
 pub use crate::layout::Dock;
@@ -322,7 +326,9 @@ pub struct StatsInput<'a> {
     pub record_kbps_setting: u32,
     pub replay_active: bool,
     pub channels: Vec<(String, f32, bool)>,
-    pub links: Vec<(String, u16, std::sync::Arc<ferrous_link::SenderStats>)>,
+    pub links: Vec<LinkSenderStats>,
+    /// Running Link receivers (the sources on this PC): hand-off window, drops, timers.
+    pub receivers: Vec<LinkReceiverQuality>,
     pub remote_clients: Option<usize>,
     pub fps_target: u32,
 }
@@ -627,6 +633,316 @@ fn gpu_engines_line(engines: &HashMap<String, f32>) -> Option<String> {
 
 const GPU_ENGINES_HINT: &str = "Ferrous Studio's shares of the same Task Manager \"GPU Engine\" counters. 3D is render and composite work, Copy is texture copies and readbacks, and Video Encode/Decode are the graphics card's hardware codec engines.";
 
+// ---------------------------------------------------------------- Ferrous Link
+
+/// The advisory hand-off target and the hard bound from `docs/wip/perf/RESULTS-PERF-BATCH.md`:
+/// p95 under 150 ms is the target, and 250 ms is the point the soak treats as a parked picture.
+const LINK_HANDOFF_TARGET_MS: f32 = 150.0;
+const LINK_HANDOFF_HARD_MS: f32 = 250.0;
+
+/// The codec line from the facts the sender publishes at start (`SenderStats::codec`), e.g.
+/// `"JPEG 85 · 4:2:0 · 1280x720 · 60 fps"`. Chroma is JPEG-only; a size or rate of 0 was not
+/// published and is left out rather than guessed.
+fn link_codec_line(codec: Option<SenderCodec>, quality: u32) -> String {
+    let Some(codec) = codec else {
+        return "codec not reported".into();
+    };
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    match codec.kind {
+        CodecKind::Jpeg => {
+            parts.push(if quality > 0 {
+                format!("JPEG {quality}")
+            } else {
+                "JPEG".into()
+            });
+            parts.push(if codec.full_chroma { "4:4:4" } else { "4:2:0" }.into());
+        }
+        CodecKind::Lossless => parts.push("Lossless".into()),
+        CodecKind::Stream => parts.push("Hardware stream".into()),
+    }
+    if codec.width > 0 && codec.height > 0 {
+        parts.push(format!("{}x{}", codec.width, codec.height));
+    }
+    if codec.fps > 0 {
+        parts.push(format!("{} fps", codec.fps));
+    }
+    parts.join(" · ")
+}
+
+/// The summary table's short codec name (`JPEG 85`, `Lossless`, `Hardware`).
+fn link_codec_short(codec: Option<SenderCodec>, quality: u32) -> String {
+    match codec {
+        None => "codec not reported".into(),
+        Some(codec) => match codec.kind {
+            CodecKind::Jpeg if quality > 0 => format!("JPEG {quality}"),
+            CodecKind::Jpeg => "JPEG".into(),
+            CodecKind::Lossless => "Lossless".into(),
+            CodecKind::Stream => "Hardware".into(),
+        },
+    }
+}
+
+const LINK_CODEC_HINT: &str = "The codec, chroma mode, wire size and advertised frame rate the sender published when this Link started: the size and rate it actually sends, not the canvas.";
+
+/// The ordered-queue gauge against its published budget, plus the pictures waiting in the
+/// per-receiver newest-wins slots, e.g. `"4 of 192 KB · 1 picture"`.
+///
+/// The byte budget is `SenderStats::queue_budget_bytes`. The picture slots' own cap (`VIDEO_QUEUE`
+/// in `ferrous-link`) is still private, so the picture count has no denominator yet.
+fn link_queue_line(used: u64, budget: u64, frames: u32) -> String {
+    let kb = |b: u64| b.div_ceil(1024);
+    let pictures = if frames == 1 {
+        "1 picture".to_string()
+    } else {
+        format!("{frames} pictures")
+    };
+    format!("{} of {} KB · {pictures}", kb(used), kb(budget))
+}
+
+const LINK_QUEUE_HINT: &str = "Bytes waiting for the receivers' writers (audio, replies and, on a hardware Link, the video stream) against the queue budget this Link runs with, sampled once a second; plus pictures in each receiver's newest-wins slot. A receiver whose own queue passes the budget is cut and rejoins on a fresh keyframe; the note counts those cuts.";
+
+const LINK_DROPS_HINT: &str = "Left: pictures the sender replaced in a receiver's newest-wins slot (that receiver was behind). Right: pictures the sender skipped because the encoder was still busy (newest wins). Both keep the newest picture and drop the stale one; neither is a decode error.";
+
+/// One Link output's telemetry under the summary table: the send queue and the two newest-wins drop
+/// paths, plus the codec the sender published. Everything here is a `SenderStats` field.
+fn link_detail(ui: &mut egui::Ui, name: &str, port: u16, st: &ferrous_link::SenderStats) {
+    let clients = st.clients.load(Relaxed);
+    let queue = link_queue_line(
+        st.queue_bytes.load(Relaxed),
+        st.queue_budget_bytes.load(Relaxed),
+        st.queue_frames.load(Relaxed),
+    );
+    let budget = st.queue_budget_bytes.load(Relaxed);
+    let peak = st.queue_bytes_max.load(Relaxed);
+    let cuts = st.queue_cuts.load(Relaxed);
+    // Red when the deepest receiver's queue passed its budget (it will be cut), amber once a cut
+    // has happened: like the Stats dock's cumulative "missed frames", a cut stays worth seeing.
+    let queue_tone = if budget > 0 && peak > budget {
+        theme::live()
+    } else if cuts > 0 {
+        theme::warn()
+    } else {
+        theme::text()
+    };
+    let quality = st.quality.load(Relaxed);
+    let codec = st.codec();
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{name} :{port}"))
+                    .size(10.0)
+                    .strong()
+                    .color(theme::muted()),
+            )
+            .truncate(),
+        );
+        if clients > 0 {
+            pill(ui, &format!("{clients} connected"), theme::ok());
+        } else {
+            pill(ui, "waiting for a receiver", theme::muted());
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(link_codec_line(codec, quality))
+                    .font(theme::font_mono(10.0))
+                    .color(theme::muted()),
+            )
+            .truncate(),
+        )
+        .on_hover_text(LINK_CODEC_HINT);
+    });
+    stat_row(
+        ui,
+        "Send queue",
+        RichText::new(queue).color(queue_tone),
+        Some(&format!(
+            "peak {} KB/client · {cuts} budget cuts",
+            peak / 1024
+        )),
+    )
+    .on_hover_text(LINK_QUEUE_HINT);
+    stat_row(
+        ui,
+        "Skipped · newest wins",
+        RichText::new(st.frames_skipped.load(Relaxed).to_string()),
+        Some("before encoding"),
+    )
+    .on_hover_text("Pictures the sender gave up because the previous one was still being encoded. The encoder always takes the newest picture and the stale one is dropped, so an overloaded sender sheds to live instead of parking pictures for half a second. This is the count that rises under load, not an error.");
+    stat_row(
+        ui,
+        "Dropped · receiver behind",
+        RichText::new(st.frames_dropped.load(Relaxed).to_string()),
+        Some("per receiver, summed"),
+    )
+    .on_hover_text("Pictures the sender replaced in a receiver's newest-wins slot because that receiver had not taken the previous one yet. Counted per receiver and summed, so two slow receivers add two per picture. The receiver sees the newest picture, never a backlog.");
+    stat_row(
+        ui,
+        "Unchanged · not re-encoded",
+        RichText::new(st.frames_static_skipped.load(Relaxed).to_string()),
+        Some("hardware links"),
+    )
+    .on_hover_text("Hardware (FFmpeg) Links only: a picture that did not change is not fed to the encoder again and the receiver repeats the last one. JPEG and lossless Links send a small repeat message instead, counted as sent.");
+}
+
+/// One receiver readout, detached from egui so its text, note and colour are testable.
+#[derive(Clone, Debug, PartialEq)]
+struct LinkRow {
+    label: &'static str,
+    value: String,
+    note: Option<String>,
+    tone: Color32,
+    hint: &'static str,
+}
+
+/// The receiving half of one Link, in rows. The hand-off numbers are the pacer's scheduled latency
+/// plus the consumer's lateness, sampled per picture over the newest 512; when the session is down
+/// they are the last session's, shown muted rather than as if they were live.
+fn link_receiver_rows(state: &LinkReceiverState) -> Vec<LinkRow> {
+    let measured =
+        state.handoff_ms_p50 > 0.0 || state.handoff_ms_p95 > 0.0 || state.handoff_ms_max > 0.0;
+    let handoff = if measured {
+        format!(
+            "{:.0} · {:.0} · {:.0} ms",
+            state.handoff_ms_p50, state.handoff_ms_p95, state.handoff_ms_max
+        )
+    } else {
+        "no picture yet".to_string()
+    };
+    let (tone, note) = if !measured {
+        (theme::muted(), "target: p95 < 150 ms".to_string())
+    } else if !state.connected {
+        (
+            theme::muted(),
+            "last session · target: p95 < 150 ms".to_string(),
+        )
+    } else if state.handoff_ms_p95 >= LINK_HANDOFF_HARD_MS {
+        (theme::live(), "target: p95 < 150 ms".to_string())
+    } else if state.handoff_ms_p95 >= LINK_HANDOFF_TARGET_MS {
+        (theme::warn(), "over target (p95 < 150 ms)".to_string())
+    } else {
+        (theme::text(), "target: p95 < 150 ms".to_string())
+    };
+    let reconnect = if state.reconnects > 0 {
+        format!("{:.2} s", state.reconnect_ms as f32 / 1000.0)
+    } else {
+        "—".to_string()
+    };
+    vec![
+        LinkRow {
+            label: "Hand-off latency",
+            value: handoff,
+            note: Some(note),
+            tone,
+            hint: "End-to-end picture latency at the moment the receiving PC took each picture: p50 · p95 · max over its newest 512 pictures. Amber from 150 ms, red from 250 ms. Muted after a disconnect, when the numbers are the last session's.",
+        },
+        LinkRow {
+            label: "Dropped · not shown",
+            value: state.frames_dropped.to_string(),
+            note: Some("receiver side".into()),
+            tone: theme::text(),
+            hint: "Pictures the receiving PC discarded before display: a decode failure, its decoder backlog, or a newer picture superseding this one in the same tick.",
+        },
+        LinkRow {
+            label: "Idle skipped · not drawn",
+            value: state.frames_idle_skipped.to_string(),
+            note: Some("no decode".into()),
+            tone: theme::text(),
+            hint: "Of the dropped pictures, the ones it did not decode at all because nothing on that PC was drawing the source (an off-air scene or a hidden source). Work saved, not loss.",
+        },
+        LinkRow {
+            label: "Stale polls · same picture",
+            value: state.stale_frame_polls.to_string(),
+            note: Some("no new picture due".into()),
+            tone: theme::text(),
+            hint: "Polls handed the same picture as the previous poll. Normal when the preview polls faster than the Link; a burst right after a disconnect means a picture outlived the link.",
+        },
+        LinkRow {
+            label: "Connected",
+            value: if state.connected {
+                crate::widgets::fmt_duration(Duration::from_secs(state.connected_secs))
+            } else {
+                "not connected".into()
+            },
+            note: None,
+            tone: if state.connected {
+                theme::text()
+            } else {
+                theme::muted()
+            },
+            hint: "How long this session has been up; 0 while the receiver is retrying.",
+        },
+        LinkRow {
+            label: "Connect · reconnect",
+            value: format!(
+                "{:.2} s · {reconnect}",
+                state.connect_ms as f32 / 1000.0
+            ),
+            note: Some(if state.reconnects == 1 {
+                "1 reconnect".to_string()
+            } else {
+                format!("{} reconnects", state.reconnects)
+            }),
+            tone: theme::text(),
+            hint: "Connect: the latest attempt's start (name resolve, TCP, handshake) to its first message. Reconnect: the previous session's end to the latest session's first message, including the retry interval.",
+        },
+        LinkRow {
+            label: "Unexpected disconnects",
+            value: state.unexpected_disconnects.to_string(),
+            note: None,
+            tone: if state.unexpected_disconnects > 0 {
+                theme::warn()
+            } else {
+                theme::text()
+            },
+            hint: "Sessions that had come up (first message arrived) and then ended while the receiver was not being stopped: a sender restart, a cable pull or a watchdog timeout. Failed connection attempts are not counted.",
+        },
+    ]
+}
+
+/// One running Link receiver: its source name and sender, whether it is up, then the rows above.
+fn link_receiver_detail(ui: &mut egui::Ui, r: &LinkReceiverQuality) {
+    let st = &r.state;
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(&r.name)
+                    .size(10.0)
+                    .strong()
+                    .color(theme::muted()),
+            )
+            .truncate(),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("from {}", r.sender))
+                    .font(theme::font_mono(10.0))
+                    .color(theme::muted()),
+            )
+            .truncate(),
+        );
+        let (text, tone) = if st.connected {
+            ("connected", theme::ok())
+        } else {
+            ("not connected", theme::warn())
+        };
+        let tag = ui.scope(|ui| pill(ui, text, tone)).response;
+        if let Some(error) = &st.error {
+            tag.on_hover_text(error.as_str());
+        }
+    });
+    for row in link_receiver_rows(st) {
+        stat_row(
+            ui,
+            row.label,
+            RichText::new(row.value).color(row.tone),
+            row.note.as_deref(),
+        )
+        .on_hover_text(row.hint);
+    }
+}
+
 pub fn stats_dock(
     ui: &mut egui::Ui,
     s: &StatsInput<'_>,
@@ -911,39 +1227,67 @@ pub fn stats_dock(
                 }
             });
         }
-        if on("links") && !s.links.is_empty() {
-            ui.add_space(10.0);
-            stat_header(ui, "Ferrous Link outputs");
-            ui.add_space(4.0);
-            if ui.available_width() < 520.0 {
-                for (name, port, st) in &s.links {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::Label::new(RichText::new(format!("{name} :{port}")).size(11.5).strong().color(theme::text())).truncate());
-                        ui.label(RichText::new(format!("{} receivers", st.clients.load(Relaxed))).font(theme::font_mono(10.5)).color(theme::muted()));
-                        ui.label(RichText::new(format!("{:.1} Mbps", st.kbps.load(Relaxed) as f32 / 1000.0)).font(theme::font_mono(10.5)).color(theme::muted()));
-                        let q = st.quality.load(Relaxed);
-                        if q > 0 {
-                            ui.label(RichText::new(format!("JPEG {q}")).font(theme::font_mono(10.5)).color(theme::muted()));
+        if on("links") && (!s.links.is_empty() || !s.receivers.is_empty()) {
+            if !s.links.is_empty() {
+                ui.add_space(10.0);
+                stat_header(ui, "Ferrous Link outputs");
+                ui.add_space(4.0);
+                if ui.available_width() < 520.0 {
+                    for (name, port, st) in &s.links {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::Label::new(RichText::new(format!("{name} :{port}")).size(11.5).strong().color(theme::text())).truncate());
+                            ui.label(RichText::new(format!("{} receivers", st.clients.load(Relaxed))).font(theme::font_mono(10.5)).color(theme::muted()));
+                            ui.label(RichText::new(format!("{:.1} Mbps", st.kbps.load(Relaxed) as f32 / 1000.0)).font(theme::font_mono(10.5)).color(theme::muted()));
+                            let q = st.quality.load(Relaxed);
+                            let codec = st.codec();
+                            ui.label(RichText::new(link_codec_short(codec, q)).font(theme::font_mono(10.5)).color(theme::muted()))
+                                .on_hover_text(link_codec_line(codec, q));
+                            ui.label(RichText::new(format!("{} dropped / {} skipped", st.frames_dropped.load(Relaxed), st.frames_skipped.load(Relaxed))).font(theme::font_mono(10.5)).color(theme::muted()))
+                                .on_hover_text(LINK_DROPS_HINT);
+                        });
+                    }
+                } else {
+                    egui::Grid::new("links_grid").num_columns(5).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                        for h in ["Link", "Receivers", "Bandwidth", "Codec", "Dropped / skipped"] {
+                            let head = ui.label(RichText::new(h.to_uppercase()).size(10.0).strong().color(theme::muted()));
+                            if h == "Dropped / skipped" {
+                                head.on_hover_text(LINK_DROPS_HINT);
+                            } else if h == "Codec" {
+                                head.on_hover_text(LINK_CODEC_HINT);
+                            }
                         }
-                        ui.label(RichText::new(format!("{} dropped / {} skipped", st.frames_dropped.load(Relaxed), st.frames_skipped.load(Relaxed))).font(theme::font_mono(10.5)).color(theme::muted()));
+                        ui.end_row();
+                        for (name, port, st) in &s.links {
+                            ui.label(RichText::new(format!("{name} :{port}")).size(11.5).color(theme::text()));
+                            ui.label(RichText::new(st.clients.load(Relaxed).to_string()).font(theme::font_mono(10.5)).color(theme::text()));
+                            ui.label(RichText::new(format!("{:.1} Mbps", st.kbps.load(Relaxed) as f32 / 1000.0)).font(theme::font_mono(10.5)).color(theme::text()));
+                            let q = st.quality.load(Relaxed);
+                            let codec = st.codec();
+                            ui.label(RichText::new(link_codec_short(codec, q)).font(theme::font_mono(10.5)).color(theme::text()))
+                                .on_hover_text(link_codec_line(codec, q));
+                            ui.label(RichText::new(format!("{} / {}", st.frames_dropped.load(Relaxed), st.frames_skipped.load(Relaxed))).font(theme::font_mono(10.5)).color(theme::text()));
+                            ui.end_row();
+                        }
                     });
                 }
+                for (name, port, st) in &s.links {
+                    link_detail(ui, name, *port, st);
+                }
+            }
+            if s.receivers.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("No Link receiver connected. Its hand-off latency, drops and reconnect counts appear here when one is.")
+                        .size(10.0)
+                        .color(theme::muted()),
+                );
             } else {
-                egui::Grid::new("links_grid").num_columns(5).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
-                    for h in ["Link", "Receivers", "Bandwidth", "JPEG quality", "Dropped / skipped"] {
-                        ui.label(RichText::new(h.to_uppercase()).size(10.0).strong().color(theme::muted()));
-                    }
-                    ui.end_row();
-                    for (name, port, st) in &s.links {
-                        ui.label(RichText::new(format!("{name} :{port}")).size(11.5).color(theme::text()));
-                        ui.label(RichText::new(st.clients.load(Relaxed).to_string()).font(theme::font_mono(10.5)).color(theme::text()));
-                        ui.label(RichText::new(format!("{:.1} Mbps", st.kbps.load(Relaxed) as f32 / 1000.0)).font(theme::font_mono(10.5)).color(theme::text()));
-                        let q = st.quality.load(Relaxed);
-                        ui.label(RichText::new(if q > 0 { q.to_string() } else { "-".into() }).font(theme::font_mono(10.5)).color(theme::text()));
-                        ui.label(RichText::new(format!("{} / {}", st.frames_dropped.load(Relaxed), st.frames_skipped.load(Relaxed))).font(theme::font_mono(10.5)).color(theme::text()));
-                        ui.end_row();
-                    }
-                });
+                ui.add_space(10.0);
+                stat_header(ui, "Ferrous Link receivers");
+                ui.add_space(4.0);
+                for r in &s.receivers {
+                    link_receiver_detail(ui, r);
+                }
             }
         }
         if on("remote") {
@@ -1477,6 +1821,855 @@ fn perf_cards(
         });
 }
 
+// ------------------------------------------------------------ multiview live grid
+
+/// The live Multiview dock (P1-6, tier (b)): the engine composes one picture per tile into one
+/// sheet ring, and this dock draws that one texture as N cells.
+///
+/// The dock owns its tile config (one tile per scene by default, tile size `canvas / 4`, fit
+/// `contain`, 30 fps), builds the engine's [`MultiviewGrid`] from it as a pure function, and
+/// withdraws the request the moment the dock is closed, hidden or minimised. It has no timer:
+/// the app repaints on the engine's frame notification, which is also the sheet's cadence.
+///
+/// **Wiring (owed: `app.rs` is outside this change).** The classic shell has no Multiview
+/// *dock*: its only multiview UI is the separate viewport window in `app.rs`
+/// (`multiview_window`). `multiview_dock` is the whole dock body, ready to be called from
+/// `App::dock_contents` once a `Dock::Multiview` variant exists. Two shell-side pieces are
+/// needed and neither can be made from this file:
+///
+/// 1. a call site with `App::canvas_size()`, `App::program_texture()`, and the dock's open
+///    state (and a `docks::multiview::withdraw` on the close path);
+/// 2. a texture for the sheet. The engine publishes it as a D3D12 shared ring
+///    (`Engine::shared_multiview_sheet`), which egui cannot sample, and no `WindowPreview`
+///    equivalent exists for it. The exact hook is
+///    `Engine::window_multiview_sheet() -> Option<WindowPreview>` (the `window_preview` shape,
+///    filled from the sheet's published slot) plus `register_window_preview` in `app.rs`;
+///    `MultiviewView::present_sheet` then becomes true. Until it does, `present_sheet` is
+///    false, the grid is **not** requested (a sheet nobody presents would compose once and
+///    start the off-air tile sources for no picture), and every tile honestly draws the
+///    programme the shell already has.
+#[allow(dead_code)] // Unwired until app.rs gains the call site above; every path here is tested.
+pub mod multiview {
+    use eframe::egui::{self, Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+    use ferrous_core::SceneCollection;
+    use ferrous_engine::{
+        Engine, MultiviewFit, MultiviewGrid, MultiviewStatus, MultiviewTileRequest,
+        MultiviewTileSource,
+    };
+
+    use crate::theme;
+
+    /// The engine's bound (`ferrous-multiview`'s 6 x 6): a larger grid is a refused config.
+    pub const MAX_TILES: u32 = 36;
+    /// The widest grid the config document allows.
+    pub const MAX_COLUMNS: u32 = 6;
+    /// `MultiviewGrid::tile_width`'s lower bound (the sheet contract's `MIN_TILE_W`).
+    pub const MIN_TILE_W: u32 = 16;
+    /// `MultiviewGrid::tile_width`'s upper bound (the sheet contract's `MAX_TILE_W`).
+    pub const MAX_TILE_W: u32 = 4096;
+    /// The dock's default cadence: the grid's fps gate, not the render loop's rate.
+    pub const DEFAULT_FPS: u32 = 30;
+    /// The design's tile-size rule: the preview kernel averages 4 x 4 taps, so a tile picture is
+    /// `canvas_width / 4` wide at most.
+    pub const TILE_DIVISOR: u32 = 4;
+    /// Consumers the sheet generation serves. The egui shell samples a window texture and never
+    /// leases the D3D12 ring, so one (the first-frame exception) is all the request needs.
+    const CONSUMERS: u32 = 1;
+
+    /// One tile of the dock: what the tile shows.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum MultiviewTile {
+        /// The scene's first drawable item (tier (b)'s shape; not a scene composition).
+        Scene(String),
+        /// One scene item, by id.
+        Item(u64),
+    }
+
+    impl MultiviewTile {
+        fn source(&self) -> MultiviewTileSource {
+            match self {
+                Self::Scene(name) => MultiviewTileSource::Scene(name.clone()),
+                Self::Item(id) => MultiviewTileSource::Item(*id),
+            }
+        }
+
+        /// The tile's label: the scene name, or the item id. Never a scene composite's name.
+        pub fn label(&self) -> String {
+            match self {
+                Self::Scene(name) => name.clone(),
+                Self::Item(id) => format!("item {id}"),
+            }
+        }
+    }
+
+    /// What the dock asks the engine for on one frame.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Plan {
+        /// The dock is closed, hidden, minimised, or cannot present the sheet: send nothing, and
+        /// withdraw a request that was applied earlier.
+        Withdraw,
+        /// The dock is on screen: compose this grid.
+        Grid(MultiviewGrid),
+    }
+
+    /// The dock's own tile configuration, and the request the engine is holding from it.
+    #[derive(Clone, Debug)]
+    pub struct MultiviewDock {
+        pub tiles: Vec<MultiviewTile>,
+        /// Cells per row (`clamp(1..=MAX_COLUMNS)` when the request is built).
+        pub columns: u32,
+        /// Tile picture width. `0` = `canvas_width / TILE_DIVISOR` (480 px on a 1920 canvas).
+        pub tile_width: u32,
+        pub fit: MultiviewFit,
+        pub max_fps: u32,
+        /// The caller's per-tile serial, shared by every tile of the request. Bump it with
+        /// [`MultiviewDock::touch`] when a config change must redraw tiles whose layers compare
+        /// equal; the engine bumps its own generation when a tile starts naming another source.
+        pub serial: u64,
+        /// The request the engine holds from this dock (`None` = withdrawn). Not config.
+        applied: Option<MultiviewGrid>,
+    }
+
+    impl MultiviewDock {
+        /// One tile per scene, in scene order, in the grid shape the classic Multiview window
+        /// draws (2/3/4 columns by count).
+        pub fn from_scenes(scenes: &SceneCollection) -> Self {
+            Self::new(
+                scenes
+                    .scenes
+                    .iter()
+                    .map(|s| MultiviewTile::Scene(s.name.clone()))
+                    .collect(),
+            )
+        }
+
+        /// A dock over `tiles` with the design's defaults: `contain`, 30 fps, a tile picture
+        /// `canvas / 4` wide (derived at request time).
+        pub fn new(tiles: Vec<MultiviewTile>) -> Self {
+            Self {
+                columns: default_columns(tiles.len()),
+                tile_width: 0,
+                fit: MultiviewFit::Contain,
+                max_fps: DEFAULT_FPS,
+                serial: 0,
+                tiles,
+                applied: None,
+            }
+        }
+
+        /// Bumps the request serial: the next frame redraws every tile even if its inputs compare
+        /// equal. Call it after changing `tiles`, `fit` or `columns` in place.
+        pub fn touch(&mut self) {
+            self.serial = self.serial.wrapping_add(1);
+        }
+
+        /// Replaces the tile list and bumps the serial when it actually changed.
+        pub fn set_tiles(&mut self, tiles: Vec<MultiviewTile>) {
+            if self.tiles != tiles {
+                self.tiles = tiles;
+                self.touch();
+            }
+        }
+
+        /// The engine request this config describes, or `None` when there is nothing to compose.
+        ///
+        /// Pure and deterministic: the tests pin the tile size, columns/rows, fit, serials and
+        /// source mapping without a GPU or an engine.
+        pub fn request(&self, canvas: (u32, u32)) -> Option<MultiviewGrid> {
+            let (columns, rows, count) = self.shape();
+            if canvas.0 == 0 || canvas.1 == 0 || count == 0 {
+                return None;
+            }
+            let tiles = self
+                .tiles
+                .iter()
+                .take(count as usize)
+                .enumerate()
+                .map(|(i, tile)| MultiviewTileRequest {
+                    index: i as u32,
+                    source: tile.source(),
+                    fit: self.fit,
+                    serial: self.serial,
+                })
+                .collect();
+            let grid = MultiviewGrid {
+                tile_width: tile_width_for(self.tile_width, canvas),
+                // Derived by the engine from the canvas aspect, rounded to even: the tile is a
+                // scaled copy of the canvas, not a cropped one.
+                tile_height: 0,
+                columns,
+                rows,
+                max_fps: self.max_fps.clamp(1, 240),
+                consumers: CONSUMERS,
+                tiles,
+            };
+            grid.sheet_size(canvas)?;
+            Some(grid)
+        }
+
+        /// The dock's grid shape for drawing: `(columns, rows, tile count)`. The one arithmetic
+        /// [`Self::request`] and the painter share, and it does not depend on whether the engine
+        /// request is applied (the programme stopgap and the schematic draw these cells too).
+        pub fn shape(&self) -> (u32, u32, u32) {
+            let columns = self.columns.clamp(1, MAX_COLUMNS);
+            let count = u32::try_from(self.tiles.len())
+                .unwrap_or(u32::MAX)
+                .min(MAX_TILES);
+            (columns, count.div_ceil(columns).max(1), count)
+        }
+
+        /// The engine action for one frame.
+        ///
+        /// The grid is requested only while the dock is on screen **and** the shell can present
+        /// the sheet: a request whose picture nobody draws still starts the tiles' off-air
+        /// sources (the honest cost of tier (b)) for nothing, which the GPU budget rejects
+        /// (`MULTIVIEW-DESIGN.md` 6.1/6.2, `GPU-BUDGET.md` 2). `present_sheet` is the shell's
+        /// answer, not this frame's publication.
+        pub fn plan(&self, visible: bool, present_sheet: bool, canvas: (u32, u32)) -> Plan {
+            if !visible || !present_sheet {
+                return Plan::Withdraw;
+            }
+            self.request(canvas).map_or(Plan::Withdraw, Plan::Grid)
+        }
+
+        /// Applies `plan` to the engine, sending only changes. A withdraw that was never applied
+        /// sends nothing at all; an applied one sends exactly one `None` (the idle rule).
+        pub fn apply<S: MultiviewSink + ?Sized>(
+            &mut self,
+            engine: &S,
+            plan: &Plan,
+        ) -> MultiviewStatus {
+            match plan {
+                Plan::Withdraw => {
+                    if self.applied.take().is_some() {
+                        engine.set_grid(None);
+                    }
+                    MultiviewStatus::default()
+                }
+                Plan::Grid(grid) => {
+                    if self.applied.as_ref() != Some(grid) {
+                        engine.set_grid(Some(grid.clone()));
+                        self.applied = Some(grid.clone());
+                    }
+                    engine.status()
+                }
+            }
+        }
+
+        /// Withdraws the grid. Call it on the dock's close/hide path, including when the dock is
+        /// not being drawn; it is the one engine call a closed dock can make, and only if it had
+        /// a request applied.
+        pub fn withdraw<S: MultiviewSink + ?Sized>(&mut self, engine: &S) {
+            let _ = self.apply(engine, &Plan::Withdraw);
+        }
+    }
+
+    /// The exact engine surface the dock uses. There is deliberately no acquire/release here:
+    /// the egui shell samples a window texture, so the dock cannot lease the sheet ring. The
+    /// unit test implements this trait to prove the closed-dock call sequence.
+    pub trait MultiviewSink {
+        fn set_grid(&self, grid: Option<MultiviewGrid>);
+        fn status(&self) -> MultiviewStatus;
+    }
+
+    impl MultiviewSink for Engine {
+        fn set_grid(&self, grid: Option<MultiviewGrid>) {
+            self.set_multiview_grid(grid);
+        }
+
+        fn status(&self) -> MultiviewStatus {
+            self.multiview_status()
+        }
+    }
+
+    /// The engine's sheet as an egui texture: one texture for every cell, at the sheet's own
+    /// pixel size. Registered by `app.rs` from the engine's window texture (see the module note).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct MultiviewSheetTexture {
+        pub texture: egui::TextureId,
+        pub size: (u32, u32),
+    }
+
+    /// What the shell can hand the dock this frame.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct MultiviewView {
+        /// The dock is open and its tab is current (and, if floating, not minimised/hidden).
+        pub open: bool,
+        /// The shell can present the engine's tile sheet at all (the window-texture hook exists
+        /// and its registration is wired), even before the first sheet frame lands.
+        pub present_sheet: bool,
+        /// The programme picture the shell already draws; the honest stopgap.
+        pub programme: Option<egui::TextureId>,
+        /// The sheet texture, once one has been registered.
+        pub sheet: Option<MultiviewSheetTexture>,
+    }
+
+    /// A cell of the sheet: its pixel rectangle and the uv to sample for it. The same row-major
+    /// arithmetic as the engine's `tile_cell` and the Qt item's `index % columns`,
+    /// `index / columns`.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct SheetCell {
+        pub index: u32,
+        /// `[x, y, width, height]` in sheet pixels.
+        pub dest: [u32; 4],
+        /// `[u0, v0, u1, v1]` in the sheet texture.
+        pub uv: [f32; 4],
+    }
+
+    /// The sheet's cells, row-major, for `count` tiles of `tile` pixels on a `columns x rows`
+    /// sheet. No second grid: a cell is exactly its tile's rectangle in the sheet.
+    pub fn sheet_cells(columns: u32, rows: u32, tile: (u32, u32), count: u32) -> Vec<SheetCell> {
+        let columns = columns.max(1);
+        let rows = rows.max(1);
+        let sheet_w = columns.saturating_mul(tile.0);
+        let sheet_h = rows.saturating_mul(tile.1);
+        if sheet_w == 0 || sheet_h == 0 {
+            return Vec::new();
+        }
+        (0..count.min(columns.saturating_mul(rows)))
+            .map(|index| {
+                let column = index % columns;
+                let row = index / columns;
+                let x = column * tile.0;
+                let y = row * tile.1;
+                SheetCell {
+                    index,
+                    dest: [x, y, tile.0, tile.1],
+                    uv: [
+                        x as f32 / sheet_w as f32,
+                        y as f32 / sheet_h as f32,
+                        (x + tile.0) as f32 / sheet_w as f32,
+                        (y + tile.1) as f32 / sheet_h as f32,
+                    ],
+                }
+            })
+            .collect()
+    }
+
+    /// The dock's own visibility rule: open, its tab current (`open`), the window not minimised,
+    /// and the body actually on screen. "Covered by another window" is not knowable from egui and
+    /// is not claimed (`MULTIVIEW-DESIGN.md` 9.6 item 5).
+    pub fn dock_visible(open: bool, minimised: bool, on_screen: bool) -> bool {
+        open && !minimised && on_screen
+    }
+
+    /// Draws the dock. The engine is touched only through [`MultiviewDock::plan`] /
+    /// [`MultiviewDock::apply`]; nothing here acquires a ring or starts a timer.
+    pub fn multiview_dock(
+        ui: &mut egui::Ui,
+        dock: &mut MultiviewDock,
+        engine: &Engine,
+        canvas: (u32, u32),
+        view: MultiviewView,
+    ) -> MultiviewStatus {
+        let minimised = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
+        let visible = dock_visible(view.open, minimised, ui.is_rect_visible(ui.max_rect()));
+        let plan = dock.plan(visible, view.present_sheet, canvas);
+        let status = dock.apply(engine, &plan);
+        if !visible {
+            return status;
+        }
+
+        let grid = match &plan {
+            Plan::Grid(grid) => Some(grid),
+            Plan::Withdraw => None,
+        };
+        // The cells are the dock's config, not the applied request: the programme stopgap and the
+        // schematic draw the same grid while the engine request is (or stays) withdrawn.
+        let (columns, rows, count) = dock.shape();
+        let sheet_up = grid.is_some()
+            && status.active
+            && status.serial.is_some()
+            && view
+                .sheet
+                .is_some_and(|sheet| status.sheet == Some(sheet.size));
+
+        ui.horizontal(|ui| {
+            if sheet_up {
+                chip(ui, "live tile sheet", theme::ok()).on_hover_text(
+                    "Each tile is the source the tile names, composed alone at tile size by the \
+                     engine and downloaded once as one sheet. A scene tile is that scene's first \
+                     drawable source, not a composition of the whole scene.",
+                );
+            } else if view.present_sheet && view.programme.is_some() {
+                chip(ui, "programme", theme::accent()).on_hover_text(
+                    "Every tile shows the programme canvas. This is the honest fallback: the \
+                     engine's per-tile sheet is requested, but its texture has not reached the \
+                     shell yet, so the tiles are not labelled as per-scene pictures.",
+                );
+            } else if view.programme.is_some() {
+                chip(ui, "programme", theme::accent()).on_hover_text(
+                    "Every tile shows the programme canvas. This is the honest fallback: this \
+                     shell cannot present the engine's per-tile sheet yet, so the tiles are not \
+                     labelled as per-scene pictures.",
+                );
+            } else {
+                chip(ui, "schematic", theme::muted()).on_hover_text(
+                    "What the grid will show: one cell per tile. No picture is available yet.",
+                );
+            }
+            if count > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{columns}x{rows} \u{b7} {count} tiles \u{b7} {} fps",
+                        dock.max_fps.clamp(1, 240)
+                    ))
+                    .font(theme::font_mono(10.0))
+                    .color(theme::muted()),
+                );
+            }
+            if let Some(ms) = status.per_tile_gpu_ms() {
+                ui.label(
+                    RichText::new(format!("{ms:.4} ms/tile"))
+                        .font(theme::font_mono(10.0))
+                        .color(theme::muted()),
+                )
+                .on_hover_text(
+                    "The sheet pass's GPU time divided by the cells it drew (the measured tier-(b) \
+                     cost is 0.0021 ms/tile at 480x270).",
+                );
+            }
+        });
+
+        if !sheet_up {
+            let note = if !view.present_sheet {
+                "programme in every tile: this shell cannot present the engine's tile sheet yet"
+            } else if status.reason.is_some() {
+                "waiting for the tile sheet"
+            } else {
+                "waiting for the tile sheet's first frame"
+            };
+            ui.add(
+                egui::Label::new(RichText::new(note).size(10.0).color(theme::muted())).truncate(),
+            );
+            if let Some(reason) = status.reason.as_deref().filter(|_| view.present_sheet) {
+                ui.add(
+                    egui::Label::new(RichText::new(reason).size(10.0).color(theme::warn()))
+                        .truncate(),
+                );
+            }
+        }
+
+        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        if rect.width() < 8.0 || rect.height() < 8.0 {
+            return status;
+        }
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, theme::radius_sm(), Color32::BLACK);
+
+        // The sheet's shape is `columns` canvas-quarter tiles by `rows` of them, so its aspect is
+        // the canvas's times `columns / rows`. It is letterboxed whole; the cells partition it.
+        let aspect = (columns as f32 * canvas.0 as f32) / (rows as f32 * canvas.1.max(1) as f32);
+        let sheet_rect = letterbox(rect, aspect);
+
+        let sheet_shown = if sheet_up { view.sheet } else { None };
+        if let Some(sheet) = sheet_shown {
+            let (sheet_w, sheet_h) = sheet.size;
+            let tile = (sheet_w / columns.max(1), sheet_h / rows.max(1));
+            let scale = sheet_rect.width() / sheet_w.max(1) as f32;
+            for cell in sheet_cells(columns, rows, tile, count) {
+                let dest = Rect::from_min_size(
+                    sheet_rect.min + Vec2::new(cell.dest[0] as f32, cell.dest[1] as f32) * scale,
+                    Vec2::new(cell.dest[2] as f32, cell.dest[3] as f32) * scale,
+                );
+                let uv = Rect::from_min_max(
+                    Pos2::new(cell.uv[0], cell.uv[1]),
+                    Pos2::new(cell.uv[2], cell.uv[3]),
+                );
+                painter.image(sheet.texture, dest, uv, Color32::WHITE);
+                if let Some(tile) = dock.tiles.get(cell.index as usize) {
+                    tile_tag(&painter, dest, &tile.label());
+                }
+            }
+        } else if let Some(programme) = view.programme {
+            // Stopgap: the programme, drawn whole in every cell. The chip above says so.
+            let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            for (index, dest) in cell_places(columns, rows, sheet_rect, count) {
+                painter.image(programme, dest, full, Color32::WHITE);
+                if let Some(tile) = dock.tiles.get(index as usize) {
+                    tile_tag(&painter, dest, &tile.label());
+                }
+            }
+        } else {
+            for (index, dest) in cell_places(columns, rows, sheet_rect, count) {
+                painter.rect_filled(dest, 2.0, theme::surface());
+                painter.rect_stroke(
+                    dest,
+                    2.0,
+                    Stroke::new(1.0, theme::line_soft()),
+                    egui::StrokeKind::Inside,
+                );
+                let Some(tile) = dock.tiles.get(index as usize) else {
+                    continue;
+                };
+                if dest.width() > 70.0 {
+                    painter.text(
+                        dest.center(),
+                        Align2::CENTER_CENTER,
+                        tile.label(),
+                        egui::FontId::proportional(11.0),
+                        theme::muted(),
+                    );
+                }
+            }
+        }
+
+        status
+    }
+
+    /// The dock's default column count for `n` tiles: the classic Multiview window's 2/3/4.
+    pub fn default_columns(n: usize) -> u32 {
+        match n {
+            0 | 1 => 1,
+            2..=4 => 2,
+            5..=9 => 3,
+            _ => 4,
+        }
+    }
+
+    /// The tile picture width for a request: `canvas / TILE_DIVISOR` by default, even (the
+    /// sheet's derivation rounds height to even, so a width that is already even keeps the tile
+    /// a scaled copy rather than a crop), and inside the sheet contract's bounds.
+    fn tile_width_for(requested: u32, canvas: (u32, u32)) -> u32 {
+        let width = if requested == 0 {
+            canvas.0 / TILE_DIVISOR
+        } else {
+            requested
+        };
+        (width & !1).clamp(MIN_TILE_W, MAX_TILE_W)
+    }
+
+    /// `area` letterboxed to `aspect` (width / height), centred.
+    fn letterbox(area: Rect, aspect: f32) -> Rect {
+        let aspect = if aspect.is_finite() && aspect > 0.0 {
+            aspect
+        } else {
+            1.0
+        };
+        let size = if area.width() / area.height().max(1.0) > aspect {
+            Vec2::new(area.height() * aspect, area.height())
+        } else {
+            Vec2::new(area.width(), area.width() / aspect)
+        };
+        Rect::from_center_size(area.center(), size)
+    }
+
+    /// `count` equal cells of `area`, row-major, as `(index, rect)`.
+    fn cell_places(columns: u32, rows: u32, area: Rect, count: u32) -> Vec<(u32, Rect)> {
+        let columns = columns.max(1);
+        let rows = rows.max(1);
+        let cell = Vec2::new(area.width() / columns as f32, area.height() / rows as f32);
+        (0..count.min(columns.saturating_mul(rows)))
+            .map(|index| {
+                let column = index % columns;
+                let row = index / columns;
+                (
+                    index,
+                    Rect::from_min_size(
+                        area.min + Vec2::new(column as f32 * cell.x, row as f32 * cell.y),
+                        cell,
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// A tinted status chip, like the Stats dock's (a local copy so the dock's hover text does
+    /// not change the shared helper's signature).
+    fn chip(ui: &mut egui::Ui, text: &str, tone: Color32) -> egui::Response {
+        egui::Frame::new()
+            .fill(theme::tint(tone, 0.22))
+            .corner_radius(theme::radius_sm())
+            .inner_margin(egui::Margin::symmetric(7, 2))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(text)
+                        .size(10.0)
+                        .strong()
+                        .color(tone.lerp_to_gamma(Color32::WHITE, 0.35)),
+                )
+            })
+            .inner
+    }
+
+    /// A tile's name tag, top-left, on a translucent plate. Skipped when the tile is too small
+    /// for the label to fit, so a long scene name can never spill into its neighbour.
+    fn tile_tag(painter: &egui::Painter, rect: Rect, label: &str) {
+        if rect.width() < 64.0 || rect.height() < 28.0 {
+            return;
+        }
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+        let tag = Rect::from_min_size(
+            rect.min + Vec2::new(4.0, 4.0),
+            galley.size() + Vec2::new(10.0, 4.0),
+        );
+        if tag.max.x > rect.max.x - 2.0 || tag.max.y > rect.max.y - 2.0 {
+            return;
+        }
+        painter.rect_filled(tag, 2.0, Color32::from_black_alpha(170));
+        painter.galley(tag.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::cell::RefCell;
+
+        use super::*;
+
+        fn nine() -> MultiviewDock {
+            MultiviewDock::new(
+                (0..9)
+                    .map(|i| MultiviewTile::Scene(format!("Scene {i}")))
+                    .collect(),
+            )
+        }
+
+        #[test]
+        fn the_request_is_canvas_over_four_contain_thirty_fps_and_row_major() {
+            let dock = nine();
+            assert_eq!(dock.columns, 3);
+            let grid = dock.request((1920, 1080)).expect("a 9-tile grid");
+
+            // Tile size: 1920 / 4, height derived by the engine from the canvas aspect.
+            assert_eq!(grid.tile_width, 480);
+            assert_eq!(grid.tile_height, 0);
+            assert_eq!(grid.sheet_size((1920, 1080)), Some((1440, 810)));
+            assert_eq!((grid.columns, grid.rows), (3, 3));
+            assert_eq!(grid.max_fps, 30);
+            assert_eq!(grid.consumers, 1);
+
+            for (i, tile) in grid.tiles.iter().enumerate() {
+                assert_eq!(tile.index, i as u32);
+                assert_eq!(tile.fit, MultiviewFit::Contain);
+                assert_eq!(tile.serial, 0);
+                assert_eq!(
+                    tile.source,
+                    MultiviewTileSource::Scene(format!("Scene {i}"))
+                );
+            }
+        }
+
+        #[test]
+        fn the_serial_is_the_docks_and_every_tile_carries_it() {
+            let mut dock = nine();
+            assert_eq!(dock.request((1280, 720)).unwrap().tile_width, 320);
+            dock.touch();
+            let grid = dock.request((1280, 720)).unwrap();
+            assert!(grid.tiles.iter().all(|tile| tile.serial == 1));
+            assert_eq!(grid.sheet_size((1280, 720)), Some((960, 540)));
+
+            // Changing the tile list bumps the serial too, so a swap cannot be memoised away.
+            dock.set_tiles(vec![MultiviewTile::Scene("Only".into())]);
+            assert_eq!(dock.request((1280, 720)).unwrap().tiles[0].serial, 2);
+        }
+
+        #[test]
+        fn rows_follow_the_tile_count_and_item_tiles_keep_their_id() {
+            let dock = MultiviewDock::new(vec![
+                MultiviewTile::Scene("A".into()),
+                MultiviewTile::Item(42),
+                MultiviewTile::Scene("C".into()),
+                MultiviewTile::Item(7),
+                MultiviewTile::Scene("E".into()),
+            ]);
+            assert_eq!(dock.columns, 3);
+            let grid = dock.request((1920, 1080)).unwrap();
+            assert_eq!((grid.columns, grid.rows), (3, 2));
+            assert_eq!(grid.sheet_size((1920, 1080)), Some((1440, 540)));
+            assert_eq!(grid.tiles[1].source, MultiviewTileSource::Item(42));
+            assert_eq!(grid.tiles[4].index, 4);
+        }
+
+        #[test]
+        fn a_grid_is_capped_at_thirty_six_tiles_and_six_columns() {
+            let mut dock = MultiviewDock::new(
+                (0..40)
+                    .map(|i| MultiviewTile::Scene(format!("S{i}")))
+                    .collect(),
+            );
+            dock.columns = 9;
+            let grid = dock.request((1920, 1080)).unwrap();
+            assert_eq!(grid.tiles.len(), MAX_TILES as usize);
+            assert_eq!(grid.columns, MAX_COLUMNS);
+            assert_eq!(grid.rows, 6);
+            assert!(grid.tiles.iter().all(|tile| tile.index < MAX_TILES));
+        }
+
+        #[test]
+        fn a_dock_with_nothing_to_show_requests_nothing() {
+            let empty = MultiviewDock::new(Vec::new());
+            assert_eq!(empty.request((1920, 1080)), None);
+            assert_eq!(empty.plan(true, true, (1920, 1080)), Plan::Withdraw);
+
+            // No canvas yet is no request either: the engine derives the tile height from it.
+            assert_eq!(nine().request((0, 0)), None);
+            assert_eq!(nine().request((1920, 0)), None);
+        }
+
+        #[test]
+        fn the_tile_picture_is_even_and_bounded() {
+            let mut dock = nine();
+            dock.tile_width = 321;
+            assert_eq!(dock.request((1920, 1080)).unwrap().tile_width, 320);
+            dock.tile_width = 1;
+            assert_eq!(dock.request((1920, 1080)).unwrap().tile_width, MIN_TILE_W);
+            dock.tile_width = 99_999;
+            assert_eq!(dock.request((1920, 1080)).unwrap().tile_width, MAX_TILE_W);
+        }
+
+        #[test]
+        fn only_an_open_visible_dock_with_a_sheet_to_present_requests_a_grid() {
+            let dock = nine();
+            assert_eq!(
+                dock.plan(true, true, (1920, 1080)),
+                Plan::Grid(dock.request((1920, 1080)).unwrap())
+            );
+            // Closed/hidden, or a shell that cannot present the sheet: nothing is requested.
+            assert_eq!(dock.plan(false, true, (1920, 1080)), Plan::Withdraw);
+            assert_eq!(dock.plan(true, false, (1920, 1080)), Plan::Withdraw);
+        }
+
+        #[test]
+        fn the_shape_is_the_docks_config_with_or_without_a_request() {
+            let mut dock = MultiviewDock::new(
+                (0..5)
+                    .map(|i| MultiviewTile::Scene(format!("S{i}")))
+                    .collect(),
+            );
+            assert_eq!(dock.shape(), (3, 2, 5));
+            dock.columns = 2;
+            assert_eq!(dock.shape(), (2, 3, 5));
+            assert_eq!(MultiviewDock::new(Vec::new()).shape(), (1, 1, 0));
+        }
+
+        #[test]
+        fn a_closed_hidden_or_minimised_dock_is_not_visible() {
+            assert!(dock_visible(true, false, true));
+            for (open, minimised, on_screen) in [
+                (false, false, true),
+                (true, true, true),
+                (true, false, false),
+                (false, false, false),
+            ] {
+                assert!(!dock_visible(open, minimised, on_screen));
+            }
+        }
+
+        /// The idle proof, executable: a sink sees exactly the calls the dock makes. A closed
+        /// dock that never applied a grid makes none at all; an applied one makes exactly one
+        /// withdraw and then nothing, and no status is read. `MultiviewSink` has no acquire, so
+        /// acquiring the sheet ring is not merely avoided here, it is unreachable.
+        #[derive(Default)]
+        struct Recorder {
+            grids: RefCell<Vec<Option<MultiviewGrid>>>,
+            status_reads: RefCell<usize>,
+        }
+
+        impl MultiviewSink for Recorder {
+            fn set_grid(&self, grid: Option<MultiviewGrid>) {
+                self.grids.borrow_mut().push(grid);
+            }
+
+            fn status(&self) -> MultiviewStatus {
+                *self.status_reads.borrow_mut() += 1;
+                MultiviewStatus::default()
+            }
+        }
+
+        #[test]
+        fn a_closed_dock_requests_nothing_and_acquires_nothing() {
+            let engine = Recorder::default();
+            let mut dock = nine();
+
+            for _ in 0..5 {
+                let plan = dock.plan(false, true, (1920, 1080));
+                assert_eq!(plan, Plan::Withdraw);
+                let _ = dock.apply(&engine, &plan);
+            }
+            assert!(
+                engine.grids.borrow().is_empty(),
+                "a never-open dock sent a call"
+            );
+            assert_eq!(*engine.status_reads.borrow(), 0);
+
+            // Open (with a sheet to present): one grid, one status read.
+            let plan = dock.plan(true, true, (1920, 1080));
+            let _ = dock.apply(&engine, &plan);
+            assert_eq!(engine.grids.borrow().len(), 1);
+            assert!(engine.grids.borrow()[0].is_some());
+            assert_eq!(*engine.status_reads.borrow(), 1);
+
+            // Close: exactly one withdraw, then silence.
+            for _ in 0..5 {
+                let plan = dock.plan(false, true, (1920, 1080));
+                let _ = dock.apply(&engine, &plan);
+            }
+            assert_eq!(engine.grids.borrow().len(), 2);
+            assert!(engine.grids.borrow()[1].is_none());
+            assert_eq!(*engine.status_reads.borrow(), 1);
+        }
+
+        #[test]
+        fn the_sheet_cells_are_the_row_major_cells_and_their_uv() {
+            let cells = sheet_cells(3, 3, (480, 270), 9);
+            assert_eq!(cells.len(), 9);
+            let middle = cells[4];
+            assert_eq!(middle.index, 4);
+            assert_eq!(middle.dest, [480, 270, 480, 270]);
+            for (got, want) in middle
+                .uv
+                .iter()
+                .zip([1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0])
+            {
+                assert!((got - want).abs() < 1e-6, "uv {got} != {want}");
+            }
+            assert_eq!(cells[8].dest, [960, 540, 480, 270]);
+            // A short last row has no cells for indexes the grid does not hold.
+            assert_eq!(sheet_cells(3, 2, (10, 10), 5).len(), 5);
+            assert!(sheet_cells(0, 0, (0, 0), 9).is_empty());
+        }
+
+        #[test]
+        fn the_sheet_is_letterboxed_not_stretched() {
+            let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0));
+            let rect = letterbox(area, 16.0 / 9.0);
+            assert!((rect.width() - 400.0).abs() < 1e-3);
+            assert!((rect.height() - 225.0).abs() < 1e-3);
+            assert!((rect.center() - area.center()).length() < 1e-3);
+        }
+
+        #[test]
+        fn the_dock_takes_one_tile_per_scene() {
+            let mut scenes = SceneCollection::default();
+            scenes.scenes.push(ferrous_core::Scene::new("Second"));
+            let dock = MultiviewDock::from_scenes(&scenes);
+            assert_eq!(dock.tiles.len(), 2);
+            assert_eq!(
+                dock.tiles[0],
+                MultiviewTile::Scene(scenes.scenes[0].name.clone())
+            );
+            assert_eq!(dock.tiles[1], MultiviewTile::Scene("Second".into()));
+            assert_eq!(dock.columns, 2);
+        }
+
+        #[test]
+        fn default_columns_matches_the_classic_window() {
+            assert_eq!(default_columns(0), 1);
+            assert_eq!(default_columns(1), 1);
+            assert_eq!(default_columns(2), 2);
+            assert_eq!(default_columns(4), 2);
+            assert_eq!(default_columns(5), 3);
+            assert_eq!(default_columns(9), 3);
+            assert_eq!(default_columns(10), 4);
+            assert_eq!(default_columns(36), 4);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1587,5 +2780,223 @@ mod tests {
         // all-zero breakdown is still rendered (as "0%").
         let e = engines(&[("Copy", 0.0), ("3D", 0.0)]);
         assert_eq!(gpu_engines_line(&e).as_deref(), Some("3D 0% · Copy 0%"));
+    }
+
+    #[test]
+    fn link_codec_line_names_the_published_codec_chroma_size_and_rate() {
+        let jpeg = SenderCodec {
+            kind: CodecKind::Jpeg,
+            full_chroma: false,
+            width: 1280,
+            height: 720,
+            fps: 60,
+        };
+        assert_eq!(
+            link_codec_line(Some(jpeg), 85),
+            "JPEG 85 · 4:2:0 · 1280x720 · 60 fps"
+        );
+        let full = SenderCodec {
+            full_chroma: true,
+            ..jpeg
+        };
+        assert_eq!(
+            link_codec_line(Some(full), 85),
+            "JPEG 85 · 4:4:4 · 1280x720 · 60 fps"
+        );
+        // Non-JPEG kinds have no chroma setting and publish no quality.
+        let lossless = SenderCodec {
+            kind: CodecKind::Lossless,
+            full_chroma: false,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+        };
+        assert_eq!(
+            link_codec_line(Some(lossless), 0),
+            "Lossless · 1920x1080 · 30 fps"
+        );
+        let stream = SenderCodec {
+            kind: CodecKind::Stream,
+            ..lossless
+        };
+        assert_eq!(
+            link_codec_line(Some(stream), 0),
+            "Hardware stream · 1920x1080 · 30 fps"
+        );
+        assert_eq!(link_codec_line(None, 0), "codec not reported");
+        // An unpublished size or rate is left out, never shown as 0x0 or 0 fps.
+        let unpublished = SenderCodec {
+            width: 0,
+            height: 0,
+            fps: 0,
+            ..jpeg
+        };
+        assert_eq!(link_codec_line(Some(unpublished), 85), "JPEG 85 · 4:2:0");
+    }
+
+    #[test]
+    fn link_codec_short_labels_each_published_kind() {
+        let jpeg = SenderCodec {
+            kind: CodecKind::Jpeg,
+            full_chroma: false,
+            width: 1280,
+            height: 720,
+            fps: 60,
+        };
+        assert_eq!(link_codec_short(Some(jpeg), 85), "JPEG 85");
+        assert_eq!(
+            link_codec_short(
+                Some(SenderCodec {
+                    kind: CodecKind::Lossless,
+                    ..jpeg
+                }),
+                0
+            ),
+            "Lossless"
+        );
+        assert_eq!(
+            link_codec_short(
+                Some(SenderCodec {
+                    kind: CodecKind::Stream,
+                    ..jpeg
+                }),
+                0
+            ),
+            "Hardware"
+        );
+        assert_eq!(link_codec_short(None, 0), "codec not reported");
+    }
+
+    #[test]
+    fn link_queue_line_reads_the_published_budget() {
+        assert_eq!(link_queue_line(0, 196_608, 0), "0 of 192 KB · 0 pictures");
+        assert_eq!(
+            link_queue_line(4 * 1024, 196_608, 1),
+            "4 of 192 KB · 1 picture"
+        );
+        // A part kilobyte rounds up, so a non-empty queue never reads "0 KB".
+        assert_eq!(
+            link_queue_line(100, 64 * 1024, 2),
+            "1 of 64 KB · 2 pictures"
+        );
+    }
+
+    fn row<'a>(rows: &'a [LinkRow], label: &str) -> &'a LinkRow {
+        rows.iter()
+            .find(|r| r.label == label)
+            .unwrap_or_else(|| panic!("no {label:?} row in {rows:?}"))
+    }
+
+    #[test]
+    fn receiver_rows_flag_p95_over_and_under_the_target() {
+        let mut state = LinkReceiverState {
+            connected: true,
+            handoff_ms_p50: 29.0,
+            handoff_ms_p95: 50.0,
+            handoff_ms_max: 50.0,
+            ..Default::default()
+        };
+        let rows = link_receiver_rows(&state);
+        let handoff = row(&rows, "Hand-off latency");
+        assert_eq!(handoff.value, "29 · 50 · 50 ms");
+        assert_eq!(handoff.note.as_deref(), Some("target: p95 < 150 ms"));
+        assert_eq!(handoff.tone, theme::text());
+
+        // At the advisory the row turns amber; at the hard bound it turns red.
+        state.handoff_ms_p95 = 150.0;
+        assert_eq!(
+            row(&link_receiver_rows(&state), "Hand-off latency").tone,
+            theme::warn()
+        );
+        state.handoff_ms_p95 = 195.0;
+        assert_eq!(
+            row(&link_receiver_rows(&state), "Hand-off latency").tone,
+            theme::warn()
+        );
+        state.handoff_ms_p95 = 250.0;
+        assert_eq!(
+            row(&link_receiver_rows(&state), "Hand-off latency").tone,
+            theme::live()
+        );
+    }
+
+    #[test]
+    fn receiver_rows_say_no_picture_before_the_first_frame() {
+        let state = LinkReceiverState {
+            connected: true,
+            ..Default::default()
+        };
+        let rows = link_receiver_rows(&state);
+        let handoff = row(&rows, "Hand-off latency");
+        assert_eq!(handoff.value, "no picture yet");
+        assert_eq!(handoff.tone, theme::muted());
+    }
+
+    #[test]
+    fn receiver_rows_show_stale_polls_and_unexpected_disconnects() {
+        let state = LinkReceiverState {
+            connected: true,
+            frames_dropped: 624,
+            frames_idle_skipped: 252,
+            stale_frame_polls: 7,
+            unexpected_disconnects: 1,
+            ..Default::default()
+        };
+        let rows = link_receiver_rows(&state);
+        assert_eq!(row(&rows, "Dropped · not shown").value, "624");
+        assert_eq!(row(&rows, "Idle skipped · not drawn").value, "252");
+        assert_eq!(row(&rows, "Stale polls · same picture").value, "7");
+        let disconnects = row(&rows, "Unexpected disconnects");
+        assert_eq!(disconnects.value, "1");
+        assert_eq!(disconnects.tone, theme::warn());
+    }
+
+    #[test]
+    fn receiver_rows_show_the_session_timers() {
+        let state = LinkReceiverState {
+            connected: true,
+            connected_secs: 134,
+            connect_ms: 1000,
+            reconnect_ms: 1870,
+            reconnects: 2,
+            ..Default::default()
+        };
+        let rows = link_receiver_rows(&state);
+        assert_eq!(row(&rows, "Connected").value, "00:02:14");
+        let timers = row(&rows, "Connect · reconnect");
+        assert_eq!(timers.value, "1.00 s · 1.87 s");
+        assert_eq!(timers.note.as_deref(), Some("2 reconnects"));
+
+        // A receiver that has never reconnected shows a dash, not a fabricated 0.00 s.
+        let fresh = LinkReceiverState {
+            connected: true,
+            connected_secs: 4,
+            connect_ms: 1000,
+            ..Default::default()
+        };
+        assert_eq!(
+            row(&link_receiver_rows(&fresh), "Connect · reconnect").value,
+            "1.00 s · —"
+        );
+    }
+
+    #[test]
+    fn receiver_rows_mute_the_last_session_after_a_disconnect() {
+        let state = LinkReceiverState {
+            connected: false,
+            handoff_ms_p50: 29.0,
+            handoff_ms_p95: 260.0,
+            handoff_ms_max: 260.0,
+            ..Default::default()
+        };
+        let rows = link_receiver_rows(&state);
+        let handoff = row(&rows, "Hand-off latency");
+        assert_eq!(handoff.value, "29 · 260 · 260 ms");
+        assert_eq!(handoff.tone, theme::muted());
+        assert_eq!(
+            handoff.note.as_deref(),
+            Some("last session · target: p95 < 150 ms")
+        );
+        assert_eq!(row(&rows, "Connected").value, "not connected");
     }
 }
