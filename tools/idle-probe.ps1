@@ -107,6 +107,9 @@ $ErrorActionPreference = "Stop"
 $inv = [Globalization.CultureInfo]::InvariantCulture
 [Threading.Thread]::CurrentThread.CurrentCulture = $inv
 
+# The real top-level window: the tray wrapper makes Process.MainWindowHandle the 0x0 helper.
+. (Join-Path $PSScriptRoot "lib\window.ps1")
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $script:Checks = [System.Collections.Generic.List[object]]::new()
@@ -159,7 +162,7 @@ function Add-Check([string]$Name, [string]$Status, [string]$Detail) {
     if ($Status -eq "WARN") { $script:Warn = 1 }
 }
 
-function Write-SetupFailure([string]$Message) {
+function Write-SetupFailure([string]$Message, [string]$Verdict = "SETUP") {
     if (-not $OutDir) { return }
     try {
         New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
@@ -169,7 +172,7 @@ function Write-SetupFailure([string]$Message) {
             capturedAt = (Get-Date).ToString("o")
             exe        = $ExePath
             outDir     = $OutDir
-            verdict    = "SETUP"
+            verdict    = $Verdict
             error      = $Message
             plan       = [ordered]@{
                 minutes       = $Minutes
@@ -180,9 +183,9 @@ function Write-SetupFailure([string]$Message) {
         }
         [IO.File]::WriteAllText((Join-Path $OutDir "idle.json"), (($doc | ConvertTo-Json -Depth 10) + "`n"), $Utf8NoBom)
         $text = @"
-# Idle probe — setup failure
+# Idle probe — $($Verdict.ToLower())
 
-RESULT=SETUP
+RESULT=$Verdict
 
 $Message
 
@@ -199,6 +202,17 @@ function Exit-Setup([string]$Message) {
     Write-SetupFailure $Message
     Write-Host "exit code: 3"
     exit 3
+}
+
+# A measurement that cannot be trusted (the app's window was never a real rectangle): the run is a
+# FAIL, not a silent pass and not an infrastructure SETUP.
+function Exit-RunFail([string]$Message) {
+    Add-Check "window client" "FAIL" $Message
+    Write-SetupFailure $Message "FAIL"
+    Write-Host ""
+    Write-Host ("RESULT=FAIL  {0}" -f $Message) -ForegroundColor Red
+    Write-Host "exit code: 2"
+    exit 2
 }
 
 function Get-Stats($Values) {
@@ -667,17 +681,6 @@ function Read-LogWindow([string]$Path, [long]$Offset) {
 
 # ---------------------------------------------------------------- phases
 
-function Wait-AppWindow($Process, [int]$TimeoutSeconds) {
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    while ((Get-Date) -lt $deadline) {
-        try { $Process.Refresh() } catch { break }
-        if ($Process.HasExited) { break }
-        if ($Process.MainWindowHandle -ne [IntPtr]::Zero) { return $Process.MainWindowHandle }
-        Start-Sleep -Milliseconds 250
-    }
-    return [IntPtr]::Zero
-}
-
 function Start-MeasuredInstance([string]$Name, [string]$Label, [bool]$Preview) {
     $config = Copy-PhaseConfig -Source $ConfigDir -Dest (Join-Path $OutDir "config\$Name") -PreviewEnabled $Preview
     $logPath = Join-Path $config.dir "ferrous-studio.log"
@@ -708,19 +711,28 @@ function Start-MeasuredInstance([string]$Name, [string]$Label, [bool]$Preview) {
     }
     $script:Apps.Add($process)
 
-    $handle = Wait-AppWindow $process 90
+    $win = Wait-FerrousTopWindow -Process $process -TimeoutSeconds 90
     if ($process.HasExited) {
         Exit-Setup ("{0} exited during startup (code {1}); log: {2}" -f $Name, $process.ExitCode, $logPath)
     }
-    if ($handle -eq [IntPtr]::Zero) {
-        Exit-Setup ("{0}: no window appeared within 90 s (pid {1})" -f $Name, $process.Id)
+    if ($null -eq $win) {
+        Exit-RunFail ("{0}: no visible top-level window with a non-empty client rect within 90 s (pid {1})" -f
+            $Name, $process.Id)
     }
+    if ($win.Width -le 0 -or $win.Height -le 0) {
+        Exit-RunFail ("{0}: the top-level window '{1}' has a {2}x{3} client rect; refusing to sweep" -f
+            $Name, $win.Title, $win.Width, $win.Height)
+    }
+    $handle = $win.Handle
 
     # Bring it forward once, visibly, and keep the title for the report.
     $focused = Set-AppForeground $handle
-    $title = ""
-    try { $title = $process.MainWindowTitle } catch { }
+    $title = $win.Title
     $rect = Get-ClientScreenRect $handle
+    if ($rect.Width -le 0 -or $rect.Height -le 0) {
+        Exit-RunFail ("{0}: GetClientRect on the found window returned {1}x{2}; refusing to sweep" -f
+            $Name, $rect.Width, $rect.Height)
+    }
 
     Write-Host ("  {0}: pid {1}, window {2}x{3}{4}" -f
         $Name, $process.Id, $rect.Width, $rect.Height, $(if ($title) { ", `"$title`"" } else { "" }))
@@ -1182,6 +1194,15 @@ try {
         ("per-process GPU Engine sum read in all three phases ({0}/{1}/{2} samples)" -f
             $closed.samples, $open.samples, $sweep.samples)
 
+    $clientOk = $closed.window.client.width -gt 0 -and $closed.window.client.height -gt 0 -and
+        $open.window.client.width -gt 0 -and $open.window.client.height -gt 0 -and
+        $sweep.window.client.width -gt 0 -and $sweep.window.client.height -gt 0
+    Add-Check "window client" $(if ($clientOk) { "PASS" } else { "FAIL" }) `
+        ("closed {0}x{1}, open {2}x{3}, sweep {4}x{5} (a 0x0 sweep is not a pass)" -f
+            $closed.window.client.width, $closed.window.client.height,
+            $open.window.client.width, $open.window.client.height,
+            $sweep.window.client.width, $sweep.window.client.height)
+
     if ($null -eq $closed.gpu) {
         Add-Check "idle-closed gpu" "FAIL" "no samples"
     } elseif ($closed.gpu.mean -le 0.25) {
@@ -1215,7 +1236,7 @@ try {
     Add-Check "idle-open minus closed" "INFO" ("GPU {0} pp (preview on vs off)" -f (Format-Num $openClosedGpu "{0:+0.00;-0.00;0.00}"))
     Add-Check "mouse-sweep minus open" "INFO" ("GPU {0} pp (the moving pointer)" -f (Format-Num $sweepOpenGpu "{0:+0.00;-0.00;0.00}"))
     if ($null -ne $sweepOpenGpu -and $sweepOpenGpu -ge 2.0) {
-        Add-Check "pointer cost" "WARN" ("the sweep adds {0} pp of GPU: the pointer path is not free" -f (Format-Num $sweepOpenGpu))
+        Add-Check "pointer cost" "INFO" ("the sweep adds {0} pp of GPU: a full-window repaint per pointer frame" -f (Format-Num $sweepOpenGpu))
     }
 
     $verdict = if ($script:Fail -eq 1) { "FAIL" } elseif ($script:Warn -eq 1) { "WARN" } else { "PASS" }

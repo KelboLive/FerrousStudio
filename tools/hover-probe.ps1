@@ -11,6 +11,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
+. (Join-Path $PSScriptRoot "lib\window.ps1")
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -34,18 +35,12 @@ $exePath = (Resolve-Path $Exe).Path
 "exe: $exePath ($((Get-Item $exePath).Length) bytes, $((Get-Item $exePath).LastWriteTime))"
 $p = Start-Process -FilePath $exePath -PassThru
 try {
-    $deadline = (Get-Date).AddSeconds(30)
-    $h = [IntPtr]::Zero
-    while ((Get-Date) -lt $deadline -and $h -eq [IntPtr]::Zero) {
-        Start-Sleep -Milliseconds 400; $p.Refresh()
-        if ($p.MainWindowHandle -ne 0) { $h = $p.MainWindowHandle }
-    }
-    if ($h -eq [IntPtr]::Zero) { throw "no main window" }
+    $win = Wait-FerrousTopWindow -Process $p -TimeoutSeconds 30
+    if ($null -eq $win) { throw "hover-probe: no visible top-level window with a non-empty client rect" }
+    Assert-FerrousClient $win "hover-probe" | Out-Null
+    $h = $win.Handle
     [H]::SetForegroundWindow($h) | Out-Null
-    $r = New-Object H+RECT; [H]::GetClientRect($h, [ref]$r) | Out-Null
-    $pt = New-Object H+POINT; $pt.X = 0; $pt.Y = 0
-    [H]::ClientToScreen($h, [ref]$pt) | Out-Null
-    $x0 = $pt.X; $y0 = $pt.Y; $w = $r.R; $hh = $r.B
+    $x0 = $win.OriginX; $y0 = $win.OriginY; $w = $win.Width; $hh = $win.Height
     "window: ${w}x${hh} at $x0,$y0"
     Start-Sleep -Seconds $SettleSeconds
 
@@ -97,7 +92,10 @@ try {
 finally {
     [H]::SetCursorPos(5, 5) | Out-Null
     if ($p -and -not $p.HasExited) {
-        [H]::PostMessage($p.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        $close = if ($h -and $h -ne [IntPtr]::Zero) { $h } else { $p.MainWindowHandle }
+        if ($close -and $close -ne [IntPtr]::Zero) {
+            [H]::PostMessage($close, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        }
         Start-Sleep -Seconds 2
         if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     }

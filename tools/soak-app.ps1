@@ -1,32 +1,34 @@
-# Ferrous Studio Qt shell -- daily-driver soak.
+# Ferrous Studio -- daily-driver soak.
 #
-# Runs ONE real ferrous_qt.exe through a long, self-driving session and writes one verdict:
-#   - the shell's own obs-websocket v5 command channel (loopback, no password, seeded on) drives
-#     scene switches, source visibility toggles and record start/stop;
+# Runs ONE real shell through a long, self-driving session and writes one verdict:
+#   - `-Shell classic` (the default) drives target\release\ferrous.exe, the **shipping** egui app;
+#     `-Shell qt` drives ui-qt\build\ferrous_qt.exe, the in-progress Qt shell. Both host the same
+#     obs-websocket v5 server, so the same cycle drives scene switches, source visibility toggles
+#     and record start/stop (checked back through GetCurrentProgramScene / the recording files);
+#   - record start/stop and every replay action go through the app's **global hotkeys** (SendInput),
+#     which is what a user does; global hotkeys work unfocused, so no window focus is required;
 #   - the seeded collection gives each scene its own transition (cut / fade / swipe), so a scene
-#     switch plays a real transition even though the Qt remote host does not accept
-#     SetCurrentSceneTransition (it answers 205 -- see docs/wip/perf/SOAK-APP.md);
+#     switch plays a real transition;
 #   - record.vertical_too seeds a vertical companion file, so both canvases are exercised;
-#   - the Preview dock is part of the default composition and its shared-preview stats are sampled;
+#   - the replay buffer is started, filled, saved twice in one second (the case that used to
+#     collide on one file name), saved again after the ring has wrapped, and every clip is probed;
 #   - process health is sampled every 5 s and the log's own counters are tailed;
 #   - the harness owns the app's lifetime. It never exits while the app is alive, and an app that
 #     has to be killed is a FAIL, not a silent success.
 #
 # The failure this exists to prevent (docs/wip/ui-parity/HANDOFF.md, 2026-12-07): a wrapper exited 1
 # while the app kept recording for 25.7 minutes and only the app's hotkey finalised the file. Here
-# the process is stopped in a finally block, graceful close is a gate, and an orphan ferrous_qt at
-# the end is a FAIL.
+# the process is stopped in a finally block, graceful close is a gate, and an orphan shell at the
+# end is a FAIL.
 #
-# There is no generic --command channel in ui-qt/main.cpp. The available hooks are --quit-after,
-# --bench, --verify*, --screenshot, --hide-panel/--show-panel, --layout-file, --settings and the
-# global hotkey. --verify is evidence fixtures (not a session) and --quit-after would make the app
-# exit on its own, so neither is used. The remote-control server is the real command surface; when
-# it is unavailable the harness falls back to the global recording hotkey and reports the actions it
-# could not drive as UNMEASURED rather than pretending they ran.
+# What each shell can be driven with (read `docs/wip/perf/SOAK-APP.md` before adding a step):
+#   classic: obs-websocket (scenes, sources, stats) + global hotkeys (record, replay, save, stream);
+#   qt:      obs-websocket (scenes, sources, stats) + the same hotkeys; its remote host answers no
+#            replay request, so replay is hotkey-only and is reported per shell.
 #
 # Output:
-#   <OutDir>\soak.json     ferrous.soak v1: gates, numbers, samples summary, recordings
-#   <OutDir>\soak.md       the human summary (same gates, the working-set curve, the recordings)
+#   <OutDir>\soak.json     ferrous.soak v1: gates, numbers, samples summary, recordings, clips
+#   <OutDir>\soak.md       the human summary (same gates, the working-set curve, recordings, clips)
 #   <OutDir>\samples.csv   every 5 s sample plus one row per cycle (so a stall is a visible gap)
 #   <OutDir>\compare.json  soak-compare result (only with -CompareTo)
 #   <OutDir>\compare.md    soak-compare table (only with -CompareTo); its verdict is appended to soak.md
@@ -44,17 +46,17 @@
 #   pwsh -File tools/soak-app.ps1 -Minutes 120 -Keep
 #   pwsh -File tools/soak-app.ps1 -Minutes 120 -CompareTo D:\soak\accepted\soak.json -Keep
 #   pwsh -File tools/soak-app.ps1 -Minutes 3 -CycleSeconds 20 -RecordSeconds 8 -RecordEveryCycles 1 -Keep
-#   pwsh -File tools/soak-app.ps1 -Exe "D:\FerrousStudio-Pins\2026-12-08-dogfood\FerrousStudio-Qt\ferrous_qt.exe" -Minutes 120 -OutDir D:\soak\packaged
+#   pwsh -File tools/soak-app.ps1 -Shell qt -Exe "D:\...\ferrous_qt.exe" -Minutes 120 -OutDir D:\soak\packaged
 #   pwsh -File tools/soak-app.ps1 -Minutes 30 -StreamPreset loopback -Keep
 #
 # Exit codes:
 #   0  PASS
 #   1  setup/launch failure (exe missing, seed rejected, no window, app died during startup)
 #   2  lifecycle failure (app died early, survived the script, needed a kill, orphan left behind)
-#   3  refused (another ferrous_qt or another soak-app is live)
+#   3  refused (another shell or another soak-app is live)
 #   4  wedge (cycle gap or window not responding)
 #   5  growth (working set, threads or handles)
-#   6  recording (missing file, duration, stream count)
+#   6  recording (missing file, container duration, video span, A/V drift, audio drops, stream count)
 #   7  stream (loopback receiver missing/empty/wrong duration)
 #   8  log health (AcquireSync timeout, engine shared stalled, GPU device lost)
 #   9  internal harness/report failure
@@ -63,8 +65,13 @@
 
 [CmdletBinding()]
 param(
-    # The Qt shell. Relative paths resolve against the repo root.
-    [string]$Exe = "ui-qt\build\ferrous_qt.exe",
+    # Which shell. `classic` is the shipping egui app and the default: every soak report should be
+    # evidence about the binary that ships.
+    [ValidateSet("classic", "qt")][string]$Shell = "classic",
+
+    # The shell executable. Empty = the default for -Shell (classic: target\release\ferrous.exe,
+    # qt: ui-qt\build\ferrous_qt.exe). Relative paths resolve against the repo root.
+    [string]$Exe = "",
 
     # Soak length in minutes. Fractions are allowed for a short validation run (3 = 3 min).
     [ValidateRange(0.5, 10080)][double]$Minutes = 120,
@@ -87,14 +94,27 @@ param(
     # Record on cycles 1, 1+N, 1+2N ... (a record start/stop every N cycles).
     [ValidateRange(1, 1000)][int]$RecordEveryCycles = 5,
 
+    # Replay buffer soak. `soak` starts the buffer on cycle 1, lets it fill, saves twice in one
+    # second (the case that used to collide on one file name), lets the ring wrap, saves once more,
+    # then stops it. `off` leaves replay alone (the old report shape).
+    [ValidateSet("soak", "off")][string]$ReplayPreset = "soak",
+
+    # Replay history to keep. Small on purpose: the ring wraps every ~2 x (seconds/2 + 3) s, so a
+    # 3-cycle run sees a wrap during the save window.
+    [ValidateRange(4, 600)][int]$ReplaySeconds = 8,
+
+    # Replay saves per soak (the first two are pressed inside the same second).
+    [ValidateRange(2, 10)][int]$ReplaySaves = 3,
+
     # off = no stream. loopback = start an ffmpeg RTMP listener on a free loopback port, point the
     # seeded stream settings at it, and start streaming for the whole session (the STREAM-PROBE
     # convention: ffmpeg -listen 1 -i rtmp://127.0.0.1:<port>/live/<key> -c copy out.flv).
     [ValidateSet("off", "loopback")][string]$StreamPreset = "off",
 
     # How recording is started/stopped: the remote channel, the global hotkey, or alternate (remote
-    # on even record cycles, hotkey on odd).
-    [ValidateSet("remote", "hotkey", "alternate")][string]$RecordVia = "remote",
+    # on even record cycles, hotkey on odd). Empty = the shell's default (hotkey for both shells:
+    # it is the user path and the only one the Qt host and the classic app share for every action).
+    [ValidateSet("", "remote", "hotkey", "alternate")][string]$RecordVia = "",
 
     # Do not ask for the vertical companion recording (record.vertical_too). On by default: it makes
     # the engine compose the vertical canvas, which is the second canvas this soak is meant to drive.
@@ -128,6 +148,10 @@ param(
     [ValidateRange(1, 5000)][int]$MaxHandleGrowth = 500,
     [ValidateRange(1, 120)][double]$MaxWindowHungSeconds = 10,
     [ValidateRange(0.1, 50)][double]$MaxRecordDurationDeviationPct = 5,
+    # A/V drift at each recording's stop, from the engine's own stop report (`drift_ms`: video
+    # timeline minus audio). 150 ms is one 60 fps frame plus a couple of AAC frames of slack; the
+    # 20 s -> 9.7 s class of failure showed ~2000 ms here.
+    [ValidateRange(1, 10000)][int]$MaxRecordDriftMs = 150,
 
     # Optional tools. Empty = search PATH and beside the exe.
     [string]$Ffprobe = "",
@@ -149,6 +173,20 @@ $script:Checks = [System.Collections.Generic.List[object]]::new()
 $script:Samples = [System.Collections.Generic.List[object]]::new()
 $script:Cycles = [System.Collections.Generic.List[object]]::new()
 $script:Recordings = [System.Collections.Generic.List[object]]::new()
+$script:ReplayClips = [System.Collections.Generic.List[object]]::new()
+$script:OutputStops = @()
+$script:HotkeyFailures = [System.Collections.Generic.List[string]]::new()
+$script:ReplayFailures = [System.Collections.Generic.List[string]]::new()
+$script:ReplayVerticalRequested = $false
+$script:ReplayStartWall = 0
+# The chords this run seeds into the profile and presses. Kept here so the seed, the sends and the
+# report cannot drift apart.
+$script:Hotkeys = [ordered]@{
+    Recording   = "Ctrl+Alt+Shift+F12"
+    Replay      = "Ctrl+Alt+Shift+F11"
+    SaveReplay  = "Ctrl+Alt+Shift+F10"
+    Streaming   = "Ctrl+Alt+Shift+F9"
+}
 $script:RecordFailures = [System.Collections.Generic.List[string]]::new()
 $script:CycleFailures = [System.Collections.Generic.List[string]]::new()
 $script:Notes = [System.Collections.Generic.List[string]]::new()
@@ -249,7 +287,14 @@ $script:Numbers = [ordered]@{
     recordingFiles            = 0
     recordingExpectedFiles    = 0
     recordingDurationWorstPct = $null
+    recordingVideoWorstPct    = $null
+    recordingDriftWorstMs     = $null
+    recordingAudioDrops       = $null
     recordingStreamOk         = $null
+    replayRuns                = 0
+    replaySavesRequested      = 0
+    replayClips               = 0
+    replayClipWorstSec        = $null
     streamDurationSec         = $null
     streamStreams             = $null
 }
@@ -413,10 +458,17 @@ function Test-PortOpen([int]$Port, [int]$TimeoutMs = 500) {
 }
 
 function Get-EngineLogPath {
-    if (-not (Test-Path -LiteralPath $script:EngineDir)) { return Join-Path $script:EngineDir "ferrous-studio.log" }
-    $files = @(Get-ChildItem -LiteralPath $script:EngineDir -Filter "ferrous-studio*.log" -File -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending)
-    if ($files.Count -gt 0) { return $files[0].FullName }
+    # The engine's own logger writes `<FERROUS_LOG_DIR>/ferrous-studio.log` (the Qt shell honours
+    # it), and the classic app writes the same file into its config dir instead. Read whichever is
+    # newest, so the log gates are real for both shells; a missing file is not a silent pass.
+    $files = @()
+    foreach ($dir in @($script:EngineDir, $script:ConfigDir)) {
+        if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
+        $files += @(Get-ChildItem -LiteralPath $dir -Filter "ferrous-studio*.log" -File -ErrorAction SilentlyContinue)
+    }
+    if ($files.Count -gt 0) {
+        return ($files | Sort-Object LastWriteTime -Descending)[0].FullName
+    }
     return Join-Path $script:EngineDir "ferrous-studio.log"
 }
 
@@ -515,7 +567,8 @@ function New-SoakCollection {
 }
 
 function New-SoakSettings([int]$RemotePort, [string]$RecordFolder, [string]$StreamServer,
-    [string]$StreamKey, [bool]$VerticalRecord, [string]$FfmpegPath = "") {
+    [string]$StreamKey, [bool]$VerticalRecord, [string]$FfmpegPath = "", [bool]$ReplayOn = $true,
+    [int]$ReplaySeconds = 8, [bool]$ReplayVertical = $false) {
     $encoder = [ordered]@{
         encoder              = "libx264"
         rate_control         = "Quality"
@@ -598,12 +651,22 @@ function New-SoakSettings([int]$RemotePort, [string]$RecordFolder, [string]$Stre
         }
         ffmpeg_path = $FfmpegPath
         replay   = [ordered]@{
-            seconds     = 30
+            seconds     = $ReplaySeconds
             format      = "Mp4"
-            vertical_too = $false
+            vertical_too = $ReplayVertical
         }
+        # Every action this harness presses. The chords are the ones in `$script:Hotkeys`, so a
+        # changed binding is changed in one place. Scene/source bindings are per seeded scene:
+        # `HotkeyAction` is an internally tagged enum, flattened into the same JSON object.
         hotkeys  = @(
-            [ordered]@{ keys = "Ctrl+Alt+Shift+F12"; action = "toggle_recording" }
+            [ordered]@{ keys = $script:Hotkeys.Recording; action = "toggle_recording" }
+            [ordered]@{ keys = $script:Hotkeys.Replay; action = "toggle_replay_buffer" }
+            [ordered]@{ keys = $script:Hotkeys.SaveReplay; action = "save_replay" }
+            [ordered]@{ keys = $script:Hotkeys.Streaming; action = "toggle_streaming" }
+            [ordered]@{ keys = "Ctrl+Alt+1"; action = "switch_scene"; scene = "Soak Cut" }
+            [ordered]@{ keys = "Ctrl+Alt+2"; action = "switch_scene"; scene = "Soak Fade" }
+            [ordered]@{ keys = "Ctrl+Alt+3"; action = "switch_scene"; scene = "Soak Swipe" }
+            [ordered]@{ keys = "Ctrl+Alt+Shift+P"; action = "toggle_source_visibility"; scene = "Soak Cut"; source = "Bars 1080p" }
         )
         remote   = [ordered]@{
             enabled       = $true
@@ -871,6 +934,16 @@ public static class FerrousSoakAppNative
         return i;
     }
 
+    public static bool SendCombo(ushort[] keys)
+    {
+        if (keys == null || keys.Length == 0) return false;
+        INPUT[] inputs = new INPUT[keys.Length * 2];
+        int n = 0;
+        for (int i = 0; i < keys.Length; i++) inputs[n++] = Key(keys[i], false);
+        for (int i = keys.Length - 1; i >= 0; i--) inputs[n++] = Key(keys[i], true);
+        return SendInput((uint)n, inputs, Marshal.SizeOf(typeof(INPUT))) == (uint)n;
+    }
+
     public static bool SendRecordingHotkey()
     {
         ushort vk = 0x7B; // F12
@@ -943,12 +1016,37 @@ function Test-AppAlive {
     return [bool](Get-Process -Id $script:AppId -ErrorAction SilentlyContinue)
 }
 
-function Send-RecordingHotkey {
+# Parses "Ctrl+Alt+Shift+F12" into virtual-key codes (Ctrl/Alt/Shift/Win, F1..F12, A..Z, 0..9).
+function Convert-HotkeyToVks([string]$Keys) {
+    $modifiers = @{ ctrl = 0x11; control = 0x11; alt = 0x12; shift = 0x10; win = 0x5B; super = 0x5B }
+    $vks = [System.Collections.Generic.List[uint16]]::new()
+    foreach ($part in ($Keys -split '\+')) {
+        $p = $part.Trim().ToLowerInvariant()
+        if (-not $p) { continue }
+        if ($modifiers.ContainsKey($p)) { $vks.Add([uint16]$modifiers[$p]); continue }
+        if ($p -match '^f([1-9]|1[0-2])$') { $vks.Add([uint16](0x70 + [int]$Matches[1] - 1)); continue }
+        if ($p -match '^[a-z]$') { $vks.Add([uint16]([int][char]$p.ToUpperInvariant())); continue }
+        if ($p -match '^\d$') { $vks.Add([uint16](0x30 + [int]$p)); continue }
+        throw "unsupported hotkey part '$part' in '$Keys'"
+    }
+    return , $vks.ToArray()
+}
+
+# Presses one global hotkey chord with SendInput. The app registers it with RegisterHotKey, so it
+# fires whether or not the window has focus (this harness never needs to steal focus).
+function Send-Hotkey([string]$Keys) {
     try {
-        return [FerrousSoakAppNative]::SendRecordingHotkey()
+        $vks = Convert-HotkeyToVks $Keys
+        if ($vks.Count -eq 0) { return $false }
+        return [FerrousSoakAppNative]::SendCombo([uint16[]]$vks)
     } catch {
+        $script:HotkeyFailures.Add("$Keys ($_)")
         return $false
     }
+}
+
+function Send-RecordingHotkey {
+    return Send-Hotkey $script:Hotkeys.Recording
 }
 
 # --- Logs -------------------------------------------------------------------
@@ -1322,16 +1420,16 @@ function Invoke-Probe([string]$Path) {
     $bytes = if ($item) { $item.Length } else { 0 }
     if (-not $script:Ffprobe) {
         return [pscustomobject]@{
-            Probed = $false; DurationSec = $null; VideoStreams = $null; AudioStreams = $null
-            Bytes = $bytes; Error = "ffprobe not available"
+            Probed = $false; DurationSec = $null; VideoSpanSec = $null; AudioSpanSec = $null
+            VideoStreams = $null; AudioStreams = $null; Bytes = $bytes; Error = "ffprobe not available"
         }
     }
     try {
         $text = & $script:Ffprobe -v error -show_entries "format=duration,size:stream=codec_type,duration" -of json $Path 2>$null | Out-String
         if ($LASTEXITCODE -ne 0 -or -not $text.Trim()) {
             return [pscustomobject]@{
-                Probed = $false; DurationSec = $null; VideoStreams = $null; AudioStreams = $null
-                Bytes = $bytes; Error = "ffprobe exit $LASTEXITCODE"
+                Probed = $false; DurationSec = $null; VideoSpanSec = $null; AudioSpanSec = $null
+                VideoStreams = $null; AudioStreams = $null; Bytes = $bytes; Error = "ffprobe exit $LASTEXITCODE"
             }
         }
         $doc = $text | ConvertFrom-Json
@@ -1347,9 +1445,15 @@ function Invoke-Probe([string]$Path) {
         }
         $video = @($doc.streams | Where-Object { $_.codec_type -eq "video" }).Count
         $audio = @($doc.streams | Where-Object { $_.codec_type -eq "audio" }).Count
+        # Player-style lengths: the container duration is whichever stream is longest (normally
+        # the audio), so the video's own last packet is what shows whether the picture kept time.
+        $videoSpan = if ($video -ge 1) { Get-LastPacketPts $Path "v:0" } else { $null }
+        $audioSpan = if ($audio -ge 1) { Get-LastPacketPts $Path "a:0" } else { $null }
         return [pscustomobject]@{
             Probed = $null -ne $duration
             DurationSec = $duration
+            VideoSpanSec = $videoSpan
+            AudioSpanSec = $audioSpan
             VideoStreams = $video
             AudioStreams = $audio
             Bytes = $bytes
@@ -1357,14 +1461,59 @@ function Invoke-Probe([string]$Path) {
         }
     } catch {
         return [pscustomobject]@{
-            Probed = $false; DurationSec = $null; VideoStreams = $null; AudioStreams = $null
-            Bytes = $bytes; Error = $_.Exception.Message
+            Probed = $false; DurationSec = $null; VideoSpanSec = $null; AudioSpanSec = $null
+            VideoStreams = $null; AudioStreams = $null; Bytes = $bytes; Error = $_.Exception.Message
         }
     }
 }
 
+# Last displayed packet timestamp of one stream, in seconds (null when the file has none).
+function Get-LastPacketPts([string]$Path, [string]$Stream) {
+    if (-not $script:Ffprobe) { return $null }
+    try {
+        $lines = & $script:Ffprobe -v error -select_streams $Stream -show_entries "packet=pts_time" -of "csv=p=0" $Path 2>$null
+        $max = $null
+        foreach ($line in @($lines)) {
+            $value = ([string]$line).Trim().TrimEnd(',')
+            if (-not $value) { continue }
+            $n = 0.0
+            if ([double]::TryParse($value, [Globalization.NumberStyles]::Float, $inv, [ref]$n)) {
+                if ($null -eq $max -or $n -gt $max) { $max = $n }
+            }
+        }
+        return $max
+    } catch { return $null }
+}
+
+# One `output stop:` line per finished output, from the engine log:
+#   output stop: file <path> status=stopped bytes=.. frames=.. skipped=.. elapsed=..s drift=..ms audio_drops=N
+# `drift` is the video timeline minus the audio (ferrous-output's `Output::stop_report`), and
+# `audio_drops` counts 10 ms chunks the mixer discarded for that output because it fell behind.
+function Get-OutputStops {
+    $path = Get-EngineLogPath
+    if (-not (Test-Path -LiteralPath $path)) { return @() }
+    # The whole file: the sampling loop advances `LogOffsets.Engine` as it reads, so an offset
+    # would start past the stops. Scope by the recording paths instead (only this run's files are
+    # in `$script:Recordings`).
+    $text = (Read-TextFrom $path 0).Text
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($line in ($text -split "`r?`n")) {
+        $m = [regex]::Match($line, 'output stop: file (.*?) status=(\S+) .*?drift=(\S+) audio_drops=(\d+)')
+        if (-not $m.Success) { continue }
+        $drift = if ($m.Groups[3].Value -eq "n/a") { $null } else { [double]$m.Groups[3].Value.TrimEnd('m', 's') }
+        $list.Add([pscustomobject]@{
+            File       = $m.Groups[1].Value.Trim()
+            Status     = $m.Groups[2].Value
+            DriftMs    = $drift
+            AudioDrops = [int]$m.Groups[4].Value
+        })
+    }
+    return @($list)
+}
+
 function Add-RecordingEntry([int]$Cycle, [string]$Kind, $File) {
     $probe = Invoke-Probe $File.FullName
+    $videoSpan = $probe.VideoSpanSec
     $entry = [pscustomobject]@{
         Cycle       = $Cycle
         Kind        = $Kind
@@ -1376,12 +1525,37 @@ function Add-RecordingEntry([int]$Cycle, [string]$Kind, $File) {
         DeltaPct    = if ($null -ne $probe.DurationSec) {
             Round-Num ([Math]::Abs($probe.DurationSec - $RecordSeconds) / [Math]::Max(1, $RecordSeconds) * 100.0) 2
         } else { $null }
+        VideoSpanSec = $videoSpan
+        AudioSpanSec = $probe.AudioSpanSec
+        VideoDeltaPct = if ($null -ne $videoSpan) {
+            Round-Num ([Math]::Abs($videoSpan - $RecordSeconds) / [Math]::Max(1, $RecordSeconds) * 100.0) 2
+        } else { $null }
+        DriftMs     = $null
+        AudioDrops  = $null
         VideoStreams = $probe.VideoStreams
         AudioStreams = $probe.AudioStreams
         Error        = $probe.Error
     }
     $script:Recordings.Add($entry)
     return $entry
+}
+
+# Attaches the engine's own stop line to each recording (path match), once the run is over.
+function Add-OutputStopFacts {
+    $stops = @(Get-OutputStops)
+    if ($stops.Count -eq 0) { return }
+    $byPath = @{}
+    foreach ($stop in $stops) {
+        try { $byPath[[IO.Path]::GetFullPath($stop.File).ToLowerInvariant()] = $stop } catch { }
+    }
+    foreach ($recording in $script:Recordings) {
+        $key = $recording.File.ToLowerInvariant()
+        if (-not $byPath.ContainsKey($key)) { continue }
+        $stop = $byPath[$key]
+        $recording.DriftMs = $stop.DriftMs
+        $recording.AudioDrops = $stop.AudioDrops
+    }
+    $script:OutputStops = $stops
 }
 
 function Invoke-RecordCycle([int]$Cycle) {
@@ -1513,6 +1687,105 @@ function Invoke-RecordCycle([int]$Cycle) {
         $Cycle, $files.Count, $RecordSeconds, (($files | ForEach-Object { $_.Name }) -join ", "))
 }
 
+# --- Replay soak ------------------------------------------------------------
+
+# Collects the clips this burst wrote: everything in the recording folder whose name starts with
+# "Replay " and that was not there before.
+function Get-NewReplayClips($Before) {
+    $clips = [System.Collections.Generic.List[object]]::new()
+    if (-not (Test-Path -LiteralPath $script:RecordFolder)) { return @() }
+    foreach ($file in @(Get-ChildItem -LiteralPath $script:RecordFolder -File -Force -ErrorAction SilentlyContinue)) {
+        if ($script:RecordExtensions -notcontains $file.Extension.ToLowerInvariant()) { continue }
+        if ($Before.ContainsKey($file.FullName.ToLowerInvariant())) { continue }
+        if ($file.Name -notmatch '^Replay ') { continue }
+        $clips.Add($file)
+    }
+    return @($clips | Sort-Object Name)
+}
+
+function Invoke-ReplayCycle([int]$Cycle) {
+    if ($ReplayPreset -ne "soak") { return }
+    $script:Numbers.replayRuns++
+    $perSave = if ($script:ReplayVerticalRequested) { 2 } else { 1 }
+    $saves = 0
+    # What is already on disk, so only this burst's clips are judged.
+    $before = Get-RecordingSet $script:RecordFolder
+
+    Write-Step ("cycle {0}: replay buffer, {1} s history, {2} saves (two in one second, one after the wrap)" -f
+        $Cycle, $ReplaySeconds, $ReplaySaves)
+    if (-not (Send-Hotkey $script:Hotkeys.Replay)) {
+        $script:ReplayFailures.Add("cycle ${Cycle}: the replay toggle hotkey could not be sent")
+        return
+    }
+    Wait-WithSampling ($ReplaySeconds + 3) "replay-fill"
+
+    # The collision case: two saves inside the same wall-clock second. They must become two files.
+    if ((Send-Hotkey $script:Hotkeys.SaveReplay) -and (Send-Hotkey $script:Hotkeys.SaveReplay)) {
+        $saves += 2
+    } else {
+        $script:ReplayFailures.Add("cycle ${Cycle}: the two Save Replay hotkeys could not be sent")
+    }
+
+    # Let the ring wrap (count = ceil(seconds/2) + 3 two-second segments), then save again while it
+    # is overwriting its oldest names.
+    Wait-WithSampling ($ReplaySeconds + 4) "replay-wrap"
+    if (Send-Hotkey $script:Hotkeys.SaveReplay) {
+        $saves++
+        if ($ReplaySaves -gt 3) {
+            for ($i = 3; $i -lt $ReplaySaves; $i++) {
+                Wait-WithSampling 1 "replay-save-more"
+                if (Send-Hotkey $script:Hotkeys.SaveReplay) { $saves++ }
+            }
+        }
+    } else {
+        $script:ReplayFailures.Add("cycle ${Cycle}: the wrap Save Replay hotkey could not be sent")
+    }
+    $script:Numbers.replaySavesRequested += $saves
+    $expected = $saves * $perSave
+
+    # Saves are asynchronous (a muxer each): wait for every expected clip, then for the sizes to
+    # settle before probing. Fewer clips than saves is exactly an overwrite.
+    $deadline = (Get-Date).AddSeconds(45)
+    $clips = @(Get-NewReplayClips $before)
+    while ($clips.Count -lt $expected -and (Get-Date) -lt $deadline) {
+        Wait-WithSampling 1 "replay-save"
+        $clips = @(Get-NewReplayClips $before)
+    }
+    Wait-WithSampling 2 "replay-flush"
+    $clips = @(Wait-FilesStable $clips 30)
+
+    $null = Send-Hotkey $script:Hotkeys.Replay   # stop the buffer again
+
+    if ($clips.Count -eq 0) {
+        $script:ReplayFailures.Add("cycle ${Cycle}: no Replay clip appeared in $($script:RecordFolder)")
+        return
+    }
+    foreach ($file in $clips) {
+        $probe = Invoke-Probe $file.FullName
+        $script:ReplayClips.Add([pscustomobject]@{
+                Cycle       = $Cycle
+                Kind        = if ($file.Name -match '\(vertical\)') { "vertical" } else { "main" }
+                File        = $file.FullName
+                Name        = $file.Name
+                Bytes       = $probe.Bytes
+                DurationSec = $probe.DurationSec
+                VideoStreams = $probe.VideoStreams
+                AudioStreams = $probe.AudioStreams
+                Error       = $probe.Error
+            })
+        $script:Numbers.replayClips++
+        if ($null -ne $probe.DurationSec) {
+            if ($null -eq $script:Numbers.replayClipWorstSec -or
+                $probe.DurationSec -lt $script:Numbers.replayClipWorstSec) {
+                $script:Numbers.replayClipWorstSec = Round-Num $probe.DurationSec 2
+            }
+        }
+    }
+    Write-Step ("cycle {0}: {1} replay clip(s) for {2} requested save(s); durations {3} s" -f
+        $Cycle, $clips.Count, $saves,
+        (($script:ReplayClips | ForEach-Object { Format-Num $_.DurationSec "{0:F2}" }) -join "/"))
+}
+
 # --- Stream loopback --------------------------------------------------------
 
 function Start-StreamListener([string]$FfmpegPath, [int]$Port, [string]$File, [string]$OutLog, [string]$ErrLog) {
@@ -1575,6 +1848,12 @@ function Wait-ForStartup {
             }
         }
         if ($script:Remote.Connected -and $script:Remote.SceneNames.Count -ge 2) { return }
+        if ($script:ShellName -eq "classic" -and $windowSeen -and $null -ne $windowSeenAt -and
+            ((Get-Date) - $windowSeenAt).TotalSeconds -ge 10) {
+            # The classic app has no "engine status:" line on stderr; a window plus ten seconds is
+            # the same evidence (the remote either connected above or is noted below).
+            return
+        }
         if ($windowSeen -and $null -ne $windowSeenAt -and
             ((Get-Date) - $windowSeenAt).TotalSeconds -ge 15) {
             $tail = Read-TailText $script:QtStderr 32768
@@ -1588,7 +1867,7 @@ function Wait-ForStartup {
         Start-Sleep -Milliseconds 250
     }
     if ($script:AppWindow -eq [IntPtr]::Zero) {
-        throw "no visible ferrous_qt window within $StartupTimeoutSec s"
+        throw "no visible $($script:ShellName) window within $StartupTimeoutSec s"
     }
     Add-Note "the remote command channel did not become ready within $StartupTimeoutSec s; scene/source actions will be UNMEASURED and recording falls back to the hotkey"
 }
@@ -1629,7 +1908,7 @@ function Stop-AppGracefully {
     }
 
     $script:ClosedByScript = $true
-    Write-Step ("closing ferrous_qt (pid {0})" -f $script:AppId)
+    Write-Step ("closing {0} (pid {1})" -f $script:ShellName, $script:AppId)
     $posted = $false
     try { $posted = [bool]$script:App.CloseMainWindow() } catch { }
     if (-not $posted -and $script:AppWindow -ne [IntPtr]::Zero) {
@@ -1644,7 +1923,7 @@ function Stop-AppGracefully {
     try { $exited = [bool]$script:App.WaitForExit(30000) } catch { $exited = -not (Test-AppAlive) }
     if (-not $exited) {
         $script:ExitForced = $true
-        Write-Host "warning: ferrous_qt did not close within 30 s; forcing pid $($script:AppId)" -ForegroundColor Red
+        Write-Host "warning: $($script:ShellName) did not close within 30 s; forcing pid $($script:AppId)" -ForegroundColor Red
         try { Stop-Process -Id $script:AppId -Force -ErrorAction SilentlyContinue } catch { }
         try { $script:App.WaitForExit(10000) | Out-Null } catch { }
     }
@@ -1655,9 +1934,10 @@ function Stop-AppGracefully {
 
     # The failure this harness exists for: the wrapper leaves and the app keeps running.
     Start-Sleep -Milliseconds 500
-    $orphans = @(Get-Process -Name "ferrous_qt" -ErrorAction SilentlyContinue)
+    $exeName = [System.IO.Path]::GetFileNameWithoutExtension($script:ExePath)
+    $orphans = @(Get-Process -Name $exeName -ErrorAction SilentlyContinue)
     if ($orphans.Count -gt 0) {
-        Add-Note ("a ferrous_qt process is still live after the stop: {0}" -f
+        Add-Note ("a $exeName process is still live after the stop: {0}" -f
             (($orphans | ForEach-Object { "$($_.Id)" }) -join ", "))
     }
 }
@@ -1696,8 +1976,9 @@ function Invoke-Cycle([int]$Index) {
         }
 
         if ($null -eq $script:Remote.TransitionSet) {
-            # The Qt host does not implement this request (205). The seeded per-scene transition is
-            # what actually plays; record the refusal once so the report is honest.
+            # The classic app and the Qt host both answer "request not found" for this; the seeded
+            # per-scene transition is what actually plays. Record the answer once so the report is
+            # honest.
             $t = Invoke-Remote "SetCurrentSceneTransition" @{ transitionName = "Fade" }
             $script:Remote.TransitionSet = [pscustomobject]@{ Ok = $t.Ok; Code = $t.Code; Comment = $t.Comment }
         }
@@ -1727,6 +2008,10 @@ function Invoke-Cycle([int]$Index) {
     if ($recordDue) {
         Start-Sleep -Milliseconds 1500   # let a just-toggled source settle before the encoder attaches
         Invoke-RecordCycle $Index
+    }
+    elseif ($ReplayPreset -eq "soak" -and $script:Numbers.replayRuns -eq 0 -and $script:AppWindow -ne [IntPtr]::Zero) {
+        # Replay runs on the first non-record cycle, so a short run exercises record *and* replay.
+        Invoke-ReplayCycle $Index
     }
 
     $script:Numbers.cycles = $Index
@@ -1823,7 +2108,7 @@ function Evaluate-Gates {
         # 3. No orphan process (the original failure class).
         $orphans = @(Get-LiveShellProcesses)
         if ($orphans.Count -eq 0) {
-            Add-Check "no orphan ferrous_qt" "PASS" "0" "0" "no ferrous_qt process survived the run" 0
+            Add-Check "no orphan ferrous_qt" "PASS" "0" "0" ("no {0} process survived the run" -f $script:ShellName) 0
         } else {
             Add-Check "no orphan ferrous_qt" "FAIL" ("{0} live" -f $orphans.Count) "0" `
                 ("pids {0}" -f (($orphans | ForEach-Object { $_.Id }) -join ", ")) 2
@@ -1954,11 +2239,15 @@ function Evaluate-Gates {
     }
 
     # 12-14. Recordings.
+    Add-OutputStopFacts
     $probed = @($script:Recordings | Where-Object { $_.Probed })
     $expected = $script:Numbers.recordingExpectedFiles
     if ($script:Numbers.recordCycles -eq 0) {
         Unmeasured "recording files" "no record cycle ran in this window"
         Unmeasured "recording duration" "no record cycle ran in this window"
+        Unmeasured "recording video span" "no record cycle ran in this window"
+        Unmeasured "recording drift" "no record cycle ran in this window"
+        Unmeasured "recording audio drops" "no record cycle ran in this window"
         Unmeasured "recording stream count" "no record cycle ran in this window"
     } else {
         $actual = $script:Recordings.Count
@@ -1977,10 +2266,13 @@ function Evaluate-Gates {
                 $why = if ($first.Count -gt 0) { $first[0].Error } else { "no file could be probed" }
                 Add-Check "recording duration" "FAIL" "unreadable" ("+/- {0:F0}%" -f $MaxRecordDurationDeviationPct) `
                     "ffprobe is available but the recording could not be read: $why" 6
+                Add-Check "recording video span" "FAIL" "unreadable" ("+/- {0:F0}%" -f $MaxRecordDurationDeviationPct) `
+                    "ffprobe is available but the recording could not be read: $why" 6
                 Add-Check "recording stream count" "FAIL" "unknown" "1 video + 1 audio" `
                     "ffprobe is available but the recording could not be read" 6
             } else {
                 Unmeasured "recording duration" "ffprobe is not available; install FFmpeg or pass -Ffprobe"
+                Unmeasured "recording video span" "ffprobe is not available"
                 Unmeasured "recording stream count" "ffprobe is not available"
             }
         } else {
@@ -1990,8 +2282,25 @@ function Evaluate-Gates {
             Add-Check "recording duration" $status ("worst {0}% (requested {1} s)" -f
                 (Format-Num $worst "{0:F2}"), $RecordSeconds) `
                 ("+/- {0:F0}%" -f $MaxRecordDurationDeviationPct) `
-                ("{0} probed file(s); container duration against the requested record time" -f $probed.Count) `
+                ("{0} probed file(s); container duration against the requested record time (the container is the longer stream, in practice the audio)" -f $probed.Count) `
                 $(if ($status -eq "FAIL") { 6 } else { 0 })
+
+            # The video's own last timestamp: the container duration above is the audio's, so a
+            # recording whose picture lost seconds passes it. This is the player's view of the
+            # picture and is what the 20 s -> 9.7 s failure would have failed on.
+            $withSpan = @($probed | Where-Object { $null -ne $_.VideoSpanSec })
+            if ($withSpan.Count -eq 0) {
+                Unmeasured "recording video span" "no recording reported a video packet timestamp"
+            } else {
+                $worstVideo = ($withSpan | Measure-Object -Property VideoDeltaPct -Maximum).Maximum
+                $script:Numbers.recordingVideoWorstPct = Round-Num $worstVideo 2
+                $status = if ($worstVideo -le $MaxRecordDurationDeviationPct) { "PASS" } else { "FAIL" }
+                Add-Check "recording video span" $status ("worst {0}% (requested {1} s)" -f
+                    (Format-Num $worstVideo "{0:F2}"), $RecordSeconds) `
+                    ("+/- {0:F0}%" -f $MaxRecordDurationDeviationPct) `
+                    ("{0} probed file(s); last video packet timestamp against the requested record time" -f $withSpan.Count) `
+                    $(if ($status -eq "FAIL") { 6 } else { 0 })
+            }
 
             $expectedAudio = if ($AllowVideoOnly) { 0 } else { 1 }
             $bad = @($probed | Where-Object {
@@ -2008,9 +2317,96 @@ function Evaluate-Gates {
             Add-Check "recording stream count" $status ("{0}/{1} files" -f ($probed.Count - $bad.Count), $probed.Count) `
                 $shape $detail $(if ($status -eq "FAIL") { 6 } else { 0 })
         }
+
+        # What the engine itself measured at each stop (its `output stop:` line): A/V drift and
+        # the mixer's dropped audio chunks. These come from the run, not from ffprobe, so they say
+        # whether the *output* kept up, not only whether the file was written.
+        $driftFiles = @($script:Recordings | Where-Object { $null -ne $_.DriftMs })
+        if ($driftFiles.Count -eq 0) {
+            Unmeasured "recording drift" "no 'output stop:' line in the engine log (a build from before the report, or no finished file)"
+        } else {
+            $worstDrift = 0.0
+            $worstFile = $null
+            foreach ($rec in $driftFiles) {
+                $abs = [Math]::Abs([double]$rec.DriftMs)
+                if ($abs -gt $worstDrift) { $worstDrift = $abs; $worstFile = $rec.Name }
+            }
+            $script:Numbers.recordingDriftWorstMs = Round-Num $worstDrift 1
+            $status = if ($worstDrift -le $MaxRecordDriftMs) { "PASS" } else { "FAIL" }
+            Add-Check "recording drift" $status ("worst {0} ms ({1})" -f (Format-Num $worstDrift "{0:F1}"), $worstFile) `
+                ("<= {0} ms" -f $MaxRecordDriftMs) `
+                ("{0} stop report(s) from the engine; video timeline minus audio (positive = picture ahead)" -f $driftFiles.Count) `
+                $(if ($status -eq "FAIL") { 6 } else { 0 })
+        }
+
+        $dropFiles = @($script:Recordings | Where-Object { $null -ne $_.AudioDrops })
+        if ($dropFiles.Count -eq 0) {
+            Unmeasured "recording audio drops" "no 'output stop:' line in the engine log"
+        } else {
+            $drops = 0
+            foreach ($rec in $dropFiles) { $drops += [int]$rec.AudioDrops }
+            $script:Numbers.recordingAudioDrops = $drops
+            $status = if ($drops -eq 0) { "PASS" } else { "FAIL" }
+            $firstDrop = @($dropFiles | Where-Object { [int]$_.AudioDrops -gt 0 } | Select-Object -First 1)
+            $detail = if ($drops -eq 0) {
+                "$($dropFiles.Count) recording(s) consumed audio as fast as the mixer produced it"
+            } else {
+                "audio chunks the mixer discarded for an output that fell behind (the file keeps time; the gap is silence): first $($firstDrop[0].Name) = $($firstDrop[0].AudioDrops)"
+            }
+            Add-Check "recording audio drops" $status ("{0}" -f $drops) "0" $detail `
+                $(if ($status -eq "FAIL") { 6 } else { 0 })
+        }
     }
 
-    # 15. Loopback stream.
+    # 15. Replay buffer (hotkey-driven: Qt's remote host implements no replay request, so this is
+    # the only path both shells share and it is the user's own path).
+    if ($ReplayPreset -eq "off") {
+        Add-Check "replay clips" "N/A" "not requested" "n/a" "run with -ReplayPreset soak to exercise it" 0
+        Add-Check "replay save" "N/A" "not requested" "n/a" "run with -ReplayPreset soak to exercise it" 0
+    } elseif ($script:Numbers.replayRuns -eq 0) {
+        Unmeasured "replay clips" "no replay cycle ran in this window"
+        Unmeasured "replay save" "no replay cycle ran in this window"
+    } else {
+        $perSave = if ($script:ReplayVerticalRequested) { 2 } else { 1 }
+        $expected = $script:Numbers.replaySavesRequested * $perSave
+        $found = $script:ReplayClips.Count
+        $playable = @($script:ReplayClips | Where-Object {
+                $null -ne $_.DurationSec -and $_.DurationSec -gt 1.5 -and [int]$_.VideoStreams -ge 1
+            })
+        $unreadable = @($script:ReplayClips | Where-Object { $null -eq $_.DurationSec })
+        $status = if ($found -eq $expected -and $playable.Count -eq $found -and
+            $script:ReplayFailures.Count -eq 0) { "PASS" } else { "FAIL" }
+        $detail = if ($script:ReplayFailures.Count -gt 0) {
+            $script:ReplayFailures[0]
+        } elseif ($found -ne $expected) {
+            "fewer clips than saves: $found of $expected (a save replaced another?)"
+        } elseif ($unreadable.Count -gt 0) {
+            "unreadable clip: $($unreadable[0].Name) $($unreadable[0].Error)"
+        } else {
+            "$($script:Numbers.replayRuns) replay run(s); two saves inside one second and one after the wrap; every clip is its own file"
+        }
+        Add-Check "replay clips" $status ("{0}/{1}" -f $found, $expected) ("{0}" -f $expected) $detail `
+            $(if ($status -eq "FAIL") { 6 } else { 0 })
+
+        $durations = @($script:ReplayClips | ForEach-Object {
+                if ($null -ne $_.DurationSec) { [double]$_.DurationSec }
+            })
+        $worst = if ($durations.Count -gt 0) { ($durations | Measure-Object -Minimum).Minimum } else { $null }
+        if ($null -ne $worst) { $script:Numbers.replayClipWorstSec = Round-Num $worst 2 }
+        $status = if ($durations.Count -eq $found -and $null -ne $worst -and $worst -gt 1.5) { "PASS" } else { "FAIL" }
+        $detail = if ($durations.Count -eq 0) {
+            "no clip could be probed"
+        } else {
+            "per clip: " + (($script:ReplayClips | ForEach-Object {
+                        "{0} {1} s" -f $(if ($_.Kind -eq "vertical") { "v" } else { "m" }),
+                        (Format-Num $_.DurationSec "{0:F2}")
+                    }) -join ", ")
+        }
+        Add-Check "replay save" $status ("worst {0} s" -f (Format-Num $worst "{0:F2}")) "> 1.5 s" $detail `
+            $(if ($status -eq "FAIL") { 6 } else { 0 })
+    }
+
+    # 16. Loopback stream.
     if ($StreamPreset -ne "loopback") {
         Add-Check "stream received (loopback)" "N/A" "not requested" "n/a" "run with -StreamPreset loopback to exercise it" 0
     } elseif (-not $script:Stream.Started) {
@@ -2066,7 +2462,7 @@ function Evaluate-Gates {
     if ($null -ne $script:Remote.TransitionSet) {
         $t = $script:Remote.TransitionSet
         Add-Check "SetCurrentSceneTransition (remote)" "UNMEASURED" ("code {0}" -f $t.Code) "n/a" `
-            "the Qt host does not implement it; transitions come from the seeded per-scene overrides ($($t.Comment))" 0
+            "the shell does not implement SetCurrentSceneTransition; transitions come from the seeded per-scene overrides ($($t.Comment))" 0
     }
 
     if ($script:Remote.Requests -gt 0) {
@@ -2123,9 +2519,26 @@ function Write-Reports([string]$Verdict, [int]$ExitCode) {
                 durationSec = if ($null -ne $recording.DurationSec) { Round-Num $recording.DurationSec 3 } else { $null }
                 requestedSec = $RecordSeconds
                 deltaPct    = $recording.DeltaPct
+                videoSpanSec = if ($null -ne $recording.VideoSpanSec) { Round-Num $recording.VideoSpanSec 3 } else { $null }
+                audioSpanSec = if ($null -ne $recording.AudioSpanSec) { Round-Num $recording.AudioSpanSec 3 } else { $null }
+                videoDeltaPct = $recording.VideoDeltaPct
+                driftMs     = $recording.DriftMs
+                audioDrops  = $recording.AudioDrops
                 videoStreams = $recording.VideoStreams
                 audioStreams = $recording.AudioStreams
                 error       = $recording.Error
+            }
+        })
+    $replayClips = @(foreach ($clip in $script:ReplayClips) {
+            [ordered]@{
+                cycle       = $clip.Cycle
+                kind        = $clip.Kind
+                file        = $clip.File
+                bytes       = $clip.Bytes
+                durationSec = if ($null -ne $clip.DurationSec) { Round-Num $clip.DurationSec 3 } else { $null }
+                videoStreams = $clip.VideoStreams
+                audioStreams = $clip.AudioStreams
+                error       = $clip.Error
             }
         })
     $curve = @(foreach ($row in @(Get-CurveRows)) {
@@ -2188,6 +2601,8 @@ function Write-Reports([string]$Verdict, [int]$ExitCode) {
         numbers    = $script:Numbers
         curve      = $curve
         recordings = $recordings
+        replayClips = $replayClips
+        shell      = $script:ShellName
         stream     = [ordered]@{
             preset      = $StreamPreset
             port        = $script:Stream.Port
@@ -2205,7 +2620,7 @@ function Write-Reports([string]$Verdict, [int]$ExitCode) {
     [System.IO.File]::WriteAllText($jsonPath, (($doc | ConvertTo-Json -Depth 14) + "`n"), $Utf8NoBom)
 
     $md = [System.Text.StringBuilder]::new()
-    [void]$md.AppendLine("# Ferrous Studio Qt soak - $Verdict")
+    [void]$md.AppendLine("# Ferrous Studio $($script:ShellName) soak - $Verdict")
     [void]$md.AppendLine("")
     [void]$md.AppendLine(('Run: **{0}** requested, {1} wall; {2} ({3} bytes, sha256 prefix {4})' -f
         ("{0:0.##} min" -f $Minutes), ("{0:0.0} s" -f $(if ($null -ne $script:Numbers.wallSeconds) { $script:Numbers.wallSeconds } else { 0 })),
@@ -2213,7 +2628,9 @@ function Write-Reports([string]$Verdict, [int]$ExitCode) {
     [void]$md.AppendLine("")
     [void]$md.AppendLine("| | |")
     [void]$md.AppendLine("|---|---|")
+    [void]$md.AppendLine("| Shell | $($script:ShellName) |")
     [void]$md.AppendLine("| Cycles | $($script:Numbers.cycles) (record cycles: $($script:Numbers.recordCycles); record every $RecordEveryCycles) |")
+    [void]$md.AppendLine("| Replay | $ReplayPreset$(if ($ReplayPreset -eq "soak") { " (${ReplaySeconds} s history, $ReplaySaves saves, $($script:Numbers.replayClips) clip(s))" }) |")
     [void]$md.AppendLine("| Scene switches | $($script:Numbers.sceneSwitches) |")
     [void]$md.AppendLine("| Source toggles | $($script:Numbers.sourceToggles) |")
     [void]$md.AppendLine("| Command channel | obs-websocket v5 on 127.0.0.1:$($script:Remote.Port), $($script:Numbers.remoteRequests) request(s), $($script:Numbers.remoteFailures) failure(s) |")
@@ -2253,14 +2670,40 @@ function Write-Reports([string]$Verdict, [int]$ExitCode) {
     if ($recordings.Count -eq 0) {
         [void]$md.AppendLine("No recording files were produced.")
     } else {
-        [void]$md.AppendLine("| Cycle | Kind | File | Duration s | Delta % | Video | Audio | Bytes |")
-        [void]$md.AppendLine("|---|---|---|---|---|---|---|---|")
+        [void]$md.AppendLine("``Duration`` is the container (the longest stream, in practice the audio) and ``Video`` is the last video packet timestamp - the picture's own length. ``Drift`` and ``Drops`` are the engine's stop report for that file: video minus audio at the stop, and 10 ms audio chunks the mixer discarded because the output fell behind.")
+        [void]$md.AppendLine("")
+        [void]$md.AppendLine("| Cycle | Kind | File | Duration s | Delta % | Video s | Video Delta % | Drift ms | Drops | Video | Audio | Bytes |")
+        [void]$md.AppendLine("|---|---|---|---|---|---|---|---|---|---|---|---|")
         foreach ($recording in $recordings) {
-            [void]$md.AppendLine(("| {0} | {1} | ``{2}`` | {3} | {4} | {5} | {6} | {7} |" -f
+            [void]$md.AppendLine(("| {0} | {1} | ``{2}`` | {3} | {4} | {5} | {6} | {7} | {8} | {9} | {10} | {11} |" -f
                 $recording.cycle, $recording.kind, (Split-Path -Leaf $recording.file),
                 (Format-Num $recording.durationSec "{0:F2}"),
                 (Format-Num $recording.deltaPct "{0:F2}"),
+                (Format-Num $recording.videoSpanSec "{0:F2}"),
+                (Format-Num $recording.videoDeltaPct "{0:F2}"),
+                (Format-Num $recording.driftMs "{0:F1}"),
+                $recording.audioDrops,
                 $recording.videoStreams, $recording.audioStreams, $recording.bytes))
+        }
+    }
+    [void]$md.AppendLine("")
+
+    [void]$md.AppendLine("## Replay clips")
+    [void]$md.AppendLine("")
+    if ($ReplayPreset -eq "off") {
+        [void]$md.AppendLine("Replay was not requested ($ReplayPreset).")
+    } elseif ($replayClips.Count -eq 0) {
+        [void]$md.AppendLine("No replay clips were produced.")
+    } else {
+        [void]$md.AppendLine("Two saves were pressed inside one second (the case that used to collide on one file name) and one after the ring wrapped. Every clip is its own file; a duration under 1.5 s or a missing video stream is a failure.")
+        [void]$md.AppendLine("")
+        [void]$md.AppendLine("| Cycle | Kind | File | Duration s | Video | Audio | Bytes |")
+        [void]$md.AppendLine("|---|---|---|---|---|---|---|")
+        foreach ($clip in $replayClips) {
+            [void]$md.AppendLine(("| {0} | {1} | ``{2}`` | {3} | {4} | {5} | {6} |" -f
+                $clip.cycle, $clip.kind, (Split-Path -Leaf $clip.file),
+                (Format-Num $clip.durationSec "{0:F2}"),
+                $clip.videoStreams, $clip.audioStreams, $clip.bytes))
         }
     }
     [void]$md.AppendLine("")
@@ -2314,9 +2757,10 @@ function Write-Reports([string]$Verdict, [int]$ExitCode) {
     [void]$md.AppendLine("- **No real stream key.** ``-StreamPreset loopback`` proves handshake, muxing and flush on loopback; it does not prove DNS/NAT/TLS, service auth, CDN rules or a real network drop.")
     [void]$md.AppendLine("- **Projects and Soundboard are not addressable over the remote protocol.** They are not driven. The Soundboard dock can be opened, but no pad is triggered (no request, and the seeded profile has no pads).")
     [void]$md.AppendLine("- **Studio mode is startup-only here.** The Qt remote host refuses the studio requests (205/506), so it is only driven with ``-StudioMode`` (``--studio-mode``). The default run is the normal composition.")
-    [void]$md.AppendLine("- **``SetCurrentSceneTransition`` is refused by the Qt host (205).** The seeded per-scene transition is the transition actually played; a run cannot rotate transition kinds through the remote, only by editing the seed.")
+    [void]$md.AppendLine("- **``SetCurrentSceneTransition`` is refused by both shells.** The seeded per-scene transition is the transition actually played; a run cannot rotate transition kinds through the remote, only by editing the seed.")
     [void]$md.AppendLine("- **The 10-minute baseline gates need a run of at least 11 minutes.** Shorter validation runs report them UNMEASURED instead of inventing a pass.")
-    [void]$md.AppendLine("- **ffprobe and nvidia-smi are optional.** Without ffprobe the recording duration/stream gates are UNMEASURED and a recording is still checked for existence; without nvidia-smi GPU memory is n/a.")
+    [void]$md.AppendLine("- **ffprobe and nvidia-smi are optional.** Without ffprobe the recording duration/video-span/stream gates are UNMEASURED and a recording is still checked for existence; without nvidia-smi GPU memory is n/a.")
+    [void]$md.AppendLine("- **The drift and audio-drops gates read the engine log, not ffprobe.** They need the ``output stop:`` line that ``ferrous-output`` writes when an output finalises; a build from before that line reports them UNMEASURED rather than inventing a pass.")
     [void]$md.AppendLine("- **Qt stderr has no timestamps.** Log counters are counted from a byte offset taken at the end of the startup window, not from wall-clock parsing.")
     [void]$md.AppendLine("- **The app is one process on one machine.** A GPU driver TDR, a locked desktop or an RDP session can fail a run for reasons outside the shell; the report keeps the exit code and the log tail so that is visible.")
     [void]$md.AppendLine("")
@@ -2414,8 +2858,15 @@ function Add-ComparisonToReport([string]$BaselinePath, [string]$CandidatePath) {
 
 # --- Main ------------------------------------------------------------------
 
-$script:ExePath = Get-FullPath $Exe $RepoRoot
+$script:ExePath = if ($Exe) {
+    Get-FullPath $Exe $RepoRoot
+} else {
+    Get-FullPath $(if ($Shell -eq "qt") { "ui-qt\build\ferrous_qt.exe" } else { "target\release\ferrous.exe" }) $RepoRoot
+}
 $script:ExeDir = Split-Path -Parent $script:ExePath
+$script:ShellName = $Shell
+$script:ReplayVerticalRequested = ($ReplayPreset -eq "soak")
+if (-not $RecordVia) { $RecordVia = "hotkey" }
 if (-not $OutDir) {
     $OutDir = Join-Path $env:TEMP ("ferrous-soak-app-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
 }
@@ -2429,6 +2880,10 @@ if (-not $ProfileDir) {
 }
 $script:RecordFolder = Join-Path $script:OutDir "recordings"
 $script:ConfigDir = Join-Path $script:OutDir "config"
+# `profiles/`, `collections/` and `active.json` live in the engine config dir for the classic app
+# (`FERROUS_CONFIG_DIR`) and in the Qt profile store for the Qt shell. Both shells read the same
+# JSON; only the root differs.
+$script:LibraryDir = if ($Shell -eq "qt") { $script:ProfileDir } else { $script:ConfigDir }
 $script:EngineDir = Join-Path $script:OutDir "engine"
 $script:QtStdout = Join-Path $script:OutDir "app.stdout.log"
 $script:QtStderr = Join-Path $script:OutDir "app.stderr.log"
@@ -2488,9 +2943,9 @@ if ($CompareTo) {
 if (-not $DryRun) {
     $live = @(Get-LiveShellProcesses)
     if ($live.Count -gt 0) {
-        Write-Host "refusing to start: another ferrous_qt is already running." -ForegroundColor Red
+        Write-Host "refusing to start: another $($script:ShellName) shell is already running." -ForegroundColor Red
         Write-Host ("  live pid(s): {0}" -f (($live | ForEach-Object { "$($_.Id) ($($_.Path))" }) -join "; ")) -ForegroundColor Red
-        Write-Host "  The Qt shell holds the single-instance profile lock and the global recording hotkey." -ForegroundColor Red
+        Write-Host "  Both shells hold a single-instance profile lock and the global hotkeys." -ForegroundColor Red
         Write-Host "  Close it (or let the owning session finish) and rerun the soak." -ForegroundColor Red
         exit 3
     }
@@ -2534,17 +2989,24 @@ if (-not $DryRun -and $plannedRecords -lt 1) {
 }
 
 if ($DryRun) {
-    Write-Host "Ferrous Studio Qt soak - dry run (ferrous_qt was NOT launched)" -ForegroundColor Cyan
+    Write-Host "Ferrous Studio soak - dry run ($($script:ShellName) shell was NOT launched)" -ForegroundColor Cyan
     Write-Host ""
+    Write-Host ("shell:        {0}" -f $script:ShellName)
     Write-Host ("exe:          {0}" -f $script:ExePath)
     Write-Host ("              {0}" -f $(if (Test-Path -LiteralPath $script:ExePath) { "present, $($script:ExeBytes) bytes, sha256 $($script:ExeSha)" } else { "MISSING (a real run would exit 1)" }))
     Write-Host ("out dir:      {0}" -f $script:OutDir)
-    Write-Host ("profile:      {0}" -f $script:ProfileDir)
+    Write-Host ("profile:      {0}" -f $script:LibraryDir)
     Write-Host ("recordings:   {0}" -f $script:RecordFolder)
     Write-Host ("remote:       ws://127.0.0.1:{0} (obs-websocket v5, loopback, no password)" -f $remotePort)
     Write-Host ("stream:       {0}{1}" -f $StreamPreset, $(if ($streamPort -gt 0) { " on 127.0.0.1:$streamPort" } else { "" }))
     Write-Host ("record via:   {0}; {1} s every {2} cycles; vertical companion: {3}" -f
         $RecordVia, $RecordSeconds, $RecordEveryCycles, (-not $NoVerticalRecord))
+    Write-Host ("replay:       {0}{1}" -f $ReplayPreset, $(if ($ReplayPreset -eq "soak") {
+                " ({0} s history, {1} saves: two in one second + one after the wrap, vertical clips: {2})" -f
+                $ReplaySeconds, $ReplaySaves, $script:ReplayVerticalRequested
+            } else { "" }))
+    Write-Host ("hotkeys:      record={0} replay={1} save={2} stream={3} (SendInput, no focus needed)" -f
+        $script:Hotkeys.Recording, $script:Hotkeys.Replay, $script:Hotkeys.SaveReplay, $script:Hotkeys.Streaming)
     Write-Host ("warm-up:      {0} s; sample every {1} s; cycle {2} s" -f $WarmupSeconds, $SampleSeconds, $CycleSeconds)
     Write-Host ("timeline:     ~{0} cycles, ~{1} recording cycle(s), ~{2:0} min of video requested" -f
         $plannedCycles, $plannedRecords, ($plannedRecords * $RecordSeconds / 60.0))
@@ -2556,7 +3018,7 @@ if ($DryRun) {
         $(if ($script:Ffprobe) { $script:Ffprobe } else { "MISSING" }),
         $(if ($script:Ffmpeg) { $script:Ffmpeg } else { "MISSING" }),
         $(if ($script:NvidiaSmi) { $script:NvidiaSmi } else { "MISSING" }))
-    Write-Host ("live shell:   {0}" -f $(if (@(Get-LiveShellProcesses).Count -gt 0) { "another ferrous_qt is live; a real run would refuse with exit 3" } else { "none" }))
+    Write-Host ("live shell:   {0}" -f $(if (@(Get-LiveShellProcesses).Count -gt 0) { "another $($script:ShellName) shell is live; a real run would refuse with exit 3" } else { "none" }))
     if ($CompareTo) {
         $template = ""
         if ($null -ne $script:CompareBaselineDoc -and $script:CompareBaselineDoc.measured -eq $false) {
@@ -2581,13 +3043,20 @@ if ($DryRun) {
     Write-Host ("  no engine shared stalled .... 0 after the startup window")
     Write-Host ("  no GPU device loss .......... 0 after the startup window")
     Write-Host ("  recording files ............. 1 main (+ 1 vertical unless -NoVerticalRecord) per record cycle")
-    Write-Host ("  recording duration .......... within {0}% of {1} s (ffprobe)" -f $MaxRecordDurationDeviationPct, $RecordSeconds)
+    Write-Host ("  recording duration .......... within {0}% of {1} s (ffprobe: container = the audio's length)" -f $MaxRecordDurationDeviationPct, $RecordSeconds)
+    Write-Host ("  recording video span ........ within {0}% of {1} s (ffprobe: last video packet = the picture's length)" -f $MaxRecordDurationDeviationPct, $RecordSeconds)
+    Write-Host ("  recording drift ............. <= {0} ms per stop (engine output stop report: video minus audio)" -f $MaxRecordDriftMs)
+    Write-Host ("  recording audio drops ....... 0 (engine output stop report: mixer chunks lost for this output)")
     Write-Host ("  recording stream count ...... 1 video + 1 audio (or -AllowVideoOnly)")
+    if ($ReplayPreset -eq "soak") {
+        Write-Host ("  replay clips ................ every requested save produced its own clip (no overwrite)")
+        Write-Host ("  replay save ................. every clip > 1.5 s with a video stream")
+    }
     if ($StreamPreset -eq "loopback") {
         Write-Host ("  stream received ............. finalised FLV within 5% of the session, 2 streams")
     }
     Write-Host ""
-    Write-Host "dry run: no profile was written, no port was left bound, no ferrous_qt was started." -ForegroundColor Cyan
+    Write-Host "dry run: no profile was written, no port was left bound, no shell was started." -ForegroundColor Cyan
     if ($script:RunLock) { $script:RunLock.Dispose() }
     exit 0
 }
@@ -2611,7 +3080,7 @@ if (Test-Path -LiteralPath $script:ProfileDir) {
 
 New-Item -ItemType Directory -Path $script:OutDir -Force | Out-Null
 foreach ($dir in @($script:RecordFolder, $script:ConfigDir, $script:EngineDir,
-        (Join-Path $script:ProfileDir "profiles"), (Join-Path $script:ProfileDir "collections"))) {
+        (Join-Path $script:LibraryDir "profiles"), (Join-Path $script:LibraryDir "collections"))) {
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
 }
 
@@ -2619,14 +3088,14 @@ if (-not (Test-Path -LiteralPath $script:ExePath -PathType Leaf)) {
     $script:LaunchFailed = $true
     Add-Check "launch" "FAIL" "missing" $script:ExePath "the executable does not exist: $($script:ExePath)" 1
 } else {
-    $settings = New-SoakSettings $remotePort ($script:RecordFolder.Replace('\', '/')) $streamServer $streamKey (-not $NoVerticalRecord) $script:Ffmpeg
+    $settings = New-SoakSettings $remotePort ($script:RecordFolder.Replace('\', '/')) $streamServer $streamKey (-not $NoVerticalRecord) $script:Ffmpeg ($ReplayPreset -eq "soak") $ReplaySeconds ($ReplayPreset -eq "soak")
     $collection = New-SoakCollection
     $settingsJson = ($settings | ConvertTo-Json -Depth 20)
     $collectionJson = ($collection | ConvertTo-Json -Depth 20)
 
-    [System.IO.File]::WriteAllText((Join-Path $script:ProfileDir "profiles\Default.json"), $settingsJson, $Utf8NoBom)
-    [System.IO.File]::WriteAllText((Join-Path $script:ProfileDir "collections\Default.json"), $collectionJson, $Utf8NoBom)
-    [System.IO.File]::WriteAllText((Join-Path $script:ProfileDir "active.json"),
+    [System.IO.File]::WriteAllText((Join-Path $script:LibraryDir "profiles\Default.json"), $settingsJson, $Utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $script:LibraryDir "collections\Default.json"), $collectionJson, $Utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $script:LibraryDir "active.json"),
         "{`"profile`":`"Default`",`"collection`":`"Default`"}`n", $Utf8NoBom)
     $seedSettingsPath = Join-Path $script:OutDir "seed-settings.json"
     $seedCollectionPath = Join-Path $script:OutDir "seed-collection.json"
@@ -2676,16 +3145,24 @@ if (-not (Test-Path -LiteralPath $script:ExePath -PathType Leaf)) {
             }
 
             $appEnv = @{
-                FERROUS_QT_PROFILE_DIR      = $script:ProfileDir
                 FERROUS_CONFIG_DIR          = $script:ConfigDir
                 FERROUS_LOG_DIR             = $script:EngineDir
-                QT_ASSUME_STDERR_HAS_CONSOLE = "1"
                 FERROUS_PERF_LOG            = "1"
                 FERROUS_GPU_STATS           = "1"
                 FERROUS_CAPTURE_STATS       = "1"
             }
-            $arguments = @("--window-size", "1440x860", "--theme", "graphite", "--settings", $seedSettingsPath)
-            if ($StudioMode) { $arguments += "--studio-mode" }
+            if ($script:ShellName -eq "qt") {
+                # The Qt shell reads its profile store itself and logs to stderr; the classic app
+                # uses the engine's config dir only (same files, same library layout).
+                $appEnv.FERROUS_QT_PROFILE_DIR = $script:ProfileDir
+                $appEnv.QT_ASSUME_STDERR_HAS_CONSOLE = "1"
+            }
+            $arguments = if ($script:ShellName -eq "qt") {
+                @("--window-size", "1440x860", "--theme", "graphite", "--settings", $seedSettingsPath)
+            } else {
+                @()
+            }
+            if ($StudioMode -and $script:ShellName -eq "qt") { $arguments += "--studio-mode" }
             $argumentLine = ($arguments | ForEach-Object { Quote-Arg $_ }) -join " "
 
             $startParams = @{
@@ -2823,7 +3300,9 @@ if (-not $script:LaunchFailed) {
 
 # --- Verdict, reports, cleanup ---------------------------------------------
 
-if ($script:Checks.Count -eq 0) {
+if ($script:AppId -le 0) {
+    # The launch never happened (missing exe, refused, failed to start). Gates that only run after a
+    # launch would otherwise be absent, which reads like a pass; this is the one row that says so.
     Add-Check "setup" "FAIL" "nothing ran" "a run" "the harness did not reach the launch" 1
 }
 try {

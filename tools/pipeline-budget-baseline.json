@@ -42,6 +42,15 @@
     "passesAbsolutePerFrame": 0.0,
     "damageAbsolutePercent": 5.0
   },
+  "accepted": [
+    {
+      "scene": "heavy",
+      "metric": "nv12PassesPerFrame",
+      "max": 2,
+      "reason": "L3: scaled JPEG Link is converted on the GPU instead of a BGRA read-back",
+      "doc": "docs/GPU-BUDGET.md#2"
+    }
+  ],
   "scenes": {
     "light": {
       "durationSeconds": 10,

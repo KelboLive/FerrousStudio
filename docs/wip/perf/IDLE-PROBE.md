@@ -19,6 +19,16 @@ the GPU, and what does the 1000 Hz pointer path add?**
 `mouse-sweep` deliberately reuses the `idle-open` window: the pair is measured in one process, so
 the delta is the pointer and not a second launch. The process is closed after the sweep.
 
+### The window the sweep uses
+
+`Process.MainWindowHandle` resolves to the tray wrapper's hidden message window (0x0 client), which
+is why earlier sweeps parked the cursor at (0,0) and never crossed the UI.
+`tools/lib/window.ps1` enumerates the process's top-level windows, keeps the visible ones with a
+non-empty client rect, prefers the exact title `Ferrous Studio` and otherwise takes the largest.
+`idle-probe.ps1`, `hover-probe.ps1` and `cursor-probe.ps1` all dot-source it and call
+`Wait-FerrousTopWindow`; a 0x0 client is a **FAIL** (exit 2), never a silent sweep over nothing
+(`cursor-probe`/`hover-probe` stop at setup if no real window is found).
+
 ### "preview closed" has no CLI flag
 
 `app/src/main.rs` understands only `--scan-vst3`. There is no command-line switch for the preview or
@@ -62,23 +72,27 @@ The log columns matter as much as the counters:
 - `readbacks`/`preview uploads/s` show whether the preview is being read back and re-uploaded, which
   is the §1 finding.
 
-## Expected result
+## Measured result (2026-12-08, 1440x860 client, 20 s phases)
 
-```
-idle-closed  GPU 0.0 %   (gate: mean <= 0.25 % PASS, <= 1.0 % WARN, above FAIL)
-idle-open    GPU the preview's cost (scene dependent; a static scene can also be ~0)
-mouse-sweep  GPU idle-open + the pointer cost (the reported spike was 3.9 % vs 0.0 %)
-```
+`UI redraws/s` is the app log's `UI redraws:` line over the sample window.
 
-`idle-open - idle-closed` is the preview's price; `mouse-sweep - idle-open` is the pointer's. Both
-are reported in `idle.json`/`idle.md` and neither is gated (the pointer finding is open; the tool
-must be able to show it without failing its own run).
+| scene (profile) | idle-closed GPU | idle-open GPU | mouse-sweep GPU | open - closed | sweep - open | idle-open redraws/s |
+|---|---|---|---|---|---|---|
+| static (all items removed) | 0.20 % | **0.14 %** | 13.25 % | -0.06 pp | **+13.11 pp** | 1.0 |
+| display capture | 0.12 % | 11.85 % | 19.76 % | +11.73 pp | +7.91 pp | 30.0 |
+| browser (local animated page) | 0.14 % | 9.03 % | 14.71 % | +8.88 pp | +5.68 pp | 30.0 |
 
-The preview cost in `idle-open` depends on the scene. With a display-capture source and the preview
-showing a live picture it is real; with an empty scene the canvas is a black rectangle and both idle
-means can be near 0. For the ledger's 3.9 % number, run it against a profile whose scene has a live
-source. The counter path itself is verified independently by `-SelfTest` (this PowerShell process
-reads 0 engines / 0.00 %, DWM reads 48 engines / ~0.6 % on this PC).
+The static row is the preview's own idle cost after the repaint gate: a still scene publishes an
+identical ring at the preview rate, so the ring serial alone is not a change signal; the shell
+compares it only while the shown scene can animate (capture, media, browser, test pattern, plugin,
+Link, or a nested scene containing one) and otherwise keeps a 1 Hz floor. A live scene keeps the
+preview's rate by design, so `idle-open` stays at 9–12 % when a source is moving and
+`UI redraws/s` is 30. A full-window pointer sweep adds the hover cost shown in the last two columns
+(50–55 redraws/s while the pointer moves).
+
+The browser scene is a `browser` source on `http://127.0.0.1:47873/` (a locally served animated
+page). This counter is the app's own pid: it covers the browser capture + compose + preview window,
+while WebView2's render runs in a separate `msedgewebview2.exe` process and is not included.
 
 ## Gates and output
 
@@ -88,8 +102,9 @@ reads 0 engines / 0.00 %, DWM reads 48 engines / ~0.6 % on this PC).
 | `<OutDir>\idle.md` | the same numbers as tables, the command, and the verdict line |
 | `<OutDir>\samples.csv` | every 1 s sample, all phases (`phase,time,gpu_pct,gpu_max_engine_pct,gpu_engines,cpu_pct,ws_mb,dwm_gpu_pct`) |
 
-Exit codes: `0` PASS, `1` WARN, `2` FAIL (a gate), `3` setup (exe missing, no window, counters
-unreadable, app died), `4` refused (another `ferrous.exe` or another probe holds the lock).
+Exit codes: `0` PASS, `1` WARN, `2` FAIL (a gate, including a 0x0 window client), `3` setup (exe
+missing, counters unreadable, app died), `4` refused (another `ferrous.exe` or another probe holds
+the lock).
 
 The tool refuses to start while another `ferrous.exe` is live: a second instance draws on the same
 GPU and its window would confuse the per-process/foreground reading. Close other GPU-heavy apps
@@ -118,11 +133,18 @@ pwsh -File tools/idle-probe.ps1 -SelfTest
 
 ## Validation state
 
-- PowerShell parser: clean.
-- `-DryRun`: resolves the exe (1.1.6, 67.5 MB), the timings and the launch line; writes nothing.
-- `-SelfTest`: GPU Engine category present (483 instances), this PowerShell pid → 0 engines,
-  0.00 %, DWM (positive control) → 48 engines, 0.45–0.73 % over two samples; the profile clone takes
-  `preview_enabled=false` and the clone is deleted.
-- The app run itself is the operator's: the display is held for other work, so the numbers above are
-  from the counter self-test, not from a phase. Run the command in §Commands and the ledger row gets
-  its before/after.
+- PowerShell parser: clean on `idle-probe.ps1`, `hover-probe.ps1`, `cursor-probe.ps1` and
+  `lib/window.ps1`; `-DryRun` resolves the exe, timings and launch line and writes nothing.
+- Window lookup: the helper finds the real 1440x860 `Ferrous Studio` client (the tray's 0x0 message
+  window is excluded); the `window client` gate reads `closed 1440x860, open 1440x860,
+  sweep 1440x860`.
+- Three measured runs on 2026-12-08 (this table, `-Minutes 1`): static, display capture, browser.
+  The pointer sweep reached 941–953 `SetCursorPos` calls/s and crossed the client rect; the pointer
+  cost is reported as INFO.
+- `hover-probe.ps1` with the shared helper: `window: 1440x860`, idle 6.90 % → hover 8.52 %
+  (**+1.62 pp** mean) over the dwell points.
+- `cursor-probe.ps1` with the shared helper: finds the window, monitor `0,0 2560x1392`, sweeps
+  `2280,20 260x260` at 200 calls/s; the run reported the profile's expected setup failure because the
+  active scene uses a WGC Display Capture and the probe needs a DXGI source.
+- `-SelfTest` unchanged: the GPU Engine category is present, this PowerShell pid reads 0 engines /
+  0.00 %, DWM is the positive control, and the profile clone takes `preview_enabled=false`.

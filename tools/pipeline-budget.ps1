@@ -36,11 +36,32 @@
 # the scene list it measured; comparing an unrecorded scene is refused, while a
 # deliberate subset (-Scenes light) is still allowed.
 #
+# Accepted trades ("this increase was proven and taken"). A baseline may carry an
+# `accepted` array; each entry is
+#
+#   { "scene": "heavy", "metric": "nv12PassesPerFrame", "max": 2,
+#     "reason": "L3: scaled JPEG Link is converted on the GPU instead of a BGRA read-back",
+#     "doc": "docs/GPU-BUDGET.md#2" }
+#
+# and it turns ONE currently-failing gated check of that scene into `accepted`
+# (exit 0) -- never disables the check:
+#   * scene and metric must match exactly (metric is one of the gated camelCase
+#     keys listed in $AcceptedMetrics below); a typo is a configuration error,
+#     not a silently ignored entry;
+#   * `reason` must be non-empty;
+#   * `doc` must point at a file under docs/ that exists AND contains the exact
+#     marker "pipeline-budget:accepts <scene>/<metric>", so the document the entry
+#     cites really states this trade;
+#   * `max` caps the measured value: above it the check is still a regression;
+#   * a check with no accepted entry still fails as before, and two entries for
+#     the same scene+metric are a configuration error.
+#
 # Exit codes:
-#   0  clean (or baseline updated, or -DryRun/-Help succeeded)
-#   2  regression against the baseline
+#   0  clean (or baseline updated, or -DryRun/-Help succeeded, or only accepted
+#      trades failed)
+#   2  at least one unaccepted regression against the baseline
 #   1  tool/configuration error (bench failed, baseline missing/corrupt/pending,
-#      scene list mismatch, wrong GPU)
+#      scene list mismatch, wrong GPU, invalid accepted entry)
 #
 # The baseline is machine-specific. Regenerate it with -Update when the GPU,
 # driver, OS/power profile, bench duration or render_bench scene definitions
@@ -169,6 +190,10 @@ $Scenes = @($Scenes | Select-Object -Unique)
 $inv = [Globalization.CultureInfo]::InvariantCulture
 [Threading.Thread]::CurrentThread.CurrentCulture = $inv
 [Threading.Thread]::CurrentThread.CurrentUICulture = $inv
+# UTF-8 output: the accepted-trade label carries a section sign ("GPU-BUDGET §2"),
+# which a CP437/CP850 console would otherwise write as 0x15 into a redirected
+# artefact (evidence.ps1 captures this script's stdout).
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 function Format-Metric([double]$Value, [string]$Format = '0.00') {
@@ -530,6 +555,123 @@ function Invoke-RenderBench {
     }
 }
 
+# The gated metrics an accepted entry may name: the camelCase key (what the
+# baseline's `accepted` list uses) -> the check name the gate prints. Only
+# gated checks are listed; accepting an info/n\/a check would do nothing.
+$AcceptedMetrics = [ordered]@{
+    workMeanMs                = 'work mean (ms)'
+    composeGpuMeanMs          = 'compose GPU mean (ms)'
+    composePassesPerFrame     = 'compose passes/frame'
+    filterPassesPerFrame      = 'filter passes/frame'
+    nv12PassesPerFrame        = 'NV12 passes/frame'
+    sourceNv12PassesPerFrame  = 'source NV12 passes/frame'
+    canvasCopiesPerFrame      = 'canvas copies/frame'
+    encoderSlotCopiesPerFrame = 'encoder slot copies/frame'
+    repeatCopiesPerFrame      = 'repeat copies/frame'
+    readbacksPerFrame         = 'readbacks/frame'
+    vpBlitsPerFrame           = 'VP blits/frame'
+    damageTilesPercent        = 'damage tiles %'
+    encoderSessions           = 'encoder sessions'
+    encodeSubmitsPerFrame     = 'encode submits/frame'
+}
+
+# The one checkable claim a `doc` must make: the exact marker for this entry.
+function Get-AcceptedMarker([string]$Scene, [string]$Metric) {
+    return "pipeline-budget:accepts $Scene/$Metric"
+}
+
+# A short label for the report, derived from the entry: the doc's file name, its
+# #anchor as a section sign, and the reason's leading tag ("L3: ..." -> "L3").
+function Get-AcceptedLabel($Entry) {
+    $doc = [string]$Entry.doc
+    $parts = $doc -split '#', 2
+    $name = if ($parts[0]) { [IO.Path]::GetFileNameWithoutExtension($parts[0]) } else { 'docs' }
+    $anchor = if ($parts.Count -gt 1 -and $parts[1]) { ' §' + $parts[1] } else { '' }
+    $tag = ''
+    $reason = [string]$Entry.reason
+    $colon = $reason.IndexOf(':')
+    if ($colon -gt 0 -and $colon -le 12) { $tag = ': ' + $reason.Substring(0, $colon).Trim() }
+    return ('{0}{1}{2}' -f $name, $anchor, $tag)
+}
+
+# Validates the baseline's `accepted` array. Returns the list of problems; an
+# empty list means every entry is well-formed, names a measured scene and a
+# gated metric, caps its value, and cites a docs file that carries the marker.
+function Test-AcceptedEntries {
+    param(
+        [object[]]$Entries,
+        [string[]]$Scenes,
+        [string]$RepoRootPath
+    )
+
+    $errors = [System.Collections.Generic.List[string]]::new()
+    if ($null -eq $Entries) { return ,@() }
+    $index = 0
+    $seen = @{}
+    foreach ($entry in @($Entries)) {
+        $index++
+        $label = "accepted[$index]"
+        if ($null -eq $entry -or $entry -is [string] -or $entry -is [ValueType]) {
+            $errors.Add("$label is not an object")
+            continue
+        }
+        $scene = if ($entry.PSObject.Properties['scene']) { [string]$entry.scene } else { '' }
+        $metric = if ($entry.PSObject.Properties['metric']) { [string]$entry.metric } else { '' }
+        if (-not $scene) {
+            $errors.Add("$label has no scene")
+        } elseif ($scene -in $ProjectorKnownScenes) {
+            $errors.Add("$label scene '$scene' is a projector feature row, not a gated baseline row")
+        } elseif ($Scenes -notcontains $scene) {
+            $errors.Add("$label scene '$scene' is not a baseline scene (have: $($Scenes -join ', '))")
+        }
+        if (-not $metric) {
+            $errors.Add("$label has no metric")
+        } elseif (-not $AcceptedMetrics.Contains($metric)) {
+            $errors.Add("$label metric '$metric' is not a gated metric (use one of: $($AcceptedMetrics.Keys -join ', '))")
+        }
+        if (-not $entry.PSObject.Properties['max']) {
+            $errors.Add("$label has no max")
+        } else {
+            $value = $entry.max
+            $numeric = $value -is [int] -or $value -is [long] -or $value -is [double] -or $value -is [decimal]
+            if (-not $numeric -or [double]::IsNaN([double]$value) -or
+                [double]::IsInfinity([double]$value) -or [double]$value -lt 0) {
+                $errors.Add("$label max must be a finite number >= 0")
+            }
+        }
+        $reason = if ($entry.PSObject.Properties['reason']) { [string]$entry.reason } else { '' }
+        if (-not $reason.Trim()) { $errors.Add("$label has no reason") }
+        $doc = if ($entry.PSObject.Properties['doc']) { [string]$entry.doc } else { '' }
+        if (-not $doc.Trim()) {
+            $errors.Add("$label has no doc")
+        } else {
+            $filePart = ($doc -split '#', 2)[0]
+            if ($filePart -notmatch '^docs[\\/]') {
+                $errors.Add("$label doc '$doc' must point at a file under docs/")
+            } else {
+                $full = Join-Path $RepoRootPath $filePart
+                if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                    $errors.Add("$label doc '$doc' does not exist on disk ($full)")
+                } elseif ($scene -and $metric) {
+                    $marker = Get-AcceptedMarker $scene $metric
+                    $text = Get-Content -LiteralPath $full -Raw
+                    if ($text -notlike "*$marker*") {
+                        $errors.Add("$label doc '$doc' does not contain the marker '$marker'")
+                    }
+                }
+            }
+        }
+        if ($scene -and $metric) {
+            $key = "$scene/$metric"
+            if ($seen.ContainsKey($key)) {
+                $errors.Add("$label duplicates an accepted entry for $key")
+            }
+            $seen[$key] = $true
+        }
+    }
+    return ,@($errors)
+}
+
 function ConvertTo-BaselineScene($Row) {
     return [ordered]@{
         durationSeconds     = [int]$Row.DurationSeconds
@@ -595,7 +737,11 @@ function New-BaselineDocument {
         [int]$Runs,
         [string]$PriorityClass,
         [int]$Retries,
-        [int]$MaxCpuLoad
+        [int]$MaxCpuLoad,
+        # The `accepted` array from the existing baseline (or empty). Accepted
+        # trades are a document, not a measurement: -Update preserves them
+        # after validating them against the new scene list.
+        [object[]]$Accepted = @()
     )
 
     $sceneMap = [ordered]@{}
@@ -644,6 +790,7 @@ function New-BaselineDocument {
             passesAbsolutePerFrame = $PassTolerance
             damageAbsolutePercent = $DamageTolerancePct
         }
+        accepted        = @($Accepted)
         scenes          = $sceneMap
     }
 }
@@ -673,7 +820,9 @@ function New-Check {
         # Minimum: fail when Current is below Limit (a coverage/fabric floor,
         # e.g. the encode scene must keep its NVENC session and submits), instead
         # of the usual maximum-increase check.
-        [switch]$Minimum
+        [switch]$Minimum,
+        # The camelCase key an `accepted` entry names ('' for info-only checks).
+        [string]$Metric = ''
     )
 
     $ok = $true
@@ -694,6 +843,7 @@ function New-Check {
         Gate       = $Gate
         Applicable = $Applicable
         Minimum    = [bool]$Minimum
+        Metric     = $Metric
         Ok         = $ok
     }
 }
@@ -865,8 +1015,18 @@ for a pending or absent requested scene and prints the exact -Update command tha
 records it. A baseline records the scene list it measured; an unrecorded requested
 scene is refused, while a deliberate subset (e.g. -Scenes light) is allowed.
 
-Exit codes: 0 clean/updated/dry-run ok, 2 regression, 1 tool/config/baseline error.
-See docs/PIPELINE-BUDGET.md.
+Accepted trades: the baseline may carry an `accepted` array that excuses ONE
+failing gated check of one scene up to a cap, e.g.
+  { "scene": "heavy", "metric": "nv12PassesPerFrame", "max": 2,
+    "reason": "L3: ...", "doc": "docs/GPU-BUDGET.md#2" }
+The scene and metric must match exactly, `reason` must be non-empty, `max` caps the
+measured value, and the doc must exist under docs/ and contain the marker
+"pipeline-budget:accepts <scene>/<metric>". An entry never disables a check: above
+the cap it is a regression, and a check with no entry still fails. -Update keeps
+the list. See docs/PIPELINE-BUDGET.md ("Accepted trades").
+
+Exit codes: 0 clean/updated/dry-run ok/accepted-only, 2 unaccepted regression,
+1 tool/config/baseline error. See docs/PIPELINE-BUDGET.md.
 '@
     exit 0
 }
@@ -921,6 +1081,7 @@ try {
     } else {
         Write-Host "  mode:     compare"
     }
+    $acceptedEntries = @()
 
     if (-not $Update -and $baselineSceneList.Count -gt 0) {
         if (-not (Test-Path -LiteralPath $baselineFull)) {
@@ -939,6 +1100,19 @@ try {
         }
         if (-not $baseline.PSObject.Properties['scenes'] -or -not $baseline.scenes) {
             throw "baseline has no scenes: $baselineFull"
+        }
+
+        # Accepted trades: validate before any comparison, so a typo or a stale
+        # doc marker is a configuration error, not a silently ignored entry.
+        $acceptedEntries = @()
+        if ($baseline.PSObject.Properties['accepted'] -and $baseline.accepted) {
+            $acceptedEntries = @($baseline.accepted)
+            $acceptedErrors = Test-AcceptedEntries -Entries $acceptedEntries `
+                -Scenes @($baseline.scenes.PSObject.Properties.Name) -RepoRootPath $RepoRoot
+            if ($acceptedErrors.Count -gt 0) {
+                throw ("baseline accepted list is invalid (docs/PIPELINE-BUDGET.md):`n  " + ($acceptedErrors -join "`n  "))
+            }
+            Write-Host ("  accepted: {0} documented, capped trade(s); accepted entries never disable a check" -f $acceptedEntries.Count)
         }
 
         $adapters = @(Get-GpuAdapters)
@@ -1034,6 +1208,15 @@ try {
         } else {
             Write-Host "  baseline: not consulted; every requested scene is a projector feature row."
         }
+        if ($acceptedEntries.Count -gt 0) {
+            Write-Host ("  accepted: {0} capped trade(s) in the baseline:" -f $acceptedEntries.Count)
+            foreach ($entry in $acceptedEntries) {
+                Write-Host ("    {0} {1} <= {2} - {3} [{4}] ({5})" -f `
+                    $entry.scene, $entry.metric, $entry.max, $entry.reason, $entry.doc, (Get-AcceptedLabel $entry))
+            }
+        } else {
+            Write-Host "  accepted: none (every regression must fail)"
+        }
         foreach ($scene in $sceneList) {
             Write-Host ("  plan: {0}" -f (Get-PlannedBenchCommand $scene $Seconds $benchExeFull))
         }
@@ -1106,6 +1289,24 @@ try {
     }
 
     if ($Update) {
+        # Accepted trades are a document, not a measurement: keep them (validated
+        # against the scene list being written) instead of dropping them on -Update.
+        $keepAccepted = @()
+        if (Test-Path -LiteralPath $baselineFull) {
+            try {
+                $oldBaseline = Get-Content -LiteralPath $baselineFull -Raw | ConvertFrom-Json
+            } catch {
+                throw "existing baseline is not valid JSON, so its accepted list cannot be preserved: $baselineFull ($($_.Exception.Message))"
+            }
+            if ($oldBaseline.PSObject.Properties['accepted'] -and $oldBaseline.accepted) {
+                $keepAccepted = @($oldBaseline.accepted)
+                $acceptedErrors = Test-AcceptedEntries -Entries $keepAccepted `
+                    -Scenes $baselineSceneList -RepoRootPath $RepoRoot
+                if ($acceptedErrors.Count -gt 0) {
+                    throw ("existing baseline accepted list is invalid (docs/PIPELINE-BUDGET.md):`n  " + ($acceptedErrors -join "`n  "))
+                }
+            }
+        }
         $hostInfo = Get-HostInfo
         $adapters = @(Get-GpuAdapters)
         $gpu = $null
@@ -1126,8 +1327,12 @@ try {
         }
         $document = New-BaselineDocument -Rows $rows -HostInfo $hostInfo -Gpu $gpu -Backend $backend `
             -Seconds $Seconds -Scenes $baselineSceneList -BenchCommand $benchCommand -Prebuilt ([bool]$benchExeFull) `
-            -Runs $Runs -PriorityClass $PriorityClass -Retries $Retries -MaxCpuLoad $MaxCpuLoad
+            -Runs $Runs -PriorityClass $PriorityClass -Retries $Retries -MaxCpuLoad $MaxCpuLoad `
+            -Accepted $keepAccepted
         Write-Baseline -Path $baselineFull -Document $document
+        if ($keepAccepted.Count -gt 0) {
+            Write-Host ("  kept {0} accepted trade(s) (docs/PIPELINE-BUDGET.md)" -f $keepAccepted.Count)
+        }
 
         Write-Host ""
         foreach ($row in $rows) {
@@ -1156,6 +1361,8 @@ try {
         $exitCode = 0
     } else {
         $failures = [System.Collections.Generic.List[string]]::new()
+        # Accepted trades that were actually needed in this run (scene + metric + cap).
+        $acceptedUsed = [System.Collections.Generic.List[object]]::new()
 
         foreach ($row in $rows) {
             if ($row.Scene -in $ProjectorKnownScenes) {
@@ -1196,38 +1403,38 @@ try {
                 $workApplicable = $false
             }
             $checks.Add((New-Check 'work mean (ms)' ([double]$b.workMs.mean) $row.WorkMeanMs `
-                ([double]$b.workMs.mean * (1.0 + $WorkTolerance)) $workLimitText '0.00' $true $workApplicable))
+                ([double]$b.workMs.mean * (1.0 + $WorkTolerance)) $workLimitText '0.00' $true $workApplicable -Metric 'workMeanMs'))
             $checks.Add((New-Check 'work p95 (ms)' ([double]$b.workMs.p95) $row.WorkP95Ms `
                 ([double]$b.workMs.p95 * (1.0 + $WorkTolerance)) $workLimitText '0.00' $false))
             $checks.Add((New-Check 'work max (ms)' ([double]$b.workMs.max) $row.WorkMaxMs 0 '' '0.00' $false))
             $checks.Add((New-Check 'compose GPU mean (ms)' ([double]$b.composeGpuMs.mean) $row.ComposeGpuMeanMs `
                 ([double]$b.composeGpuMs.mean + $ComposeToleranceMs) `
-                ('+' + (Format-Metric $ComposeToleranceMs '0.00') + ' ms') '0.00' $true $workApplicable))
+                ('+' + (Format-Metric $ComposeToleranceMs '0.00') + ' ms') '0.00' $true $workApplicable -Metric 'composeGpuMeanMs'))
             $checks.Add((New-Check 'compose GPU p95 (ms)' ([double]$b.composeGpuMs.p95) $row.ComposeGpuP95Ms 0 '' '0.00' $false))
             $checks.Add((New-Check 'compose passes/frame' ([double]$b.pipe.composePasses) $row.ComposePassesPerFrame `
-                ([double]$b.pipe.composePasses + $PassTolerance) (Format-Delta $PassTolerance '/frame')))
+                ([double]$b.pipe.composePasses + $PassTolerance) (Format-Delta $PassTolerance '/frame') -Metric 'composePassesPerFrame'))
             $checks.Add((New-Check 'filter passes/frame' ([double]$b.pipe.filterPasses) $row.FilterPassesPerFrame `
-                ([double]$b.pipe.filterPasses + $PassTolerance) (Format-Delta $PassTolerance '/frame')))
+                ([double]$b.pipe.filterPasses + $PassTolerance) (Format-Delta $PassTolerance '/frame') -Metric 'filterPassesPerFrame'))
             $checks.Add((New-Check 'NV12 passes/frame' ([double]$b.pipe.nv12Passes) $row.Nv12PassesPerFrame `
-                ([double]$b.pipe.nv12Passes + $PassTolerance) (Format-Delta $PassTolerance '/frame')))
+                ([double]$b.pipe.nv12Passes + $PassTolerance) (Format-Delta $PassTolerance '/frame') -Metric 'nv12PassesPerFrame'))
             $checks.Add((New-Check 'source NV12 passes/frame' ([double]$b.pipe.sourceNv12Passes) $row.SourceNv12PassesPerFrame `
-                ([double]$b.pipe.sourceNv12Passes + $PassTolerance) (Format-Delta $PassTolerance '/frame')))
+                ([double]$b.pipe.sourceNv12Passes + $PassTolerance) (Format-Delta $PassTolerance '/frame') -Metric 'sourceNv12PassesPerFrame'))
             $checks.Add((New-Check 'canvas copies/frame' ([double]$b.pipe.canvasCopies) $row.CanvasCopiesPerFrame `
-                ([double]$b.pipe.canvasCopies + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+                ([double]$b.pipe.canvasCopies + $CopyTolerance) (Format-Delta $CopyTolerance '/frame') -Metric 'canvasCopiesPerFrame'))
             $slotBaseline = $null
             if ($b.pipe.PSObject.Properties['slotCopies'] -and $null -ne $b.pipe.slotCopies) {
                 $slotBaseline = [double]$b.pipe.slotCopies
             }
             if ($null -ne $slotBaseline -and $null -ne $row.EncoderSlotCopiesPerFrame) {
                 $checks.Add((New-Check 'encoder slot copies/frame' $slotBaseline $row.EncoderSlotCopiesPerFrame `
-                    ($slotBaseline + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+                    ($slotBaseline + $CopyTolerance) (Format-Delta $CopyTolerance '/frame') -Metric 'encoderSlotCopiesPerFrame'))
             }
             $checks.Add((New-Check 'repeat copies/frame' ([double]$b.pipe.repeatCopies) $row.RepeatCopiesPerFrame `
-                ([double]$b.pipe.repeatCopies + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+                ([double]$b.pipe.repeatCopies + $CopyTolerance) (Format-Delta $CopyTolerance '/frame') -Metric 'repeatCopiesPerFrame'))
             $checks.Add((New-Check 'readbacks/frame' ([double]$b.pipe.readbacks) $row.ReadbacksPerFrame `
-                ([double]$b.pipe.readbacks + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+                ([double]$b.pipe.readbacks + $CopyTolerance) (Format-Delta $CopyTolerance '/frame') -Metric 'readbacksPerFrame'))
             $checks.Add((New-Check 'VP blits/frame' ([double]$b.pipe.vpBlits) $row.VpBlitsPerFrame `
-                ([double]$b.pipe.vpBlits + $CopyTolerance) (Format-Delta $CopyTolerance '/frame')))
+                ([double]$b.pipe.vpBlits + $CopyTolerance) (Format-Delta $CopyTolerance '/frame') -Metric 'vpBlitsPerFrame'))
 
             # Encoder fabric floor: a baseline that exercised NVENC must keep its
             # session and submits. Without this, a failed NVENC start (the scene
@@ -1240,7 +1447,7 @@ try {
             if ($sessionBaseline -gt 0) {
                 $checks.Add((New-Check -Name 'encoder sessions' -Baseline $sessionBaseline `
                     -Current ([double]$row.EncoderSessions) -Limit $sessionBaseline `
-                    -LimitText ('>= ' + (Format-Metric $sessionBaseline '0')) -Format '0' -Minimum))
+                    -LimitText ('>= ' + (Format-Metric $sessionBaseline '0')) -Format '0' -Minimum -Metric 'encoderSessions'))
             }
             $encodeSubmitBaseline = 0.0
             if ($b.pipe.PSObject.Properties['encodeSubmits'] -and $null -ne $b.pipe.encodeSubmits) {
@@ -1249,13 +1456,13 @@ try {
             if ($encodeSubmitBaseline -gt 0) {
                 $checks.Add((New-Check -Name 'encode submits/frame' -Baseline $encodeSubmitBaseline `
                     -Current $row.EncodeSubmitsPerFrame -Limit $encodeSubmitBaseline `
-                    -LimitText ('>= ' + (Format-Metric $encodeSubmitBaseline '0.00')) -Format '0.00' -Minimum))
+                    -LimitText ('>= ' + (Format-Metric $encodeSubmitBaseline '0.00')) -Format '0.00' -Minimum -Metric 'encodeSubmitsPerFrame'))
             }
 
             $damageApplicable = ([int]$b.pipe.damageTileFrames -gt 0)
             $checks.Add((New-Check 'damage tiles %' ([double]$b.pipe.damageTilesPercent) $row.DamageTilesPercent `
                 ([double]$b.pipe.damageTilesPercent + $DamageTolerancePct) `
-                ('+' + (Format-Metric $DamageTolerancePct '0.0') + ' pp') '0.00' $true $damageApplicable))
+                ('+' + (Format-Metric $DamageTolerancePct '0.0') + ' pp') '0.00' $true $damageApplicable -Metric 'damageTilesPercent'))
 
             foreach ($check in $checks) {
                 $status = if (-not $check.Gate) {
@@ -1267,14 +1474,51 @@ try {
                 } else {
                     'REGRESSION'
                 }
+                $note = ''
+                if ($status -eq 'REGRESSION' -and $check.Metric) {
+                    $entry = @($acceptedEntries | Where-Object {
+                        $_.scene -eq $row.Scene -and $_.metric -eq $check.Metric
+                    }) | Select-Object -First 1
+                    if ($entry) {
+                        $cap = [double]$entry.max
+                        if ($check.Current -le ($cap + 1e-9)) {
+                            $status = Get-AcceptedLabel $entry
+                            $note = ("{0} (cap {1}) - {2}" -f $check.Name, (Format-Metric $cap $check.Format), $entry.reason)
+                            $acceptedUsed.Add([pscustomobject]@{
+                                Scene    = $row.Scene
+                                Metric   = $check.Metric
+                                Name     = $check.Name
+                                Baseline = $check.Baseline
+                                Current  = $check.Current
+                                Max      = $cap
+                                Format   = $check.Format
+                                Reason   = $entry.reason
+                                Doc      = $entry.doc
+                                Label    = $status
+                            })
+                        } else {
+                            $status = 'REGRESSION (above accepted cap)'
+                            $failures.Add(("scene {0}: {1} = {2} is above its accepted cap {3} ({4}) [{5}]" -f `
+                                $row.Scene,
+                                $check.Name,
+                                (Format-Metric $check.Current $check.Format),
+                                (Format-Metric $cap $check.Format),
+                                $entry.reason,
+                                $entry.doc))
+                        }
+                    }
+                }
                 Write-Host ("  {0,-28} base {1,9}  now {2,9}  limit {3,-16} {4}" -f `
                     $check.Name,
                     (Format-Metric $check.Baseline $check.Format),
                     (Format-Metric $check.Current $check.Format),
                     $check.LimitText,
                     $status)
+                if ($note) {
+                    Write-Host ("    accepted: {0}" -f $note)
+                }
 
-                if ($check.Gate -and $check.Applicable -and -not $check.Ok) {
+                if ($check.Gate -and $check.Applicable -and -not $check.Ok -and $status -eq 'REGRESSION') {
                     $failures.Add(("scene {0}: {1} = {2} (limit {3}, baseline {4})" -f `
                         $row.Scene,
                         $check.Name,
@@ -1342,6 +1586,24 @@ try {
         }
 
         Write-Host ""
+        if ($acceptedUsed.Count -gt 0) {
+            Write-Host ("ACCEPTED ({0}):" -f $acceptedUsed.Count)
+            foreach ($a in $acceptedUsed) {
+                Write-Host ("  scene {0}: {1} = {2} (accepted cap {3}, baseline {4}) - {5} [{6}]" -f `
+                    $a.Scene, $a.Name, (Format-Metric $a.Current $a.Format), (Format-Metric $a.Max $a.Format),
+                    (Format-Metric $a.Baseline $a.Format), $a.Reason, $a.Doc)
+            }
+            Write-Host "  Accepted entries are documented, capped trades (docs/PIPELINE-BUDGET.md); the check is not disabled."
+        }
+        $measuredScenes = @($rows | Where-Object { $_.Scene -notin $ProjectorKnownScenes } | ForEach-Object { $_.Scene })
+        $unusedAccepted = @($acceptedEntries | Where-Object {
+            $e = $_
+            ($measuredScenes -contains $e.scene) -and
+            -not ($acceptedUsed | Where-Object { $_.Scene -eq $e.scene -and $_.Metric -eq $e.metric })
+        })
+        if ($unusedAccepted.Count -gt 0) {
+            Write-Host ("  note: accepted entries not needed in this run: {0}" -f (($unusedAccepted | ForEach-Object { "$($_.scene)/$($_.metric)" }) -join ', ')) -ForegroundColor Yellow
+        }
         if ($failures.Count -gt 0) {
             Write-Host ("REGRESSIONS ({0}):" -f $failures.Count) -ForegroundColor Red
             foreach ($failure in $failures) {
@@ -1349,11 +1611,14 @@ try {
             }
             Write-Host ""
             Write-Host "FAIL: pipeline budget regressed."
-            Write-Host "Do not lower the baseline to pass; prove the change against docs/GPU-BUDGET.md."
+            Write-Host "Do not lower the baseline to pass; prove the change against docs/GPU-BUDGET.md,"
+            Write-Host "or record it as an accepted trade (max + reason + docs marker; docs/PIPELINE-BUDGET.md)."
             Write-Host ("Ran {0} scene(s) in {1:N1} s." -f $rows.Count, $totalSw.Elapsed.TotalSeconds)
             $exitCode = 2
         } else {
-            Write-Host ("PASS: no regressions in {0} scene(s); ran in {1:N1} s." -f $rows.Count, $totalSw.Elapsed.TotalSeconds)
+            $acceptedText = if ($acceptedUsed.Count -gt 0) { ' ({0} accepted)' -f $acceptedUsed.Count } else { '' }
+            Write-Host ("PASS: no unaccepted regressions in {0} scene(s){1}; ran in {2:N1} s." -f `
+                $rows.Count, $acceptedText, $totalSw.Elapsed.TotalSeconds)
             $exitCode = 0
         }
     }

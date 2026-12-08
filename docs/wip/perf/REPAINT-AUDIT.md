@@ -20,7 +20,11 @@ carries the scenario that would produce it. Line numbers are against the working
 Three facts follow directly and drive the whole ranking:
 
 1. **The pointer is not the cost.** A 1000 Hz sweep adds nothing measurable; the background loop is
-   already running at its maximum achievable rate, so extra input cannot raise it.
+   already running at its maximum achievable rate, so extra input cannot raise it. **Superseded
+   2026-12-08:** that sweep was taken against a 0x0 helper window and never crossed the UI. With the
+   real 1440x860 window the same sweep adds **+13.11 pp and 51.2 redraws/s**; the cause is the app's
+   own unconditional pointer wake, not egui's hover logic. A 20 Hz sampled wake costs **~2.3 pp**
+   (measured full-window floor), so the pointer is worth the rule but not the per-move wake. See §10.
 2. **Every redraw costs the same ~3.2 ms of GPU.** 4.84 % of a 20 s window = 0.97 GPU-seconds; at
    15 redraws/s that is 300 frames, i.e. **≈3.2 ms GPU per present**, or **≈0.3 pp of mean GPU per
    redraw/s** (derived from the probe, ±50 %). The lever is therefore *the number of redraws*, not
@@ -293,7 +297,7 @@ change / a thread wake, safe; "rate" = fires on a timer, audited above.
 |---|---|---|---|
 | `app.rs:88` (`FramePace::wake_in`) | `after` | preview frame, pointer, mixer — the one clock | **keep**, fix the floor (F5) |
 | `app.rs:454` (`set_frame_notify` → `pace.wake`) | `after` | **each published preview frame** — the pane's legitimate animation | keep |
-| `app.rs:461` (`set_pointer_wake`) | `after` ≤60 Hz | pointer motion, coalesced | keep |
+| `app.rs:461` (`set_pointer_wake`) | `after` ≤60 Hz | pointer motion, coalesced | replaced by `pointer_need` (§10): drag/tooltip immediate, tracker 20 Hz, poll 20 Hz, nothing while the window already draws faster than 25 Hz |
 | `app.rs:1087-1089` | `want_tick(250)` | a toast or a background output start pending | keep (visible only) |
 | `app.rs:1090-1091` | `want_tick(500)` | recording/streaming status counts up (bitrate, speed, time) | keep |
 | `app.rs:1198-1223` (`schedule_idle_tick`) | `after` | first pass `app.rs:1212` (edge); then GoXLR due (`3 s`, then `30 s`) with a 50 ms floor `app.rs:1217-1222` | keep |
@@ -345,8 +349,11 @@ These animate legitimately; gating them would be a product regression, not a sav
    (default = the UI cap, `app.rs:5956-5964`) and the existing 30 fps when unfocused — do not
    lower either without a product decision.
 2. **Pointer motion** (`app.rs:461`, `vendor/egui-winit/src/lib.rs:520-548`). Dragging, resizing,
-   hover feedback and the tooltip re-check (F10) must stay immediate-ish; the probe shows this path
-   costs nothing at idle.
+   hover feedback and the tooltip re-check (F10) must stay immediate-ish. **Updated 2026-12-08:** the
+   old "costs nothing" reading was the 0x0 window; the real sweep cost +13.11 pp at 30–60 Hz. The
+   gate in §10 keeps a drag immediate, a tooltip immediate, Eric at 20 Hz and everything else on a
+   20 Hz sample — so hover still appears on the next sampled frame (≤50 ms), but a moving pointer no
+   longer repaints at the frame cap.
 3. **Recording/streaming status** (`app.rs:1090-1091`) and the toasts' countdown/expiry
    (`app.rs:1082-1089`). A running encoder's bitrate/speed/timecode must tick, and a toast must
    appear and disappear on time.
@@ -394,3 +401,112 @@ These animate legitimately; gating them would be a product regression, not a sav
 > edge wake from the audio thread), fix the clock to schedule from *now*, withdraw the A/B ring when
 > `preview_enabled` is false, and slow the Stats/Performance docks to the 1 s their data actually
 > changes at.
+
+---
+
+## 10. The pointer path (measured 2026-12-08, supersedes the "pointer is not the cost" reading)
+
+### 10.1 The measurement that changed the conclusion
+
+The earlier sweep used `Process.MainWindowHandle`, which the tray wrapper resolves to a 0x0 helper
+window: the cursor was parked at (0,0) and never crossed the UI. `tools/lib/window.ps1` now finds the
+real 1440x860 `Ferrous Studio` top-level window and the probe fails (exit 2) on a 0x0 client.
+
+| run | idle-open | sweep | delta | sweep `UI redraws/s` |
+|---|---|---|---|---|
+| real window, unconditional wake | 0.14 % | 13.25 % | **+13.11 pp** | **51.2** |
+| same build, pointer wake stretched to 1 s (diagnostic) | 0.18 % | 0.26 % | **+0.08 pp** | ~1–2 |
+| 10 Hz full-window floor (forced, see 10.4) | 1.09 % | 1.25 % | +0.16 pp | 10.0 |
+| 20 Hz full-window floor — the shipped poll cadence (forced; every phase sampled, so the sweep cannot add) | 2.53 % | 2.36 % | −0.17 pp (noise) | 19.6 |
+
+The 1 s diagnostic is the attribution: with the app's wake effectively gone, egui's hover,
+tooltips and animations add **nothing** to the sweep. The cost is `FramePace::pointer_wake`, called
+by `vendor/egui-winit` on **every** `CursorMoved` (the vendor gate coalesces to the frame cap, it
+does not gate on need). 51 redraws/s is that hook at the UI cap.
+
+### 10.2 Why a per-move hover hit test is not available here
+
+egui only sees the new pointer position in the **next frame** (`egui-winit` buffers
+`pending_pointer_pos`; `Context::begin_pass` hit-tests the last pass's `WidgetRects`). The app's
+wake hook runs before that, with no position and no public widget-rect accessor, so it cannot compare
+the hover id set per move without a vendor API change. The decision therefore has to be a **bounded
+sample**, not a per-move id test. The `InteractionSnapshot.hovered` set is still compared once per
+pass (`hover_ids` in `FerrousApp`) and passed to the decision; a change is drawn by the next sampled
+frame and deliberately does **not** escalate the rate — chasing every widget crossing would recreate
+the 30–60 Hz repaint.
+
+### 10.3 The rule (`pointer_need`)
+
+Inputs: last pass's hover change, any button down, a visible cursor-tracking widget (Eric), the
+measured frame gap, and time left to the next poll.
+
+| state | need |
+|---|---|
+| dragging | **Now** (window cap; a drag is never throttled) |
+| Eric's card visible and nothing else drawing | **After 50 ms** (20 Hz; his pupils are decorative, and his own animation already asks 16 ms) |
+| the window already draws faster than 25 Hz (`frame_gap < 40 ms`, e.g. a live preview at 33 ms) | **None** — those frames sample the pointer anyway |
+| otherwise | **After the remainder of the 50 ms poll** (20 Hz) |
+| poll already due | **Now** |
+
+A tooltip is not an input to this decision: egui schedules the tooltip frame itself at the delay
+(`vendor/egui/src/containers/tooltip.rs:436-441`, `request_repaint_after_secs(time_til_tooltip)`),
+and `request_repaint_after` keeps the earliest request, so the poll can never delay it. (An earlier
+draft carried a `pointer_tooltip` flag for this; nothing ever set it — egui's own deadline is the
+real mechanism, and the flag was removed rather than left asserting a branch that could not fire.)
+
+The 40 ms suppression is the key: a live preview (30 fps), a hover animation, a drag or Eric's 60 fps
+frames already deliver the pointer; adding pointer frames on top only duplicates them. A drag
+bypasses it. It sits just below the poll (40 ms = 25 Hz) so the poll's own 50 ms frames do not
+suppress the next poll. The 20 Hz poll is the floor for a still window, so hover entry is never more
+than 50 ms late (one poll interval); hover/tooltip deadlines then request their own follow-up frames
+from egui. 20 Hz rather than 10 Hz is a product call: on a 240 Hz display with a 1000 Hz mouse a
+100 ms sample reads as laggy, and the measured slope (~0.12 pp per redraw/s) prices the extra
+10 frames/s at ~1.2 pp — still a ~5.7x cut against 13.11 pp.
+
+### 10.4 The floor, measured
+
+A static preview was forced to repaint at exactly the poll cadence (`schedule_idle_tick`'s preview
+floor set to the interval for the measurement, then restored). Values are the **idle-closed** phase
+(preview off, so the number is the full-window frame itself, not the preview upload):
+
+```
+static preview,  50 ms full-window repaint (20 Hz): 2.28 % GPU mean, 19.6 UI redraws/s   <- shipped cadence
+static preview, 100 ms full-window repaint (10 Hz): 1.11 % GPU mean, 10.0 UI redraws/s
+static preview, 1 s floor (shipped):                0.13 % GPU mean,  1.0 UI redraws/s
+```
+
+(2.28 − 1.11) / 10 = **0.117 pp per redraw/s**, consistent with the earlier ~0.107 estimate. Every
+phase of a forced-floor run sampled at the forced cadence, including `idle-closed`, which is why
+those baselines sit above the 0.13 % shipped figure; the 10 Hz → 20 Hz difference is the clean lever.
+
+So the 20 Hz poll's frames cost **~2.3 pp** and the 10 Hz poll's cost **~1.1 pp**. 20 Hz was chosen:
+on a 240 Hz display with a 1000 Hz mouse, a 100 ms hover sample reads as laggy, and the extra
+~1.2 pp still leaves the sweep at roughly **+2.3 pp / 20 redraws/s** against **+13.11 pp / 51.2**
+today — a **5.7x** cut. Going to zero needs a per-move hit test (a vendor/egui-winit API change) or
+partial repaint; both are outside this lane.
+
+The expected sweep after the rule is therefore idle-open plus ~2.3 pp at ~20 redraws/s (or less when
+anything else is drawing: a live preview at 30 fps, a hover animation or Eric suppresses the poll
+entirely).
+
+### 10.5 Measurement status
+
+The real-sweep run of the new build is blocked by the desktop: a `PickerHost` "Windows Security"
+window (pid 31056, started 03:02) holds the foreground. `Set-AppForeground` cannot raise the app, the
+probe reports `window focused = False`, and the cursor moves land on the dialog, not the app — a run
+of the shipped build on 2026-12-08 measured `idle-closed 0.11 %`, `idle-open 0.12 %`, but the sweep
+phase still drew **1.0 redraws/s**, i.e. no pointer events were delivered, so its +0.03 pp is not
+evidence. The floor measurement above does not need focus and is valid; the sweep delta with the rule
+is owed. Finish it after the dialog is dismissed:
+
+```powershell
+pwsh -File tools/idle-probe.ps1 -Minutes 1 -ConfigDir <static-profile>
+```
+
+Expect `mouse-sweep - idle-open` around **+2.3 pp** and `UI redraws/s` around **20**, versus +13.11 pp /
+51.2 before. The `window client` gate must read 1440x860 for the sweep to count, and the sweep
+`UI redraws/s` must rise above 1 — if it does not, the pointer never reached the app and the run is
+invalid. The manual hover check rides the same session: park over a Controls button, a dock header
+and a source row (highlight within one poll, ≤50 ms), park for the tooltip delay, and drag a source
+(immediate — never polled). Any case that reads as laggier than the old immediate wake goes back to
+`PointerNeed::Now`; the rule makes that a one-line change per case.

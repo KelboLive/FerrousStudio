@@ -95,9 +95,58 @@ bench from producing a false regression; regenerate a timing baseline only on a 
 
 | Code | Meaning |
 |---|---|
-| `0` | Clean, or the baseline was updated successfully. |
-| `2` | A regression against the baseline. |
-| `1` | Tool/configuration error: bench failed, baseline missing/invalid, a pending or unrecorded scene, wrong GPU/driver, timeout. |
+| `0` | Clean, or the baseline was updated successfully, or the only failures were **accepted trades** (see below). |
+| `2` | At least one **unaccepted** regression against the baseline. |
+| `1` | Tool/configuration error: bench failed, baseline missing/invalid, a pending or unrecorded scene, wrong GPU/driver, timeout, or an invalid `accepted` entry. |
+
+### Accepted trades
+
+A change can be a deliberate, measured improvement that still adds a pass (or a copy). The gate
+cannot express "this one increase is the product decision" by lowering the baseline, so the baseline
+may carry an **`accepted`** list; each entry excuses **one** currently-failing gated check of one
+scene, and only up to a cap:
+
+```json
+"accepted": [
+  {
+    "scene": "heavy",
+    "metric": "nv12PassesPerFrame",
+    "max": 2,
+    "reason": "L3: scaled JPEG Link is converted on the GPU instead of a BGRA read-back",
+    "doc": "docs/GPU-BUDGET.md#2"
+  }
+]
+```
+
+The rules are strict, and they are validated **before** any comparison (a bad entry is exit `1`, not
+a silently ignored entry):
+
+- `scene` must be a recorded baseline scene (projector rows are feature measurements and are not
+  eligible), and `metric` must be one of the gated camelCase keys the script knows
+  (`workMeanMs`, `composeGpuMeanMs`, `composePassesPerFrame`, `filterPassesPerFrame`,
+  `nv12PassesPerFrame`, `sourceNv12PassesPerFrame`, `canvasCopiesPerFrame`,
+  `encoderSlotCopiesPerFrame`, `repeatCopiesPerFrame`, `readbacksPerFrame`, `vpBlitsPerFrame`,
+  `damageTilesPercent`, `encoderSessions`, `encodeSubmitsPerFrame`). A typo in either is an error.
+- `reason` must be non-empty; `doc` must point at a file under `docs/` that exists **and contains the
+  exact marker** `pipeline-budget:accepts <scene>/<metric>` — the checkable claim that the cited
+  document really states this trade. The `#2` anchor is for humans.
+- `max` caps the **measured** value: above it the check is still a regression (`REGRESSION (above
+  accepted cap)`). An accepted entry never disables a check, and a failing check with no entry still
+  fails as before. Two entries for the same scene+metric are an error.
+- `-Update` **preserves** the list (and validates it against the scene list being written); accepted
+  trades are a document, not a measurement, and are never rewritten from a run.
+
+Reporting: the row reads `accepted (GPU-BUDGET §2: L3)` instead of `REGRESSION`, a separate
+`ACCEPTED (n):` section lists each one with its cap, reason and doc, and the run exits `0` when every
+failure is accepted (`PASS: no unaccepted regressions in N scene(s) (1 accepted)`). Accepted entries
+that were not needed are reported as a hint (not a failure). `tools/evidence.ps1` records the same
+list in its budget artefact (`budget/accepted.json`), puts it in the stage note, and shows the
+scene's row as `PASS (accepted: <metric>)` — an accepted trade is a **PASS** in the evidence summary,
+not a WARN.
+
+The first entry is L3 (`docs/GPU-BUDGET.md` §2): a scaled or 4:4:4 Program JPEG Link is converted on
+the GPU instead of a BGRA read-back, so `heavy` gains two NV12 passes and loses a 8.29 MB/frame
+read-back (sender CPU −87 %, `render_bench` process CPU −70 %, picture better).
 
 ---
 
@@ -300,6 +349,15 @@ The JSON is the authoritative record; the table is a snapshot for readers.
     "scenes": ["light", "heavy", "4k", "static", "filters", "encode"]
   },
   "tolerances": { "workRelative": 0.2, "composeAbsoluteMs": 0.5, "copiesAbsolutePerFrame": 0, "passesAbsolutePerFrame": 0, "damageAbsolutePercent": 5 },
+  "accepted": [
+    {
+      "scene": "heavy",
+      "metric": "nv12PassesPerFrame",
+      "max": 2,
+      "reason": "L3: scaled JPEG Link is converted on the GPU instead of a BGRA read-back",
+      "doc": "docs/GPU-BUDGET.md#2"
+    }
+  ],
   "scenes": {
     "light": {
       "durationSeconds": 10,
@@ -340,7 +398,8 @@ The `pipe` object carries every counter the bench prints, including the ones not
 (`layerDraws`, `frameRepeats`, `idleHolds`, `skippedFrames`, `prefixMisses`, `prefixLayers`,
 `damageCanvasTiles`, VRAM pools). `encodeSubmits` is floor-gated when it is non-zero, `slotCopies`
 is gated as a copy counter when the baseline records it. Keeping the rest makes the baseline useful
-when a later change needs a new check.
+when a later change needs a new check. `accepted` is optional and documented in "Accepted trades"
+above; `-Update` preserves it.
 
 ---
 

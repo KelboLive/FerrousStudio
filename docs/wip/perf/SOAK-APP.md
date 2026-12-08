@@ -1,37 +1,44 @@
-# SOAK-APP — daily-driver harness for the Qt shell
+# SOAK-APP — daily-driver harness (classic app by default, Qt on request)
 
-`tools/soak-app.ps1` runs one real `ferrous_qt.exe` through a long, self-driving session and writes
-one report. A two-hour run is one command:
+`tools/soak-app.ps1` runs one real shell through a long, self-driving session and writes one report.
+A two-hour run is one command:
 
 ```powershell
 pwsh -File tools/soak-app.ps1 -Minutes 120 -Keep
 ```
 
+**It drives the shipping app by default.** `-Shell classic` (the default) launches
+`target\release\ferrous.exe`, the egui app in `app/`. `-Shell qt` launches
+`ui-qt\build\ferrous_qt.exe` instead, for the Qt parity work. `-Exe <path>` overrides either. Every
+soak report should be evidence about the binary that ships, which is why the default flipped on
+2026-12-08; the earlier reports in `D:\soak` (b2-*) were the Qt shell.
+
 The harness exists because of the 2026-12-07 packaged long run: the wrapper exited 1 while the app
 kept recording, and only the app's own hotkey finalised a 25.7-minute file
 (`docs/wip/ui-parity/HANDOFF.md`). Here the wrapper owns the process: it never returns while the app
-is alive, graceful close is a gate, a force kill is a FAIL, and an orphan `ferrous_qt` at the end is
-a FAIL. The old path is still useful as a recording check; this one is the session/health harness.
+is alive, graceful close is a gate, a force kill is a FAIL, and an orphan shell at the end is a FAIL.
 
 ## 1. What it drives
 
-There is no generic `--command` channel in `ui-qt/main.cpp`. The available flags are `--quit-after`,
-`--bench`, `--verify*`, `--screenshot`, `--hide-panel`/`--show-panel`, `--layout-file`, `--settings`
-and the global hotkey. `--verify` is evidence fixtures, not a session; `--quit-after` would make
-the app exit on its own, which is the opposite of this harness's lifetime rule. Neither is used.
+Both shells host the same **obs-websocket v5 server** (`crates/ferrous-remote*`; the classic app's
+is `app/src/remote.rs`). The throwaway profile seeds `remote.enabled = true` on a free loopback port
+with no password, so the harness connects as a normal obs-websocket client:
 
-The real command surface is the shell's **obs-websocket v5 server** (`ui-qt/remotebridge.cpp` +
-`crates/ferrous-remote*`). The throwaway profile seeds `remote.enabled = true` on a free loopback
-port with no password, so the harness connects as a normal obs-websocket client:
-
-| Cycle action | Request | Notes |
+| Cycle action | How | Notes |
 |---|---|---|
-| Scene switch | `SetCurrentProgramScene` | verified with `GetCurrentProgramScene` every cycle |
-| Transition | seeded per-scene override | the Qt host refuses `SetCurrentSceneTransition` (205); Cut / Fade 450 ms / Swipe 300 ms are set on the three seeded scenes, and the engine plays the incoming scene's transition on the switch |
+| Scene switch | `SetCurrentProgramScene` | verified with `GetCurrentProgramScene` every cycle (both shells) |
+| Transition | seeded per-scene override | neither shell implements `SetCurrentSceneTransition`; Cut / Fade 450 ms / Swipe 300 ms are set on the three seeded scenes, and the engine plays the incoming scene's transition on the switch |
 | Source visibility | `GetSceneItemList` + `SetSceneItemEnabled` | toggles the active scene's first item each cycle |
-| Recording | `StartRecord` / `StopRecord` (or the global hotkey) | every `-RecordEveryCycles` cycles, for `-RecordSeconds` |
-| Stream (optional) | `StartStream` / `StopStream` | `-StreamPreset loopback` only |
+| Recording | **global hotkey** (`Ctrl+Alt+Shift+F12`, SendInput) | every `-RecordEveryCycles` cycles, for `-RecordSeconds`; the remote `StartRecord`/`StopRecord` is available with `-RecordVia remote` |
+| Replay buffer | **global hotkeys** (`Ctrl+Alt+Shift+F11` toggle, `F10` save) | start, fill, two saves in one second, one after the ring wraps, stop — see §4 |
+| Stream (optional) | remote `StartStream` / `StopStream` | `-StreamPreset loopback` only |
 | Health | `GetStats`, `GetRecordStatus`, `GetStreamStatus` | every 5 s / while recording |
+
+The hotkey path is the user's path and the only one both shells share for every action (the Qt
+remote host implements no replay request). Global hotkeys fire through `RegisterHotKey`, so **the
+window never needs focus**: the harness sends chords with `SendInput` and never asserts
+`GetForegroundWindow`. Nothing in the current cycle needs the app focused; if a future step does
+(driving the Settings UI), it must say so explicitly instead of quietly stealing focus.
 
 The profile also seeds:
 
@@ -39,24 +46,21 @@ The profile also seeds:
   **Soak Swipe** (display capture + bars), each with its own transition;
 * `record.vertical_too = true`, so the engine composes the vertical canvas and writes a
   `-vertical` companion file (both canvases);
-* the normal default composition, which includes the Preview dock; its
-  `[shared-preview-stats]` line is sampled (path, fps, frame counter);
-* the recording folder, a 1080p60 libx264 recording encoder (the shipping default) and the
-  `Ctrl+Alt+Shift+F12` recording hotkey.
+* hotkeys for record, replay toggle, save replay, stream and the seeded scenes/source (the chords
+  live in `$script:Hotkeys`, seed and presses read the same table);
+* the recording folder, a 1080p60 libx264 recording encoder (the shipping default).
 
-`-RecordVia remote|hotkey|alternate` selects the recording path. `remote` is the default;
-`alternate` exercises the real global hotkey on every other recording. If the remote command
-channel is unavailable (DLL missing, bind failure), the harness reports the scene/source actions as
-UNMEASURED and falls back to the hotkey; it does not pretend they ran.
+`-RecordVia remote|hotkey|alternate` selects the recording path; the default is `hotkey` (above).
+If the remote command channel is unavailable (DLL missing, bind failure), the harness reports the
+scene/source actions as UNMEASURED and keeps using the hotkey; it does not pretend they ran.
 
 What it cannot drive, stated rather than hidden:
 
-* **Transitions through the remote.** `SetCurrentSceneTransition` is a 205 in the Qt host. The
-  seeded per-scene overrides are the transitions that actually play; the report counts the engine
-  perf windows that name the `scene transition` main-canvas reason.
-* **Studio mode.** The Qt remote host refuses the studio requests too. `-StudioMode` starts the
-  shell with `--studio-mode` (the only startup hook) if you want that path in a run; the default is
-  the normal composition.
+* **Transitions through the remote.** Neither shell implements `SetCurrentSceneTransition`
+  (`204`/`205`). The seeded per-scene overrides are the transitions that actually play; the report
+  counts the engine perf windows that name the `scene transition` main-canvas reason.
+* **Studio mode.** Only the Qt shell has a startup hook for it (`-Shell qt -StudioMode`); the
+  classic app has none, and a `-StudioMode` request for it is noted and ignored.
 * **Projects and Soundboard.** The protocol has no project/soundboard requests, and the seeded
   profile has no pads. The docks can be open, but no project is loaded and no pad is triggered.
 * **Link and a real stream service.** One machine and no service key; use `tools/soak-link.ps1`
@@ -70,12 +74,18 @@ Every `-SampleSeconds` (5 s) the harness records:
   thread count;
 * `nvidia-smi` total GPU memory/utilization and, when the driver reports it, the app pid's
   used-memory row (WDDM often reports no per-process row; then it is blank, not zero);
-* the latest `[shared-preview-stats]` line: preview path, fps, shared-preview frame counter, active
-  flag; and `[preview-stats]` childFPS/uiMaxGap if the CPU fallback is in use;
-* the latest engine `perf:` line (engine fps, that window's `missed`);
-* cumulative log counters (below);
+* the engine `perf:` line (engine fps, that window's `missed`) from the log;
 * the remote `GetStats` fields (`activeFps`, `renderSkippedFrames`, `averageFrameRenderTime`,
-  `outputSkippedFrames`).
+  `outputSkippedFrames`) — both shells answer this;
+* for the Qt shell, the `[shared-preview-stats]` / `[preview-stats]` lines (path, fps, frame
+  counter, childFPS, uiMaxGap); the classic app writes no such line, so those columns are blank
+  for it (an honest blank, not zero);
+* cumulative log counters (below).
+
+The engine log is read from `FERROUS_LOG_DIR` (`<out>\engine`) **or** the app's config dir
+(`<out>\config`), whichever has the newest `ferrous-studio.log`: the engine's own logger writes the
+latter for the classic app, which ignores `FERROUS_LOG_DIR`. A missing log is not a silent pass — the
+drift and audio-drop gates report UNMEASURED when there is no `output stop:` line at all.
 
 `samples.csv` has one row per sample plus **one row per cycle**, so a stall is a visible gap in the
 cycle timestamps. The JSON carries a 10-minute working-set/thread/handle curve; the Markdown prints
@@ -116,8 +126,13 @@ of its category; the first FAIL wins.
 | `no engine shared stalled` | 0 stall lines after the startup window | startup window = `-WarmupSeconds` (90 s) |
 | `no GPU device loss` | 0 `GPU device lost` lines after the startup window | extra gate: a TDR is not a healthy session |
 | `recording files` | one main (+ one vertical unless `-NoVerticalRecord`) per record cycle | a missed start is listed in the failures section |
-| `recording duration` | every probed file within ±5 % of `-RecordSeconds` | `ffprobe` `format.duration`; UNMEASURED if ffprobe is missing |
+| `recording duration` | every probed file within ±5 % of `-RecordSeconds` | `ffprobe` `format.duration`; a container is the longest stream, in practice the **audio**. UNMEASURED if ffprobe is missing |
+| `recording video span` | every probed file's **last video packet timestamp** within ±5 % of `-RecordSeconds` | the picture's own length; catches a recording whose audio is intact and whose video lost seconds (the 20 s → 9.7 s class). UNMEASURED if ffprobe is missing |
+| `recording drift` | every stop's `drift_ms` within `-MaxRecordDriftMs` (150 ms) | read from the engine's `output stop:` line, not ffprobe: video timeline minus audio at the stop. The stop sequence itself leaves the audio up to one writer poll longer than the video, hence the small negative bias |
+| `recording audio drops` | 0 | 10 ms mixer chunks the output could not consume (its ~2 s subscriber queue was full). The file keeps time — the gap is silence — so this is the only field that shows the output fell behind |
 | `recording stream count` | 1 video + 1 audio per file (or video-only with `-AllowVideoOnly`) | UNMEASURED if ffprobe is missing |
+| `replay clips` | one clip per requested save per canvas (`-ReplaySaves` × (1 or 2)) | hotkey-driven; two saves inside one second must be two files, so a count below the expectation is exactly the old overwrite bug. N/A with `-ReplayPreset off` |
+| `replay save` | every clip > 1.5 s with a video stream | per-clip durations are in the measured column and the `## Replay clips` table; the ring's history length is the expected size |
 | `stream received (loopback)` | FLV exists, duration within 5 % of the streaming window, 1 video + 1 audio | only with `-StreamPreset loopback` |
 | `scene switching drove the shell` | ≥ 80 % of cycles switched scene via the remote | UNMEASURED if the remote never connected |
 | `source toggles drove the shell` | ≥ 80 % of cycles toggled a source via the remote | UNMEASURED if the remote never connected |
@@ -127,7 +142,41 @@ The 10-minute growth baseline means a **short validation run reports the growth 
 UNMEASURED** (honest, not a manufactured pass). A full 2-hour run has ~1440 samples and a real
 baseline.
 
-## 4. What good looks like
+## 4. Replay soak (`-ReplayPreset soak`, the default)
+
+Replay is the one output the *Qt* remote cannot drive (its host implements no replay request), so it
+is driven entirely through the app's **global hotkeys**: `Ctrl+Alt+Shift+F11` toggles the buffer and
+`Ctrl+Alt+Shift+F10` saves. On the first non-record cycle the harness:
+
+1. starts the buffer, then waits `-ReplaySeconds` + 3 s so the ring is full;
+2. presses **Save twice in the same wall-clock second** — the case that used to give both saves the
+   same file name, so the second replaced the first;
+3. waits `-ReplaySeconds` + 4 s, long enough for the segment muxer to wrap and reuse its oldest
+   names, and presses Save again (this is the save that used to be able to read a name being
+   rewritten);
+4. waits for every expected clip (a muxer runs per save), stops the buffer, and probes each clip.
+
+`-ReplaySeconds` defaults to 8: the ring is `ceil(seconds/2) + 3` two-second segments, so it wraps
+every ~14 s and a 3-cycle run sees a wrap inside the save window. `-ReplaySaves 3` is the minimum
+(two in one second + one after the wrap) and more saves are spaced a second apart.
+
+Seeded: `replay.vertical_too = true`, so every save writes a main and a `(vertical)` clip (2 files
+per save) — the vertical companion replay is covered too. The clips are `Replay <epoch>.<ext>` and
+`Replay <epoch> (2).<ext>` in the recording folder; the harness does not rename or move them.
+
+**Measured 2026-12-08, classic shell, 3 cycles** (`-Minutes 3 -WarmupSeconds 40 -CycleSeconds 45
+-RecordSeconds 12 -RecordEveryCycles 2 -ReplaySeconds 8 -ReplaySaves 3 -Keep`,
+`D:\soak\soak-classic-3c-b`): 6/6 clips, `Replay 1796710224.mp4` and `Replay 1796710224 (2).mp4`
+from the same second plus `Replay 1796710236.mp4` after the wrap, each with its vertical twin, all
+8.02–8.03 s with 1 video + 1 audio stream. Both recording cycles were 4/4 files inside 3.8 %, drift
+79 ms, 0 audio drops.
+
+A second run of the same script overlapped another lane's `cargo build` and **failed the recording
+gates as designed** (`skipped=265`, 121 audio drops, drift out of bounds) while its replay gates
+still passed — evidence the gates are load-sensitive, not decorative. That run is kept in
+`D:\soak\soak-classic-3c-c`.
+
+## 5. What good looks like
 
 A healthy daily-driver run is **PASS**, with every gate PASS except the two the build cannot measure
 by design: `SetCurrentSceneTransition (remote)` (the Qt host answers 205) and
@@ -247,7 +296,7 @@ The per-metric floors are printed by every comparison and are in `soak-compare.p
 The full rules table, including the informational fields, is in every `compare.md` and in the
 console output.
 
-## 5. Artifacts and cleanup
+## 6. Artifacts and cleanup
 
 ```
 <OutDir>\
@@ -279,12 +328,12 @@ opening its prompt. A few shell preferences that live in Qt `QSettings` (tray, s
 mixer loudness target) still come from the operator's registry; the soak reads them and does not
 change them.
 
-## 6. Commands
+## 7. Commands
 
 ### Build tree
 
 ```powershell
-# two hours, full evidence
+# the shipping app, two hours, full evidence (default: -Shell classic)
 pwsh -File tools/soak-app.ps1 -Minutes 120 -Keep
 
 # two hours, compared to the last accepted run; the verdict is appended to soak.md
@@ -296,18 +345,24 @@ pwsh -File tools/soak-compare.ps1 `
   -Path "D:\soak\run-1\soak.json,D:\soak\run-2\soak.json" `
   -OutJson "D:\soak\compare.json" -Markdown "D:\soak\compare.md"
 
-# a ~4 minute validation: 90 s warm-up, 20 s cycles, a record every cycle
-pwsh -File tools/soak-app.ps1 -Minutes 4 -CycleSeconds 20 -RecordSeconds 8 -RecordEveryCycles 1 -Keep
+# a 3-minute proof run with record + replay (this is the retarget evidence)
+pwsh -File tools/soak-app.ps1 -Minutes 3 -WarmupSeconds 40 -CycleSeconds 45 -RecordSeconds 12 `
+  -RecordEveryCycles 2 -ReplaySeconds 8 -ReplaySaves 3 -Keep -OutDir D:\soak\soak-classic-3c
+
+# the same cycle against the Qt shell (parity work only)
+pwsh -File tools/soak-app.ps1 -Shell qt -Minutes 120 -Keep
 ```
 
-`-Exe` defaults to `ui-qt\build\ferrous_qt.exe`. The harness runs the exe from its own directory
-(where its DLLs and Qt plugins are staged), not from the repo root.
+`-Exe` defaults to `target\release\ferrous.exe` for `-Shell classic` and
+`ui-qt\build\ferrous_qt.exe` for `-Shell qt`; `-Exe <path>` overrides. Nothing falls back silently:
+a missing exe is a launch FAIL (exit 1). The harness runs the exe from its own directory (where its
+DLLs/plugins are staged), not from the repo root.
 
 ### Packaged payload
 
 ```powershell
 pwsh -File tools/soak-app.ps1 `
-  -Exe "D:\FerrousStudio-Pins\2026-12-08-dogfood\FerrousStudio-Qt\ferrous_qt.exe" `
+  -Shell qt -Exe "D:\FerrousStudio-Pins\2026-12-08-dogfood\FerrousStudio-Qt\ferrous_qt.exe" `
   -Minutes 120 -OutDir "D:\soak\2026-12-08-dogfood" -Keep
 ```
 
@@ -344,7 +399,7 @@ tool paths, the cycle/record estimate, the gate table and (with `-CompareTo`) th
 whether it is the empty template. It does not write the profile, leave a port bound, take the run
 lock or launch `ferrous_qt` (the free-port probe binds and closes a loopback listener).
 
-## 7. Prerequisites and failure modes
+## 8. Prerequisites and failure modes
 
 * **One shell at a time.** The harness refuses with exit 3 if `ferrous_qt` (or the basename of
   `-Exe`) is already running, and it takes `%TEMP%\ferrous-soak-app.lock` so two soak runs cannot
@@ -370,7 +425,7 @@ lock or launch `ferrous_qt` (the free-port probe binds and closes a loopback lis
 * **Studio mode.** Studio mode is off unless `-StudioMode`; the remote studio requests are refused
   by the Qt host, so it cannot be toggled mid-run.
 
-## 8. Exit codes
+## 9. Exit codes
 
 | Code | Meaning |
 |---|---|
@@ -385,7 +440,7 @@ lock or launch `ferrous_qt` (the free-port probe binds and closes a loopback lis
 | 8 | log health (AcquireSync, engine shared stalled, GPU device loss) |
 | 9 | internal harness/report failure |
 
-## 9. Honest limits
+## 10. Honest limits
 
 * **No second machine and no real network.** Link over a real NIC, a second PC's ingest, NAT,
   firewalls, TLS, a service's auth and a CDN are out of reach. `-StreamPreset loopback` is a local
@@ -393,10 +448,15 @@ lock or launch `ferrous_qt` (the free-port probe binds and closes a loopback lis
 * **No real stream key.** Nothing here can prove a service accepted the stream; only the service's
   dashboard can. Do not put a production key in a soak.
 * **Projects and Soundboard are not addressable** over the remote protocol. They are not driven.
-* **Transitions are seeded, not switched remotely.** The Qt host answers 205 to
+* **Transitions are seeded, not switched remotely.** Neither shell implements
   `SetCurrentSceneTransition`; the per-scene overrides are the kinds that play. Rotating kinds
   mid-run would need a UI/Settings action or a new request, not a harness change.
-* **Studio mode is startup-only** (`-StudioMode`), because the remote studio requests are refused.
+* **Studio mode is Qt-only** (`-Shell qt -StudioMode`); the classic app has no startup hook for it.
+* **The classic shell writes no preview-stats line.** The `[shared-preview-stats]` columns
+  (`PreviewFps`, `PreviewFrames`, `ChildFps`, `uiMaxGap`) are blank for `-Shell classic`; the engine
+  `perf:` fps and the remote `GetStats` fields are still sampled. A blank is not a zero.
+* **Qt has no replay requests**, so the replay soak is hotkey-driven for both shells; on the Qt
+  shell the buffer is started/saved through the same hotkeys the user presses.
 * **WDDM GPU memory is usually blank per process.** `nvidia-smi` reports total GPU memory and
   utilization, but its compute-apps row is often absent on WDDM. The GPU memory column is then
   blank, not zero; the harness never fabricates a per-process figure.
@@ -412,10 +472,30 @@ lock or launch `ferrous_qt` (the free-port probe binds and closes a loopback lis
   full-screen app can fail a run for reasons outside the shell. The report keeps the exit code,
   the curve and the log counters so that is visible; it does not silently retry.
 
-## 10. Evidence for this harness (without launching the shell)
+## 11. Evidence for this harness
 
-The owner held the single-instance lock while this was written, so the harness was validated
-without `ferrous_qt`:
+**Retargeted to the classic app and proven with a real run (2026-12-08).** `D:\soak\soak-classic-3c-b`
+is the report: `target\release\ferrous.exe` (the shipping shell), 3 cycles,
+`-Minutes 3 -WarmupSeconds 40 -CycleSeconds 45 -RecordSeconds 12 -RecordEveryCycles 2
+-ReplaySeconds 8 -ReplaySaves 3`. Every gate PASS or UNMEASURED (the 10-minute growth baseline and
+`SetCurrentSceneTransition`); replay 6/6 clips, two named `Replay <epoch>.mp4` / `Replay <epoch>
+(2).mp4` from the same second, all 8.02–8.03 s; recording 4/4 files inside 3.8 %, drift 79 ms,
+0 audio drops. A second run (`soak-classic-3c-c`) overlapped another lane's `cargo build` and failed
+the recording gates as designed (265 skipped frames, 121 dropped audio chunks) — the harness is not
+decorative.
+
+Things fixed while retargeting, so the next reader knows why the code looks like it does:
+
+* the classic app's library root is `FERROUS_CONFIG_DIR`, not the Qt profile store — the seed now
+  goes to whichever root the chosen shell reads (`$script:LibraryDir`);
+* the classic app ignores `FERROUS_LOG_DIR` and writes `ferrous-studio.log` into its config dir —
+  `Get-EngineLogPath` reads the newest of the two (this was why drift/audio-drop gates were
+  UNMEASURED and the log-health gates passed vacuously);
+* `setup` was added whenever no check had been recorded yet, which is *always* the case before
+  `Evaluate-Gates` — every successful run carried a spurious `setup FAIL`. It now fires only when
+  the app never launched (`$script:AppId -le 0`).
+
+Earlier validation (while the owner held the single-instance lock) is kept below:
 
 * `[System.Management.Automation.Language.Parser]::ParseFile` — clean.
 * `-DryRun` — clean output for the 3-minute validation plan and the default 2-hour plan.

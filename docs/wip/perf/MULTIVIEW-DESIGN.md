@@ -550,7 +550,7 @@ prove (`crates/ferrous-multiview-ffi/src/tests.rs`).
 | QML live tiles (tier (a) or T0) | **blocked** on the bridge surface §5.1 | `ui-qt/multiviewbridge.*` (not this lane) |
 | Tier (b) | **implemented + measured** (engine, render crate, Qt item with T0 fallback) | §10 (`render_bench multiview`) |
 | Tier (c) | design only (scene-target ring set) | §4.4, `DESIGN-PROJECTOR.md` §5 |
-| Measured before/after table | **tier (b) row measured** — §10.4; the grid/QML cadence rows are owed | §10.4, §10.7 |
+| Measured before/after table | **tier (b) row measured** — §10.4; the grid/QML cadence rows are owed | §10.4, §10.8 |
 
 ---
 
@@ -875,6 +875,22 @@ second D3D11 device:
 | `a_moving_tile_recomposes_only_itself` | one changed tile -> exactly 1 pass, 1 cell drawn, and the still cell's pixels are unchanged in the published slot |
 | `different_sources_land_in_their_own_cells` | two sources land in their own cells (checked at four pixels across the cell boundary): the per-cell placement is the cell rect, not the sheet |
 | `the_sheet_never_touches_the_program_target` | composing the sheet adds exactly 1 pass, 0 read-backs, and leaves the programme ring's generation/slot/serial untouched; disabling the sheet leaves it untouched too |
+| `the_window_multiview_sheet_is_the_published_slot` | on a compositor the window lent its device to, the accessor hands out the published slot with the sheet's two cells in it (read back through the same device), a generation that moves when the ring rotates, and *nothing* once the grid is disabled |
+| `the_window_multiview_sheet_needs_the_window_device` | a compositor with a device of its own publishes the same ring but hands the window nothing |
+
+`cargo test -p ferrous-engine --lib window_multiview_sheet_tests` pins the hook's two rules without
+a GPU: `multiview_sheet_due` (a displayed sheet keeps publishing with no lease; an undisplayed,
+unheld one is idle, and the rate gate and the first-frame exception still hold) and
+`window_sheet_slot` (no grid or no window texture is `None`; a published sheet on the window's
+device is the `(picture, generation, serial)` the accessor returns).
+
+`cargo test -p ferrous multiview` pins the classic dock's half with no rendering and no engine:
+`sheet_cells` for a 2x2, a 2x3 and a 1x1 grid (row-major `dest` and the exact `uv` of each cell,
+taken from the applied grid and the reported sheet size), a `None` sheet falling back to the
+programme picture, `present_sheet && sheet.is_none()` reporting `waiting` (and still doing so when a
+texture is in hand but the engine has not confirmed a composed sheet, or the texture is from another
+layout), and a texture-id change being what the cells sample (a repaint) with the cell geometry
+unchanged.
 
 `cargo test -p ferrous-engine --lib multiview_grid_tests` pins the arithmetic: the sheet size (480
 wide on 1080p -> 1440x810, 3x3), the cell rectangles (`tile_cell` = the Qt item's uv arithmetic), and
@@ -913,7 +929,168 @@ uint32_t ferrous_multiview_grid_tiles(struct FerrousEngine *handle, uint32_t *se
 `MultiviewTileRequest::Scene` with `MultiviewFit` from `fit`, which keeps `ferrous-multiview` the one
 parser of the document (no second grid in the ABI).
 
-### 10.7 Shippable under the GPU-budget rule?
+### 10.7 The window hook: the classic shell draws the sheet too
+
+Tier (b) reaches the Qt item through the D3D12 ring (§10.6). The **egui** shell cannot sample a
+shared ring at all — its window draws with the device it already owns — so it gets the same picture
+the preview has always taken: **the published slot itself, on the window's own device**, with no
+read-back and no copy to the CPU (`share_window_device`, `PreviewPass`/`window_preview`).
+
+**Engine surface (additive).**
+
+```rust
+// ferrous-engine
+Engine::window_multiview_sheet() -> Option<WindowPreview>      // the sheet, as a window texture
+Engine::window_multiview_sheet_supported() -> bool             // ask before requesting the grid
+Engine::set_multiview_sheet_displayed(bool)                    // "the dock is drawing it"
+Engine::multiview_sheet_displayed() -> bool
+
+// ferrous-render
+Renderer::window_multiview_sheet() -> Option<(wgpu::Texture, u64)>   // (slot texture, generation)
+GpuCompositor::window_multiview_sheet() -> Option<(wgpu::Texture, u64)>
+```
+
+`WindowPreview` is the preview's own struct, so `app.rs` registers the sheet with the **same**
+`register_window_preview` helper it already calls for `window_preview`/`window_vertical_preview`.
+Its `texture` is the sheet ring's published slot (BGRA8, the sheet contract's format; the
+programme preview's is RGBA8 — egui takes the format from the texture). `generation` moves with the
+**slot**: the ring rotates three canvases, so the window re-points its egui texture on the publishes
+that land in a different slot (`generation = ring.generation * 4 + slot`, unique per ring and
+slot), and a still sheet — which publishes nothing (§10.2) — keeps both the texture it has and the
+pixels in it. `serial` is the ring's publication serial for that picture.
+
+**Gating, in three places.**
+
+1. **The compositor**: `window_multiview_sheet()` answers only when the compositor draws on the
+   window's device (`on_window`, i.e. `share_window_device` succeeded — *GPU preview*) and the sheet
+   has published. With a device of its own it is `None`; the ring still serves D3D12 consumers.
+2. **The engine slot**: the render loop fills `shared.window_multiview_sheet` from
+   `(grid requested, compositor's slot, publication serial)` — `None` without a request, so a
+   withdrawn grid drops the picture in the same frame the ring is retired, and `None` after a
+   device rebuild until the new compositor re-enables the sheet.
+3. **The shell**: `window_multiview_sheet_supported()` (an atomic, published from the compositor
+   probe with the shared-preview support, cleared by a rebuild) answers before the first sheet
+   frame, because the dock must know *whether to request the grid at all*. When it is false the
+   dock requests nothing and keeps drawing the programme picture in every tile — its existing
+   honest `programme` chip. Nothing is allocated, composed or started on that path.
+
+**"Displayed" stands in for a lease.** The preview target composes while a consumer holds its ring
+(`preview_target_due`); the sheet's gate is the same rule plus one term:
+
+```rust
+fn multiview_sheet_due(ready, held, displayed, published, due) -> bool {
+    preview_target_due(ready, held || displayed, published, due)
+}
+```
+
+The egui window samples the published slot and never acquires the ring, so it holds no lease:
+without the `displayed` term an open dock would publish one frame (the first-frame exception) and
+then stop. It is the preview's `shared_preview_live` pattern (`set_shared_preview_live`), scoped to
+the sheet, and it is ANDed with the capability bit above — a shell that claims to display a sheet
+the window cannot sample composes nothing. The flag is **only consulted while a grid request
+exists**, so a dock that is closed, hidden or minimised cannot compose however the flag is left;
+the dock's own `plan()`/`apply()` already withdraws the request on those paths (§6). The rate gate
+and ring reuse are untouched: an unchanged sheet still draws nothing and hands the previous
+publication back, so an open dock with nine still tiles costs no pass.
+
+**The dock body is written and inert without `app.rs`.** `app/src/docks.rs` `docks::multiview`
+holds the whole dock: the request arithmetic (`MultiviewDock::request/plan/apply/sync`), the pure
+painter (`multiview_dock`), and the picture resolver (`tile_picture`) that decides, from the shell's
+view and what the engine reports, whether a live sheet, the programme stopgap or the schematic is
+drawn. The painter **writes nothing** (`app.rs` calls `sync` and
+`Engine::set_multiview_sheet_displayed`), and the cells come from the request the engine applied —
+`sheet_cells(grid, status.sheet)` — never from the dock's own config, so the dock cannot sample a
+cell the sheet did not compose.
+
+**The app-side diff (the exact hook; `app.rs` is another lane's file).** `register_window_preview`
+already exists in `app.rs` (`window_preview`/`window_vertical` are `Option<(u64, egui::TextureId)>`
+slots it re-points when the generation changes); the sheet is a third slot of that same registry, not
+a second one.
+
+```diff
+--- a/app/src/app.rs
++++ b/app/src/app.rs
+@@ struct App {
+     /// The compositor's preview texture registered with egui: (generation, id).
+     window_preview: Option<(u64, egui::TextureId)>,
+     /// The same for the vertical canvas.
+     window_vertical: Option<(u64, egui::TextureId)>,
++    /// The same for the multiview tile sheet (BGRA8; the dock samples it with a uv per cell).
++    window_multiview: Option<(u64, egui::TextureId)>,
++    /// The live Multiview dock: its tile config and the request it has applied.
++    multiview_dock: docks::multiview::MultiviewDock,
+@@ struct App::default()/new()
+     window_preview: None,
+     window_vertical: None,
++    window_multiview: None,
++    multiview_dock: docks::multiview::MultiviewDock::new(Vec::new()),
+@@ fn App::update (where the previews are registered)
+         if let Some(rs) = &self.render_state {
+             register_window_preview(rs, self.engine.window_preview(), &mut self.window_preview);
+             register_window_preview(
+                 rs,
+                 self.engine.window_vertical_preview(),
+                 &mut self.window_vertical,
+             );
++            register_window_preview(
++                rs,
++                self.engine.window_multiview_sheet(),
++                &mut self.window_multiview,
++            );
+         }
+@@ fn App::update (in the dock body, once a `Dock::Multiview` variant exists)
++        // 1. The dock's one write: apply (or withdraw) the grid from the shell's answers.
++        let dock_open = self.multiview_open && !Self::window_hidden(ui.ctx());
++        let canvas = (
++            self.settings.video.base_width,
++            self.settings.video.base_height,
++        );
++        let present_sheet =
++            self.render_state.is_some() && self.engine.window_multiview_sheet_supported();
++        self.multiview_dock
++            .sync(&self.engine, dock_open, present_sheet, canvas);
++        // 2. The shell's statement that its window draws the sheet (never the dock's).
++        self.engine
++            .set_multiview_sheet_displayed(dock_open && present_sheet);
++        // 3. The view: what the shell can present, nothing it has to decide.
++        let view = docks::multiview::MultiviewView {
++            open: dock_open,
++            present_sheet,
++            programme: self.program_texture(),
++            sheet: self.window_multiview.map(|(_, texture)| {
++                docks::multiview::MultiviewSheetTexture {
++                    texture,
++                    // The dock only draws it when this equals what the engine reports as composed
++                    // (`multiview_status().sheet`), so a stale size can never be sampled.
++                    size: self.engine.multiview_status().sheet.unwrap_or((0, 0)),
++                }
++            }),
++        };
++        docks::multiview::multiview_dock(ui, &self.multiview_dock, &self.engine, canvas, view);
+```
+
+`canvas` is `settings.video.base_width/height` (`u32`, the same pair `canvas_size()` casts to
+`f32`), and `window_hidden` is the `minimised || occluded` check the carousel already uses
+(`app.rs` `multiview_visible`). That is the whole wiring: one field pair, one
+`register_window_preview` call, one `sync`, one `set_multiview_sheet_displayed`, one view, one paint
+call. `register_window_preview` needs no logic change (it re-points on a new generation — the
+per-slot move above — and registers the view the first time). `present_sheet` is recomputed every
+frame (a device rebuild can flip it); when it is false the dock withdraws the grid and every tile
+shows the programme picture. `sync` may run before the `Dock::Multiview` variant exists — it costs
+nothing until the dock is drawn (it sends no request unless `dock_open` is true and the dock has
+tiles).
+
+**What this costs.** One texture registration on the first sheet frame and a re-point whenever the
+ring rotates under the window — no upload, no read-back, no copy, no extra pass. The sheet's own
+compose is §10.4's row; the dock adds no GPU work while closed (no request, no source starts).
+
+**Owed.** The `app.rs` diff above and a `Dock::Multiview` variant (the dock body is written and
+tested but unwired), then a dogfood run with `FERROUS_PERF_LOG=1` showing the `previews` stage and
+`compose passes` matching §10.4's grid-open row and returning to the `light` row after the dock
+closes.
+
+### 10.8 Shippable under the GPU-budget rule?
+
 
 Yes, with the CPU cost stated and the gates below still owed on a packaged shell:
 

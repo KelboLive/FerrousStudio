@@ -728,6 +728,31 @@ try {
                     (Format-Sec $cleared), (Format-Sec $MaxDisconnectSec)) $(if ($status -eq "FAIL") { 2 } else { 0 })
             }
 
+            # C10: the receiver must stop claiming "live" the moment the transport is dead. It
+            # publishes `stalled` at 1.5 s of silence and `reconnecting` at 3 s, so with 1 Hz state
+            # lines the first non-live state must appear within ~2 s of the forced exit. This is the
+            # check the old 5 s reader timeout failed (the reader's cloned socket kept it, see C10).
+            $outageEnd = $killWall + ($MaxDisconnectSec + 2.0) * 1000.0
+            $outage = @($recvLines | Where-Object {
+                $null -ne $_.state -and [double]$_.wall_ms -ge $killWall -and [double]$_.wall_ms -le $outageEnd
+            })
+            if ($outage.Count -eq 0) {
+                Unmeasured "state flips on a dead transport" 'the harness reports no state field; rebuild link_soak'
+            } else {
+                $deadLine = @($outage | Where-Object { $_.state -ne 'live' } | Select-Object -First 1)
+                if ($deadLine.Count -eq 0) {
+                    Add-Check "state flips on a dead transport" "FAIL" `
+                        ("the receiver reported live for the whole {0} outage" -f (Format-Sec (($outageEnd - $killWall) / 1000.0))) 2
+                } else {
+                    $flip = ([double]$deadLine[0].wall_ms - $killWall) / 1000.0
+                    $script:Numbers.stateFlipSec = Round-Num $flip
+                    $status = if ($flip -le 2.0) { "PASS" } else { "FAIL" }
+                    Add-Check "state flips on a dead transport" $status `
+                        ("first non-live state '{0}' after {1} (limit 2.0 s = 1.5 s stall + 1 Hz sampling)" -f
+                        $deadLine[0].state, (Format-Sec $flip)) $(if ($status -eq "FAIL") { 2 } else { 0 })
+                }
+            }
+
             $senderRun += 1
             $statePath = Join-Path $WorkDir "sender-$senderRun.jsonl"
             $senderStates.Add($statePath)
@@ -1033,11 +1058,16 @@ public static class FerrousLinkSoakNative
         $p95 = [double](Get-Percentile $qbytes 0.95)
         $lastQueue = $queueLines[$queueLines.Count - 1]
         $cuts = [double]$lastQueue.queue_cuts
+        # AUDIT-LINK-FULL L1: the app queue is not the whole backlog. The kernel buffers this
+        # connection negotiated are in the same line (`kernel_*buf_bytes`, capacity not occupancy),
+        # so print the real bound instead of implying `queue_bytes` is all of it.
+        $kernelSend = if ($null -ne $lastQueue.kernel_sndbuf_bytes) { [double]$lastQueue.kernel_sndbuf_bytes } else { 0.0 }
+        $kernelRecv = if ($null -ne $lastQueue.kernel_rcvbuf_bytes) { [double]$lastQueue.kernel_rcvbuf_bytes } else { 0.0 }
+        $worstCase = $queueBudget + $kernelSend + $kernelRecv
         # `queue_bytes` is the sum over clients, `queue_bytes_max` the deepest single client.
         $ok = ($p95 -le ($perClientLimit * $maxClients)) -and ($qmaxBytes -le $perClientLimit) -and
               ($qmaxFrames -le (3.0 * $maxClients))
-        $script:Numbers.queue = [ordered]@{
-            p95KB            = [Math]::Round($p95 / 1024)
+        $script:Numbers.queue = [ordered]@{            p95KB            = [Math]::Round($p95 / 1024)
             clients          = $maxClients
             maxClientKB      = [Math]::Round($qmaxBytes / 1024)
             limitKB          = [Math]::Round($perClientLimit / 1024)
@@ -1047,13 +1077,94 @@ public static class FerrousLinkSoakNative
             nowKB            = [Math]::Round([double]$lastQueue.queue_bytes / 1024)
             nowFrames        = [double]$lastQueue.queue_frames
             cuts             = $cuts
+            kernelSendKB     = [Math]::Round($kernelSend / 1024)
+            kernelRecvKB     = [Math]::Round($kernelRecv / 1024)
+            worstCaseKB      = [Math]::Round($worstCase / 1024)
         }
         Add-Check "send-queue depth" $(if ($ok) { "PASS" } else { "FAIL" }) `
-            ("ordered p95 {0} KB over {1:F0} client(s), max/client {2} KB (limit {3} KB/client = app budget {4} KB + one chunk); video max {5:F0} of {6:F0} frames/client; now {7} KB / {8:F0} frames; {9:F0} budget cut(s)" -f
+            ("ordered p95 {0} KB over {1:F0} client(s), max/client {2} KB (limit {3} KB/client = app budget {4} KB + one chunk); video max {5:F0} of {6:F0} frames/client; now {7} KB / {8:F0} frames; {9:F0} budget cut(s); worst-case backlog {10} KB = app budget + {11} KB kernel send + {12} KB kernel receive (autotuned)" -f
             [Math]::Round($p95 / 1024), $maxClients, [Math]::Round($qmaxBytes / 1024), [Math]::Round($perClientLimit / 1024),
             [Math]::Round($queueBudget / 1024), $qmaxFrames, (3.0 * $maxClients),
             [Math]::Round([double]$lastQueue.queue_bytes / 1024), [double]$lastQueue.queue_frames,
-            $cuts) $(if ($ok) { 0 } else { 5 })
+            $cuts, [Math]::Round($worstCase / 1024), [Math]::Round($kernelSend / 1024), [Math]::Round($kernelRecv / 1024)) $(if ($ok) { 0 } else { 5 })
+    }
+
+    # L16: a non-zero count means a decode/encode worker died and the picture skipped ahead instead
+    # of freezing. Reported, never gated: the soak cannot kill a worker on purpose, so a non-zero
+    # value here is always a finding worth reading, not a threshold to pass.
+    $senderStalls = if ($senderLines.Count -gt 0) {
+        [double]($senderLines | Measure-Object -Property orderer_stalls -Maximum).Maximum
+    } else { 0.0 }
+    $script:Numbers.orderer = [ordered]@{
+        receiverStalls = [double]$lastState.orderer_stalls
+        receiverMaxMs  = [double]$lastState.orderer_stall_ms
+        senderStalls   = $senderStalls
+    }
+    if ($null -ne $lastState.orderer_stalls) {
+        Add-Check "picture orderer" "PASS" `
+            ("{0:F0} skipped sequence(s) at the receiver (longest wait {1:F0} ms), {2:F0} at the sender; a picture that is never produced is skipped, not frozen" -f
+            [double]$lastState.orderer_stalls, [double]$lastState.orderer_stall_ms, $senderStalls) 0
+    }
+
+    # Receiver decode: a decoder that is merely behind is not a decoder that failed (L7). Both
+    # counters are reported; `decode_errors` must stay 0 on a healthy link even when this PC cannot
+    # keep up, and `decode_backlog_drops` explains the pictures that were skipped.
+    if ($null -ne $lastState.decode_errors) {
+        $decodeErrors = [double]$lastState.decode_errors
+        $backlog = if ($null -ne $lastState.decode_backlog_drops) { [double]$lastState.decode_backlog_drops } else { 0.0 }
+        $script:Numbers.decode = [ordered]@{
+            errors        = $decodeErrors
+            backlogDrops  = $backlog
+            p50Ms         = $lastState.quality.decode_p50_ms
+            p95Ms         = $lastState.quality.decode_p95_ms
+            p99Ms         = $lastState.quality.decode_p99_ms
+        }
+        $ok = ($decodeErrors -eq 0)
+        Add-Check "decoder failures" $(if ($ok) { "PASS" } else { "FAIL" }) `
+            ("{0:F0} real decode failure(s); {1:F0} picture(s) skipped because every decoder was busy (backlog, not an error)" -f
+            $decodeErrors, $backlog) $(if ($ok) { 0 } else { 5 })
+    }
+
+    # Receiver ring memory (L8): the timeline's retained pictures, sampled from the receiver's own
+    # gauge. A 1080p BGRA picture is 8.29 MB, so the 32-picture cap is ~265 MB; an idle source holds
+    # one. The gate is the documented cap plus one picture of slack.
+    $timelineLines = @($recvLines | Where-Object { $null -ne $_.timeline_bytes -and $null -ne $_.timeline_frames })
+    if ($timelineLines.Count -lt 10) {
+        Unmeasured "receiver ring memory" "the harness reports no timeline gauge; rebuild link_soak"
+    } else {
+        $peakFrames = [double]($timelineLines | Measure-Object -Property timeline_frames -Maximum).Maximum
+        $peakBytes = [double]($timelineLines | Measure-Object -Property timeline_bytes -Maximum).Maximum
+        $lastMemory = $timelineLines[$timelineLines.Count - 1]
+        # §14.12: the ring cap is adaptive, sized from the hand-off p95. Gate against the highest cap
+        # the receiver published (+ the picture being shown); the ceiling of 33 is the fallback for a
+        # harness that predates the field. The bytes are reported, not gated, because a 4K BGRA
+        # picture is 33 MB and a 720p one is 3.7 MB.
+        $caps = @($timelineLines | Where-Object { $null -ne $_.timeline_cap -and [double]$_.timeline_cap -gt 0 } |
+            ForEach-Object { [double]$_.timeline_cap })
+        $capMax = if ($caps.Count -gt 0) {
+            [double]($caps | Measure-Object -Maximum).Maximum
+        } else {
+            33.0
+        }
+        $reason = if ($null -ne $lastMemory.timeline_cap_reason) { $lastMemory.timeline_cap_reason } else { "n/a" }
+        $ok = ($peakFrames -le ($capMax + 1.0))
+        $script:Numbers.timeline = [ordered]@{
+            peakFrames   = $peakFrames
+            peakMB       = [Math]::Round($peakBytes / 1MB, 1)
+            nowFrames    = [double]$lastMemory.timeline_frames
+            nowMB        = [Math]::Round([double]$lastMemory.timeline_bytes / 1MB, 1)
+            capFrames    = $capMax
+            capP95Ms     = [double]$lastMemory.timeline_cap_p95_ms
+            capReason    = $reason
+            limitFrames  = $capMax + 1.0
+            # L1: the receiver end of the worst-case backlog, from its own socket.
+            recvSocketKB = [Math]::Round([double]$lastMemory.socket_recv_bytes / 1024)
+        }
+        Add-Check "receiver ring memory" $(if ($ok) { "PASS" } else { "FAIL" }) `
+            ("peak {0:F0} of {1:F0} pictures (cap {2:F0} + the picture shown; {3:F1} MB at {4}x{5} BGRA); now {6:F0} pictures / {7:F1} MB; cap reason: {8}" -f
+            $peakFrames, ($capMax + 1.0), $capMax, [Math]::Round($peakBytes / 1MB, 1), $Width, $Height,
+            [double]$lastMemory.timeline_frames, [Math]::Round([double]$lastMemory.timeline_bytes / 1MB, 1), $reason) `
+            $(if ($ok) { 0 } else { 5 })
     }
 
     # Unexpected disconnects: the scheduled kill, the final stop, and the silent-drop phase are
@@ -1117,7 +1228,6 @@ public static class FerrousLinkSoakNative
         $downSec = [Math]::Max(0.0, $wallSec - $audioSec)
         $expectedSamples = $audioSec * 48000.0 * 2.0
         $ratio = if ($expectedSamples -gt 0) { $delivered / $expectedSamples } else { 0.0 }
-        $ok = $ratio -ge $MinAudioRatio
         $script:Numbers.audio = [ordered]@{
             ratio         = Round-Num $ratio 4
             connectedSec  = Round-Num $audioSec
@@ -1125,11 +1235,62 @@ public static class FerrousLinkSoakNative
             wallSec       = Round-Num $wallSec
             sessions      = $sessions.Count
             requiredRatio = $MinAudioRatio
+            # L6: samples the playout line cut because the mixer could not hold them. Together with
+            # `audio_chunks_dropped` this explains a gap; both must be 0 on a healthy run.
+            samplesCut    = [double]$lastState.audio_samples_cut
+            chunksDropped = [double]$lastState.audio_chunks_dropped
+            # §14.14: the receive-side audio path, measured.
+            chunksReceived = [double]$lastState.audio_chunks_received
+            chunksPlayed   = [double]$lastState.audio_chunks_played
+            lateChunks     = [double]$lastState.audio_late_chunks
+            underruns      = [double]$lastState.audio_underruns
+            silenceMs      = [double]$lastState.audio_silence_ms
         }
+        # L6: a non-zero cut with a ratio that looks fine means audio was delivered to the sink and
+        # then discarded by the mixer — the gap the ratio cannot see. Fail the run; it is a regression.
+        $ok = ($ratio -ge $MinAudioRatio) -and (-not ($null -ne $lastState.audio_samples_cut -and [double]$lastState.audio_samples_cut -gt 0))
         Add-Check "audio reached the sink" $(if ($ok) { "PASS" } else { "FAIL" }) `
-            ("{0:F3} x nominal PCM over {1} connected (corrected denominator; {2} down time excluded from {3} wall; {4} session(s); need >= {5:F3})" -f `
-            $ratio, (Format-Sec $audioSec), (Format-Sec $downSec), (Format-Sec $wallSec), $sessions.Count, $MinAudioRatio) `
+            ("{0:F3} x nominal PCM over {1} connected (corrected denominator; {2} down time excluded from {3} wall; {4} session(s); need >= {5:F3}); {6:F0} chunk(s) dropped / {7:F0} sample(s) cut before the mixer" -f `
+            $ratio, (Format-Sec $audioSec), (Format-Sec $downSec), (Format-Sec $wallSec), $sessions.Count, $MinAudioRatio,
+            [double]$lastState.audio_chunks_dropped, [double]$lastState.audio_samples_cut) `
             $(if ($ok) { 0 } else { 5 })
+    }
+
+    # §14.14: the audio jitter buffer and what it absorbed. The buffer depth (`audio_buffer_ms`) is
+    # the number a 30-minute pair run plots for clock drift: the queue's span creeps when the two
+    # machines' clocks disagree, and the 400 ms cap buys 2.2 h at 50 ppm.
+    if ($null -ne $lastState.audio_underruns) {
+        $bufferLines = @($recvLines | Where-Object { $null -ne $_.audio_buffer_ms })
+        $depths = [double[]]@($bufferLines | ForEach-Object { [double]$_.audio_buffer_ms })
+        $depthP95 = if ($depths.Count -gt 0) { [double](Get-Percentile $depths 0.95) } else { 0.0 }
+        $underruns = [double]$lastState.audio_underruns
+        $silence = [double]$lastState.audio_silence_ms
+        $late = [double]$lastState.audio_late_chunks
+        $hold = [double]$lastState.audio_hold_ms
+        $jitter = [double]$lastState.audio_jitter_ms
+        $latePlay = [double]$lastState.audio_late_play_ms
+        $script:Numbers.audioBuffer = [ordered]@{
+            depthP95Ms = [Math]::Round($depthP95, 1)
+            depthMaxMs = if ($depths.Count -gt 0) { [double]($depths | Measure-Object -Maximum).Maximum } else { 0.0 }
+            holdMs     = $hold
+            jitterMs   = $jitter
+            latePlayMs = $latePlay
+            lateChunks = $late
+            underruns  = $underruns
+            silenceMs  = $silence
+        }
+        # A loopback link has one clock and no network jitter, so underruns there are scheduling
+        # blips: a couple in ten minutes is tolerated, a burst is a regression. The pair run is where
+        # the buffer earns its keep.
+        $ok = ($underruns -le 2)
+        Add-Check "audio buffer" $(if ($ok) { "PASS" } else { "FAIL" }) `
+            ("depth p95 {0:F0} ms (max {1:F0}); hold {2:F0} ms of jitter p95 {3:F0} ms (the A/V offset the buffer adds); {4:F0} underrun(s), {5:F0} ms of silence; {6:F0} late chunk(s), newest sink call {7:F0} ms late; drift {8:F0} ppm (queue slope, one clock on loopback)" -f `
+            [Math]::Round($depthP95, 1),
+            $(if ($depths.Count -gt 0) { [double]($depths | Measure-Object -Maximum).Maximum } else { 0.0 }),
+            $hold, $jitter, $underruns, $silence, $late, $latePlay, [double]$lastState.audio_drift_ppm) `
+            $(if ($ok) { 0 } else { 5 })
+    } else {
+        Unmeasured "audio buffer" "the harness reports no audio buffer counters; rebuild link_soak"
     }
 
     $script:Numbers.avProxyP95Ms = Round-Num $lastState.av_proxy_ms_p95
