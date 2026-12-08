@@ -601,7 +601,7 @@ fn a_rebuild_failure_is_a_recoverable_device_failure_and_restarts_with_an_idr() 
     let restart_cfg = cfg.clone();
     let (out, _sink) = ferrous_output::Output::start_encoded_with_keyframe(
         cfg,
-        vec![rx],
+        vec![rx.into()],
         "h264",
         Some(Arc::new(move || {
             h.fetch_add(1, Ordering::Relaxed);
@@ -654,7 +654,7 @@ fn a_rebuild_failure_is_a_recoverable_device_failure_and_restarts_with_an_idr() 
             },
             ..restart_cfg
         },
-        vec![restarted_rx],
+        vec![restarted_rx.into()],
         "h264",
         Some(Arc::new(move || {
             r.fetch_add(1, Ordering::Relaxed);

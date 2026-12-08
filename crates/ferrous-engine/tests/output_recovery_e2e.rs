@@ -525,7 +525,7 @@ fn output_forwards_an_idr_request_to_the_encoder_control() {
     let (tx, rx) = crossbeam_channel::unbounded();
     let (out, _sink) = ferrous_output::Output::start_encoded_with_keyframe(
         cfg,
-        vec![rx],
+        vec![rx.into()],
         "h264",
         Some(Arc::new(move || {
             h.fetch_add(1, Ordering::Relaxed);
@@ -556,6 +556,140 @@ fn settings_video() -> VideoSettings {
         renderer: RendererMode::Cpu,
         ..Default::default()
     }
+}
+
+/// A recovery must bring the vertical companion back **with** the main segment. A main that
+/// silently keeps going while the 9:16 twin stops is the worst outcome: the user sees one file
+/// continue and only finds out later that the companion ended. Both are asserted live again under
+/// the recovered names, and both are finalised with real video.
+#[cfg(windows)]
+#[test]
+fn a_record_recovery_restarts_the_vertical_companion_too() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ferrous-m3-vertical-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut settings = small_settings(&dir);
+    settings.record.vertical_too = true;
+    settings.video.vertical = Some((180, 320));
+    let engine = Engine::start(settings, scenes());
+    wait_for("the first frame", || engine.preview());
+
+    let first = engine.start_recording().expect("start recording");
+    let first_vertical = wait_for("the vertical companion", || {
+        let st = engine.status();
+        st.recording_vertical_path.clone().filter(|p| p.exists())
+    });
+    wait_for("both encoders", || {
+        let p = engine.output_pids();
+        (p.iter().any(|(n, _)| n == "Recording encoder")
+            && p.iter().any(|(n, _)| n == "Vertical recording encoder"))
+        .then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(2500));
+    let first_vertical_bytes = std::fs::metadata(&first_vertical).unwrap().len();
+    assert!(first_vertical_bytes > 0, "the companion wrote nothing");
+
+    // The main encoder dies (the muxer's feed is gone: the same shape as a device loss).
+    let killed = kill_output(&engine, "Recording encoder");
+
+    let recovered = wait_for("the recovered main segment", || {
+        let st = engine.status();
+        let path = st.recording_path.clone()?;
+        (path != first && st.recording.active).then_some(path)
+    });
+    // The companion is back too, named after the recovered main, with its own process.
+    let recovered_vertical = wait_for("the recovered vertical companion", || {
+        let st = engine.status();
+        let v = st.recording_vertical_path.clone()?;
+        (v != first_vertical && st.recording_vertical.active).then_some(v)
+    });
+    assert_eq!(
+        recovered_vertical,
+        ferrous_output::vertical_recording_path(&recovered),
+        "the companion is named after the recovered main segment"
+    );
+    let pids = wait_for("two live encoders after the recovery", || {
+        let p = engine.output_pids();
+        let rec = p.iter().filter(|(n, _)| n == "Recording encoder").count();
+        let vert = p
+            .iter()
+            .filter(|(n, _)| n == "Vertical recording encoder")
+            .count();
+        (rec == 1 && vert == 1).then_some(p)
+    });
+    assert!(
+        pids.iter()
+            .any(|(n, pid)| n == "Recording encoder" && *pid != killed),
+        "the main encoder was restarted: {pids:?}"
+    );
+    assert!(
+        recovered
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("(recovered)"),
+        "main name: {}",
+        recovered.display()
+    );
+    assert!(
+        recovered_vertical
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("(recovered)-vertical"),
+        "companion name: {}",
+        recovered_vertical.display()
+    );
+
+    std::thread::sleep(Duration::from_secs(2));
+    let mut events = Vec::new();
+    engine.stop_recording();
+    wait_for("both recordings to finalise and join", || {
+        events.extend(engine.drain_events());
+        let saved = |needle: &str| events.iter().any(|e| format!("{e:?}").contains(needle));
+        (saved("Recording saved")
+            && saved("Vertical recording saved")
+            && saved("Recording joined")
+            && saved("Vertical recording joined"))
+        .then_some(())
+    });
+    for (label, path) in [("main", &recovered), ("vertical", &recovered_vertical)] {
+        let frames = video_frames(path);
+        let duration = duration_secs(path);
+        println!("{label} recovered: {frames} frames, {duration:.2} s");
+        assert!(frames > 0, "the recovered {label} file has no video");
+        assert!(
+            duration > 0.3,
+            "the recovered {label} file is {duration:.2} s"
+        );
+    }
+    // E12: the recovered pair is joined as a pair, not only the main file.
+    let joined: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().contains("(joined"))
+        .collect();
+    assert_eq!(
+        joined.len(),
+        2,
+        "one joined main and one joined vertical expected, got {joined:?}"
+    );
+    for path in &joined {
+        let frames = video_frames(path);
+        let duration = duration_secs(path);
+        println!(
+            "joined {}: {frames} frames, {duration:.2} s",
+            path.display()
+        );
+        assert!(frames > 0, "{} has no video", path.display());
+        assert!(duration > 0.3, "{} is {duration:.2} s", path.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// M3 follow-up: a recording interrupted twice is one file again on the final stop. The join runs

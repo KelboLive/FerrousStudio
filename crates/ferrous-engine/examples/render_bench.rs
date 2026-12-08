@@ -38,12 +38,28 @@
 //!        real encoder fabric: one canvas -> slot copy per frame, one VideoProcessorBlt per
 //!        submitted picture, one session. If NVENC cannot start it says so and the scene keeps
 //!        running as the static layout.
+//! encode4k: the shape P0-6/E2 is about: a **4K canvas** with a **1080p60 in-process NVENC stream**
+//!        (live profile: no look-ahead, no multipass, a 4-picture NV12 pool), 6 Mbit/s CBR. The
+//!        stream goes to a local UDP socket the row drains itself, because a live target has no
+//!        handshake: nothing else is needed for the output to keep running for the whole run. The
+//!        muxer's transport is not part of the measured shape — the counters are the same ones
+//!        `encode` prints (compose width/height, compose passes, canvas/slot copies, vp blits,
+//!        sessions, VRAM, work mean), which is what makes "compose at 4K vs at 1080p" a measurement
+//!        instead of an argument. Compare with `4k` (FFmpeg path, composes at 1080p).
 //! studio: the light layout as the program and a second scene as studio mode's preview, with the
 //!        preview target's ring enabled at 30 fps and one consumer held for the whole run (a pane
 //!        that nobody holds is not composed, so the hold is what makes the cost reproducible).
 //!        `pipe/frame` then shows the program's passes plus one preview compose every second
 //!        frame; compare against `light` for the added cost and against `light` with the render
 //!        half reverted for the "studio off" numbers.
+//! ring: the **program** ring (the target the shell's Preview dock consumes), at
+//!        `FERROUS_BENCH_RING_FPS` (default 30) on the 60 fps loop, one consumer held, the CPU
+//!        preview off — so the ring is the program picture's only consumer. This is the row for
+//!        R1/R2 of `docs/wip/perf/AUDIT-RENDER-PIPELINE.md`: the rate gate must gate the
+//!        *compositions* (`compose passes` halves with the rate), and a publication must not pay a
+//!        full-canvas 3D blit (`canvas copies` stays at the publication rate, the copy is on the
+//!        copy engine). Run it at 60 and at 30 and compare the pipe line; the program layout is
+//!        `light`'s (a moving full-canvas source), so every skipped frame is a whole compose.
 //! projector1/2/3: N projectors, each showing a scene distinct from the program, at 30 fps.
 //!        A scene projector is one scene compose at canvas size into its own ring, only while a
 //!        consumer holds it — exactly the shape of studio mode's preview target, which is what
@@ -73,8 +89,8 @@ use std::time::{Duration, Instant};
 
 use ferrous_core::{
     filters::{Filter, VideoFilter},
-    LinkCodec, LinkOutputSettings, LinkSourceTarget, RendererMode, SceneCollection, Settings,
-    SourceConfig, TextAlign, Transform, VideoSettings,
+    LinkCodec, LinkOutputSettings, LinkSourceTarget, RateControl, RendererMode, SceneCollection,
+    Settings, SourceConfig, TextAlign, Transform, VideoSettings,
 };
 use ferrous_engine::{
     CanvasTarget, Engine, FilterPreview, FilterPreviewSide, PreviewConfig, SharedPreviewConfig,
@@ -97,6 +113,47 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// A per-frame rate from a cumulative counter, rounded to 3 decimals; 0 frames is 0.
+fn fmt_per(total: u64, frames: u64) -> f64 {
+    if frames == 0 {
+        return 0.0;
+    }
+    ((total as f64 / frames as f64) * 1000.0).round() / 1000.0
+}
+
+/// A local UDP endpoint for the `encode4k` row's stream, drained for the whole run.
+///
+/// The row needs a *live* target (the live encoder profile: no look-ahead, a 4-picture NV12 pool),
+/// but a real RTMP receiver needs a handshake and a network. UDP has neither: FFmpeg's mpegts output
+/// just sends datagrams, and reading them on this end means a full receive buffer can never
+/// back-pressure the muxer. Nothing about the transport reaches the counters the row measures
+/// (compose size, copies, vp blits, sessions, VRAM), which all come from the render thread.
+struct StreamSink {
+    port: u16,
+    _socket: std::net::UdpSocket,
+}
+
+impl StreamSink {
+    fn bind() -> Self {
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("a local UDP socket");
+        let port = socket.local_addr().expect("the bound address").port();
+        let reader = socket.try_clone().expect("a cloned socket handle");
+        std::thread::Builder::new()
+            .name("bench-udp-drain".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; 65_536];
+                // Blocks until a datagram arrives; the thread ends with the process (or if the
+                // socket goes away), which is exactly what a receiver that never stalls looks like.
+                while reader.recv(&mut buf).is_ok() {}
+            })
+            .expect("the drain thread");
+        Self {
+            port,
+            _socket: socket,
+        }
+    }
+}
+
 /// What the command line asked for. Positionals keep their documented order and meaning; the two
 /// flags may appear anywhere and are removed before the positionals are read.
 struct BenchArgs {
@@ -111,7 +168,7 @@ fn print_usage() {
     println!(
         "usage: render_bench [secs] [cpu|gpu] [scene] [--warmup <sec>] [--json <path>]\n\
          \n\
-         scenes: light static filters heavy 4k encode studio projector1 projector2 projector3\n\
+         scenes: light static filters heavy 4k encode encode4k encode4kfile encode-mixed studio projector1 projector2 projector3\n\
          \x20       projector-idle multiview filters-ab (default light)\n\
          --warmup <sec>  seconds slept before the counters are read (default 3)\n\
          --json <path>   also write the rows as JSON (ferrous.render-bench v1)"
@@ -383,18 +440,47 @@ fn main() {
     if gpu && std::env::var_os("FERROUS_GPU_STATS").is_none() {
         std::env::set_var("FERROUS_GPU_STATS", "1");
     }
+    // Keep the engine's own log for this run: the `perf:` summary carries the per-consumer NV12
+    // counter (E10) next to the `pipe/frame` counters the row prints. `logging::init` is idempotent
+    // and silently no-ops if the file cannot be opened.
+    let _ = ferrous_engine::logging::init();
     let heavy = scene == "heavy";
     // 4K canvas -> 1080p output: the shape P0-6 changes, kept here so the pipeline counters can
-    // show the compose pass and copy cost at both ends of that decision.
-    let uhd = scene == "4k";
-    // Mostly-static canvases (B4/B3) and the encoder variant, all with one small moving box.
-    let static_mix = matches!(scene, "static" | "filters" | "encode");
+    // show the compose pass and copy cost at both ends of that decision. `encode4k` is the same 4K
+    // canvas with the *in-process* encoder on it, which is the shape that still forces the canvas
+    // back to base (E2 in `docs/wip/perf/AUDIT-ENCODE-OUTPUT.md`).
+    //
+    // `encode4kfile` is `encode4k` with a **file** output instead of the UDP stream: same 4K canvas,
+    // same 1080p60 in-process NVENC, same fixed rate. It exists so E2's picture can be compared
+    // across builds (`before.mp4` from today's forced 4K canvas, `after.mp4` from the shrunk one) —
+    // a stream the row drains itself cannot be captured for SSIM/VMAF.
+    let encode4k_file = scene == "encode4kfile";
+    // E10's row: the duplicate-conversion shape. A 1080p canvas with **one in-process NVENC
+    // recording and one FFmpeg (libx264) destination at the same size**: the encoder converts the
+    // canvas BGRA to its NV12 ring, and the compositor's NV12 pass converts the same canvas for the
+    // destination. `nv12 consumers/frame` in the perf line shows both.
+    let encode_mixed = scene == "encode-mixed";
+    let encode4k = scene == "encode4k" || encode4k_file;
+    let uhd = scene == "4k" || encode4k;
+    // Mostly-static canvases (B4/B3) and the encoder variants, all with one small moving box.
+    let static_mix = matches!(
+        scene,
+        "static" | "filters" | "encode" | "encode4k" | "encode4kfile" | "encode-mixed"
+    );
     let filtered = scene == "filters";
     // FILTERS-AB's row: one filtered item in its own scene, compared through the preview target.
     let ab = scene == "filters-ab";
-    let encode = scene == "encode";
+    let encode = matches!(
+        scene,
+        "encode" | "encode4k" | "encode4kfile" | "encode-mixed"
+    );
     // Studio mode's row: the light layout on air, a second scene in the preview pane, held.
     let studio = scene == "studio";
+    // The program ring's row (AUDIT-RENDER-PIPELINE R1/R2): the target the shell's Preview dock
+    // consumes, at `FERROUS_BENCH_RING_FPS` (default 30) on the 60 fps loop, held by one consumer,
+    // with the CPU preview off — so the ring is the program picture's only consumer and the rate
+    // gate is allowed to skip compositions, not just publications.
+    let ring = scene == "ring";
     // Projector rows: N distinct-scene projectors, the idle shape, or the multiview grid.
     let projector = projector_row(scene);
     // Multiview tier (b): the grid row. `FERROUS_BENCH_MV=off` is the same layout with the dock
@@ -443,9 +529,19 @@ fn main() {
     settings.audio.mic_enabled = false;
     // The 4k shape includes a 1080p encoder output: without one the only consumer is the 1280
     // preview, and P0-6 would (correctly) compose at 1280x720. Recording exercises the real shape.
-    let record_dir = (uhd || encode).then(|| {
-        let name = if encode {
+    // `encode4k` gets its 1080p output from the stream instead (see `stream` below).
+    let record_dir = if encode4k {
+        encode4k_file
+    } else {
+        uhd || encode
+    }
+    .then(|| {
+        let name = if encode && !encode4k && !encode_mixed {
             "ferrous-render-bench-encode"
+        } else if encode4k_file {
+            "ferrous-render-bench-encode4kfile"
+        } else if encode_mixed {
+            "ferrous-render-bench-encode-mixed"
         } else {
             "ferrous-render-bench-4k"
         };
@@ -460,7 +556,81 @@ fn main() {
         // default (no custom) FFmpeg arguments.
         settings.record.encoder.encoder = "h264_nvenc".into();
         settings.record.encoder.preset = "p5".into();
+        settings.stream.encoder.encoder = "h264_nvenc".into();
+        settings.stream.encoder.preset = "p5".into();
     }
+    // E2's picture comparison: the file row keeps the stream row's fixed rate so `before` and
+    // `after` differ only by the compose size (and therefore by which filter does the scale).
+    if encode4k_file {
+        settings.record.encoder.rate_control = RateControl::Cbr;
+        settings.record.encoder.bitrate_kbps = 6_000;
+    }
+    // E2's row: a 4K canvas with a 1080p60 in-process NVENC *stream* (live profile: no look-ahead,
+    // no multipass, a 4-picture NV12 pool). UDP has no handshake, so the output keeps running for
+    // the whole run; the row drains the socket itself so a full receive buffer can never
+    // back-pressure the muxer.
+    let udp = (scene == "encode4k").then(StreamSink::bind);
+    // E10's row: the recording above is the in-process encoder; this destination is an FFmpeg one at
+    // the same size, so it reads the compositor's NV12 pass. Both convert one composed picture.
+    let mixed_udp = encode_mixed.then(StreamSink::bind);
+    if let Some(udp) = &mixed_udp {
+        settings.destinations = vec![ferrous_core::StreamDestination {
+            name: "ffmpeg NVENC 1080p (takes NV12)".into(),
+            server: format!("udp://127.0.0.1:{}", udp.port),
+            encoder: ferrous_core::EncoderSettings {
+                // A hardware encoder so the FFmpeg output *takes the compositor's NV12* (`libx264`
+                // needs planar yuv420p, so it would fall back to BGRA and hide the duplicate), and a
+                // custom argument so `zero_copy_config` keeps it on the FFmpeg path instead of
+                // sharing the recording's in-process session.
+                encoder: "h264_nvenc".into(),
+                preset: "p5".into(),
+                custom_args: "-g 120".into(),
+                ..ferrous_core::EncoderSettings::streaming_default()
+            },
+            ..Default::default()
+        }];
+    }
+    if let Some(udp) = &udp {
+        settings.stream.server = format!("udp://127.0.0.1:{}", udp.port);
+        settings.stream.key.clear();
+        settings.stream.encoder.rate_control = RateControl::Cbr;
+        settings.stream.encoder.bitrate_kbps = 6_000;
+    }
+    // What the row is, in one line, printed next to the counters and carried in the JSON. Built from
+    // the settings that were actually applied (not restated here), so it cannot drift from them.
+    let encode_shape = encode.then(|| {
+        let e = if encode4k && !encode4k_file {
+            &settings.stream.encoder
+        } else {
+            &settings.record.encoder
+        };
+        let rate = match e.rate_control {
+            RateControl::Cbr => format!("CBR {} kbps", e.bitrate_kbps),
+            RateControl::Vbr => format!("VBR {} kbps", e.bitrate_kbps),
+            RateControl::Quality => format!("quality {}", e.quality),
+            RateControl::Cqp => format!("CQP {}", e.quality),
+        };
+        format!(
+            "{} {}x{} -> {}x{} {} p{}, {} fps, {rate}, {} profile (zero copy)",
+            if encode4k && !encode4k_file {
+                "STREAM"
+            } else {
+                "RECORD"
+            },
+            base_w,
+            base_h,
+            settings.video.output_width,
+            settings.video.output_height,
+            e.encoder,
+            e.preset,
+            settings.video.fps,
+            if encode4k && !encode4k_file {
+                "live"
+            } else {
+                "record"
+            },
+        )
+    });
     if heavy {
         settings.links = vec![LinkOutputSettings {
             enabled: true,
@@ -694,7 +864,16 @@ fn main() {
     let _record = record_dir
         .as_ref()
         .and_then(|_| match engine.start_recording() {
-            Ok(p) => Some(p),
+            Ok(p) => {
+                if encode4k_file {
+                    // The picture before/after E2 compares: same canvas, same encoder, same rate.
+                    println!(
+                        "    encode4kfile: recording to {} (the scene's 10 s at the settings above)",
+                        p.display()
+                    );
+                }
+                Some(p)
+            }
             Err(e) => {
                 if encode {
                     eprintln!(
@@ -707,6 +886,39 @@ fn main() {
                 None
             }
         });
+    // `encode4k`'s output instead: one 1080p60 live-profile stream of the 4K canvas. A failed start
+    // is reported the same way (the row then measures the static layout with `sessions 0`).
+    let _stream = udp.as_ref().and_then(|udp| match engine.start_streaming() {
+        Ok(()) => Some(udp.port),
+        Err(e) => {
+            eprintln!(
+                "encode4k bench: the in-process NVENC stream did not start ({e:#}); \
+                     running the static layout only (sessions stay 0)"
+            );
+            None
+        }
+    });
+    // E10: start the FFmpeg destination next to the in-process recording. A failed start is reported
+    // the same way; the duplicate only exists while both run.
+    let _mixed = mixed_udp
+        .as_ref()
+        .and_then(|udp| match engine.start_streaming() {
+            Ok(()) => Some(udp.port),
+            Err(e) => {
+                eprintln!(
+                    "encode-mixed bench: the FFmpeg destination did not start ({e:#}); \
+                 only the in-process recording runs"
+                );
+                None
+            }
+        });
+    if encode_mixed {
+        // The row's shape is only the shape while both outputs run: say so in the row's own output.
+        println!(
+            "    encode-mixed: in-process NVENC recording + an FFmpeg NVENC destination at the same \
+             size (both convert one canvas)"
+        );
+    }
     engine.set_preview_config(PreviewConfig {
         enabled: true,
         main: true,
@@ -715,6 +927,55 @@ fn main() {
         width: 1280,
         vertical_width: 540,
     });
+    // The program ring's row (R1/R2): the CPU preview is off (the ring is the pane's source, which
+    // is what the shell does once the ring is live), the program target is enabled at
+    // `FERROUS_BENCH_RING_FPS`, and one consumer is held for the whole run so the ring is the
+    // program picture's only consumer.
+    let ring_fps: u32 = std::env::var("FERROUS_BENCH_RING_FPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &u32| *v > 0)
+        .unwrap_or(30);
+    let mut ring_lease: Option<ferrous_engine::SharedPreview> = None;
+    if ring {
+        engine.set_preview_config(PreviewConfig {
+            enabled: false,
+            main: false,
+            vertical: false,
+            max_fps: 0,
+            width: 1280,
+            vertical_width: 540,
+        });
+        engine.set_shared_target(
+            CanvasTarget::Program,
+            Some(SharedPreviewConfig {
+                width: 0,
+                height: 0,
+                format: SharedPreviewFormat::Bgra8,
+                max_fps: ring_fps,
+                consumers: 1,
+            }),
+        );
+        let wait = Instant::now();
+        while wait.elapsed() < Duration::from_secs(10) {
+            if let Some(preview) = engine.acquire_shared_target(CanvasTarget::Program) {
+                println!(
+                    "ring bench: program target generation {} at {}x{}, {ring_fps} fps requested, \
+                     one consumer, CPU preview off",
+                    preview.generation, preview.width, preview.height
+                );
+                ring_lease = Some(preview);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if ring_lease.is_none() {
+            eprintln!(
+                "ring bench: the program target did not publish a ring; the row measures the \
+                 program with the CPU preview off (shared target unavailable)"
+            );
+        }
+    }
     // Studio mode: the preview target's ring at 30 fps, the preview scene selected, and one
     // consumer held for the whole run (a target nobody holds is not composed).
     // `FERROUS_BENCH_STUDIO_HOLD=0` enables the target and studio mode but holds nothing, so the
@@ -1036,9 +1297,9 @@ fn main() {
     let work_max = wk.last().copied().unwrap_or(0.0);
     let lagged = st.lagged_frames - lag0;
     println!(
-        "{} {:<5} | {} | frame interval {imean:.2} ms (sd {isd:.2}, p99 {frame_p99:.1}, max {frame_max:.1}), >25ms: {late} | work mean {wmean:.2} p95 {work_p95:.2} p99 {work_p99:.2} max {work_max:.2} ms | lagged {lagged}",
+        "{} {:<8} | {} | frame interval {imean:.2} ms (sd {isd:.2}, p99 {frame_p99:.1}, max {frame_max:.1}), >25ms: {late} | work mean {wmean:.2} p95 {work_p95:.2} p99 {work_p99:.2} max {work_max:.2} ms | lagged {lagged}",
         if gpu { "GPU" } else { "CPU" },
-        if uhd { "4k" } else { scene },
+        scene,
         st.renderer,
     );
     let mut stages_json: Map<String, Value> = Map::new();
@@ -1115,9 +1376,12 @@ fn main() {
                 "encoder": mb(pipe.vram_encoder_bytes),
                 "nv12": mb(pipe.vram_nv12_bytes),
                 "spare": mb(pipe.vram_spare_bytes),
+                "canvas": mb(pipe.vram_canvas_bytes),
+                "cache": mb(pipe.vram_cache_bytes),
             },
             "counters": {
                 "composePasses": pipe.compose_passes,
+                "composeDraws": pipe.compose_draws,
                 "filterPasses": pipe.filter_passes,
                 "nv12Passes": pipe.nv12_passes,
                 "sourceNv12Passes": pipe.source_nv12_passes,
@@ -1131,6 +1395,38 @@ fn main() {
             },
         })
     };
+    // The encoder rows' own shape, printed next to the counters it has to explain: what `encode` and
+    // `encode4k` put on the canvas, and what the compose size actually is (E2: today an in-process
+    // encoder pins it to the base, so `encode4k` shows `compose 3840x2160`).
+    let mut encode_json = Value::Null;
+    if let Some(shape) = &encode_shape {
+        println!(
+            "    encode: {shape} | compose {}x{}, {} session(s), {} slot copy/frame, {} canvas copy/frame, {} vp blit/frame, work mean {wmean:.2} ms, vram encoder {:.1} MB / nv12 {:.1} MB",
+            pipe.compose_width,
+            pipe.compose_height,
+            pipe.encoder_sessions,
+            fmt_per(pipe.encoder_slot_copies, pipe_frames),
+            fmt_per(pipe.canvas_copies, pipe_frames),
+            fmt_per(pipe.video_processor_blits, pipe_frames),
+            pipe.vram_encoder_bytes as f64 / (1024.0 * 1024.0),
+            pipe.vram_nv12_bytes as f64 / (1024.0 * 1024.0),
+        );
+        encode_json = json!({
+            "target": if encode4k && !encode4k_file { "stream" } else { "record" },
+            "shape": shape,
+            "sessions": pipe.encoder_sessions,
+            "compose": { "width": pipe.compose_width, "height": pipe.compose_height },
+            "slotCopiesPerFrame": fmt_per(pipe.encoder_slot_copies, pipe_frames),
+            "canvasCopiesPerFrame": fmt_per(pipe.canvas_copies, pipe_frames),
+            "vpBlitsPerFrame": fmt_per(pipe.video_processor_blits, pipe_frames),
+            "vramMB": {
+                "encoder": ((pipe.vram_encoder_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+                "nv12": ((pipe.vram_nv12_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+                "canvas": ((pipe.vram_canvas_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+                "cache": ((pipe.vram_cache_bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+            },
+        });
+    }
     let mut studio_json = Value::Null;
     if studio {
         let preview = engine.shared_target(CanvasTarget::Preview);
@@ -1156,6 +1452,44 @@ fn main() {
             "previewHeight": preview.as_ref().map(|p| p.height),
             "ringMB": round2(ring_mb_value),
             "previewGpuMs": st.preview_gpu_ms.map(round3),
+        });
+    }
+    let mut ring_json = Value::Null;
+    if ring {
+        let published = engine.shared_target(CanvasTarget::Program);
+        let ring_mb = |p: &ferrous_engine::SharedPreview| {
+            3.0 * f64::from(p.width) * f64::from(p.height) * 4.0 / (1024.0 * 1024.0)
+        };
+        let ring_mb_value = published.as_ref().map(ring_mb).unwrap_or(0.0);
+        let compose_per_frame = fmt_per(pipe.compose_passes, pipe_frames);
+        let copies_per_frame = fmt_per(pipe.canvas_copies, pipe_frames);
+        // The gate, stated as a number: the ring's own rate must be what the compositions follow.
+        // At `ring_fps` = 60 on the 60 fps loop this is `light`'s 1.00; at half the rate it must be
+        // ~0.50 (R1). `canvas copies` follows the *publications*, so it stays at the ring's rate in
+        // both cases (R2 makes each one a copy instead of a full-canvas draw; it cannot change the
+        // count).
+        println!(
+            "    ring: program target {ring_fps} fps requested, held={} generation={:?} serial={:?} \
+             {:?}x{:?} ({ring_mb_value:.1} MB of ring) | compose {compose_per_frame:.2} passes/frame, \
+             canvas copies {copies_per_frame:.2}/frame, work mean {wmean:.2} ms \
+             (gate: compose ~= ring_fps/60; copies = the publication rate)",
+            ring_lease.is_some(),
+            published.as_ref().map(|p| p.generation),
+            published.as_ref().map(|p| p.serial),
+            published.as_ref().map(|p| p.width),
+            published.as_ref().map(|p| p.height),
+        );
+        ring_json = json!({
+            "target": "program",
+            "fps": ring_fps,
+            "held": ring_lease.is_some(),
+            "generation": published.as_ref().map(|p| p.generation),
+            "serial": published.as_ref().map(|p| p.serial),
+            "width": published.as_ref().map(|p| p.width),
+            "height": published.as_ref().map(|p| p.height),
+            "ringMB": round2(ring_mb_value),
+            "composePassesPerFrame": compose_per_frame,
+            "canvasCopiesPerFrame": copies_per_frame,
         });
     }
     let mut projector_json = Value::Null;
@@ -1459,7 +1793,7 @@ fn main() {
             "schema": "ferrous.render-bench",
             "version": 1,
             "unixTime": unix_time,
-            "scene": if uhd { "4k" } else { scene },
+            "scene": scene,
             "renderer": st.renderer,
             "gpu": gpu,
             "warmupSec": warmup_secs,
@@ -1485,6 +1819,8 @@ fn main() {
             "composeGpuMs": gpu_json,
             "pipe": pipe_json,
             "studio": studio_json,
+            "encode": encode_json,
+            "ring": ring_json,
             "projector": projector_json,
             "multiview": multiview_json,
             "filtersAb": ab_json,
@@ -1508,5 +1844,11 @@ fn main() {
         // Let FFmpeg finalise before removing the scratch folder.
         std::thread::sleep(Duration::from_millis(500));
         let _ = std::fs::remove_dir_all(dir);
+    }
+    if _stream.is_some() {
+        // `encode4k`: close the stream's FFmpeg deterministically (the UDP receiver is local, so the
+        // finalise is immediate) instead of leaving it to `Engine::drop`.
+        engine.stop_streaming();
+        std::thread::sleep(Duration::from_millis(300));
     }
 }

@@ -751,6 +751,50 @@ pub unsafe extern "C" fn ferrous_engine_settings_json(
     })
 }
 
+/// Copies what this machine can do to `*out` as UTF-8 JSON (`ferrous.hardware/1`):
+/// `{"schema":"ferrous.hardware/1","nvenc":true,"vendor":"NVIDIA","adapter":"GPU: NVIDIA GeForce
+/// RTX 4070 Ti SUPER (Dx12)","encoder":"h264_nvenc","encoder_preset":"p5"}`.
+///
+/// The shell asks once, for the first-run sheet and for a new profile's defaults. Cheap: the engine
+/// caches the NVENC probe for the process (loading the driver's DLL and querying its API version —
+/// no device, no encode session), and the adapter is the renderer's own name.
+///
+/// # Safety
+/// `handle` must be live; `out` must be writable for one `char*`.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_engine_hardware_json(
+    handle: *mut FerrousEngine,
+    out: *mut *mut c_char,
+) -> FerrousCode {
+    begin();
+    guard(|| {
+        // SAFETY: the caller guarantees the pointer contracts.
+        let handle = match unsafe { as_ref(handle) } {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
+        let facts = match handle
+            .inner
+            .try_with_running(|engine| engine.hardware_facts())
+        {
+            Ok(facts) => facts,
+            Err(code) => return code,
+        };
+        let (encoder, preset) = ferrous_core::Settings::encoder_for(facts.nvenc);
+        let json = serde_json::json!({
+            "schema": "ferrous.hardware/1",
+            "nvenc": facts.nvenc,
+            "vendor": facts.vendor.label(),
+            "adapter": facts.adapter,
+            "encoder": encoder,
+            "encoder_preset": preset,
+        })
+        .to_string();
+        // SAFETY: `out` is writable per the contract.
+        unsafe { write_string(out, &json) }
+    })
+}
+
 /// Copies the FFI's authoritative scene collection to `*out` as UTF-8 JSON.
 ///
 /// # Safety

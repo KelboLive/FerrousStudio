@@ -273,6 +273,7 @@ impl OutputSlot {
             frames_written: 0,
             elapsed: Duration::from_secs_f64(self.elapsed_secs()),
             drift_ms: None,
+            audio_chunks_dropped: 0,
             error: error.clone(),
         });
         self.error = error.or_else(|| report.error.clone());
@@ -943,6 +944,13 @@ fn sender_link_json(
         "frames_skipped": stats.frames_skipped.load(Ordering::Relaxed),
         "frames_static_skipped": stats.frames_static_skipped.load(Ordering::Relaxed),
         "frames_from_gpu_yuv": stats.frames_from_gpu_yuv.load(Ordering::Relaxed),
+        // AUDIT-LINK-FULL L16: times the encode orderer skipped a picture whose encode never
+        // completed (a dead worker) instead of freezing every receiver.
+        "orderer_stalls": stats.orderer_stalls.load(Ordering::Relaxed),
+        // AUDIT-LINK-FULL L3: the complement — pictures that could not stay on the zero-copy YCbCr
+        // path (a link scaled from the canvas, a 4:4:4 link, a frame without GPU YCbCr) and were
+        // encoded from BGRA on the CPU.
+        "frames_from_bgra": stats.frames_from_bgra.load(Ordering::Relaxed),
         "bytes_sent": stats.bytes_sent.load(Ordering::Relaxed),
         "kbps": stats.kbps.load(Ordering::Relaxed),
         "quality": stats.quality.load(Ordering::Relaxed),
@@ -955,6 +963,12 @@ fn sender_link_json(
         "queue_frames": stats.queue_frames.load(Ordering::Relaxed),
         "queue_frames_max": stats.queue_frames_max.load(Ordering::Relaxed),
         "queue_cuts": stats.queue_cuts.load(Ordering::Relaxed),
+        // AUDIT-LINK-FULL L1: the kernel buffers this sender's newest connection negotiated (bytes,
+        // capacity not occupancy). `queue_bytes` alone understates the worst-case backlog; the honest
+        // bound is `queue_bytes + kernel_sndbuf_bytes + the receiver's receive buffer`. 0 until a
+        // receiver has connected. Additive keys.
+        "kernel_sndbuf_bytes": stats.kernel_sndbuf_bytes.load(Ordering::Relaxed),
+        "kernel_rcvbuf_bytes": stats.kernel_rcvbuf_bytes.load(Ordering::Relaxed),
     })
 }
 
@@ -988,6 +1002,44 @@ fn receiver_link_json(info: &ferrous_engine::LinkReceiverQuality) -> serde_json:
         "frames_dropped": state.frames_dropped,
         "frames_late": state.frames_late,
         "decode_errors": state.decode_errors,
+        // AUDIT-LINK-FULL C10: the session state a UI must bind instead of `connected` alone.
+        // `stalled`/`reconnecting` mean the transport is dead (and `connected` is false);
+        // `recovering` means the session is up but has not shown a picture yet.
+        "state": state.state,
+        "attempts": state.attempts,
+        "retry_in_ms": state.retry_in_ms,
+        "awaiting_picture": state.awaiting_picture,
+        // L16: a non-zero count means a decoder worker died and the picture skipped ahead instead of
+        // freezing; `orderer_stall_ms` is the longest wait.
+        "orderer_stalls": state.orderer_stalls,
+        "orderer_stall_ms": state.orderer_stall_ms,
+        // AUDIT-LINK-FULL L7/L6/L8: a decoder that is merely behind is not a decoder that failed,
+        // audio loss is attributable, and the receiver's ring memory is a number a soak can assert.
+        // Additive keys (older consumers ignore them).
+        "decode_backlog_drops": state.decode_backlog_drops,
+        "audio_chunks_dropped": state.audio_chunks_dropped,
+        "audio_samples_cut": state.audio_samples_cut,
+        // §14.14: the receive-side audio path, measured. `audio_hold_ms` is the jitter buffer's
+        // extra hold (the A/V offset it adds), `audio_buffer_ms` the current depth (a soak plots it
+        // for clock drift), `audio_underruns`/`audio_silence_ms` the counted gaps.
+        "audio_chunks_received": state.audio_chunks_received,
+        "audio_chunks_played": state.audio_chunks_played,
+        "audio_late_chunks": state.audio_late_chunks,
+        "audio_underruns": state.audio_underruns,
+        "audio_silence_ms": state.audio_silence_ms,
+        "audio_buffer_ms": state.audio_buffer_ms,
+        "audio_hold_ms": state.audio_hold_ms,
+        "audio_jitter_ms": state.audio_jitter_ms,
+        "audio_late_play_ms": state.audio_late_play_ms,
+        "audio_drift_ppm": state.audio_drift_ppm,
+        "timeline_frames": state.timeline_frames,
+        "timeline_bytes": state.timeline_bytes,
+        // §14.12: the adaptive ring cap and the p95 it came from, so a UI can say
+        // "p95 29 ms, display 16.7 ms -> 5 frames". 0 means the receiver published none.
+        "timeline_cap": state.timeline_cap,
+        "timeline_cap_p95_ms": state.timeline_cap_p95_ms,
+        "socket_send_bytes": state.socket_send_bytes,
+        "socket_recv_bytes": state.socket_recv_bytes,
         "receiver_quality": info.quality,
     })
 }
@@ -1083,6 +1135,9 @@ fn output_phase(slot: &OutputSlot, live: Option<&OutputStatus>) -> &'static str 
 
 /// One terminal stop report. `drift_ms` is null until both an audio and a video timeline reached
 /// the muxer (a video-only or audio-only output cannot have a meaningful drift).
+/// `audio_drops` is the number of 10 ms chunks the mixer discarded for this output because it fell
+/// more than ~2 s behind: the file keeps time (the gap is silence), so this is the only field that
+/// shows the output itself was overloaded.
 fn stop_json(report: &StopReport) -> serde_json::Value {
     serde_json::json!({
         "status": report.status.as_str(),
@@ -1090,6 +1145,7 @@ fn stop_json(report: &StopReport) -> serde_json::Value {
         "frames": report.frames_written,
         "elapsed_secs": report.elapsed.as_secs_f64(),
         "drift_ms": report.drift_ms.map(f64::from),
+        "audio_drops": report.audio_chunks_dropped,
         "error": report.error,
     })
 }
@@ -1802,6 +1858,7 @@ mod tests {
             frames_written: frames,
             elapsed: Duration::from_secs(3),
             drift_ms,
+            audio_chunks_dropped: 0,
             error: error.map(str::to_string),
         }
     }
@@ -1831,6 +1888,10 @@ mod tests {
         assert_eq!(value["last_stop"]["frames"], 90);
         assert_eq!(value["last_stop"]["elapsed_secs"], 3.0);
         assert_eq!(value["last_stop"]["drift_ms"], 1.5);
+        assert_eq!(
+            value["last_stop"]["audio_drops"], 0,
+            "the mixer's per-output loss count is part of the stop report"
+        );
         assert!(value["last_stop"]["error"].is_null());
         assert_eq!(value["stop_seq"], 1);
     }

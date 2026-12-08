@@ -12,12 +12,16 @@
 //! from a worker thread.
 //!
 //! ## Meters have exactly one consumer
-//! `LevelTap::take()` is destructive: it returns the peak/RMS accumulated since the previous call
-//! and resets it. **The Qt shell must read meters from one place, once per timer tick**, through
+//! `LevelTap::take()` is destructive: it returns the peak/RMS accumulated since the previous call//! and resets it. **The Qt shell must read meters from one place, once per timer tick**, through
 //! [`ferrous_audio_snapshot`]. Do not also call [`ferrous_audio_levels`] or
 //! [`ferrous_audio_master_levels`] for the same channels, or each reader sees only part of the
 //! signal. Everything else (`get`, `state_json`) is non-destructive. The decaying peak-hold value
 //! (`held_*`) is non-destructive and safe to read anywhere.
+//!
+//! `valid` means "this snapshot has a reading", not "audio arrived": every mixer tick (100 Hz)
+//! feeds the meters, silence included, so a silent channel reports `valid = 1` with zero peaks and
+//! its bar falls. Only a snapshot with **no tick between it and the previous read** reports
+//! `valid = 0`. The pushed signal itself is returned to exactly one reader.
 //!
 //! ## Strings and ids
 //! Fixed `char` arrays are NUL-terminated UTF-8, truncated on a character boundary. Channel ids
@@ -1353,7 +1357,9 @@ mod tests {
             serde_json::from_str(&unsafe { take_string(out) }).expect("device list JSON");
         let key = match kind {
             DeviceKind::Input => "inputs",
-            DeviceKind::Output => "outputs",
+            // The monitor is an output endpoint; the ABI's device list only distinguishes
+            // input/output, so a test helper that asks for one gets the output list.
+            DeviceKind::Output | DeviceKind::Monitor => "outputs",
         };
         list[key]
             .as_array()
@@ -1526,39 +1532,62 @@ mod tests {
         let l = seen.expect("the mixer never reported levels for the pushed audio");
         assert!(l.peak_l > 0.0 && l.peak_l <= 1.0, "{}", l.peak_l);
         assert!(l.rms_l > 0.0 && l.rms_l <= l.peak_l + 1e-6);
-        // Nothing is feeding the channel any more: the next read finds nothing new, because the
-        // snapshot already took what had accumulated.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let mut one: Vec<FerrousAudioStrip> = (0..16)
-            .map(|_| FerrousAudioStrip {
-                channel: blank_channel(),
-                levels: FerrousAudioLevels::default(),
-            })
-            .collect();
-        let mut count = 0u32;
-        // SAFETY: as above.
-        unsafe {
-            ferrous_audio_snapshot(
-                handle,
-                one.as_mut_ptr(),
-                stride,
-                16,
-                &mut count,
-                std::ptr::null_mut(),
-            )
+        // The contract is a single *reader*, not "no new reading". The mixer ticks every 10 ms and
+        // a tick with no audio still feeds silence, so a silent channel reports a **valid zero**
+        // reading (its bar falls to zero); only a take with no tick between two calls is `None`.
+        // What must never happen is the pushed 0.5 signal being reported twice. So wait for the
+        // meter to fall (a zero reading after the audio stopped), then take one more snapshot
+        // after at least one more tick and require silence there too - no assumption about how
+        // long the mixer thread takes to catch up under a loaded, parallel workspace run.
+        let take = || {
+            let mut strips: Vec<FerrousAudioStrip> = (0..16)
+                .map(|_| FerrousAudioStrip {
+                    channel: blank_channel(),
+                    levels: FerrousAudioLevels::default(),
+                })
+                .collect();
+            let mut count = 0u32;
+            // SAFETY: strips is writable for 16 elements; count is writable.
+            let code = unsafe {
+                ferrous_audio_snapshot(
+                    handle,
+                    strips.as_mut_ptr(),
+                    stride,
+                    16,
+                    &mut count,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(code, FERROUS_OK);
+            (strips, count)
         };
-        let _ = unsafe {
-            ferrous_audio_snapshot(
-                handle,
-                one.as_mut_ptr(),
-                stride,
-                16,
-                &mut count,
-                std::ptr::null_mut(),
-            )
+        let quiet = |strips: &[FerrousAudioStrip], count: u32| {
+            let i = find(&strips[..count as usize]);
+            strips[i].levels.valid == 0 || strips[i].levels.peak_l.abs() < 1e-6
         };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut fell = false;
+        while std::time::Instant::now() < deadline && !fell {
+            let (strips, count) = take();
+            fell = quiet(&strips, count);
+            if !fell {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(
+            fell,
+            "the mixer never reported a zero reading after the pushed audio stopped"
+        );
+        // At least one more mixer tick, then one more read: silence, never the 0.5 peak again.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let (one, count) = take();
         let i = find(&one[..count as usize]);
-        assert_eq!(one[i].levels.valid, 0, "meters were read twice");
+        assert!(
+            one[i].levels.valid == 0 || one[i].levels.peak_l.abs() < 1e-6,
+            "the pushed signal's meters were read twice (valid {}, peak {})",
+            one[i].levels.valid,
+            one[i].levels.peak_l
+        );
         drop(ch);
         drop(mixer);
         // SAFETY: created above, destroyed once.

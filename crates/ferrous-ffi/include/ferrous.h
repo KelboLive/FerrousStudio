@@ -1069,6 +1069,20 @@ FerrousCode ferrous_engine_set_collection(struct FerrousEngine *handle, const ch
 FerrousCode ferrous_engine_settings_json(struct FerrousEngine *handle, char **out);
 
 /**
+ * Copies what this machine can do to `*out` as UTF-8 JSON (`ferrous.hardware/1`):
+ * `{"schema":"ferrous.hardware/1","nvenc":true,"vendor":"NVIDIA","adapter":"GPU: NVIDIA GeForce
+ * RTX 4070 Ti SUPER (Dx12)","encoder":"h264_nvenc","encoder_preset":"p5"}`.
+ *
+ * The shell asks once, for the first-run sheet and for a new profile's defaults. Cheap: the engine
+ * caches the NVENC probe for the process (loading the driver's DLL and querying its API version -
+ * no device, no encode session), and the adapter is the renderer's own name.
+ *
+ * # Safety
+ * `handle` must be live; `out` must be writable for one `char*`.
+ */
+FerrousCode ferrous_engine_hardware_json(struct FerrousEngine *handle, char **out);
+
+/**
  * Copies the FFI's authoritative scene collection to `*out` as UTF-8 JSON.
  *
  * # Safety
