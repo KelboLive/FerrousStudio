@@ -274,6 +274,8 @@ impl OutputSlot {
             elapsed: Duration::from_secs_f64(self.elapsed_secs()),
             drift_ms: None,
             audio_chunks_dropped: 0,
+            packets_dropped: 0,
+            gap_note: None,
             error: error.clone(),
         });
         self.error = error.or_else(|| report.error.clone());
@@ -928,6 +930,43 @@ fn link_json(engine: &Engine) -> Vec<serde_json::Value> {
     entries
 }
 
+/// Add `extra`'s keys to `base` (both are JSON objects). The link entries have outgrown the single
+/// `serde_json::json!` expansion (its default recursion limit is 128 and one level is spent per key),
+/// so their additive groups are built as a second object and merged here. The result is one flat
+/// object, not a nested one.
+fn merge_object(base: &mut serde_json::Value, extra: serde_json::Value) {
+    let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) else {
+        return;
+    };
+    for (key, value) in extra {
+        base.insert(key.clone(), value.clone());
+    }
+}
+
+/// The codec/size/rate facts a running sender published at start (`SenderStats::codec`).
+///
+/// One nested object because they are one published fact group (`SenderCodec`); flat keys would put
+/// `width`/`height`/`fps` in among the sender's counters, where a consumer could mistake them for the
+/// canvas. `kind` is the wire kind (`jpeg`/`lossless`/`stream`), not the settings tag (`hardware`).
+/// `null` for a stats object that has not started (never happens for a running entry).
+fn codec_json(stats: &ferrous_engine::SenderStats) -> serde_json::Value {
+    let Some(codec) = stats.codec() else {
+        return serde_json::Value::Null;
+    };
+    serde_json::json!({
+        "kind": match codec.kind.as_u8() {
+            1 => "jpeg",
+            2 => "lossless",
+            3 => "stream",
+            _ => "unknown",
+        },
+        "full_chroma": codec.full_chroma,
+        "width": codec.width,
+        "height": codec.height,
+        "fps": codec.fps,
+    })
+}
+
 /// One running Link sender as a `link` array entry. The keys are unchanged from before receivers
 /// appeared in the array.
 fn sender_link_json(
@@ -935,13 +974,19 @@ fn sender_link_json(
     port: u16,
     stats: &ferrous_engine::SenderStats,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "name": name,
         "port": port,
         "clients": stats.clients.load(Ordering::Relaxed),
         "frames_sent": stats.frames_sent.load(Ordering::Relaxed),
         "frames_dropped": stats.frames_dropped.load(Ordering::Relaxed),
         "frames_skipped": stats.frames_skipped.load(Ordering::Relaxed),
+        // AUDIT-LINK-FULL L13: the two events `frames_skipped` used to fold together. The
+        // hand-over slot was still holding the previous picture (the encoder never asked for this
+        // one) vs a picture already queued for a worker that a newer one displaced. Additive keys;
+        // `frames_skipped` remains their sum for consumers that gate on it.
+        "frames_skipped_in_flight": stats.frames_skipped_in_flight.load(Ordering::Relaxed),
+        "frames_encode_shed": stats.frames_encode_shed.load(Ordering::Relaxed),
         "frames_static_skipped": stats.frames_static_skipped.load(Ordering::Relaxed),
         "frames_from_gpu_yuv": stats.frames_from_gpu_yuv.load(Ordering::Relaxed),
         // AUDIT-LINK-FULL L16: times the encode orderer skipped a picture whose encode never
@@ -969,7 +1014,35 @@ fn sender_link_json(
         // receiver has connected. Additive keys.
         "kernel_sndbuf_bytes": stats.kernel_sndbuf_bytes.load(Ordering::Relaxed),
         "kernel_rcvbuf_bytes": stats.kernel_rcvbuf_bytes.load(Ordering::Relaxed),
-    })
+    });
+    // L11/L12: the adaptive band, sender throughput, the record layer's staged bytes, the queue
+    // budget `queue_bytes` is measured against, and the codec facts as one nested object. Merged
+    // rather than inline because the entry is past `json!`'s recursion limit; the shape is flat.
+    merge_object(
+        &mut value,
+        serde_json::json!({
+            // The budget the dock prints as "of N KB" and compares the peak with.
+            "queue_budget_bytes": stats.queue_budget_bytes.load(Ordering::Relaxed),
+            // `quality` above is the value on the wire; these are the setting it may back off from,
+            // the band's floor and the transitions so far ("78 of 92 · backing off").
+            "quality_target": stats.quality_target.load(Ordering::Relaxed),
+            "quality_floor": stats.quality_floor.load(Ordering::Relaxed),
+            "quality_down_steps": stats.quality_down_steps.load(Ordering::Relaxed),
+            "quality_up_steps": stats.quality_up_steps.load(Ordering::Relaxed),
+            // The smoothed per-client rate the socket actually accepted, the last window's raw wire
+            // rate, and the longest single write in that window.
+            "estimate_kbps": stats.estimate_kbps.load(Ordering::Relaxed),
+            "wire_kbps": stats.wire_kbps.load(Ordering::Relaxed),
+            "write_stall_ms": stats.write_stall_ms.load(Ordering::Relaxed),
+            // Record-layer bytes waiting for the next picture, and their peak: they have left the
+            // ordered queue, so `queue_bytes` alone under-reports the app backlog.
+            "staged_bytes": stats.staged_bytes.load(Ordering::Relaxed),
+            "staged_bytes_max": stats.staged_bytes_max.load(Ordering::Relaxed),
+            // The `name :port` header line's codec/size/rate facts.
+            "codec": codec_json(stats),
+        }),
+    );
+    value
 }
 
 /// One running Link receiver as a `link` array entry (additive: senders keep their keys).
@@ -988,7 +1061,7 @@ fn sender_link_json(
 /// connection attempt has no error yet).
 fn receiver_link_json(info: &ferrous_engine::LinkReceiverQuality) -> serde_json::Value {
     let state = &info.state;
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "role": "receiver",
         "name": info.name,
         "source_id": info.id,
@@ -1041,6 +1114,57 @@ fn receiver_link_json(info: &ferrous_engine::LinkReceiverQuality) -> serde_json:
         "socket_send_bytes": state.socket_send_bytes,
         "socket_recv_bytes": state.socket_recv_bytes,
         "receiver_quality": info.quality,
+    });
+    // The receiver card's own headline and session rows. Merged rather than inline because the entry
+    // is past `json!`'s recursion limit; the shape is flat (see `merge_object`).
+    merge_object(
+        &mut value,
+        serde_json::json!({
+            // Hand-off latency: p50 · p95 · max, the same series the soak gates on.
+            "handoff_ms_p50": state.handoff_ms_p50,
+            "handoff_ms_p95": state.handoff_ms_p95,
+            "handoff_ms_max": state.handoff_ms_max,
+            // The idle/stale drop paths the dock separates from real drops.
+            "frames_idle_skipped": state.frames_idle_skipped,
+            "stale_frame_polls": state.stale_frame_polls,
+            // The session clock and the connect/reconnect timers.
+            "connected_secs": state.connected_secs,
+            "connect_ms": state.connect_ms,
+            "reconnect_ms": state.reconnect_ms,
+            "reconnects": state.reconnects,
+            "unexpected_disconnects": state.unexpected_disconnects,
+        }),
+    );
+    value
+}
+
+/// The process-wide Link GPU picture path (AUDIT-LINK-FULL C8/L9), as one nested top-level object.
+///
+/// It is one object, not a field on each `link` entry, because the switch and the decoders are one
+/// process-wide state (the audit's "keep Link pictures on the GPU" is a single setting); `receivers`
+/// says how many decoders it covers. `state` is the aggregate the C8/L9 lane publishes
+/// (`off`/`on`/`cooling`/`adapter-wait`/`gave-up`/`cpu-requested`, or `unknown` when no engine is
+/// running). The counters separate "a consumer asked for readable pixels" (`cpu_requests`/`rearms`)
+/// from "the path is broken" (`failures`/`last_error`), and `on_gpu`/`in_memory`/`direct`/`copies`
+/// say what the pictures actually did.
+fn link_gpu_json(gpu: &ferrous_engine::LinkGpuState) -> serde_json::Value {
+    serde_json::json!({
+        "state": if gpu.state.is_empty() { "unknown" } else { gpu.state },
+        "enabled": gpu.enabled,
+        "adapter_luid": gpu.adapter_luid,
+        "receivers": gpu.receivers,
+        "cpu_requests": gpu.cpu_requests,
+        "rearms": gpu.rearms,
+        "failures": gpu.failures,
+        "consecutive_failures": gpu.consecutive_failures,
+        "last_error": gpu.last_error,
+        "slot_busy": gpu.slot_busy,
+        "on_gpu": gpu.on_gpu,
+        "in_memory": gpu.in_memory,
+        "direct": gpu.direct,
+        "copies": gpu.copies,
+        "rebuilds": gpu.rebuilds,
+        "retry_in_ms": gpu.retry_in_ms,
     })
 }
 
@@ -1138,14 +1262,23 @@ fn output_phase(slot: &OutputSlot, live: Option<&OutputStatus>) -> &'static str 
 /// `audio_drops` is the number of 10 ms chunks the mixer discarded for this output because it fell
 /// more than ~2 s behind: the file keeps time (the gap is silence), so this is the only field that
 /// shows the output itself was overloaded.
+///
+/// `outcome` is the stop's honest classification and adds `stopped-with-gaps` to the `status`
+/// values: encoded packets were lost on the way to the muxer (the disk/network could not keep up),
+/// so the file is valid but has a gap. `packets_dropped` is that count and `gap_note` is the
+/// user-facing sentence (null when nothing was lost). `status` stays the lifecycle value for older
+/// consumers; a gapped stop is still a stopped output (nothing is retried), never a clean one.
 fn stop_json(report: &StopReport) -> serde_json::Value {
     serde_json::json!({
         "status": report.status.as_str(),
+        "outcome": report.outcome().as_str(),
         "bytes": report.bytes_written,
         "frames": report.frames_written,
         "elapsed_secs": report.elapsed.as_secs_f64(),
         "drift_ms": report.drift_ms.map(f64::from),
         "audio_drops": report.audio_chunks_dropped,
+        "packets_dropped": report.packets_dropped,
+        "gap_note": report.gap_note,
         "error": report.error,
     })
 }
@@ -1197,6 +1330,13 @@ fn slot_json(
         .map(|status| status.bytes_output)
         .or_else(|| stop.map(|report| report.bytes_written))
         .unwrap_or(recorded);
+    // E4: packets the consumer dropped for this output, live while it runs and final once it
+    // stopped. Non-zero means the file (or stream) is already missing pictures.
+    let packets_dropped = live
+        .filter(|status| status.active)
+        .map(|status| status.packets_dropped)
+        .or_else(|| stop.map(|report| report.packets_dropped))
+        .unwrap_or(0);
     // Only a live replay output has a ring: stopping removes it, so the field is null afterwards.
     let replay = live.and_then(|status| status.replay.as_ref()).map(|ring| {
         serde_json::json!({
@@ -1219,6 +1359,7 @@ fn slot_json(
         // `bytes` is the historical counter (see above); `bytes_output` is the muxer's bytes.
         "bytes": bytes,
         "bytes_output": bytes_output,
+        "packets_dropped": packets_dropped,
         "bitrate_kbps": bitrate,
         "speed": speed,
         "reconnecting": reconnecting,
@@ -1257,6 +1398,7 @@ fn record_vertical_json(status: &OutputStatus, path: Option<&PathBuf>) -> serde_
         "elapsed_secs": status.elapsed.as_secs_f64(),
         "frames": status.frames_written,
         "frames_skipped": status.frames_skipped,
+        "packets_dropped": status.packets_dropped,
         "bytes": bytes,
         "bytes_output": status.bytes_output,
         "last_stop": status.last_stop.as_ref().map(stop_json),
@@ -1503,13 +1645,38 @@ pub unsafe extern "C" fn ferrous_vcam_stop(handle: *mut FerrousEngine) {
 /// `elapsed_secs`, `frames`, `frames_skipped`, `bytes`, `bytes_output`, `last_stop` — no `target`,
 /// `reconnecting`, `connected`, `replay` or `error` (see `record_vertical_json`'s doc comment for
 /// why; a vertical-only failure still reaches the client as a generic `FERROUS_EV_ERROR`). `link` is
-/// an array of
-/// running Ferrous Link entries: senders keep their keys (`name`, `port`, `clients`, `frames_sent`,
-/// `frames_dropped`, `frames_skipped`, `bytes_sent`, `kbps`, `quality`), and each running receiver
-/// adds an entry with `"role": "receiver"`, `source_id`, `sender` and `receiver_quality` (the
-/// serialized `LinkQuality`: `jitter_ms_p95`, `jitter_ms_std`, `loss_permille`, `late_permille`,
-/// `decode_p50_ms`, `decode_p95_ms`, `decode_p99_ms`, `reordered`, `window_ms`, `samples`,
-/// `displayed`, `decodes`). Receiver entries are additive: nothing about a sender entry changed.
+/// an array of running Ferrous Link entries. A sender entry keeps its original keys (`name`, `port`,
+/// `clients`, `frames_sent`, `frames_dropped`, `frames_skipped`, `bytes_sent`, `kbps`, `quality`)
+/// and adds, without renaming any of them: `frames_skipped_in_flight`/`frames_encode_shed` (the L13
+/// split; `frames_skipped` stays their sum), `frames_static_skipped`, `frames_from_gpu_yuv`,
+/// `frames_from_bgra`, `orderer_stalls`, `queue_bytes`/`queue_bytes_max`/`queue_frames`/
+/// `queue_frames_max`/`queue_cuts`, `kernel_sndbuf_bytes`/`kernel_rcvbuf_bytes`,
+/// `queue_budget_bytes` (the ordered-queue budget `queue_bytes` is measured against),
+/// `quality_target`/`quality_floor`/`quality_down_steps`/`quality_up_steps` (the adaptive band; the
+/// original `quality` is the value on the wire), `estimate_kbps`/`wire_kbps`/`write_stall_ms`
+/// (sender-side throughput), `staged_bytes`/`staged_bytes_max` (record-layer bytes waiting for the
+/// next picture), and a nested `codec` (`{kind, full_chroma, width, height, fps}`, `null` until the
+/// sender publishes it; `kind` is `jpeg`/`lossless`/`stream`). A running receiver adds an entry with
+/// `"role": "receiver"`, `source_id`, `sender`, `receiver_quality` (the serialized `LinkQuality`:
+/// `jitter_ms_p95`, `jitter_ms_std`, `loss_permille`, `late_permille`, `decode_p50_ms`,
+/// `decode_p95_ms`, `decode_p99_ms`, `reordered`, `window_ms`, `samples`, `displayed`, `decodes`)
+/// and its live state: `connected`, `error`, `fps`, `kbps`, `rtt_ms`, `latency_ms`, `frames_dropped`,
+/// `frames_late`, `handoff_ms_p50`/`handoff_ms_p95`/`handoff_ms_max`, `decode_errors`,
+/// `decode_backlog_drops`, `frames_idle_skipped`, `stale_frame_polls`, the audio-path keys
+/// (`audio_chunks_dropped`, `audio_samples_cut`, `audio_chunks_received`, `audio_chunks_played`,
+/// `audio_late_chunks`, `audio_underruns`, `audio_silence_ms`, `audio_buffer_ms`, `audio_hold_ms`,
+/// `audio_jitter_ms`, `audio_late_play_ms`, `audio_drift_ppm`), the ring (`timeline_frames`,
+/// `timeline_bytes`, `timeline_cap`, `timeline_cap_p95_ms`), the socket buffers (`socket_send_bytes`,
+/// `socket_recv_bytes`), `orderer_stalls`/`orderer_stall_ms`, the session state (`state`, `attempts`,
+/// `retry_in_ms`, `awaiting_picture`), the session clock (`connected_secs`) and the timers
+/// (`connect_ms`, `reconnect_ms`, `reconnects`, `unexpected_disconnects`). Every one of those is
+/// additive: nothing that existed changed name or meaning.
+///
+/// The top level also has `link_gpu`, one object (not per entry: the switch is process-wide) with
+/// `state` (`off`/`on`/`cooling`/`adapter-wait`/`gave-up`/`cpu-requested`, `unknown` when no engine
+/// is running), `enabled`, `adapter_luid`, `receivers`, `cpu_requests`, `rearms`, `failures`,
+/// `consecutive_failures`, `last_error`, `slot_busy`, `on_gpu`, `in_memory`, `direct`, `copies`,
+/// `rebuilds` and `retry_in_ms` (AUDIT-LINK-FULL C8/L9).
 ///
 /// This is a cheap poll: it uses `try_lock`, so it never waits for a synchronous settings apply.
 /// It also reconciles an output the engine already ended on its own and emits
@@ -1573,6 +1740,9 @@ pub unsafe extern "C" fn ferrous_outputs_get_json(
             "replay": replay,
             "vcam": vcam,
             "link": view.links,
+            // Process-wide, so top-level rather than a field on one `link` entry (see
+            // `link_gpu_json`). Additive: a consumer that predates it ignores the key.
+            "link_gpu": link_gpu_json(&view.status.link_gpu),
         });
         // SAFETY: `out_json` is writable per the contract.
         unsafe { write_string(out_json, &json.to_string()) }
@@ -1859,6 +2029,8 @@ mod tests {
             elapsed: Duration::from_secs(3),
             drift_ms,
             audio_chunks_dropped: 0,
+            packets_dropped: 0,
+            gap_note: None,
             error: error.map(str::to_string),
         }
     }
@@ -1884,6 +2056,7 @@ mod tests {
         assert_eq!(value["bytes_output"], 2048);
         assert_eq!(value["frames"], 0, "no live engine status after the stop");
         assert_eq!(value["last_stop"]["status"], "stopped");
+        assert_eq!(value["last_stop"]["outcome"], "stopped");
         assert_eq!(value["last_stop"]["bytes"], 2048);
         assert_eq!(value["last_stop"]["frames"], 90);
         assert_eq!(value["last_stop"]["elapsed_secs"], 3.0);
@@ -1892,8 +2065,52 @@ mod tests {
             value["last_stop"]["audio_drops"], 0,
             "the mixer's per-output loss count is part of the stop report"
         );
+        assert_eq!(
+            value["last_stop"]["packets_dropped"], 0,
+            "a clean stop lost no encoded packets"
+        );
+        assert!(
+            value["last_stop"]["gap_note"].is_null(),
+            "a clean stop has no gap sentence"
+        );
         assert!(value["last_stop"]["error"].is_null());
         assert_eq!(value["stop_seq"], 1);
+    }
+
+    /// E4 over the ABI: a valid file that lost encoded packets reports `stopped-with-gaps`, the
+    /// count and the sentence, while `status` stays the lifecycle value older shells know. The file
+    /// is not failed and not retried.
+    #[test]
+    fn a_gapped_stop_reports_the_count_and_its_own_outcome() {
+        let mut report = stop_report(StopStatus::Stopped, 4096, 120, Some(0.4), None);
+        report.packets_dropped = 7;
+        report.gap_note = Some(
+            "the disk could not keep up: 7 encoded packets were lost, so the file is valid but has \
+             a gap"
+                .into(),
+        );
+        let slot = stopped_slot(report);
+        let value = slot_json(&slot, Some(&OutputStatus::default()), None, None);
+        assert_eq!(value["state"], "stopped");
+        assert_eq!(value["phase"], "stopped", "a gapped file is not failed");
+        assert_eq!(value["last_stop"]["status"], "stopped");
+        assert_eq!(value["last_stop"]["outcome"], "stopped-with-gaps");
+        assert_eq!(value["last_stop"]["packets_dropped"], 7);
+        assert!(
+            value["last_stop"]["gap_note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the disk could not keep up"),
+            "{value}"
+        );
+        assert_eq!(
+            value["packets_dropped"], 7,
+            "the live/top-level counter carries the loss too"
+        );
+        assert!(
+            value["last_stop"]["error"].is_null(),
+            "a gap is not an error string; it has its own outcome"
+        );
     }
 
     /// A second stop on an already-stopped slot is a no-op: `stop_seq` and the report the shell
@@ -2069,6 +2286,8 @@ mod tests {
         stats.frames_sent.store(900, Ordering::Relaxed);
         stats.frames_dropped.store(3, Ordering::Relaxed);
         stats.frames_skipped.store(4, Ordering::Relaxed);
+        stats.frames_skipped_in_flight.store(3, Ordering::Relaxed);
+        stats.frames_encode_shed.store(1, Ordering::Relaxed);
         stats.bytes_sent.store(5_000, Ordering::Relaxed);
         stats.kbps.store(6_000, Ordering::Relaxed);
         stats.quality.store(80, Ordering::Relaxed);
@@ -2087,6 +2306,9 @@ mod tests {
         ] {
             assert!(value.get(key).is_some(), "missing {key}");
         }
+        // L13: the split is published next to the total, so a shell can name which drop happened.
+        assert_eq!(value["frames_skipped_in_flight"], 3);
+        assert_eq!(value["frames_encode_shed"], 1);
         assert_eq!(value["name"], "To the stream PC");
         assert_eq!(value["port"], 47_778);
         assert_eq!(value["clients"], 2);
@@ -2201,6 +2423,153 @@ mod tests {
         // No measurement yet: zero, not a fabricated number.
         assert_eq!(value["fps"], serde_json::json!(0.0));
         assert_eq!(value["rtt_ms"], 0);
+    }
+
+    /// Every value the egui Link dock draws, as `(entry, dotted key)`.
+    ///
+    /// One list on purpose: a dock row added without an FFI key fails
+    /// [`every_link_dock_value_has_a_json_key`] instead of silently going unexported — that is the
+    /// gap L12 is about. `sender.codec.*` is the one nested sender group (the dock's `name :port`
+    /// header line); `gpu.*` is the process-wide object, not a `link` entry.
+    const LINK_DOCK_KEYS: &[(&str, &str)] = &[
+        // Summary table and the sender header.
+        ("sender", "name"),
+        ("sender", "port"),
+        ("sender", "clients"),
+        ("sender", "kbps"),
+        ("sender", "frames_dropped"),
+        ("sender", "frames_skipped"),
+        ("sender", "codec.kind"),
+        ("sender", "codec.full_chroma"),
+        ("sender", "codec.width"),
+        ("sender", "codec.height"),
+        ("sender", "codec.fps"),
+        // Quality row and the band behind it.
+        ("sender", "quality"),
+        ("sender", "quality_target"),
+        ("sender", "quality_floor"),
+        ("sender", "quality_down_steps"),
+        ("sender", "quality_up_steps"),
+        // Throughput row.
+        ("sender", "estimate_kbps"),
+        ("sender", "wire_kbps"),
+        ("sender", "write_stall_ms"),
+        // Backlog row.
+        ("sender", "queue_bytes"),
+        ("sender", "staged_bytes"),
+        ("sender", "queue_budget_bytes"),
+        ("sender", "queue_frames"),
+        ("sender", "queue_bytes_max"),
+        ("sender", "queue_cuts"),
+        // Queue-bound row.
+        ("sender", "kernel_sndbuf_bytes"),
+        // Drop, orderer and static rows.
+        ("sender", "frames_skipped_in_flight"),
+        ("sender", "frames_encode_shed"),
+        ("sender", "orderer_stalls"),
+        ("sender", "frames_static_skipped"),
+        // Receiver header and state chip.
+        ("receiver", "name"),
+        ("receiver", "sender"),
+        ("receiver", "state"),
+        ("receiver", "attempts"),
+        ("receiver", "retry_in_ms"),
+        ("receiver", "error"),
+        // Hand-off row.
+        ("receiver", "handoff_ms_p50"),
+        ("receiver", "handoff_ms_p95"),
+        ("receiver", "handoff_ms_max"),
+        // Decode rows.
+        ("receiver", "decode_errors"),
+        ("receiver", "decode_backlog_drops"),
+        // Audio-drop row.
+        ("receiver", "audio_chunks_dropped"),
+        ("receiver", "audio_samples_cut"),
+        // Ring-memory row.
+        ("receiver", "timeline_frames"),
+        ("receiver", "timeline_bytes"),
+        ("receiver", "timeline_cap"),
+        // Orderer row.
+        ("receiver", "orderer_stalls"),
+        ("receiver", "orderer_stall_ms"),
+        // Socket-receive row.
+        ("receiver", "socket_recv_bytes"),
+        // Dropped / idle / stale rows.
+        ("receiver", "frames_dropped"),
+        ("receiver", "frames_idle_skipped"),
+        ("receiver", "stale_frame_polls"),
+        // Connected and connect/reconnect rows.
+        ("receiver", "connected"),
+        ("receiver", "connected_secs"),
+        ("receiver", "connect_ms"),
+        ("receiver", "reconnect_ms"),
+        ("receiver", "reconnects"),
+        ("receiver", "unexpected_disconnects"),
+        // The quality window the receiver card's numbers come from.
+        ("receiver", "receiver_quality"),
+        // The GPU-link state (C8/L9).
+        ("gpu", "state"),
+        ("gpu", "enabled"),
+        ("gpu", "adapter_luid"),
+        ("gpu", "receivers"),
+        ("gpu", "cpu_requests"),
+        ("gpu", "rearms"),
+        ("gpu", "failures"),
+        ("gpu", "consecutive_failures"),
+        ("gpu", "last_error"),
+        ("gpu", "slot_busy"),
+        ("gpu", "on_gpu"),
+        ("gpu", "in_memory"),
+        ("gpu", "direct"),
+        ("gpu", "copies"),
+        ("gpu", "rebuilds"),
+        ("gpu", "retry_in_ms"),
+    ];
+
+    fn dotted<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+        let mut at = value;
+        for key in path.split('.') {
+            at = at.get(key)?;
+        }
+        Some(at)
+    }
+
+    /// L12: the FFI JSON carries everything the egui Link dock draws (plus the process-wide GPU
+    /// state). One list, so a dock row cannot silently stay unexported and a renamed/removed key
+    /// fails here rather than in a shell months later.
+    #[test]
+    fn every_link_dock_value_has_a_json_key() {
+        let stats = ferrous_engine::SenderStats::default();
+        // 1 = JPEG: `codec()` returns Some only once the start facts are published, which is what a
+        // running sender always has.
+        stats.codec_kind.store(1, Ordering::Relaxed);
+        stats.full_chroma.store(false, Ordering::Relaxed);
+        stats.width.store(1_280, Ordering::Relaxed);
+        stats.height.store(720, Ordering::Relaxed);
+        stats.fps.store(60, Ordering::Relaxed);
+        let sender = sender_link_json("Dock".to_string(), 47_778, &stats);
+
+        let receiver = receiver_link_json(&ferrous_engine::LinkReceiverQuality {
+            id: 1,
+            name: "Gaming PC".to_string(),
+            sender: "Dock".to_string(),
+            state: ferrous_engine::LinkReceiverState::default(),
+            quality: ferrous_engine::LinkQuality::default(),
+        });
+        let gpu = link_gpu_json(&ferrous_engine::LinkGpuState::default());
+
+        for (entry, key) in LINK_DOCK_KEYS {
+            let value = match *entry {
+                "sender" => &sender,
+                "receiver" => &receiver,
+                "gpu" => &gpu,
+                other => panic!("unknown dock entry {other:?}"),
+            };
+            assert!(
+                dotted(value, key).is_some(),
+                "{entry} entry is missing dock key {key}"
+            );
+        }
     }
 
     /// A bad id/name is an invalid argument; a link receiver that isn't running is an engine-state
