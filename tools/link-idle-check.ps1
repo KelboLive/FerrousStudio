@@ -40,12 +40,23 @@
 #     working set drops >= 100 MB from the pre-pause peak    PASS or UNMEASURED (the OS may hold
 #                                                            the released pages; never a fail)
 #
+#   The idle report also records the sender's adaptive-quality and socket-estimate counters
+#   (`quality`/`quality_target`/`quality_floor`/`quality_down_steps`/`quality_up_steps`,
+#   `estimate_kbps`/`wire_kbps`/`write_stall_ms`, the kernel buffers) when the harness publishes
+#   them, and the receiver's link-quality window. These are informational: the pass criteria above
+#   are unchanged, and a build without the counters simply reports null.
+#
 #   overload:
 #     hand-off p95 < 150 ms (advisory; hard < 250 ms)        WARN in between, FAIL >= 250
 #     hand-off max < 500 ms                                  hard
 #     send-queue depth PASS                                  hard
 #     frames_skipped > 0                                     hard (proves the drop path ran)
 #     no unexpected disconnect                               hard
+#
+#   Because the source deliberately outruns the encoder, the soak's animated encode-rate criterion
+#   can read FAIL/UNMEASURED and its new `encode shed` gate can fire (a queued picture displaced at
+#   the 2-picture cap with no socket congestion). Both are expected here; this check reads its own
+#   gates and prints the soak verdict as INFO.
 #
 # Exit codes: 0 pass, 1 a gate failed, 2 setup (exe/tools missing, the harness never connected or
 # wrote no evidence). Raw state files are kept on a failure and with -Keep, otherwise removed.
@@ -96,6 +107,7 @@ $script:Checks = [System.Collections.Generic.List[object]]::new()
 $script:Fail = 0
 $script:Receiver = $null
 $script:Sender = $null
+$script:OverloadProcess = $null
 
 # The C5 pause is fixed: 15 s into the receiver's run, for 10 s. -Seconds moves the end, not the
 # pause, so the two numbers in a report are always comparable across runs.
@@ -215,6 +227,46 @@ function Get-LastLine($Lines) {
     return $Lines[$Lines.Count - 1]
 }
 
+# The new sender counters live in ferrous_link::SenderStats. A harness may publish them as JSON keys
+# on its sender state line, and `SenderStats::stats_line()` carries the same numbers as one string.
+# Reading either keeps this report honest on a build that grows only the stats line; when neither is
+# present the value is $null (the JSON says so), never a fabricated zero.
+$script:StatsLinePatterns = @{
+    frames_skipped           = 'skipped (\d+) \(in-flight \d+ shed \d+\)'
+    frames_skipped_in_flight = 'skipped \d+ \(in-flight (\d+) shed \d+\)'
+    frames_encode_shed       = 'skipped \d+ \(in-flight \d+ shed (\d+)\)'
+    quality                  = 'quality (\d+) of \d+ \(floor \d+, steps \d+/\d+\)'
+    quality_target           = 'quality \d+ of (\d+) \(floor \d+, steps \d+/\d+\)'
+    quality_floor            = 'quality \d+ of \d+ \(floor (\d+), steps \d+/\d+\)'
+    quality_down_steps       = 'quality \d+ of \d+ \(floor \d+, steps (\d+)/\d+\)'
+    quality_up_steps         = 'quality \d+ of \d+ \(floor \d+, steps \d+/(\d+)\)'
+    wire_kbps                = 'wire (\d+) kbps \(est \d+ kbps/client, stall \d+ ms\)'
+    estimate_kbps            = 'wire \d+ kbps \(est (\d+) kbps/client, stall \d+ ms\)'
+    write_stall_ms           = 'wire \d+ kbps \(est \d+ kbps/client, stall (\d+) ms\)'
+    kernel_sndbuf_bytes      = 'kernel buffers (\d+) / \d+ KB'
+    kernel_rcvbuf_bytes      = 'kernel buffers \d+ / (\d+) KB'
+}
+
+function Get-LineField($Line, [string]$Field) {
+    if ($null -eq $Line) { return $null }
+    $value = $Line.$Field
+    if ($null -ne $value) { return [double]$value }
+    if ($null -eq $Line.stats_line) { return $null }
+    $pattern = $script:StatsLinePatterns[$Field]
+    if (-not $pattern) { return $null }
+    $match = [regex]::Match([string]$Line.stats_line, $pattern)
+    if ($match.Success) { return [double]$match.Groups[1].Value }
+    return $null
+}
+
+function Get-FieldLast($Lines, [string]$Field) {
+    for ($i = $Lines.Count - 1; $i -ge 0; $i--) {
+        $value = Get-LineField $Lines[$i] $Field
+        if ($null -ne $value) { return $value }
+    }
+    return $null
+}
+
 function Test-Exited($Process) {
     if ($null -eq $Process) { return $true }
     try {
@@ -234,9 +286,33 @@ function Get-ExitCode($Process) {
 }
 
 function Start-Child([string]$FilePath, [string[]]$Arguments, [string]$OutPath, [string]$ErrPath) {
-    $argumentLine = ($Arguments | ForEach-Object { Quote-Arg $_ }) -join " "
-    return Start-Process -FilePath $FilePath -ArgumentList $argumentLine -PassThru `
-        -WorkingDirectory $RepoRoot -RedirectStandardOutput $OutPath -RedirectStandardError $ErrPath
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WorkingDirectory = $RepoRoot
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    foreach ($value in $Arguments) { [void]$psi.ArgumentList.Add([string]$value) }
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    [void]$p.Start()
+    $p | Add-Member -NotePropertyName OutTask -NotePropertyValue $p.StandardOutput.ReadToEndAsync() -Force
+    $p | Add-Member -NotePropertyName ErrTask -NotePropertyValue $p.StandardError.ReadToEndAsync() -Force
+    $p | Add-Member -NotePropertyName OutPath -NotePropertyValue $OutPath -Force
+    $p | Add-Member -NotePropertyName ErrPath -NotePropertyValue $ErrPath -Force
+    return $p
+}
+
+function Save-ChildOutput($Process) {
+    if (-not $Process) { return }
+    foreach ($pair in @(@('OutTask', 'OutPath'), @('ErrTask', 'ErrPath'))) {
+        $task = $Process.PSObject.Properties[$pair[0]].Value
+        $path = $Process.PSObject.Properties[$pair[1]].Value
+        if (-not $task -or -not $path) { continue }
+        if (-not $task.Wait(5000)) { continue }
+        try { [IO.File]::WriteAllText($path, [string]$task.GetAwaiter().GetResult()) } catch { }
+    }
 }
 
 function Get-FreePort {
@@ -303,13 +379,14 @@ function Write-ResultJson([string]$Path, [string]$Verdict, [int]$ExitCode, $Run,
     [System.IO.File]::WriteAllText($Path, (($doc | ConvertTo-Json -Depth 10) + "`n"), $Utf8NoBom)
 }
 
-function Write-FinalReport([string]$Title, [string]$JsonPath, $RunLine) {
+function Write-FinalReport([string]$Title, [string]$JsonPath, $RunLine, [string[]]$Extra = @()) {
     $verdict = if ($script:Fail -eq 0) { "PASS" } else { "FAIL" }
     Write-Host ""
     Write-Host "--- $Title ---"
     Write-Host ("date:        {0}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"))
     Write-Host ("binary:      {0}" -f $ExePath)
     Write-Host ("run:         {0}" -f $RunLine)
+    foreach ($line in $Extra) { Write-Host $line }
     Write-Host ""
     Write-Host ("RESULT={0}" -f $verdict)
     Write-Host ("json:        {0}" -f $JsonPath)
@@ -406,10 +483,12 @@ function Invoke-Idle {
     $deadline = (Get-Date).AddSeconds(20)
     while ($null -eq $connected) {
         if (Test-Exited $script:Receiver) {
+            Save-ChildOutput $script:Receiver
             Exit-Setup ("the receiver exited before it connected (exit code {0}); receiver err: {1}" -f
                 (Get-ExitCode $script:Receiver), ((Read-TailText $recvErr 2048).Trim()))
         }
         if (Test-Exited $script:Sender) {
+            Save-ChildOutput $script:Sender
             Exit-Setup ("the sender exited before the receiver connected (exit code {0}); sender err: {1}" -f
                 (Get-ExitCode $script:Sender), ((Read-TailText $sendErr 2048).Trim()))
         }
@@ -419,6 +498,8 @@ function Invoke-Idle {
         Start-Sleep -Milliseconds 200
     }
     if ($null -eq $connected) {
+        Save-ChildOutput $script:Receiver
+        Save-ChildOutput $script:Sender
         Exit-Setup ("no connection within 20 s; receiver error: {0}" -f
             ((Read-TailText $recvErr 2048).Trim()))
     }
@@ -442,9 +523,12 @@ function Invoke-Idle {
 
     if (-not (Test-Exited $script:Receiver)) {
         Stop-Process -Id $script:Receiver.Id -Force -ErrorAction SilentlyContinue
+        [void]$script:Receiver.WaitForExit(5000)
+        Save-ChildOutput $script:Receiver
         Exit-Setup ("the receiver did not exit within {0} s of its -Seconds {1}" -f
             ($recvSeconds + 30.0), $recvSeconds)
     }
+    Save-ChildOutput $script:Receiver
     $recvExit = Get-ExitCode $script:Receiver
     if ($null -ne $recvExit -and $recvExit -ne 0) {
         Exit-Setup ("the receiver exited {0}; receiver err: {1}" -f $recvExit,
@@ -456,8 +540,10 @@ function Invoke-Idle {
         [void]$script:Sender.WaitForExit(15000)
         if (-not (Test-Exited $script:Sender)) {
             Stop-Process -Id $script:Sender.Id -Force -ErrorAction SilentlyContinue
+            [void]$script:Sender.WaitForExit(5000)
         }
     }
+    Save-ChildOutput $script:Sender
 
     # --- Analysis ----------------------------------------------------------
     $lines = @(Read-JsonLines $recvState)
@@ -532,6 +618,28 @@ function Invoke-Idle {
 
     $lastLine = Get-LastLine $lines
     $stale = if ($null -ne $lastLine.stale_frame_polls) { [double]$lastLine.stale_frame_polls } else { $null }
+
+    # Sender-side counters for the report (informational; the gates above are unchanged). The sender
+    # state file is read before the pass-run cleanup below removes it.
+    $senderLines = @(Read-JsonLines $sendState | Sort-Object { [double]$_.wall_ms })
+    $stallValues = @()
+    foreach ($senderLine in $senderLines) {
+        $stall = Get-LineField $senderLine 'write_stall_ms'
+        if ($null -ne $stall) { $stallValues += $stall }
+    }
+    $senderLink = [ordered]@{
+        effective       = Get-FieldLast $senderLines 'quality'
+        target          = Get-FieldLast $senderLines 'quality_target'
+        floor           = Get-FieldLast $senderLines 'quality_floor'
+        downSteps       = Get-FieldLast $senderLines 'quality_down_steps'
+        upSteps         = Get-FieldLast $senderLines 'quality_up_steps'
+        estimateKbps    = Get-FieldLast $senderLines 'estimate_kbps'
+        wireKbps        = Get-FieldLast $senderLines 'wire_kbps'
+        writeStallMaxMs = if ($stallValues.Count -gt 0) { ($stallValues | Measure-Object -Maximum).Maximum } else { $null }
+        kernelSendKB    = if ($null -ne (Get-FieldLast $senderLines 'kernel_sndbuf_bytes')) { [Math]::Round((Get-FieldLast $senderLines 'kernel_sndbuf_bytes') / 1024) } else { $null }
+        kernelRecvKB    = if ($null -ne (Get-FieldLast $senderLines 'kernel_rcvbuf_bytes')) { [Math]::Round((Get-FieldLast $senderLines 'kernel_rcvbuf_bytes') / 1024) } else { $null }
+        samples         = $senderLines.Count
+    }
 
     $disconnectsDuringPause = @($lines | Where-Object {
             $_.event -eq "disconnected" -and
@@ -618,6 +726,9 @@ function Invoke-Idle {
             dropMB             = Round-Num $wsDrop
         }
         stateLines                = $lines.Count
+        senderLink                = $senderLink
+        receiverQuality           = $lastLine.quality
+        receiverState             = $lastLine.state
     }
     $thresholds = [ordered]@{
         maxDecodedDuringPause = $MaxDecodedDuringPause
@@ -641,8 +752,31 @@ function Invoke-Idle {
     }
 
     $jsonPath = Join-Path $OutDir "idle.json"
+    $receiverQualityText = if ($null -ne $lastLine.quality) {
+        "jitter p95 {0:F2} ms, loss {1} permille, late {2} permille, decode p50/p95/p99 {3:F2}/{4:F2}/{5:F2} ms" -f
+            [double]$lastLine.quality.jitter_ms_p95, [double]$lastLine.quality.loss_permille,
+            [double]$lastLine.quality.late_permille, [double]$lastLine.quality.decode_p50_ms,
+            [double]$lastLine.quality.decode_p95_ms, [double]$lastLine.quality.decode_p99_ms
+    } else { "n/a (the receiver reports no quality window)" }
+    $senderQualityText = if ($null -ne $senderLink.effective -or $null -ne $senderLink.target) {
+        "effective {0} of target {1} (floor {2}); {3} down / {4} up step(s)" -f
+            (Format-Num $senderLink.effective "{0:F0}"), (Format-Num $senderLink.target "{0:F0}"),
+            (Format-Num $senderLink.floor "{0:F0}"), (Format-Num $senderLink.downSteps "{0:F0}"),
+            (Format-Num $senderLink.upSteps "{0:F0}")
+    } else { "SKIPPED (field absent): the sender reports no adaptive-quality band" }
+    $senderSocketText = if ($null -ne $senderLink.estimateKbps -or $null -ne $senderLink.wireKbps -or $null -ne $senderLink.writeStallMaxMs -or $null -ne $senderLink.kernelSendKB) {
+        "wire {0} kbps, estimate {1} kbps, max write stall {2} ms; kernel send {3} KB / receive {4} KB" -f
+            (Format-Num $senderLink.wireKbps "{0:F0}"), (Format-Num $senderLink.estimateKbps "{0:F0}"),
+            (Format-Num $senderLink.writeStallMaxMs "{0:F0}"), (Format-Num $senderLink.kernelSendKB "{0:F0}"),
+            (Format-Num $senderLink.kernelRecvKB "{0:F0}")
+    } else { "SKIPPED (field absent): the sender reports no socket estimate/stall" }
+    $extraReport = @(
+        ("quality:     {0}" -f $senderQualityText),
+        ("socket:      {0}" -f $senderSocketText),
+        ("receiver:    {0}" -f $receiverQualityText)
+    )
     $verdict = Write-FinalReport "Ferrous Link idle check (C5)" $jsonPath ("{0} sender, {1} receiver, pause {2:F0} s for {3:F0} s, port {4}" -f
-        (Format-Sec $Seconds), (Format-Sec $recvSeconds), $PauseAtSec, $PauseForSec, $port)
+        (Format-Sec $Seconds), (Format-Sec $recvSeconds), $PauseAtSec, $PauseForSec, $port) -Extra $extraReport
     Write-ResultJson $jsonPath $verdict $script:Fail $run $thresholds $numbers
 
     if ($verdict -eq "PASS" -and -not $Keep) {
@@ -690,7 +824,7 @@ function Invoke-Overload {
     Write-Step ("Ferrous Link overload check (C4): 2 min {0} jpeg85 (the source outruns the encoder)" -f $presetText)
     Write-Host ("soak: {0} {1}" -f (Quote-Arg $pwsh), $argLine)
     Write-Step ("out: {0}" -f $OutDir)
-    Write-Host "note: the soak's animated encode-rate criterion is expected to read FAIL/UNMEASURED here (the source is deliberately faster than the encoder); it is printed as INFO and does not fail this check."
+    Write-Host "note: the soak's animated encode-rate criterion is expected to read FAIL/UNMEASURED here (the source is deliberately faster than the encoder), and its new encode-shed gate can fire for the same reason; it is printed as INFO and does not fail this check."
 
     if ($DryRun) {
         Write-Host ""
@@ -701,14 +835,17 @@ function Invoke-Overload {
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $soakOutLog = Join-Path $OutDir "soak.out.log"
     $soakErrLog = Join-Path $OutDir "soak.err.log"
-    $proc = Start-Process -FilePath $pwsh -ArgumentList $argLine -PassThru `
-        -WorkingDirectory $RepoRoot -RedirectStandardOutput $soakOutLog -RedirectStandardError $soakErrLog
+    $proc = Start-Child $pwsh $soakArgs $soakOutLog $soakErrLog
+    $script:OverloadProcess = $proc
 
     [void]$proc.WaitForExit(900000)
     if (-not $proc.HasExited) {
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-        Exit-Setup "the soak did not finish within 15 minutes"
+        try { $proc.Kill($true) } catch { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+        try { [void]$proc.WaitForExit(5000) } catch { }
+        Save-ChildOutput $proc
+        Exit-Setup "the soak did not finish within 15 minutes (its process tree was killed)"
     }
+    Save-ChildOutput $proc
     $soakExit = $proc.ExitCode
 
     $reportPath = Join-Path $soakOut "report.json"
@@ -727,24 +864,35 @@ function Invoke-Overload {
 
     # The soak's report.json has no frames_skipped number (it is not one of its criteria), so read
     # it from the sender JSONL it keeps under -Keep. A sender restart resets the counter, so take
-    # the maximum over the per-process files.
+    # the maximum over the per-process files. The split counters name *which* event moved (L13).
     $framesSkipped = $null
     $framesDropped = $null
+    $framesInFlight = $null
+    $framesShed = $null
     $workDir = [string]$doc.workDir
     if ($workDir -and (Test-Path -LiteralPath $workDir)) {
         foreach ($file in @(Get-ChildItem -LiteralPath $workDir -Filter "sender-*.jsonl" -File -ErrorAction SilentlyContinue)) {
             foreach ($line in @(Read-JsonLines $file.FullName)) {
-                if ($null -ne $line.frames_skipped) {
-                    $value = [double]$line.frames_skipped
-                    if ($null -eq $framesSkipped -or $value -gt $framesSkipped) { $framesSkipped = $value }
-                }
-                if ($null -ne $line.frames_dropped) {
-                    $value = [double]$line.frames_dropped
-                    if ($null -eq $framesDropped -or $value -gt $framesDropped) { $framesDropped = $value }
+                foreach ($pair in @(
+                        @{ Field = "frames_skipped"; Var = "framesSkipped" },
+                        @{ Field = "frames_dropped"; Var = "framesDropped" },
+                        @{ Field = "frames_skipped_in_flight"; Var = "framesInFlight" },
+                        @{ Field = "frames_encode_shed"; Var = "framesShed" })) {
+                    $value = Get-LineField $line $pair.Field
+                    if ($null -eq $value) { continue }
+                    $current = Get-Variable -Name $pair.Var -ValueOnly
+                    if ($null -eq $current -or $value -gt $current) {
+                        Set-Variable -Name $pair.Var -Value $value
+                    }
                 }
             }
         }
     }
+    $splitText = if ($null -ne $framesInFlight -or $null -ne $framesShed) {
+        "{0:F0} in-flight + {1:F0} encode-shed" -f
+            $(if ($null -ne $framesInFlight) { $framesInFlight } else { 0.0 }),
+            $(if ($null -ne $framesShed) { $framesShed } else { 0.0 })
+    } else { "split not reported (frames_skipped_in_flight/frames_encode_shed absent)" }
 
     $handoff = $doc.numbers.handoff
     $queue = $doc.numbers.queue
@@ -789,10 +937,10 @@ function Invoke-Overload {
     if ($null -eq $framesSkipped) {
         Add-Check "overload exercised (frames_skipped)" "FAIL" ("no frames_skipped in {0}\sender-*.jsonl; the soak's raw series were not kept" -f $workDir) -Fail
     } elseif ($framesSkipped -gt 0) {
-        Add-Check "overload exercised (frames_skipped)" "PASS" ("{0:F0} frame(s) skipped by the sender's newest-wins path ({1:F0} dropped)" -f
-            $framesSkipped, $(if ($null -ne $framesDropped) { $framesDropped } else { 0.0 }))
+        Add-Check "overload exercised (frames_skipped)" "PASS" ("{0:F0} frame(s) skipped by the sender's newest-wins path = {1} ({2:F0} dropped)" -f
+            $framesSkipped, $splitText, $(if ($null -ne $framesDropped) { $framesDropped } else { 0.0 }))
     } else {
-        Add-Check "overload exercised (frames_skipped)" "FAIL" ("0 frames skipped: the source did not outrun the encoder, so the C4 drop path was not exercised; use -OverloadPreset uhd or a higher -Fps") -Fail
+        Add-Check "overload exercised (frames_skipped)" "FAIL" ("0 frames skipped: the source did not outrun the encoder, so the C4 drop path was not exercised ({0}); use -OverloadPreset uhd or a higher -Fps" -f $splitText) -Fail
     }
 
     if ($null -ne $disconnectCheck) {
@@ -818,6 +966,20 @@ function Invoke-Overload {
         $animatedStatus, $animatedDetail)
     Add-Check "soak RESULT (info)" "INFO" ("{0} (exit {1}); the soak's animated-rate criterion is not part of this check" -f
         $doc.verdict, $soakExit)
+    if ($null -ne $doc.numbers.quality) {
+        $q = $doc.numbers.quality
+        Add-Check "adaptive quality (info)" "INFO" ("effective {0} of target {1} (floor {2}); {3} down / {4} up step(s), {5} reversal(s) ({6} step(s)) in a {7} s window - informational here" -f
+            (Format-Num $q.effective "{0:F0}"), (Format-Num $q.target "{0:F0}"), (Format-Num $q.floor "{0:F0}"),
+            (Format-Num $q.downSteps "{0:F0}"), (Format-Num $q.upSteps "{0:F0}"),
+            (Format-Num $q.transitionsPerWindow "{0:F0}"), (Format-Num $q.stepsPerWindow "{0:F0}"),
+            (Format-Num $q.windowSec "{0:F0}"))
+    }
+    if ($null -ne $doc.numbers.socket) {
+        $s = $doc.numbers.socket
+        Add-Check "socket estimate (info)" "INFO" ("wire {0} kbps, estimate {1} kbps, max write stall {2} ms; kernel send {3} KB / receive {4} KB - informational here" -f
+            (Format-Num $s.wireKbps "{0:F0}"), (Format-Num $s.estimateKbps "{0:F0}"), (Format-Num $s.writeStallMaxMs "{0:F0}"),
+            (Format-Num $s.kernelSendKB "{0:F0}"), (Format-Num $s.kernelRecvKB "{0:F0}"))
+    }
 
     $handoffSamples = $null
     if ($null -ne $handoff -and $null -ne $handoff.samples) { $handoffSamples = [double]$handoff.samples }
@@ -852,10 +1014,15 @@ function Invoke-Overload {
         queue                 = $queueNumbers
         framesSkipped         = $framesSkipped
         framesDropped         = $framesDroppedValue
+        framesSkippedInFlight = $framesInFlight
+        framesEncodeShed      = $framesShed
         unexpectedDisconnects = $unexpectedCount
         soakVerdict           = [string]$doc.verdict
         soakExitCode          = $soakExit
         animatedEncodeRate    = [ordered]@{ status = $animatedStatus; detail = $animatedDetail }
+        soakQuality           = $doc.numbers.quality
+        soakSocket            = $doc.numbers.socket
+        soakReceiverEndState  = $doc.numbers.receiverEndState
     }
     $thresholds = [ordered]@{
         handoffAdvisoryMs = $HandoffAdvisoryMs
@@ -903,12 +1070,13 @@ try {
         Invoke-Overload
     }
 } finally {
-    foreach ($process in @($script:Sender, $script:Receiver)) {
+    foreach ($process in @($script:Sender, $script:Receiver, $script:OverloadProcess)) {
         if ($null -ne $process) {
             if (-not (Test-Exited $process)) {
-                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+                try { $process.Kill($true) } catch { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
                 try { [void]$process.WaitForExit(5000) } catch { }
             }
+            Save-ChildOutput $process
         }
     }
 }
