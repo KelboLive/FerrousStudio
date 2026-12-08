@@ -120,6 +120,56 @@ impl fmt::Display for StopStatus {
     }
 }
 
+/// How a stop ended, in the terms a user needs: a clean stop, a valid file that has holes, a failed
+/// finalise, or nothing written at all.
+///
+/// [`StopStatus`] stays the three *lifecycle* states (and the shell's contract for them);
+/// `StopOutcome` is the honest classification of the same stop. The one it adds is
+/// [`Self::StoppedWithGaps`]: FFmpeg finalised the file, so it is valid and must not be deleted,
+/// but encoded packets were lost to a muxer that could not keep up — the recording has a gap and
+/// saying "stopped" would be a lie. It is deliberately neither [`Self::Stopped`] (nothing was lost)
+/// nor [`Self::StoppedWithError`] (the output failed; nothing retries a gap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// Every packet reached the muxer and FFmpeg finalised cleanly.
+    Stopped,
+    /// The file/connection is valid, but encoded packets were lost on the way to the muxer: the
+    /// output is complete in the container's terms and has a gap in its video. See
+    /// [`StopReport::packets_dropped`].
+    StoppedWithGaps,
+    /// The finalise failed, or a failure was recorded before the stop.
+    StoppedWithError,
+    /// Nothing reached the muxer (a cancelled start).
+    Cancelled,
+}
+
+impl StopOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::StoppedWithGaps => "stopped-with-gaps",
+            Self::StoppedWithError => "stopped-with-error",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// The lifecycle phase this outcome maps to. A gapped file is still a stopped output (it is
+    /// valid and nothing is retried); the gap itself is what [`Self::as_str`] reports.
+    pub fn phase(self) -> OutputPhase {
+        match self {
+            Self::Stopped | Self::StoppedWithGaps => OutputPhase::Stopped,
+            Self::StoppedWithError => OutputPhase::Failed,
+            Self::Cancelled => OutputPhase::Cancelled,
+        }
+    }
+}
+
+impl fmt::Display for StopOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// What a stop finally did: the terminal status, the final byte count and why it failed.
 ///
 /// Produced by [`Output::stop_report`](crate::Output::stop_report). Calling the stop twice returns
@@ -145,18 +195,47 @@ pub struct StopReport {
     /// missing span is silence (`aresample=async=1`) — so this is the only signal that the output
     /// fell behind; a healthy recording reports 0.
     pub audio_chunks_dropped: u64,
+    /// Compressed packets the output's zero-copy consumer dropped because the muxer could not keep
+    /// up (E4). The file is valid but the missing packets are not replaced: its video has a gap from
+    /// each loss until the next keyframe. 0 for an FFmpeg-encoded output and for a clean run. This
+    /// is a **different** failure from the low-space guard, which stops the output with a `disk`
+    /// error before the volume is full; see [`StopReport::gap_note`].
+    pub packets_dropped: u64,
+    /// The user-facing sentence for a stop with holes, or `None` when nothing was lost. Built at
+    /// stop time because it names the resource that could not keep up (the disk for a file or
+    /// replay ring, the network for a stream).
+    pub gap_note: Option<String>,
     /// The finalise error, or the first failure that took the output down.
     pub error: Option<String>,
 }
 
 impl StopReport {
     /// Whether the output ended cleanly (a cancelled start counts as "nothing was left behind").
+    ///
+    /// A gapped stop is **ok**: FFmpeg finalised the file, it is valid, and nothing retries it. The
+    /// gap is surfaced separately by [`Self::outcome`] and [`Self::gap_note`].
     pub fn is_ok(&self) -> bool {
         matches!(self.status, StopStatus::Stopped | StopStatus::Cancelled)
     }
 
     pub fn phase(&self) -> OutputPhase {
         self.status.phase()
+    }
+
+    /// The stop's honest classification, including [`StopOutcome::StoppedWithGaps`]: a valid file
+    /// that lost encoded packets is not reported as a clean stop.
+    pub fn outcome(&self) -> StopOutcome {
+        match self.status {
+            StopStatus::Stopped if self.packets_dropped > 0 => StopOutcome::StoppedWithGaps,
+            StopStatus::Stopped => StopOutcome::Stopped,
+            StopStatus::StoppedWithError => StopOutcome::StoppedWithError,
+            StopStatus::Cancelled => StopOutcome::Cancelled,
+        }
+    }
+
+    /// Whether this stop left a valid file/stream with holes in it.
+    pub fn has_gaps(&self) -> bool {
+        self.outcome() == StopOutcome::StoppedWithGaps
     }
 
     /// The `anyhow` shape [`Output::stop`](crate::Output::stop) has always returned: `Err` only
@@ -171,6 +250,30 @@ impl StopReport {
             ))
         }
     }
+}
+
+/// The sentence a stop with holes carries in its report, its log line and its event (E4).
+///
+/// `lost` encoded packets were dropped on the way to the muxer; `target` says what could not keep
+/// up — a file or replay ring writes to a **disk**, a live stream sends over the **network**. The
+/// closing clause says what that means for the output: the file is valid but has a gap (the packets
+/// are gone, not replaced), or the stream lost pictures.
+///
+/// This is deliberately distinct from the low-space stop (`LOW_SPACE_FLOOR` in the output crate):
+/// that one *fails* the output with a `disk` error while the volume still has room to finalise the
+/// trailer (`stopped-with-error`, nothing retried). Here the muxer was simply too slow for what it
+/// was given, so the file is kept — never truncated, never deleted — and only its video has a gap.
+pub fn gap_note_for(target: &Target, lost: u64) -> String {
+    let (noun, closing) = match target {
+        Target::Stream { .. } => ("network", "the stream lost pictures"),
+        Target::File { .. } | Target::Replay { .. } => ("disk", "the file is valid but has a gap"),
+    };
+    let (packet, was) = if lost == 1 {
+        ("packet", "was")
+    } else {
+        ("packets", "were")
+    };
+    format!("the {noun} could not keep up: {lost} encoded {packet} {was} lost, so {closing}")
 }
 
 /// One lifecycle transition, as pushed on [`OutputHandle::events`].
@@ -212,6 +315,10 @@ pub struct OutputState {
     pub speed: f32,
     /// Audio chunks the mixer discarded for this output (see [`StopReport::audio_chunks_dropped`]).
     pub audio_chunks_dropped: u64,
+    /// Compressed packets the output's consumer dropped because the muxer could not keep up (see
+    /// [`StopReport::packets_dropped`]). Non-zero while running means the file (or stream) is
+    /// already losing pictures.
+    pub packets_dropped: u64,
     /// The replay ring's contents, for a replay output.
     pub replay: Option<ReplayBuffer>,
     /// The first failure, while it is known.
@@ -381,6 +488,7 @@ impl OutputHandle {
             bitrate_kbps: self.stats.bitrate_kbps(),
             speed: self.stats.speed(),
             audio_chunks_dropped: self.stats.audio_chunks_dropped.load(Ordering::Relaxed),
+            packets_dropped: self.stats.packets_dropped.load(Ordering::Relaxed),
             replay: self.replay(),
             error,
             stop,

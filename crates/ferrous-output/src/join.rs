@@ -97,6 +97,11 @@ pub struct JoinOutcome {
     pub segments: Vec<PathBuf>,
     /// Sum of the segments' measured durations, seconds.
     pub duration_secs: f64,
+    /// Sum of the segments' video packets: the frame total of the joined file (a `-c copy` join
+    /// keeps every packet). The per-segment views are the files in [`Self::segments`].
+    pub frames: u64,
+    /// Size of the joined file on disk, bytes.
+    pub bytes: u64,
 }
 
 /// The vertical companion segments for a recording's segments: each main segment's `-vertical` twin
@@ -292,6 +297,7 @@ fn join_files(
     let first = probe_segment(&ffprobe, &segments[0])?;
     let mut probes = Vec::with_capacity(segments.len());
     let mut total_secs = first.duration_secs;
+    let mut total_frames = first.video_packets;
     probes.push(first);
     for segment in &segments[1..] {
         let probe = probe_segment(&ffprobe, segment)?;
@@ -302,6 +308,7 @@ fn join_files(
             });
         }
         total_secs += probe.duration_secs;
+        total_frames += probe.video_packets;
         probes.push(probe);
     }
 
@@ -330,10 +337,13 @@ fn join_files(
     })?;
 
     run_concat(ffmpeg_path, &list.0, output, segments, total_secs, progress)?;
+    let bytes = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     Ok(Some(JoinOutcome {
         output: output.to_path_buf(),
         segments: segments.to_vec(),
         duration_secs: total_secs,
+        frames: total_frames,
+        bytes,
     }))
 }
 
@@ -504,6 +514,9 @@ struct SegmentProbe {
     /// The end of the last packet on any stream, seconds. The container's declared duration is not
     /// trusted: a hard-killed Matroska file can declare minutes that were never written.
     duration_secs: f64,
+    /// Packets of the video stream. A `-c copy` join keeps every one, so their sum is the joined
+    /// file's frame total (E12).
+    video_packets: u64,
 }
 
 fn probe_segment(ffprobe: &Path, segment: &Path) -> Result<SegmentProbe, JoinError> {
@@ -543,6 +556,11 @@ fn probe_segment(ffprobe: &Path, segment: &Path) -> Result<SegmentProbe, JoinErr
             reason: "it has no video stream".into(),
         });
     }
+    let video_index = streams.iter().find_map(|line| {
+        (field(line, "codec_type") == Some("video"))
+            .then(|| field(line, "index").and_then(|i| i.parse::<usize>().ok()))
+            .flatten()
+    });
 
     let extradata = ffmpeg::command(ffprobe)
         .args([
@@ -593,6 +611,7 @@ fn probe_segment(ffprobe: &Path, segment: &Path) -> Result<SegmentProbe, JoinErr
     let mut seen: Vec<usize> = Vec::new();
     let mut end = 0.0f64;
     let mut packets_seen = 0usize;
+    let mut video_packets = 0u64;
     for line in String::from_utf8_lossy(&packets.stdout).lines() {
         let mut fields = line.split(',');
         let (Some(index), Some(pts)) = (fields.next(), fields.next()) else {
@@ -609,6 +628,9 @@ fn probe_segment(ffprobe: &Path, segment: &Path) -> Result<SegmentProbe, JoinErr
             .and_then(|d| d.trim().parse::<f64>().ok())
             .unwrap_or(0.0);
         packets_seen += 1;
+        if Some(index) == video_index {
+            video_packets += 1;
+        }
         end = end.max(pts + duration);
         if !seen.contains(&index) {
             seen.push(index);
@@ -646,6 +668,7 @@ fn probe_segment(ffprobe: &Path, segment: &Path) -> Result<SegmentProbe, JoinErr
         streams,
         video_extradata,
         duration_secs: end,
+        video_packets,
     })
 }
 
@@ -864,6 +887,16 @@ mod tests {
         assert_eq!(outcome.output, dir.join("rec (joined).mkv"));
         assert_eq!(outcome.segments.len(), 3);
         assert_eq!(last, 100, "progress must finish at 100%");
+        // E12: the outcome carries what the joined file is, so a stop report can describe it.
+        assert_eq!(
+            outcome.frames, frames,
+            "the outcome counts every video packet"
+        );
+        assert_eq!(
+            outcome.bytes,
+            std::fs::metadata(&outcome.output).unwrap().len(),
+            "the outcome's bytes are the joined file's size"
+        );
 
         assert_eq!(probe_frames(&outcome.output), frames, "every frame is kept");
         let joined_duration = probe_duration(&outcome.output);

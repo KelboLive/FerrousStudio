@@ -34,8 +34,8 @@ pub use join::{
 };
 pub use keyframe::{KeyframeControl, KeyframeOutcome};
 pub use lifecycle::{
-    OutputEvent, OutputHandle, OutputPhase, OutputState, ReplayBuffer, StartCancel, StopReport,
-    StopStatus,
+    gap_note_for, OutputEvent, OutputHandle, OutputPhase, OutputState, ReplayBuffer, StartCancel,
+    StopOutcome, StopReport, StopStatus,
 };
 pub use recovery::{
     is_recoverable, recovered_recording_path, recovery_delay, replay_generation_dir,
@@ -328,73 +328,175 @@ pub fn encoder_input_size(v: &VideoSettings) -> (u32, u32) {
 /// 0 = not probed (assume supported), 1 = FFmpeg accepts `-thread_queue_size` on inputs, 2 = it doesn't.
 static INPUT_QUEUE_OPT: AtomicU8 = AtomicU8::new(0);
 
-/// The FFmpeg the probe below ran against, and its answer.
+/// What makes this FFmpeg binary a different probe target: its canonical path, size and modification
+/// time (the same shape `ferrous_encode::probe::Fingerprint` uses).
 ///
-/// The capability is a property of the binary, so a different FFmpeg gets its own probe; a repeat
-/// of the same one is free. The mutex doubles as the single-flight lock: a caller that loses the
-/// race waits for the first caller's answer instead of starting a second probe process.
-static INPUT_QUEUE_PROBE: Mutex<Option<(PathBuf, u8)>> = Mutex::new(None);
+/// `-thread_queue_size` acceptance is a property of the binary's option parser: one option table
+/// decides it for every input (raw video, the wrapped elementary stream and the audio TCP input
+/// alike), so the fingerprint alone is the key. Nothing target-dependent is cached under it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueueOptFingerprint {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
 
-/// Probe processes spawned in this process (tests assert the single-flight; nothing else reads it).
+impl QueueOptFingerprint {
+    fn of(ffmpeg: &Path) -> Self {
+        let canonical = std::fs::canonicalize(ffmpeg).unwrap_or_else(|_| ffmpeg.to_path_buf());
+        let meta = std::fs::metadata(ffmpeg).ok();
+        Self {
+            path: canonical,
+            len: meta.as_ref().map_or(0, |m| m.len()),
+            modified: meta.and_then(|m| m.modified().ok()),
+        }
+    }
+}
+
+/// The process-wide, single-entry cache: the binary probed and the answer (1 accepted, 2 refused).
+///
+/// One entry, like the encoder probe: this process uses one FFmpeg, and a second binary is probed
+/// (and replaces the entry) rather than growing a map. The mutex doubles as the single-flight lock:
+/// a caller that loses the race waits for the first caller's answer instead of starting a second
+/// probe process.
+static INPUT_QUEUE_CACHE: Mutex<Option<(QueueOptFingerprint, u8)>> = Mutex::new(None);
+
+/// One background probe at a time. An async kick while one is running spawns no second thread.
+static INPUT_QUEUE_PROBING: AtomicBool = AtomicBool::new(false);
+
+/// Probe processes spawned in this process, per binary (tests assert the single-flight; nothing
+/// else reads it). Keyed by the canonical path so a test can count its own fake binary without
+/// concurrent output starts in other tests polluting the count.
 #[cfg(test)]
-static PROBE_RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_RUNS: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn count_probe_run(ffmpeg: &Path) {
+    let path = QueueOptFingerprint::of(ffmpeg).path;
+    let mut runs = PROBE_RUNS.lock();
+    match runs.iter_mut().find(|(p, _)| *p == path) {
+        Some((_, n)) => *n += 1,
+        None => runs.push((path, 1)),
+    }
+}
+
+#[cfg(test)]
+fn probe_runs(ffmpeg: &Path) -> u32 {
+    let path = QueueOptFingerprint::of(ffmpeg).path;
+    PROBE_RUNS
+        .lock()
+        .iter()
+        .find(|(p, _)| *p == path)
+        .map_or(0, |(_, n)| *n)
+}
+
+/// The cached answer for this exact binary, or `None` when it has not been probed. Read-only: never
+/// spawns and never waits.
+fn cached_input_queue_option(ffmpeg: &Path) -> Option<u8> {
+    let fingerprint = QueueOptFingerprint::of(ffmpeg);
+    let cache = INPUT_QUEUE_CACHE.lock();
+    cache
+        .as_ref()
+        .and_then(|(key, value)| (*key == fingerprint).then_some(*value))
+}
+
+/// Applies the cached answer to the argument builder. **This is the output start path**: it stats
+/// the binary and reads one entry (one small `metadata` call and a mutex, no process, no wait).
+///
+/// A cold cache (engine start has not finished its prewarm, or the binary was replaced) keeps the
+/// historical "assume accepted" for this start and kicks the probe in the background; a build that
+/// refuses the option then fails that start loudly and the next start reads the cached answer. The
+/// first start is never delayed by the probe.
+fn use_cached_input_queue_option(ffmpeg: &Path) {
+    match cached_input_queue_option(ffmpeg) {
+        Some(value) => INPUT_QUEUE_OPT.store(value, Ordering::Relaxed),
+        None => {
+            INPUT_QUEUE_OPT.store(0, Ordering::Relaxed);
+            probe_input_queue_async(ffmpeg);
+        }
+    }
+}
+
+/// Starts the `-thread_queue_size` probe in the background if it is not cached and none is running.
+fn probe_input_queue_async(ffmpeg: &Path) {
+    if INPUT_QUEUE_PROBING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let ffmpeg = ffmpeg.to_path_buf();
+    let spawned = thread::Builder::new()
+        .name("queue-opt-probe".into())
+        .spawn(move || {
+            probe_input_queue_option(&ffmpeg);
+            INPUT_QUEUE_PROBING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        INPUT_QUEUE_PROBING.store(false, Ordering::Release);
+    }
+}
 
 /// Runs the one-off `-thread_queue_size` probe for `ffmpeg` ahead of the first output.
 ///
-/// `Output::start` would otherwise run it inline, so the first start after launch paid one extra
-/// FFmpeg process (measured on this box: 23 ms cold, 16 ms warm). Call this once from
-/// `Engine::start`:
+/// `Output::start`'s argument builder would otherwise have to guess on a cold process, so the engine
+/// calls this once at launch (next to `ferrous_encode::probe_async`):
 ///
 /// ```ignore
 /// ferrous_output::prewarm_ffmpeg(&ffmpeg);
 /// ```
 ///
-/// It is single-flight and cached, the same shape as `ferrous_encode::cached_probe`: a second call,
-/// or several threads calling it at once, costs one lock and spawns nothing. It never fails a
-/// start: an FFmpeg that cannot be probed keeps the old "assume supported" behaviour, and the
-/// output's own launch reports the real problem.
+/// It is cached per binary fingerprint and single-flight (the cache mutex is held across the one
+/// process), so a second call, or several threads calling at once, costs one lock and spawns
+/// nothing. It never fails a start: an FFmpeg that cannot be probed keeps the old "assume
+/// supported" behaviour, and the output's own launch reports the real problem.
 pub fn prewarm_ffmpeg(ffmpeg: &Path) {
     probe_input_queue_option(ffmpeg);
 }
 
+/// The tiny FFmpeg invocation that decides whether `-thread_queue_size` is accepted on an input.
+fn queue_probe_command(ffmpeg: &Path) -> std::process::Command {
+    let mut cmd = ffmpeg::command(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-thread_queue_size",
+        "8",
+        "-f",
+        "lavfi",
+        "-i",
+        "nullsrc=s=16x16:d=0.04",
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    cmd
+}
+
 /// Newer FFmpeg builds made `-thread_queue_size` a muxer (output) option and refuse it in front of an
-/// input ("Error opening input files: Invalid argument"). Asks the given FFmpeg once and remembers.
+/// input ("Error opening input files: Invalid argument"). Asks the given FFmpeg once and remembers,
+/// keyed by the binary fingerprint so an update in place is probed again.
 fn probe_input_queue_option(ffmpeg: &std::path::Path) {
-    let mut probed = INPUT_QUEUE_PROBE.lock();
-    if let Some((path, value)) = probed.as_ref() {
-        if path == ffmpeg {
+    let fingerprint = QueueOptFingerprint::of(ffmpeg);
+    let mut probed = INPUT_QUEUE_CACHE.lock();
+    if let Some((key, value)) = probed.as_ref() {
+        if *key == fingerprint {
             INPUT_QUEUE_OPT.store(*value, Ordering::Relaxed);
             return;
         }
     }
-    let ok = ffmpeg::command(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-thread_queue_size",
-            "8",
-            "-f",
-            "lavfi",
-            "-i",
-            "nullsrc=s=16x16:d=0.04",
-            "-f",
-            "null",
-            "-",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    let ok = queue_probe_command(ffmpeg)
         .status()
         .map(|s| s.success())
         // If FFmpeg can't even be probed, keep the old behaviour; launching it reports the real problem.
         .unwrap_or(true);
     #[cfg(test)]
-    PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
+    count_probe_run(ffmpeg);
     let value = if ok { 1 } else { 2 };
     INPUT_QUEUE_OPT.store(value, Ordering::Relaxed);
-    *probed = Some((ffmpeg.to_path_buf(), value));
+    *probed = Some((fingerprint, value));
     drop(probed);
     if !ok {
         log::info!("this FFmpeg does not accept -thread_queue_size on inputs; leaving it out");
@@ -650,8 +752,9 @@ pub fn build_args_for(
             // A dead socket must fail, not hang: FFmpeg's own I/O timeout (3 s, microseconds)
             // makes a blocked write return an error, so FFmpeg exits and the supervisor
             // reconnects. The writer's `STALL_BOUND` watchdog is the backstop for a muxer that
-            // does not honour it.
-            push(&["-rw_timeout", "3000000"]);
+            // does not honour it. See `STREAM_IO_TIMEOUT` for why 3 s.
+            let io_timeout = STREAM_IO_TIMEOUT.as_micros().to_string();
+            push(&["-rw_timeout", &io_timeout]);
             push(&["-max_muxing_queue_size", "4096"]);
             if mux == "flv" {
                 push(&["-flvflags", "no_duration_filesize"]);
@@ -671,10 +774,45 @@ pub fn build_args_for(
 /// long recording. Fragmented MP4/MOV write the index up front, so the trailer is a last fragment
 /// and this 15 s is a margin rather than a size-dependent threshold; even if it is exceeded and
 /// FFmpeg is killed, the file that is left plays up to the moment it stopped.
+///
+/// A **live stream does not use this**: it has no trailer to finalise, and a dead socket would hold
+/// Stop for 15 s. [`STREAM_STOP_GRACE`] is its bound; this 15 s kill stays the file/replay last
+/// resort.
 #[cfg(not(test))]
 const STOP_GRACE: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const STOP_GRACE: Duration = Duration::from_millis(1500);
+
+/// FFmpeg's own socket I/O timeout for a live target: how long a blocked network read/write may
+/// take before FFmpeg fails it (`-rw_timeout`, microseconds). On this build it is an AVIO option
+/// that applies to the output protocol too — verified against the bundled FFmpeg with a local TCP
+/// listener that accepts and stops reading: the process exits after ~3.15 s with FFmpeg's I/O error
+/// and no kill (see E7 in `docs/wip/perf/AUDIT-ENCODE-OUTPUT.md`).
+///
+/// 3 s is chosen to sit **below** the writer's [`STALL_BOUND`] (5 s), so a hung FFmpeg is normally
+/// named by FFmpeg itself ("error writing trailer", the network status) instead of by our watchdog,
+/// and above a normal TCP retransmission / Wi-Fi retry burst: a short hiccup is absorbed by the
+/// kernel and the stream continues. A stall longer than 3 s ends the stream with FFmpeg's own error,
+/// the engine classifies it `Network` and reconnects from the next keyframe (1 s later) — a stalled
+/// picture is not a stream that recovers by itself.
+const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The stop grace for a live stream: the socket timeout plus one second for FFmpeg to report the
+/// failed write and exit. This is the **backstop** for a muxer that ignores `-rw_timeout`; the
+/// normal dead-connection path is FFmpeg's own timeout, and a healthy stream exits on EOF in
+/// milliseconds. Never larger than [`STOP_GRACE`], and deliberately not the 15 s file grace: a
+/// stream has no trailer, so waiting that long only delays the reconnect.
+const STREAM_STOP_GRACE: Duration = Duration::from_secs(4);
+
+/// The stop grace for a target. A live stream has no trailer to finalise, so it is bounded by its
+/// socket timeout; a file/replay keeps [`STOP_GRACE`] **unchanged** — E7 must not alter a local
+/// recording's stop bound or its finalise time.
+fn stop_grace_for(target: &Target) -> Duration {
+    match target {
+        Target::Stream { .. } => STREAM_STOP_GRACE,
+        Target::File { .. } | Target::Replay { .. } => STOP_GRACE,
+    }
+}
 
 /// How long Stop then waits for its writer threads to notice a killed FFmpeg before detaching
 /// them. A thread stuck inside an OS call the kill did not unblock must not make Stop unbounded.
@@ -909,6 +1047,85 @@ fn describe_failure(message: &str, class: Option<FailureClass>, target: &Target)
     }
 }
 
+/// How a stop actually ended, for the stop line. `SocketTimeout` is the normal dead-stream path
+/// (FFmpeg's `-rw_timeout` fails the blocked write); `Killed` is our last resort for a muxer that
+/// did not exit inside its grace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopEnding {
+    /// FFmpeg exited on its own (a clean stream EOF, or a file finalise).
+    Exited,
+    /// A live stream's socket was dead and FFmpeg's I/O timeout ended it; no kill was needed.
+    SocketTimeout,
+    /// The muxer did not finish inside its stop grace and was killed.
+    Killed,
+}
+
+impl StopEnding {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Exited => "exited",
+            Self::SocketTimeout => "socket-timeout",
+            Self::Killed => "killed",
+        }
+    }
+}
+
+/// The one line a finished output logs: the stop's numbers, how it ended, and — when the muxer lost
+/// packets — the honest sentence naming the gap and how it differs from the low-space stop (E4).
+///
+/// The two disk failures read differently on purpose:
+/// * a **low-space stop** is the disk guard: `status=stopped-with-error`, a `disk` failure naming
+///   the free space, logged separately as `output: … free on the recording volume; stopping so the
+///   file can be finalised`;
+/// * a **gapped stop** is this line: `status=stopped`, `packets_dropped=N` and the gap sentence —
+///   the volume/connection accepted everything, the muxer was too slow, and the file is kept.
+///
+/// `ended=socket-timeout` vs `ended=killed` is the other distinction the user needs (E7): a dead
+/// stream is normally named by FFmpeg's own `-rw_timeout` (seconds), and the kill stays the last
+/// resort for a muxer that ignores it.
+///
+/// Kept as a pure function so the wording (which the user acts on) is asserted by a test.
+fn stop_log_line(
+    output_label: &str,
+    report: &StopReport,
+    skipped: u64,
+    ending: StopEnding,
+) -> String {
+    let drift = report
+        .drift_ms
+        .map(|ms| format!("{ms:.1}ms"))
+        .unwrap_or_else(|| "n/a".into());
+    let mut line = format!(
+        "output stop: {output_label} status={} outcome={} ended={} bytes={} frames={} skipped={skipped} elapsed={:.2}s drift={drift} audio_drops={} packets_dropped={}",
+        report.status.as_str(),
+        report.outcome().as_str(),
+        ending.as_str(),
+        report.bytes_written,
+        report.frames_written,
+        report.elapsed.as_secs_f64(),
+        report.audio_chunks_dropped,
+        report.packets_dropped,
+    );
+    if ending == StopEnding::SocketTimeout {
+        line.push_str(&format!(
+            " — the stream's network I/O ended it (FFmpeg -rw_timeout {} ms bounds a blocked \
+             socket); the connection was dead, so Stop did not wait out the kill.",
+            STREAM_IO_TIMEOUT.as_millis()
+        ));
+    } else if ending == StopEnding::Killed {
+        line.push_str(
+            " — the muxer did not finish inside its stop grace and was killed (last resort).",
+        );
+    }
+    if let Some(note) = &report.gap_note {
+        line.push_str(&format!(
+            " — {note}. This is not the low-space stop (that one stops with a `disk` error before \
+             the volume is full); nothing was truncated or deleted."
+        ));
+    }
+    line
+}
+
 /// A running output. Dropping it stops it cleanly.
 pub struct Output {
     video_tx: Option<Sender<VideoIn>>,
@@ -1047,7 +1264,7 @@ impl Output {
             let l = TcpListener::bind("127.0.0.1:0")?;
             ports.push(l.local_addr()?.port());
         }
-        probe_input_queue_option(&cfg.ffmpeg);
+        use_cached_input_queue_option(&cfg.ffmpeg);
         if cancelled(cancel) {
             anyhow::bail!("the start was cancelled");
         }
@@ -1876,13 +2093,32 @@ impl Output {
             return report;
         }
         self.handle.stopping();
+        // E7: a live stream's stop is bounded by FFmpeg's socket timeout, not by the 15 s file
+        // finalise grace. (The failure class decides how the log names it; see `ending` below.)
+        let is_stream = matches!(self.target, Target::Stream { .. });
         self.video_closed.store(true, Ordering::Relaxed);
         self.audio_stop.store(true, Ordering::Relaxed);
         self.watch_stop.store(true, Ordering::Relaxed);
         self.disk_stop.store(true, Ordering::Relaxed);
         let threads = self.threads.lock().take().unwrap_or_default();
-        let deadline = Instant::now() + STOP_GRACE;
+        let stop_started = Instant::now();
+        // A live stream has no trailer to finalise, so it gets the socket bound; a file/replay keeps
+        // the 15 s finalise grace unchanged (E7 requirement: a local file target is not affected).
+        let grace = stop_grace_for(&self.target);
+        let deadline = stop_started + grace;
         let hard_deadline = deadline + STOP_JOIN_GRACE;
+        let killed_error = || {
+            if is_stream {
+                format!(
+                    "the stream did not close within {} ms (socket timeout {} ms); FFmpeg was \
+                     killed as a last resort",
+                    grace.as_millis(),
+                    STREAM_IO_TIMEOUT.as_millis()
+                )
+            } else {
+                "FFmpeg didn't finish in time and was killed".to_string()
+            }
+        };
         // The writer threads can be stuck in a pipe write if FFmpeg has stopped reading (a stalled
         // network stream, say). Waiting for them with no limit would freeze whoever pressed Stop,
         // so past the deadline FFmpeg is killed, which fails the writes and lets the threads end.
@@ -1911,7 +2147,7 @@ impl Output {
         let mut error: Option<String> = None;
         if killed {
             let _ = self.child.lock().wait();
-            error = Some("FFmpeg didn't finish in time and was killed".to_string());
+            error = Some(killed_error());
         } else {
             loop {
                 let mut child = self.child.lock();
@@ -1937,7 +2173,8 @@ impl Output {
                     Ok(None) if Instant::now() > deadline => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        error = Some("FFmpeg didn't finish in time and was killed".to_string());
+                        killed = true;
+                        error = Some(killed_error());
                         break;
                     }
                     Ok(None) => {}
@@ -1950,6 +2187,17 @@ impl Output {
                 thread::sleep(Duration::from_millis(50));
             }
         }
+        // E7: what ended the output, in the user's terms. `killed` is our backstop; otherwise a
+        // live stream that failed as `Network` was ended by its socket (FFmpeg's `-rw_timeout`
+        // bounds a blocked write), and everything else simply exited. A healthy stream has no
+        // failure, so a stop that merely lands mid-write stays `Exited`.
+        let ending = if killed {
+            StopEnding::Killed
+        } else if is_stream && self.stats.failure_class() == Some(FailureClass::Network) {
+            StopEnding::SocketTimeout
+        } else {
+            StopEnding::Exited
+        };
         self.stats.running.store(false, Ordering::Relaxed);
         // A failure a writer thread recorded (a pipe that broke mid-recording) still makes the
         // finalise a failure even when FFmpeg itself then exited cleanly.
@@ -1963,7 +2211,24 @@ impl Output {
         if let Some(message) = error.as_mut() {
             *message = describe_failure(message, self.stats.failure_class(), &self.target);
         }
+        // E7: name *how* a dead stream was ended. FFmpeg's own text for a timed-out socket is just
+        // an errno ("Error number -138 occurred"), which says nothing a user can act on; the note
+        // names the mechanism, the value, and that no kill was involved.
+        if ending == StopEnding::SocketTimeout {
+            let note = format!(
+                "the stream's network I/O ended it (FFmpeg -rw_timeout {} ms bounds a blocked \
+                 socket); the connection was dead, so the stop did not wait out the kill",
+                STREAM_IO_TIMEOUT.as_millis()
+            );
+            error = Some(match error.take() {
+                Some(existing) => format!("{existing} — {note}"),
+                None => note,
+            });
+        }
         let frames_written = self.stats.frames_written.load(Ordering::Relaxed);
+        // E4: the drain publishes the consumer's drop count before the stop path is released, so by
+        // here it is the whole count. Read once, use it for the status, the report and the log.
+        let packets_dropped = self.stats.packets_dropped.load(Ordering::Relaxed);
         let status = if error.is_some() {
             StopStatus::StoppedWithError
         } else if frames_written == 0 {
@@ -1981,24 +2246,21 @@ impl Output {
             elapsed: self.started.elapsed(),
             drift_ms: self.stats.av_drift_ms(self.fps),
             audio_chunks_dropped: self.stats.audio_chunks_dropped.load(Ordering::Relaxed),
+            packets_dropped,
+            gap_note: (packets_dropped > 0).then(|| gap_note_for(&self.target, packets_dropped)),
             error,
         };
         // One line per finished output: the numbers a soak (or a support log) needs to tell "the
         // file is right" from "the file is right but the output could not keep up". The label is
         // the target (`file <path>` / `stream` / `replay <dir>`), never a URL, so no key leaks.
         log::info!(
-            "output stop: {} status={} bytes={} frames={} skipped={} elapsed={:.2}s drift={} audio_drops={}",
-            output_label(&self.target),
-            report.status.as_str(),
-            report.bytes_written,
-            report.frames_written,
-            self.stats.frames_skipped.load(Ordering::Relaxed),
-            report.elapsed.as_secs_f64(),
-            report
-                .drift_ms
-                .map(|ms| format!("{ms:.1}ms"))
-                .unwrap_or_else(|| "n/a".into()),
-            report.audio_chunks_dropped,
+            "{}",
+            stop_log_line(
+                &output_label(&self.target),
+                &report,
+                self.stats.frames_skipped.load(Ordering::Relaxed),
+                ending,
+            )
         );
         self.handle.finished(&report);
         report
@@ -3267,11 +3529,15 @@ mod tests {
         assert_eq!(replay_keyframe_secs(0, 5), 1);
     }
 
+    /// The probe cache is process-wide and single-entry, so these tests must not interleave.
+    static QUEUE_CACHE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The `-thread_queue_size` probe is one process for the life of the process: `prewarm_ffmpeg`
     /// runs it, and a crowd of callers racing it afterwards spawns nothing. That is what keeps the
     /// first output start the same shape as the second (see `tests/prewarm.rs` for the timings).
     #[test]
     fn prewarm_runs_the_input_queue_probe_once() {
+        let _serial = QUEUE_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         if ffmpeg::command(Path::new("ffmpeg"))
             .arg("-version")
             .output()
@@ -3286,7 +3552,7 @@ mod tests {
             0,
             "a prewarmed process has an answer, so `tqs()` no longer guesses"
         );
-        let runs = PROBE_RUNS.load(Ordering::Relaxed);
+        let runs = probe_runs(Path::new("ffmpeg"));
         assert!(runs >= 1, "the first prewarm probes");
         let barrier = Arc::new(std::sync::Barrier::new(8));
         std::thread::scope(|scope| {
@@ -3301,9 +3567,134 @@ mod tests {
             }
         });
         assert_eq!(
-            PROBE_RUNS.load(Ordering::Relaxed),
+            probe_runs(Path::new("ffmpeg")),
             runs,
             "200 cached prewarms must not spawn another probe"
+        );
+    }
+
+    fn fake_queue_binary(tag: &str, bytes: &[u8]) -> PathBuf {
+        use std::sync::atomic::AtomicU32;
+        static N: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ferrous-queue-{tag}-{}-{}.bin",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, bytes).expect("write the fake binary");
+        path
+    }
+
+    /// E13: the first start after launch runs the probe once; a second start reads the same cached
+    /// answer and spawns nothing. The counter is the number of probe invocations (a mocked binary
+    /// that cannot be launched still counts as the one attempt; the point is that a repeat does not
+    /// reach the spawn at all).
+    #[test]
+    fn the_cached_queue_probe_agrees_on_a_second_start_and_spawns_once() {
+        let _serial = QUEUE_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let file = fake_queue_binary("same", b"not a real ffmpeg");
+        let before = probe_runs(&file);
+        probe_input_queue_option(&file);
+        assert_eq!(probe_runs(&file), before + 1, "the cold probe runs once");
+        let answer = INPUT_QUEUE_OPT.load(Ordering::Relaxed);
+        assert_ne!(answer, 0, "the process now has an answer");
+
+        use_cached_input_queue_option(&file);
+        assert_eq!(
+            probe_runs(&file),
+            before + 1,
+            "a start on a cached binary spawns no probe"
+        );
+        assert_eq!(
+            INPUT_QUEUE_OPT.load(Ordering::Relaxed),
+            answer,
+            "the second start gets the same answer"
+        );
+
+        probe_input_queue_option(&file);
+        assert_eq!(
+            probe_runs(&file),
+            before + 1,
+            "a repeat blocking probe also hits the cache"
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// E13: the cache is keyed by the binary fingerprint (canonical path + length + mtime), so an
+    /// FFmpeg replaced in place is probed again rather than inheriting the old answer.
+    #[test]
+    fn a_replaced_queue_probe_binary_is_probed_again() {
+        let _serial = QUEUE_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let file = fake_queue_binary("replace", b"first binary");
+        probe_input_queue_option(&file);
+        let runs = probe_runs(&file);
+        assert!(cached_input_queue_option(&file).is_some());
+
+        // A different length and mtime: the same path is not the same probe target.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file, b"a different, longer fake binary").unwrap();
+        assert_eq!(
+            cached_input_queue_option(&file),
+            None,
+            "a changed fingerprint is a cache miss"
+        );
+        probe_input_queue_option(&file);
+        assert_eq!(
+            probe_runs(&file),
+            runs + 1,
+            "the replaced binary is probed again"
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// E13: the start path's read is a stat and one cache entry — it never spawns a process and never
+    /// waits on one.
+    #[test]
+    fn the_start_path_reads_the_queue_probe_without_spawning() {
+        let _serial = QUEUE_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let file = fake_queue_binary("read", b"cached");
+        probe_input_queue_option(&file);
+        let runs = probe_runs(&file);
+        let answer = cached_input_queue_option(&file).expect("cached");
+        let started = Instant::now();
+        for _ in 0..100 {
+            use_cached_input_queue_option(&file);
+        }
+        let took = started.elapsed();
+        assert_eq!(probe_runs(&file), runs, "a cached read starts no probe");
+        assert_eq!(INPUT_QUEUE_OPT.load(Ordering::Relaxed), answer);
+        assert!(
+            took < Duration::from_millis(50),
+            "100 cached reads took {took:?}; the start path must not wait"
+        );
+        eprintln!(
+            "queue probe cached read: {:.0} us each",
+            took.as_secs_f64() * 1e6 / 100.0
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// E13 measurement: what one probe process costs (the first start used to pay it inline) and
+    /// what a cached start-path read costs instead. Run with `--nocapture` to see the numbers.
+    #[test]
+    fn queue_probe_cost() {
+        let _serial = QUEUE_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let ffmpeg = Path::new("ffmpeg");
+        if ffmpeg::command(ffmpeg).arg("-version").output().is_err() {
+            eprintln!("no ffmpeg; skipping");
+            return;
+        }
+        let started = Instant::now();
+        let _ = queue_probe_command(ffmpeg).status();
+        let process = started.elapsed();
+        prewarm_ffmpeg(ffmpeg); // fills the cache for the read below
+        let started = Instant::now();
+        let _ = cached_input_queue_option(ffmpeg);
+        let cached = started.elapsed();
+        eprintln!(
+            "queue probe: one process {:.1} ms; cached start-path read {:.0} us",
+            process.as_secs_f64() * 1000.0,
+            cached.as_secs_f64() * 1e6
         );
     }
 
@@ -3414,6 +3805,10 @@ mod tests {
         assert_eq!(
             report.audio_chunks_dropped, 3,
             "the mixer's loss count must reach the stop report"
+        );
+        assert_eq!(
+            report.packets_dropped, 0,
+            "an FFmpeg-encoded output has no consumer to drop packets, so the two counters stay apart"
         );
 
         let duration = probe_text(
@@ -3810,6 +4205,12 @@ mod tests {
         let report = out.stop_report();
         assert_eq!(report.status, StopStatus::Stopped, "{report:?}");
         assert!(report.frames_written > 0);
+        assert_eq!(
+            report.packets_dropped, 0,
+            "a clean run loses no encoded packets"
+        );
+        assert_eq!(report.outcome(), StopOutcome::Stopped);
+        assert!(report.gap_note.is_none());
         let on_disk = std::fs::metadata(&path).unwrap().len();
         assert_eq!(report.bytes_written, on_disk);
         assert_eq!(out.handle().state().phase, OutputPhase::Stopped);
@@ -4118,6 +4519,459 @@ mod tests {
             "{:?}",
             report.error
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn report_with_drops(
+        status: StopStatus,
+        packets_dropped: u64,
+        gap_note: Option<String>,
+    ) -> StopReport {
+        StopReport {
+            status,
+            bytes_written: 2048,
+            bytes_piped: 4096,
+            frames_written: 90,
+            elapsed: Duration::from_secs(3),
+            drift_ms: Some(1.5),
+            audio_chunks_dropped: 0,
+            packets_dropped,
+            gap_note,
+            error: None,
+        }
+    }
+
+    /// E4's classification: a valid file with lost packets is its own outcome, not a clean stop and
+    /// not a failed stop. The low-space guard is the *other* reading (`stopped-with-error`, a `disk`
+    /// failure); the two sentences are asserted here.
+    #[test]
+    fn a_gapped_stop_is_its_own_outcome_and_not_a_clean_stop() {
+        let clean = report_with_drops(StopStatus::Stopped, 0, None);
+        assert_eq!(clean.outcome(), StopOutcome::Stopped);
+        assert_eq!(clean.outcome().as_str(), "stopped");
+        assert!(!clean.has_gaps(), "nothing was lost");
+        assert!(clean.is_ok());
+
+        let file = Target::File {
+            path: PathBuf::from("clip.mkv"),
+            format: RecordingFormat::Mkv,
+        };
+        let note = gap_note_for(&file, 4);
+        assert_eq!(
+            note,
+            "the disk could not keep up: 4 encoded packets were lost, so the file is valid but has a gap"
+        );
+        let gapped = report_with_drops(StopStatus::Stopped, 4, Some(note));
+        assert_eq!(gapped.outcome(), StopOutcome::StoppedWithGaps);
+        assert_eq!(gapped.outcome().as_str(), "stopped-with-gaps");
+        assert_eq!(
+            gapped.outcome().phase(),
+            OutputPhase::Stopped,
+            "the file is valid: not a failed phase"
+        );
+        assert!(gapped.has_gaps());
+        assert!(
+            gapped.is_ok() && gapped.result().is_ok(),
+            "a gapped file is not retried"
+        );
+
+        // Singular, and a stream names the network instead of the disk.
+        assert_eq!(
+            gap_note_for(&file, 1),
+            "the disk could not keep up: 1 encoded packet was lost, so the file is valid but has a gap"
+        );
+        let stream_note = gap_note_for(
+            &Target::Stream {
+                url: "rtmp://example.test/live".into(),
+            },
+            2,
+        );
+        assert!(
+            stream_note.contains("the network could not keep up"),
+            "{stream_note}"
+        );
+        assert!(
+            stream_note.contains("the stream lost pictures"),
+            "{stream_note}"
+        );
+
+        // The low-space stop is a different outcome entirely.
+        let mut full = clean.clone();
+        full.status = StopStatus::StoppedWithError;
+        full.error = Some("not enough space on the recording volume (12.0 MB free)".into());
+        assert_eq!(full.outcome(), StopOutcome::StoppedWithError);
+        assert_eq!(full.outcome().as_str(), "stopped-with-error");
+    }
+
+    /// The stop line is what a soak or a support log greps: it must name the count, say what kind of
+    /// stop this was, and keep the gap apart from the low-space stop. A clean line says neither.
+    #[test]
+    fn the_stop_log_line_names_the_count_and_the_gap() {
+        let clean = report_with_drops(StopStatus::Stopped, 0, None);
+        let line = stop_log_line("file C:\\clips\\a.mkv", &clean, 2, StopEnding::Exited);
+        assert!(
+            line.starts_with("output stop: file C:\\clips\\a.mkv status=stopped"),
+            "{line}"
+        );
+        assert!(line.contains("outcome=stopped"), "{line}");
+        assert!(line.contains("packets_dropped=0"), "{line}");
+        assert!(line.contains("audio_drops=0"), "{line}");
+        assert!(!line.contains("could not keep up"), "{line}");
+        assert!(!line.contains("low-space"), "{line}");
+
+        let file = Target::File {
+            path: PathBuf::from("clip.mkv"),
+            format: RecordingFormat::Mkv,
+        };
+        let gapped = report_with_drops(StopStatus::Stopped, 12, Some(gap_note_for(&file, 12)));
+        let line = stop_log_line("file C:\\clips\\a.mkv", &gapped, 2, StopEnding::Exited);
+        assert!(line.contains("status=stopped"), "{line}");
+        assert!(line.contains("outcome=stopped-with-gaps"), "{line}");
+        assert!(line.contains("packets_dropped=12"), "{line}");
+        assert!(
+            line.contains("the disk could not keep up: 12 encoded packets were lost"),
+            "{line}"
+        );
+        assert!(
+            line.contains("not the low-space stop"),
+            "the log must keep the two disk failures apart: {line}"
+        );
+        assert!(line.contains("nothing was truncated or deleted"), "{line}");
+    }
+
+    /// E4 end to end through the stop report: a muxer that refuses every Nth packet produces exactly
+    /// that many `packets_dropped`, the report carries them, the outcome is the gap one and the file
+    /// stays on disk. The audio counter is untouched (it counts mixer loss, not encoder packets).
+    ///
+    /// The fake sink models the consumer's `DropNewest` rule (`ConsumerSlot::push` in
+    /// `ferrous-nvenc`, tested there): a packet that arrives while the muxer is behind is counted and
+    /// thrown away. The real counter is `Consumer::dropped`; this crate only receives its samples.
+    #[test]
+    fn a_sink_that_refuses_every_nth_packet_reports_exactly_that_many_packets_dropped() {
+        struct EveryNthSink {
+            every: u64,
+            offered: u64,
+            dropped: u64,
+        }
+        impl EveryNthSink {
+            fn offer(&mut self) -> bool {
+                self.offered += 1;
+                if self.offered.is_multiple_of(self.every) {
+                    self.dropped += 1;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+
+        if ffmpeg::command(Path::new("ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = test_dir("packet-gaps");
+        let path = dir.join("gapped.mkv");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let out = Output::start(small_config(path.clone()), vec![rx.into()]).unwrap();
+        feed(&out, &tx, 6);
+        let mut sink = EveryNthSink {
+            every: 3,
+            offered: 0,
+            dropped: 0,
+        };
+        for _ in 0..12 {
+            sink.offer();
+            // What the engine's drain does: publish the consumer's counter into the stats. The last
+            // sample is the one a stop reads (the drain publishes it before its `done` flag).
+            out.stats.set_packets_dropped(sink.dropped);
+        }
+        assert_eq!(sink.offered, 12);
+        assert_eq!(sink.dropped, 4, "every third packet was refused");
+
+        let report = out.stop_report();
+        assert_eq!(report.status, StopStatus::Stopped, "{report:?}");
+        assert_eq!(report.packets_dropped, 4);
+        assert_eq!(report.outcome(), StopOutcome::StoppedWithGaps);
+        assert!(report.is_ok(), "the file is valid; nothing is retried");
+        assert_eq!(
+            report.audio_chunks_dropped, 0,
+            "the audio counter is a separate loss (mixer, not encoder)"
+        );
+        let note = report.gap_note.as_deref().unwrap_or_default();
+        assert!(note.contains("the disk could not keep up"), "{note}");
+        assert!(note.contains("4 encoded packets were lost"), "{note}");
+        assert!(note.contains("valid but has a gap"), "{note}");
+        let on_disk = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            on_disk > 0,
+            "a gapped file is kept, not deleted or truncated"
+        );
+        assert_eq!(report.bytes_written, on_disk);
+        let line = stop_log_line(&output_label(&out.target), &report, 0, StopEnding::Exited);
+        assert!(line.contains("packets_dropped=4"), "{line}");
+        assert!(line.contains("the disk could not keep up"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A local TCP peer that accepts one connection and then **never reads**: a stream whose network
+    /// went away while the socket stayed open. Returns `(port, stop flag, thread)`; set the flag to
+    /// let the thread close the socket and finish.
+    fn silent_tcp_peer() -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let peer = std::thread::spawn(move || {
+            if let Ok((client, _)) = listener.accept() {
+                // Accept, then stop reading: the kernel buffers fill and FFmpeg's write blocks,
+                // exactly like a peer that vanished without an RST.
+                while !flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = client.shutdown(Shutdown::Both);
+            }
+        });
+        (port, stop, peer)
+    }
+
+    /// A local TCP peer that drains everything until EOF: a healthy stream connection.
+    fn draining_tcp_peer() -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            if let Ok((mut client, _)) = listener.accept() {
+                let _ = client.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    match client.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        (port, peer)
+    }
+
+    /// A high-entropy frame (so an encoder produces enough data to fill a socket's buffers). The
+    /// xorshift is allocation-free per pixel and deterministic per seed.
+    fn noise_frame(width: u32, height: u32, seed: &mut u64) -> VideoFrame {
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        for px in data.as_chunks_mut::<4>().0 {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            px[0] = (*seed & 0xff) as u8;
+            px[1] = ((*seed >> 8) & 0xff) as u8;
+            px[2] = ((*seed >> 16) & 0xff) as u8;
+            px[3] = 255;
+        }
+        VideoFrame::new(width, height, data)
+    }
+
+    /// A stream config pointed at a local TCP URL (the frame size small enough to encode quickly).
+    fn stream_config(port: u16) -> OutputConfig {
+        let mut c = cfg("libx264", ConversionMode::Ferrous);
+        c.target = Target::Stream {
+            url: format!("tcp://127.0.0.1:{port}"),
+        };
+        c.video = VideoSettings {
+            base_width: 640,
+            base_height: 360,
+            output_width: 640,
+            output_height: 360,
+            fps: 30,
+            conversion: ConversionMode::Ferrous,
+            ..Default::default()
+        };
+        c
+    }
+
+    /// E7: a dead stream is ended by FFmpeg's own `-rw_timeout`, not by the file finalise grace. The
+    /// local listener accepts and stops reading (a vanished peer); FFmpeg's socket write blocks and
+    /// its timeout ends the stream. The stop names the timeout, not the kill.
+    #[test]
+    fn a_dead_stream_is_ended_by_the_socket_timeout_not_the_kill() {
+        if ffmpeg::command(Path::new("ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let (port, stop_peer, peer) = silent_tcp_peer();
+        let out = Output::start(stream_config(port), vec![]).unwrap();
+        // High-entropy frames so the socket buffers actually fill (a solid colour can stay under
+        // them for the whole run). The peer never reads after accepting.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let feed_started = Instant::now();
+        while feed_started.elapsed() < Duration::from_secs(12) && out.is_running() {
+            out.push_frame(&noise_frame(640, 360, &mut seed));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let died_after = feed_started.elapsed();
+        assert!(
+            !out.is_running(),
+            "the silent peer never ended the stream after {died_after:?}: the socket timeout did \
+             not fire"
+        );
+        // FFmpeg's own timeout is 3 s; allow its start-up plus a margin for the first frames.
+        assert!(
+            died_after < STREAM_IO_TIMEOUT + Duration::from_secs(6),
+            "the dead stream took {died_after:?} to end; the socket timeout is \
+             {STREAM_IO_TIMEOUT:?}, the file kill is 15 s"
+        );
+
+        let stop_started = Instant::now();
+        let report = out.stop_report();
+        let stop_took = stop_started.elapsed();
+        stop_peer.store(true, Ordering::Relaxed);
+        let _ = peer.join();
+
+        // The dead connection was already ended by FFmpeg, so Stop itself is prompt: far inside the
+        // stream grace, and nowhere near the 15 s file kill.
+        let bound = STREAM_STOP_GRACE + STOP_JOIN_GRACE + Duration::from_secs(1);
+        assert!(
+            stop_took < bound,
+            "a dead stream's stop took {stop_took:?}, bound {bound:?} (the 15 s kill is not the \
+             normal path)"
+        );
+        assert_eq!(report.status, StopStatus::StoppedWithError, "{report:?}");
+        assert_eq!(out.failure_class(), Some(FailureClass::Network));
+        let error = report.error.as_deref().unwrap_or_default();
+        assert!(
+            error.contains(&format!(
+                "the stream's network I/O ended it (FFmpeg -rw_timeout {} ms",
+                STREAM_IO_TIMEOUT.as_millis()
+            )),
+            "the stop must name the timeout: {error}"
+        );
+        assert!(
+            !error.to_ascii_lowercase().contains("killed"),
+            "the 15 s kill must not be the normal path: {error}"
+        );
+        let line = stop_log_line("stream", &report, 0, StopEnding::SocketTimeout);
+        assert!(line.contains("ended=socket-timeout"), "{line}");
+        assert!(line.contains("network I/O ended it"), "{line}");
+        assert!(line.contains("did not wait out the kill"), "{line}");
+    }
+
+    /// E7: a healthy stream stops promptly and reports a clean stop — the socket timeout never fires.
+    #[test]
+    fn a_healthy_stream_stops_promptly() {
+        if ffmpeg::command(Path::new("ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let (port, peer) = draining_tcp_peer();
+        let out = Output::start(stream_config(port), vec![]).unwrap();
+        let frame = VideoFrame::solid(640, 360, [20, 60, 200, 255]);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(800) {
+            out.push_frame(&frame);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        let stop_started = Instant::now();
+        let report = out.stop_report();
+        let stop_took = stop_started.elapsed();
+        let _ = peer.join();
+        assert!(
+            stop_took < Duration::from_secs(3),
+            "a healthy stream took {stop_took:?} to stop"
+        );
+        assert_eq!(report.status, StopStatus::Stopped, "{report:?}");
+        assert!(report.frames_written > 0);
+        assert!(report.error.is_none(), "{:?}", report.error);
+        let line = stop_log_line("stream", &report, 0, StopEnding::Exited);
+        assert!(line.contains("ended=exited"), "{line}");
+        assert!(!line.contains("network I/O ended it"), "{line}");
+    }
+
+    /// E7: the stop line distinguishes how the output ended — FFmpeg's socket path (the normal dead
+    /// stream) from our last-resort kill — and only the kill says "killed".
+    #[test]
+    fn the_stop_line_names_the_socket_path_instead_of_the_kill() {
+        let report = report_with_drops(StopStatus::StoppedWithError, 0, None);
+        let timeout = stop_log_line("stream", &report, 0, StopEnding::SocketTimeout);
+        assert!(timeout.contains("ended=socket-timeout"), "{timeout}");
+        assert!(
+            timeout.contains("network I/O ended it (FFmpeg -rw_timeout 3000 ms"),
+            "{timeout}"
+        );
+        assert!(timeout.contains("did not wait out the kill"), "{timeout}");
+
+        let killed = stop_log_line("stream", &report, 0, StopEnding::Killed);
+        assert!(killed.contains("ended=killed"), "{killed}");
+        assert!(killed.contains("killed (last resort)"), "{killed}");
+        assert!(!killed.contains("network I/O ended it"), "{killed}");
+    }
+
+    /// E7 requirement: a local file target is unchanged — no socket timeout in its arguments, the
+    /// same finalise grace, and a real recording still finalises with its bytes and a clean stop.
+    #[test]
+    fn a_file_target_keeps_its_grace_and_never_gets_a_socket_timeout() {
+        let file = small_config("unused.mkv".into());
+        let args = build_args(&file, &[5000]).join(" ");
+        assert!(!args.contains("-rw_timeout"), "{args}");
+        assert!(!args.contains("-timeout"), "{args}");
+        assert_eq!(stop_grace_for(&file.target), STOP_GRACE);
+        assert_eq!(
+            stop_grace_for(&Target::Replay {
+                dir: "ring".into(),
+                segment_secs: 2,
+                count: 4,
+            }),
+            STOP_GRACE
+        );
+        assert_eq!(
+            stop_grace_for(&Target::Stream {
+                url: "rtmp://host/app".into(),
+            }),
+            STREAM_STOP_GRACE
+        );
+        assert_eq!(
+            STREAM_STOP_GRACE,
+            STREAM_IO_TIMEOUT + Duration::from_secs(1)
+        );
+
+        if ffmpeg::command(Path::new("ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = test_dir("e7-file");
+        let path = dir.join("unchanged.mkv");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let out = Output::start(small_config(path.clone()), vec![rx.into()]).unwrap();
+        feed(&out, &tx, 6);
+        let stop_started = Instant::now();
+        let report = out.stop_report();
+        let stop_took = stop_started.elapsed();
+        assert!(
+            stop_took < STOP_GRACE,
+            "a file stop took {stop_took:?}; the file grace is {STOP_GRACE:?}"
+        );
+        assert_eq!(report.status, StopStatus::Stopped, "{report:?}");
+        assert_eq!(
+            report.bytes_written,
+            std::fs::metadata(&path).unwrap().len()
+        );
+        assert_eq!(report.outcome(), StopOutcome::Stopped);
+        assert_eq!(report.packets_dropped, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

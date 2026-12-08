@@ -97,6 +97,14 @@ pub struct OutputStats {
     /// [`crate::AudioFeed`]). Non-zero means the output could not consume audio fast enough; the
     /// file keeps time (the gap becomes silence), so this counter is the only evidence of it.
     pub audio_chunks_dropped: AtomicU64,
+    /// Compressed packets the zero-copy encoder produced for this output but the output's packet
+    /// consumer dropped because the muxer could not keep up (E4 in
+    /// `docs/wip/perf/AUDIT-ENCODE-OUTPUT.md`). For a file that is the disk (a slow volume, an
+    /// antivirus scan); for a live stream it is the link. Unlike the audio counter the missing
+    /// packets are **not** replaced: a file with a non-zero count is valid but has a gap. 0 for an
+    /// FFmpeg-encoded output (FFmpeg owns its queue) and for a clean run. Written by the engine's
+    /// packet drain from `ferrous_nvenc::share::Consumer::dropped`, never by this crate's writers.
+    pub packets_dropped: AtomicU64,
     bitrate_kbps_bits: AtomicU32,
     speed_bits: AtomicU32,
     error: Mutex<Option<String>>,
@@ -139,6 +147,7 @@ impl Default for OutputStats {
             write_in_flight: AtomicBool::new(false),
             last_write_us: AtomicU64::new(0),
             audio_chunks_dropped: AtomicU64::new(0),
+            packets_dropped: AtomicU64::new(0),
             bitrate_kbps_bits: AtomicU32::new(0),
             speed_bits: AtomicU32::new(0),
             error: Mutex::new(None),
@@ -376,6 +385,19 @@ impl OutputStats {
     /// Compressed packets timed since the output started (monotonic).
     pub fn muxed_packets(&self) -> u64 {
         self.mux_wait_count.load(Ordering::Relaxed)
+    }
+
+    /// Publishes the packet consumer's drop count for this output (see
+    /// [`Self::packets_dropped`]).
+    ///
+    /// Called by the engine's packet drain from `ferrous_nvenc::share::Consumer::dropped`: once per
+    /// packet it hands to the muxer and once more when the stop protocol ends. Monotonic on purpose
+    /// (`fetch_max`): the counter only ever grows, and a stale or repeated sample must not lower it.
+    /// The final sample is published before the drain's `done` flag, and the stop paths wait on that
+    /// flag (bounded, like the E3 flush itself) before building the report — so a normal stop reads
+    /// the whole count, and a stop whose flush bound expired reads the last delivered packet's count.
+    pub fn set_packets_dropped(&self, dropped: u64) {
+        self.packets_dropped.fetch_max(dropped, Ordering::Relaxed);
     }
 
     /// Keyframe requests made through [`crate::Output::request_keyframe`] (monotonic).
@@ -967,5 +989,25 @@ mod tests {
         assert_eq!(s.encode_ms(), Some(0.8));
         s.set_encode_ms(1.6);
         assert_eq!(s.encode_ms(), Some(1.6));
+    }
+
+    /// E4: the drain's sample is monotonic, so a repeated or stale reading can never make a file
+    /// look cleaner than it is.
+    #[test]
+    fn the_dropped_packet_counter_only_grows() {
+        let s = OutputStats::default();
+        assert_eq!(s.packets_dropped.load(Ordering::Relaxed), 0);
+        s.set_packets_dropped(3);
+        assert_eq!(s.packets_dropped.load(Ordering::Relaxed), 3);
+        s.set_packets_dropped(3);
+        assert_eq!(s.packets_dropped.load(Ordering::Relaxed), 3);
+        s.set_packets_dropped(1);
+        assert_eq!(
+            s.packets_dropped.load(Ordering::Relaxed),
+            3,
+            "a stale sample must not lower the count"
+        );
+        s.set_packets_dropped(11);
+        assert_eq!(s.packets_dropped.load(Ordering::Relaxed), 11);
     }
 }
