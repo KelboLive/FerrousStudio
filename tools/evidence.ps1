@@ -775,7 +775,7 @@ function Invoke-SoakStage {
     Write-Log ("  soak: app {0} min" -f $SoakMinutes)
     $app = Invoke-Native (Get-Command pwsh).Source @(
         '-NoProfile', '-File', (Join-Path $script:RepoRoot 'tools\soak-app.ps1'),
-        '-Exe', $script:QtFull, '-Minutes', "$SoakMinutes", '-OutDir', $appOut, '-Keep'
+        '-Exe', $script:ClassicFull, '-Minutes', "$SoakMinutes", '-OutDir', $appOut, '-Keep'
     ) (Join-Path $dir 'app.txt')
     Add-Command $stage $app 'soak-app.ps1 own gates (docs/wip/perf/SOAK-APP.md)' (Join-Path $appOut 'soak.json')
     $appVerdict = if ($app.Exit -eq 0) { 'PASS' } elseif ($app.Exit -eq 3) { 'SKIPPED' } else { 'FAIL' }
@@ -791,7 +791,7 @@ function Invoke-SoakStage {
         }
         catch { }
     }
-    Add-Row $stage @('soak-app (Qt)', "$SoakMinutes", $appVerdict, (Join-Path $appOut 'soak.json'))
+    Add-Row $stage @('soak-app (classic)', "$SoakMinutes", $appVerdict, (Join-Path $appOut 'soak.json'))
 
     $linkExe = $script:LinkSoakFull
     $build = Invoke-Native 'cargo' @('build', '--release', '-p', 'ferrous-link', '--example', 'link_soak') (Join-Path $dir 'link-build.txt')
@@ -958,9 +958,10 @@ function Test-Prerequisites {
         }
     }
 
-    # Builds newer than source (only the exes the selected stages use).
-    $needClassic = ($Stages -contains 'probe')
-    $needQt = ($Stages -contains 'probe') -or ($Stages -contains 'soak')
+    # Builds newer than source (only the exes the selected stages use). The probes and the soak both
+    # drive the classic app: the Qt shell is not measured by this script.
+    $needClassic = ($Stages -contains 'probe') -or ($Stages -contains 'soak')
+    $needQt = $false
     $newest = Get-NewestSource
     $script:NewestSource = $newest
     $exeChecks = @()
@@ -1276,7 +1277,7 @@ function Show-Plan {
             'soak' {
                 $lines.Add("[$n] soak")
                 $lines.Add('    gate source: soak-app.ps1 and soak-link.ps1 own gates')
-                $lines.Add("    cmd: pwsh -NoProfile -File tools\soak-app.ps1 -Exe $($script:QtFull) -Minutes $SoakMinutes -OutDir $(Join-Path $OutDir 'soak\app') -Keep")
+                $lines.Add("    cmd: pwsh -NoProfile -File tools\soak-app.ps1 -Exe $($script:ClassicFull) -Minutes $SoakMinutes -OutDir $(Join-Path $OutDir 'soak\app') -Keep")
                 $lines.Add("    artefact: $(Join-Path $OutDir 'soak\app\soak.json') + soak.md + samples.csv")
                 $lines.Add("    cmd: cargo build --release -p ferrous-link --example link_soak")
                 $lines.Add("    cmd: pwsh -NoProfile -File tools\soak-link.ps1 -Exe $($script:LinkSoakFull) -Minutes $SoakMinutes -Output $(Join-Path $OutDir 'soak\link') -Keep")
@@ -1435,3 +1436,4 @@ finally {
     if (-not $DryRun) { Stop-StrayApps "at the end of the evidence run" }
 }
 exit $exitCode
+
