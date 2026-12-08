@@ -24,9 +24,12 @@
 //!   TCP preserves order, so on the current transport this counts a sender wall-clock step
 //!   backwards (or a future transport that reorders). A reordered frame credits one of the missing
 //!   slots it fills, so swapping two frames is not reported as loss.
-//! * **late** — a picture handed to the consumer more than 5 ms after its due time, or one the pacer
-//!   had to show as soon as it was decoded because decode finished after its due time. Same rule, and
-//!   the same event, as `frames_late`.
+//! * **late** — a picture that missed its slot: one the pacer had to show as soon as it was decoded
+//!   because decode finished after its due time, or one the consumer took more than the link's own
+//!   frame period plus 5 ms after its due time (`receiver.rs`'s `record_displayed`, AUDIT-LINK-FULL
+//!   L5, fixed 2026-12-08). The old rule compared against a flat 5 ms, which is smaller than one
+//!   60 Hz tick, so a healthy link read ~0.7; the poll phase no longer counts as lateness. Same rule,
+//!   and the same event, as `frames_late`.
 //! * **jitter** — for frames in timestamp order, `arrival spacing - slot gap * P`. `jitter_ms_p95` is
 //!   the 95th percentile of the absolute deviation; `jitter_ms_std` is the standard deviation of the
 //!   signed deviations. A constant network delay contributes nothing (it cancels between two

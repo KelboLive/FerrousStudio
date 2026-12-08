@@ -29,6 +29,7 @@ pub mod discovery;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzz;
+pub mod gpu_path;
 #[cfg(windows)]
 pub mod gpu_ring;
 #[cfg(windows)]
@@ -51,15 +52,52 @@ pub use timing::LatencySummary;
 
 pub const DEFAULT_PORT: u16 = 47778;
 
+/// How long a consumer's request for pixels is honoured before the GPU preference is re-asserted
+/// (AUDIT-LINK-FULL C8/L9). [`LinkReceiver::latest_frame`] cannot convert a shared GPU picture, so
+/// taking one clears [`set_gpu_frames`]; the engine treats that as a request for pixels rather than
+/// the setting being switched off, and re-asserts its own choice after this long. It matches the
+/// media source's `CPU_GRACE` (a poll once a second keeps CPU pictures coming; a purely GPU
+/// consumer never asks).
+pub const PIXELS_REQUEST_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The adapter (as a LUID) the compositor draws on while it wants Link pictures kept on the GPU, or
 /// `i64::MIN` for "no". Set by the engine from the "Keep Link pictures on the GPU" setting, and cleared when
 /// the compositor can't take shared textures; the decoder reads it for every picture.
 static GPU_FRAMES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 
 /// Turns GPU-resident Link pictures on (for decoders on the adapter with this LUID) or off.
+///
+/// `None` also means "a consumer needs readable pixels": [`LinkReceiver::latest_frame`] calls it when
+/// it has to throw away a shared GPU picture. The decoders read this for every picture (see
+/// [`gpu_path`]), so a cleared preference costs memory-read pictures from then on - which is why the
+/// engine re-asserts its own choice after [`PIXELS_REQUEST_GRACE`] instead of leaving the path off.
 pub fn set_gpu_frames(adapter_luid: Option<i64>) {
     let v = adapter_luid.map_or(i64::MIN, |l| if l == i64::MIN { 0 } else { l });
     GPU_FRAMES.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What the decoders see: the adapter the compositor asked for, or `None` for pictures in memory.
+/// The engine reads it to tell "the setting is off" from "a consumer asked for pixels".
+pub fn gpu_frames_wanted() -> Option<i64> {
+    gpu_frames()
+}
+
+/// The adapter a fresh decoder device lands on without being told (DXGI's adapter 0), as a LUID.
+///
+/// The engine hands [`set_gpu_frames`] the compositor's adapter. A harness with no compositor
+/// (`link_soak --gpu-frames`) hands it this instead, so the decoder's own device is on the adapter it
+/// is asked to publish on and the GPU picture path can be measured without the app (AUDIT-LINK-FULL
+/// L9/L10).
+#[cfg(windows)]
+pub fn default_adapter_luid() -> Option<i64> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY: plain DXGI enumeration; every call's failure is "no adapter to report".
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = factory.EnumAdapters1(0).ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        Some((i64::from(desc.AdapterLuid.HighPart) << 32) | i64::from(desc.AdapterLuid.LowPart))
+    }
 }
 
 pub(crate) fn gpu_frames() -> Option<i64> {

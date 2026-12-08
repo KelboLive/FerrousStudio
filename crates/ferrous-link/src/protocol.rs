@@ -1,11 +1,15 @@
 //! Wire format: `[u32 big-endian length][body]`. The body is
 //! `[u8 type][payload]`, AEAD-sealed when the link has a PIN.
+//!
+//! The record is built **in one buffer** (`[len][body]`, sealed in place) and a frame's worth of
+//! records is handed to the socket in one `write_all`, so the length never travels as its own TCP
+//! segment and the AEAD no longer copies the payload out of it.
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,6 +31,16 @@ pub mod kind {
     pub const PONG: u8 = 6;
     /// The picture hasn't changed since the last frame: `[u64 timestamp_ms]`.
     pub const REPEAT: u8 = 7;
+    /// Receiver → sender, no payload: "the next picture must start a new chain".
+    ///
+    /// Sent when a lossless receiver resumes from an idle period (C5(b)): it stopped handing
+    /// pictures to its decoder, so its delta chain's reference is stale and only a keyframe can
+    /// resume it. Additive to protocol 4 — a peer that does not know it falls into its
+    /// "unknown kind" arm and ignores the message (the receiver's `_` match arm, the sender's
+    /// `body.first() == Some(&kind::PING)` test), so no version bump is needed. A sender that
+    /// ignores it still sends a keyframe every 120 pictures, and the receiver's key-wait deadline
+    /// falls back to a reconnect (a fresh join always forces one).
+    pub const WANT_KEY: u8 = 8;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,23 +126,44 @@ impl Cipher {
     }
 
     pub fn seal(&mut self, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
-        let n = self.nonce();
-        match &self.aead {
-            Some(a) => a
-                .encrypt(&Nonce::from(n), body.as_slice())
-                .map_err(|_| anyhow::anyhow!("encrypt failed")),
-            None => Ok(body),
-        }
+        let mut buf = body;
+        self.seal_region(&mut buf, 0)?;
+        Ok(buf)
     }
 
+    /// Seals `buf[start..]` **in place** and appends the 16-byte tag, so the wire bytes are exactly
+    /// `ciphertext || tag` — the same bytes [`chacha20poly1305::aead::Aead::encrypt`] returned.
+    ///
+    /// Ownership: the plaintext lives in a `Vec` the caller hands over at an offset (the record
+    /// layer's staging buffer, past the 4-byte length), and ChaCha20 XORs the keystream into that
+    /// same slice, so nothing aliases it while the seal runs — the borrow checker is what proves it
+    /// (`&mut Vec<u8>` for the call, `&mut Cipher` for the nonce). No ciphertext buffer is
+    /// allocated and the plaintext is not kept.
+    fn seal_region(&mut self, buf: &mut Vec<u8>, start: usize) -> anyhow::Result<()> {
+        let n = self.nonce();
+        let Some(a) = &self.aead else {
+            return Ok(());
+        };
+        let tag = a
+            .encrypt_inout_detached(&Nonce::from(n), b"", (&mut buf[start..]).into())
+            .map_err(|_| anyhow::anyhow!("encrypt failed"))?;
+        buf.extend_from_slice(tag.as_slice());
+        Ok(())
+    }
+
+    /// Opens a sealed body **in place**: the tag is verified against `body[..len-16]`, that region
+    /// is decrypted where it lies, and the tag is truncated off. The allocation the caller already
+    /// made is the one that is returned — the old version decrypted into a second `Vec` per message,
+    /// which is a whole payload copy on every received frame.
     pub fn open(&mut self, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         let n = self.nonce();
-        match &self.aead {
-            Some(a) => a
-                .decrypt(&Nonce::from(n), body.as_slice())
-                .map_err(|_| anyhow::anyhow!("wrong PIN or corrupted data")),
-            None => Ok(body),
-        }
+        let Some(a) = &self.aead else {
+            return Ok(body);
+        };
+        let mut buf = body;
+        a.decrypt_in_place(&Nonce::from(n), b"", &mut buf)
+            .map_err(|_| anyhow::anyhow!("wrong PIN or corrupted data"))?;
+        Ok(buf)
     }
 }
 
@@ -185,45 +220,135 @@ pub fn socket_buffers(s: &std::net::TcpStream) -> (u64, u64) {
     }
 }
 
+/// Bytes of staged records that force a write even without a picture behind the audio that staged
+/// them (a burst, or a link whose video has stopped): 64 KB is ~34 audio chunks (~340 ms).
+const BATCH_MAX_BYTES: usize = 64 * 1024;
+/// How long the oldest staged record may wait for the frame boundary that would carry it out.
+/// Slightly over one 60 fps period; a 30 fps link flushes audio at this bound instead.
+const BATCH_MAX_HOLD: Duration = Duration::from_millis(20);
+
 /// Writes length-prefixed messages, sealing them when the link has a PIN.
-/// The length and body go out in one write (with no-delay on, two writes
-/// sent a separate 4-byte packet per message), and plaintext bodies are
-/// written straight from the shared buffer, without a copy.
+///
+/// One record is built as `[len][body]` in a reused buffer — the body is AEAD-sealed **in place**
+/// in that buffer, then the length is filled in — and records are handed to the socket in **one**
+/// `write_all` per batch:
+///
+/// * the 4-byte length is never its own TCP segment. The old `BufWriter` only buffered writes under
+///   its 256 KB capacity, so every 1080p q92 picture (300–600 KB) bypassed it and `write_raw` sent
+///   the length as a separate 4-byte write — with `TCP_NODELAY`, its own segment;
+/// * a frame's worth of messages costs one write, not one per message. The old code flushed after
+///   every `send`, so its `BufWriter` coalesced nothing;
+/// * the seal no longer allocates: the old path did `body.to_vec()` (copy) → `encrypt` (second
+///   copy + allocation) per message.
+///
+/// The batch boundary is the picture record (`VIDEO`/`STREAM`/`REPEAT`), which is what makes a
+/// frame one write. Audio is the only record that waits for it — bounded by [`BATCH_MAX_BYTES`] and
+/// [`BATCH_MAX_HOLD`] so audio-only stretches still leave the buffer on their own. Order is never
+/// changed: staged records are written in the order they were sent.
 pub struct MessageWriter<W: Write> {
-    inner: std::io::BufWriter<W>,
+    inner: W,
+    /// Complete records — `[u32 len][body]` repeated — not yet written.
+    staged: Vec<u8>,
+    /// When the oldest staged record was staged; `None` while `staged` is empty.
+    since: Option<Instant>,
+    /// `write_all` calls made: one per batch, which is the per-frame cost this layer pays.
+    writes: u64,
+    /// Payload bytes accepted by `send` (not framing, not the tag).
+    bytes: u64,
 }
 
 impl<W: Write> MessageWriter<W> {
     pub fn new(w: W) -> Self {
         Self {
-            inner: std::io::BufWriter::with_capacity(256 * 1024, w),
+            inner: w,
+            staged: Vec::with_capacity(BATCH_MAX_BYTES),
+            since: None,
+            writes: 0,
+            bytes: 0,
         }
     }
 
     pub fn send(&mut self, cipher: &mut Cipher, body: &[u8]) -> anyhow::Result<()> {
-        if cipher.aead.is_some() {
-            let sealed = cipher.seal(body.to_vec())?;
-            write_raw(&mut self.inner, &sealed)?;
-        } else {
-            cipher.counter += 1; // keep nonce counters in step either way
-            write_raw(&mut self.inner, body)?;
+        // One record, in place: reserve the length, copy the body in once (it arrives borrowed, so
+        // this is the single copy that makes `[len][body]` contiguous), seal over it, fill the len.
+        let start = self.staged.len();
+        self.staged.extend_from_slice(&[0u8; 4]);
+        self.staged.extend_from_slice(body);
+        cipher.seal_region(&mut self.staged, start + 4)?;
+        let len = (self.staged.len() - start - 4) as u32;
+        self.staged[start..start + 4].copy_from_slice(&len.to_be_bytes());
+        self.bytes += body.len() as u64;
+        self.since.get_or_insert_with(Instant::now);
+        if self.staged.len() >= BATCH_MAX_BYTES || ends_batch(body) || self.held_too_long() {
+            self.flush()?;
         }
-        self.inner.flush()?;
         Ok(())
     }
 
-    /// The underlying writer (anything unflushed is discarded).
-    pub fn into_inner(self) -> W {
-        self.inner.into_parts().0
+    /// Writes everything staged in one `write_all`. This is the only place the record layer touches
+    /// the socket; idempotent, so a caller may flush eagerly.
+    pub fn flush(&mut self) -> anyhow::Result<()> {
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        self.inner.write_all(&self.staged)?;
+        self.inner.flush()?;
+        self.staged.clear(); // keeps the capacity for the next batch
+        self.since = None;
+        self.writes += 1;
+        Ok(())
     }
+
+    /// `write_all` calls made so far (the segment count this layer costs, per frame or in total).
+    pub fn writes(&self) -> u64 {
+        self.writes
+    }
+
+    /// Bytes staged but not yet written.
+    pub fn staged_len(&self) -> usize {
+        self.staged.len()
+    }
+
+    /// Payload bytes accepted by `send` (framing and AEAD tags excluded).
+    pub fn payload_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Capacity of the reused record buffer (it grows to the largest batch and stops there).
+    pub fn staged_capacity(&self) -> usize {
+        self.staged.capacity()
+    }
+
+    fn held_too_long(&self) -> bool {
+        self.since.is_some_and(|t| t.elapsed() >= BATCH_MAX_HOLD)
+    }
+
+    /// The underlying writer. Anything staged is written first (best effort): a staged record is
+    /// one the far end is still waiting for.
+    pub fn into_inner(mut self) -> W {
+        let _ = self.flush();
+        self.inner
+    }
+}
+
+/// Whether the record just staged closes a batch. Only audio rides along with the next picture;
+/// everything else (a picture, a PONG, a record this layer does not know) is written at once.
+fn ends_batch(body: &[u8]) -> bool {
+    !matches!(body.first(), Some(&kind::AUDIO))
 }
 
 /// Upper bound on a handshake message (the Hello or its reply): the Hello is a small JSON object.
 pub const MAX_HANDSHAKE: usize = 64 * 1024;
 
+/// One handshake/`Hello` record, `[len][body]`, in a single write.
+///
+/// Handshake messages are a handful per connection, so the small buffer here is free; what it buys
+/// is the same guarantee as [`MessageWriter`] — the 4-byte length is never a segment of its own.
 pub fn write_raw(w: &mut impl Write, body: &[u8]) -> std::io::Result<()> {
-    w.write_all(&(body.len() as u32).to_be_bytes())?;
-    w.write_all(body)
+    let mut record = Vec::with_capacity(4 + body.len());
+    record.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    record.extend_from_slice(body);
+    w.write_all(&record)
 }
 
 pub fn read_raw(r: &mut impl Read) -> anyhow::Result<Vec<u8>> {
@@ -338,6 +463,10 @@ mod tests {
         // B11 stamps are local to the receiver. The version, message kinds and Hello shape stay as
         // they were: adding a timestamp to the wire would need a protocol revision.
         assert_eq!(PROTO_VERSION, 4);
+        // C5(b) added `WANT_KEY` **without** a version bump, because both parse paths ignore a kind
+        // they do not know: the receiver's dispatch has a `_` arm and the sender only reacts to
+        // PING/WANT_KEY. An old peer therefore drops the message instead of erroring or
+        // disconnecting, which is what makes the addition safe inside protocol 4.
         assert_eq!(
             [
                 kind::AUTH,
@@ -347,8 +476,9 @@ mod tests {
                 kind::PING,
                 kind::PONG,
                 kind::REPEAT,
+                kind::WANT_KEY,
             ],
-            [1, 2, 3, 4, 5, 6, 7]
+            [1, 2, 3, 4, 5, 6, 7, 8]
         );
         let hello = Hello {
             proto: PROTO_VERSION,
@@ -495,5 +625,221 @@ mod tests {
             let _ = cipher.open(bytes.clone());
             let _ = crate::codec::parse_header(&bytes);
         }
+    }
+
+    /// A writer that counts `write` calls: each call is one place this layer hands the socket bytes,
+    /// i.e. the segmentation it decides and the `flush` count the old code paid per message.
+    #[derive(Default)]
+    struct Segments {
+        data: Vec<u8>,
+        writes: usize,
+    }
+
+    impl Write for Segments {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The pre-change record bytes: `[len][Aead::encrypt(nonce, body)]`, built the slow way so the
+    /// test pins the wire format rather than the implementation that produces it.
+    fn reference_record(key: [u8; 32], counter: u64, direction: u8, body: &[u8]) -> Vec<u8> {
+        use chacha20poly1305::aead::Aead;
+        let a = ChaCha20Poly1305::new(&Key::from(key));
+        let mut n = [0u8; 12];
+        n[0] = direction;
+        n[4..].copy_from_slice(&counter.to_be_bytes());
+        let sealed = a.encrypt(&Nonce::from(n), body).unwrap();
+        let mut rec = Vec::with_capacity(4 + sealed.len());
+        rec.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        rec.extend_from_slice(&sealed);
+        rec
+    }
+
+    /// L2/C7: a record over the old 256 KB `BufWriter` capacity used to bypass it, so its 4-byte
+    /// length went out as its own segment and the body as another. It is now one write, and the
+    /// bytes on the wire are exactly what the old `[len][encrypt]` produced.
+    #[test]
+    fn a_large_sealed_record_goes_out_whole_in_one_write_and_unchanged() {
+        let key = [7u8; 32];
+        // 1080p q92 is 300-600 KB; 300 KB is over the old buffer capacity.
+        let body: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut w = MessageWriter::new(Segments::default());
+        let mut tx = Cipher::new(Some(key), 1);
+        w.send(&mut tx, &body).unwrap();
+        assert_eq!(w.writes(), 1, "one write for a >256 KB record");
+        assert_eq!(w.staged_len(), 0, "nothing left buffered");
+        let sink = w.into_inner();
+        assert_eq!(sink.writes, 1);
+        assert_eq!(
+            sink.data,
+            reference_record(key, 0, 1, &body),
+            "the wire bytes did not change"
+        );
+        // ...and it arrives intact.
+        let mut cursor = sink.data.as_slice();
+        let mut rx = Cipher::new(Some(key), 1);
+        assert_eq!(rx.open(read_raw(&mut cursor).unwrap()).unwrap(), body);
+    }
+
+    /// L2: the batch boundary is the picture, so a frame's worth of messages (audio chunks, then
+    /// the picture record) is **one** write, for a real 200 KB picture and for a 9-byte REPEAT.
+    #[test]
+    fn one_frame_of_messages_costs_one_write() {
+        let audio = frame(kind::AUDIO, &[0u8; 1920]);
+        let picture = frame(kind::VIDEO, &[1u8; 200 * 1024]);
+        let repeat = frame(kind::REPEAT, &[0u8; 8]);
+        let mut w = MessageWriter::new(Segments::default());
+        let mut tx = Cipher::new(None, 1);
+        for _ in 0..10 {
+            w.send(&mut tx, &audio).unwrap();
+            w.send(&mut tx, &audio).unwrap();
+            w.send(&mut tx, &picture).unwrap();
+        }
+        assert_eq!(w.writes(), 10, "one write per frame with a picture");
+        for _ in 0..10 {
+            w.send(&mut tx, &audio).unwrap();
+            w.send(&mut tx, &audio).unwrap();
+            w.send(&mut tx, &repeat).unwrap();
+        }
+        assert_eq!(
+            w.writes(),
+            20,
+            "a REPEAT closes the batch like any other picture"
+        );
+        // The order the receiver sees is the order they were sent: audio, audio, picture, repeated.
+        let sink = w.into_inner();
+        let mut cursor = sink.data.as_slice();
+        let mut kinds = Vec::new();
+        while !cursor.is_empty() {
+            let body = read_raw(&mut cursor).unwrap();
+            kinds.push(body[0]);
+        }
+        assert_eq!(kinds.len(), 60);
+        for (i, k) in kinds.iter().enumerate() {
+            let expected = match i % 3 {
+                2 if i < 30 => kind::VIDEO,
+                2 => kind::REPEAT,
+                _ => kind::AUDIO,
+            };
+            assert_eq!(*k, expected, "message {i}");
+        }
+    }
+
+    /// Audio is the only record that waits for the picture, and never past the byte or time bound.
+    #[test]
+    fn audio_is_held_only_until_the_size_or_time_bound() {
+        let audio = frame(kind::AUDIO, &[0u8; 4096]);
+        let mut w = MessageWriter::new(Segments::default());
+        let mut tx = Cipher::new(None, 2);
+        w.send(&mut tx, &audio).unwrap();
+        assert_eq!(w.writes(), 0, "one audio record waits for the picture");
+        assert_eq!(w.staged_len(), audio.len() + 4);
+        // A staged record older than the hold gets its own write.
+        w.since = Some(Instant::now() - BATCH_MAX_HOLD);
+        w.send(&mut tx, &audio).unwrap();
+        assert_eq!(w.writes(), 1, "the hold times out");
+        assert_eq!(w.staged_len(), 0);
+
+        // ...and so does a batch that reaches the byte bound, with no picture in sight.
+        let mut w = MessageWriter::new(Segments::default());
+        let mut tx = Cipher::new(None, 2);
+        let mut sent = 0;
+        while w.writes() == 0 {
+            w.send(&mut tx, &audio).unwrap();
+            sent += 1;
+            assert!(sent < 64, "the byte bound never fired");
+        }
+        assert_eq!(w.writes(), 1);
+        assert!(sent >= BATCH_MAX_BYTES / audio.len(), "flushed at {sent}");
+        assert_eq!(w.staged_len(), 0);
+    }
+
+    /// The plaintext path takes the same single-buffer framing (and, unlike the old code, does not
+    /// emit the length as a separate write).
+    #[test]
+    fn plaintext_records_are_framed_and_written_once() {
+        let body = vec![9u8; 300 * 1024];
+        let mut w = MessageWriter::new(Segments::default());
+        let mut tx = Cipher::new(None, 1);
+        w.send(&mut tx, &body).unwrap();
+        assert_eq!(w.writes(), 1);
+        let sink = w.into_inner();
+        let mut expect = Vec::new();
+        write_raw(&mut expect, &body).unwrap();
+        assert_eq!(sink.data, expect);
+        let mut cursor = sink.data.as_slice();
+        assert_eq!(read_raw(&mut cursor).unwrap(), body);
+    }
+
+    /// The record buffer is reused: after the first large frame its capacity stops growing, and it
+    /// is empty between frames (so a frame is one write, not one write per message).
+    #[test]
+    fn the_record_buffer_is_reused_across_frames() {
+        let mut w = MessageWriter::new(Segments::default());
+        let mut tx = Cipher::new(Some([1u8; 32]), 1);
+        let audio = frame(kind::AUDIO, &[0u8; 1920]);
+        let video = frame(kind::VIDEO, &[2u8; 120 * 1024]);
+        let mut grown = 0;
+        for i in 0..100 {
+            w.send(&mut tx, &audio).unwrap();
+            w.send(&mut tx, &video).unwrap();
+            if i == 0 {
+                grown = w.staged_capacity();
+                assert!(grown >= video.len() + 4, "grew to {grown}");
+            }
+            assert_eq!(
+                w.staged_capacity(),
+                grown,
+                "capacity is reused, not reallocated"
+            );
+            assert_eq!(w.staged_len(), 0);
+            assert_eq!(w.writes(), i + 1);
+        }
+    }
+
+    /// Both ends seal and open **in the buffer they were given** — the tag is appended/truncated in
+    /// place — and a short or corrupted record is refused rather than panicking.
+    #[test]
+    fn seal_and_open_happen_in_place_and_refuse_short_records() {
+        let key = [3u8; 32];
+        let body = frame(kind::AUDIO, &[5u8; 4096]);
+        let mut tx = Cipher::new(Some(key), 1);
+        let sealed = tx.seal(body.clone()).unwrap();
+        assert_eq!(sealed.len(), body.len() + 16, "ciphertext then tag");
+        let reference = reference_record(key, 0, 1, &body);
+        assert_eq!(sealed.as_slice(), &reference[4..]);
+        assert!(!sealed.starts_with(&body), "the body is not on the wire");
+
+        let mut rx = Cipher::new(Some(key), 1);
+        let opened = rx.open(sealed).unwrap();
+        assert_eq!(opened.len(), body.len(), "the tag is truncated off");
+        assert_eq!(opened, body);
+
+        // Shorter than a tag, and a flipped tag byte: an error, never a panic or a short read.
+        let mut rx = Cipher::new(Some(key), 1);
+        assert!(rx.open(vec![0u8; 12]).is_err());
+        let mut rx = Cipher::new(Some(key), 1);
+        let mut bad = reference_record(key, 0, 1, &body);
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF;
+        assert!(rx.open(bad[4..].to_vec()).is_err());
+    }
+
+    /// The nonce counter still advances once per message on an open link, so a PIN added mid-session
+    /// (or a handshake record) cannot desynchronise the two ends.
+    #[test]
+    fn the_nonce_counter_keeps_step_for_plaintext_links() {
+        let mut w = MessageWriter::new(Segments::default());
+        let mut tx = Cipher::new(None, 1);
+        for _ in 0..3 {
+            w.send(&mut tx, &frame(kind::PING, b"x")).unwrap();
+        }
+        assert_eq!(tx.counter, 3);
     }
 }

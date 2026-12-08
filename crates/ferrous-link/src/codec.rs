@@ -35,6 +35,16 @@ pub fn frame_bytes(w: u32, h: u32) -> Option<usize> {
     (n > 0 && n <= MAX_FRAME_BYTES).then_some(n)
 }
 
+/// Byte size of an NV12 picture (`w * h` luma, then `w * h / 2` interleaved chroma), or `None` for an
+/// odd/zero side or one too big. The odd check is not cosmetic: NV12 has one chroma pair per 2×2 block.
+pub fn nv12_bytes(w: u32, h: u32) -> Option<usize> {
+    if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+        return None;
+    }
+    let n = (w as usize).checked_mul(h as usize)?.checked_mul(3)? / 2;
+    (n > 0 && n <= MAX_FRAME_BYTES).then_some(n)
+}
+
 pub fn parse_header(p: &[u8]) -> Option<(u64, u32, u32, &[u8])> {
     if p.len() < 16 {
         return None;
@@ -247,6 +257,10 @@ impl JpegEncoder {
 pub struct JpegDecoder {
     d: turbojpeg::Decompressor,
     pool: ferrous_core::FramePool,
+    /// Scratch for the NV12 output: libjpeg-turbo writes YCbCr **planar** (I420), so the planes land
+    /// here and the chroma is interleaved into the frame's NV12 buffer. Allocated on the first
+    /// [`JpegDecoder::decode_nv12`] call and reused after that, so a BGRA-only link never pays for it.
+    planar: Vec<u8>,
 }
 
 impl JpegDecoder {
@@ -254,6 +268,7 @@ impl JpegDecoder {
         Ok(Self {
             d: turbojpeg::Decompressor::new()?,
             pool: ferrous_core::FramePool::default(),
+            planar: Vec::new(),
         })
     }
 
@@ -276,6 +291,54 @@ impl JpegDecoder {
         // frame is already opaque and needs no per-pixel scrub.
         let f = VideoFrame::new(w, h, buf);
         self.pool.track(&f);
+        Some(f)
+    }
+
+    /// The same picture as [`JpegDecoder::decode`], as **NV12 planes** instead of BGRA.
+    ///
+    /// libjpeg-turbo skips the chroma upsampling and the colour conversion (12–17 % of the decode at
+    /// 1080p, measured), and a frame the timeline holds is 1.5 bytes a pixel instead of 4 (3.1 MB
+    /// instead of 8.3 MB at 1080p). The planes are **the JPEG's own YCbCr — BT.601 full range, the
+    /// JFIF convention** — which is why the returned frame is marked [`VideoFrame::nv12_jfif`]: a
+    /// consumer must convert with *that* matrix, not the BT.709 limited range of the video codecs
+    /// (`ferrous_core::nv12_to_bgra`, and the compositor's NV12 ingest shader, are BT.709). Nothing
+    /// in the product asks for this yet, so BGRA stays the default; see `LinkReceiver::set_nv12_decode`.
+    ///
+    /// `None` when the picture is not 4:2:0, is not the announced size, or does not decode: the
+    /// caller falls back to [`JpegDecoder::decode`], so a 4:4:4 link keeps working unchanged.
+    pub fn decode_nv12(&mut self, jpeg: &[u8], w: u32, h: u32) -> Option<VideoFrame> {
+        let size = nv12_bytes(w, h)?;
+        let head = self.d.read_header(jpeg).ok()?;
+        if (head.width, head.height) != (w as usize, h as usize)
+            || head.subsamp != turbojpeg::Subsamp::Sub2x2
+        {
+            return None;
+        }
+        // libjpeg-turbo has no NV12 output: it writes Y, then Cb, then Cr. Decode into the reusable
+        // planar scratch and interleave the chroma into the frame's NV12 buffer — the luma plane is
+        // already in the right place, so only the chroma is re-arranged (1 Cb/Cr pair per 2x2 block).
+        if self.planar.len() < size {
+            self.planar.resize(size, 0);
+        }
+        let image = turbojpeg::YuvImage {
+            pixels: &mut self.planar[..size],
+            width: w as usize,
+            align: 1,
+            height: h as usize,
+            subsamp: turbojpeg::Subsamp::Sub2x2,
+        };
+        self.d.decompress_to_yuv(jpeg, image).ok()?;
+        let (mut buf, _) = self.pool.take(size);
+        let n = (w as usize) * (h as usize);
+        buf[..n].copy_from_slice(&self.planar[..n]);
+        let (cb, cr) = self.planar[n..size].split_at(n / 4);
+        for ((pair, c), r) in buf[n..].as_chunks_mut::<2>().0.iter_mut().zip(cb).zip(cr) {
+            pair[0] = *c;
+            pair[1] = *r;
+        }
+        let mut f = VideoFrame::from_nv12(w, h, std::sync::Arc::new(buf));
+        f.nv12_jfif = true;
+        self.pool.track_buffer(f.identity());
         Some(f)
     }
 }
@@ -321,6 +384,15 @@ fn lz4_block(input: &[u8], out: &mut Vec<u8>) -> usize {
 
 fn chunk_len(total: usize) -> usize {
     total.div_ceil(LOSSLESS_CHUNKS).div_ceil(4) * 4
+}
+
+/// Whether a lossless **payload** (after the 16-byte frame header, i.e. what [`parse_header`] returns
+/// as `data`) starts a new chain rather than a delta against the previous picture.
+///
+/// The receive-side idle gate needs this without decoding: a delta that follows a picture it never
+/// decoded cannot be applied, so the gate stays shut until this says `true` (C5(b)).
+pub fn lossless_is_key(payload: &[u8]) -> bool {
+    payload.first() == Some(&1)
 }
 
 impl LosslessEncoder {
@@ -391,17 +463,36 @@ impl LosslessEncoder {
     }
 }
 
+/// Lossless decode: LZ4 straight into one reused picture buffer.
+///
+/// The previous version allocated a zeroed `Vec` for the picture per frame, plus one `Vec` per chunk
+/// inside `decompress_size_prepended` (16 at 1080p) and copied each of them into the picture, plus a
+/// clone of the reference frame while it was being read. This keeps two buffers for the whole
+/// session — the reference picture and the decompress target — and swaps them per frame, so the only
+/// allocation left is the picture handed to the caller.
 #[derive(Default)]
 pub struct LosslessDecoder {
-    prev: Option<VideoFrame>,
+    /// The reference picture a delta is XORed against: `(w, h, pixels)`.
+    prev: Option<(u32, u32, Vec<u8>)>,
+    /// Decompress target, grown to the largest frame seen and **never shrunk** (a link that alternates
+    /// sizes therefore still stops allocating at the largest one).
+    buf: Vec<u8>,
 }
 
 impl LosslessDecoder {
+    /// Bytes the session's decompress scratch can hold: the larger of the two buffers it swaps
+    /// between. Nothing on the wire depends on it; the tests use it to prove the reuse.
+    pub fn scratch_capacity(&self) -> usize {
+        self.buf
+            .capacity()
+            .max(self.prev.as_ref().map_or(0, |(_, _, px)| px.capacity()))
+    }
+
     pub fn decode(&mut self, data: &[u8], w: u32, h: u32) -> Option<VideoFrame> {
         let total = frame_bytes(w, h)?;
         let n = chunk_len(total);
         let expected = total.div_ceil(n);
-        let key = *data.first()? == 1;
+        let key = lossless_is_key(data);
         let count = u32::from_be_bytes(data.get(1..5)?.try_into().ok()?) as usize;
         // The count is the peer's word: check it before reserving anything.
         if count != expected {
@@ -416,53 +507,62 @@ impl LosslessDecoder {
             blocks.push(data.get(off..off.checked_add(len)?)?);
             off = off.checked_add(len)?;
         }
-        let prev = if key {
+        // A delta's reference must be the same picture shape; anything else is a broken chain.
+        let reference: Option<&[u8]> = if key {
             None
         } else {
-            Some(
-                self.prev
-                    .as_ref()
-                    .filter(|p| (p.width, p.height) == (w, h))?
-                    .clone(),
-            )
+            match self.prev.as_ref() {
+                Some((pw, ph, px)) if (*pw, *ph) == (w, h) => Some(px),
+                _ => return None,
+            }
         };
-        let mut out = vec![0u8; total];
-        let ok = out
-            .par_chunks_mut(n)
-            .zip(blocks.into_par_iter())
-            .enumerate()
-            .all(|(i, (dst, block))| {
-                // The size prefix is untrusted too: it must match the chunk before LZ4 allocates it.
-                if block
-                    .get(..4)
-                    .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize)
-                    != Some(dst.len())
-                {
-                    return false;
-                }
-                let Ok(raw) = lz4_flex::decompress_size_prepended(block) else {
-                    return false;
-                };
-                if raw.len() != dst.len() {
-                    return false;
-                }
-                match &prev {
-                    None => dst.copy_from_slice(&raw),
-                    Some(p) => {
-                        let base = &p.data[i * n..i * n + dst.len()];
-                        for ((d, r), b) in dst.iter_mut().zip(&raw).zip(base) {
-                            *d = r ^ b;
+        // Reused target: `resize` only ever grows it, so a steady stream decompresses into memory the
+        // session already owns. Drop the borrow before the swap below.
+        if self.buf.len() < total {
+            self.buf.resize(total, 0);
+        }
+        let ok = {
+            let dst = &mut self.buf[..total];
+            dst.par_chunks_mut(n)
+                .zip(blocks.into_par_iter())
+                .enumerate()
+                .all(|(i, (dst, block))| {
+                    // The size prefix is untrusted too: it must match the chunk before LZ4 writes
+                    // anything into it.
+                    if block
+                        .get(..4)
+                        .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize)
+                        != Some(dst.len())
+                    {
+                        return false;
+                    }
+                    // Decompress straight into the picture: the per-chunk `Vec` (and the copy that
+                    // moved it into the picture) is gone.
+                    match lz4_flex::block::decompress_into(&block[4..], dst) {
+                        Ok(n) if n == dst.len() => {}
+                        _ => return false,
+                    }
+                    if let Some(base) = reference {
+                        let base = &base[i * n..i * n + dst.len()];
+                        for (d, b) in dst.iter_mut().zip(base) {
+                            *d ^= b;
                         }
                     }
-                }
-                true
-            });
+                    true
+                })
+        };
         if !ok {
             return None;
         }
-        let f = VideoFrame::new(w, h, out);
-        self.prev = Some(f.clone());
-        Some(f)
+        // The frame the caller owns is the one copy left; the decompressed picture becomes the next
+        // delta's reference, and the reference it replaces becomes the next decompress target. No
+        // allocation once the picture size stops changing.
+        let out = VideoFrame::new(w, h, self.buf[..total].to_vec());
+        let recycled = self.prev.take().map_or_else(Vec::new, |(_, _, px)| px);
+        let mut pixels = std::mem::replace(&mut self.buf, recycled);
+        pixels.truncate(total);
+        self.prev = Some((w, h, pixels));
+        Some(out)
     }
 }
 
@@ -550,6 +650,190 @@ mod tests {
         let key = e.encode(&a, 1, true).0.len();
         let same = e.encode(&a, 1, false).0.len();
         assert!(same * 20 < key, "static delta {same} vs keyframe {key}");
+    }
+
+    /// C6: the decoder decompresses into one reused buffer. A frame must round-trip byte-exactly
+    /// through it — keyframes and deltas, several times, so the buffer is reused, not freshly
+    /// allocated, and so nothing from the previous picture leaks into the next one.
+    #[test]
+    fn lossless_roundtrips_byte_identically_through_the_reused_buffer() {
+        let mut e = LosslessEncoder::default();
+        let mut d = LosslessDecoder::default();
+        let frames = [
+            pattern(256, 128, 0),
+            pattern(256, 128, 0), // identical: a delta that decompresses to zeros
+            pattern(256, 128, 5),
+            pattern(256, 128, 5), // static: the smallest delta there is
+            pattern(256, 128, 11),
+        ];
+        let mut seen = 0usize;
+        for (i, f) in frames.iter().enumerate() {
+            let (enc, key) = e.encode(f, 10 + i as u64, i == 0);
+            let (_, w, h, rest) = parse_header(&enc).unwrap();
+            let out = d.decode(rest, w, h).expect("decode");
+            assert_eq!(
+                out.data, f.data,
+                "frame {i} (keyframe {key}) is byte-identical"
+            );
+            seen = out.data.len();
+        }
+        assert_eq!(seen, (256 * 128 * 4) as usize);
+        // The same decoder, a fresh keyframe chain: still exact (no stale reference).
+        let (enc, _) = e.encode(&frames[0], 99, true);
+        let (_, w, h, rest) = parse_header(&enc).unwrap();
+        assert_eq!(d.decode(rest, w, h).unwrap().data, frames[0].data);
+    }
+
+    /// C6: the reused buffer grows to the largest frame seen and is not given back when a smaller
+    /// frame arrives (that is the whole point — a size-flapping link must stop allocating).
+    #[test]
+    fn the_decode_buffer_grows_and_never_shrinks_below_the_largest_frame() {
+        let mut e = LosslessEncoder::default();
+        let mut d = LosslessDecoder::default();
+        let big = pattern(256, 128, 0);
+        let big_bytes = 256 * 128 * 4;
+        assert_eq!(
+            d.scratch_capacity(),
+            0,
+            "nothing allocated before the first frame"
+        );
+        let (enc, _) = e.encode(&big, 1, true);
+        assert_eq!(d.decode(&enc[16..], 256, 128).unwrap().data, big.data);
+        let grown = d.scratch_capacity();
+        assert!(
+            grown >= big_bytes,
+            "scratch grew to {grown} for {big_bytes}"
+        );
+
+        // A much smaller frame decodes correctly *and* leaves the big buffer in place.
+        let small = pattern(16, 16, 4);
+        let (enc, _) = e.encode(&small, 2, true);
+        assert_eq!(d.decode(&enc[16..], 16, 16).unwrap().data, small.data);
+        assert_eq!(d.scratch_capacity(), grown, "the buffer is not shrunk");
+
+        // And back up: the largest frame fits in the capacity it already has (no new allocation).
+        let (enc, _) = e.encode(&big, 3, true);
+        assert_eq!(d.decode(&enc[16..], 256, 128).unwrap().data, big.data);
+        assert_eq!(d.scratch_capacity(), grown, "still the same buffer");
+
+        // Several frames at a steady size do not allocate again either.
+        for i in 0..8 {
+            let f = pattern(256, 128, i);
+            let (enc, _) = e.encode(&f, 10 + i as u64, false);
+            assert_eq!(d.decode(&enc[16..], 256, 128).unwrap().data, f.data);
+            assert_eq!(d.scratch_capacity(), grown, "frame {i}");
+        }
+    }
+
+    /// The JPEG encoder and decoder reuse scratch (`planar`, `jpeg`, the frame pool). Interleaving a
+    /// larger picture must not change the bytes of a smaller one encoded afterwards.
+    #[test]
+    fn jpeg_scratch_reuse_does_not_change_the_bytes() {
+        let mut enc = JpegEncoder::new().unwrap();
+        let a = pattern(160, 90, 0);
+        let big = pattern(320, 180, 3);
+        let first = enc.encode(&a, 90, 7).unwrap();
+        let big_jpeg = enc.encode(&big, 90, 8).unwrap(); // grows the scratch buffers
+        let again = enc.encode(&a, 90, 7).unwrap();
+        assert_eq!(first, again, "the reused scratch leaks nothing");
+
+        let mut dec = JpegDecoder::new().unwrap();
+        let d1 = dec.decode(&first[16..], 160, 90).unwrap();
+        let _ = dec.decode(&big_jpeg[16..], 320, 180).unwrap();
+        let d2 = dec.decode(&first[16..], 160, 90).unwrap();
+        assert_eq!(d1.data, d2.data, "the pooled frame carries nothing over");
+
+        // 4:4:4 uses the same scratch through a different planar size.
+        let mut full = JpegEncoder::with_chroma(true).unwrap();
+        let one = full.encode(&a, 90, 7).unwrap();
+        let _ = full.encode(&pattern(200, 120, 1), 90, 8).unwrap();
+        assert_eq!(one, full.encode(&a, 90, 7).unwrap());
+    }
+
+    /// The NV12 output is the same picture as the BGRA one: the planes are the JPEG's own YCbCr, so
+    /// converting them with the JFIF matrix (BT.601, full range) reproduces the BGRA decode to within
+    /// rounding, and the frame carries 1.5 bytes a pixel instead of 4.
+    #[test]
+    fn the_nv12_decode_is_the_same_picture_without_the_colour_conversion() {
+        let (w, h) = (160u32, 90u32);
+        // A smooth picture: the two paths upsample chroma differently (libjpeg-turbo's fancy
+        // upsampler for BGRA, nearest 2x2 for the planes), which only shows at hard chroma edges —
+        // that is a property of 4:2:0, not of the planes, so the colour check uses smooth content.
+        let mut d = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                d.extend_from_slice(&[
+                    (x * 255 / w) as u8,
+                    (y * 255 / h) as u8,
+                    ((x + y) * 255 / (w + h)) as u8,
+                    255,
+                ]);
+            }
+        }
+        let f = VideoFrame::new(w, h, d);
+        let payload = JpegEncoder::new().unwrap().encode(&f, 90, 3).unwrap();
+        let jpeg = &payload[16..];
+
+        let mut dec = JpegDecoder::new().unwrap();
+        let bgra = dec.decode(jpeg, w, h).expect("BGRA decode");
+        let nv12 = dec.decode_nv12(jpeg, w, h).expect("NV12 decode");
+        assert!(nv12.data.is_empty(), "an NV12 frame carries no BGRA");
+        let planes = nv12.src_nv12.as_ref().expect("planes");
+        assert_eq!(planes.len(), (w * h * 3 / 2) as usize);
+        assert!(
+            nv12.nv12_jfif,
+            "the planes are JPEG's YCbCr, not video NV12"
+        );
+        assert_eq!((nv12.width, nv12.height), (w, h));
+
+        // The JFIF matrix (what a JPEG-aware consumer must use), applied here as the reference.
+        // Note the two paths upsample chroma differently (libjpeg-turbo's fancy upsampler for BGRA,
+        // nearest 2x2 for the planes — the same thing the compositor's shader does), so the check is
+        // picture-level: a small mean, and few pixels far off.
+        let (y, uv) = planes.split_at((w * h) as usize);
+        let (mut sum, mut far, mut n) = (0i64, 0usize, 0usize);
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                let luma = f32::from(y[row * w as usize + col]);
+                let ci = (row / 2) * w as usize + (col / 2) * 2;
+                let cb = f32::from(uv[ci]) - 128.0;
+                let cr = f32::from(uv[ci + 1]) - 128.0;
+                let (r, g, b) = (
+                    luma + 1.402 * cr,
+                    luma - 0.344_136 * cb - 0.714_136 * cr,
+                    luma + 1.772 * cb,
+                );
+                let i = (row * w as usize + col) * 4;
+                for (want, got) in
+                    [b, g, r]
+                        .into_iter()
+                        .zip([bgra.data[i], bgra.data[i + 1], bgra.data[i + 2]])
+                {
+                    let d = (want.round().clamp(0.0, 255.0) as i32 - i32::from(got)).abs();
+                    sum += i64::from(d);
+                    n += 1;
+                    if d > 16 {
+                        far += 1;
+                    }
+                }
+            }
+        }
+        let mean = sum as f64 / n as f64;
+        let far_pct = 100.0 * far as f64 / n as f64;
+        assert!(
+            mean < 3.5 && far_pct < 1.0,
+            "the planes are the same picture: mean {mean}, {far_pct:.2}% of samples off by >16"
+        );
+
+        // A 4:4:4 picture is not NV12: refused, so the caller keeps its BGRA path.
+        let full = JpegEncoder::with_chroma(true)
+            .unwrap()
+            .encode(&f, 90, 4)
+            .unwrap();
+        assert!(
+            dec.decode_nv12(&full[16..], w, h).is_none(),
+            "4:4:4 has no 4:2:0 planes"
+        );
     }
 
     #[test]

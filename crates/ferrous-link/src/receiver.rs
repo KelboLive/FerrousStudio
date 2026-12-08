@@ -881,9 +881,99 @@ fn timeline_cap_step(current: usize, target: usize) -> usize {
 }
 
 /// A consumer that has not asked for a picture for this long has stopped drawing the source. At that
-/// point the ring is trimmed to one picture and the JPEG receive path skips the decode entirely (C5):
+/// point the ring is trimmed to one picture and the receive path skips the decode entirely (C5):
 /// an un-drawn 1080p Link source used to hold ~265 MB and decode 60 pictures a second for nobody.
 const IDLE_AFTER_US: u64 = 1_000_000;
+
+/// How often a resumed lossless link re-asks for a keyframe while the chain is down. One request is
+/// a 5-byte record; asking per picture would be noise on a link that already carries 60 records/s.
+const WANT_KEY_EVERY: Duration = Duration::from_millis(500);
+
+/// How long a resumed lossless link waits for the keyframe before treating the request as lost.
+///
+/// The encoder starts a new chain on its own every 120 pictures (~2 s at 60 fps), so a peer that
+/// ignores `WANT_KEY` (an older build) still recovers inside this window. Past it the recovery is
+/// a reconnect, which forces a keyframe on the join path — the same lever a late joiner uses.
+const KEY_WAIT_MAX: Duration = Duration::from_millis(3_000);
+
+/// What the receive loop does with one picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Hand it to the decoder.
+    Decode,
+    /// Drop it: nothing is drawing the source (or the chain is down).
+    Skip,
+    /// Drop it, and this is the moment to ask the sender for a keyframe.
+    SkipAndAsk,
+}
+
+/// The receive-side idle gate (C5(b)).
+///
+/// While nothing draws the source the reader stops handing pictures to the decoder — the same
+/// [`IDLE_AFTER_US`] threshold [`Timeline::trim_idle`] uses for the ring, so the CPU and the memory
+/// decisions cannot disagree. Nothing polls: the gate is stepped only when a record arrives, and at
+/// that point it is one clock read plus a comparison.
+///
+/// Resuming is codec-dependent. JPEG pictures are independent, so the next one decodes as usual. A
+/// lossless picture is a delta against the last decoded one, and the ones skipped during the pause
+/// are gone — decoding a later delta against a stale reference would paint garbage. So a chained
+/// codec's gate stays shut until a **keyframe** arrives, and the sender is asked for one with
+/// [`kind::WANT_KEY`] (which an older peer ignores; see the key-wait deadline).
+#[derive(Default)]
+struct IdleGate {
+    /// Pictures are being dropped because nothing is drawing the source.
+    idle: bool,
+    /// The pause broke a delta chain: only a keyframe may restart it.
+    awaiting_key: bool,
+    /// When the last `WANT_KEY` went out.
+    asked: Option<Instant>,
+    /// When the wait for that keyframe started (the resume), for [`KEY_WAIT_MAX`].
+    waiting_since: Option<Instant>,
+}
+
+impl IdleGate {
+    /// One picture arrives. `idle` is [`Timeline::trim_idle`]'s answer, `chained` says the codec's
+    /// pictures form a delta chain (lossless), and `key` says this picture starts a new one.
+    fn step(&mut self, idle: bool, chained: bool, key: bool, now: Instant) -> Step {
+        if idle {
+            // Staying (or going back) to sleep: there is nothing to resume, so drop the wait too.
+            self.idle = true;
+            self.awaiting_key = false;
+            self.waiting_since = None;
+            return Step::Skip;
+        }
+        if self.idle {
+            self.idle = false;
+            // A chain cannot continue from a picture that was never decoded.
+            self.awaiting_key = chained;
+            self.waiting_since = chained.then_some(now);
+            self.asked = None; // the first picture after a resume asks at once
+        }
+        if self.awaiting_key {
+            if key {
+                self.awaiting_key = false;
+                self.waiting_since = None;
+                return Step::Decode;
+            }
+            let ask = self
+                .asked
+                .is_none_or(|t| now.saturating_duration_since(t) >= WANT_KEY_EVERY);
+            if ask {
+                self.asked = Some(now);
+                return Step::SkipAndAsk;
+            }
+            return Step::Skip;
+        }
+        Step::Decode
+    }
+
+    /// The keyframe an awaited chain needs has not arrived inside [`KEY_WAIT_MAX`]: the request went
+    /// to a peer that does not answer it, so the session falls back to a reconnect.
+    fn key_wait_expired(&self, now: Instant) -> bool {
+        self.waiting_since
+            .is_some_and(|t| now.saturating_duration_since(t) > KEY_WAIT_MAX)
+    }
+}
 
 impl Timeline {
     #[cfg(test)]
@@ -1124,6 +1214,9 @@ pub struct LinkReceiver {
     bgra: Mutex<Option<(usize, VideoFrame)>>,
     stop: Arc<AtomicBool>,
     stream: Arc<Mutex<Option<TcpStream>>>,
+    /// JPEG decode output: `false` = BGRA (the default), `true` = NV12 planes for a consumer that
+    /// takes them. Read per picture by the decode workers (see [`LinkReceiver::set_nv12_decode`]).
+    nv12_decode: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1348,6 +1441,23 @@ impl std::fmt::Display for DecodeStalled {
 
 impl std::error::Error for DecodeStalled {}
 
+/// A resumed lossless link never got the keyframe it asked for (C5(b)). Reconnecting is the recovery
+/// (a fresh join forces one), so the retry is transient.
+#[derive(Debug)]
+struct KeyframeStalled;
+
+impl std::fmt::Display for KeyframeStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no keyframe within {} ms of resuming from idle",
+            KEY_WAIT_MAX.as_millis()
+        )
+    }
+}
+
+impl std::error::Error for KeyframeStalled {}
+
 /// Whether a failed attempt is worth the fast retry step (C10).
 ///
 /// Transient: the peer is absent, restarting or silent — refused/reset/aborted/EOF/broken pipe, a
@@ -1357,7 +1467,10 @@ impl std::error::Error for DecodeStalled {}
 /// to the slow step and the useful message stays on screen.
 fn is_transient_failure(e: &anyhow::Error) -> bool {
     use std::io::ErrorKind::*;
-    if e.downcast_ref::<TransportLost>().is_some() || e.downcast_ref::<DecodeStalled>().is_some() {
+    if e.downcast_ref::<TransportLost>().is_some()
+        || e.downcast_ref::<DecodeStalled>().is_some()
+        || e.downcast_ref::<KeyframeStalled>().is_some()
+    {
         return true;
     }
     match e.downcast_ref::<std::io::Error>() {
@@ -1460,6 +1573,9 @@ impl LinkReceiver {
         let timeline = Arc::new(Mutex::new(Timeline::with_stats(Some(stats.clone()))));
         let stop = Arc::new(AtomicBool::new(false));
         let stream: Arc<Mutex<Option<TcpStream>>> = Arc::default();
+        // JPEG decode output: BGRA (the default) or NV12 planes for a consumer that takes them. See
+        // `LinkReceiver::set_nv12_decode`.
+        let nv12_decode = Arc::new(AtomicBool::new(false));
         let (t, p) = (target.to_string(), pin.to_string());
         let (s2, l2, st2, sm2) = (
             stats.clone(),
@@ -1467,6 +1583,7 @@ impl LinkReceiver {
             stop.clone(),
             stream.clone(),
         );
+        let n2 = nv12_decode.clone();
         let thread = thread::Builder::new()
             .name("link-receive".into())
             .spawn(move || {
@@ -1491,6 +1608,7 @@ impl LinkReceiver {
                                 &l2,
                                 &st2,
                                 &sm2,
+                                &n2,
                                 attempt_start,
                                 reconnect_from,
                             ) {
@@ -1550,8 +1668,31 @@ impl LinkReceiver {
             bgra: Mutex::new(None),
             stop,
             stream,
+            nv12_decode,
             thread: Some(thread),
         }
+    }
+
+    /// Decode this link's JPEG pictures to **NV12 planes** instead of BGRA (default off).
+    ///
+    /// Choose this only if the consumer takes NV12 — [`LinkReceiver::latest_nv12_frame`], i.e. the
+    /// GPU compositor. It saves libjpeg-turbo's chroma upsampling and colour conversion (12–17 % of
+    /// the decode at 1080p, measured) and makes each held picture 3.1 MB instead of 8.3 MB at 1080p.
+    ///
+    /// **The planes are JPEG's own YCbCr — BT.601 full range, marked [`VideoFrame::nv12_jfif`]** — not
+    /// the BT.709 limited range of the video codecs that the compositor's NV12 ingest and
+    /// `ferrous_core::nv12_to_bgra` implement. So a consumer must convert with the JFIF matrix; until
+    /// the renderer has a JFIF input mode, a NV12-decoded picture must not reach
+    /// [`LinkReceiver::latest_frame`] (it refuses one rather than show the wrong colour). It takes
+    /// effect on the next picture, without a reconnect, and covers a lossless/Stream link's pictures
+    /// not at all (only JPEG has a choice of output).
+    pub fn set_nv12_decode(&self, on: bool) {
+        self.nv12_decode.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether JPEG pictures are decoded to NV12 planes (see [`LinkReceiver::set_nv12_decode`]).
+    pub fn nv12_decode(&self) -> bool {
+        self.nv12_decode.load(Ordering::Relaxed)
     }
 
     /// The frame to show now (called once per render tick), always with BGRA pixels: a picture that
@@ -1571,6 +1712,18 @@ impl LinkReceiver {
         let Some(nv12) = &f.src_nv12 else {
             return Some(f);
         };
+        if f.nv12_jfif {
+            // JPEG's own YCbCr, from `set_nv12_decode`: `to_bgra` is BT.709, so converting it here
+            // would show the wrong colour. Those planes belong to a consumer that takes NV12.
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                log::warn!(
+                    "a Link picture decoded to JFIF NV12 was asked for as BGRA; set \
+                     `set_nv12_decode` only on a receiver whose consumer takes `latest_nv12_frame`"
+                );
+            });
+            return None;
+        }
         let key = Arc::as_ptr(nv12) as usize;
         let mut cache = self.bgra.lock();
         if let Some((k, converted)) = cache.as_ref() {
@@ -2339,7 +2492,8 @@ impl StreamDecoder {
         thread::Builder::new()
             .name("link-stream-dec".into())
             .spawn(move || {
-                // L17: the FFmpeg-fed hardware decode is decode work too.
+                // L17: the FFmpeg-fed hardware decode is decode work too (default below-normal;
+                // `FERROUS_LINK_DECODE_PRIORITY=normal` turns it off).
                 apply_decode_priority();
                 let len = w as usize * h as usize * 3 / 2;
                 let mut pool = ferrous_core::FramePool::default();
@@ -2794,17 +2948,32 @@ fn millis_u32(d: Duration) -> u32 {
 /// How Link schedules its CPU-heavy **worker** threads (AUDIT-LINK-FULL L17).
 ///
 /// This is thread priority, not process priority: `SetThreadPriority` on the calling worker, so only
-/// the Link's own decode/presenter threads move — the engine's render and compose threads and the
+/// the Link's own decode/presenter threads move - the engine's render and compose threads and the
 /// user's game keep their own priority. The trade is the one the sender already made for its encode
 /// workers: *a late picture is a dropped frame on the display; a starved game is a stutter the user
-/// feels*. On the 3900X the receiver is also the encoder host, so its normal-priority decode workers
-/// compete with both.
+/// feels*.
 ///
-/// The **default keeps today's behaviour (normal)** because the trade has not been measured on the
-/// real pair, and it cannot be: in a loopback run the decoder and the encoder share one box, so
-/// lowering the decode threads starves the encoder too and the hand-off p95 moves for the wrong
-/// reason. `FERROUS_LINK_DECODE_PRIORITY=below` opts in; the pair run (with a game or an encoder
-/// saturating the CPU) decides whether that becomes the default.
+/// **The default is below-normal** (owner decision 2026-12-08, §14.13). On the product's own pair the
+/// receiver **is** the encoder host (the 3900X also runs the game and the NVENC feed), and the
+/// sender already backgrounds every encode worker - the receive side was the one half still asking
+/// for the same cores at normal priority. Under contention, giving way is the right way round: the
+/// worst case is a picture that arrives a millisecond later on a 16.7 ms tick, in exchange for the
+/// game and the encoder keeping theirs, which is where a hiccup is visible to the user.
+///
+/// **The switch turns it off.** `FERROUS_LINK_DECODE_PRIORITY=normal` (or `0`, or `off`) keeps the
+/// workers at their inherited priority. Any other value - and the variable being unset - leaves the
+/// default, below-normal, so a typo cannot silently change the policy.
+///
+/// What it costs when the receiver is the **only** workload: nothing in principle. Thread priority is
+/// a tie-breaker between runnable threads; with no competitor for a core it does not change how much
+/// CPU a thread gets. What it would look like if the trade were wrong: a picture that misses its due
+/// time exactly when something else on this PC is busy - visible as `handoff_ms_p95` and
+/// `frames_dropped` rising with this on and not with it off, on the same link.
+///
+/// What loopback **cannot** tell you: the gain. There the decode workers and the competitor (the
+/// sender's encoders, this process) share the same cores, so lowering the workers starves the run
+/// itself and any p95 movement is an artefact. The pair run with the game/encoder live is the
+/// evidence; no speed-up is claimed here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerPriority {
     Normal,
@@ -2831,12 +3000,17 @@ impl WorkerPriority {
 /// `FERROUS_LINK_DECODE_PRIORITY` parsed once. `u8::MAX` = not read yet.
 static DECODE_PRIORITY: AtomicU8 = AtomicU8::new(u8::MAX);
 
-/// The policy from the environment value (`None` when unset): `below` or `1` asks for below-normal,
-/// anything else is normal. Split out so it is testable without touching the process environment.
+/// The policy from the environment value (`None` when unset): the **default is below-normal**;
+/// `normal`, `0` or `off` turns it off; anything else keeps the default. Split out so it is testable
+/// without touching the process environment.
 fn priority_from(value: Option<&str>) -> WorkerPriority {
     match value.map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("below") || v == "1" => WorkerPriority::BelowNormal,
-        _ => WorkerPriority::Normal,
+        Some(v)
+            if v.eq_ignore_ascii_case("normal") || v == "0" || v.eq_ignore_ascii_case("off") =>
+        {
+            WorkerPriority::Normal
+        }
+        _ => WorkerPriority::BelowNormal,
     }
 }
 
@@ -2869,6 +3043,41 @@ fn force_decode_priority(p: WorkerPriority) -> WorkerPriority {
     previous
 }
 
+/// The recycle channel for record bodies: the reader takes one, the decode worker gives it back.
+///
+/// A picture body is hundreds of KB (a 4K lossless one is tens of MB), so one allocation per record
+/// was the last per-frame allocation on the receive path (C11). Buffers are **moved**, never shared:
+/// a body is either in this pool, being read into, or owned by a decode job — never two of those at
+/// once, which is why no `Arc` is needed and a queued job's bytes stay valid while the reader moves
+/// on to the next record.
+struct BodyPool {
+    free: crossbeam_channel::Sender<Vec<u8>>,
+    returned: crossbeam_channel::Receiver<Vec<u8>>,
+}
+
+impl BodyPool {
+    fn new() -> Self {
+        let (free, returned) = crossbeam_channel::unbounded();
+        Self { free, returned }
+    }
+
+    /// A buffer a decoder has finished with; `None` when none is free (the caller allocates).
+    fn take(&self) -> Option<Vec<u8>> {
+        self.returned.try_recv().ok()
+    }
+
+    /// Give a consumed body back. Never blocks (unbounded) and never fails fatally: if the reader is
+    /// gone the buffer is simply dropped with the session.
+    fn give(&self, body: Vec<u8>) {
+        let _ = self.free.send(body);
+    }
+
+    /// The return side, cloned into each decode worker.
+    fn worker(&self) -> crossbeam_channel::Sender<Vec<u8>> {
+        self.free.clone()
+    }
+}
+
 /// Reads length-prefixed records while keeping partial framing across deadline wake-ups.
 ///
 /// The session has to wake up *before* it gives up, so it can publish [`LinkSession::Stalled`] at
@@ -2882,6 +3091,11 @@ struct FrameReader {
     body: Vec<u8>,
     body_filled: usize,
     have_len: bool,
+    /// Bodies handed back after use, reused instead of allocating one per record.
+    pool: Option<BodyPool>,
+    /// Bodies this reader had to create (each one allocates once it is sized). A live link keeps it
+    /// constant instead of one per frame — that is the C11 measurement a test pins.
+    bodies: u64,
 }
 
 impl FrameReader {
@@ -2892,7 +3106,32 @@ impl FrameReader {
             body: Vec::new(),
             body_filled: 0,
             have_len: false,
+            pool: None,
+            bodies: 0,
         }
+    }
+
+    fn with_pool(pool: BodyPool) -> Self {
+        Self {
+            pool: Some(pool),
+            ..Self::new()
+        }
+    }
+
+    /// Give a record body back once the session is done with it. The `VIDEO` arm hands its body to
+    /// a decode job instead (which gives it back the same way after decoding).
+    fn recycle(&self, body: Vec<u8>) {
+        if body.capacity() > 0 {
+            if let Some(pool) = &self.pool {
+                pool.give(body);
+            }
+        }
+    }
+
+    /// Bodies this reader had to create rather than reuse (the C11 reuse test).
+    #[cfg(test)]
+    fn bodies_created(&self) -> u64 {
+        self.bodies
     }
 
     /// One whole message, or `Ok(None)` when `deadline` passed with no complete record. The socket
@@ -2923,10 +3162,6 @@ impl FrameReader {
                         if len > max {
                             anyhow::bail!("message too large ({len} bytes, limit {max})");
                         }
-                        self.body.clear();
-                        self.body.resize(len, 0);
-                        self.body_filled = 0;
-                        self.have_len = true;
                         if len == 0 {
                             // A zero-length record is legal framing and must not read the body
                             // (a zero-length read looks like EOF).
@@ -2934,6 +3169,29 @@ impl FrameReader {
                             self.len_filled = 0;
                             return Ok(Some(Vec::new()));
                         }
+                        // A body a decoder has finished with is read into again; only a cold pool
+                        // allocates.
+                        self.body = match self.pool.as_ref().and_then(BodyPool::take) {
+                            Some(body) => body,
+                            None => {
+                                self.bodies += 1;
+                                Vec::new()
+                            }
+                        };
+                        // **Grow only.** The bytes already in the buffer are initialised and the
+                        // read below overwrites all of `[..len]` before the body is handed out, so a
+                        // record no larger than the last one pays no zero-fill at all (the old
+                        // `clear()` + `resize(len, 0)` memset every record — ~24 MB/s at 1080p60
+                        // q92, ~2 GB/s on 4K lossless). Only a record bigger than anything this
+                        // buffer has held zeroes the new tail (`resize` writes just that tail).
+                        // `truncate` is sound because the length is what the read must fill.
+                        if self.body.len() < len {
+                            self.body.resize(len, 0);
+                        } else {
+                            self.body.truncate(len);
+                        }
+                        self.body_filled = 0;
+                        self.have_len = true;
                     }
                     Err(e) if timed_out(&e) => {
                         if Instant::now() >= deadline {
@@ -2963,6 +3221,64 @@ impl FrameReader {
     }
 }
 
+/// A queued decode: `(seq, arrived_us, record body)`.
+///
+/// The body is the **whole message as it came off the socket** — `[u8 kind][payload]` — moved out of
+/// the reader rather than having its payload copied (C11). The decoder skips the kind byte, so the
+/// picture is read from the buffer the read already filled. The job owns the buffer; the reader has
+/// no reference to it until the worker hands it back through [`BodyPool`], which is why no `Arc` is
+/// needed (nothing is shared, only moved).
+type DecodeJob = (u64, u64, Vec<u8>);
+
+/// Decodes one queued record body into a frame.
+///
+/// Split out of the worker loop so the tests can drive exactly the path the worker does: the payload
+/// is `body[1..]` (the kind byte is skipped, not stripped), and the decode borrows it in place. It
+/// returns the sender's dispatch stamp (0 when the payload has no header) and the frame.
+///
+/// `nv12` asks a JPEG link for NV12 planes instead of BGRA ([`codec::JpegDecoder::decode_nv12`],
+/// chosen by `LinkReceiver::set_nv12_decode`); a picture that cannot be NV12 — 4:4:4, or anything the
+/// planes call refuses — is still decoded to BGRA, so asking never loses a picture.
+fn decode_record(
+    body: &[u8],
+    kind: CodecKind,
+    jpeg: &mut Option<codec::JpegDecoder>,
+    lossless: &mut LosslessDecoder,
+    nv12: bool,
+) -> (u64, Option<VideoFrame>) {
+    let parsed = codec::parse_header(body.get(1..).unwrap_or_default());
+    let ts = parsed.map_or(0, |p| p.0);
+    let frame = parsed.and_then(|(_, w, h, data)| match kind {
+        CodecKind::Jpeg => {
+            let d = jpeg.as_mut()?;
+            if nv12 {
+                d.decode_nv12(data, w, h).or_else(|| d.decode(data, w, h))
+            } else {
+                d.decode(data, w, h)
+            }
+        }
+        CodecKind::Lossless => lossless.decode(data, w, h),
+        CodecKind::Stream => None,
+    });
+    (ts, frame)
+}
+
+/// Asks the sender for a keyframe: `kind::WANT_KEY`, no payload (C5(b)).
+///
+/// The reply is not a message of its own — the sender simply makes its next picture a keyframe, which
+/// is what a late joiner already gets. A peer that does not know the kind ignores it; the caller's
+/// [`KEY_WAIT_MAX`] deadline is the fallback for that.
+///
+/// The cipher guard is held across the write, not just the seal: the pinger sends on this same
+/// logical stream from its own thread, and two records must never interleave on the wire.
+fn ask_for_key(tx: &Mutex<Cipher>, w: &mut TcpStream) -> bool {
+    let mut cipher = tx.lock();
+    let Ok(sealed) = cipher.seal(protocol::frame(kind::WANT_KEY, &[])) else {
+        return false;
+    };
+    protocol::write_raw(w, &sealed).is_ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn session(
     addr: &str,
@@ -2973,6 +3289,7 @@ fn session(
     timeline: &Arc<Mutex<Timeline>>,
     stop: &AtomicBool,
     stream_slot: &Mutex<Option<TcpStream>>,
+    nv12_decode: &Arc<AtomicBool>,
     attempt_start: Instant,
     reconnect_from: Option<Instant>,
 ) -> anyhow::Result<()> {
@@ -3075,7 +3392,10 @@ fn session(
         let stats = stats.clone();
         thread::spawn(move || {
             while alive.load(Ordering::Relaxed) {
-                let Ok(sealed) = tx.lock().seal(protocol::frame(
+                // The guard is held across the write: the session thread sends `WANT_KEY` through
+                // this same cipher and socket, so the two records must not interleave.
+                let mut cipher = tx.lock();
+                let Ok(sealed) = cipher.seal(protocol::frame(
                     kind::PING,
                     &protocol::now_us().to_be_bytes(),
                 )) else {
@@ -3090,11 +3410,16 @@ fn session(
                     let _ = w.shutdown(Shutdown::Both);
                     break;
                 }
+                drop(cipher);
                 let _ = w.flush();
                 thread::sleep(Duration::from_secs(1));
             }
         });
     }
+    // C5(b): the session's own writer, for the one control message the receive loop sends
+    // (`WANT_KEY`). It shares the cipher with the pinger — the mutex is what keeps the nonce counter
+    // in step between the two senders.
+    let mut ctl = stream.try_clone()?;
 
     // Decoding happens off the socket thread, on several workers for JPEG
     // (each frame whole, as obs-teleport does) or one for lossless (deltas
@@ -3106,8 +3431,11 @@ fn session(
             .clamp(2, 8),
         _ => 1,
     };
-    let (job_tx, job_rx) = crossbeam_channel::bounded::<(u64, u64, Vec<u8>)>(workers * 2);
+    let (job_tx, job_rx) = crossbeam_channel::bounded::<DecodeJob>(workers * 2);
     let (done_tx, done_rx) = crossbeam_channel::unbounded::<Decoded>();
+    // Record bodies come back here after a decode (and after a record the session consumed), so the
+    // reader stops allocating one per picture. See `BodyPool`.
+    let body_pool = BodyPool::new();
     // All receive-path stamps use the timeline's monotonic clock (never the sender's wall clock).
     let clock = timeline.lock().clock;
     // Audio runs on the same clock as the picture: PCM chunks wait here until the pacer's due time
@@ -3133,21 +3461,26 @@ fn session(
                 stats.clone(),
                 clock,
             );
+            let recycle = body_pool.worker();
+            let nv12_wanted = nv12_decode.clone();
             decoders.push(
                 thread::Builder::new()
                     .name(format!("link-decode-{i}"))
                     .spawn(move || {
-                        // L17: decode work yields to the game and the encoder on this PC (opt-in).
+                        // L17: decode work yields to the game and the encoder on this PC (default
+                        // below-normal; `FERROUS_LINK_DECODE_PRIORITY=normal` turns it off).
                         apply_decode_priority();
                         let mut jpeg = codec::JpegDecoder::new().ok();
                         let mut lossless = LosslessDecoder::default();
                         for (seq, arrived, body) in job_rx {
-                            let parsed = codec::parse_header(&body);
-                            let frame = parsed.and_then(|(_, w, h, data)| match codec_kind {
-                                CodecKind::Jpeg => jpeg.as_mut()?.decode(data, w, h),
-                                CodecKind::Lossless => lossless.decode(data, w, h),
-                                CodecKind::Stream => None,
-                            });
+                            // Read per picture, not once per session: whoever chooses NV12 can
+                            // change its mind (a compositor losing its device) without a reconnect.
+                            let nv12 = nv12_wanted.load(Ordering::Relaxed);
+                            let (ts, frame) =
+                                decode_record(&body, codec_kind, &mut jpeg, &mut lossless, nv12);
+                            // The picture's pixels live in the decoder's own frame (or a pooled
+                            // `VideoFrame`), so the record body can go straight back for reuse.
+                            recycle.send(body).ok();
                             // Stamp decode completion here, not in the presenter: the presenter's
                             // wait for an earlier sequence number is not decode time.
                             let decoded_us = if stats.timing_enabled() {
@@ -3155,7 +3488,6 @@ fn session(
                             } else {
                                 arrived
                             };
-                            let ts = parsed.map_or(0, |p| p.0);
                             if done_tx
                                 .send(Decoded {
                                     seq,
@@ -3303,7 +3635,15 @@ fn session(
     // Hardware stream: bytes arriving but no picture coming out means the
     // decoder never found the stream's parameters; reconnecting joins afresh.
     let mut stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
-    let mut framed = FrameReader::new();
+    // A stream link decodes in its sink, not in the workers, so it has no pool to hand bodies back
+    // to: attaching one would just accumulate every record's buffer in an unread channel.
+    let mut framed = if hello.codec == CodecKind::Stream {
+        FrameReader::new()
+    } else {
+        FrameReader::with_pool(body_pool)
+    };
+    // C5(b): the decode-idle gate. Stepped only when a picture record arrives — nothing polls.
+    let mut gate = IdleGate::default();
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
@@ -3362,15 +3702,19 @@ fn session(
             stats.record_connected(Instant::now(), attempt_start, reconnect_from);
         }
         // A zero-length message is legal framing: it must not index past the end.
-        let Some((&k, p)) = body.split_first() else {
+        let Some(&k) = body.first() else {
             continue;
         };
+        // The payload follows the one-byte message type. Held only for the checks an arm needs: the
+        // VIDEO arm *moves* `body` into the decode job, so the payload must not be copied out of it.
+        let p = &body[1..];
         match k {
             kind::VIDEO => {
                 stats.record_received();
                 // The payload starts with the sender's dispatch stamp: that is the frame's slot in
                 // the sender's cadence, used for jitter/loss/reorder (see quality.rs).
-                if let Some((ts, _, _, _)) = codec::parse_header(p) {
+                let parsed = codec::parse_header(p);
+                if let Some((ts, _, _, _)) = parsed {
                     if quality_clock_step(&mut last_video_ts, ts) {
                         // A clock step backwards is a new sender→local mapping, not a burst of
                         // reordered frames: restart the quality window instead of counting it.
@@ -3382,23 +3726,44 @@ fn session(
                     stats.record_arrival(ts, arrived);
                 }
                 // C5: nothing has asked for a picture for a second (an un-drawn Link source).
-                // Release the ring and skip the decode. A JPEG is independent, so the next frame
-                // resumes normally. Lossless deltas and the hardware stream must keep decoding (a
-                // missed delta breaks the chain and the receiver cannot request a keyframe from
-                // here); for those only the ring is capped, by `trim_idle`/`push`.
+                // Release the ring and stop decoding. JPEG resumes on the next picture — every one is
+                // independent — but a lossless picture is a delta against the last **decoded** one,
+                // and the ones skipped during the pause are gone, so its gate stays shut until a
+                // keyframe arrives (C5(b)) and the sender is asked for one.
                 //
                 // C10: the **first** picture of a session is never idle-skipped. A source that is
                 // re-drawn exactly when its link reconnects would otherwise lose the one picture the
                 // new session brings (a static sender then only repeats), and the UI would sit in
                 // `Recovering` with nothing to show. One decode per session is bounded and cheap.
-                if hello.codec == CodecKind::Jpeg
-                    && !stats.awaiting_picture()
-                    && timeline.lock().trim_idle()
-                {
-                    stats.record_idle_skip();
+                let idle = !stats.awaiting_picture() && timeline.lock().trim_idle();
+                let chained = hello.codec == CodecKind::Lossless;
+                let key =
+                    chained && parsed.is_some_and(|(_, _, _, data)| codec::lossless_is_key(data));
+                let step = gate.step(idle, chained, key, Instant::now());
+                if step != Step::Decode {
+                    if idle {
+                        stats.record_idle_skip();
+                    } else {
+                        // Received while the chain was down: a real drop (the consumer is drawing,
+                        // there is just no picture it can use yet), not an idle skip.
+                        stats.record_dropped();
+                    }
+                    if step == Step::SkipAndAsk {
+                        // Best effort: the pinger owns "the transport is dead" detection, so a
+                        // failed write here is not this loop's business.
+                        let _ = ask_for_key(&tx, &mut ctl);
+                    }
+                    if gate.key_wait_expired(Instant::now()) {
+                        let e = anyhow::Error::new(KeyframeStalled);
+                        stats.error.lock().replace(format!("link lost: {e}"));
+                        break Err(e);
+                    }
+                    framed.recycle(body);
                     continue;
                 }
-                let job = (seq, arrived, p.to_vec());
+                // The record body moves to the decoder — `[kind][payload]`, which the decoder skips —
+                // so the payload is never copied out of the buffer the read already filled (C11).
+                let job = (seq, arrived, body);
                 if hello.codec == CodecKind::Lossless {
                     // Deltas can't be skipped.
                     if job_tx.send(job).is_err() {
@@ -3411,9 +3776,10 @@ fn session(
                         // Every decoder busy and a backlog waiting: this PC
                         // can't decode this fast; skip rather than lag. That is a backlog drop,
                         // not a decode failure (L7) — the decoder never saw the picture.
-                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        Err(crossbeam_channel::TrySendError::Full(job)) => {
                             stats.decode_backlog_drops.fetch_add(1, Ordering::Relaxed);
                             stats.record_dropped();
+                            framed.recycle(job.2);
                         }
                         Err(_) => break Err(anyhow::anyhow!("decoder stopped")),
                     }
@@ -3446,9 +3812,21 @@ fn session(
                     break Err(anyhow::anyhow!("presenter stopped"));
                 }
                 seq += 1;
+                framed.recycle(body);
             }
             kind::STREAM => {
                 if p.len() <= 8 {
+                    framed.recycle(body);
+                    continue;
+                }
+                // C5(b): nothing has drawn this source for a second, so stop feeding the decoder.
+                // No keyframe request is needed: the hardware encoder starts a new GOP every second
+                // and the sink resynchronises on it. The sink's own "no picture for 3 s" watchdog is
+                // reset here, or the pause would read as a dead decoder and switch it to FFmpeg.
+                if !stats.awaiting_picture() && timeline.lock().trim_idle() {
+                    stream_watch = (Instant::now(), stats.frames.load(Ordering::Relaxed));
+                    stats.record_idle_skip();
+                    framed.recycle(body);
                     continue;
                 }
                 if stream_sink.is_none() {
@@ -3548,6 +3926,8 @@ fn session(
                         "no picture from the hardware stream; reconnecting"
                     ));
                 }
+                // The sink copied what it needed (a pipe write / decode call); the record is free.
+                framed.recycle(body);
             }
             kind::AUDIO => {
                 // Held until its due time on the pacer's clock, so it lines up with the picture
@@ -3555,6 +3935,7 @@ fn session(
                 if let Some(delay) = &audio_delay {
                     delay.push(p, arrived);
                 }
+                framed.recycle(body);
             }
             kind::PONG if p.len() >= 16 => {
                 let sent = u64::from_be_bytes(p[0..8].try_into().unwrap());
@@ -3564,8 +3945,9 @@ fn session(
                 stats.rtt_ms.store((rtt / 1000) as u32, Ordering::Relaxed);
                 // remote clock at `now` ≈ remote + rtt/2
                 *offset.lock() = remote as i64 + (rtt / 2) as i64 - now as i64;
+                framed.recycle(body);
             }
-            _ => {}
+            _ => framed.recycle(body),
         }
         if bytes_window.0.elapsed() >= Duration::from_secs(1) {
             let secs = bytes_window.0.elapsed().as_secs_f64();
@@ -3920,16 +4302,114 @@ mod reconnect_tests {
         assert!(retry_delay(SLOW_ATTEMPT, false, 0) >= Duration::from_secs(2));
     }
 
-    /// L17: the policy is opt-in, so the default keeps today's behaviour until the pair measures it.
+    /// L17: the default is below-normal (owner decision 2026-12-08, §14.13); the switch turns it off,
+    /// and anything unrecognised keeps the default so a typo cannot change the policy.
     #[test]
-    fn the_decode_priority_policy_is_opt_in() {
-        assert_eq!(priority_from(None), WorkerPriority::Normal);
-        assert_eq!(priority_from(Some("")), WorkerPriority::Normal);
-        assert_eq!(priority_from(Some("normal")), WorkerPriority::Normal);
-        assert_eq!(priority_from(Some("0")), WorkerPriority::Normal);
+    fn the_default_is_below_normal_and_the_switch_turns_it_off() {
+        // On by default: unset, empty, and the explicit "on" spellings.
+        assert_eq!(priority_from(None), WorkerPriority::BelowNormal);
+        assert_eq!(priority_from(Some("")), WorkerPriority::BelowNormal);
         assert_eq!(priority_from(Some("below")), WorkerPriority::BelowNormal);
         assert_eq!(priority_from(Some(" BELOW ")), WorkerPriority::BelowNormal);
         assert_eq!(priority_from(Some("1")), WorkerPriority::BelowNormal);
+        // The switch: normal, 0, off (and any case/whitespace of them).
+        assert_eq!(priority_from(Some("normal")), WorkerPriority::Normal);
+        assert_eq!(priority_from(Some(" NORMAL ")), WorkerPriority::Normal);
+        assert_eq!(priority_from(Some("0")), WorkerPriority::Normal);
+        assert_eq!(priority_from(Some("off")), WorkerPriority::Normal);
+        // Junk keeps the default rather than silently opting out.
+        assert_eq!(priority_from(Some("belo")), WorkerPriority::BelowNormal);
+        assert_eq!(priority_from(Some("2")), WorkerPriority::BelowNormal);
+    }
+
+    /// The thread priority this thread is running at, as the OS reports it (`GetThreadPriority`) - the
+    /// mechanism's own getter, so a test or a measurement reads what the kernel actually applied.
+    #[cfg(windows)]
+    fn observed_thread_priority() -> i32 {
+        // SAFETY: reads this thread's own priority; no handle to close.
+        unsafe {
+            windows::Win32::System::Threading::GetThreadPriority(
+                windows::Win32::System::Threading::GetCurrentThread(),
+            )
+        }
+    }
+
+    /// The policy is one process-wide atomic, so the tests that change it take turns; otherwise a
+    /// parallel test's `force_decode_priority` races this one's workers.
+    static PRIORITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn priority_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        PRIORITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Every worker kind the mechanism claims to cover, as the names the receiver spawns: the JPEG and
+    /// lossless decode workers, the orderer/presenter, the FFmpeg-fed hardware decoder and the
+    /// in-process one. A test spawns one of each and reads its priority back.
+    #[cfg(windows)]
+    const WORKER_THREADS: [&str; 5] = [
+        "link-decode-0",
+        "link-decode-7",
+        "link-present",
+        "link-stream-dec",
+        "link-native-dec",
+    ];
+
+    /// Applies the policy on a thread named like a real worker and returns the priority the OS reports.
+    #[cfg(windows)]
+    fn priority_observed_on(name: &str) -> i32 {
+        let name = name.to_string();
+        std::thread::Builder::new()
+            .name(name)
+            .spawn(|| {
+                apply_decode_priority();
+                observed_thread_priority()
+            })
+            .expect("the probe thread")
+            .join()
+            .expect("the probe thread")
+    }
+
+    /// L17: with the default on, **every** worker kind really runs below normal - asserted per thread
+    /// on the kernel's own reading, not on the policy enum.
+    #[cfg(windows)]
+    #[test]
+    fn every_worker_kind_runs_below_normal_by_default() {
+        use windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
+        let _serial = priority_test_guard();
+        let previous = force_decode_priority(priority_from(None));
+        let observed: Vec<(&str, i32)> = WORKER_THREADS
+            .iter()
+            .map(|n| (*n, priority_observed_on(n)))
+            .collect();
+        force_decode_priority(previous);
+        for (name, priority) in observed {
+            assert_eq!(
+                priority, THREAD_PRIORITY_BELOW_NORMAL.0,
+                "{name} did not apply the default below-normal priority"
+            );
+        }
+    }
+
+    /// The off switch: the same workers keep the priority they inherited (normal in a test process).
+    #[cfg(windows)]
+    #[test]
+    fn the_off_switch_keeps_every_worker_kind_at_normal_priority() {
+        use windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
+        let _serial = priority_test_guard();
+        let previous = force_decode_priority(priority_from(Some("normal")));
+        let observed: Vec<(&str, i32)> = WORKER_THREADS
+            .iter()
+            .map(|n| (*n, priority_observed_on(n)))
+            .collect();
+        force_decode_priority(previous);
+        for (name, priority) in observed {
+            assert_eq!(
+                priority, THREAD_PRIORITY_NORMAL.0,
+                "{name} moved although the switch is off"
+            );
+        }
     }
 
     /// L17 mechanism: `SetThreadPriority` on the worker thread, not the process. Read back with
@@ -3938,36 +4418,123 @@ mod reconnect_tests {
     #[test]
     fn the_decode_priority_moves_the_worker_thread_not_the_process() {
         use windows::Win32::System::Threading::{
-            GetCurrentProcess, GetCurrentThread, GetPriorityClass, GetThreadPriority,
-            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+            GetCurrentProcess, GetPriorityClass, THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_NORMAL,
         };
+        let _serial = priority_test_guard();
         let class_before = unsafe { GetPriorityClass(GetCurrentProcess()) };
-        let read = |policy: WorkerPriority| {
-            force_decode_priority(policy);
-            std::thread::spawn(|| {
-                apply_decode_priority();
-                // SAFETY: reads this thread's own priority.
-                unsafe { GetThreadPriority(GetCurrentThread()) }
-            })
-            .join()
-            .expect("the probe thread")
-        };
         let previous = force_decode_priority(WorkerPriority::Normal);
-        assert_eq!(
-            read(WorkerPriority::Normal),
-            THREAD_PRIORITY_NORMAL.0,
-            "the default leaves the worker at normal priority"
-        );
-        assert_eq!(
-            read(WorkerPriority::BelowNormal),
-            THREAD_PRIORITY_BELOW_NORMAL.0,
-            "the opt-in lowers the worker thread"
-        );
+        let off = priority_observed_on("link-decode-1");
+        force_decode_priority(WorkerPriority::BelowNormal);
+        let on = priority_observed_on("link-decode-1");
         force_decode_priority(previous);
+        assert_eq!(
+            off, THREAD_PRIORITY_NORMAL.0,
+            "with the policy off the worker keeps its inherited priority"
+        );
+        assert_eq!(
+            on, THREAD_PRIORITY_BELOW_NORMAL.0,
+            "with the policy on the worker thread is lowered"
+        );
         assert_eq!(
             unsafe { GetPriorityClass(GetCurrentProcess()) },
             class_before,
             "the process priority class is untouched: threads only"
+        );
+    }
+
+    /// L17, measured: what the default buys and costs on one machine. Four normal-priority spinners
+    /// (the encoder/game stand-in) run against one worker thread that carries the policy; the worker's
+    /// **share** of the work is measured with the policy off and on. This shows the direction of the
+    /// trade - a below-normal worker yields to a normal-priority competitor - which is the property
+    /// the default asserts. It is **not** the Link win: the pair's competitor is the encoder, and on
+    /// loopback the decoder and the competitor share our own cores, so no p95 movement here is
+    /// evidence either way. Prints its numbers and asserts only that the worker ran.
+    #[cfg(windows)]
+    #[test]
+    fn the_below_normal_worker_yields_to_a_normal_priority_competitor() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as O};
+        use std::sync::Arc;
+
+        let _serial = priority_test_guard();
+        let stop = Arc::new(AtomicBool::new(false));
+        // One competitor per core plus the worker: the machine is fully subscribed, so the scheduler
+        // must choose between them - which is the only state where thread priority means anything.
+        // (On a box with more cores than threads there is no contention at all and this would only
+        // show noise.)
+        let spinners_count = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .max(4);
+        let measure = |policy: WorkerPriority, secs: f64| -> (u64, u64) {
+            force_decode_priority(policy);
+            stop.store(false, O::Relaxed);
+            let started = Arc::new(AtomicBool::new(false));
+            // The worker first, so its thread start is never counted as starvation.
+            let worker = {
+                let (stop, started) = (stop.clone(), started.clone());
+                std::thread::Builder::new()
+                    .name("link-decode-probe".into())
+                    .spawn(move || {
+                        // What every real decode worker does at the top of its run.
+                        apply_decode_priority();
+                        started.store(true, O::Relaxed);
+                        let mut n = 0u64;
+                        while !stop.load(O::Relaxed) {
+                            n += 1;
+                            std::hint::black_box(n);
+                        }
+                        n
+                    })
+                    .expect("the worker thread")
+            };
+            while !started.load(O::Relaxed) {
+                std::thread::yield_now();
+            }
+            let competitor = Arc::new(AtomicU64::new(0));
+            let mut spinners = Vec::new();
+            for _ in 0..spinners_count {
+                let (stop, competitor) = (stop.clone(), competitor.clone());
+                spinners.push(std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    while !stop.load(O::Relaxed) {
+                        n += 1;
+                        std::hint::black_box(n);
+                    }
+                    competitor.fetch_add(n, O::Relaxed);
+                }));
+            }
+            std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            stop.store(true, O::Relaxed);
+            let worker = worker.join().expect("the worker thread");
+            for spinner in spinners {
+                spinner.join().expect("a spinner");
+            }
+            (worker, competitor.load(O::Relaxed))
+        };
+        let share = |worker: u64, competitors: u64| -> f64 {
+            worker as f64 * 100.0 / (worker + competitors).max(1) as f64
+        };
+        // One warm-up, so the first arm's thread start-up is not read as a policy effect.
+        let _ = measure(WorkerPriority::Normal, 0.2);
+        let (off_worker, off_competitor) = measure(WorkerPriority::Normal, 1.0);
+        let (on_worker, on_competitor) = measure(WorkerPriority::BelowNormal, 1.0);
+        force_decode_priority(priority_from(None));
+        let (off_share, on_share) = (
+            share(off_worker, off_competitor),
+            share(on_worker, on_competitor),
+        );
+        println!(
+            "L17 contention check ({spinners_count} normal-priority spinners + 1 worker on {} threads, \
+             1 s per arm):\n  \
+             policy off (normal):   worker {off_worker:>12} iterations = {off_share:5.1}% of the work\n  \
+             policy on  (default):  worker {on_worker:>12} iterations = {on_share:5.1}% of the work\n  \
+             (counts, not seconds: the two arms ran under different machine load; the *share* is the \
+             comparison, and it is a direction, not the Link win - see 14.21)",
+            std::thread::available_parallelism().map_or(0, |n| n.get())
+        );
+        assert!(
+            on_worker > 0 && off_worker > 0,
+            "the worker thread ran in both arms"
         );
     }
 
@@ -5252,5 +5819,697 @@ mod resolve_tests {
         assert_eq!(resolve("gaming-pc").as_deref(), Some("gaming-pc:47778"));
         assert_eq!(resolve("10.0.0.5:47779").as_deref(), Some("10.0.0.5:47779"));
         assert_eq!(resolve("  "), None);
+    }
+}
+
+/// C11 on the receive path: the record body the read already owns is the one the decoder reads, and
+/// the allocation is reused instead of one per message.
+#[cfg(test)]
+mod record_buffer_tests {
+    use super::*;
+    use crate::codec::{JpegEncoder, LosslessEncoder};
+
+    fn pattern(w: u32, h: u32, shift: u32) -> VideoFrame {
+        let mut d = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                d[i] = ((x + shift) * 3) as u8;
+                d[i + 1] = (y * 5) as u8;
+                d[i + 2] = 128;
+                d[i + 3] = if x < 7 { 0 } else { 255 };
+            }
+        }
+        VideoFrame::new(w, h, d)
+    }
+
+    fn read_one(framed: &mut FrameReader, wire: &mut &[u8]) -> Vec<u8> {
+        let stop = AtomicBool::new(false);
+        framed
+            .next(
+                wire,
+                protocol::MAX_MESSAGE,
+                &stop,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .expect("read")
+            .expect("a whole record")
+    }
+
+    /// The decoder reads the payload **inside the record body the read owns** (skipping the kind
+    /// byte), and the picture is exactly what the old `payload.to_vec()` path produced — for both
+    /// codecs on the worker's real path (`decode_record`).
+    #[test]
+    fn a_picture_decoded_from_the_moved_body_matches_the_copied_path() {
+        let frame = pattern(128, 72, 5);
+        let jpeg_payload = JpegEncoder::new().unwrap().encode(&frame, 90, 42).unwrap();
+        let lossless_payload = LosslessEncoder::default().encode(&frame, 43, true).0;
+
+        for (codec_kind, payload, ts) in [
+            (CodecKind::Jpeg, &jpeg_payload, 42u64),
+            (CodecKind::Lossless, &lossless_payload, 43u64),
+        ] {
+            let record = protocol::frame(kind::VIDEO, payload);
+
+            // The old path: copy the payload out of the body first, then decode the copy.
+            let copied = record[1..].to_vec();
+            let (_, w, h, data) = codec::parse_header(&copied).expect("header");
+            let old = match codec_kind {
+                CodecKind::Jpeg => codec::JpegDecoder::new().unwrap().decode(data, w, h),
+                _ => LosslessDecoder::default().decode(data, w, h),
+            }
+            .expect("the copied path decodes");
+
+            // The new path: the whole body is the job, the decoder skips the kind byte.
+            let (got_ts, decoded) = decode_record(
+                &record,
+                codec_kind,
+                &mut codec::JpegDecoder::new().ok(),
+                &mut LosslessDecoder::default(),
+                false,
+            );
+            let got = decoded.expect("the moved path decodes");
+            assert_eq!(got_ts, ts, "{codec_kind:?}");
+            assert_eq!(got.data, old.data, "{codec_kind:?}: identical pixels");
+            if codec_kind == CodecKind::Lossless {
+                assert_eq!(got.data, frame.data, "lossless stays byte-exact");
+            }
+        }
+    }
+
+    /// One body buffer carries every record: the capacity is constant and the reader stops creating
+    /// buffers after the first, which is what makes the per-frame allocation disappear.
+    #[test]
+    fn one_body_buffer_reads_many_records() {
+        let body = vec![7u8; 48 * 1024];
+        let mut wire = Vec::new();
+        for _ in 0..64 {
+            protocol::write_raw(&mut wire, &body).unwrap();
+        }
+        let mut cursor = wire.as_slice();
+        let mut framed = FrameReader::with_pool(BodyPool::new());
+        let mut capacities = Vec::new();
+        for i in 0..64 {
+            let got = read_one(&mut framed, &mut cursor);
+            assert_eq!(got, body, "record {i} arrives intact");
+            capacities.push(got.capacity());
+            // Exactly what the session does with a record it consumed without a decode job.
+            framed.recycle(got);
+        }
+        assert_eq!(
+            framed.bodies_created(),
+            1,
+            "one body buffer for 64 records (capacity {capacities:?})"
+        );
+        assert!(
+            capacities.iter().all(|&c| c == capacities[0]),
+            "capacity is reused, not regrown: {capacities:?}"
+        );
+    }
+
+    /// The body's length is only ever *grown* to the record size: a shorter record must come back
+    /// exactly as long as the wire said, with no stale tail from the previous, longer one. That is
+    /// what lets the reader skip the per-record zero-fill (it no longer `clear()`s the buffer).
+    #[test]
+    fn the_body_length_is_exactly_what_the_wire_said() {
+        // Descending then ascending, so both the `truncate` and the `resize` branch run.
+        let sizes = [8192usize, 4096, 7, 64, 8192, 1, 5000];
+        let bodies: Vec<Vec<u8>> = sizes
+            .iter()
+            .map(|n| (0..*n).map(|i| (i % 251) as u8).collect())
+            .collect();
+        let mut wire = Vec::new();
+        for b in &bodies {
+            protocol::write_raw(&mut wire, b).unwrap();
+        }
+        let mut cursor = wire.as_slice();
+        let mut framed = FrameReader::with_pool(BodyPool::new());
+        for (i, want) in bodies.iter().enumerate() {
+            let got = read_one(&mut framed, &mut cursor);
+            assert_eq!(
+                got.len(),
+                want.len(),
+                "record {i} is exactly {} bytes",
+                want.len()
+            );
+            assert_eq!(&got[..], &want[..], "record {i} is byte-identical");
+            framed.recycle(got);
+        }
+        assert_eq!(
+            framed.bodies_created(),
+            1,
+            "one buffer carried every record, without a per-record zero-fill"
+        );
+    }
+
+    /// A queued job owns its body, so the reader cannot be reading into it: the next record lands in
+    /// a different buffer and the queued picture's bytes stay exactly what came off the wire. This is
+    /// the case an `Arc` would be for — the pool *moves* buffers instead of sharing them, so a plain
+    /// `Vec` is enough and the decode cannot see a half-overwritten record.
+    #[test]
+    fn a_queued_body_keeps_its_bytes_after_the_reader_moves_on() {
+        let frame = pattern(96, 64, 3);
+        let payload = JpegEncoder::new().unwrap().encode(&frame, 90, 5).unwrap();
+        let first = protocol::frame(kind::VIDEO, &payload);
+        let second = protocol::frame(kind::AUDIO, &[1u8; 4096]);
+        let mut wire = Vec::new();
+        protocol::write_raw(&mut wire, &first).unwrap();
+        protocol::write_raw(&mut wire, &second).unwrap();
+        let mut cursor = wire.as_slice();
+        let mut framed = FrameReader::with_pool(BodyPool::new());
+
+        // The job the reader hands to a decoder: it owns this buffer from here on.
+        let job = read_one(&mut framed, &mut cursor);
+        // The reader moves on. The pool is empty (the job holds the only buffer), so this record is
+        // read into a different allocation.
+        let following = read_one(&mut framed, &mut cursor);
+        assert_eq!(following, second);
+        assert_ne!(
+            job.as_ptr(),
+            following.as_ptr(),
+            "the reader read the next record into the queued body"
+        );
+        // The queued picture is still exactly what came off the wire, and still decodes.
+        assert_eq!(job, first, "a queued body is not overwritten");
+        let (ts, decoded) = decode_record(
+            &job,
+            CodecKind::Jpeg,
+            &mut codec::JpegDecoder::new().ok(),
+            &mut LosslessDecoder::default(),
+            false,
+        );
+        assert_eq!(ts, 5, "the sender's dispatch stamp survives");
+        let got = decoded.expect("the queued picture still decodes");
+        assert_eq!((got.width, got.height), (96, 64));
+        let (_, w, h, data) = codec::parse_header(&first[1..]).unwrap();
+        let reference = codec::JpegDecoder::new()
+            .unwrap()
+            .decode(data, w, h)
+            .unwrap();
+        assert_eq!(
+            got.data, reference.data,
+            "the same picture as a fresh decode"
+        );
+    }
+}
+
+/// C5(b): the receive-side idle gate — the skip, the resume, and the keyframe wait.
+#[cfg(test)]
+mod idle_gate_tests {
+    use super::*;
+
+    /// A timeline that nobody has polled is idle, and one poll takes it out of idle. This is the
+    /// threshold the gate shares with the ring trim, so the CPU and memory decisions agree.
+    #[test]
+    fn the_gate_follows_the_same_threshold_as_the_ring() {
+        let mut timeline = Timeline::new();
+        timeline.last_take_us = None; // never polled: idle
+        assert!(timeline.trim_idle(), "an undrawn source is idle at once");
+        timeline.take_due(false); // a poll: drawn
+        assert!(!timeline.trim_idle(), "a polled source is not idle");
+        assert!(!timeline.idle(timeline.now_us()));
+
+        // The same shutdown applies to a chained codec once the threshold passes.
+        timeline.last_take_us = Some(timeline.now_us().saturating_sub(IDLE_AFTER_US + 1));
+        let mut gate = IdleGate::default();
+        let now = Instant::now();
+        assert_eq!(gate.step(true, true, false, now), Step::Skip);
+    }
+
+    /// A JPEG is independent: the first picture after a resume decodes, with no keyframe wait.
+    #[test]
+    fn a_jpeg_resumes_on_the_very_next_picture() {
+        let mut gate = IdleGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.step(true, false, false, t0), Step::Skip);
+        assert_eq!(gate.step(false, false, false, t0), Step::Decode);
+        assert!(!gate.key_wait_expired(t0 + KEY_WAIT_MAX * 2));
+    }
+
+    /// A lossless chain does not: after a resume every delta is dropped (decoding one against a
+    /// stale reference would paint garbage) and the sender is asked for a keyframe, at most once per
+    /// [`WANT_KEY_EVERY`]. The keyframe itself decodes and ends the wait.
+    #[test]
+    fn a_lossless_chain_waits_for_a_keyframe_and_asks_for_one() {
+        let mut gate = IdleGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.step(true, true, false, t0), Step::Skip, "idle");
+        // The consumer is back, but the picture on the wire is a delta: drop it and ask.
+        assert_eq!(gate.step(false, true, false, t0), Step::SkipAndAsk);
+        // Deltas keep arriving: they are dropped, and the ask is rate-limited.
+        assert_eq!(
+            gate.step(false, true, false, t0 + WANT_KEY_EVERY / 2),
+            Step::Skip
+        );
+        assert_eq!(
+            gate.step(false, true, false, t0 + WANT_KEY_EVERY),
+            Step::SkipAndAsk,
+            "asked again after the interval"
+        );
+        // The keyframe: decode it, and the gate is open for the deltas that follow.
+        assert_eq!(
+            gate.step(false, true, true, t0 + WANT_KEY_EVERY),
+            Step::Decode
+        );
+        assert_eq!(
+            gate.step(false, true, false, t0 + WANT_KEY_EVERY),
+            Step::Decode,
+            "the chain is intact again"
+        );
+        assert!(!gate.key_wait_expired(t0 + KEY_WAIT_MAX));
+    }
+
+    /// A keyframe can also arrive on its own (the encoder starts one every 120 pictures), and a
+    /// second idle period arms the gate again.
+    #[test]
+    fn the_gate_rearms_after_every_idle_period() {
+        let mut gate = IdleGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.step(true, true, false, t0), Step::Skip);
+        assert_eq!(
+            gate.step(false, true, true, t0),
+            Step::Decode,
+            "natural key"
+        );
+        assert_eq!(gate.step(false, true, false, t0), Step::Decode);
+        // Idle again: the chain is broken again.
+        assert_eq!(gate.step(true, true, false, t0), Step::Skip);
+        assert_eq!(
+            gate.step(false, true, false, t0 + Duration::from_secs(1)),
+            Step::SkipAndAsk,
+            "a second pause asks again immediately"
+        );
+    }
+
+    /// Past [`KEY_WAIT_MAX`] the recovery is a reconnect (which forces a keyframe on the join path),
+    /// not a frozen picture. Going back to idle cancels the wait: there is nothing to resume.
+    #[test]
+    fn a_keyframe_that_never_comes_falls_back_to_a_reconnect() {
+        let mut gate = IdleGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.step(true, true, false, t0), Step::Skip);
+        assert_eq!(gate.step(false, true, false, t0), Step::SkipAndAsk);
+        assert!(!gate.key_wait_expired(t0 + KEY_WAIT_MAX / 2));
+        assert!(gate.key_wait_expired(t0 + KEY_WAIT_MAX + Duration::from_millis(1)));
+
+        // Idling again clears it: a source nobody draws does not need a keyframe.
+        let mut gate = IdleGate::default();
+        assert_eq!(gate.step(true, true, false, t0), Step::Skip);
+        assert_eq!(gate.step(false, true, false, t0), Step::SkipAndAsk);
+        assert_eq!(gate.step(true, true, false, t0), Step::Skip);
+        assert!(!gate.key_wait_expired(t0 + KEY_WAIT_MAX * 4));
+    }
+
+    /// The wait is longer than the encoder's own 120-picture keyframe interval, so a peer that
+    /// ignores `WANT_KEY` still recovers without a reconnect at 60 fps.
+    #[test]
+    fn the_key_wait_covers_the_encoders_own_keyframe_interval() {
+        let natural = Duration::from_micros(120 * 16_667);
+        assert!(
+            KEY_WAIT_MAX > natural,
+            "KEY_WAIT_MAX {KEY_WAIT_MAX:?} must exceed the natural {natural:?}"
+        );
+        assert!(WANT_KEY_EVERY < KEY_WAIT_MAX);
+    }
+}
+
+/// C5(b) end to end: a **lossless** link idles exactly like a JPEG one — records keep arriving and
+/// none is decoded — and resumes on a keyframe it asked for, with the chain intact.
+#[cfg(test)]
+mod idle_link_tests {
+    use super::*;
+    use crate::sender::{LinkSender, SenderConfig};
+    use ferrous_core::LinkCodec;
+    use std::path::PathBuf;
+
+    /// A deterministic picture per marker byte, so a decoded frame can be rebuilt and compared
+    /// byte-for-byte (lossless is exact; a delta applied to a stale reference would not match).
+    fn picture(marker: u8) -> VideoFrame {
+        let (w, h) = (320u32, 180u32);
+        let mut d = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px.copy_from_slice(&[marker, (i % 251) as u8, (i / 320) as u8, 255]);
+        }
+        VideoFrame::new(w, h, d)
+    }
+
+    /// One frame period's wait: the loops below own the pushes, this only spaces them.
+    fn tick(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    #[test]
+    fn a_lossless_link_idles_then_resumes_on_a_keyframe() {
+        let s = LinkSender::start(SenderConfig {
+            name: "Idle".into(),
+            codec: LinkCodec::Lossless,
+            width: 320,
+            height: 180,
+            fps: 30,
+            port: 0,
+            pin: String::new(),
+            audio: false,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            external_stream: false,
+        })
+        .unwrap();
+        let r = LinkReceiver::start(
+            &format!("127.0.0.1:{}", s.port),
+            "",
+            PathBuf::from("ffmpeg"),
+            None,
+        );
+
+        // Drawn: push and poll until a picture arrives.
+        let mut first = None;
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut i = 0u32;
+        while Instant::now() < end && first.is_none() {
+            s.push_frame(&picture(40 + (i % 8) as u8));
+            tick(33);
+            first = r.latest_frame();
+            i += 1;
+        }
+        let first = first.expect("no picture while drawn");
+        assert_eq!(first.data.len(), 320 * 180 * 4);
+        // Keep the consumer "here" for a few polls so the idle clock is fresh.
+        for _ in 0..10 {
+            s.push_frame(&picture(40));
+            tick(33);
+            let _ = r.latest_frame();
+        }
+        assert!(
+            r.stats.frames_decoded.load(Ordering::Relaxed) > 0,
+            "the drawn phase decodes"
+        );
+
+        // Undrawn: keep the pictures coming, stop polling. Past `IDLE_AFTER_US` the receiver must
+        // stop decoding; let the decoder queue drain before the counter window starts.
+        let mut marker = 60u8;
+        let undrawn = Instant::now();
+        while undrawn.elapsed() < Duration::from_millis(1300) {
+            s.push_frame(&picture(marker));
+            marker = marker.wrapping_add(1);
+            tick(33);
+        }
+        let (d0, r0, k0) = (
+            r.stats.frames_decoded.load(Ordering::Relaxed),
+            r.stats.frames_received.load(Ordering::Relaxed),
+            r.stats.frames_idle_skipped.load(Ordering::Relaxed),
+        );
+        // The audit's window: one second of records that arrive and are not decoded.
+        let window = Instant::now();
+        while window.elapsed() < Duration::from_secs(1) {
+            s.push_frame(&picture(marker));
+            marker = marker.wrapping_add(1);
+            tick(33);
+        }
+        let (d1, r1, k1) = (
+            r.stats.frames_decoded.load(Ordering::Relaxed),
+            r.stats.frames_received.load(Ordering::Relaxed),
+            r.stats.frames_idle_skipped.load(Ordering::Relaxed),
+        );
+        assert_eq!(
+            d1 - d0,
+            0,
+            "no picture is decoded while nothing draws the source (received {})",
+            r1 - r0
+        );
+        assert!(r1 - r0 >= 15, "records kept arriving: {}", r1 - r0);
+        assert!(k1 - k0 >= 15, "and were skipped as idle: {}", k1 - k0);
+
+        // Resumed: poll again while pushing pictures the pre-pause ones cannot be confused with
+        // (marker 200+). The first decoded picture must be one of *these*, byte-exact — a delta
+        // against the stale pre-pause reference would fail the comparison.
+        let start = Instant::now();
+        let mut got = None;
+        let mut n = 0u32;
+        while start.elapsed() < Duration::from_secs(5) {
+            let m = 200 + (n % 51) as u8;
+            s.push_frame(&picture(m));
+            tick(33);
+            n += 1;
+            if let Some(f) = r.latest_frame() {
+                if f.data[0] >= 200 {
+                    got = Some(f);
+                    break;
+                }
+            }
+        }
+        let took = start.elapsed();
+        let got = got.expect("the idle link never resumed");
+        assert_eq!(
+            got.data,
+            picture(got.data[0]).data,
+            "the resumed chain is byte-exact against the source"
+        );
+        eprintln!(
+            "C5(b): {} received / {} idle-skipped in 1 s undrawn, resumed after {} ms",
+            r1 - r0,
+            k1 - k0,
+            took.as_millis()
+        );
+        // The requested keyframe, not the encoder's own 120-picture one (4 s at 30 fps).
+        assert!(
+            took < Duration::from_secs(3),
+            "resume took {took:?}: the keyframe request was not honoured"
+        );
+        let after = r.stats.frames_decoded.load(Ordering::Relaxed);
+        assert!(after > d1, "decoding resumed");
+    }
+
+    /// Protocol 4 compatibility, verified rather than asserted: the receive loop's `_` arm is what
+    /// makes an additive kind like `WANT_KEY` safe, so a record whose kind this build does not know
+    /// must be ignored — and the session must keep decoding the next picture.
+    #[test]
+    fn an_unknown_message_kind_is_ignored_and_the_session_keeps_decoding() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let f = picture(77);
+        let payload = codec::LosslessEncoder::default().encode(&f, 1, true).0;
+        let hello = br#"{"proto":4,"name":"fake","width":320,"height":180,"fps":30,"codec":"Lossless","audio":false,"encrypted":false}"#
+            .to_vec();
+        let fake = std::thread::spawn(move || {
+            fn send(s: &mut std::net::TcpStream, body: &[u8]) {
+                s.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+                s.write_all(body).unwrap();
+            }
+            let (mut s, _) = listener.accept().unwrap();
+            send(&mut s, &hello);
+            // The AUTH an open link starts with.
+            let mut len = [0u8; 4];
+            s.read_exact(&mut len).unwrap();
+            let mut auth = vec![0u8; u32::from_be_bytes(len) as usize];
+            s.read_exact(&mut auth).unwrap();
+            // A kind this build has never heard of...
+            send(&mut s, &[200, 1, 2, 3, 4]);
+            // ...then a picture the session must still decode.
+            send(&mut s, &protocol::frame(kind::VIDEO, &payload));
+            std::thread::sleep(Duration::from_secs(4));
+        });
+        let r = LinkReceiver::start(&addr, "", PathBuf::from("ffmpeg"), None);
+        let mut got = None;
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && got.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+            got = r.latest_frame();
+        }
+        let got = got.expect("a picture arriving after an unknown kind");
+        assert_eq!(
+            got.data, f.data,
+            "the unknown record was ignored and the picture is exact"
+        );
+        drop(r);
+        fake.join().unwrap();
+    }
+}
+
+/// Which encode path a **scaled** link takes, and which decode output it hands out (L3, and the NV12
+/// decode option). Both are proven by the product's own counters and frame fields, not by a bench.
+#[cfg(test)]
+mod scaled_link_tests {
+    use super::*;
+    use crate::sender::{LinkSender, SenderConfig};
+    use ferrous_core::LinkCodec;
+    use std::path::PathBuf;
+
+    fn config(width: u32, height: u32) -> SenderConfig {
+        SenderConfig {
+            name: "scaled".into(),
+            codec: LinkCodec::Jpeg {
+                quality: 85,
+                full_chroma: false,
+            },
+            width,
+            height,
+            fps: 30,
+            port: 0,
+            pin: String::new(),
+            audio: false,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            external_stream: false,
+        }
+    }
+
+    fn canvas(w: u32, h: u32, v: u8) -> VideoFrame {
+        let mut d = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px.copy_from_slice(&[v, (i % 251) as u8, (i / w as usize) as u8, 255]);
+        }
+        VideoFrame::new(w, h, d)
+    }
+
+    fn wait_until(mut f: impl FnMut() -> bool, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        f()
+    }
+
+    /// L3's claim, on the sender's classification: a 640x360 canvas sent over a 320x180 link takes
+    /// `codec::scale` + the colour conversion (`frames_from_bgra`), while the same canvas carrying the
+    /// GPU's 320x180 JFIF planes is encoded straight from them (`frames_from_gpu_yuv`). The engine
+    /// takes the second path only when its NV12 plan is `Scaled` (see `plan_nv12_served`); every case
+    /// where the plan is `Canvas`/`Off` — a canvas-size output, two link sizes, mixed chroma, no GPU
+    /// pass — lands on the first, which is where the CPU box filter runs.
+    #[test]
+    fn a_scaled_link_encodes_the_gpu_planes_and_scales_a_bgra_canvas() {
+        let s = LinkSender::start(config(320, 180)).expect("sender");
+        let _r = LinkReceiver::start(
+            &format!("127.0.0.1:{}", s.port),
+            "",
+            PathBuf::from("ffmpeg"),
+            None,
+        );
+        assert!(
+            wait_until(
+                || s.stats.clients.load(Ordering::Relaxed) > 0,
+                Duration::from_secs(10)
+            ),
+            "no receiver ever connected"
+        );
+
+        // (a) A CPU canvas: the pre-L3 fallback.
+        s.push_frame(&canvas(640, 360, 10));
+        assert!(
+            wait_until(
+                || s.stats.frames_from_bgra.load(Ordering::Relaxed) >= 1,
+                Duration::from_secs(5)
+            ),
+            "the BGRA canvas was not encoded through the CPU path"
+        );
+
+        // (b) The same canvas with the GPU's planes at the *link* size attached: what the engine's
+        // `Nv12Plan::Scaled` hands over. No scale, no colour conversion.
+        let mut gpu = canvas(640, 360, 20);
+        gpu.nv12 = Some(std::sync::Arc::new(vec![120u8; 320 * 180 * 3 / 2]));
+        gpu.nv12_jfif = true;
+        s.push_frame(&gpu);
+        assert!(
+            wait_until(
+                || s.stats.frames_from_gpu_yuv.load(Ordering::Relaxed) >= 1,
+                Duration::from_secs(5)
+            ),
+            "the GPU planes at the link size were not taken"
+        );
+
+        assert_eq!(
+            s.stats.frames_from_bgra.load(Ordering::Relaxed),
+            1,
+            "exactly the canvas without planes was scaled on the CPU"
+        );
+        assert_eq!(
+            s.stats.frames_from_gpu_yuv.load(Ordering::Relaxed),
+            1,
+            "exactly the frame carrying the planes skipped the scale"
+        );
+    }
+
+    /// The NV12 decode option, through the real session: BGRA by default, planes when asked for, and
+    /// a JFIF picture is never handed to a BGRA consumer (the BT.709 conversion would be wrong).
+    #[test]
+    fn the_nv12_decode_option_hands_out_planes_and_never_shows_them_as_bgra() {
+        let s = LinkSender::start(config(320, 180)).expect("sender");
+        let r = LinkReceiver::start(
+            &format!("127.0.0.1:{}", s.port),
+            "",
+            PathBuf::from("ffmpeg"),
+            None,
+        );
+        let mut i = 0u8;
+        let mut next = |s: &LinkSender| {
+            s.push_frame(&canvas(320, 180, i));
+            i = i.wrapping_add(1);
+        };
+
+        // Default: BGRA, and the NV12 poll has nothing to hand over.
+        assert!(!r.nv12_decode());
+        assert!(
+            wait_until(
+                || {
+                    next(&s);
+                    std::thread::sleep(Duration::from_millis(20));
+                    r.latest_frame().is_some()
+                },
+                Duration::from_secs(10)
+            ),
+            "no BGRA picture by default"
+        );
+        assert!(
+            r.latest_nv12_frame().is_none(),
+            "a BGRA picture is not an NV12 frame"
+        );
+
+        // Asked for: the next pictures arrive as planes.
+        r.set_nv12_decode(true);
+        assert!(r.nv12_decode());
+        let mut planes = None;
+        assert!(
+            wait_until(
+                || {
+                    next(&s);
+                    std::thread::sleep(Duration::from_millis(20));
+                    planes = r.latest_nv12_frame();
+                    planes.is_some()
+                },
+                Duration::from_secs(10)
+            ),
+            "no NV12 picture after asking for one"
+        );
+        let planes = planes.expect("planes");
+        assert!(planes.data.is_empty(), "an NV12 frame carries no BGRA");
+        assert_eq!(
+            planes.src_nv12.as_ref().map(|p| p.len()),
+            Some(320 * 180 * 3 / 2)
+        );
+        assert!(
+            planes.nv12_jfif,
+            "JPEG's YCbCr, which a consumer must convert with the JFIF matrix"
+        );
+        // The safety net: a pixels consumer gets nothing rather than BT.709-coloured JPEG.
+        assert!(
+            r.latest_frame().is_none(),
+            "a JFIF NV12 picture must not be shown as BGRA"
+        );
+
+        // Back to the default, without a reconnect: BGRA again.
+        r.set_nv12_decode(false);
+        assert!(
+            wait_until(
+                || {
+                    next(&s);
+                    std::thread::sleep(Duration::from_millis(20));
+                    r.latest_frame().is_some()
+                },
+                Duration::from_secs(10)
+            ),
+            "no BGRA picture after turning the option off"
+        );
+        assert!(r.stats.connected.load(Ordering::Relaxed), "still connected");
     }
 }

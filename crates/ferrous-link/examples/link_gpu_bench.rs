@@ -388,6 +388,780 @@ fn bench(path: &str, full_chroma: bool, cw: u32, ch: u32, size: (u32, u32), secs
     0
 }
 
+// ---------------------------------------------------------------------------
+// The receiver-side A/B (AUDIT-LINK-FULL 14.19): what keeping Link pictures on the GPU saves, and
+// what the L10 copy cost. `link_gpu_bench ab [secs] [runs] [WxH]`.
+//
+// Both arms are the same run: one real LinkSender (h264_nvenc) feeding one real LinkReceiver in this
+// process, the same animated 60 fps NV12 scene at the same bitrate, the same consumer (ask for the
+// NV12/shared picture once per tick and drop it after "drawing"). The only difference is
+// `set_gpu_frames`: off = the decoder copies every picture out through a staging texture and `Map`;
+// on = the decoder converts on its device and publishes the compositor's shared texture.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod host {
+    //! Process CPU, working set and the build-process sampler. `GetProcessTimes` comes from the
+    //! `windows` crate; `K32GetProcessMemoryInfo` is declared here because the crate's feature set
+    //! for this package does not include `Win32_System_ProcessStatus` (one stable kernel32 export,
+    //! no new dependency).
+
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    fn ticks(t: FILETIME) -> u64 {
+        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    }
+
+    /// Kernel + user seconds this process has used so far.
+    pub fn cpu_seconds() -> f64 {
+        let (mut created, mut exited, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        // SAFETY: the current-process pseudo-handle and four out parameters.
+        let r = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if r.is_err() {
+            return 0.0;
+        }
+        // FILETIME's unit is 100 ns.
+        (ticks(kernel) + ticks(user)) as f64 * 1e-7
+    }
+
+    /// `PROCESS_MEMORY_COUNTERS`, exactly as psapi defines it (all `SIZE_T` after two `DWORD`s).
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct MemoryCounters {
+        cb: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        quota_peak_paged: usize,
+        quota_paged: usize,
+        quota_peak_nonpaged: usize,
+        quota_nonpaged: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut MemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    /// (working set now, peak working set), in bytes.
+    pub fn memory() -> Option<(usize, usize)> {
+        let cb = std::mem::size_of::<MemoryCounters>() as u32;
+        let mut counters = MemoryCounters {
+            cb,
+            ..Default::default()
+        };
+        // SAFETY: the current-process pseudo-handle, a struct sized by its own `cb`, and the API's
+        // own return code.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess().0, &mut counters, cb) } != 0;
+        ok.then_some((counters.working_set, counters.peak_working_set))
+    }
+
+    /// How many `cargo`/`rustc` processes are alive right now (other lanes compile on this box).
+    pub fn build_processes() -> usize {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32,
+            TH32CS_SNAPPROCESS,
+        };
+        // SAFETY: the snapshot is closed below; `entry` is sized as the API requires.
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return 0;
+            };
+            let mut entry = PROCESSENTRY32 {
+                dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
+                ..Default::default()
+            };
+            let mut count = 0;
+            let mut more = Process32First(snapshot, &mut entry).is_ok();
+            while more {
+                // `szExeFile` is a CHAR array; a NUL-terminated ASCII name.
+                let name: Vec<u8> = entry
+                    .szExeFile
+                    .iter()
+                    .take_while(|&&c| c != 0)
+                    .map(|&c| c as u8)
+                    .collect();
+                if name.eq_ignore_ascii_case(b"cargo.exe")
+                    || name.eq_ignore_ascii_case(b"rustc.exe")
+                {
+                    count += 1;
+                }
+                more = Process32Next(snapshot, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snapshot);
+            count
+        }
+    }
+}
+
+/// The picture both arms send: video-range NV12 at the link's size, the shape the compositor hands a
+/// Hardware link. The FFmpeg path takes `nv12` as it is, so the harness is not converting the full
+/// BGRA picture on the CPU for every frame.
+fn nv12_frames(w: u32, h: u32, count: usize) -> Vec<VideoFrame> {
+    let (wi, hi) = (w as usize, h as usize);
+    let mut out = Vec::with_capacity(count);
+    for k in 0..count {
+        let mut planes = vec![0u8; wi * hi * 3 / 2];
+        for y in 0..hi {
+            for x in 0..wi {
+                // A moving pattern: no two ticks are the same picture, so the sender's static check
+                // cannot turn 60 fps into one refresh a second.
+                planes[y * wi + x] = ((x * 3 + y * 2 + k * 17) & 0xff) as u8;
+            }
+        }
+        for i in 0..wi * hi / 4 {
+            planes[wi * hi + i * 2] = 90;
+            planes[wi * hi + i * 2 + 1] = 150;
+        }
+        let mut f = VideoFrame::from_nv12(w, h, Arc::new(planes));
+        f.nv12 = f.src_nv12.take();
+        out.push(f);
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Arm {
+    /// `set_gpu_frames` on (the compositor's adapter stands in for itself here: the default one).
+    gpu: bool,
+    /// Force the pre-L10 copy path (`gpu_path::force_copy_path`).
+    copy: bool,
+    /// Ring depth for this arm (`gpu_ring::set_slots_for_measurement`); `None` = the built default.
+    slots: Option<usize>,
+}
+
+impl Arm {
+    fn label(self) -> &'static str {
+        match (self.gpu, self.copy) {
+            (false, _) => "cpu",
+            (true, false) => "gpu",
+            (true, true) => "gpu-copy",
+        }
+    }
+
+    /// `cpu`, `gpu@6`, `gpu-copy@8`: the label plus the ring depth it ran with.
+    fn name(self) -> String {
+        match self.slots {
+            None => self.label().to_string(),
+            Some(n) => format!("{}@{n}", self.label()),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Run {
+    secs: f64,
+    displayed: u64,
+    decoded: u64,
+    dropped: u64,
+    pushed: u64,
+    sent: u64,
+    kbps: u32,
+    cpu_s: f64,
+    working_set_mb: f64,
+    /// Dedicated VRAM in use at the end of the arm, MB (the L10 copy's private target shows here).
+    vram_mb: f64,
+    /// The ring depth the decoder built (what `gpu_ring::slots()` said at construction).
+    slots: usize,
+    /// Pictures the receiver's timeline held (queue + the one showing), sampled every tick.
+    timeline_mean: f64,
+    timeline_max: u32,
+    /// The adaptive cap the receiver computed, and the p95 that produced it.
+    timeline_cap: u32,
+    timeline_p95_ms: f32,
+    /// Max depth in the second half of the window (steady state, after warm-up) and the number of
+    /// ticks where the timeline alone held enough pictures to fill the ring.
+    timeline_max_late: u32,
+    timeline_deep: u64,
+    /// Slot-busy events after the adaptive cap had converged to the floor (the first seconds of a
+    /// session run with the cap still descending from the ceiling, which is where bursts pin slots).
+    busy_after_cap: u64,
+    secs_after_cap: f64,
+    builds_max: usize,
+    gpu: Option<ferrous_link::gpu_path::GpuPathStatus>,
+}
+
+impl Run {
+    fn fps(&self) -> f64 {
+        self.displayed as f64 / self.secs.max(1e-9)
+    }
+
+    fn cpu_pct(&self) -> f64 {
+        self.cpu_s / self.secs.max(1e-9) * 100.0
+    }
+
+    /// Process CPU per displayed picture, ms.
+    fn cpu_ms_per_picture(&self) -> f64 {
+        self.cpu_s * 1000.0 / self.displayed.max(1) as f64
+    }
+
+    /// Share of the published pictures that went straight into a ring slot (L10), 0..1.
+    fn direct_ratio(&self) -> Option<f64> {
+        self.gpu.as_ref().and_then(|g| match g.direct + g.copies {
+            0 => None,
+            n => Some(g.direct as f64 / n as f64),
+        })
+    }
+
+    /// Pictures that found every slot held, per 1000 published pictures.
+    fn busy_per_1000(&self) -> f64 {
+        self.gpu.as_ref().map_or(0.0, |g| {
+            let published = g.on_gpu.max(1) as f64;
+            g.slot_busy as f64 * 1000.0 / published
+        })
+    }
+}
+
+/// One arm: a fresh sender and receiver, warmed up, then `secs` of the same 60 fps loop.
+#[cfg(windows)]
+fn run_arm(arm: Arm, secs: u64, size: (u32, u32), frames: &[VideoFrame]) -> Option<Run> {
+    use std::sync::atomic::Ordering;
+    ferrous_link::gpu_path::force_copy_path(arm.copy);
+    ferrous_link::gpu_ring::set_slots_for_measurement(arm.slots);
+    ferrous_link::set_gpu_frames(if arm.gpu {
+        ferrous_link::default_adapter_luid()
+    } else {
+        None
+    });
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        listener.local_addr().ok()?.port()
+    };
+    let ffmpeg = ferrous_encode::ffmpeg::locate("");
+    let sender = LinkSender::start(SenderConfig {
+        name: "l9-ab".into(),
+        codec: LinkCodec::Hardware {
+            encoder: "h264_nvenc".into(),
+            bitrate_kbps: 6000,
+            preset: 6,
+        },
+        width: size.0,
+        height: size.1,
+        fps: 60,
+        port,
+        pin: String::new(),
+        audio: false,
+        ffmpeg: ffmpeg.clone(),
+        external_stream: false,
+    })
+    .map_err(|e| eprintln!("{}: sender: {e:#}", arm.label()))
+    .ok()?;
+    let rx = ferrous_link::LinkReceiver::start(&format!("127.0.0.1:{port}"), "", ffmpeg, None);
+    let period = Duration::from_secs_f64(1.0 / 60.0);
+    let mut pushed = 0u64;
+    // Connect and get the first picture through the decoder before the clock starts: the first
+    // keyframe, the decoder's device and the conversion objects are setup, not cost under test.
+    let wait = Instant::now();
+    while sender.stats.clients.load(Ordering::Relaxed) == 0
+        || rx.stats.frames_displayed.load(Ordering::Relaxed) == 0
+    {
+        if wait.elapsed() > Duration::from_secs(20) {
+            eprintln!(
+                "{}: no receiver/picture after 20 s (clients {}, sent {}, received {}, decoded {}, \
+                 state {:?}, error {:?})",
+                arm.label(),
+                sender.stats.clients.load(Ordering::Relaxed),
+                sender.stats.frames_sent.load(Ordering::Relaxed),
+                rx.stats.frames_received.load(Ordering::Relaxed),
+                rx.stats.frames_decoded.load(Ordering::Relaxed),
+                rx.stats.session_state(),
+                rx.stats.error.lock().clone(),
+            );
+            return None;
+        }
+        sender.push_frame(&frames[(pushed as usize) % frames.len()]);
+        pushed += 1;
+        // Poll like the measured loop does: the timeline counts a consumer by its polls, and with
+        // none it trims the ring and never hands a picture out (`awaiting_picture`).
+        let _ = rx.latest_nv12_frame();
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    // Warm up: the first picture through the pacer is not the steady state (the timeline fills and
+    // drains once, the video processor and the ring are made here), and measuring that transient
+    // would charge it to every arm's "max depth".
+    let warm = Instant::now();
+    while warm.elapsed() < Duration::from_millis(1500) {
+        sender.push_frame(&frames[(pushed as usize) % frames.len()]);
+        pushed += 1;
+        let _ = rx.latest_nv12_frame();
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let base = (
+        rx.stats.frames_displayed.load(Ordering::Relaxed),
+        rx.stats.frames_decoded.load(Ordering::Relaxed),
+        rx.stats.frames_dropped.load(Ordering::Relaxed),
+        sender.stats.frames_sent.load(Ordering::Relaxed),
+    );
+    let ticks = secs * 60;
+    let start = Instant::now();
+    let cpu0 = host::cpu_seconds();
+    let mut working_set_peak = 0usize;
+    // VRAM sampled while the arm runs: the value at the end is taken after the pictures are dropped,
+    // and DXGI's current usage lags frees, so an end-of-run reading can be a slot or two low.
+    let mut vram_peak = 0.0f64;
+    let mut builds_max = 0usize;
+    // How many pictures the timeline holds: what actually pins ring slots (14.20).
+    let (mut timeline_sum, mut timeline_max, mut timeline_samples) = (0u64, 0u32, 0u64);
+    let (mut timeline_late_max, mut timeline_deep) = (0u32, 0u64);
+    let slots = ferrous_link::gpu_ring::slots();
+    // When the adaptive cap first reaches the floor, and the busy counter at that moment: it tells a
+    // transient (cap still descending from 32) from a steady-state cost.
+    let mut converged: Option<(u64, u64)> = None;
+    for i in 0..ticks {
+        let head = start + period * (i as u32 + 1);
+        sender.push_frame(&frames[(pushed as usize) % frames.len()]);
+        pushed += 1;
+        // What a GPU compositor does each render tick: take the NV12/shared picture, draw it, drop
+        // it. Nothing is drawn here, so what is left is the decoder's own cost in each arm.
+        let _ = rx.latest_nv12_frame();
+        let held = rx.stats.timeline_frames.load(Ordering::Relaxed);
+        timeline_sum += u64::from(held);
+        timeline_max = timeline_max.max(held);
+        timeline_samples += 1;
+        if i >= ticks / 2 {
+            timeline_late_max = timeline_late_max.max(held);
+        }
+        if held as usize >= slots && arm.gpu {
+            timeline_deep += 1;
+        }
+        if i % 6 == 0 {
+            if let Some((working, _)) = host::memory() {
+                working_set_peak = working_set_peak.max(working);
+            }
+        }
+        if i % 30 == 0 {
+            if let Some(usage) = ferrous_render::process_usage() {
+                vram_peak = vram_peak.max(usage.vram_mb());
+            }
+        }
+        if i % 60 == 0 {
+            builds_max = builds_max.max(host::build_processes());
+            if converged.is_none() && arm.gpu {
+                let cap = rx.stats.timeline_cap.load(Ordering::Relaxed);
+                if (1..=6).contains(&cap) {
+                    let busy = ferrous_link::gpu_path::statuses()
+                        .first()
+                        .map_or(0, |g| g.slot_busy);
+                    converged = Some((i, busy));
+                }
+            }
+        }
+        if let Some(left) = head.checked_duration_since(Instant::now()) {
+            std::thread::sleep(left);
+        }
+    }
+    let secs_ran = start.elapsed().as_secs_f64();
+    let cpu = host::cpu_seconds() - cpu0;
+    let gpu = ferrous_link::gpu_path::statuses().into_iter().next();
+    let (busy_after_cap, secs_after_cap) = match (converged, &gpu) {
+        (Some((tick, busy_then)), Some(g)) => (
+            g.slot_busy.saturating_sub(busy_then),
+            (ticks.saturating_sub(tick)) as f64 / 60.0,
+        ),
+        _ => (0, 0.0),
+    };
+    let run = Run {
+        secs: secs_ran,
+        displayed: rx.stats.frames_displayed.load(Ordering::Relaxed) - base.0,
+        decoded: rx.stats.frames_decoded.load(Ordering::Relaxed) - base.1,
+        dropped: rx.stats.frames_dropped.load(Ordering::Relaxed) - base.2,
+        pushed,
+        sent: sender.stats.frames_sent.load(Ordering::Relaxed) - base.3,
+        kbps: sender.stats.kbps.load(Ordering::Relaxed),
+        cpu_s: cpu,
+        working_set_mb: working_set_peak as f64 / (1024.0 * 1024.0),
+        vram_mb: vram_peak,
+        slots: ferrous_link::gpu_ring::slots(),
+        timeline_mean: timeline_sum as f64 / timeline_samples.max(1) as f64,
+        timeline_max,
+        timeline_cap: rx.stats.timeline_cap.load(Ordering::Relaxed),
+        timeline_p95_ms: rx.stats.timeline_cap_p95_us.load(Ordering::Relaxed) as f32 / 1000.0,
+        timeline_max_late: timeline_late_max,
+        timeline_deep,
+        busy_after_cap,
+        secs_after_cap,
+        builds_max,
+        gpu,
+    };
+    drop(rx);
+    drop(sender);
+    ferrous_link::gpu_path::force_copy_path(false);
+    ferrous_link::gpu_ring::set_slots_for_measurement(None);
+    ferrous_link::set_gpu_frames(None);
+    Some(run)
+}
+
+#[cfg(not(windows))]
+fn run_arm(_: Arm, _: u64, _: (u32, u32), _: &[VideoFrame]) -> Option<Run> {
+    None
+}
+
+fn print_run(arm: Arm, run: usize, of: u32, r: &Run) {
+    let contended = match r.builds_max {
+        0 => String::new(),
+        n => format!(" [contended: {n} cargo/rustc]"),
+    };
+    let (state, on_gpu, mem, direct, copies, busy, fails, rebuilds) = match &r.gpu {
+        Some(g) => (
+            g.state,
+            g.on_gpu,
+            g.in_memory,
+            g.direct,
+            g.copies,
+            g.slot_busy,
+            g.failures,
+            g.rebuilds,
+        ),
+        None => ("none", 0, 0, 0, 0, 0, 0, 0),
+    };
+    println!(
+        "{:<12} {run}/{of} {:>4.1}s | displayed {:>4} ({:>5.1}/s) decoded {:>4} dropped {:>3} | \
+         cpu {:>5.2}s ({:>5.1}% of a core){contended} | ws peak {:>6.0} MB vram {:>6.1} MB | \
+         sent {}/{} {} kbps | tl {:>4.1}/{:>2} cap {:>2} | \
+         gpu {state} on_gpu {on_gpu} mem {mem} direct {direct} copies {copies} busy {busy} \
+         fails {fails} rebuilds {rebuilds}",
+        arm.name(),
+        r.secs,
+        r.displayed,
+        r.fps(),
+        r.decoded,
+        r.dropped,
+        r.cpu_s,
+        r.cpu_pct(),
+        r.working_set_mb,
+        r.vram_mb,
+        r.sent,
+        r.pushed,
+        r.kbps,
+        r.timeline_mean,
+        r.timeline_max,
+        r.timeline_cap,
+    );
+}
+
+/// The A/B: `cpu` (one arm), then `gpu` and `gpu-copy` at every requested ring depth, interleaved run
+/// by run. With no depth list it is the 14.19 A/B at the built ring; with `4,6,8` it is 14.20's ring
+/// experiment.
+#[cfg(windows)]
+fn ab(secs: u64, runs: u32, size: (u32, u32), depths: &[Option<usize>]) -> i32 {
+    if !size.0.is_multiple_of(2) || !size.1.is_multiple_of(2) || size.0 < 64 || size.1 < 64 {
+        eprintln!(
+            "{}x{}: NV12 needs an even size and at least 64x64",
+            size.0, size.1
+        );
+        return 2;
+    }
+    if ferrous_link::default_adapter_luid().is_none() {
+        eprintln!("no adapter to publish on; this needs a machine with a GPU");
+        return 2;
+    }
+    let frames = nv12_frames(size.0, size.1, 8);
+    println!(
+        "link gpu A/B: {}x{} h264_nvenc 6000 kbps 60 fps, {secs} s per run, {runs} run(s) per arm",
+        size.0, size.1
+    );
+    println!(
+        "arms: cpu = GPU pictures off (staging copy + Map), gpu = on and blitted into the ring slot, \
+         gpu-copy = on with the pre-L10 copy forced; @N = a ring of N slots"
+    );
+    println!(
+        "one process holds the sender, the receiver and this loop; the encoder runs in FFmpeg's own \
+         process and is not counted\n"
+    );
+    // The cpu arm needs no ring, so it runs once; every GPU shape runs at every requested depth.
+    let mut arms = vec![Arm {
+        gpu: false,
+        copy: false,
+        slots: None,
+    }];
+    for depth in depths {
+        arms.push(Arm {
+            gpu: true,
+            copy: false,
+            slots: *depth,
+        });
+        arms.push(Arm {
+            gpu: true,
+            copy: true,
+            slots: *depth,
+        });
+    }
+    // Interleaved, not grouped by arm: other lanes compile on this box, and grouping would reward
+    // whichever arm happened to run during a quiet spell.
+    let mut results: Vec<(Arm, Vec<Run>)> = arms.iter().map(|a| (*a, Vec::new())).collect();
+    for run in 0..runs {
+        for (i, arm) in arms.iter().enumerate() {
+            match run_arm(*arm, secs, size, &frames) {
+                Some(r) => {
+                    print_run(*arm, run as usize + 1, runs, &r);
+                    results[i].1.push(r);
+                }
+                None => {
+                    eprintln!("{}: run {} produced no measurement", arm.name(), run + 1);
+                }
+            }
+        }
+    }
+    let mean = |runs: &[Run], f: fn(&Run) -> f64| -> Option<(f64, f64, f64)> {
+        if runs.is_empty() {
+            return None;
+        }
+        let v: Vec<f64> = runs.iter().map(f).collect();
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        Some((
+            mean,
+            v.iter().copied().fold(f64::MAX, f64::min),
+            v.iter().copied().fold(f64::MIN, f64::max),
+        ))
+    };
+    println!(
+        "\narm          cpu s (min..max)      % of a core          cpu ms/picture     direct %   \
+         busy/1000  timeline mean/max (cap)   vram MiB  slots"
+    );
+    for (arm, rs) in &results {
+        let cpu = mean(rs, |r| r.cpu_s);
+        let pct = mean(rs, |r| r.cpu_pct());
+        let per = mean(rs, |r| r.cpu_ms_per_picture());
+        let direct = mean(rs, |r| r.direct_ratio().unwrap_or(f64::NAN));
+        let busy = mean(rs, |r| r.busy_per_1000());
+        let tl_mean = mean(rs, |r| r.timeline_mean);
+        let vram = mean(rs, |r| r.vram_mb);
+        let cap = mean(rs, |r| f64::from(r.timeline_cap));
+        match (cpu, pct, per, direct, busy, tl_mean, vram, cap) {
+            (Some(c), Some(p), Some(m), Some(d), Some(b), Some(t), Some(v), Some(cp)) => println!(
+                "{:<12} {:>5.2} ({:.2}..{:.2})  {:>5.1} ({:.1}..{:.1})  {:>5.2} ({:.2}..{:.2})  \
+                 {:>6}  {:>8.1}  {:>5.1}/{:<2} ({:.0})  {:>6.1}  {}",
+                arm.name(),
+                c.0,
+                c.1,
+                c.2,
+                p.0,
+                p.1,
+                p.2,
+                m.0,
+                m.1,
+                m.2,
+                if d.0.is_nan() {
+                    "-".to_string()
+                } else {
+                    format!("{:.1}", d.0 * 100.0)
+                },
+                b.0,
+                t.0,
+                rs.iter().map(|r| r.timeline_max).max().unwrap_or(0),
+                cp.0,
+                v.0,
+                rs.first().map_or(0, |r| r.slots),
+            ),
+            _ => println!("{:<12} (no successful run)", arm.name()),
+        }
+    }
+    let of = |arm: Arm| -> Vec<Run> {
+        results
+            .iter()
+            .find(|(a, _)| *a == arm)
+            .map(|(_, rs)| rs.clone())
+            .unwrap_or_default()
+    };
+    let cpu_mean = mean(&of(arms[0]), |r| r.cpu_s);
+    let cpu_pics = mean(&of(arms[0]), |r| r.displayed as f64).map_or(1.0, |m| m.0.max(1.0));
+    for depth in depths {
+        let gpu = Arm {
+            gpu: true,
+            copy: false,
+            slots: *depth,
+        };
+        let Some(g) = mean(&of(gpu), |r| r.cpu_s) else {
+            continue;
+        };
+        let Some(c) = cpu_mean else { continue };
+        let delta = c.0 - g.0;
+        println!(
+            "\n{} vs cpu: {:+.2} s of process CPU per {} s run ({:+.2}% of a core), i.e. {:+.2} ms per \
+             displayed picture; direct {:.1} % of pictures, {:.0} slot-busy per 1000 ({} of them after \
+             the cap reached the floor, over {:.1} s), timeline held {:.1} on average, at most {} ({} in \
+             the second half), deep ticks {}; its adaptive cap {:.0} from a hand-off p95 of {:.1} ms",
+            gpu.name(),
+            -delta,
+            secs,
+            -delta / secs as f64 * 100.0,
+            -delta * 1000.0 / cpu_pics,
+            of(gpu)
+                .iter()
+                .filter_map(|r| r.direct_ratio())
+                .sum::<f64>()
+                / of(gpu).len().max(1) as f64
+                * 100.0,
+            mean(&of(gpu), |r| r.busy_per_1000()).map_or(0.0, |m| m.0),
+            of(gpu).iter().map(|r| r.busy_after_cap).max().unwrap_or(0),
+            of(gpu)
+                .iter()
+                .map(|r| r.secs_after_cap)
+                .fold(0.0, f64::max),
+            mean(&of(gpu), |r| r.timeline_mean).map_or(0.0, |m| m.0),
+            of(gpu).iter().map(|r| r.timeline_max).max().unwrap_or(0),
+            of(gpu)
+                .iter()
+                .map(|r| r.timeline_max_late)
+                .max()
+                .unwrap_or(0),
+            of(gpu).iter().map(|r| r.timeline_deep).max().unwrap_or(0),
+            mean(&of(gpu), |r| f64::from(r.timeline_cap)).map_or(0.0, |m| m.0),
+            mean(&of(gpu), |r| f64::from(r.timeline_p95_ms)).map_or(0.0, |m| m.0),
+        );
+    }
+    // The copy's measurable cost, at each depth: VRAM only (the copy is GPU work, not CPU).
+    for depth in depths {
+        let direct = Arm {
+            gpu: true,
+            copy: false,
+            slots: *depth,
+        };
+        let copy = Arm {
+            gpu: true,
+            copy: true,
+            slots: *depth,
+        };
+        let (Some(d), Some(c)) = (
+            mean(&of(direct), |r| r.vram_mb),
+            mean(&of(copy), |r| r.vram_mb),
+        ) else {
+            continue;
+        };
+        let (Some(dc), Some(cc)) = (mean(&of(direct), |r| r.cpu_s), mean(&of(copy), |r| r.cpu_s))
+        else {
+            continue;
+        };
+        println!(
+            "{}: forcing the pre-L10 copy costs {:+.1} MiB of dedicated VRAM ({:.1} vs {:.1} MiB) and \
+             {:+.2} s of process CPU per {} s (not a CPU cost: the copy is GPU work)",
+            copy.name(),
+            c.0 - d.0,
+            c.0,
+            d.0,
+            cc.0 - dc.0,
+            secs,
+        );
+    }
+    // What a slot costs in VRAM, measured: the deepest ring against the shallowest, and against the
+    // built default when it is in the list.
+    let depths_present: Vec<Option<usize>> = depths
+        .iter()
+        .copied()
+        .filter(|d| {
+            of(Arm {
+                gpu: true,
+                copy: false,
+                slots: *d,
+            })
+            .iter()
+            .any(|r| r.gpu.is_some())
+        })
+        .collect();
+    if depths_present.len() >= 2 {
+        let base = depths_present[0];
+        let base_vram = mean(
+            &of(Arm {
+                gpu: true,
+                copy: false,
+                slots: base,
+            }),
+            |r| r.vram_mb,
+        )
+        .map_or(0.0, |m| m.0);
+        let base_n = base.unwrap_or(ferrous_link::gpu_ring::SLOTS);
+        for d in &depths_present[1..] {
+            let vram = mean(
+                &of(Arm {
+                    gpu: true,
+                    copy: false,
+                    slots: *d,
+                }),
+                |r| r.vram_mb,
+            )
+            .map_or(0.0, |m| m.0);
+            let n = d.unwrap_or(ferrous_link::gpu_ring::SLOTS);
+            println!(
+                "ring {base_n} -> {n} slots: {:+.1} MiB of dedicated VRAM ({:+.2} MiB per slot)",
+                vram - base_vram,
+                (vram - base_vram) / (n.saturating_sub(base_n).max(1)) as f64,
+            );
+        }
+    }
+    println!(
+        "\nlimits - read before using these numbers:\n\
+         * one process: sender, receiver and the poll loop. The encoder is FFmpeg's child process and \
+         is not counted; the pipe write and this loop are, identically in every arm.\n\
+         * loopback: no PCIe share, no 1 GbE, no second clock. This shows the receiver-side decoder CPU \
+         and which path was taken. It does not show the 2070S's decode-engine cost, nor behaviour on \
+         a real network (jitter, retransmission, bufferbloat).\n\
+         * nothing is drawn: the GPU compositor's upload of NV12 planes (the fallback's other half) and \
+         the draw are absent, so the cpu arm is a floor, not the app's full cost.\n\
+         * absolute figures are [contended] when cargo/rustc ran during the arm; the on/off delta is \
+         the result."
+    );
+    if results.iter().all(|(_, rs)| rs.is_empty()) {
+        return 2;
+    }
+    // The gates of this harness: the gpu arms must really have kept pictures on the GPU (no
+    // read-back) and taken the direct blit, and a forced copy arm must have copied.
+    let gpu_ok = results
+        .iter()
+        .filter(|(a, _)| a.gpu && !a.copy)
+        .any(|(_, rs)| {
+            rs.iter()
+                .any(|r| r.gpu.as_ref().is_some_and(|g| g.on_gpu > 0))
+        });
+    let copies = results
+        .iter()
+        .filter(|(a, _)| a.copy)
+        .flat_map(|(_, rs)| rs.iter())
+        .count();
+    let copy_ok = results.iter().filter(|(a, _)| a.copy).any(|(_, rs)| {
+        rs.iter().any(|r| {
+            r.gpu
+                .as_ref()
+                .is_some_and(|g| g.copies > 0 && g.direct == 0)
+        })
+    });
+    if !gpu_ok {
+        eprintln!("no gpu arm kept a picture on the GPU (state/none); the A/B is not valid");
+        return 1;
+    }
+    if copies > 0 && !copy_ok {
+        eprintln!("the forced copy path did not report copies; its arm is not valid");
+        return 1;
+    }
+    0
+}
+
+#[cfg(not(windows))]
+fn ab(_: u64, _: u32, _: (u32, u32), _: &[Option<usize>]) -> i32 {
+    eprintln!("the GPU picture A/B is Windows only");
+    2
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("pixels");
@@ -401,6 +1175,30 @@ fn main() {
     let (cw, ch) = parse_size(args.get(3), (1920, 1080));
     let (w, h) = parse_size(args.get(4), (1280, 720));
     let code = match mode {
+        "ab" => {
+            // `link_gpu_bench ab [secs] [runs] [WxH] [slots]`: the receiver-side A/B (C8/L9 + L10) and
+            // the ring-depth experiment (14.20). `slots` is `4,6,8`; omitted = the built ring.
+            let secs = args
+                .get(1)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(10);
+            let runs = args.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(2);
+            let size = parse_size(args.get(3), (1920, 1080));
+            let depths: Vec<Option<usize>> = match args.get(4) {
+                Some(list) => list
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<usize>().ok())
+                    .filter(|n| (2..=16).contains(n))
+                    .map(Some)
+                    .collect(),
+                None => vec![None],
+            };
+            if depths.is_empty() {
+                eprintln!("no usable ring depth in that list (2..=16, e.g. 4,6,8)");
+                return;
+            }
+            ab(secs, runs, size, &depths)
+        }
         "pixels" => {
             let filter = match args.get(2).map(String::as_str).unwrap_or("auto") {
                 "auto" => None,
@@ -424,7 +1222,7 @@ fn main() {
             bench(path, chroma == "444", cw, ch, (w, h), secs)
         }
         other => {
-            eprintln!("unknown mode {other}: pixels|bench");
+            eprintln!("unknown mode {other}: pixels|bench|ab");
             2
         }
     };

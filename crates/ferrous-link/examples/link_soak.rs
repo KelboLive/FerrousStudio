@@ -59,15 +59,23 @@
 //!   orchestrator's "disconnect clears" check sees the stall too.
 //! * **L16** (a stalled picture orderer) is `orderer_stalls` + `orderer_stall_ms` on both roles: a
 //!   non-zero count means a worker died and the picture skipped ahead instead of freezing.
+//! * **C8/L9/L10** (Link pictures on the GPU, and the slot copy that is gone): the receiver's
+//!   `--gpu-frames` keeps hardware-link pictures on this machine's GPU (the default adapter stands in
+//!   for the compositor's) and polls them with `latest_nv12_frame`, which is what a GPU consumer
+//!   does. `latest_frame` takes a shared picture as pixels it cannot read, and correctly asks for
+//!   memory pictures instead. With `FERROUS_GPU_STATS=1` the decoder then logs one line every five
+//!   seconds: `link gpu: vp blits 1.00/frame, slot copies 0.00/frame, direct 1.00/frame, ...`.
+//!   Without the flag the receiver behaves exactly as before.
 
 // The state lines are one big `serde_json::json!` object; adding keys (L1/L6/L7/L8) pushes the
 // macro past the default expansion limit.
 #![recursion_limit = "256"]
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -128,6 +136,23 @@ struct Opts {
     /// not drawn, so the idle ring release and decode skip can be measured on one machine.
     pause_poll_at: f64,
     pause_poll_for: f64,
+    /// C8/L9: keep hardware-link pictures on this machine's GPU (the receiving side of the setting
+    /// the engine calls "Keep Link pictures on the GPU") and poll them as GPU pictures, so the path
+    /// can be measured without the app. Off by default: with it off the receiver behaves exactly as
+    /// before.
+    gpu_frames: bool,
+    /// L3 harness capability: hand the sender a CPU-built JFIF NV12 plane set (set on `VideoFrame`'s
+    /// `nv12` with `nv12_jfif`) instead of BGRA. `jpeg_source` classifies by the plane length, so it
+    /// takes the same `encode_jfif_nv12` path the engine's GPU compositor feeds: no GPU, no read-back.
+    nv12: bool,
+    /// Congestion exercise (receiver only): put a local token-bucket proxy on the sender→receiver
+    /// path at this kbit/s after `throttle_after` seconds for `throttle_for`, then release. 0 = off.
+    /// The reverse (receiver→sender) direction is unthrottled. Loopback never pushes back, so this
+    /// is the only way the adaptive controller's down/up steps and the write-stall gate are
+    /// exercised on one machine.
+    throttle_kbps: u64,
+    throttle_after: f64,
+    throttle_for: f64,
 }
 
 impl Default for Opts {
@@ -153,6 +178,11 @@ impl Default for Opts {
             animated_secs: 5.0,
             pause_poll_at: 0.0,
             pause_poll_for: 10.0,
+            gpu_frames: false,
+            nv12: false,
+            throttle_kbps: 0,
+            throttle_after: 20.0,
+            throttle_for: 45.0,
         }
     }
 }
@@ -293,6 +323,34 @@ impl Opts {
                         .map_err(|_| anyhow::anyhow!("--pause-poll-for must be a number"))?;
                     i += 2;
                 }
+                "--gpu-frames" => {
+                    o.gpu_frames = true;
+                    i += 1;
+                }
+                // Sender only: CPU-built JFIF NV12 planes (L3 path without a GPU).
+                "--nv12" => {
+                    o.nv12 = true;
+                    i += 1;
+                }
+                // Receiver only: a token-bucket proxy on the sender→receiver path.
+                "--throttle-kbps" => {
+                    o.throttle_kbps = needs(i + 1)?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--throttle-kbps must be an integer"))?;
+                    i += 2;
+                }
+                "--throttle-after" => {
+                    o.throttle_after = needs(i + 1)?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--throttle-after must be a number"))?;
+                    i += 2;
+                }
+                "--throttle-for" => {
+                    o.throttle_for = needs(i + 1)?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--throttle-for must be a number"))?;
+                    i += 2;
+                }
                 other => anyhow::bail!("unknown argument {other}"),
             }
         }
@@ -304,6 +362,23 @@ impl Opts {
             o.codec = parse_codec(&name)?;
             o.codec_name = name;
         }
+        // `--nv12` builds 4:2:0 JFIF planes (`w*h*3/2`); the 4:4:4 JPEG needs `w*h*3` and the other
+        // codecs do not read the planes at all. Refuse the mix instead of silently taking BGRA.
+        anyhow::ensure!(
+            !o.nv12
+                || matches!(
+                    o.codec,
+                    LinkCodec::Jpeg {
+                        full_chroma: false,
+                        ..
+                    }
+                ),
+            "--nv12 builds 4:2:0 planes; use jpeg85 or jpeg95 (not 4:4:4, lossless or hardware)"
+        );
+        anyhow::ensure!(
+            o.throttle_kbps == 0 || (o.throttle_after >= 0.0 && o.throttle_for > 0.0),
+            "--throttle-after must be >= 0 and --throttle-for > 0"
+        );
         anyhow::ensure!(o.width >= 16 && o.height >= 16, "frame size is too small");
         anyhow::ensure!(o.fps >= 1, "--fps must be at least 1");
         Ok(o)
@@ -358,6 +433,227 @@ fn animated_frames(w: u32, h: u32, count: usize) -> Vec<VideoFrame> {
 fn static_frame(w: u32, h: u32) -> VideoFrame {
     let tex = noise(w, h);
     picture(w, h, &tex, 0)
+}
+
+/// BGRA8 to a JFIF NV12 plane set: `w*h` luma bytes then `w*h/2` interleaved Cb/Cr, BT.601 **full
+/// range** (what `VideoFrame::nv12_jfif` promises), 2x2 chroma. This is a CPU conversion on purpose:
+/// `sender::jpeg_source` classifies by `nv12_jfif` + plane length, so the harness can exercise the
+/// same `encode_jfif_nv12` path the engine's GPU compositor feeds, with no GPU and no read-back.
+fn bgra_to_jfif_nv12(bgra: &[u8], w: usize, h: usize) -> Arc<Vec<u8>> {
+    debug_assert!(w.is_multiple_of(2) && h.is_multiple_of(2));
+    debug_assert_eq!(bgra.len(), w * h * 4);
+    let mut out = vec![0u8; w * h * 3 / 2];
+    let (luma, chroma) = out.split_at_mut(w * h);
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let (mut cb, mut cr) = (0.0f32, 0.0f32);
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let i = ((y + dy) * w + (x + dx)) * 4;
+                    let (b, g, r) = (bgra[i] as f32, bgra[i + 1] as f32, bgra[i + 2] as f32);
+                    let yv = 0.299 * r + 0.587 * g + 0.114 * b;
+                    luma[(y + dy) * w + (x + dx)] = yv.round().clamp(0.0, 255.0) as u8;
+                    cb += -0.168_736 * r - 0.331_264 * g + 0.5 * b + 128.0;
+                    cr += 0.5 * r - 0.418_688 * g - 0.081_312 * b + 128.0;
+                }
+            }
+            let i = (y / 2) * w + x;
+            chroma[i] = (cb / 4.0).round().clamp(0.0, 255.0) as u8;
+            chroma[i + 1] = (cr / 4.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Arc::new(out)
+}
+
+/// Attach the CPU NV12 planes when `--nv12` is on; the BGRA `data` stays as the fallback picture.
+fn maybe_nv12(mut frame: VideoFrame, nv12: bool) -> VideoFrame {
+    if nv12 {
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        frame.nv12 = Some(bgra_to_jfif_nv12(frame.data.as_slice(), w, h));
+        frame.nv12_jfif = true;
+    }
+    frame
+}
+
+// ---------------------------------------------------------------------------
+// Congestion exercise: a local token-bucket proxy on the sender->receiver path.
+//
+// `link_bench.rs` has the same mechanism (`Throttle`/`Proxy`/`throttle_forward`), but those are
+// private to that example. The two examples are separate crates, there is no shared module, and
+// `link_bench.rs` is owned by another lane, so the smallest equivalent is duplicated here rather
+// than edited into a shared file. The bucket is 100 ms of the rate (256 KB floor), one read/write
+// per 64 KB chunk, no per-byte work; when it runs dry it stops reading upstream, so the sender's
+// kernel send buffer fills and its writes genuinely block.
+// ---------------------------------------------------------------------------
+
+fn throttle_burst_bytes(kbps: u64) -> u64 {
+    ((kbps * 1000 / 8) / 10).max(256 * 1024)
+}
+
+struct LinkThrottle {
+    port: u16,
+    rate_bps: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LinkThrottle {
+    fn start(upstream: &str, kbps: u64) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let rate_bps = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let burst = throttle_burst_bytes(kbps);
+        let rate = rate_bps.clone();
+        let stopped = stop.clone();
+        let upstream = upstream.to_string();
+        let join = std::thread::Builder::new()
+            .name("link-soak-throttle".into())
+            .spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            let Ok(upstream_stream) = TcpStream::connect(&upstream) else {
+                                continue;
+                            };
+                            let _ = client.set_nodelay(true);
+                            let _ = upstream_stream.set_nodelay(true);
+                            let (Ok(client_rx), Ok(upstream_tx)) =
+                                (client.try_clone(), upstream_stream.try_clone())
+                            else {
+                                continue;
+                            };
+                            let forward_rate = rate.clone();
+                            let forward_stop = stopped.clone();
+                            std::thread::spawn(move || {
+                                throttle_forward(
+                                    upstream_tx,
+                                    client_rx,
+                                    forward_rate,
+                                    burst,
+                                    forward_stop,
+                                );
+                            });
+                            let reverse_stop = stopped.clone();
+                            std::thread::spawn(move || {
+                                relay_reverse(client, upstream_stream, reverse_stop);
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        Ok(Self {
+            port,
+            rate_bps,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    /// 0 = unlimited.
+    fn set_rate(&self, kbps: u64) {
+        self.rate_bps
+            .store(kbps.saturating_mul(1000) / 8, Ordering::Relaxed);
+    }
+}
+
+impl Drop for LinkThrottle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Wake a blocking accept; the loop also polls every 5 ms.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn throttle_forward(
+    mut from: TcpStream,
+    mut to: TcpStream,
+    rate: Arc<AtomicU64>,
+    burst: u64,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = from.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = to.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut tokens = burst as f64;
+    let mut last = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        };
+        let mut off = 0;
+        while off < n && !stop.load(Ordering::Relaxed) {
+            let rate_bps = rate.load(Ordering::Relaxed);
+            if rate_bps == 0 {
+                if to.write_all(&buf[off..n]).is_err() {
+                    return;
+                }
+                off = n;
+                tokens = burst as f64;
+                last = Instant::now();
+                continue;
+            }
+            let now = Instant::now();
+            tokens = (tokens + (now - last).as_secs_f64() * rate_bps as f64).min(burst as f64);
+            last = now;
+            if tokens < 1.0 {
+                let wait = ((1.0 - tokens) / rate_bps as f64).min(0.02);
+                std::thread::sleep(Duration::from_secs_f64(wait));
+                continue;
+            }
+            let take = ((n - off) as f64).min(tokens).floor().max(1.0) as usize;
+            if to.write_all(&buf[off..off + take]).is_err() {
+                return;
+            }
+            tokens -= take as f64;
+            off += take;
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Both);
+    let _ = from.shutdown(std::net::Shutdown::Both);
+}
+
+fn relay_reverse(mut from: TcpStream, mut to: TcpStream, stop: Arc<AtomicBool>) {
+    let _ = from.set_read_timeout(Some(Duration::from_secs(1)));
+    let mut buf = vec![0u8; 16 * 1024];
+    while !stop.load(Ordering::Relaxed) {
+        match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if to.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Both);
 }
 
 /// 440 Hz stereo, 48 kHz, at -14 dBFS: loud enough that the PCM path is real work, quiet enough not
@@ -480,10 +776,14 @@ fn run_sender(o: &Opts) -> anyhow::Result<()> {
         "width": w,
         "height": h,
         "fps": fps,
+        "nv12": o.nv12,
     }));
 
-    let static_base = static_frame(w, h);
-    let animated = animated_frames(w, h, 8);
+    let mut static_current = maybe_nv12(static_frame(w, h), o.nv12);
+    let animated: Vec<VideoFrame> = animated_frames(w, h, 8)
+        .into_iter()
+        .map(|f| maybe_nv12(f, o.nv12))
+        .collect();
     let frame_period = Duration::from_secs_f64(1.0 / fps as f64);
     let cycle = o.static_secs + o.animated_secs;
     let mut tone = Tone::new();
@@ -507,15 +807,19 @@ fn run_sender(o: &Opts) -> anyhow::Result<()> {
         let cycle_index = if cycle > 0.0 { (t / cycle) as u64 } else { 0 };
 
         if static_phase {
-            // The engine's static tick: same `Arc` every frame, one real redraw a second.
+            // The engine's static tick: one real redraw a second. Keep pushing *one* current frame
+            // between redraws (same `Arc`), then replace it with a fresh copy. Alternating a fresh
+            // copy and an older base would give the dispatcher two new identities per second and
+            // encode twice, which is a harness artifact, not the engine's one-encode-per-second.
             if now.duration_since(last_static_refresh) >= Duration::from_secs(1) {
-                let fresh = VideoFrame::new(w, h, (*static_base.data).clone());
-                sender.push_frame(&fresh);
+                let mut fresh = VideoFrame::new(w, h, (*static_current.data).clone());
+                fresh.nv12 = static_current.nv12.clone();
+                fresh.nv12_jfif = static_current.nv12_jfif;
+                static_current = fresh;
                 last_static_refresh = now;
                 static_refresh_pushes += 1;
-            } else {
-                sender.push_frame(&static_base);
             }
+            sender.push_frame(&static_current);
         } else if !animated.is_empty() {
             sender.push_frame(&animated[pushes as usize % animated.len()]);
         }
@@ -613,6 +917,12 @@ fn sender_line(
         "frames_sent": s.frames_sent.load(Ordering::Relaxed),
         "frames_dropped": s.frames_dropped.load(Ordering::Relaxed),
         "frames_skipped": s.frames_skipped.load(Ordering::Relaxed),
+        // L13: `frames_skipped` is the sum of these two, kept for old readers. They are
+        // `SenderStats`' own counters: `frames_skipped_in_flight` (the hand-over slot still held
+        // the previous picture, so this one never got a sequence) and `frames_encode_shed` (a
+        // queued picture displaced at the 2-picture JPEG cap; its sequence is answered empty).
+        "frames_skipped_in_flight": s.frames_skipped_in_flight.load(Ordering::Relaxed),
+        "frames_encode_shed": s.frames_encode_shed.load(Ordering::Relaxed),
         "frames_static_skipped": s.frames_static_skipped.load(Ordering::Relaxed),
         // L3: which encode path each picture took. gpu-yuv > 0 proves the zero-copy YCbCr path is
         // active; bgra > 0 is the fallback (scaled / 4:4:4 / no GPU YCbCr).
@@ -622,7 +932,21 @@ fn sender_line(
         "orderer_stalls": s.orderer_stalls.load(Ordering::Relaxed),
         "bytes_sent": s.bytes_sent.load(Ordering::Relaxed),
         "kbps": s.kbps.load(Ordering::Relaxed),
+        // L11: the adaptive quality band (the user's target is the ceiling, the floor is
+        // `adaptive_quality_floor(target)`) and the effective value the encoder is using right now.
+        // `quality` stays the effective value old readers already parse; the rest are additive.
         "quality": s.quality.load(Ordering::Relaxed),
+        "quality_target": s.quality_target.load(Ordering::Relaxed),
+        "quality_floor": s.quality_floor.load(Ordering::Relaxed),
+        "quality_down_steps": s.quality_down_steps.load(Ordering::Relaxed),
+        "quality_up_steps": s.quality_up_steps.load(Ordering::Relaxed),
+        // L11: what the socket actually accepted and how hard it pushed back. `wire_kbps` is the
+        // last window's written rate, `estimate_kbps` the sender's smoothed estimate, and
+        // `write_stall_ms` the longest single record write in the same window (its congestion
+        // signal, read by the adaptive controller).
+        "wire_kbps": s.wire_kbps.load(Ordering::Relaxed),
+        "estimate_kbps": s.estimate_kbps.load(Ordering::Relaxed),
+        "write_stall_ms": s.write_stall_ms.load(Ordering::Relaxed),
         // C2: 1 Hz sample of the per-client send queues. Bytes for the ordered queue (audio / the
         // Hardware stream), frames for the drop-newest video deques; `queue_bytes_max` is the
         // deepest single client, `queue_frames_max` the deepest sum; `queue_cuts` counts clients
@@ -636,6 +960,9 @@ fn sender_line(
         // honest worst-case backlog is queue_bytes + these, not queue_bytes alone.
         "kernel_sndbuf_bytes": s.kernel_sndbuf_bytes.load(Ordering::Relaxed),
         "kernel_rcvbuf_bytes": s.kernel_rcvbuf_bytes.load(Ordering::Relaxed),
+        // Mirror the receiver line: the same counters as one line, from `SenderStats::stats_line()`.
+        // Nothing is recomputed here; the soak can read the structured keys above or this string.
+        "stats_line": s.stats_line(),
         "pushes": pushes,
         "audio_pushes": audio_pushes,
         "static_refresh_pushes": static_refresh_pushes,
@@ -672,7 +999,42 @@ fn run_receiver(o: &Opts) -> anyhow::Result<()> {
         c2.fetch_add(1, Ordering::Relaxed);
         s2.fetch_add(pcm.len() as u64, Ordering::Relaxed);
     });
-    let rx = LinkReceiver::start(&o.target, &o.pin, ffmpeg, Some(sink));
+    // C8/L9: the engine hands the decoders the compositor's adapter; with no compositor here, the
+    // default adapter stands in for it. Set before the receiver starts, so the first picture is
+    // already decided with it.
+    if o.gpu_frames {
+        let luid = ferrous_link::default_adapter_luid();
+        ferrous_link::set_gpu_frames(luid);
+        eprintln!(
+            "link_soak: keeping hardware-link pictures on the GPU (adapter {luid:?}); poll them with \
+             FERROUS_GPU_STATS=1 for the per-frame counters"
+        );
+    }
+    // Congestion exercise: the receiver connects to a local proxy, which connects to the real
+    // sender. The proxy throttles only the sender->receiver direction; the reverse (PING/PONG) is
+    // unthrottled. It starts unlimited and is switched by the schedule below.
+    let throttle = if o.throttle_kbps > 0 {
+        let proxy = LinkThrottle::start(&o.target, o.throttle_kbps)?;
+        eprintln!(
+            "link_soak: throttle {} kbps after {:.1}s for {:.1}s on 127.0.0.1:{} (sender {}); \
+             release at {:.1}s",
+            o.throttle_kbps,
+            o.throttle_after,
+            o.throttle_for,
+            proxy.port,
+            o.target,
+            o.throttle_after + o.throttle_for
+        );
+        Some(proxy)
+    } else {
+        None
+    };
+    let target = if let Some(proxy) = &throttle {
+        format!("127.0.0.1:{}", proxy.port)
+    } else {
+        o.target.clone()
+    };
+    let rx = LinkReceiver::start(&target, &o.pin, ffmpeg, Some(sink));
     let mut log = StateLog::create(&o.state)?;
     let t0 = Instant::now();
     let period = Duration::from_secs_f64(1.0 / o.display_fps.max(1) as f64);
@@ -684,6 +1046,8 @@ fn run_receiver(o: &Opts) -> anyhow::Result<()> {
     let mut av: Vec<u32> = Vec::new();
     let mut disconnected_since: Option<Instant> = Some(Instant::now());
     let mut was_connected = false;
+    let mut throttle_on = false;
+    let mut throttle_off = false;
     // C5: a receiver that stops polling (an un-drawn source). The default (0) keeps polling every
     // tick, so the soak script's behaviour is unchanged.
     let mut poll_paused = false;
@@ -700,6 +1064,21 @@ fn run_receiver(o: &Opts) -> anyhow::Result<()> {
             break;
         }
         let elapsed = elapsed_ms as f64 / 1000.0;
+        if let Some(proxy) = &throttle {
+            if !throttle_on && elapsed >= o.throttle_after {
+                proxy.set_rate(o.throttle_kbps);
+                throttle_on = true;
+                eprintln!(
+                    "link_soak: throttle ON at {elapsed:.1}s ({} kbps)",
+                    o.throttle_kbps
+                );
+            }
+            if !throttle_off && elapsed >= o.throttle_after + o.throttle_for {
+                proxy.set_rate(0);
+                throttle_off = true;
+                eprintln!("link_soak: throttle OFF at {elapsed:.1}s (released)");
+            }
+        }
         let should_pause = o.pause_poll_at > 0.0
             && elapsed >= o.pause_poll_at
             && elapsed < o.pause_poll_at + o.pause_poll_for;
@@ -731,7 +1110,15 @@ fn run_receiver(o: &Opts) -> anyhow::Result<()> {
             rx.stats.session_state(),
             ferrous_link::LinkSession::Reconnecting | ferrous_link::LinkSession::Stopped
         );
-        let frame = if poll_paused { None } else { rx.latest_frame() };
+        let frame = if poll_paused {
+            None
+        } else if o.gpu_frames {
+            // C8/L9: a GPU consumer asks for the NV12/shared picture. `latest_frame` would take a
+            // shared one as pixels it cannot read, and (correctly) ask for memory pictures instead.
+            rx.latest_nv12_frame()
+        } else {
+            rx.latest_frame()
+        };
         if !poll_paused {
             counters.polls += 1;
         }
@@ -856,7 +1243,7 @@ fn receiver_line(
     } else {
         json!(event)
     };
-    json!({
+    let mut v = json!({
         "role": "receiver",
         "event": event,
         "wall_ms": wall_ms(),
@@ -940,7 +1327,24 @@ fn receiver_line(
         "handoff_age_ms_max": handoff_age.max_us as f64 / 1000.0,
         "picture_probe": probe,
         "stats_line": st.stats_line(),
-    })
+    });
+    // C8/L9/L10: with `--gpu-frames` the state line carries the decoder's GPU path, so a soak can
+    // read the counters (and the `link gpu:` line's numbers) without a logger. Every other run's
+    // line is unchanged.
+    if o.gpu_frames {
+        let paths = ferrous_link::gpu_path::statuses();
+        let p = paths.first();
+        v["gpu_state"] = json!(p.map_or("none", |p| p.state));
+        v["gpu_pictures_on_gpu"] = json!(p.map_or(0, |p| p.on_gpu));
+        v["gpu_pictures_in_memory"] = json!(p.map_or(0, |p| p.in_memory));
+        v["gpu_slot_copies"] = json!(p.map_or(0, |p| p.copies));
+        v["gpu_direct"] = json!(p.map_or(0, |p| p.direct));
+        v["gpu_slot_busy"] = json!(p.map_or(0, |p| p.slot_busy));
+        v["gpu_failures"] = json!(p.map_or(0, |p| p.failures));
+        v["gpu_rebuilds"] = json!(p.map_or(0, |p| p.rebuilds));
+        v["gpu_last_error"] = json!(p.and_then(|p| p.last_error.clone()));
+    }
+    v
 }
 
 fn run() -> anyhow::Result<()> {

@@ -33,6 +33,477 @@ pub struct SenderConfig {
     pub external_stream: bool,
 }
 
+// ---------------------------------------------------------------------------------------------
+// Settings hot-apply (AUDIT-LINK-FULL L14)
+// ---------------------------------------------------------------------------------------------
+
+/// One Link setting, as named by an [`ApplyReport`]: either applied to the running sender or a
+/// reason a restart is needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyField {
+    /// Audio on/off: `push_audio` stops/starts feeding the wire; a receiver plays whatever arrives.
+    Audio,
+    /// JPEG quality: read per picture, and the quantisation tables travel inside each JPEG, so a
+    /// receiver decodes the new quality without any wire field (no `PROTO_VERSION` change).
+    Quality,
+    /// The name receivers show — carried in the Hello and the discovery beacon.
+    Name,
+    /// The advertised frame rate — carried in the Hello.
+    Fps,
+    /// Wire picture size — carried in the Hello and baked into the encoders.
+    Size,
+    /// The listener's port.
+    Port,
+    /// The pairing PIN — per-connection key material.
+    Pin,
+    /// Codec kind, chroma layout, or a hardware encoder's bitrate/preset.
+    Codec,
+    /// Which encoder source feeds the sender (in-process GPU encoder vs FFmpeg).
+    EncoderSource,
+}
+
+impl ApplyField {
+    /// The field's name in the log line a settings apply writes.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Audio => "audio",
+            Self::Quality => "JPEG quality",
+            Self::Name => "name",
+            Self::Fps => "frame rate",
+            Self::Size => "picture size",
+            Self::Port => "port",
+            Self::Pin => "PIN",
+            Self::Codec => "codec",
+            Self::EncoderSource => "encoder source",
+        }
+    }
+}
+
+/// What a [`LinkSender::apply`] would do with a new [`SenderConfig`].
+///
+/// `hot` is applied in place, so every receiver stays connected. `rebuild` names each field that is
+/// a **session fact** and cannot change under live connections, with the reason; the caller restarts
+/// the sender for those (and the restart is what makes the change take effect).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApplyReport {
+    /// Fields applied to the running sender.
+    pub hot: Vec<ApplyField>,
+    /// Fields that need a restart, with why.
+    pub rebuild: Vec<(ApplyField, &'static str)>,
+}
+
+impl ApplyReport {
+    /// Whether the caller must replace the sender instead of keeping it.
+    pub fn needs_rebuild(&self) -> bool {
+        !self.rebuild.is_empty()
+    }
+
+    /// Nothing changed.
+    pub fn is_noop(&self) -> bool {
+        self.hot.is_empty() && self.rebuild.is_empty()
+    }
+
+    /// The one-line summary a soak/UI can show: `hot: JPEG quality; restart: codec (…)`.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.hot.is_empty() {
+            parts.push(format!(
+                "hot: {}",
+                self.hot
+                    .iter()
+                    .map(|f| f.label())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.rebuild.is_empty() {
+            parts.push(format!(
+                "restart: {}",
+                self.rebuild
+                    .iter()
+                    .map(|(f, why)| format!("{} ({why})", f.label()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        parts.join("; ")
+    }
+
+    /// Says what happened, once, at the level the outcome deserves: a hot apply is information (the
+    /// picture stays up), a restart is a warning because every receiver reconnects.
+    pub fn log(&self, name: &str) {
+        if self.is_noop() {
+            return;
+        }
+        if !self.hot.is_empty() {
+            log::info!(
+                "Ferrous Link \"{name}\": applied {} to the running sender; receivers stay connected",
+                self.hot
+                    .iter()
+                    .map(|f| f.label())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        for (field, why) in &self.rebuild {
+            log::warn!(
+                "Ferrous Link \"{name}\": {} cannot be applied live ({why}); the sender must be \
+                 restarted, which reconnects every receiver",
+                field.label()
+            );
+        }
+    }
+}
+
+/// The diff behind [`LinkSender::apply`]: which fields can change under live receivers and which are
+/// session facts. Split out so the table is testable without a socket.
+pub fn diff_config(old: &SenderConfig, new: &SenderConfig) -> ApplyReport {
+    let mut r = ApplyReport::default();
+    // Audio is just a gate on the sender's own feed and its ordered-queue budget.
+    if old.audio != new.audio {
+        r.hot.push(ApplyField::Audio);
+    }
+    match (&old.codec, &new.codec) {
+        (
+            LinkCodec::Jpeg {
+                quality: q0,
+                full_chroma: c0,
+            },
+            LinkCodec::Jpeg {
+                quality: q1,
+                full_chroma: c1,
+            },
+        ) => {
+            if c0 != c1 {
+                r.rebuild.push((
+                    ApplyField::Codec,
+                    "4:4:4 chroma changes the JPEG encoder and the GPU pass",
+                ));
+            } else if q0 != q1 {
+                r.hot.push(ApplyField::Quality);
+            }
+        }
+        (a, b) if a == b => {}
+        _ => r.rebuild.push((
+            ApplyField::Codec,
+            "the codec is built at start; switching it is a new session",
+        )),
+    }
+    if old.width != new.width || old.height != new.height {
+        r.rebuild.push((
+            ApplyField::Size,
+            "the wire size is in the Hello and baked into the encoders",
+        ));
+    }
+    if old.fps != new.fps {
+        r.rebuild.push((
+            ApplyField::Fps,
+            "the frame rate is in the Hello; the receiver's frame period and pacer are built from \
+             it, and there is no wire field to change it live",
+        ));
+    }
+    if old.port != new.port {
+        r.rebuild.push((
+            ApplyField::Port,
+            "the listener's port cannot change under live connections",
+        ));
+    }
+    if old.pin != new.pin {
+        r.rebuild.push((
+            ApplyField::Pin,
+            "the PIN is per-connection key material; a new one must re-pair every receiver",
+        ));
+    }
+    if old.name != new.name {
+        r.rebuild.push((
+            ApplyField::Name,
+            "the name is in the Hello and the discovery beacon, both sent at start",
+        ));
+    }
+    if old.external_stream != new.external_stream {
+        r.rebuild.push((
+            ApplyField::EncoderSource,
+            "it selects which encoder feeds the sender",
+        ));
+    }
+    if matches!(old.codec, LinkCodec::Hardware { .. }) && old.ffmpeg != new.ffmpeg {
+        r.rebuild.push((
+            ApplyField::EncoderSource,
+            "the encoder command is built at start",
+        ));
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bandwidth estimate and adaptive quality (AUDIT-LINK-FULL L11)
+// ---------------------------------------------------------------------------------------------
+
+/// The absolute floor of the adaptive quality band: even when the socket is saturated, the picture
+/// does not fall below this.
+pub const QUALITY_FLOOR: u8 = 55;
+/// How far below the user's setting the controller may go. The band is
+/// `[adaptive_quality_floor(target), target]`, so q92 can reach 67 and q85 can reach 60.
+const QUALITY_SPAN: u8 = 25;
+/// One congestion step down, in quality points: 92 → 85 is the first step the audit names.
+const QUALITY_DOWN_STEP: u8 = 7;
+/// One recovery step up. Slower than the step down, so a marginal link settles low instead of hunting.
+const QUALITY_UP_STEP: u8 = 3;
+/// Consecutive 1 Hz congested samples before a step down: a one-second hiccup is absorbed.
+const CONGESTED_TICKS: u32 = 2;
+/// Consecutive clean seconds required after a back-off before quality climbs at all.
+const CLEAN_HOLD_TICKS: u32 = 10;
+/// A single record write longer than this is the socket pushing back (soft signal).
+const BLOCK_SOFT_MS: u64 = 25;
+/// A write this long means the path cannot take a frame's worth of bytes in a frame period.
+const BLOCK_HARD_MS: u64 = 100;
+
+/// The lowest quality the adaptive controller may use when the user asked for `target`.
+///
+/// Never above the target (a user who chose q40 has nothing to give back) and never below
+/// [`QUALITY_FLOOR`].
+pub fn adaptive_quality_floor(target: u8) -> u8 {
+    target
+        .saturating_sub(QUALITY_SPAN)
+        .max(QUALITY_FLOOR)
+        .min(target)
+}
+
+/// Whether the adaptive controller runs: on for a JPEG link unless `FERROUS_LINK_ADAPT=0` (an
+/// operator escape hatch, and the switch a measurement can compare against). The estimate and the
+/// stats are recorded either way, so a disabled controller still publishes its bandwidth estimate.
+fn adapt_enabled() -> bool {
+    std::env::var_os("FERROUS_LINK_ADAPT").is_none_or(|v| v != "0" && !v.is_empty())
+}
+
+/// What one 1 Hz sample of the socket's own accounting says.
+///
+/// Filled from the sender's existing gauges: `delivered` is the delta of bytes the client writers
+/// actually accepted (`SenderStats::wire_bytes`, staged or written), `offered` the delta of bytes the
+/// broadcaster queued (`SenderStats::bytes_sent`), both per connected client; the queue terms are the
+/// depths [`sample_queues`] already reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SocketSample {
+    /// Bytes the client writers put on the wire this window, per client.
+    pub delivered_bps: f64,
+    /// Bytes the broadcaster offered this window, per client.
+    pub offered_bps: f64,
+    /// Longest a single record write blocked in this window, milliseconds.
+    pub blocked_ms: u64,
+    /// The **ordered queue** as a fraction of the codec's [`queue_budget`]. Staged record bytes
+    /// (`SenderStats::staged_bytes`) are deliberately not folded in — see
+    /// [`SenderStats::ordered_queue_frac`].
+    pub queue_frac: f64,
+    /// Every connected client's video deque is at [`VIDEO_QUEUE`] (the newest-wins path is shedding).
+    pub video_saturated: bool,
+}
+
+/// The controller's verdict for one sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Congestion {
+    /// The path is carrying what is offered with room to spare.
+    Clean,
+    /// Between the two thresholds: no evidence either way, so nothing moves (the dead band that
+    /// stops a link oscillating around a threshold).
+    Neutral,
+    /// The socket is pushing back.
+    Congested,
+}
+
+/// The sender's bandwidth estimate: a 1 Hz EWMA of what the socket accepted (and of what was
+/// offered), plus the classification the quality controller reads.
+///
+/// AUDIT-LINK-FULL L11: nothing used to read the rate the sender already measured. This is local-only
+/// by design — it sees the sender's own congestion (writes blocking, the queue growing), not the
+/// receiver's decode — so it needs no wire message and no `PROTO_VERSION` change.
+pub struct SocketEstimate {
+    delivered: f64,
+    offered: f64,
+}
+
+impl Default for SocketEstimate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SocketEstimate {
+    /// EWMA weight for a 1 Hz sample: ~3 s of memory. Long enough that one slow second does not move
+    /// the estimate, short enough that a sustained stall is visible in a few seconds.
+    pub const SMOOTHING: f64 = 0.3;
+
+    pub fn new() -> Self {
+        Self {
+            delivered: 0.0,
+            offered: 0.0,
+        }
+    }
+
+    /// Folds one window in. Call once per second, before [`SocketEstimate::classify`].
+    pub fn record(&mut self, s: &SocketSample) {
+        let a = Self::SMOOTHING;
+        self.delivered += a * (s.delivered_bps - self.delivered);
+        self.offered += a * (s.offered_bps - self.offered);
+    }
+
+    /// Smoothed bytes per second the socket accepted, per client.
+    pub fn delivered_bps(&self) -> f64 {
+        self.delivered
+    }
+
+    /// Smoothed bytes per second the broadcaster offered, per client.
+    pub fn offered_bps(&self) -> f64 {
+        self.offered
+    }
+
+    /// Classifies one sample with hysteresis: `Congested` needs a hard signal (a long write block, a
+    /// queue past half its budget, a saturated video deque *while* writes are slow, or the socket
+    /// falling well behind what is offered — including accepting nothing at all); `Clean` needs every
+    /// signal quiet. Anything between is `Neutral`, which the controller treats as "do nothing" — that
+    /// dead band is what keeps a marginal link from flapping between two qualities.
+    pub fn classify(&self, s: &SocketSample) -> Congestion {
+        // Nothing is being offered (no clients, or a static scene with no new pictures): no evidence
+        // either way. In particular an idle link must not climb, and must not be declared clean.
+        if self.offered <= 0.0 {
+            return Congestion::Neutral;
+        }
+        // Per second: a real gap, not the one-frame jitter between enqueue and write. `delivered` of
+        // zero (a write stuck in the kernel) is the largest gap there is.
+        let behind = self.offered > self.delivered * 1.5 + 256.0 * 1024.0;
+        // The hard form of the video signal is a saturated deque *while writes are slow*: a deque at
+        // its cap alone can be a short burst, but if the socket is also taking >25 ms to write, the
+        // pictures are being shed and the path cannot carry the offered quality.
+        let saturated_slow = s.video_saturated && s.blocked_ms >= BLOCK_SOFT_MS;
+        let hard =
+            s.blocked_ms >= BLOCK_HARD_MS || s.queue_frac >= 0.50 || saturated_slow || behind;
+        let soft =
+            s.blocked_ms >= BLOCK_SOFT_MS || s.queue_frac > 0.15 || s.video_saturated || behind;
+        if hard {
+            Congestion::Congested
+        } else if soft {
+            Congestion::Neutral
+        } else {
+            Congestion::Clean
+        }
+    }
+}
+
+/// The adaptive quality band: the user's setting is the ceiling, [`adaptive_quality_floor`] the floor,
+/// and the controller walks inside it with hysteresis.
+///
+/// Steps down after [`CONGESTED_TICKS`] consecutive congested seconds, by [`QUALITY_DOWN_STEP`]; a
+/// `Neutral` sample resets both streaks, so an alternating signal never moves quality at all. It only
+/// climbs after [`CLEAN_HOLD_TICKS`] consecutive clean seconds, then by [`QUALITY_UP_STEP`] a second.
+/// `Neutral` samples between steps keep it planted, which is what makes a link that sits on a
+/// threshold settle rather than oscillate.
+pub struct QualityState {
+    adaptive: bool,
+    target: AtomicU8,
+    effective: AtomicU8,
+    floor: AtomicU8,
+    down_streak: AtomicU32,
+    clean_streak: AtomicU32,
+    down_steps: AtomicU64,
+    up_steps: AtomicU64,
+}
+
+impl QualityState {
+    /// `adaptive = false` pins `effective` to `target` (the controller is off), which is what
+    /// `FERROUS_LINK_ADAPT=0` and the non-JPEG codecs use.
+    pub fn new(target: u8, adaptive: bool) -> Self {
+        Self {
+            adaptive,
+            target: AtomicU8::new(target),
+            effective: AtomicU8::new(target),
+            floor: AtomicU8::new(adaptive_quality_floor(target)),
+            down_streak: AtomicU32::new(0),
+            clean_streak: AtomicU32::new(0),
+            down_steps: AtomicU64::new(0),
+            up_steps: AtomicU64::new(0),
+        }
+    }
+
+    /// The quality the user set (the band's ceiling).
+    pub fn target(&self) -> u8 {
+        self.target.load(Ordering::Relaxed)
+    }
+
+    /// The quality the encoder should use right now.
+    pub fn effective(&self) -> u8 {
+        self.effective.load(Ordering::Relaxed)
+    }
+
+    /// The lowest quality the controller may use at the current target.
+    pub fn floor(&self) -> u8 {
+        self.floor.load(Ordering::Relaxed)
+    }
+
+    pub fn down_steps(&self) -> u64 {
+        self.down_steps.load(Ordering::Relaxed)
+    }
+
+    pub fn up_steps(&self) -> u64 {
+        self.up_steps.load(Ordering::Relaxed)
+    }
+
+    /// The user changed the slider: the new setting wins immediately (a restart of the back-off,
+    /// not a gradual transition), and the band is rebuilt around it.
+    pub fn set_target(&self, target: u8) {
+        self.target.store(target, Ordering::Relaxed);
+        self.floor
+            .store(adaptive_quality_floor(target), Ordering::Relaxed);
+        self.effective.store(target, Ordering::Relaxed);
+        self.down_streak.store(0, Ordering::Relaxed);
+        self.clean_streak.store(0, Ordering::Relaxed);
+    }
+
+    /// One 1 Hz controller tick; returns the effective quality afterwards.
+    pub fn tick(&self, c: Congestion) -> u8 {
+        let target = self.target.load(Ordering::Relaxed);
+        let floor = self.floor.load(Ordering::Relaxed);
+        if !self.adaptive || target <= floor {
+            self.effective.store(target, Ordering::Relaxed);
+            return target;
+        }
+        match c {
+            Congestion::Congested => {
+                self.clean_streak.store(0, Ordering::Relaxed);
+                let n = self.down_streak.load(Ordering::Relaxed).saturating_add(1);
+                self.down_streak.store(n, Ordering::Relaxed);
+                if n >= CONGESTED_TICKS {
+                    self.down_streak.store(0, Ordering::Relaxed);
+                    let cur = self.effective.load(Ordering::Relaxed);
+                    let next = cur.saturating_sub(QUALITY_DOWN_STEP).max(floor);
+                    if next < cur {
+                        self.effective.store(next, Ordering::Relaxed);
+                        self.down_steps.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Congestion::Clean => {
+                self.down_streak.store(0, Ordering::Relaxed);
+                let n = self.clean_streak.load(Ordering::Relaxed).saturating_add(1);
+                let cur = self.effective.load(Ordering::Relaxed);
+                if cur < target && n > CLEAN_HOLD_TICKS {
+                    let next = (cur + QUALITY_UP_STEP).min(target);
+                    self.effective.store(next, Ordering::Relaxed);
+                    self.up_steps.fetch_add(1, Ordering::Relaxed);
+                    // One step per clean second after the hold, not a burst.
+                    self.clean_streak.store(CLEAN_HOLD_TICKS, Ordering::Relaxed);
+                } else {
+                    self.clean_streak.store(n, Ordering::Relaxed);
+                }
+            }
+            Congestion::Neutral => {
+                // The dead band: no evidence, so nothing moves and no streak survives it.
+                self.down_streak.store(0, Ordering::Relaxed);
+                self.clean_streak.store(0, Ordering::Relaxed);
+            }
+        }
+        self.effective.load(Ordering::Relaxed)
+    }
+}
+
 /// How a JPEG worker can encode one frame.
 enum JpegSource<'a> {
     /// The GPU's YCbCr, exactly at the Link's size and chroma layout: compress it directly.
@@ -90,19 +561,92 @@ pub struct SenderCodec {
 #[derive(Default)]
 pub struct SenderStats {
     pub clients: AtomicU32,
+    /// TCP connections the accept loop has taken since start. Counted at `accept`, before the
+    /// handshake, so it is the join-attempt number: `clients` is how many of them completed. C14 uses
+    /// it to time the accept wake-up without a receiver handshake in the measurement.
+    pub connections: AtomicU64,
     pub frames_sent: AtomicU64,
     /// Frames a receiver couldn't take in time (per receiver, summed).
     pub frames_dropped: AtomicU64,
     /// Frames skipped because the encoder was still busy.
+    ///
+    /// The **sum** of [`SenderStats::frames_skipped_in_flight`] and
+    /// [`SenderStats::frames_encode_shed`]. It is kept as one number so the soak's
+    /// `frames_skipped > 0` gate and the summary table do not change meaning; the two named
+    /// counters say *which* drop happened (AUDIT-LINK-FULL L13).
     pub frames_skipped: AtomicU64,
+    /// Pictures the one-frame hand-over slot was still holding when the engine offered the next
+    /// one: the encoder never asked for this picture (it had not picked the previous one up yet).
+    /// The frame never got a sequence number, so nothing downstream expects it. Half of
+    /// [`SenderStats::frames_skipped`] (AUDIT-LINK-FULL L13, the "the consumer never asked" event).
+    pub frames_skipped_in_flight: AtomicU64,
+    /// Pictures that had already been queued for an encode worker and were displaced by a newer
+    /// picture because the JPEG job queue ([`JPEG_JOB_QUEUE`]) was full. The dropped sequence is
+    /// answered with an empty entry so the wire order still advances. The other half of
+    /// [`SenderStats::frames_skipped`] (AUDIT-LINK-FULL L13, the "queued picture replaced" event).
+    pub frames_encode_shed: AtomicU64,
     /// FFmpeg Hardware path: frames not fed to the encoder because the picture had not changed.
     /// A still image used to be re-encoded at the full Link frame rate; now only the once-a-second
     /// refresh (and real changes) reach FFmpeg, so this counts the work that no longer happens.
     pub frames_static_skipped: AtomicU64,
     pub bytes_sent: AtomicU64,
-    /// JPEG quality in use.
+    /// JPEG quality the encoder is using **right now**: the user's setting, or below it while the
+    /// adaptive controller backs off under congestion (AUDIT-LINK-FULL L11).
     pub quality: AtomicU32,
     pub kbps: AtomicU32,
+
+    /// Bytes **accepted by the record layer** (framing included), summed over clients, counted by the
+    /// writer threads when `MessageWriter::send` returned (AUDIT-LINK-FULL L11).
+    /// [`SenderStats::bytes_sent`] is what the broadcaster *offered*; this is what the writer took —
+    /// the numerator of the bandwidth estimate, and the number that falls when a socket blocks.
+    ///
+    /// The record layer batches: an audio record is staged until the next picture (or the 20 ms hold /
+    /// the 64 KB cap), so at any instant `staged_bytes` is the part of this count that is not yet on
+    /// the wire. The cumulative count is unchanged at quiescence; the instant lags by the staged
+    /// batch. (The staged figure also carries each record's 16-byte AEAD tag on an encrypted link,
+    /// which this counter has never included, so the difference is a tag per staging record.)
+    pub wire_bytes: AtomicU64,
+    /// Record bytes the writer has accepted but **not yet written to the socket**: the record layer
+    /// stages an audio record until the next picture (or `protocol::BATCH_MAX_HOLD` /
+    /// `protocol::BATCH_MAX_BYTES`). Summed over clients and updated per message, so it is a **live**
+    /// gauge, not the 1 Hz sample [`SenderStats::queue_bytes`] is.
+    ///
+    /// A **picture is never staged**: every `VIDEO`/`STREAM`/`REPEAT` record closes the batch and is
+    /// written by the same `send`, so there is no "a frame is staged" state to publish. What is staged
+    /// is audio plus its framing/tag, and it is exactly what [`SenderStats::queue_bytes`] stopped
+    /// counting when the record left the ordered queue — so `queue_bytes + staged_bytes` is the honest
+    /// app-side backlog, and `wire_bytes` minus it is what has been written (short by the AEAD tags
+    /// `wire_bytes` has never counted).
+    ///
+    /// **Not** part of the congestion classifier: [`SenderStats::ordered_queue_frac`] deliberately
+    /// ignores it. A staged batch is normal batching (≤ 64 KB, typically one or two 10 ms audio
+    /// chunks), and summing that across up to four clients into a budget that is per client would make
+    /// a healthy link look congested.
+    pub staged_bytes: AtomicU64,
+    /// The deepest one client's staged batch seen since start, bytes (live, like
+    /// [`SenderStats::staged_bytes`]; the per-client analogue of `queue_bytes_max`).
+    pub staged_bytes_max: AtomicU64,
+    /// The last window's wire rate, kbit/s, summed over clients.
+    pub wire_kbps: AtomicU32,
+    /// The sender's bandwidth estimate: smoothed per-client wire rate, kbit/s (1 Hz EWMA of
+    /// [`SenderStats::wire_bytes`] over the connected clients). L11's missing number.
+    pub estimate_kbps: AtomicU32,
+    /// Longest a single record write blocked in the last window, ms. The socket's own congestion
+    /// signal, and what the adaptive controller reads.
+    pub write_stall_ms: AtomicU32,
+    /// Accumulator for [`SenderStats::write_stall_ms`]: the longest single write of the current
+    /// window, µs. The bandwidth meter reads and resets it once a second.
+    pub max_write_us: AtomicU64,
+    /// The user's requested JPEG quality (the setting).
+    pub quality_target: AtomicU32,
+    /// The lowest quality the adaptive controller may use at the current target
+    /// ([`adaptive_quality_floor`]): `target - 25`, never below [`QUALITY_FLOOR`], never above the
+    /// target.
+    pub quality_floor: AtomicU32,
+    /// Controller transitions since start: steps down under congestion, steps back up in recovery.
+    /// A soak can see a link that hunts instead of settling by comparing the two.
+    pub quality_down_steps: AtomicU64,
+    pub quality_up_steps: AtomicU64,
     /// JPEGs made straight from the GPU's YCbCr (no BGRA read-back, no colour conversion).
     pub frames_from_gpu_yuv: AtomicU64,
     /// JPEGs that could **not** take that path and were encoded from a BGRA copy instead: the GPU's
@@ -166,6 +710,20 @@ pub struct SenderStats {
 }
 
 impl SenderStats {
+    /// The ordered queue as a fraction of the ordered-queue budget — the congestion classifier's
+    /// input (AUDIT-LINK-FULL L11).
+    ///
+    /// **Staged record bytes are deliberately excluded** ([`SenderStats::staged_bytes`]): they are an
+    /// audio record waiting for the next picture (≤ 64 KB per client, normally one or two 10 ms
+    /// chunks), which is normal batching, not evidence that the socket is blocking. The classifier
+    /// compares a sum over clients with a **per-client** budget, so folding up to four clients' staged
+    /// batches in could cross the 50 % line with nothing wrong; the staged gauge is published
+    /// separately so `queue_bytes + staged_bytes` still shows the real app backlog. This function is
+    /// the single place that decision lives, so it can be pinned by a test.
+    pub fn ordered_queue_frac(&self, budget: u64) -> f64 {
+        self.queue_bytes.load(Ordering::Relaxed) as f64 / budget.max(1) as f64
+    }
+
     /// The codec facts this sender was started with, or `None` before [`LinkSender::start`] published
     /// them. Cheap: five relaxed atomic loads; read it from a UI timer, not the send path.
     pub fn codec(&self) -> Option<SenderCodec> {
@@ -182,18 +740,30 @@ impl SenderStats {
     /// for the `FERROUS_PERF_LOG` timer. Formats (allocates) only when called.
     pub fn stats_line(&self) -> String {
         format!(
-            "clients {} | sent {} dropped {} skipped {} static {} | {} kbps | quality {} | queue {} KB (max/client {} KB) / {} video (max {}) | kernel buffers {} / {} KB | gpu-yuv {} bgra {} | orderer stalls {}",
+            "clients {} | joins {} | sent {} dropped {} skipped {} (in-flight {} shed {}) static {} | {} kbps | quality {} of {} (floor {}, steps {}/{}) | wire {} kbps (est {} kbps/client, stall {} ms) | queue {} KB (max/client {} KB) / {} video (max {}) | staged {} KB (max/client {} KB) | kernel buffers {} / {} KB | gpu-yuv {} bgra {} | orderer stalls {}",
             self.clients.load(Ordering::Relaxed),
+            self.connections.load(Ordering::Relaxed),
             self.frames_sent.load(Ordering::Relaxed),
             self.frames_dropped.load(Ordering::Relaxed),
             self.frames_skipped.load(Ordering::Relaxed),
+            self.frames_skipped_in_flight.load(Ordering::Relaxed),
+            self.frames_encode_shed.load(Ordering::Relaxed),
             self.frames_static_skipped.load(Ordering::Relaxed),
             self.kbps.load(Ordering::Relaxed),
             self.quality.load(Ordering::Relaxed),
+            self.quality_target.load(Ordering::Relaxed),
+            self.quality_floor.load(Ordering::Relaxed),
+            self.quality_down_steps.load(Ordering::Relaxed),
+            self.quality_up_steps.load(Ordering::Relaxed),
+            self.wire_kbps.load(Ordering::Relaxed),
+            self.estimate_kbps.load(Ordering::Relaxed),
+            self.write_stall_ms.load(Ordering::Relaxed),
             self.queue_bytes.load(Ordering::Relaxed) / 1024,
             self.queue_bytes_max.load(Ordering::Relaxed) / 1024,
             self.queue_frames.load(Ordering::Relaxed),
             self.queue_frames_max.load(Ordering::Relaxed),
+            self.staged_bytes.load(Ordering::Relaxed) / 1024,
+            self.staged_bytes_max.load(Ordering::Relaxed) / 1024,
             self.kernel_sndbuf_bytes.load(Ordering::Relaxed) / 1024,
             self.kernel_rcvbuf_bytes.load(Ordering::Relaxed) / 1024,
             self.frames_from_gpu_yuv.load(Ordering::Relaxed),
@@ -275,6 +845,17 @@ fn publish_facts(stats: &SenderStats, cfg: &SenderConfig, queue_budget: u64) {
     stats.width.store(cfg.width, Ordering::Relaxed);
     stats.height.store(cfg.height, Ordering::Relaxed);
     stats.fps.store(cfg.fps, Ordering::Relaxed);
+    // L11/L14: the quality the encoder starts with, the user's setting and the adaptive band's floor,
+    // so a UI can say "85 of 92 (floor 67)" from the first tick.
+    if let LinkCodec::Jpeg { quality, .. } = &cfg.codec {
+        stats.quality.store(*quality as u32, Ordering::Relaxed);
+        stats
+            .quality_target
+            .store(*quality as u32, Ordering::Relaxed);
+        stats
+            .quality_floor
+            .store(adaptive_quality_floor(*quality) as u32, Ordering::Relaxed);
+    }
 }
 
 /// FFmpeg Hardware path: how often an unchanged picture is re-sent. One per second keeps the
@@ -307,6 +888,23 @@ struct JpegJob {
     /// see, so the trimmer never drops it. (Dropping it would leave a new receiver waiting for the
     /// static refresh's next real picture, up to a second.)
     must_send: bool,
+}
+
+/// Count one picture the sender's newest-wins hand-over dropped: the frame channel's single slot
+/// still held the previous picture, so the encoder never asked for this one (L13). The total moves
+/// with the named counter so `frames_skipped` stays the sum the soak gates on.
+fn record_ingest_skip(stats: &SenderStats) {
+    stats
+        .frames_skipped_in_flight
+        .fetch_add(1, Ordering::Relaxed);
+    stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count one picture the JPEG job queue shed: it had already been queued for a worker and a newer
+/// picture displaced it at the cap (L13). The total moves here too.
+fn record_encode_shed(stats: &SenderStats) {
+    stats.frames_encode_shed.fetch_add(1, Ordering::Relaxed);
+    stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Queues `job` for an encoder worker, dropping the **oldest droppable** picture when more than
@@ -349,15 +947,26 @@ type Clients = Arc<Mutex<Vec<Client>>>;
 
 pub struct LinkSender {
     pub port: u16,
+    /// Loopback address of this sender's own listener, used to wake a blocked accept on stop (C14).
+    wake_addr: SocketAddr,
     pub stats: Arc<SenderStats>,
-    /// See [`queue_budget`]: the ordered-queue cap for this codec/bitrate.
-    queue_budget: u64,
+    /// See [`queue_budget`]: the ordered-queue cap for this codec/bitrate. It moves with a hot
+    /// audio on/off ([`LinkSender::apply`]) because audio is part of the budget.
+    queue_budget: Arc<AtomicU64>,
     frames: Sender<(VideoFrame, u64)>,
     clients: Clients,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     encoder_proc: Option<Arc<Mutex<Child>>>,
     external: Option<Sender<Vec<u8>>>,
+    /// The config this sender was started with (and that [`LinkSender::apply`] diffs against). Behind
+    /// a mutex only because `apply` is `&self`: a sender lives in an `Arc` shared with the engine's
+    /// audio feed and its stats readers.
+    config: Mutex<SenderConfig>,
+    /// JPEG only: the user's quality and the adaptive controller's effective value (L11/L14).
+    quality: Option<Arc<QualityState>>,
+    /// Audio on/off, checked per chunk so it can change under live receivers (L14).
+    audio: Arc<AtomicBool>,
 }
 
 /// Reads the chunks sent through a channel as one byte stream (the in-process encoder's MPEG-TS).
@@ -624,6 +1233,28 @@ fn sample_queues(clients: &Clients, stats: &SenderStats) {
     stats.queue_frames_max.fetch_max(frames, Ordering::Relaxed);
 }
 
+/// Folds one client writer's staged-batch change into the sender-wide gauge.
+///
+/// `staged_bytes` is the sum over clients at **every instant**, not a 1 Hz sample: a staged batch
+/// lives for ~10–30 ms (until the next picture, the hold or the byte cap), which a once-a-second
+/// sample would usually miss. `before` is this client's contribution currently in the gauge (the
+/// writer tracks it locally), so the update is exactly `after - before` — negative when a write
+/// flushed. Concurrent writers only add their own deltas, so the sum stays exact.
+fn account_staged(stats: &SenderStats, before: usize, after: usize) {
+    if after >= before {
+        stats
+            .staged_bytes
+            .fetch_add((after - before) as u64, Ordering::Relaxed);
+    } else {
+        stats
+            .staged_bytes
+            .fetch_sub((before - after) as u64, Ordering::Relaxed);
+    }
+    stats
+        .staged_bytes_max
+        .fetch_max(after as u64, Ordering::Relaxed);
+}
+
 /// Ports senders have just released (see [`LinkSender::start`]).
 fn released() -> &'static Mutex<Vec<(u16, Instant)>> {
     static R: std::sync::OnceLock<Mutex<Vec<(u16, Instant)>>> = std::sync::OnceLock::new();
@@ -673,17 +1304,31 @@ impl LinkSender {
             }
         };
         let port = listener.local_addr()?.port();
-        listener.set_nonblocking(true)?;
+        // C14: a blocking accept, woken by a loopback connection when the sender stops. The old loop
+        // polled a non-blocking listener every 30 ms, so a joining receiver waited a uniform 0-30 ms
+        // (mean 15 ms) before its handshake even started. `wake_addr` is what `Drop` connects to.
+        let wake_addr = SocketAddr::from(([127, 0, 0, 1], port));
         let stats = Arc::new(SenderStats::default());
         let clients: Clients = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let force_key = Arc::new(AtomicBool::new(false));
-        // The ordered queue's cap is derived from this Link's codec/bitrate (`queue_budget`).
-        let queue_budget = queue_budget(&cfg);
+        // The ordered queue's cap is derived from this Link's codec/bitrate (`queue_budget`). It is
+        // shared because a hot audio on/off changes the audio term of that budget (L14).
+        let queue_budget = Arc::new(AtomicU64::new(queue_budget(&cfg)));
         // Publish the fixed facts once, so the UI can name the codec and compare the live queue
         // gauge against the budget the sender actually enforces (AUDIT-LINK C2 / the receiver-side
         // telemetry pass).
-        publish_facts(&stats, &cfg, queue_budget);
+        publish_facts(&stats, &cfg, queue_budget.load(Ordering::Relaxed));
+        // A JPEG link's quality can change under live receivers (L14) and be moved by the adaptive
+        // controller (L11). The other codecs have no quality knob, so they carry no state.
+        let quality_state = match &cfg.codec {
+            LinkCodec::Jpeg { quality, .. } => {
+                Some(Arc::new(QualityState::new(*quality, adapt_enabled())))
+            }
+            _ => None,
+        };
+        // Hot-applied per chunk, instead of restarting the sender (L14).
+        let audio = Arc::new(AtomicBool::new(cfg.audio));
         let perf_name = cfg.name.clone();
         // The PAKE runs per connection with fresh ephemeral secrets; the record keys are derived
         // from its session key, so a reused key (and nonce sequence) cannot happen.
@@ -731,6 +1376,14 @@ impl LinkSender {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, addr)) => {
+                            // C14: this is the loopback wake `Drop` sends so a blocked accept returns
+                            // now rather than when the next receiver happens to connect. It is not a
+                            // join: close it and leave.
+                            if stop.load(Ordering::Relaxed) {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                break;
+                            }
+                            stats.connections.fetch_add(1, Ordering::Relaxed);
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
                             if let Err(refused) = handshakes.check(addr.ip()) {
@@ -759,6 +1412,7 @@ impl LinkSender {
                                             tx_cipher,
                                             stats,
                                             addr,
+                                            force_key.clone(),
                                         ) {
                                             log::info!("Ferrous Link: receiver {addr} connected");
                                             force_key.store(true, Ordering::Relaxed);
@@ -845,10 +1499,10 @@ impl LinkSender {
                 (None, None)
             };
         match cfg.codec.clone() {
-            LinkCodec::Jpeg {
-                quality,
-                full_chroma,
-            } => {
+            LinkCodec::Jpeg { full_chroma, .. } => {
+                let qstate = quality_state
+                    .clone()
+                    .expect("a JPEG link has quality state");
                 // obs-teleport's design: several workers each encode a whole
                 // frame, so throughput scales with cores while every frame
                 // is one simple JPEG; an orderer sends them strictly in order.
@@ -968,13 +1622,19 @@ impl LinkSender {
                     )?);
                 }
                 let (stats, force_key) = (stats.clone(), force_key.clone());
-                stats.quality.store(quality as u32, Ordering::Relaxed);
+                let qstate = qstate.clone();
+                stats
+                    .quality
+                    .store(qstate.effective() as u32, Ordering::Relaxed);
                 threads.push(thread::Builder::new().name("link-dispatch".into()).spawn(
                     move || {
-                        let q = quality;
                         let mut last: Option<Arc<Vec<u8>>> = None;
                         for (seq, (f, ts)) in frames_rx.into_iter().enumerate() {
                             let seq = seq as u64;
+                            // L11/L14: read the live quality *per picture*, so a settings apply and
+                            // the adaptive controller both take effect on the next frame instead of
+                            // needing the sender restarted (and every receiver reconnected).
+                            let q = qstate.effective();
                             // `ts` is when the engine offered the frame (push_frame), not when it
                             // reached this dispatcher: the receiver's `latency_ms` now includes the
                             // one-frame queue wait here. It still cannot measure from capture - a
@@ -1019,7 +1679,7 @@ impl LinkSender {
                                     // pictures after it stay in order; an empty body is skipped.
                                     let _ =
                                         done_tx.send((dropped.seq, Vec::new(), Video::Independent));
-                                    stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
+                                    record_encode_shed(&stats);
                                 }
                                 // If this fails the channel is full, i.e. there are already more
                                 // pending tokens than queued jobs, so a worker will take this one.
@@ -1285,7 +1945,7 @@ impl LinkSender {
                     Box::new(stdout)
                 };
                 let (clients, stats) = (clients.clone(), stats.clone());
-                let budget = queue_budget;
+                let budget = queue_budget.clone();
                 threads.push(thread::Builder::new().name("link-stream".into()).spawn(
                     move || {
                         let mut buf = vec![0u8; 64 * 1024];
@@ -1331,7 +1991,13 @@ impl LinkSender {
                                         v.append(&mut j);
                                         v
                                     });
-                                    broadcast_stream(&clients, &stats, budget, all, join);
+                                    broadcast_stream(
+                                        &clients,
+                                        &stats,
+                                        budget.load(Ordering::Relaxed),
+                                        all,
+                                        join,
+                                    );
                                 }
                             }
                         }
@@ -1340,9 +2006,13 @@ impl LinkSender {
             }
         }
 
-        // Bandwidth meter.
+        // Bandwidth meter: the sender's rate, its **bandwidth estimate**, and the adaptive quality
+        // controller (AUDIT-LINK-FULL L11). One thread, one 1 Hz tick; nothing here is on the send
+        // path.
         {
             let (stats, stop, queue_clients) = (stats.clone(), stop.clone(), clients.clone());
+            let budget = queue_budget.clone();
+            let qstate = quality_state.clone();
             threads.push(thread::spawn(move || {
                 // Mirrors the receiver's opt-in perf line. `frames_static_skipped` is the number
                 // that shows the FFmpeg Hardware path is now skipping a still picture.
@@ -1350,15 +2020,77 @@ impl LinkSender {
                     std::env::var_os("FERROUS_PERF_LOG").is_some_and(|v| !v.is_empty() && v != "0");
                 let mut last_line = Instant::now();
                 let mut last = 0u64;
+                let mut last_wire = 0u64;
+                let mut estimate = SocketEstimate::new();
                 while !stop.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_secs(1));
+                    // C14: wake every 100 ms so a stop joins this thread in ~100 ms instead of up to a
+                    // full second. The sample cadence is still 1 Hz.
+                    for _ in 0..10 {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     // C2: the send-queue gauge shares this tick (it is already a 1 Hz sample).
                     sample_queues(&queue_clients, &stats);
-                    let now = stats.bytes_sent.load(Ordering::Relaxed);
+                    let clients = stats.clients.load(Ordering::Relaxed).max(1) as f64;
+                    let sent = stats.bytes_sent.load(Ordering::Relaxed);
+                    let wire = stats.wire_bytes.load(Ordering::Relaxed);
                     stats
                         .kbps
-                        .store(((now - last) * 8 / 1000) as u32, Ordering::Relaxed);
-                    last = now;
+                        .store(((sent - last) * 8 / 1000) as u32, Ordering::Relaxed);
+                    stats
+                        .wire_kbps
+                        .store(((wire - last_wire) * 8 / 1000) as u32, Ordering::Relaxed);
+                    let blocked_ms = stats.max_write_us.swap(0, Ordering::Relaxed) / 1000;
+                    stats
+                        .write_stall_ms
+                        .store(blocked_ms.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+                    let sample = SocketSample {
+                        // Per client: two receivers cost two writes of the same picture, and the
+                        // estimate is about the path, not the fan-out.
+                        delivered_bps: (wire - last_wire) as f64 / clients,
+                        offered_bps: (sent - last) as f64 / clients,
+                        blocked_ms,
+                        // The ordered queue only. `staged_bytes` is published for the UI/soak but
+                        // deliberately kept out here: see `SenderStats::ordered_queue_frac`.
+                        queue_frac: stats.ordered_queue_frac(budget.load(Ordering::Relaxed)),
+                        video_saturated: stats.clients.load(Ordering::Relaxed) > 0
+                            && stats.queue_frames.load(Ordering::Relaxed)
+                                >= stats
+                                    .clients
+                                    .load(Ordering::Relaxed)
+                                    .saturating_mul(VIDEO_QUEUE as u32),
+                    };
+                    last = sent;
+                    last_wire = wire;
+                    estimate.record(&sample);
+                    stats.estimate_kbps.store(
+                        (estimate.delivered_bps() * 8.0 / 1000.0) as u32,
+                        Ordering::Relaxed,
+                    );
+                    // A link with nobody watching offers nothing: no evidence for the controller to
+                    // act on, so leave the picture quality alone until a receiver is back.
+                    if let Some(q) = &qstate {
+                        if stats.clients.load(Ordering::Relaxed) > 0
+                            && (sample.offered_bps > 0.0 || sample.delivered_bps > 0.0)
+                        {
+                            q.tick(estimate.classify(&sample));
+                            stats.quality.store(q.effective() as u32, Ordering::Relaxed);
+                            stats
+                                .quality_floor
+                                .store(q.floor() as u32, Ordering::Relaxed);
+                            stats
+                                .quality_down_steps
+                                .store(q.down_steps(), Ordering::Relaxed);
+                            stats
+                                .quality_up_steps
+                                .store(q.up_steps(), Ordering::Relaxed);
+                        }
+                    }
                     if perf_log
                         && stats.clients.load(Ordering::Relaxed) > 0
                         && last_line.elapsed() >= Duration::from_secs(5)
@@ -1372,6 +2104,7 @@ impl LinkSender {
 
         Ok(Self {
             port,
+            wake_addr,
             stats,
             queue_budget,
             frames: frames_tx,
@@ -1380,6 +2113,9 @@ impl LinkSender {
             threads,
             encoder_proc,
             external,
+            config: Mutex::new(cfg),
+            quality: quality_state,
+            audio,
         })
     }
 
@@ -1391,6 +2127,79 @@ impl LinkSender {
     /// Whether anyone is connected (an in-process encoder can skip work while nobody watches).
     pub fn has_clients(&self) -> bool {
         self.stats.clients.load(Ordering::Relaxed) > 0
+    }
+
+    /// The config this sender is running with. A settings apply diffs the new value against this.
+    pub fn config(&self) -> SenderConfig {
+        self.config.lock().clone()
+    }
+
+    /// Whether audio is currently sent (hot-applied; the engine can use it to decide whether its
+    /// mixer subscription is still needed).
+    pub fn audio_enabled(&self) -> bool {
+        self.audio.load(Ordering::Relaxed)
+    }
+
+    /// Applies a new settings value to the **running** sender (AUDIT-LINK-FULL L14).
+    ///
+    /// Quality and audio on/off are hot-applied: the JPEG dispatcher reads the quality per picture
+    /// and [`LinkSender::push_audio`] checks the audio gate per chunk, so every receiver stays
+    /// connected. A receiver needs no wire field to decode the new quality — a JPEG carries its own
+    /// quantisation tables, so `PROTO_VERSION` does not move.
+    ///
+    /// Every session fact — codec/chroma/bitrate/preset, wire size, frame rate, port, PIN, name,
+    /// encoder source — is named in [`ApplyReport::rebuild`] with the reason; nothing is half-applied
+    /// when one of those changed. The caller keeps the sender when `needs_rebuild()` is false and
+    /// replaces it when it is true (the engine's `sync_links` is the call site).
+    pub fn apply(&self, next: &SenderConfig) -> ApplyReport {
+        let mut cfg = self.config.lock();
+        let report = diff_config(&cfg, next);
+        if report.needs_rebuild() {
+            // No partial apply: the restart the caller is about to do carries every change.
+            report.log(&cfg.name);
+            return report;
+        }
+        if report.hot.contains(&ApplyField::Audio) {
+            self.audio.store(next.audio, Ordering::Relaxed);
+            // Audio is part of the ordered queue's budget, so it moves with the flag.
+            let budget = queue_budget(next);
+            self.queue_budget.store(budget, Ordering::Relaxed);
+            self.stats
+                .queue_budget_bytes
+                .store(budget, Ordering::Relaxed);
+        }
+        if report.hot.contains(&ApplyField::Quality) {
+            if let (LinkCodec::Jpeg { quality, .. }, Some(q)) = (&next.codec, &self.quality) {
+                // The user's new setting wins immediately; the controller rebuilds its band around it
+                // and backs off again only if the socket is still congested.
+                q.set_target(*quality);
+            }
+        }
+        self.publish_quality();
+        report.log(&cfg.name);
+        *cfg = next.clone();
+        report
+    }
+
+    /// Publishes the quality band and its transition counters (stats readers only; cheap).
+    fn publish_quality(&self) {
+        if let Some(q) = &self.quality {
+            self.stats
+                .quality
+                .store(q.effective() as u32, Ordering::Relaxed);
+            self.stats
+                .quality_target
+                .store(q.target() as u32, Ordering::Relaxed);
+            self.stats
+                .quality_floor
+                .store(q.floor() as u32, Ordering::Relaxed);
+            self.stats
+                .quality_down_steps
+                .store(q.down_steps(), Ordering::Relaxed);
+            self.stats
+                .quality_up_steps
+                .store(q.up_steps(), Ordering::Relaxed);
+        }
     }
 
     /// Offers a frame; skipped if the encoder is still busy with the last one.
@@ -1415,12 +2224,17 @@ impl LinkSender {
         if let Err(TrySendError::Full(_)) =
             self.frames.try_send((frame.clone(), protocol::now_us()))
         {
-            self.stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
+            record_ingest_skip(&self.stats);
         }
     }
 
     /// Interleaved 48 kHz stereo f32, sent as 16-bit PCM.
     pub fn push_audio(&self, samples: &[f32]) {
+        // Hot-applied (L14): turning audio off stops the chunks here, without a restart. The engine's
+        // feed thread may keep calling; this is the one gate that matters.
+        if !self.audio.load(Ordering::Relaxed) {
+            return;
+        }
         if self.stats.clients.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -1432,7 +2246,7 @@ impl LinkSender {
         broadcast(
             &self.clients,
             &self.stats,
-            self.queue_budget,
+            self.queue_budget.load(Ordering::Relaxed),
             protocol::frame(kind::AUDIO, &payload),
         );
     }
@@ -1441,6 +2255,10 @@ impl LinkSender {
 impl Drop for LinkSender {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // C14: the accept thread is blocked in `accept()`, so waking it is the stop signal: one
+        // loopback connection makes accept return immediately, the stop check discards it and the
+        // thread leaves. Bounded so a wedged socket cannot hold the drop.
+        let _ = TcpStream::connect_timeout(&self.wake_addr, Duration::from_millis(100));
         // Let go of the in-process encoder's channel, so it sees the Link is gone once the reader ends.
         self.external = None;
         for c in self.clients.lock().drain(..) {
@@ -1520,6 +2338,7 @@ fn add_client(
     mut tx_cipher: Cipher,
     stats: Arc<SenderStats>,
     addr: SocketAddr,
+    force_key: Arc<AtomicBool>,
 ) -> bool {
     protocol::tune_socket(&stream);
     // What the kernel actually gave this connection (AUDIT-LINK-FULL L1): the app-level queue is not
@@ -1551,10 +2370,14 @@ fn add_client(
     {
         let (queued, video, wake_self, alive) =
             (queued.clone(), video.clone(), wake.clone(), alive.clone());
+        let wstats = stats.clone();
         thread::Builder::new()
             .name("link-send".into())
             .spawn(move || {
                 let mut w = protocol::MessageWriter::new(writer);
+                // This client's share of `staged_bytes`, as the gauge currently holds it (see
+                // `account_staged`).
+                let mut staged_in_gauge = 0usize;
                 loop {
                     // Ordered messages (audio, stream, pongs) go first; then
                     // the newest video frame, if one is waiting.
@@ -1583,11 +2406,28 @@ fn add_client(
                             Err(_) => break,
                         },
                     };
+                    // L11: the socket's own accounting. `wire_bytes` counts records the record layer
+                    // accepted, and a write that takes noticeably longer than a frame's worth of
+                    // bytes is the congestion signal the quality controller reads. The record layer
+                    // batches, so `staged` is what it has not put on the socket yet (audio waiting
+                    // for the next picture, normally); publishing it keeps the gauge honest about the
+                    // record that has already left the ordered queue.
+                    let started = Instant::now();
                     if w.send(&mut tx_cipher, &body).is_err() {
                         break;
                     }
+                    let wrote_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    wstats.max_write_us.fetch_max(wrote_us, Ordering::Relaxed);
+                    let staged = w.staged_len();
+                    account_staged(&wstats, staged_in_gauge, staged);
+                    staged_in_gauge = staged;
+                    wstats
+                        .wire_bytes
+                        .fetch_add(body.len() as u64 + 4, Ordering::Relaxed);
                 }
                 alive.store(false, Ordering::Relaxed);
+                // This client's staged bytes (if any) are no longer waiting for anything.
+                account_staged(&wstats, staged_in_gauge, 0);
                 let _ = w.into_inner().shutdown(Shutdown::Both);
             })
             .ok();
@@ -1618,6 +2458,15 @@ fn add_client(
             };
             last_rx = Instant::now();
             let Ok(body) = rx_cipher.open(raw) else { break };
+            if body.first() == Some(&kind::WANT_KEY) {
+                // C5(b): the receiver idled and its delta chain is broken, so its next picture must
+                // start a new one. One keyframe serves every client (the encoder's next picture),
+                // the same lever a joining receiver pulls — a peer that does not know this kind
+                // simply never sends it, and one that sends it to an old build is ignored there.
+                force_key.store(true, Ordering::Relaxed);
+                log::debug!("Ferrous Link: {addr} asked for a keyframe after idling");
+                continue;
+            }
             if body.first() == Some(&kind::PING) && body.len() >= 9 {
                 let mut p = body[1..9].to_vec();
                 p.extend_from_slice(&protocol::now_us().to_be_bytes());
@@ -1906,6 +2755,72 @@ mod tests {
         assert!(queue.is_empty());
     }
 
+    /// L13: the two events behind `frames_skipped` are separate counters. The one-frame hand-over
+    /// slot (the encoder never asked for the picture) and the JPEG job queue (a queued picture was
+    /// replaced) each move only their own number, and the total stays their sum for the soak's gate.
+    #[test]
+    fn the_two_skip_events_count_separately_and_still_sum() {
+        // The real hand-over path: one slot, a receiver connected, nothing draining it.
+        let (client, _queue, _woken) = test_client();
+        let (frames, _frames_rx) = crossbeam_channel::bounded(1);
+        let stats = Arc::new(SenderStats::default());
+        stats.clients.store(1, Ordering::Relaxed);
+        let sender = LinkSender {
+            port: 0,
+            wake_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+            stats: stats.clone(),
+            queue_budget: Arc::new(AtomicU64::new(0)),
+            frames,
+            clients: Arc::new(Mutex::new(vec![client])),
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+            encoder_proc: None,
+            external: None,
+            config: Mutex::new(SenderConfig {
+                name: "Skip counters".into(),
+                codec: LinkCodec::Jpeg {
+                    quality: 85,
+                    full_chroma: false,
+                },
+                width: 2,
+                height: 2,
+                fps: 60,
+                port: 0,
+                pin: String::new(),
+                audio: false,
+                ffmpeg: PathBuf::from("ffmpeg"),
+                external_stream: false,
+            }),
+            quality: None,
+            audio: Arc::new(AtomicBool::new(false)),
+        };
+        let frame = VideoFrame::new(2, 2, vec![9u8; 2 * 2 * 4]);
+        sender.push_frame(&frame); // fills the slot
+        sender.push_frame(&frame); // still full: the encoder never asked for this one
+        assert_eq!(stats.frames_skipped_in_flight.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            stats.frames_encode_shed.load(Ordering::Relaxed),
+            0,
+            "a hand-over skip is not a queue shed"
+        );
+        assert_eq!(stats.frames_skipped.load(Ordering::Relaxed), 1);
+
+        // The queued-picture path (what the dispatcher does when `push_jpeg_job` sheds one).
+        record_encode_shed(&stats);
+        assert_eq!(stats.frames_encode_shed.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            stats.frames_skipped_in_flight.load(Ordering::Relaxed),
+            1,
+            "a queue shed is not a hand-over skip"
+        );
+        assert_eq!(
+            stats.frames_skipped.load(Ordering::Relaxed),
+            stats.frames_skipped_in_flight.load(Ordering::Relaxed)
+                + stats.frames_encode_shed.load(Ordering::Relaxed),
+            "the total is still the sum the soak gates on"
+        );
+    }
+
     /// C4: the refresh a just-joined client needs is never the picture that is dropped.
     #[test]
     fn a_join_refresh_is_never_dropped() {
@@ -1980,5 +2895,704 @@ mod tests {
             src_nv12: None,
         };
         assert!(matches!(jpeg_source(&f, 64, 32, false), JpegSource::Empty));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // L14: settings hot-apply
+    // -----------------------------------------------------------------------------------------
+
+    fn link_cfg(name: &str, quality: u8) -> SenderConfig {
+        SenderConfig {
+            name: name.into(),
+            codec: LinkCodec::Jpeg {
+                quality,
+                full_chroma: false,
+            },
+            width: 320,
+            height: 180,
+            fps: 30,
+            port: 0,
+            pin: String::new(),
+            audio: true,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            external_stream: false,
+        }
+    }
+
+    /// A high-detail picture, so a quality change visibly changes the encoded size.
+    fn noisy_frame(seed: u32) -> VideoFrame {
+        let (w, h) = (320u32, 180u32);
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        let mut x = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        for px in data.as_chunks_mut::<4>().0 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            px.copy_from_slice(&[(x >> 24) as u8, (x >> 16) as u8, (x >> 8) as u8, 255]);
+        }
+        VideoFrame::new(w, h, data)
+    }
+
+    /// Pushes distinct pictures until the receiver has one (the Link receiver is a real one).
+    fn wait_for_picture(s: &LinkSender, r: &crate::LinkReceiver, secs: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        let mut seed = 1u32;
+        while Instant::now() < end {
+            s.push_frame(&noisy_frame(seed));
+            seed = seed.wrapping_add(1);
+            thread::sleep(Duration::from_millis(20));
+            if r.latest_frame().is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Mean wire bytes per *sent* picture over `n` distinct pictures.
+    fn bytes_per_sent_picture(s: &LinkSender, r: &crate::LinkReceiver, n: u64) -> u64 {
+        let b0 = s.stats.bytes_sent.load(Ordering::Relaxed);
+        let f0 = s.stats.frames_sent.load(Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(8);
+        let mut seed = 10_000u32;
+        while s.stats.frames_sent.load(Ordering::Relaxed) < f0 + n && Instant::now() < end {
+            s.push_frame(&noisy_frame(seed));
+            seed = seed.wrapping_add(1);
+            thread::sleep(Duration::from_millis(15));
+            // Keep the receiver draining so a full timeline cannot back-pressure anything.
+            let _ = r.latest_frame();
+        }
+        let bytes = s.stats.bytes_sent.load(Ordering::Relaxed) - b0;
+        let frames = s.stats.frames_sent.load(Ordering::Relaxed) - f0;
+        assert!(frames > 0, "no picture was sent at all");
+        bytes / frames
+    }
+
+    /// L14's table: quality and audio are hot; every session fact is not, and says why.
+    #[test]
+    fn the_settings_diff_names_what_is_hot_and_what_needs_a_restart() {
+        let base = link_cfg("Table", 92);
+
+        // Identical: nothing.
+        assert!(diff_config(&base, &base.clone()).is_noop());
+
+        // Quality only: hot, no restart.
+        let mut q = base.clone();
+        q.codec = LinkCodec::Jpeg {
+            quality: 70,
+            full_chroma: false,
+        };
+        let r = diff_config(&base, &q);
+        assert_eq!(r.hot, vec![ApplyField::Quality]);
+        assert!(!r.needs_rebuild());
+
+        // Audio on/off: hot, no restart.
+        let mut a = base.clone();
+        a.audio = false;
+        let r = diff_config(&base, &a);
+        assert_eq!(r.hot, vec![ApplyField::Audio]);
+        assert!(!r.needs_rebuild());
+
+        // Full chroma changes the encoder and the GPU pass: a restart.
+        let mut c = base.clone();
+        c.codec = LinkCodec::Jpeg {
+            quality: 92,
+            full_chroma: true,
+        };
+        assert!(diff_config(&base, &c).needs_rebuild());
+
+        // A codec switch: a restart, and the field is named.
+        let mut codec = base.clone();
+        codec.codec = LinkCodec::Lossless;
+        let r = diff_config(&base, &codec);
+        assert!(r.rebuild.iter().any(|(f, _)| *f == ApplyField::Codec));
+        assert!(r.hot.is_empty());
+
+        // The frame rate is in the Hello: a restart, not a hot apply.
+        let mut fps = base.clone();
+        fps.fps = 60;
+        let r = diff_config(&base, &fps);
+        assert_eq!(r.hot, vec![]);
+        assert!(r
+            .rebuild
+            .iter()
+            .any(|(f, why)| *f == ApplyField::Fps && why.contains("Hello")));
+
+        // Port, size, PIN, name: each a restart.
+        for (field, mutate) in [
+            (
+                ApplyField::Port,
+                Box::new(|c: &mut SenderConfig| c.port = 47_999) as Box<dyn Fn(&mut SenderConfig)>,
+            ),
+            (
+                ApplyField::Size,
+                Box::new(|c: &mut SenderConfig| c.width = 640),
+            ),
+            (
+                ApplyField::Pin,
+                Box::new(|c: &mut SenderConfig| c.pin = "1234".into()),
+            ),
+            (
+                ApplyField::Name,
+                Box::new(|c: &mut SenderConfig| c.name = "Other".into()),
+            ),
+            (
+                ApplyField::EncoderSource,
+                Box::new(|c: &mut SenderConfig| c.external_stream = true),
+            ),
+        ] {
+            let mut next = base.clone();
+            mutate(&mut next);
+            let r = diff_config(&base, &next);
+            assert!(
+                r.rebuild.iter().any(|(f, _)| *f == field),
+                "{} must need a restart: {:?}",
+                field.label(),
+                r
+            );
+        }
+    }
+
+    /// L14's headline: a quality change reaches the running encoder, the receiver never reconnects,
+    /// and the pictures really do get smaller (the encode path used the new value).
+    #[test]
+    fn a_quality_change_applies_without_a_reconnect() {
+        let base = link_cfg("Hot quality", 92);
+        let s = LinkSender::start(base.clone()).expect("sender");
+        let r = crate::LinkReceiver::start(
+            &format!("127.0.0.1:{}", s.port),
+            "",
+            PathBuf::from("ffmpeg"),
+            None,
+        );
+        assert!(
+            wait_for_picture(&s, &r, 10),
+            "the receiver never showed the first picture"
+        );
+        assert_eq!(s.stats.clients.load(Ordering::Relaxed), 1);
+
+        // Same content, same cadence: the only difference is the quality setting.
+        let q92_bytes = bytes_per_sent_picture(&s, &r, 20);
+
+        let mut next = base.clone();
+        next.codec = LinkCodec::Jpeg {
+            quality: 60,
+            full_chroma: false,
+        };
+        let report = s.apply(&next);
+        assert!(!report.needs_rebuild(), "{}", report.summary());
+        assert_eq!(report.hot, vec![ApplyField::Quality]);
+        assert_eq!(s.stats.quality_target.load(Ordering::Relaxed), 60);
+        assert!(
+            s.stats.quality.load(Ordering::Relaxed) <= 60,
+            "the encoder is at {} after the apply",
+            s.stats.quality.load(Ordering::Relaxed)
+        );
+
+        let q60_bytes = bytes_per_sent_picture(&s, &r, 20);
+        assert!(
+            q60_bytes * 10 < q92_bytes * 9,
+            "the encode did not use the new quality: {q92_bytes} B -> {q60_bytes} B per picture"
+        );
+
+        // Not one reconnection, and the same live session is still showing pictures.
+        assert_eq!(r.stats.reconnects.load(Ordering::Relaxed), 0);
+        assert_eq!(r.stats.unexpected_disconnects.load(Ordering::Relaxed), 0);
+        assert_eq!(s.stats.clients.load(Ordering::Relaxed), 1);
+        assert!(r.latest_frame().is_some() || wait_for_picture(&s, &r, 3));
+        assert!(r.stats.frames_displayed.load(Ordering::Relaxed) > 0);
+    }
+
+    /// L14: audio on/off is hot too, and the ordered-queue budget follows it.
+    #[test]
+    fn turning_audio_off_applies_live_and_moves_the_queue_budget() {
+        let base = link_cfg("Hot audio", 85);
+        let s = LinkSender::start(base.clone()).expect("sender");
+        assert!(s.audio_enabled());
+        let budget_on = s.stats.queue_budget_bytes.load(Ordering::Relaxed);
+        assert_eq!(budget_on, 2 * AUDIO_BYTES_PER_SEC);
+
+        let mut off = base.clone();
+        off.audio = false;
+        let report = s.apply(&off);
+        assert!(!report.needs_rebuild(), "{}", report.summary());
+        assert_eq!(report.hot, vec![ApplyField::Audio]);
+        assert!(!s.audio_enabled(), "the gate closed on the live sender");
+        assert_eq!(
+            s.stats.queue_budget_bytes.load(Ordering::Relaxed),
+            64 * 1024,
+            "no audio in the ordered queue: only the 64 KB floor remains"
+        );
+
+        let report = s.apply(&base);
+        assert_eq!(report.hot, vec![ApplyField::Audio]);
+        assert!(s.audio_enabled());
+        assert_eq!(
+            s.stats.queue_budget_bytes.load(Ordering::Relaxed),
+            budget_on,
+            "turning it back on restores the budget"
+        );
+    }
+
+    /// L14: a codec or port change (or any session fact) still needs the restart, and nothing is
+    /// half-applied to the live sender before the caller replaces it.
+    #[test]
+    fn a_codec_or_port_change_still_needs_a_restart_and_is_not_half_applied() {
+        let base = link_cfg("Needs restart", 92);
+        let s = LinkSender::start(base.clone()).expect("sender");
+        for (field, mutate) in [
+            (
+                ApplyField::Codec,
+                Box::new(|c: &mut SenderConfig| c.codec = LinkCodec::Lossless)
+                    as Box<dyn Fn(&mut SenderConfig)>,
+            ),
+            (
+                ApplyField::Port,
+                Box::new(|c: &mut SenderConfig| c.port = 47_998),
+            ),
+        ] {
+            let mut next = base.clone();
+            mutate(&mut next);
+            // A hot change in the same apply must not leak into the old sender.
+            if field == ApplyField::Codec {
+                next.audio = false;
+            } else {
+                next.codec = LinkCodec::Jpeg {
+                    quality: 61,
+                    full_chroma: false,
+                };
+            }
+            let report = s.apply(&next);
+            assert!(report.needs_rebuild(), "{}: {:?}", field.label(), report);
+            assert!(report.rebuild.iter().any(|(f, _)| *f == field));
+            assert_eq!(
+                s.stats.quality.load(Ordering::Relaxed),
+                92,
+                "{}: nothing may be half-applied",
+                field.label()
+            );
+            assert_eq!(s.config().port, base.port);
+            assert!(s.config().audio, "the audio flag was not applied either");
+        }
+    }
+
+    /// L11's default decision, pinned so it cannot drift silently.
+    ///
+    /// The product default stays **q92**. It is the *ceiling* of the new adaptive band (q92 → 85 → 78
+    /// → 71 → 67 under a blocked socket), so the audit's actionable objection — "no path back down" —
+    /// is closed here; the remaining one is "never measured". q85 is the number the recorded runs used,
+    /// but the default and the codec-switch reset are two literals outside this crate
+    /// (`crates/ferrous-core/src/settings.rs` `LinkOutputSettings::default`, and
+    /// `app/src/settings_ui.rs`'s reset to 92); flipping one without the other would ship an
+    /// inconsistent product, so the change belongs to the settings lane as a pair.
+    ///
+    /// The measurement that settles it, and is still owed: `link_bench jpeg92` vs `jpeg85`
+    /// (`cargo run --release -p ferrous-link --example link_bench -- <codec> 30 1920x1080 60`) on the
+    /// 7950X3D/4070-Ti-Super sender. q92 is right if it keeps 60 fps (frames_skipped == 0) with the
+    /// hand-off p95 no worse than q85 on 1 GbE; q85 becomes the default (in both literals) if q92 costs
+    /// frames or bytes the link cannot carry. Until that run exists, this test is the record, and it
+    /// fails the moment either default moves so the decision and the run cannot be forgotten.
+    #[test]
+    fn the_product_default_link_quality_is_the_recorded_decision() {
+        match ferrous_core::LinkOutputSettings::default().codec {
+            LinkCodec::Jpeg {
+                quality,
+                full_chroma,
+            } => {
+                assert_eq!(
+                    quality, 92,
+                    "AUDIT-LINK-FULL L11: the default Link quality moved; update the decision record \
+                     (link_bench jpeg92 vs jpeg85) and this test together"
+                );
+                assert!(!full_chroma);
+            }
+            other => panic!("the default Link codec is JPEG, not {other:?}"),
+        }
+        // The band that makes q92 safe: 92 -> 85 -> 78 -> 71 -> 67, never below 55, never above the
+        // setting.
+        assert_eq!(adaptive_quality_floor(92), 67);
+        assert_eq!(adaptive_quality_floor(85), 60);
+        assert_eq!(adaptive_quality_floor(60), 55);
+        assert_eq!(
+            adaptive_quality_floor(40),
+            40,
+            "a low setting has nothing to give"
+        );
+        assert_eq!(adaptive_quality_floor(100), 75);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // L11: bandwidth estimate and adaptive quality
+    // -----------------------------------------------------------------------------------------
+
+    fn tick_quality(q: &QualityState, est: &mut SocketEstimate, s: SocketSample) -> u8 {
+        est.record(&s);
+        q.tick(est.classify(&s))
+    }
+
+    /// The measure of the whole controller: a blocked socket visibly lowers the estimate, quality
+    /// follows it down inside the band and climbs back when the socket recovers, and the transition
+    /// count over the whole run is bounded (no flapping at either end).
+    #[test]
+    fn the_estimate_falls_when_the_socket_blocks_and_quality_follows_without_flapping() {
+        let q = QualityState::new(92, true);
+        let mut est = SocketEstimate::new();
+        let healthy = SocketSample {
+            delivered_bps: 5.0e6,
+            offered_bps: 5.1e6,
+            blocked_ms: 0,
+            queue_frac: 0.0,
+            video_saturated: false,
+        };
+        let blocked = SocketSample {
+            delivered_bps: 0.8e6,
+            offered_bps: 5.0e6,
+            blocked_ms: 140,
+            queue_frac: 0.6,
+            video_saturated: true,
+        };
+        let clean = SocketSample {
+            delivered_bps: 5.0e6,
+            offered_bps: 5.0e6,
+            blocked_ms: 0,
+            queue_frac: 0.0,
+            video_saturated: false,
+        };
+
+        // Ten healthy seconds: nothing moves.
+        for _ in 0..10 {
+            assert_eq!(tick_quality(&q, &mut est, healthy), 92);
+        }
+        let healthy_estimate = est.delivered_bps();
+        assert!(healthy_estimate > 4.5e6, "{healthy_estimate}");
+
+        // The socket blocks for twenty seconds.
+        for _ in 0..20 {
+            tick_quality(&q, &mut est, blocked);
+        }
+        let blocked_estimate = est.delivered_bps();
+        assert!(
+            blocked_estimate < healthy_estimate * 0.5,
+            "the estimate must fall when the socket blocks: {healthy_estimate} -> {blocked_estimate}"
+        );
+        assert_eq!(q.effective(), 67, "down to the q92 band's floor");
+        assert_eq!(q.down_steps(), 4, "92 -> 85 -> 78 -> 71 -> 67");
+        assert_eq!(
+            q.up_steps(),
+            0,
+            "nothing climbs while the socket is blocked"
+        );
+        assert!(q.floor() >= QUALITY_FLOOR && q.floor() <= 92);
+
+        // Forty clean seconds: it climbs back, but not above the user's setting.
+        for _ in 0..40 {
+            tick_quality(&q, &mut est, clean);
+        }
+        assert_eq!(q.effective(), 92);
+        assert_eq!(q.down_steps(), 4, "no further down step after recovery");
+        assert_eq!(q.up_steps(), 9, "67 -> 92 in three-point steps");
+        assert!(
+            q.down_steps() + q.up_steps() <= 13,
+            "the whole run may only have 13 transitions: {}/{}",
+            q.down_steps(),
+            q.up_steps()
+        );
+        assert!(est.delivered_bps() > 4.5e6, "the estimate recovered");
+
+        // A borderline link (a congested blip, then a soft/neutral sample, alternating) must not move
+        // at all: each Neutral sample clears the streak, so no threshold is ever crossed twice in a
+        // row. This is the dead band, not luck.
+        let blip = SocketSample {
+            delivered_bps: 5.0e6,
+            offered_bps: 5.0e6,
+            blocked_ms: 0,
+            queue_frac: 0.6,
+            video_saturated: false,
+        };
+        let borderline = SocketSample {
+            delivered_bps: 5.0e6,
+            offered_bps: 5.0e6,
+            blocked_ms: 0,
+            queue_frac: 0.2,
+            video_saturated: false,
+        };
+        for i in 0..20 {
+            let s = if i % 2 == 0 { blip } else { borderline };
+            assert_eq!(tick_quality(&q, &mut est, s), 92, "borderline sample {i}");
+        }
+        assert_eq!(q.down_steps(), 4, "the dead band prevents oscillation");
+        assert_eq!(q.up_steps(), 9);
+
+        // A controller that is off pins the setting, even under congestion.
+        let fixed = QualityState::new(80, false);
+        for _ in 0..10 {
+            assert_eq!(fixed.tick(Congestion::Congested), 80);
+        }
+        assert_eq!(fixed.down_steps(), 0);
+    }
+
+    /// The estimate classifies the two extreme samples the way the controller needs, and a link with
+    /// nothing on it is never declared clean (an idle scene must not lift quality).
+    #[test]
+    fn the_estimate_classifies_idle_clean_and_blocked() {
+        let mut est = SocketEstimate::new();
+        let idle = SocketSample::default();
+        assert_eq!(est.classify(&idle), Congestion::Neutral);
+
+        let clean = SocketSample {
+            delivered_bps: 2.0e6,
+            offered_bps: 2.0e6,
+            blocked_ms: 0,
+            queue_frac: 0.0,
+            video_saturated: false,
+        };
+        est.record(&clean);
+        assert_eq!(est.classify(&clean), Congestion::Clean);
+
+        let blocked = SocketSample {
+            delivered_bps: 0.2e6,
+            offered_bps: 2.0e6,
+            blocked_ms: 150,
+            queue_frac: 0.7,
+            video_saturated: true,
+        };
+        est.record(&blocked);
+        assert_eq!(est.classify(&blocked), Congestion::Congested);
+
+        // A write stuck in the kernel accepts nothing for a whole window. Even with no ordered queue
+        // occupancy and no completed (long) write yet, that gap alone is congestion.
+        let stuck = SocketSample {
+            delivered_bps: 0.0,
+            offered_bps: 2.0e6,
+            blocked_ms: 0,
+            queue_frac: 0.0,
+            video_saturated: false,
+        };
+        est.record(&stuck);
+        assert_eq!(
+            est.classify(&stuck),
+            Congestion::Congested,
+            "a socket that accepted nothing while 2 MB/s was offered is congested"
+        );
+
+        // A video deque at its cap with no blocking is a soft signal, not congestion: two such
+        // seconds must not step quality down.
+        let q = QualityState::new(92, true);
+        let mut e2 = SocketEstimate::new();
+        let saturated = SocketSample {
+            delivered_bps: 2.0e6,
+            offered_bps: 2.0e6,
+            blocked_ms: 0,
+            queue_frac: 0.0,
+            video_saturated: true,
+        };
+        for _ in 0..5 {
+            assert_eq!(tick_quality(&q, &mut e2, saturated), 92);
+        }
+        assert_eq!(q.down_steps(), 0);
+
+        // The same saturated deque while writes are slow *is* the hard signal the controller's
+        // documentation names: two seconds of shedding plus >25 ms writes must step down.
+        let q = QualityState::new(92, true);
+        let mut e3 = SocketEstimate::new();
+        let saturated_slow = SocketSample {
+            delivered_bps: 2.0e6,
+            offered_bps: 2.0e6,
+            blocked_ms: 40,
+            queue_frac: 0.0,
+            video_saturated: true,
+        };
+        for _ in 0..2 {
+            tick_quality(&q, &mut e3, saturated_slow);
+        }
+        assert_eq!(q.effective(), 85, "92 -> 85 after two congested seconds");
+        assert_eq!(q.down_steps(), 1);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // C14: blocking accept with a stop wake-up
+    // -----------------------------------------------------------------------------------------
+
+    fn percentile(mut v: Vec<Duration>, p: f64) -> Duration {
+        v.sort();
+        let i = ((v.len() as f64 - 1.0) * p).round() as usize;
+        v[i]
+    }
+
+    /// C14: a join is taken when its SYN arrives, not up to one poll interval later. The accept thread
+    /// is blocked in `accept()`, so the measurement is the kernel wake plus scheduling; the old loop
+    /// polled every 30 ms (uniform 0-30 ms, p50 15 ms).
+    #[test]
+    fn an_accepted_connection_is_taken_without_a_poll_delay() {
+        let s = LinkSender::start(link_cfg("Accept wake", 85)).expect("sender");
+        let addr = SocketAddr::from(([127, 0, 0, 1], s.port));
+        let mut samples = Vec::new();
+        for i in 0..10 {
+            let before = s.stats.connections.load(Ordering::Relaxed);
+            let t = Instant::now();
+            // A raw connection, no handshake: only the accept wake is timed.
+            let stream = TcpStream::connect(addr).expect("connect");
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while s.stats.connections.load(Ordering::Relaxed) == before {
+                assert!(
+                    Instant::now() < deadline,
+                    "the accept never saw connection {i}"
+                );
+                thread::sleep(Duration::from_micros(200));
+            }
+            samples.push(t.elapsed());
+            drop(stream);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let p50 = percentile(samples.clone(), 0.5);
+        let max = *samples.iter().max().unwrap();
+        eprintln!("accept wake p50 {p50:?}, max {max:?} over 10 joins");
+        assert!(
+            p50 < Duration::from_millis(10),
+            "p50 {p50:?}: the accept is still polling (0-30 ms, p50 15 ms, was the old loop)"
+        );
+        assert!(
+            max < Duration::from_millis(40),
+            "max {max:?}: a join waited longer than the old poll's worst case"
+        );
+    }
+
+    /// C14: stopping a sender whose accept thread is blocked in `accept()` returns promptly instead of
+    /// hanging on the socket; the meter also wakes every 100 ms now, so the join is not held for a
+    /// second by its sleep.
+    #[test]
+    fn stopping_a_blocked_accept_returns_promptly() {
+        let s = LinkSender::start(link_cfg("Stop wake", 85)).expect("sender");
+        // Let the accept thread reach `accept()`.
+        thread::sleep(Duration::from_millis(50));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = thread::spawn(move || {
+            let t = Instant::now();
+            drop(s);
+            let _ = tx.send(t.elapsed());
+        });
+        let took = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop did not return: the blocked accept was not woken");
+        h.join().unwrap();
+        eprintln!("stop with a blocked accept took {took:?}");
+        assert!(
+            took < Duration::from_millis(1500),
+            "stop took {took:?} (about 1 s was the old bound, from the meter's sleep)"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Staged-record accounting (the record layer batches audio until the next picture)
+    // -----------------------------------------------------------------------------------------
+
+    /// The new gauge over a real run: a frame-only stretch leaves it at zero (a picture is written by
+    /// its own `send`), audio after the picture stages and shows up, and the next picture's write
+    /// clears it. The staged record has already left the ordered queue, so this is the bytes
+    /// `queue_bytes` no longer counts.
+    #[test]
+    fn staged_bytes_appear_in_the_gauge_and_clear_when_the_batch_is_written() {
+        let s = LinkSender::start(link_cfg("Staged gauge", 85)).expect("sender");
+        let r = crate::LinkReceiver::start(
+            &format!("127.0.0.1:{}", s.port),
+            "",
+            PathBuf::from("ffmpeg"),
+            None,
+        );
+        assert!(wait_for_picture(&s, &r, 10), "no receiver ever connected");
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            s.stats.staged_bytes.load(Ordering::Relaxed),
+            0,
+            "a picture closes its own batch and is never staged"
+        );
+
+        // Audio with no picture behind it: the record layer stages it until the hold or the next
+        // picture. 10 ms chunks, so the hold flushes every few chunks while the test watches.
+        let chunk = vec![0.1f32; 960];
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            s.push_audio(&chunk);
+            thread::sleep(Duration::from_millis(10));
+            seen.push(s.stats.staged_bytes.load(Ordering::Relaxed));
+        }
+        assert!(
+            seen.iter().any(|&v| v > 0),
+            "the staged audio never appeared in the gauge: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|&v| v < 128 * 1024),
+            "the staged gauge cannot exceed the 64 KB batch cap plus one record: {seen:?}"
+        );
+
+        // The next picture closes the batch: the staged record is written and the gauge returns to 0.
+        s.push_frame(&noisy_frame(3));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while s.stats.staged_bytes.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            s.stats.staged_bytes.load(Ordering::Relaxed),
+            0,
+            "the picture's write should have cleared the staged bytes: {seen:?}"
+        );
+        assert!(
+            s.stats.staged_bytes_max.load(Ordering::Relaxed) > 0,
+            "the peak staged batch is published"
+        );
+    }
+
+    /// The classifier's input excludes the staged bytes, and the arithmetic that makes that necessary:
+    /// the gauge is a sum over clients while the budget is per client, so folding staged batches in
+    /// could cross 50 % on a healthy link.
+    #[test]
+    fn staged_bytes_are_not_part_of_the_congestion_input() {
+        let mut cfg = link_cfg("Staged classifier", 85);
+        cfg.audio = true;
+        let budget = queue_budget(&cfg);
+        assert_eq!(budget, 2 * AUDIO_BYTES_PER_SEC);
+
+        let stats = SenderStats::default();
+        stats.queue_bytes.store(2 * 1024, Ordering::Relaxed);
+        stats.staged_bytes.store(64 * 1024, Ordering::Relaxed);
+        let frac = stats.ordered_queue_frac(budget);
+        assert!((frac - 2048.0 / budget as f64).abs() < 1e-12, "{frac}");
+        assert!(frac < 0.01, "a healthy ordered queue is tiny: {frac}");
+
+        // Four clients at the 64 KB batch cap do not move the classifier's input at all.
+        stats.staged_bytes.store(4 * 64 * 1024, Ordering::Relaxed);
+        assert_eq!(stats.ordered_queue_frac(budget), frac);
+
+        // If staged bytes *were* folded in, that sum would cross the hard 50 % threshold with nothing
+        // wrong on the link: the sum-over-clients vs per-client-budget mismatch. This is the reason
+        // they are published but excluded.
+        let naive = (stats.queue_bytes.load(Ordering::Relaxed)
+            + stats.staged_bytes.load(Ordering::Relaxed)) as f64
+            / budget as f64;
+        assert!(naive > 0.50, "naive fraction {naive}");
+
+        // A healthy sample built from the published gauge is clean, not congested.
+        let mut est = SocketEstimate::new();
+        let sample = SocketSample {
+            delivered_bps: 5.0e6,
+            offered_bps: 5.0e6,
+            blocked_ms: 0,
+            queue_frac: frac,
+            video_saturated: false,
+        };
+        est.record(&sample);
+        assert_eq!(est.classify(&sample), Congestion::Clean);
+    }
+
+    /// The exact token the soak parses. `staged N KB (max/client M KB)` sits beside the queue gauge and
+    /// does not change any existing token.
+    #[test]
+    fn the_stats_line_names_the_staged_gauge() {
+        let stats = SenderStats::default();
+        stats.staged_bytes.store(5 * 1024, Ordering::Relaxed);
+        stats.staged_bytes_max.store(6 * 1024, Ordering::Relaxed);
+        let line = stats.stats_line();
+        assert!(
+            line.contains("staged 5 KB (max/client 6 KB)"),
+            "the soak's staged token is missing: {line}"
+        );
+        assert!(line.contains("queue 0 KB (max/client 0 KB)"), "{line}");
     }
 }

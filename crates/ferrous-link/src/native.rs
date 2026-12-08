@@ -5,7 +5,9 @@
 //!
 //! Anything that goes wrong (no hardware decoder for the codec, a driver refusing the stream, a
 //! different size than announced) is reported through [`NativeDecoder::failed`], and the receiver
-//! falls back to the FFmpeg process, so this can only ever make the common case cheaper.
+//! falls back to the FFmpeg process, so this can only ever make the common case cheaper. Keeping a
+//! picture on the compositor's GPU is not part of that contract: [`crate::gpu_path`] decides it for
+//! every picture, so a picture whose GPU publication fails costs its read-back and nothing else.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -71,7 +73,8 @@ impl NativeDecoder {
         let thread = thread::Builder::new()
             .name("link-native-dec".into())
             .spawn(move || {
-                // L17: the in-process hardware decoder is decode-side work (opt-in policy).
+                // L17: the in-process hardware decoder is decode-side work (default below-normal;
+                // `FERROUS_LINK_DECODE_PRIORITY=normal` turns it off).
                 crate::receiver::apply_decode_priority();
                 let result = run(rx, w, h, fps, &timeline, &stats, &mut |codec| {
                     make_decoder(codec, w, h)

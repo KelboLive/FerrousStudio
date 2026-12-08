@@ -19,7 +19,31 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIResource1};
 
 /// Textures in the ring: one being drawn, one being written, a spare, and one for a consumer that is
 /// a frame late.
-const SLOTS: usize = 4;
+pub const SLOTS: usize = 4;
+
+/// A measurement override for the ring depth (`link_gpu_bench ab ... <slots>`); `0` means the built
+/// default. **Not a setting**: the app never calls it. The ring is built when a decoder publishes its
+/// first GPU picture, so a harness sets this before starting a receiver.
+static SLOT_OVERRIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The ring depth a decoder built now would use ([`SLOTS`] unless a measurement overrode it).
+pub fn slots() -> usize {
+    match SLOT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => SLOTS,
+        n => n.clamp(2, 16),
+    }
+}
+
+/// Sets the ring depth for decoders built from now on, for measurement (AUDIT-LINK-FULL §14.20);
+/// `None` restores [`SLOTS`]. Two slots is the floor (one being published, one held), 16 the ceiling
+/// (the measurement's, not a product bound).
+pub fn set_slots_for_measurement(n: Option<usize>) {
+    let v = match n {
+        Some(n) => n.clamp(2, 16),
+        None => 0,
+    };
+    SLOT_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// What a consumer's `SharedFrame` keeps alive: the texture and its handle.
 struct SlotGuard {
@@ -109,8 +133,9 @@ fn shared_fence(
     }
 }
 
-/// The adapter a D3D11 device runs on, as a single number.
-fn adapter_luid(device: &ID3D11Device) -> windows::core::Result<i64> {
+/// The adapter a D3D11 device runs on, as a single number. The Link decoder compares it with the
+/// compositor's LUID for every picture (C8/L9), exactly as the ring does for its own textures.
+pub(crate) fn adapter_luid(device: &ID3D11Device) -> windows::core::Result<i64> {
     let dxgi: IDXGIDevice = device.cast()?;
     // SAFETY: plain COM calls on live objects.
     let desc = unsafe { dxgi.GetAdapter()?.GetDesc()? };
@@ -148,8 +173,9 @@ impl Ring {
             MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
                 as u32,
         };
-        let mut slots = Vec::with_capacity(SLOTS);
-        for _ in 0..SLOTS {
+        let depth = slots();
+        let mut ring_slots = Vec::with_capacity(depth);
+        for _ in 0..depth {
             let mut tex: Option<ID3D11Texture2D> = None;
             // SAFETY: `desc` is valid for the call and `tex` receives the new texture.
             unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
@@ -163,7 +189,7 @@ impl Ring {
             let mut rtv: Option<ID3D11RenderTargetView> = None;
             // SAFETY: `tex` is a valid BGRA8 texture with BIND_RENDER_TARGET on this device.
             unsafe { device.CreateRenderTargetView(&tex, None, Some(&mut rtv))? };
-            slots.push(Slot {
+            ring_slots.push(Slot {
                 id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 guard: Arc::new(SlotGuard {
                     _texture: tex,
@@ -186,7 +212,7 @@ impl Ring {
             )?
         };
         Ok(Self {
-            slots,
+            slots: ring_slots,
             size: (w, h),
             luid: adapter_luid(device)?,
             query: query.ok_or_else(windows::core::Error::empty)?,

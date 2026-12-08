@@ -770,3 +770,51 @@ fn externally_fed_hevc_stream_decodes() {
     eprintln!("frames {got} error {:?}", r.stats.error.lock());
     assert!(got > 30, "decoded {got}; error {:?}", r.stats.error.lock());
 }
+
+/// C8/L9: a `latest_frame` poll that gets a picture which is already in memory must not disable the
+/// GPU path. `latest_frame` only clears the process-wide preference when the picture it took is a
+/// shared GPU one it cannot convert (receiver.rs), so a JPEG/lossless/CPU-NV12 link is never affected
+/// - and the engine re-asserts the preference after `PIXELS_REQUEST_GRACE` even then (14.17).
+#[test]
+fn a_poll_on_a_cpu_picture_leaves_the_gpu_preference_alone() {
+    let s = LinkSender::start(cfg(
+        "Poll",
+        LinkCodec::Jpeg {
+            quality: 85,
+            full_chroma: false,
+        },
+        "",
+    ))
+    .unwrap();
+    let r = LinkReceiver::start(
+        &format!("127.0.0.1:{}", s.port),
+        "",
+        PathBuf::from("ffmpeg"),
+        None,
+    );
+    // What the compositor's probe does when "Keep Link pictures on the GPU" is on.
+    ferrous_link::set_gpu_frames(Some(4242));
+    let f = frame(7);
+    let got = pump(&s, &r, &f, 5).expect("a JPEG picture");
+    assert_eq!(
+        got.data.len(),
+        f.data.len(),
+        "the picture came back as BGRA"
+    );
+    // Poll it as pixels, exactly as a CPU consumer does, with both poll calls the engine uses.
+    for i in 0..10 {
+        s.push_frame(&frame(i));
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = r.latest_nv12_frame();
+        let _ = r.latest_frame();
+    }
+    assert_eq!(
+        ferrous_link::gpu_frames_wanted(),
+        Some(4242),
+        "a poll of a picture that is already in memory is not a request to stop keeping \
+         pictures on the GPU"
+    );
+    ferrous_link::set_gpu_frames(None);
+    drop(r);
+    drop(s);
+}
