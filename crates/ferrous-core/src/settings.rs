@@ -296,6 +296,83 @@ impl RecordingFormat {
     }
 }
 
+/// What the **primary** stream and recording are made for: the landscape canvas, the vertical one,
+/// or one session of each.
+///
+/// This is the one switch: a destination's own `canvas` and the legacy
+/// [`RecordSettings::vertical_too`] are derived from it at the engine boundary. Modes decide which
+/// canvases exist (and therefore which one the compositor allocates) and how many output sessions a
+/// start opens — `1 / 1 / 2` ([`Self::sessions`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    /// The horizontal canvas is the primary picture. A vertical companion or a vertical destination
+    /// is still possible, but is not the main output.
+    #[default]
+    Landscape,
+    /// The vertical canvas is the primary picture (TikTok, Shorts, Reels). `video.vertical` must be
+    /// set; the engine refuses to start a primary output without it.
+    Vertical,
+    /// One landscape primary **and** its vertical companion (a second encoder session).
+    Both,
+}
+
+impl OutputMode {
+    pub const ALL: [OutputMode; 3] = [Self::Landscape, Self::Vertical, Self::Both];
+
+    /// The label a settings control shows.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Landscape => "Landscape (16:9)",
+            Self::Vertical => "Vertical (9:16)",
+            Self::Both => "Both (one of each)",
+        }
+    }
+
+    /// Output sessions a start opens: one per canvas the primary uses. `Both` is the only mode with
+    /// two (the primary and its companion / the two primaries when streaming and recording).
+    pub const fn sessions(self) -> usize {
+        match self {
+            Self::Landscape | Self::Vertical => 1,
+            Self::Both => 2,
+        }
+    }
+
+    /// Whether the primary output reads the vertical renderer.
+    pub const fn primary_is_vertical(self) -> bool {
+        matches!(self, Self::Vertical)
+    }
+
+    /// The vertical companion file is written only by `Both`: in `Vertical` the primary **is** the
+    /// vertical file, so adding a second one would duplicate it.
+    pub const fn writes_vertical_companion(self) -> bool {
+        matches!(self, Self::Both)
+    }
+
+    /// The canvas the primary output is composed from, or `None` when `Vertical` was chosen without a
+    /// vertical canvas ([`VideoSettings::vertical`]) — the engine turns that into the same clear
+    /// refusal the destination path gives.
+    pub fn primary_canvas(self, video: &VideoSettings) -> Option<(u32, u32)> {
+        match self {
+            Self::Vertical => video.vertical,
+            Self::Landscape | Self::Both => Some((video.base_width, video.base_height)),
+        }
+    }
+
+    /// The canvas a destination actually streams.
+    ///
+    /// `Vertical` has no landscape primary at all, so every destination follows the mode (its own
+    /// `canvas` field is kept for old profiles but ignored). In `Landscape`/`Both` both canvases can
+    /// exist and the destination's declared choice is honoured, which is what keeps a TikTok
+    /// destination working beside a landscape stream.
+    pub const fn destination_canvas(self, declared: Canvas) -> Canvas {
+        match self {
+            Self::Vertical => Canvas::Vertical,
+            Self::Landscape | Self::Both => declared,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RendererMode {
     /// GPU when an adapter is available, otherwise CPU.
@@ -437,9 +514,12 @@ pub struct RecordSettings {
     /// a ring and is never joined.
     #[serde(default = "default_true")]
     pub join_recovered_segments: bool,
-    /// Also write a second file off the vertical canvas (suffixed `-vertical`, see
-    /// `ferrous_engine`'s recording start), alongside the main recording. Mirrors
-    /// `ReplaySettings::vertical_too`; needs `video.vertical` set (`validate.rs` warns otherwise).
+    /// Legacy: request a second file off the vertical canvas (suffixed `-vertical`).
+    ///
+    /// **Derived at the engine boundary — do not set this expecting an effect.** The recording
+    /// companion is decided by [`Settings::output`]: `Both` writes it, `Vertical` makes the primary
+    /// file vertical (no companion), `Landscape` writes one landscape file. Kept so profiles written
+    /// before the output mode still load; v2 migrates its value into `output`.
     #[serde(default)]
     pub vertical_too: bool,
 }
@@ -751,7 +831,7 @@ impl RecordingPreset {
 /// `0` is every profile saved by a build that predates the marker: it has never been migrated.
 /// A document **newer** than this constant is never reinterpreted (a newer build may know defaults
 /// this one does not).
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// What this machine can do, for the few defaults whose right answer is not the same on every PC.
 ///
@@ -868,7 +948,7 @@ impl SettingsMigration {
     /// The same changes as a sentence, for [`Settings::migration_note`].
     fn sentence(&self) -> String {
         let mut parts = Vec::with_capacity(self.changed.len());
-        for (key, _) in &self.changed {
+        for (key, value) in &self.changed {
             parts.push(match *key {
                 "gpu_preview" => "GPU preview is now on (the old default was off)",
                 "preview_max_fps" => {
@@ -876,6 +956,13 @@ impl SettingsMigration {
                 }
                 "stream.encoder.preset" => "the stream preset now matches its encoder",
                 "record.encoder.preset" => "the recording preset now matches its encoder",
+                "output" => match *value {
+                    "vertical" => "this profile now records as vertical (9:16)",
+                    "both" => {
+                        "this profile now records as both (one landscape file and one vertical)"
+                    }
+                    _ => "this profile now records as landscape (16:9)",
+                },
                 other => return format!("{other} now has this version's default"),
             });
         }
@@ -900,6 +987,12 @@ pub struct Settings {
     pub video: VideoSettings,
     pub stream: StreamSettings,
     pub record: RecordSettings,
+    /// What the primary stream and recording are made for (landscape, vertical, or both). Decides
+    /// the primary canvas, the vertical companion and the number of output sessions; see
+    /// [`OutputMode`]. Absent in an old profile: v2 migration derives it from `video.vertical` +
+    /// `record.vertical_too`.
+    #[serde(default)]
+    pub output: OutputMode,
     pub audio: AudioSettings,
     /// Explicit path to ffmpeg.exe. Empty = next to the app, then PATH.
     #[serde(default)]
@@ -937,6 +1030,7 @@ impl Default for Settings {
             video: VideoSettings::default(),
             stream: StreamSettings::default(),
             record: RecordSettings::default(),
+            output: OutputMode::default(),
             audio: AudioSettings::default(),
             ffmpeg_path: String::new(),
             replay: ReplaySettings::default(),
@@ -1401,6 +1495,13 @@ impl Settings {
         ))
     }
 
+    /// Output sessions a start opens in this profile: `1 / 1 / 2` for
+    /// [`OutputMode::Landscape`]/[`OutputMode::Vertical`]/[`OutputMode::Both`]. The shell can show
+    /// this before anything starts (NVENC's session budget is per process).
+    pub const fn output_sessions(&self) -> usize {
+        self.output.sessions()
+    }
+
     /// Applies the schema migration to this profile and to `document` in place: the version marker
     /// is written and every value the migration moves changes in both, so a caller that hands a
     /// profile to another shell writes exactly what [`Self::load_or_default`] would have.
@@ -1599,6 +1700,12 @@ pub struct StreamDestination {
     /// Ask for server/key every time (platforms that issue per-session keys,
     /// such as TikTok LIVE). Nothing is saved when set.
     pub ask_each_time: bool,
+    /// The canvas this destination streams.
+    ///
+    /// **Derived at the engine boundary — do not set this expecting an effect in `Vertical` mode.**
+    /// `Settings::output` decides: in `Vertical` every destination streams the vertical canvas
+    /// ([`OutputMode::destination_canvas`]), because there is no landscape primary; `Landscape` and
+    /// `Both` honour this value as before.
     pub canvas: Canvas,
     /// 0 = canvas size.
     pub output_width: u32,
@@ -1689,7 +1796,7 @@ pub const STREAM_SERVICES: &[(&str, &str)] = &[
 /// Once the marker is written the value is the user's for good: a `v1` profile keeps
 /// `gpu_preview: false` and `preview_max_fps: 0` exactly as written.
 mod migration {
-    use super::{preset_correction, Settings, SettingsMigration, SCHEMA_VERSION};
+    use super::{preset_correction, OutputMode, Settings, SettingsMigration, SCHEMA_VERSION};
     use serde_json::Value;
 
     /// Parses `text` and applies every migration and repair the document needs. `Some` carries the
@@ -1709,8 +1816,9 @@ mod migration {
         Ok((settings, Some((text, change))))
     }
 
-    /// v0 -> v1 and any later step, plus the encoder/preset repair (which is not version-gated).
-    /// `None` when the document is already current (or newer) and nothing needed repairing.
+    /// v0 -> v1, v1 -> v2 and any later step, plus the encoder/preset repair (which is not
+    /// version-gated). `None` when the document is already current (or newer) and nothing needed
+    /// repairing.
     pub(super) fn apply(
         settings: &mut Settings,
         document: &mut Value,
@@ -1745,6 +1853,38 @@ mod migration {
                 put(document, &["ui", "preview_max_fps"], Value::from(30));
                 changed.push(("preview_max_fps", "30"));
             }
+        }
+        if from < 2 {
+            // v2: one output mode replaces the pile of switches. The old profile's *behaviour* is
+            // the rule, not its field names: a vertical canvas plus `record.vertical_too` meant
+            // "landscape file and a vertical twin", which is exactly `Both`; everything else was a
+            // landscape primary (a vertical *destination* is not the primary and stays a
+            // destination). The legacy fields are kept untouched for older builds to read.
+            let mode = if settings.video.vertical.is_some() && settings.record.vertical_too {
+                OutputMode::Both
+            } else {
+                OutputMode::Landscape
+            };
+            settings.output = mode;
+            put(
+                document,
+                &["output"],
+                Value::from(match mode {
+                    OutputMode::Landscape => "landscape",
+                    OutputMode::Vertical => "vertical",
+                    OutputMode::Both => "both",
+                }),
+            );
+            // Always reported: the mode is new, so "what this profile now does" is exactly what
+            // the user needs to see once. (A value that matches the default is still a decision.)
+            changed.push((
+                "output",
+                match mode {
+                    OutputMode::Landscape => "landscape",
+                    OutputMode::Vertical => "vertical",
+                    OutputMode::Both => "both",
+                },
+            ));
         }
         // Not version-gated: a preset its encoder does not accept is wrong at every version (the
         // engine's start funnel now patches it, but the profile must not hold the pairing either).
@@ -1843,13 +1983,18 @@ mod migration_tests {
         assert_eq!(s.video.fps, 50, "everything else is kept");
         let migration = s.migration.as_ref().expect("the marker moved");
         assert_eq!((migration.from, migration.to), (0, SCHEMA_VERSION));
-        assert!(migration.changed.is_empty(), "nothing a user had was moved");
-        assert!(
-            s.migration_note().is_none(),
-            "nothing to tell the user: no value moved"
+        assert_eq!(
+            migration.changed,
+            vec![("output", "landscape")],
+            "no setting a user had was moved; only the new mode was derived"
         );
+        let note = s
+            .migration_note()
+            .expect("the shell is told what the profile now records as");
+        assert!(note.contains("records as landscape"), "{note}");
         let disk = on_disk(&path);
         assert_eq!(disk["schema_version"].as_u64(), Some(SCHEMA_VERSION as u64));
+        assert_eq!(disk["output"], "landscape");
         assert_eq!(disk["video"]["fps"], 50);
         assert!(
             disk["video"].get("gpu_preview").is_none(),
@@ -1873,9 +2018,16 @@ mod migration_tests {
         let migration = s.migration.as_ref().expect("migrated");
         assert_eq!(
             migration.changed,
-            vec![("gpu_preview", "true"), ("preview_max_fps", "30")]
+            vec![
+                ("gpu_preview", "true"),
+                ("preview_max_fps", "30"),
+                ("output", "landscape")
+            ]
         );
-        assert_eq!(migration.summary(), "gpu_preview=true preview_max_fps=30");
+        assert_eq!(
+            migration.summary(),
+            "gpu_preview=true preview_max_fps=30 output=landscape"
+        );
         let note = s.migration_note().expect("a note the shell can show once");
         assert!(note.contains("GPU preview"), "{note}");
         assert!(note.contains("30 fps"), "{note}");
@@ -1900,7 +2052,7 @@ mod migration_tests {
         assert_eq!(s.ui.preview_max_fps, 30);
         assert_eq!(
             s.migration.as_ref().unwrap().changed,
-            vec![("preview_max_fps", "30")]
+            vec![("preview_max_fps", "30"), ("output", "landscape")]
         );
 
         // The old `false` (migrated), a cap the user set (kept).
@@ -1912,7 +2064,7 @@ mod migration_tests {
         assert_eq!(s.ui.preview_max_fps, 144, "a cap the user set is kept");
         assert_eq!(
             s.migration.as_ref().unwrap().changed,
-            vec![("gpu_preview", "true")]
+            vec![("gpu_preview", "true"), ("output", "landscape")]
         );
     }
 
@@ -2123,8 +2275,8 @@ mod migration_tests {
         assert_eq!((migration.from, migration.to), (0, SCHEMA_VERSION));
         assert_eq!(
             migration.changed,
-            vec![("stream.encoder.preset", "p5")],
-            "the v1 defaults were already right, so only the preset moved"
+            vec![("output", "landscape"), ("stream.encoder.preset", "p5")],
+            "the v1 defaults were already right, so only the mode and the preset moved"
         );
         let note = s.migration_note().expect("the note");
         assert!(note.contains("updated to version"), "{note}");
@@ -2145,6 +2297,11 @@ mod migration_tests {
             "a fresh profile gets the measured default"
         );
         assert_eq!(s.ui.preview_max_fps, 30);
+        assert_eq!(
+            s.output,
+            OutputMode::Landscape,
+            "a new profile is landscape"
+        );
         assert!(s.migration.is_none());
         assert!(!path.exists(), "loading a missing profile writes nothing");
         // And what it saves is already the current version, with no session note in the document.
@@ -2155,6 +2312,90 @@ mod migration_tests {
             disk.get("migration").is_none(),
             "the migration note is never written to the profile"
         );
+    }
+
+    /// v1 -> v2, direction one: the old "also record 9:16" profile meant a landscape file *and* a
+    /// vertical twin. That is exactly `Both`, and the note says so.
+    #[test]
+    fn a_v1_profile_recording_a_vertical_companion_becomes_both() {
+        let path = profile(
+            "v1-both",
+            r#"{"schema_version":1,"video":{"vertical":[1080,1920]},"record":{"vertical_too":true}}"#,
+        );
+        let s = Settings::load_or_default(&path);
+        assert_eq!(s.output, OutputMode::Both);
+        assert_eq!(s.output_sessions(), 2);
+        let migration = s.migration.as_ref().expect("migrated to v2");
+        assert_eq!((migration.from, migration.to), (1, SCHEMA_VERSION));
+        assert_eq!(migration.changed, vec![("output", "both")]);
+        let note = s.migration_note().expect("the one-time note");
+        assert!(note.contains("records as both"), "{note}");
+        let disk = on_disk(&path);
+        assert_eq!(disk["schema_version"].as_u64(), Some(SCHEMA_VERSION as u64));
+        assert_eq!(disk["output"], "both");
+        assert_eq!(
+            disk["record"]["vertical_too"], true,
+            "the legacy field is kept for older builds"
+        );
+        // Idempotent: the second load is a plain read and writes nothing.
+        let migrated = std::fs::read_to_string(&path).unwrap();
+        let again = Settings::load_or_default(&path);
+        assert!(again.migration.is_none());
+        assert_eq!(again.output, OutputMode::Both);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), migrated);
+        no_temp_file(&path);
+    }
+
+    /// v1 -> v2, direction two: everything else was a landscape primary. A vertical canvas without
+    /// the companion is not `Vertical` (the primary was not vertical), and a vertical *destination*
+    /// is not the primary either — it stays a destination.
+    #[test]
+    fn every_other_v1_profile_becomes_landscape() {
+        for (tag, text) in [
+            (
+                "v1-vertical-canvas",
+                r#"{"schema_version":1,"video":{"vertical":[1080,1920]}}"#,
+            ),
+            (
+                "v1-vertical-destination",
+                r#"{"schema_version":1,"video":{"vertical":[1080,1920]},"record":{"vertical_too":false},"destinations":[{"name":"TikTok LIVE","canvas":"Vertical"}]}"#,
+            ),
+        ] {
+            let path = profile(tag, text);
+            let s = Settings::load_or_default(&path);
+            assert_eq!(s.output, OutputMode::Landscape, "{tag}");
+            assert_eq!(s.output_sessions(), 1, "{tag}");
+            let migration = s.migration.as_ref().expect("migrated to v2");
+            assert_eq!(migration.changed, vec![("output", "landscape")], "{tag}");
+            let note = s.migration_note().expect("the one-time note");
+            assert!(note.contains("records as landscape"), "{tag}: {note}");
+            assert_eq!(on_disk(&path)["output"], "landscape", "{tag}");
+        }
+    }
+
+    /// A profile already at v2 is read exactly as written, in every mode, and never rewritten.
+    #[test]
+    fn a_current_profile_keeps_the_mode_it_states() {
+        for mode in ["landscape", "vertical", "both"] {
+            let text = format!(
+                r#"{{"schema_version":{SCHEMA_VERSION},"output":"{mode}","video":{{"vertical":[1080,1920]}}}}"#
+            );
+            let path = profile(&format!("current-{mode}"), &text);
+            let s = Settings::load_or_default(&path);
+            assert_eq!(
+                s.output,
+                serde_json::from_str::<OutputMode>(&format!("\"{mode}\"")).unwrap()
+            );
+            assert!(
+                s.migration.is_none(),
+                "{mode}: a current profile is not migrated"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                text,
+                "{mode}: a current profile is not rewritten"
+            );
+        }
     }
 }
 
@@ -2600,5 +2841,101 @@ mod sanitize_tests {
         assert_eq!(s.video.fps, Settings::default().video.fps);
         assert!(dir.join("p.json.bad").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod output_mode_tests {
+    use super::*;
+
+    fn video(vertical: Option<(u32, u32)>) -> VideoSettings {
+        VideoSettings {
+            base_width: 1920,
+            base_height: 1080,
+            output_width: 1920,
+            output_height: 1080,
+            vertical,
+            ..VideoSettings::default()
+        }
+    }
+
+    /// The mode -> primary canvas mapping, the same answer the engine uses for a stream and for a
+    /// recording (`ferrous_engine`'s `primary_plan` reads [`OutputMode::primary_canvas`]).
+    #[test]
+    fn the_primary_canvas_comes_from_the_mode() {
+        let v = video(Some((1080, 1920)));
+        assert_eq!(OutputMode::Landscape.primary_canvas(&v), Some((1920, 1080)));
+        assert_eq!(OutputMode::Both.primary_canvas(&v), Some((1920, 1080)));
+        assert_eq!(OutputMode::Vertical.primary_canvas(&v), Some((1080, 1920)));
+        // Vertical without a vertical canvas has no primary: the engine refuses the start with the
+        // destination path's message.
+        assert_eq!(OutputMode::Vertical.primary_canvas(&video(None)), None);
+    }
+
+    /// `1 / 1 / 2`: the number the UI can show before a start.
+    #[test]
+    fn the_session_count_is_one_one_two() {
+        assert_eq!(OutputMode::Landscape.sessions(), 1);
+        assert_eq!(OutputMode::Vertical.sessions(), 1);
+        assert_eq!(OutputMode::Both.sessions(), 2);
+        let mut s = Settings::default();
+        assert_eq!(s.output_sessions(), 1);
+        s.output = OutputMode::Both;
+        assert_eq!(s.output_sessions(), 2);
+    }
+
+    /// The companion file is a `Both` thing only: `Vertical`'s primary is the vertical file already.
+    #[test]
+    fn only_both_writes_a_vertical_companion() {
+        assert!(!OutputMode::Landscape.writes_vertical_companion());
+        assert!(!OutputMode::Vertical.writes_vertical_companion());
+        assert!(OutputMode::Both.writes_vertical_companion());
+    }
+
+    /// `Vertical` decides the destination canvas (there is no landscape primary); the other modes
+    /// keep the destination's declared choice, so a TikTok destination beside a landscape stream
+    /// still works.
+    #[test]
+    fn the_mode_decides_a_destination_canvas_only_in_vertical() {
+        assert_eq!(
+            OutputMode::Vertical.destination_canvas(Canvas::Main),
+            Canvas::Vertical
+        );
+        assert_eq!(
+            OutputMode::Vertical.destination_canvas(Canvas::Vertical),
+            Canvas::Vertical
+        );
+        assert_eq!(
+            OutputMode::Landscape.destination_canvas(Canvas::Main),
+            Canvas::Main
+        );
+        assert_eq!(
+            OutputMode::Landscape.destination_canvas(Canvas::Vertical),
+            Canvas::Vertical
+        );
+        assert_eq!(
+            OutputMode::Both.destination_canvas(Canvas::Main),
+            Canvas::Main
+        );
+    }
+
+    /// Absent is landscape (an old profile loads before migration with the safe default); the three
+    /// modes round-trip by name.
+    #[test]
+    fn the_mode_serialises_as_a_name_and_defaults_to_landscape() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.output, OutputMode::Landscape);
+        for (text, want) in [
+            ("landscape", OutputMode::Landscape),
+            ("vertical", OutputMode::Vertical),
+            ("both", OutputMode::Both),
+        ] {
+            let s: Settings = serde_json::from_str(&format!(r#"{{"output":"{text}"}}"#)).unwrap();
+            assert_eq!(s.output, want);
+            assert_eq!(
+                serde_json::to_value(want).unwrap(),
+                serde_json::Value::from(text)
+            );
+        }
     }
 }

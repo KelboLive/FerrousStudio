@@ -281,33 +281,43 @@ fn a_newer_version_is_refused_not_guessed() {
 
 /// The settings schema marker survives the round-trip: a document at this build's version comes out
 /// at the same version, with no session note (`Settings::migration`) anywhere in the output.
+///
+/// This used to write `"schema_version": 1` and assert 1 everywhere. The marker is now 2 (the output
+/// mode arrived with v2), so a v1 document is no longer "already current": that case moved to
+/// `a_v1_profile_gets_the_output_mode_the_rule_derives`, and this test uses this build's version.
 #[test]
 fn the_settings_schema_version_survives_the_round_trip() {
-    let text = r#"{"schema_version":1,"video":{"gpu_preview":false,"fps":30}}"#;
-    let c = settings_of(text);
-    assert_eq!(c.schema_version, 1);
-    assert!(c.migrated.is_empty(), "nothing to migrate");
+    let current = ferrous_core::settings::SCHEMA_VERSION;
+    let text =
+        format!(r#"{{"schema_version":{current},"video":{{"gpu_preview":false,"fps":30}}}}"#);
+    let c = settings_of(&text);
+    assert_eq!(c.schema_version, current);
+    assert!(c.migrated.is_empty(), "nothing to migrate at this version");
     let out = serde_json::to_value(&c.settings).unwrap();
-    assert_eq!(out["schema_version"], 1);
+    assert_eq!(out["schema_version"], current);
     assert!(
         out.get("migration").is_none(),
         "the session note is never carried"
     );
     // And the report says the same thing.
     let report = c.report();
-    assert_eq!(report["schema_version"], 1);
-    assert_eq!(report["current_schema_version"], serde_json::json!(1));
+    assert_eq!(report["schema_version"], current);
+    assert_eq!(report["current_schema_version"], serde_json::json!(current));
 }
 
 /// A profile from before the marker is brought to this build's version by the **same** step the egui
 /// shell runs: the converted settings are byte-identical to what `Settings::load_or_default` makes of
-/// the same file, and the two moved values are listed for the consent dialog.
+/// the same file, and the moved values are listed for the consent dialog.
+///
+/// v2 added `output`; the old assertion listed only `video.gpu_preview` and `ui.preview_max_fps`,
+/// which was right while the marker was 1. The fixture has no vertical canvas, so the migration's
+/// rule derives `Landscape` (see `a_v1_profile_gets_the_output_mode_the_rule_derives` for `Both`).
 #[test]
 fn a_v0_profile_is_migrated_the_same_way_the_core_does() {
     let c = settings_of(SETTINGS_REALISTIC);
     assert_eq!(c.schema_version, 0, "the fixture predates the marker");
     let paths: Vec<&str> = c.migrated.iter().map(|(p, _)| p.as_str()).collect();
-    assert_eq!(paths, ["video.gpu_preview", "ui.preview_max_fps"]);
+    assert_eq!(paths, ["video.gpu_preview", "ui.preview_max_fps", "output"]);
 
     // The egui shell's own load of the same bytes.
     let dir = tmp("parity");
@@ -320,15 +330,82 @@ fn a_v0_profile_is_migrated_the_same_way_the_core_does() {
     );
     assert!(c.settings.video.gpu_preview);
     assert_eq!(c.settings.ui.preview_max_fps, 30);
-    assert_eq!(c.settings.schema_version, 1);
+    assert_eq!(
+        c.settings.output,
+        ferrous_core::OutputMode::Landscape,
+        "no vertical canvas and no companion file: a landscape primary"
+    );
+    assert_eq!(
+        c.settings.schema_version,
+        ferrous_core::settings::SCHEMA_VERSION
+    );
 
     // A second conversion of the converted output reports nothing and changes nothing.
     let again = settings_of(&serde_json::to_string(&c.settings).unwrap());
     assert!(again.migrated.is_empty() && again.adjusted.is_empty());
-    assert_eq!(again.schema_version, 1);
+    assert_eq!(again.schema_version, c.settings.schema_version);
     assert_eq!(
         serde_json::to_value(&again.settings).unwrap(),
         serde_json::to_value(&c.settings).unwrap()
+    );
+}
+
+/// v1 -> v2: the output mode is derived from what the old profile actually did (the rule, not the
+/// field names). A vertical canvas **and** `record.vertical_too` meant "one landscape file and a
+/// vertical twin", which is `Both`; everything else was a landscape primary. The marker round-trips
+/// and a v2 document is untouched.
+#[test]
+fn a_v1_profile_gets_the_output_mode_the_rule_derives() {
+    // Vertical canvas + a companion file: Both.
+    let c = settings_of(
+        r#"{"schema_version":1,"video":{"vertical":[1080,1920]},"record":{"vertical_too":true}}"#,
+    );
+    assert_eq!(c.schema_version, 1);
+    assert_eq!(c.settings.output, ferrous_core::OutputMode::Both);
+    assert_eq!(c.migrated.len(), 1, "{:?}", c.migrated);
+    assert_eq!(c.migrated[0].0, "output");
+    assert!(
+        c.migrated[0]
+            .1
+            .contains("landscape primary and its vertical companion")
+            && c.migrated[0].1.contains("now both"),
+        "{}",
+        c.migrated[0].1
+    );
+    assert_eq!(serde_json::to_value(&c.settings).unwrap()["output"], "both");
+
+    // A vertical canvas alone (a vertical destination or an unused companion): still landscape.
+    let c = settings_of(r#"{"schema_version":1,"video":{"vertical":[1080,1920]}}"#);
+    assert_eq!(c.settings.output, ferrous_core::OutputMode::Landscape);
+    assert_eq!(c.migrated.len(), 1);
+    assert_eq!(c.migrated[0].0, "output");
+    assert!(
+        c.migrated[0].1.contains("landscape primary"),
+        "{}",
+        c.migrated[0].1
+    );
+
+    // Neither: landscape.
+    let c = settings_of(r#"{"schema_version":1,"video":{"fps":60}}"#);
+    assert_eq!(c.settings.output, ferrous_core::OutputMode::Landscape);
+    assert_eq!(
+        c.settings.schema_version,
+        ferrous_core::settings::SCHEMA_VERSION
+    );
+
+    // A v2 document is untouched: its mode is kept and nothing is reported.
+    let c =
+        settings_of(r#"{"schema_version":2,"output":"vertical","video":{"vertical":[1080,1920]}}"#);
+    assert_eq!(c.schema_version, 2);
+    assert_eq!(c.settings.output, ferrous_core::OutputMode::Vertical);
+    assert!(c.migrated.is_empty(), "{:?}", c.migrated);
+    assert_eq!(
+        serde_json::to_value(&c.settings).unwrap()["schema_version"],
+        2
+    );
+    assert_eq!(
+        serde_json::to_value(&c.settings).unwrap()["output"],
+        "vertical"
     );
 }
 

@@ -187,8 +187,10 @@ Rules, in the order they are applied:
      preset 1 to 7;
    - hotkeys: non-empty, well-formed and unique combinations; scene, source and channel present
      for the actions that take them;
-   - a destination on the vertical canvas, or `replay.vertical_too`, while the vertical canvas is
-     off (warning).
+   - a destination on the vertical canvas, `replay.vertical_too`, `record.vertical_too`, or
+     `output: "vertical"` (with the vertical canvas off) while the vertical canvas is off
+     (warning; the output one repeats the engine's own sentence - "turn on the vertical canvas in
+     Settings > Video" - so the user sees it before Start refuses).
 
 `key_required` and `folder_required` are **warnings** unless `$context` says the user is about to
 stream or record, when they become errors. The validator never touches the file system: a folder

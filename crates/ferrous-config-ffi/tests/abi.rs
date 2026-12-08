@@ -279,6 +279,64 @@ fn unknown_fields_are_errors() {
     );
     let r = validate(&json!({"ui": {"eric_animate": true}}));
     assert_eq!(errors_at(&r, "ui.eric_animate"), ["unknown_field"], "{r}");
+    // The output mode is a real top-level field now, so a near-miss of its name is still refused.
+    let r = validate(&json!({"outpt": "vertical"}));
+    assert_eq!(errors_at(&r, "outpt"), ["unknown_field"], "{r}");
+}
+
+/// The output mode is a real setting with three named choices (not a raw enum dump).
+#[test]
+fn the_output_mode_validates_across_its_three_choices() {
+    for mode in ["landscape", "vertical", "both"] {
+        let r = validate(&json!({"output": mode}));
+        assert_eq!(r["ok"], true, "{mode}: {r}");
+    }
+    let r = validate(&json!({"output": "portrait"}));
+    assert_eq!(errors_at(&r, "output"), ["not_an_option"], "{r}");
+}
+
+/// A vertical primary output with no vertical canvas is a *warning* with the engine's own sentence,
+/// so the user sees it before Start refuses; a profile that has the canvas is quiet.
+#[test]
+fn a_vertical_output_without_the_vertical_canvas_warns_with_the_engines_sentence() {
+    let r = validate(&json!({"output": "vertical"}));
+    let warnings = r["warnings"].as_array().unwrap();
+    let w = warnings
+        .iter()
+        .find(|w| w["path"] == "output")
+        .unwrap_or_else(|| panic!("no output warning: {r}"));
+    assert_eq!(w["code"], "vertical_canvas_off");
+    assert!(
+        w["message"]
+            .as_str()
+            .unwrap()
+            .contains("turn on the vertical canvas in Settings > Video"),
+        "{w}"
+    );
+    assert_eq!(r["ok"], true, "a warning is not an error: {r}");
+
+    // With the vertical canvas on, the same mode is clean.
+    let r = validate(&json!({"output": "vertical", "video": {"vertical": [1080, 1920]}}));
+    assert!(
+        r["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["path"] != "output"),
+        "{r}"
+    );
+    // The other modes never warn about it.
+    for mode in ["landscape", "both"] {
+        let r = validate(&json!({"output": mode}));
+        assert!(
+            r["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| w["path"] != "output"),
+            "{mode}: {r}"
+        );
+    }
 }
 
 /// A profile's settings schema marker: this build's version and older ones validate (the core

@@ -723,6 +723,18 @@ fn build_tabs() -> Vec<Tab> {
                 id: "canvas",
                 label: "Canvas and output",
                 fields: vec![
+                    Field::new("output", "Output", Kind::Enum)
+                        .help(
+                            "Which canvas the stream and recording use: the horizontal one, the \
+                             vertical one (TikTok, Shorts, Reels), or both (a second encoder \
+                             session). The vertical modes need the vertical canvas turned on.",
+                        )
+                        .options(vec![
+                            ("Landscape".to_string(), json!("landscape")),
+                            ("Vertical".to_string(), json!("vertical")),
+                            ("Both".to_string(), json!("both")),
+                        ])
+                        .kw("output mode landscape horizontal wide 16:9 vertical portrait 9:16 tiktok shorts reels both canvas primary"),
                     Field::new("video.base_width", "Base (canvas) width", Kind::Int)
                         .range(16, 7680)
                         .step(2.0)

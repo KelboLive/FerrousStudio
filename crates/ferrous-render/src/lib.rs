@@ -20,10 +20,10 @@ use rayon::prelude::*;
 pub use ferrous_core::frame::FramePool;
 pub use ferrous_nvenc;
 pub use gpu::{
-    prune_retired_shared_rings, rebuild_experiments, retired_shared_rings, share_window_device,
-    CanvasTarget, DeviceHandoff, DeviceTeardown, EncoderAttachment, EncoderGroupKey,
-    EncoderGroupOptions, EncoderSlotFormat, GpuCompositor, MultiviewTile, PipelineCounters,
-    RetiredRingInfo,
+    canvas_texture_size, prune_retired_shared_rings, rebuild_experiments, retired_shared_rings,
+    share_window_device, CanvasTarget, DeviceHandoff, DeviceTeardown, EncoderAttachment,
+    EncoderGroupKey, EncoderGroupOptions, EncoderSlotFormat, GpuCompositor, MultiviewTile,
+    PipelineCounters, RetiredRingInfo,
 };
 pub use health::{
     classify_uncaptured, is_device_removal, DeviceHealth, DeviceOps, ErrorAction, ForceLoss,
@@ -333,6 +333,50 @@ impl Renderer {
         self.memoized = false;
         self.force_draw = true;
         Ok(())
+    }
+
+    /// Tells the compositor which canvas it is for and whether it is in use (R14).
+    ///
+    /// The engine calls this once a frame with the global pair: the main compositor with
+    /// `(main_in_use, false)`, the vertical renderer with `(false, vertical_in_use)`. A renderer
+    /// whose own flag is off **releases its canvas texture** — a vertical-only session therefore
+    /// never allocates the horizontal canvas at all (≈15 MB at 1440p, ≈8 MB at 1080×1920), and an
+    /// idle landscape session does not keep the vertical one either. Returns whether the canvas
+    /// changed state, so a cached "last picture" can be dropped.
+    ///
+    /// On the CPU path this is a no-op: there is no persistent canvas texture to release.
+    pub fn set_canvas_usage(&mut self, main: bool, vertical: bool) -> bool {
+        let changed = match &mut self.backend {
+            Backend::Gpu(g) => g.set_canvas_usage(main, vertical),
+            Backend::Cpu(_) => false,
+        };
+        if changed {
+            // The same transient state `set_canvas_size` drops: a picture or pending attribution
+            // from the old texture must not be reused against the new one.
+            self.memo = Memo::default();
+            self.pool = FramePool::default();
+            self.preview_inputs = None;
+            self.in_flight = None;
+            self.memoized = false;
+            self.force_draw = true;
+        }
+        changed
+    }
+
+    /// Whether this compositor's canvas texture is allocated.
+    pub fn canvas_in_use(&self) -> bool {
+        match &self.backend {
+            Backend::Gpu(g) => g.canvas_in_use(),
+            Backend::Cpu(_) => true,
+        }
+    }
+
+    /// Bytes of the persistent canvas texture (0 once released, or on the CPU path).
+    pub fn canvas_texture_bytes(&self) -> u64 {
+        match &self.backend {
+            Backend::Gpu(g) => g.canvas_texture_bytes(),
+            Backend::Cpu(_) => 0,
+        }
     }
 
     /// True when frames that live only in a shared GPU texture can be drawn: the GPU compositor on

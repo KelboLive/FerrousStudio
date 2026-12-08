@@ -20,7 +20,7 @@ use crossbeam_channel::{Receiver, Sender};
 use ferrous_audio::soundboard::SoundboardEngine;
 use ferrous_audio::{AudioEngine, Mixer};
 use ferrous_capture::Source;
-pub use ferrous_core::{GpuVendor, HardwareFacts};
+pub use ferrous_core::{GpuVendor, HardwareFacts, OutputMode};
 use ferrous_core::{SceneCollection, Settings, SourceConfig, VideoFrame};
 pub use ferrous_link::{LinkQuality, SenderStats};
 use ferrous_output::{Output, OutputConfig, Target};
@@ -630,6 +630,11 @@ const GPU_PASSES: [&str; 5] = [
 ];
 
 /// What can keep the main (horizontal) canvas rendering when its preview is hidden.
+///
+/// A **vertical primary** (record or stream started in [`OutputMode::Vertical`]) is deliberately not
+/// "stream or recording": it reads the vertical renderer, so in a vertical-only session nothing here
+/// is on and the main canvas is never composed (and its texture is not even allocated — see
+/// `Renderer::set_canvas_usage`).
 const MAIN_REASONS: [&str; 10] = [
     "preview readback",
     "program ring request",
@@ -1714,6 +1719,10 @@ struct Outputs {
     replay: Option<(Output, PathBuf)>,
     record: Option<Output>,
     record_path: Option<PathBuf>,
+    /// The primary recording reads the vertical renderer (`OutputMode::Vertical`), not the main
+    /// canvas. Set when the recording starts; the render loop feeds `vcanvas` and the main canvas
+    /// does not count this output as a reason to compose.
+    record_primary_vertical: bool,
     /// The recording as configured (before any `(recovered)` suffix), for the join on the final stop.
     record_base: Option<RecordJoinTarget>,
     /// The vertical companion file (`RecordSettings::vertical_too`), when the main recording has
@@ -1723,6 +1732,9 @@ struct Outputs {
     record_vertical: Option<Output>,
     record_vertical_path: Option<PathBuf>,
     stream: Option<Output>,
+    /// The primary stream reads the vertical renderer (`OutputMode::Vertical`), same rule as
+    /// [`Self::record_primary_vertical`].
+    stream_primary_vertical: bool,
     stream_retry: Option<StreamRetry>,
     /// The configuration of the running record output, for an M3 restart.
     record_cfg: Option<OutputConfig>,
@@ -1924,10 +1936,14 @@ fn spawn_replay_save(job: ReplaySaveJob, dir: PathBuf, vdir: Option<PathBuf>) {
 
 /// The outputs fed by the program picture: record, stream, replay and the non-vertical extra
 /// streams. (The vertical canvas has its own renderer and its own read-back decision.)
+///
+/// A primary output started in [`OutputMode::Vertical`] is **not** here: it reads `vcanvas`, like a
+/// vertical destination, so the main canvas has no reason to compose for it.
 fn program_outputs(o: &Outputs) -> Vec<&Output> {
     o.record
         .iter()
-        .chain(o.stream.iter())
+        .filter(|_| !o.record_primary_vertical)
+        .chain(o.stream.iter().filter(|_| !o.stream_primary_vertical))
         .chain(o.replay.iter().map(|(x, _)| x))
         .chain(
             o.extras
@@ -1936,6 +1952,58 @@ fn program_outputs(o: &Outputs) -> Vec<&Output> {
                 .filter_map(|e| e.output.as_ref()),
         )
         .collect()
+}
+
+/// The message both the primary and the destination path give when `Vertical` was chosen without a
+/// vertical canvas (`video.vertical`).
+const VERTICAL_OFF: &str = "turn on the vertical canvas in Settings > Video";
+
+/// What one start of the primary stream or recording is made of, decided by [`Settings::output`].
+///
+/// The two start paths (`Control::start_streaming_report`, `Control::start_recording_cancellable`)
+/// and their tests read this one mapping, so a mode cannot mean one thing for a stream and another
+/// for a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrimaryPlan {
+    /// Canvas the primary is composed from (the video settings' `base_*`).
+    base: (u32, u32),
+    /// Encoder input size (the video settings' `output_*`).
+    output: (u32, u32),
+    /// The primary reads the vertical renderer (and any GPU encoder attaches to it).
+    vertical: bool,
+    /// `Some(size)`: also write the vertical companion file off the vertical canvas. Only `Both`.
+    companion: Option<(u32, u32)>,
+}
+
+/// The primary canvas/size rule.
+///
+/// * `Vertical`: the vertical canvas is the primary; no vertical canvas is a hard start error with
+///   the destination path's message. The encoder input follows the vertical canvas unless
+///   `record_size` says otherwise (an explicit recording size always wins).
+/// * `Landscape`/`Both`: the main canvas is the primary, exactly as before this mode existed.
+/// * The companion is written only by `Both`, and only when a vertical canvas exists (it is what the
+///   companion is composed from).
+fn primary_plan(s: &Settings, record_size: Option<(u32, u32)>) -> anyhow::Result<PrimaryPlan> {
+    let Some((base_w, base_h)) = s.output.primary_canvas(&s.video) else {
+        anyhow::bail!(VERTICAL_OFF);
+    };
+    let vertical = s.output.primary_is_vertical();
+    let output = match record_size {
+        Some((w, h)) => (w & !1, h & !1),
+        None if vertical => (base_w, base_h),
+        None => (s.video.output_width & !1, s.video.output_height & !1),
+    };
+    let companion = s
+        .output
+        .writes_vertical_companion()
+        .then_some(s.video.vertical)
+        .flatten();
+    Ok(PrimaryPlan {
+        base: (base_w, base_h),
+        output,
+        vertical,
+        companion,
+    })
 }
 
 /// The outputs that a restart of the render thread would pull out from under.
@@ -2910,6 +2978,13 @@ impl Engine {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Output sessions a start opens with the current profile: `1 / 1 / 2` for landscape,
+    /// vertical and both ([`OutputMode::sessions`]). The UI can show this before starting so the
+    /// NVENC session budget is not a surprise.
+    pub fn expected_sessions(&self) -> usize {
+        self.control().expected_sessions()
     }
 
     /// Records a device that has already been opened live in the settings snapshot.
@@ -3988,6 +4063,11 @@ impl Control {
         o.stream.is_some() || o.stream_retry.is_some() || !o.extras.is_empty()
     }
 
+    /// [`Engine::expected_sessions`] for a caller holding a `Control` snapshot.
+    pub fn expected_sessions(&self) -> usize {
+        self.settings.output_sessions()
+    }
+
     fn ffmpeg(&self) -> PathBuf {
         ferrous_encode::ffmpeg::locate(&self.settings.ffmpeg_path)
     }
@@ -4003,6 +4083,9 @@ impl Control {
             anyhow::bail!("the start was cancelled");
         }
         let s = &self.settings;
+        // The mode decides both the primary canvas and whether a companion is written. Also the
+        // start-time refusal for `Vertical` without a vertical canvas.
+        let plan = primary_plan(s, s.record.output_size)?;
         self.shared.sysmon.set_disk_path(&s.record.folder);
         std::fs::create_dir_all(&s.record.folder)?;
         let path = ferrous_output::recording_path(
@@ -4017,26 +4100,34 @@ impl Control {
                 path: path.clone(),
                 format: s.record.format,
             },
-            video: match s.record.output_size {
-                Some((w, h)) => ferrous_core::VideoSettings {
-                    output_width: w & !1,
-                    output_height: h & !1,
-                    ..s.video.clone()
-                },
-                None => s.video.clone(),
+            video: ferrous_core::VideoSettings {
+                base_width: plan.base.0,
+                base_height: plan.base.1,
+                output_width: plan.output.0,
+                output_height: plan.output.1,
+                ..s.video.clone()
             },
             encoder: s.effective_record_encoder().clone(),
             audio_codec: s.record.audio_codec,
             audio_bitrate_kbps: s.record.audio_bitrate_kbps,
             audio_tracks: ferrous_output::tracks_from_mask(s.record.audio_tracks),
         };
-        let out = start_output(&self.shared, &self.audio, cfg.clone(), cancel)?;
+        // A vertical primary attaches its GPU encoder to the vertical renderer, exactly as a
+        // vertical destination does; a landscape one (Landscape/Both) stays on the main compositor.
+        let out = start_output_on(
+            &self.shared,
+            &self.audio,
+            cfg.clone(),
+            plan.vertical,
+            cancel,
+        )?;
         {
             let mut o = self.shared.outputs.lock();
             // A start replaces any recovery a previous failure left behind (the caller saw
             // `is_recording()` false only after the engine had given up).
             o.record_retry = None;
             o.record_cfg = Some(cfg.clone());
+            o.record_primary_vertical = plan.vertical;
             // Cleared here and set again below only if this session actually has a companion, so a
             // config from an older session can never resurrect one.
             o.record_vertical_cfg = None;
@@ -4048,16 +4139,18 @@ impl Control {
                 base: path.clone(),
                 // Named before the companion starts: if it never does, the join finds no vertical
                 // segments and does nothing.
-                vertical_base: (s.record.vertical_too && s.video.vertical.is_some())
+                vertical_base: plan
+                    .companion
+                    .is_some()
                     .then(|| ferrous_output::vertical_recording_path(&path)),
                 ffmpeg,
                 enabled: s.record.join_recovered_segments,
             });
         }
-        // The vertical companion file (req: "Also record 9:16"). Best-effort: it must not undo the
+        // The vertical companion file (`OutputMode::Both` only). Best-effort: it must not undo the
         // main recording already started above, so its own start failure is only an event, never a
         // propagated `Err` — the caller's `path` is the main file either way.
-        if let (true, Some((vw, vh))) = (s.record.vertical_too, s.video.vertical) {
+        if let Some((vw, vh)) = plan.companion {
             if cancel.is_cancelled() {
                 // The main file is live; the caller's stop path tears it down like any other
                 // cancelled-after-partial-start case.
@@ -4116,6 +4209,7 @@ impl Control {
             o.record_retry = None;
             o.record_cfg = None;
             o.record_vertical_cfg = None;
+            o.record_primary_vertical = false;
             (
                 o.record.take(),
                 o.record_path.take(),
@@ -4246,6 +4340,14 @@ impl Control {
         if s.stream.server.trim().is_empty() && enabled.is_empty() {
             anyhow::bail!("set a stream server in Settings > Stream first");
         }
+        // The primary's plan is resolved before any destination starts, so `Vertical` without a
+        // vertical canvas fails cleanly instead of leaving destinations live and the main stream
+        // refused. No server means there is no primary to plan.
+        let primary = if s.stream.server.trim().is_empty() {
+            None
+        } else {
+            Some(primary_plan(s, None)?)
+        };
         let mut report = StreamStartReport::default();
         let mut extras = Vec::new();
         for d in enabled {
@@ -4268,11 +4370,14 @@ impl Control {
                 if server.trim().is_empty() {
                     return Err("no server URL".to_string());
                 }
-                let vertical = d.canvas == ferrous_core::Canvas::Vertical;
+                // The mode decides in `Vertical` (there is no landscape primary); otherwise the
+                // destination's own canvas is honoured.
+                let vertical =
+                    s.output.destination_canvas(d.canvas) == ferrous_core::Canvas::Vertical;
                 let (bw, bh) = match (vertical, s.video.vertical) {
                     (true, Some(v)) => v,
                     (true, None) => {
-                        return Err("turn on the vertical canvas in Settings > Video".to_string());
+                        return Err(VERTICAL_OFF.to_string());
                     }
                     (false, _) => (s.video.base_width, s.video.base_height),
                 };
@@ -4337,22 +4442,36 @@ impl Control {
             report.main = None;
             return Ok(report);
         }
+        let plan = primary.expect("a server means a primary was planned above");
         let cfg = OutputConfig {
             ffmpeg: self.ffmpeg(),
             target: Target::Stream {
                 url: ferrous_output::stream_url(&s.stream.server, &s.stream.key),
             },
-            video: s.video.clone(),
+            video: ferrous_core::VideoSettings {
+                base_width: plan.base.0,
+                base_height: plan.base.1,
+                output_width: plan.output.0,
+                output_height: plan.output.1,
+                ..s.video.clone()
+            },
             encoder: s.stream.encoder.clone(),
             audio_codec: ferrous_core::AudioCodec::Aac,
             audio_bitrate_kbps: s.stream.audio_bitrate_kbps,
             audio_tracks: vec![s.stream.audio_track],
         };
         report.main = Some(
-            match start_output(&self.shared, &self.audio, cfg.clone(), cancel) {
+            match start_output_on(
+                &self.shared,
+                &self.audio,
+                cfg.clone(),
+                plan.vertical,
+                cancel,
+            ) {
                 Ok(out) => {
                     let mut o = self.shared.outputs.lock();
                     o.stream = Some(out);
+                    o.stream_primary_vertical = plan.vertical;
                     o.stream_retry = None;
                     o.stream_last_stop = None;
                     drop(o);
@@ -4710,6 +4829,7 @@ impl Control {
         let (extras, main) = {
             let mut o = self.shared.outputs.lock();
             o.stream_retry = None;
+            o.stream_primary_vertical = false;
             (std::mem::take(&mut o.extras), o.stream.take())
         };
         let pending = extras.len() + usize::from(main.is_some());
@@ -5757,6 +5877,44 @@ fn ring_is_the_only_main_reason(reasons: [bool; MAIN_REASONS.len()]) -> bool {
             .any(|(i, on)| i != MAIN_REASON_RING && *on)
 }
 
+/// The consumers that could keep the main canvas composing this frame, in [`MAIN_REASONS`] order.
+///
+/// The two output flags are named for the canvas they actually read, not for whether a session is
+/// running: a vertical primary is a live output with `*_on_main == false`, and that is what makes a
+/// vertical-only session leave the main canvas alone.
+#[derive(Clone, Copy, Debug, Default)]
+struct MainDemand {
+    preview: bool,
+    ring: bool,
+    recording_on_main: bool,
+    streaming_on_main: bool,
+    replay: bool,
+    vcam: bool,
+    studio: bool,
+    link: bool,
+    transition: bool,
+    encoding: bool,
+    landscape_extra: bool,
+}
+
+/// [`MainDemand`] laid out as `MAIN_REASONS` (`main_reasons[i]` is on only when `MAIN_REASONS[i]`
+/// needs the main canvas). Kept as one function so the perf log, the compose gate and the VRAM
+/// release cannot disagree about what a vertical-only session needs.
+fn main_reasons(d: MainDemand) -> [bool; MAIN_REASONS.len()] {
+    [
+        d.preview,
+        d.ring,
+        d.recording_on_main || d.streaming_on_main,
+        d.replay,
+        d.vcam,
+        d.studio,
+        d.link,
+        d.transition,
+        d.encoding,
+        d.landscape_extra,
+    ]
+}
+
 /// Whether GPU pass timestamps start collected: `FERROUS_GPU_STATS` or `FERROUS_PERF_LOG` is set to
 /// something other than empty/`0` (a stats consumer). Cached once in [`Engine::start`] and in the
 /// compositor's own construction; nothing looks the environment up per frame.
@@ -6475,6 +6633,16 @@ fn render_loop(
         // Scene/source Links also compose through this renderer and publish whole frames; keep them
         // on the base path in M1 rather than changing the size their consumers receive.
         let any_link_on = shared.links.lock().iter().any(|l| l.sender.has_clients());
+        // A Scene Link (and a Program Link) composes on this compositor, so it needs the main
+        // canvas; a Source link only forwards a source's own frames and needs neither.
+        let composing_links_on = shared.links.lock().iter().any(|l| {
+            l.sender.has_clients()
+                && matches!(
+                    l.cfg.target,
+                    ferrous_core::LinkSourceTarget::Program
+                        | ferrous_core::LinkSourceTarget::Scene { .. }
+                )
+        });
         let outputs_active = {
             let o = shared.outputs.lock();
             o.record.is_some()
@@ -6529,22 +6697,40 @@ fn render_loop(
         // `held`-sampled write gate was tried and removed: the pane can only acquire a newly
         // published frame, so any tick that stops publishing latches the preview at the keep-alive
         // rate (measured: 6 fps with the pane visible).
-        let main_reasons = {
+        let (main_reasons, main_in_use) = {
             let o = shared.outputs.lock();
-            [
-                main_due,
-                shared_wanted,
-                o.record.is_some() || o.stream.is_some(),
-                o.replay.is_some(),
-                o.vcam.is_some(),
-                studio_on,
-                links_on,
-                in_transition,
+            let demand = |preview: bool| MainDemand {
+                preview,
+                ring: shared_wanted,
+                recording_on_main: o.record.is_some() && !o.record_primary_vertical,
+                streaming_on_main: o.stream.is_some() && !o.stream_primary_vertical,
+                replay: o.replay.is_some(),
+                vcam: o.vcam.is_some(),
+                studio: studio_on,
+                link: composing_links_on,
+                transition: in_transition,
                 encoding,
-                o.extras.iter().any(|e| !e.vertical),
-            ]
+                landscape_extra: o.extras.iter().any(|e| e.output.is_some() && !e.vertical),
+            };
+            let reasons = main_reasons(demand(main_due));
+            // VRAM is a steady-state question, not a per-frame one: a preview pane that is on screen
+            // keeps the canvas between its capped frames, and a source projector / the multiview
+            // thumbnails compose on their own cadence through this same compositor.
+            let in_use = main_reasons(MainDemand {
+                preview: (pcfg.enabled && pcfg.main)
+                    || shared.source_watch.lock().is_some()
+                    || shared.multiview.load(Ordering::Relaxed),
+                ..demand(false)
+            });
+            (reasons, in_use)
         };
         let main_idle = !main_reasons.iter().any(|r| *r);
+        // R14: a canvas nobody uses costs no VRAM. In a vertical-only session every reason above is
+        // off, so the horizontal canvas is released (not allocated at all) until something real needs
+        // it again; a reallocated canvas holds no picture, so a ring-only skip must not reuse one.
+        if compositor.set_canvas_usage(main_in_use.iter().any(|r| *r), false) {
+            program_last = None;
+        }
         // P0-6: compose no larger than the largest current consumer needs. Base-size consumers
         // (shared ring, studio, transition, vcam, source projector, multiview, an in-process
         // encoder, nested scenes, Links, and outputs FFmpeg still scales from base) keep the old
@@ -7130,6 +7316,10 @@ fn render_loop(
                 .iter()
                 .map(|(r, _)| r)
                 .chain(o.record_vertical.iter())
+                // A primary started in Vertical mode reads this renderer, exactly like a vertical
+                // destination: the vertical canvas is composed for it.
+                .chain(o.record.iter().filter(|_| o.record_primary_vertical))
+                .chain(o.stream.iter().filter(|_| o.stream_primary_vertical))
                 .chain(
                     o.extras
                         .iter()
@@ -7170,6 +7360,13 @@ fn render_loop(
         let v_shared_wanted = applied_shared[CanvasTarget::Vertical.index()].is_some();
         let v_needed =
             v_outputs || in_transition || (pcfg.enabled && pcfg.vertical) || v_shared_wanted;
+        // The same VRAM rule as the main canvas: a vertical renderer with no consumer keeps no
+        // canvas. `set_canvas_usage(false, v_needed)` is the vertical renderer's own flag.
+        if let Some((_, vr)) = vertical.as_mut() {
+            if vr.set_canvas_usage(false, v_needed) {
+                vertical_last = None;
+            }
+        }
         let vcanvas = vertical.as_mut().filter(|_| v_needed).map(|(size, vr)| {
             // The "vertical" shared target is this renderer's program ring: a compose below draws
             // straight into its next slot (no second pass, no read-back), but only while its rate
@@ -7358,7 +7555,11 @@ fn render_loop(
                 r.push_frame(v);
             }
             if let Some(r) = &o.record {
-                r.push_frame(&canvas);
+                match (&vcanvas, o.record_primary_vertical) {
+                    (Some(v), true) => r.push_frame(v),
+                    (_, false) => r.push_frame(&canvas),
+                    _ => {}
+                }
             }
             if let Some(v) = &mut o.vcam {
                 if v.last_sent.elapsed() >= vcam_interval {
@@ -7379,7 +7580,11 @@ fn render_loop(
                 vcam_last = None;
             }
             if let Some(s) = &o.stream {
-                s.push_frame(&canvas);
+                match (&vcanvas, o.stream_primary_vertical) {
+                    (Some(v), true) => s.push_frame(v),
+                    (_, false) => s.push_frame(&canvas),
+                    _ => {}
+                }
             }
             if let Some((r, _)) = &o.replay {
                 r.push_frame(&canvas);
@@ -10788,7 +10993,8 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
         Restart::Stream { cfg, attempt } => {
             // The usual start, zero-copy GPU encoding included (it used to fall back to FFmpeg here).
             // A reconnect is not cancellable: a stop discards the result below instead.
-            let started = start_output(shared, audio, cfg, &StartCancel::new());
+            let vertical = shared.outputs.lock().stream_primary_vertical;
+            let started = start_output_on(shared, audio, cfg, vertical, &StartCancel::new());
             let mut o = shared.outputs.lock();
             let Some(retry) = o.stream_retry.as_mut() else {
                 return; // stopped meanwhile: a new output is dropped here
@@ -10895,8 +11101,12 @@ fn restart(shared: &Shared, audio: &AudioEngine, r: Restart) {
             // The companion's settings, kept from the start: a recovery restarts the pair, not just
             // the main file. A main that silently continues without its vertical twin looks like
             // success and is not.
-            let vertical_cfg = shared.outputs.lock().record_vertical_cfg.clone();
-            let started = start_output(shared, audio, cfg, &StartCancel::new());
+            let (vertical_cfg, vertical_primary) = {
+                let o = shared.outputs.lock();
+                (o.record_vertical_cfg.clone(), o.record_primary_vertical)
+            };
+            let started =
+                start_output_on(shared, audio, cfg, vertical_primary, &StartCancel::new());
             let mut o = shared.outputs.lock();
             let record_free = o.record.is_none();
             let Some(retry) = o.record_retry.as_mut() else {
@@ -11195,6 +11405,153 @@ mod program_ring_gate_tests {
                 "the ring with {name} must still compose every frame"
             );
         }
+    }
+}
+
+/// The output mode's mapping at the engine boundary: which canvas a primary start reads, whether
+/// the companion is written, and what keeps the main canvas composing. These are the rules the
+/// start paths and the render loop share, so they are tested away from a live FFmpeg.
+#[cfg(test)]
+mod output_mode_tests {
+    use super::{main_reasons, primary_plan, MainDemand, MAIN_REASONS, VERTICAL_OFF};
+    use ferrous_core::{OutputMode, Settings};
+
+    fn vertical_settings(mode: OutputMode) -> Settings {
+        let mut s = Settings {
+            output: mode,
+            ..Settings::default()
+        };
+        s.video.vertical = Some((1080, 1920));
+        s
+    }
+
+    #[test]
+    fn the_mode_maps_the_primary_canvas_for_a_stream_and_a_recording() {
+        let s = vertical_settings(OutputMode::Landscape);
+        let stream = primary_plan(&s, None).unwrap();
+        assert_eq!(stream.base, (1920, 1080));
+        assert_eq!(stream.output, (1920, 1080));
+        assert!(!stream.vertical, "landscape primary reads the main canvas");
+        assert_eq!(stream.companion, None);
+
+        let s = vertical_settings(OutputMode::Vertical);
+        let stream = primary_plan(&s, None).unwrap();
+        assert_eq!(
+            stream.base,
+            (1080, 1920),
+            "the vertical canvas is the primary"
+        );
+        assert_eq!(stream.output, (1080, 1920));
+        assert!(stream.vertical, "the vertical renderer feeds it");
+        assert_eq!(stream.companion, None, "the primary *is* the vertical file");
+
+        let s = vertical_settings(OutputMode::Both);
+        let stream = primary_plan(&s, None).unwrap();
+        assert_eq!(stream.base, (1920, 1080));
+        assert_eq!(stream.output, (1920, 1080));
+        assert!(!stream.vertical);
+        assert_eq!(stream.companion, Some((1080, 1920)));
+
+        // A recording's explicit size still wins over the mode's output size; the canvas follows.
+        let mut s = vertical_settings(OutputMode::Vertical);
+        s.record.output_size = Some((1440, 2560));
+        let record = primary_plan(&s, s.record.output_size).unwrap();
+        assert_eq!(record.base, (1080, 1920));
+        assert_eq!(record.output, (1440, 2560));
+        assert!(record.vertical);
+    }
+
+    #[test]
+    fn both_writes_the_companion_and_opens_two_sessions() {
+        let s = vertical_settings(OutputMode::Both);
+        let plan = primary_plan(&s, None).unwrap();
+        assert!(plan.companion.is_some(), "Both writes the companion");
+        assert_eq!(s.output_sessions(), 2);
+        // Without a vertical canvas there is nothing to compose a companion from.
+        let mut s = vertical_settings(OutputMode::Both);
+        s.video.vertical = None;
+        let plan = primary_plan(&s, None).unwrap();
+        assert_eq!(plan.companion, None);
+        assert!(!plan.vertical, "Both's primary is still landscape");
+    }
+
+    #[test]
+    fn vertical_writes_one_file_and_no_companion() {
+        let s = vertical_settings(OutputMode::Vertical);
+        let plan = primary_plan(&s, None).unwrap();
+        assert!(plan.vertical);
+        assert_eq!(plan.companion, None, "no second vertical file");
+        assert_eq!(s.output_sessions(), 1);
+    }
+
+    /// A vertical primary without a vertical canvas is the destination path's refusal, word for word.
+    #[test]
+    fn a_vertical_primary_without_the_vertical_canvas_is_refused_clearly() {
+        let s = Settings {
+            output: OutputMode::Vertical,
+            ..Settings::default()
+        };
+        assert!(s.video.vertical.is_none());
+        let e = primary_plan(&s, None).unwrap_err();
+        assert_eq!(e.to_string(), VERTICAL_OFF);
+        assert!(e
+            .to_string()
+            .contains("turn on the vertical canvas in Settings > Video"));
+    }
+
+    /// A vertical-only session adds no main-canvas reason: no preview, no ring, and the record and
+    /// stream read the vertical renderer (the flag comes straight from the start plan). A landscape
+    /// session does.
+    #[test]
+    fn a_vertical_only_session_needs_no_main_canvas() {
+        let s = vertical_settings(OutputMode::Vertical);
+        let plan = primary_plan(&s, None).unwrap();
+        assert!(plan.vertical);
+        let only_vertical = MainDemand {
+            recording_on_main: !plan.vertical,
+            streaming_on_main: !plan.vertical,
+            ..MainDemand::default()
+        };
+        assert_eq!(main_reasons(only_vertical), [false; MAIN_REASONS.len()]);
+
+        let s = vertical_settings(OutputMode::Landscape);
+        let plan = primary_plan(&s, None).unwrap();
+        assert!(!plan.vertical);
+        let landscape = MainDemand {
+            recording_on_main: !plan.vertical,
+            streaming_on_main: !plan.vertical,
+            ..MainDemand::default()
+        };
+        let reasons = main_reasons(landscape);
+        assert!(reasons[2], "a landscape primary keeps the main canvas on");
+
+        // Every other consumer still keeps it on, as before.
+        let others = MainDemand {
+            replay: true,
+            vcam: true,
+            studio: true,
+            link: true,
+            transition: true,
+            encoding: true,
+            landscape_extra: true,
+            ..MainDemand::default()
+        };
+        let reasons = main_reasons(others);
+        assert_eq!(reasons.iter().filter(|r| **r).count(), 7);
+    }
+
+    /// The legacy `record.vertical_too` no longer has an effect: a Landscape profile that still has
+    /// it set (before its v2 migration, or hand-edited) writes one file and no companion.
+    #[test]
+    fn the_legacy_vertical_too_field_does_not_add_a_companion() {
+        let mut s = vertical_settings(OutputMode::Landscape);
+        s.record.vertical_too = true;
+        let plan = primary_plan(&s, None).unwrap();
+        assert!(!plan.vertical);
+        assert_eq!(
+            plan.companion, None,
+            "the mode decides, not the legacy field"
+        );
     }
 }
 

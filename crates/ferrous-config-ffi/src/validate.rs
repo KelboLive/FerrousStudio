@@ -559,6 +559,17 @@ fn cross_field(s: &Settings, patch: &Value, ctx: Context, r: &mut Report) {
             "needs the vertical canvas in Video",
         );
     }
+    // A vertical primary output with no vertical canvas cannot start: the engine refuses the start
+    // with this same sentence, so the validator says it before the user gets there. A warning, not
+    // an error: the shell may still be mid-edit (the canvas is one click away).
+    if s.output == ferrous_core::OutputMode::Vertical && v.vertical.is_none() {
+        r.warn(
+            "output",
+            "vertical_canvas_off",
+            "a vertical output needs the vertical canvas: turn on the vertical canvas in \
+             Settings > Video",
+        );
+    }
 
     // Audio tracks.
     let tracks = TRACK_COUNT as usize;

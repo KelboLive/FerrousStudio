@@ -12,7 +12,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ferrous_core::{
-    RecordingFormat, RendererMode, SceneCollection, Settings, SourceConfig, VideoSettings,
+    OutputMode, RecordingFormat, RendererMode, SceneCollection, Settings, SourceConfig,
+    VideoSettings,
 };
 use ferrous_engine::{Engine, EngineEvent};
 
@@ -573,6 +574,7 @@ fn a_record_recovery_restarts_the_vertical_companion_too() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut settings = small_settings(&dir);
+    settings.output = OutputMode::Both;
     settings.record.vertical_too = true;
     settings.video.vertical = Some((180, 320));
     let engine = Engine::start(settings, scenes());

@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "video": {
     "base_width": 1920,
     "base_height": 1080,
@@ -54,6 +54,7 @@
     "join_recovered_segments": true,
     "vertical_too": false
   },
+  "output": "landscape",
   "audio": {
     "desktop_device": null,
     "desktop_enabled": true,

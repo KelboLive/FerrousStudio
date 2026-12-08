@@ -82,6 +82,22 @@ fn the_new_settings_fields_are_registered() {
             "{path} must have no control"
         );
     }
+    // The output mode: an enum with three named choices, not a raw dump of the Rust variants.
+    let output = schema::schema().find("output").expect("output");
+    assert_eq!(output.kind, Kind::Enum);
+    let labels: Vec<&str> = output
+        .options
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(labels, ["Landscape", "Vertical", "Both"]);
+    let values: Vec<&Value> = output.options.iter().map(|(_, v)| v).collect();
+    assert_eq!(
+        values,
+        [&json!("landscape"), &json!("vertical"), &json!("both")]
+    );
+    assert_eq!(output.default, json!("landscape"));
+    assert!(!output.keywords.is_empty());
     let internal = schema::schema_json()["internal"].as_array().unwrap().len();
     assert_eq!(internal, INTERNAL.len());
 }

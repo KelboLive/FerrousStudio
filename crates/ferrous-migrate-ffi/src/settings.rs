@@ -195,6 +195,19 @@ fn migration_entry(key: &str, value: &str) -> (String, String) {
             "the version-1 default: the preview is capped at 30 fps (the old build wrote 0, \
              uncapped)",
         ),
+        "output" => (
+            "output",
+            match value {
+                "both" => {
+                    "the version-2 output mode derived from this profile: one landscape primary \
+                     and its vertical companion"
+                }
+                "vertical" => {
+                    "the version-2 output mode derived from this profile: a vertical primary"
+                }
+                _ => "the version-2 output mode derived from this profile: a landscape primary",
+            },
+        ),
         other => (other, "this version's default"),
     };
     (path.to_string(), format!("{note}; now {value}"))

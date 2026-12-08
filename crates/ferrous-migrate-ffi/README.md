@@ -67,6 +67,12 @@ Codes: `0` OK, `-1` invalid argument, `-2` not found, `-4` I/O, `-5` corrupt (no
   wrong-typed values (or list items missing required fields) are reset to the default and listed, `sanitize()` runs,
   and the old `ui.reduce_motion` folds into `ui.motion`. Secrets are in the returned `settings` (they are the data
   to apply); reports and the plan carry only paths.
+  `Settings::schema_version` is carried through and the same `Settings::migrate` step the egui shell runs is applied:
+  a profile without the marker (v0) gains the v1 defaults (GPU preview on, a 30 fps preview cap) and a v1 profile
+  gains the v2 `output` mode derived from what the old profile actually did - `both` when it had a vertical canvas
+  **and** `record.vertical_too`, otherwise `landscape`. What moved is listed in `report.migrated` for the consent
+  dialog; a document from a **newer** schema is refused (`-6`, naming the version) instead of dropping the fields
+  this build does not know.
 - **Collection.** Source ids are preserved; `next_id` and `current` are repaired if out of range. Unsupported kinds,
   malformed items and clones of skipped sources are **flagged and skipped**, as the OBS importer does, never silently.
   Warnings cover duplicate ids, scene sources pointing at missing scenes, and nested-scene cycles.

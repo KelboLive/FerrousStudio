@@ -1,5 +1,5 @@
-//! Vertical recording companion (`RecordSettings::vertical_too`): the option off leaves exactly
-//! one output, on produces both files, and a vertical-only failure never stops the main recording.
+//! Vertical recording companion (`OutputMode::Both`): landscape mode leaves exactly one output,
+//! `Both` produces both files, and a vertical-only failure never stops the main recording.
 //! Drives the real engine and real FFmpeg children, the same way `output_recovery_e2e.rs` and
 //! `record_e2e.rs` do; the failure test uses a real process kill (`taskkill`), not a mocked output.
 
@@ -10,7 +10,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ferrous_core::{
-    RecordingFormat, RendererMode, SceneCollection, Settings, SourceConfig, VideoSettings,
+    OutputMode, RecordingFormat, RendererMode, SceneCollection, Settings, SourceConfig,
+    VideoSettings,
 };
 use ferrous_engine::{Engine, EngineEvent};
 
@@ -43,6 +44,12 @@ fn small_settings(dir: &Path, vertical_too: bool) -> Settings {
     settings.record.format = RecordingFormat::Mkv;
     settings.record.encoder.encoder = "libx264".into();
     settings.record.encoder.preset = String::new();
+    // The mode is the switch; `vertical_too` is only the legacy field a v1 profile carried.
+    settings.output = if vertical_too {
+        OutputMode::Both
+    } else {
+        OutputMode::Landscape
+    };
     settings.record.vertical_too = vertical_too;
     settings
 }
@@ -211,6 +218,49 @@ fn vertical_too_on_produces_both_files() {
     let (vw, vh) = probe_dims(&vertical);
     assert!(mw > mh, "the main file is landscape: {mw}x{mh}");
     assert!(vh > vw, "the vertical file is portrait: {vw}x{vh}");
+}
+
+/// `OutputMode::Vertical`: the primary file **is** the vertical one and no companion is written
+/// (writing one would duplicate the picture).
+#[test]
+fn vertical_mode_writes_one_vertical_file_and_no_companion() {
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ferrous-vrec-vertical-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut settings = small_settings(&dir, false);
+    settings.output = OutputMode::Vertical;
+    let engine = Engine::start(settings, scenes());
+    wait_for("the first frame", || engine.preview());
+
+    let main = engine.start_recording().expect("start recording");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !engine.status().recording_vertical.active,
+        "Vertical mode has no companion: the primary is the vertical file"
+    );
+    assert_eq!(
+        engine.status().recording_path.as_deref(),
+        Some(main.as_path())
+    );
+    engine.stop_recording();
+    let _ = wait_for("the recording to be saved", || {
+        engine
+            .drain_events()
+            .into_iter()
+            .find(|e| matches!(e, EngineEvent::Info(m) if m.contains("Recording saved")))
+    });
+
+    assert!(main.exists(), "the one file must exist");
+    assert!(
+        !ferrous_output::vertical_recording_path(&main).exists(),
+        "no -vertical companion may be written in Vertical mode"
+    );
+    let (w, h) = probe_dims(&main);
+    assert!(h > w, "the primary file is portrait: {w}x{h}");
 }
 
 /// Req #3: "a failure of the vertical file must not kill the main recording". Kills the vertical

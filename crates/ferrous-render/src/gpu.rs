@@ -94,6 +94,13 @@ struct TargetRing {
 #[cfg(windows)]
 const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
+/// Bytes of a BGRA8 canvas texture: what a released canvas gives back (R14).
+///
+/// 2560x1440 = 14,745,600 (~15 MB), 1920x1080 and 1080x1920 = 8,294,400 (~8 MB) each.
+pub const fn canvas_texture_size(width: u32, height: u32) -> u64 {
+    width as u64 * height as u64 * 4
+}
+
 /// What a shared ring slot holds: the canvas **content generation** it was last copied at (or drawn
 /// at), and the canvas shape. A generation is bumped by `canvas_changed` for everything that can
 /// change canvas pixels, so a mismatching entry means "copy".
@@ -1284,7 +1291,7 @@ impl GpuCompositor {
         self.preview_pass = Some(PreviewPass::new(
             &self.device,
             pipeline,
-            &self.target,
+            self.canvas(),
             pw,
             ph,
         ));
@@ -1904,7 +1911,7 @@ impl GpuCompositor {
         slot: usize,
     ) -> (wgpu::TextureView, Option<wgpu::Texture>) {
         let Some(existing) = self.shared_rings[target.index()].as_ref() else {
-            return (self.target_view.clone(), None);
+            return (self.canvas_view().clone(), None);
         };
         (
             existing.ring.slot_view(slot).clone(),
@@ -1918,7 +1925,7 @@ impl GpuCompositor {
         _target: CanvasTarget,
         _slot: usize,
     ) -> (wgpu::TextureView, Option<wgpu::Texture>) {
-        (self.target_view.clone(), None)
+        (self.canvas_view().clone(), None)
     }
 
     /// Whether compositions copy the picture back as BGRA (see the field). Default on.
@@ -2360,6 +2367,11 @@ impl GpuCompositor {
             return Vec::new();
         };
         let prepared = self.slot_compose.take();
+        // Clone the handle (cheap) before the encoders are borrowed mutably below.
+        let canvas = self.target.clone();
+        let Some(canvas) = canvas else {
+            return Vec::new();
+        };
         let mut fed = Vec::new();
         let size = wgpu::Extent3d {
             width: self.width,
@@ -2382,7 +2394,7 @@ impl GpuCompositor {
             if direct.is_none() {
                 enc.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
-                        texture: &self.target,
+                        texture: &canvas,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
@@ -3863,7 +3875,9 @@ pub struct GpuCompositor {
     layer_binds: HashMap<wgpu::TextureView, (wgpu::BindGroup, u64)>,
     ubo_slots: usize,
     ubo_stride: u64,
-    target: wgpu::Texture,
+    /// The private canvas. `None` while no consumer needs it ([`Self::set_canvas_usage`]): an unused
+    /// canvas costs no VRAM, which is what makes a vertical-only session skip the horizontal one.
+    target: Option<wgpu::Texture>,
     /// Two readback slots: while the CPU reads one, the GPU fills the other.
     slots: Vec<Slot>,
     /// Slot holding a submitted frame that hasn't been read yet.
@@ -4079,8 +4093,8 @@ pub struct GpuCompositor {
     /// NV12 buffers handed out recently, reused once their frames are dropped (a 1440p frame is
     /// 5.5 MB: a fresh one every frame meant hundreds of MB/s of new memory for the OS to zero).
     nv12_pool: Vec<Arc<Vec<u8>>>,
-    /// The canvas target's view (made once, not every frame).
-    target_view: wgpu::TextureView,
+    /// The canvas target's view (made once, not every frame). `None` with [`Self::target`].
+    target_view: Option<wgpu::TextureView>,
     /// Pipeline work accumulated since the last [`Self::take_pipeline_counters`] call.
     pipe: PipelineCounters,
     /// The last counters handed out (for the read-only [`Self::pipeline_counters`]).
@@ -4407,7 +4421,7 @@ impl GpuCompositor {
             layer_binds: HashMap::new(),
             ubo_slots: 8,
             ubo_stride,
-            target,
+            target: Some(target),
             slots,
             pending: None,
             pending_since: None,
@@ -4505,7 +4519,7 @@ impl GpuCompositor {
             side_memo: [None, None, None],
             shared_live: None,
             nv12_pool: Vec::new(),
-            target_view,
+            target_view: Some(target_view),
             pipe: PipelineCounters::default(),
             pipe_last: PipelineCounters::default(),
             pipe_total: PipelineCounters::default(),
@@ -4644,7 +4658,9 @@ impl GpuCompositor {
     /// The estimate assumes one mip, BGRA8 for the canvases and target pools, and R8 for a luma
     /// mask. Live source textures and LUT 3D textures are not counted.
     fn vram_estimate(&self) -> (u64, u64, u64, u64, u64) {
-        let canvas = u64::from(self.width) * u64::from(self.height) * 4;
+        // Zero while the canvas is released (R14), so the gauge and the pipeline budget see the
+        // saving a vertical-only or idle landscape session gets.
+        let canvas = self.canvas_texture_bytes();
         #[cfg(windows)]
         let mut encoder = 0u64;
         #[cfg(windows)]
@@ -4820,21 +4836,29 @@ impl GpuCompositor {
     /// This is only legal while no in-process encoder is attached: an encoder owns slots and NVENC
     /// surfaces at the size it was created with, and resizing underneath it would corrupt the
     /// stream. Callers see an error and compose at the old size (the engine falls back to base).
+    ///
+    /// A released canvas ([`Self::set_canvas_usage`]) is allocated again here, even at the same
+    /// size: the early return only covers a canvas that is actually there.
     pub fn reconfigure(&mut self, width: u32, height: u32) -> anyhow::Result<()> {
-        if (width, height) == (self.width, self.height) {
+        if (width, height) == (self.width, self.height) && self.target.is_some() {
             return Ok(());
         }
         if width < 2 || height < 2 {
             anyhow::bail!("the compose size must be at least 2x2 ({width}x{height})");
         }
+        // Attached encoders and rings own surfaces at the *old size*. Allocating the canvas again at
+        // the same size (R14) invalidates neither, so only a size change is refused.
+        let same_size = (width, height) == (self.width, self.height);
         #[cfg(windows)]
-        if !self.encoders.is_empty() {
+        if !same_size && !self.encoders.is_empty() {
             anyhow::bail!("the compositor has an in-process encoder attached");
         }
         #[cfg(windows)]
-        if self.shared_rings.iter().any(Option::is_some) {
+        if !same_size && self.shared_rings.iter().any(Option::is_some) {
             anyhow::bail!("a shared preview ring is attached");
         }
+        #[cfg(not(windows))]
+        let _ = same_size;
         // Finish what is in flight before the read-back slots and the canvas disappear.
         self.discard_pending();
         for slot in 0..self.slots.len() {
@@ -4884,8 +4908,8 @@ impl GpuCompositor {
                 sub: None,
             })
             .collect();
-        self.target = target;
-        self.target_view = target_view;
+        self.target = Some(target);
+        self.target_view = Some(target_view);
         self.padded_row = padded_row;
         self.slots = slots;
         self.pending = None;
@@ -4935,6 +4959,124 @@ impl GpuCompositor {
 
     pub fn cached_textures(&self) -> usize {
         self.cache.len()
+    }
+
+    /// The private canvas, or `None` while it is released ([`Self::set_canvas_usage`]).
+    fn canvas(&self) -> &wgpu::Texture {
+        self.target
+            .as_ref()
+            .expect("the canvas is released: nothing may compose into it")
+    }
+
+    fn canvas_view(&self) -> &wgpu::TextureView {
+        self.target_view
+            .as_ref()
+            .expect("the canvas is released: nothing may compose into it")
+    }
+
+    /// Whether the canvas texture is allocated right now.
+    pub fn canvas_in_use(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// Bytes the canvas texture holds while allocated (BGRA8). Zero once released.
+    pub fn canvas_texture_bytes(&self) -> u64 {
+        match &self.target {
+            Some(texture) => {
+                let size = texture.size();
+                canvas_texture_size(size.width, size.height)
+            }
+            None => 0,
+        }
+    }
+
+    /// Tells the compositor which of the two canvases the engine is using.
+    ///
+    /// A renderer's own canvas follows the flag that describes **it**: the main compositor is called
+    /// with `main`, the vertical renderer with `vertical`; `in_use` is their union, so a caller that
+    /// passes the global pair to both is also correct. When the canvas is not in use it is released
+    /// rather than kept: its texture, two read-back slots, NV12 targets, prefix and transition
+    /// scratch all go, so a vertical-only session pays for no horizontal canvas (and an idle
+    /// landscape one pays for neither vertical canvas).
+    ///
+    /// Returns whether the canvas changed state (allocated or released), so the caller can drop a
+    /// cached "last picture" that belonged to the old texture.
+    pub fn set_canvas_usage(&mut self, main: bool, vertical: bool) -> bool {
+        let in_use = main || vertical;
+        match (in_use, self.target.is_some()) {
+            (true, false) => {
+                if let Err(e) = self.reconfigure(self.width, self.height) {
+                    // A ring/encoder still attached keeps the canvas released; the next frame tries
+                    // again (their release happens in the same frame that withdrew the demand).
+                    log::warn!(
+                        "could not allocate the canvas of {}x{}: {e:#}",
+                        self.width,
+                        self.height
+                    );
+                    return false;
+                }
+                true
+            }
+            (false, true) => {
+                self.release_canvas();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drops everything sized for the canvas. The size and the device stay: a later
+    /// [`Self::set_canvas_usage`] rebuilds the same canvas from them.
+    fn release_canvas(&mut self) {
+        let bytes = self.canvas_texture_bytes();
+        self.discard_pending();
+        for slot in 0..self.slots.len() {
+            self.drain(slot);
+        }
+        self.target = None;
+        self.target_view = None;
+        self.slots.clear();
+        self.padded_row = 0;
+        self.nv12 = None;
+        self.nv12_pool.clear();
+        self.preview_pass = None;
+        self.last_preview = None;
+        self.preview_drawn = false;
+        self.preview_generation += 1;
+        self.prefix = None;
+        self.prefix_target = None;
+        self.tile_plan = TilePlan::default();
+        self.canvas_fresh = false;
+        self.damage_mark.clear();
+        self.damage_canvas_tiles_gauge = 0;
+        self.last_layers.clear();
+        self.last_sprites.clear();
+        self.prefix_layers_gauge = 0;
+        self.layer_binds.clear();
+        self.scratch = Scratch::default();
+        self.spare.clear();
+        self.spare_yuv.clear();
+        self.yuv = None;
+        self.transition = None;
+        self.pending_mix = None;
+        self.transition_held.clear();
+        self.side_used.clear();
+        self.side_held.clear();
+        self.held = [Vec::new(), Vec::new()];
+        self.shared_last = [None, None, None];
+        #[cfg(windows)]
+        {
+            self.side_memo = [None, None, None];
+        }
+        self.shared_live = None;
+        self.canvas_changed();
+        log::info!(
+            "GPU compositor canvas released: {}x{} not in use ({:.1} MB of canvas texture; read-back \
+             slots and canvas-sized scratch freed with it)",
+            self.width,
+            self.height,
+            bytes as f64 / (1_000_000.0),
+        );
     }
 
     /// The device this compositor runs on, for a renderer that replaces it (R7).
@@ -5450,6 +5592,21 @@ impl GpuCompositor {
         self.compose_into(layers, Vec::new(), false)
     }
 
+    /// The empty picture returned when the canvas has been released. The engine never composes in
+    /// that state; this keeps a caller that does from panicking on a missing texture or reading a
+    /// stale one.
+    fn no_canvas_frame(&self) -> VideoFrame {
+        VideoFrame {
+            width: self.width,
+            height: self.height,
+            data: Arc::new(Vec::new()),
+            nv12: None,
+            nv12_jfif: false,
+            gpu: None,
+            src_nv12: None,
+        }
+    }
+
     /// Composes `layers` and waits for the result (one GPU round trip).
     /// Reads back into `buf`'s allocation (its contents are replaced); with
     /// `nv12`, the frame also carries the GPU-converted NV12 picture.
@@ -5465,6 +5622,9 @@ impl GpuCompositor {
         buf: Vec<u8>,
         nv12: bool,
     ) -> VideoFrame {
+        if self.target.is_none() {
+            return self.no_canvas_frame();
+        }
         // R13: a synchronous composition in the frame after the program's must not throw the
         // program's in-flight frame away. The canvas is free to be overwritten — its read-back copy
         // was enqueued in the same submit as its compose, so one queue running submissions in order
@@ -5541,6 +5701,9 @@ impl GpuCompositor {
         buf: Vec<u8>,
         nv12: bool,
     ) -> (VideoFrame, bool) {
+        if self.target.is_none() {
+            return (self.no_canvas_frame(), false);
+        }
         let (groups, draw_prefix) = self.prepare_with_sprites(layers, sprites);
         if let Some(prev) = self.pending.take() {
             let stale = self
@@ -6658,7 +6821,7 @@ impl GpuCompositor {
         let pass = Nv12Pass::new(
             &self.device,
             &self.queue,
-            &self.target,
+            self.canvas(),
             src,
             dst,
             self.nv12_jfif,
@@ -6769,11 +6932,11 @@ impl GpuCompositor {
                 (view, None)
             }
             #[cfg(not(windows))]
-            Some(()) => (self.target_view.clone(), None),
-            None if compose_to_canvas => (self.target_view.clone(), None),
+            Some(()) => (self.canvas_view().clone(), None),
+            None if compose_to_canvas => (self.canvas_view().clone(), None),
             None => match (shared_target, shared_slot) {
                 (Some(target), Some(slot)) => self.shared_frame_targets(target, slot),
-                _ => (self.target_view.clone(), None),
+                _ => (self.canvas_view().clone(), None),
             },
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -7003,7 +7166,7 @@ impl GpuCompositor {
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::TexelCopyTextureInfo {
-                        texture: &self.target,
+                        texture: self.canvas(),
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
@@ -7034,7 +7197,7 @@ impl GpuCompositor {
         if bgra {
             enc.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self.target,
+                    texture: self.canvas(),
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -7374,6 +7537,8 @@ impl GpuCompositor {
         buf: Vec<u8>,
         nv12: bool,
     ) -> Option<VideoFrame> {
+        // Nothing to blend into: the engine only runs a transition with the main canvas needed.
+        self.target.as_ref()?;
         let size = (self.width, self.height);
         let uniform = transition_uniform(kind, progress, size)?;
         self.discard_pending();
@@ -7663,7 +7828,7 @@ impl GpuCompositor {
     ) {
         enc.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.target,
+                texture: self.canvas(),
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -7725,7 +7890,7 @@ impl GpuCompositor {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("damage tiles"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.target_view,
+                    view: self.canvas_view(),
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -7798,7 +7963,7 @@ impl GpuCompositor {
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("damage tint"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.target_view,
+                view: self.canvas_view(),
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -12274,6 +12439,45 @@ mod tests {
         assert_eq!(c.prefix_hits, 0);
         assert_eq!(c.prefix_builds, 0, "never cache the dynamic bottom layer");
         assert_eq!(c.layer_draws, 8, "every frame still draws both layers");
+    }
+
+    /// R14: the canvas is released when no consumer needs it, and allocated again at the same size
+    /// when one does. The gauge follows (`vram_canvas_bytes` is 0 while released), and composing in
+    /// the released state is an empty picture rather than a panic or a stale read.
+    #[test]
+    fn releasing_the_canvas_frees_its_texture_and_reallocates_it() {
+        let Some(mut g) = gpu(64, 48) else { return };
+        let bytes = canvas_texture_size(64, 48);
+        assert!(g.canvas_in_use());
+        assert_eq!(g.canvas_texture_bytes(), bytes);
+        assert!(g.set_canvas_usage(false, false), "the state changed");
+        assert!(!g.canvas_in_use());
+        assert_eq!(g.canvas_texture_bytes(), 0);
+        let frame = g.compose(&[]);
+        assert!(frame.data.is_empty(), "no canvas means no picture");
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.vram_canvas_bytes, 0, "the gauge sees the released canvas");
+        assert!(
+            !g.set_canvas_usage(false, false),
+            "already released: no change"
+        );
+        assert!(
+            g.set_canvas_usage(true, false),
+            "a consumer brought it back"
+        );
+        assert!(g.canvas_in_use());
+        assert_eq!(g.canvas_texture_bytes(), bytes);
+        let c = g.take_pipeline_counters();
+        assert_eq!(c.vram_canvas_bytes, bytes);
+    }
+
+    /// The reported saving: one BGRA8 canvas texture, ~15 MB at 1440p and ~8 MB at either 1080p
+    /// orientation.
+    #[test]
+    fn the_canvas_texture_bytes_are_the_reported_saving() {
+        assert_eq!(canvas_texture_size(2560, 1440), 14_745_600);
+        assert_eq!(canvas_texture_size(1920, 1080), 8_294_400);
+        assert_eq!(canvas_texture_size(1080, 1920), 8_294_400);
     }
 
     #[test]
