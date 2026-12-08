@@ -311,8 +311,9 @@ pub struct HandleDrag {
     current: Transform,
     src_size: (u32, u32),
     canvas: CanvasKind,
-    /// Set every frame from Shift: aspect lock while resizing, 15° detents
-    /// while rotating.
+    /// Set every frame from Shift: while resizing it releases the shape lock (every resize keeps
+    /// the source's aspect by default, OBS's "scale to inner bounds"), and while rotating it snaps
+    /// to 15° detents.
     pub shift_held: bool,
     /// Resize limits; the defaults are the Qt overlay's.
     pub min_scale: f32,
@@ -523,7 +524,11 @@ impl HandleDrag {
             from_height = true;
         }
 
-        if self.shift_held {
+        // OBS's default bounding box ("scale to inner bounds"): every resize keeps the source's
+        // shape. A display capture dragged by a corner or an edge must not silently turn a 16:9
+        // picture into something else, so the shape lock is on unless Shift says "stretch".
+        let lock = !self.shift_held;
+        if lock {
             // Keep the press-time shape. With both axes live, the axis that
             // moved more (relatively) drives; an edge drag grows the other
             // dimension symmetrically about the anchored edge's centre.
@@ -635,6 +640,14 @@ impl HandleDrag {
         self.guides.clear();
         self.label = None;
         match self.gesture {
+            Gesture::Resize => {
+                let (w, h) = self.current.output_size(self.src_size.0, self.src_size.1);
+                self.label = Some(if self.shift_held {
+                    format!("{w:.0} × {h:.0}")
+                } else {
+                    format!("{w:.0} × {h:.0}  ·  Shift to stretch")
+                });
+            }
             Gesture::Rotate => {
                 self.label = Some(format!("{:.1}°", self.current.rotation));
             }
@@ -664,7 +677,6 @@ impl HandleDrag {
                     }
                 }
             }
-            Gesture::Resize => {}
         }
     }
 }
@@ -804,8 +816,9 @@ mod tests {
     }
 
     #[test]
-    fn resize_moves_only_the_dragged_sides() {
-        // East: only the width; the west edge, y and the height stay put.
+    fn resize_keeps_the_shape_and_anchors_the_opposite_side() {
+        // East: the width follows the pointer, the height follows the width (the shape is kept),
+        // the west edge stays put and the picture stays centred vertically.
         let east = run(
             HandleKind::E,
             HandleMode::Resize,
@@ -815,10 +828,15 @@ mod tests {
             CanvasKind::Vertical,
             false,
         );
-        assert!(close(east.x, 500.0) && close(east.y, 300.0));
-        assert!(close(east.scale_x, 1.025) && close(east.scale_y, 1.0));
+        assert!(close(east.x, 500.0) && close(east.y, 297.5));
+        assert!(close(east.scale_x, 1.025) && close(east.scale_y, 1.025));
+        let (_, h) = east.output_size(SRC.0, SRC.1);
+        assert!(
+            close(east.y + h * 0.5, 400.0),
+            "the vertical centre is kept"
+        );
 
-        // North: only the height; the bottom edge stays at 500.
+        // North: the height follows, the width follows the height, the bottom edge stays at 500.
         let north = run(
             HandleKind::N,
             HandleMode::Resize,
@@ -828,9 +846,26 @@ mod tests {
             CanvasKind::Vertical,
             false,
         );
-        assert!(close(north.y, 290.0) && close(north.scale_y, 1.05));
+        assert!(close(north.scale_y, 1.05) && close(north.scale_x, 1.05));
         let (_, h) = north.output_size(SRC.0, SRC.1);
         assert!(close(north.y + h, 500.0));
+        let (w, _) = north.output_size(SRC.0, SRC.1);
+        assert!(
+            close(north.x + w * 0.5, 700.0),
+            "the horizontal centre is kept"
+        );
+
+        // Shift is the stretch: an edge then moves only its own dimension.
+        let stretch = run(
+            HandleKind::E,
+            HandleMode::Resize,
+            pos2(900.0, 400.0),
+            pos2(910.0, 400.0),
+            base(),
+            CanvasKind::Vertical,
+            true,
+        );
+        assert!(close(stretch.scale_x, 1.025) && close(stretch.scale_y, 1.0));
     }
 
     #[test]
@@ -854,11 +889,27 @@ mod tests {
     }
 
     #[test]
-    fn shift_locks_the_aspect_on_corners_and_edges() {
+    fn a_corner_keeps_the_aspect_and_shift_releases_it() {
         let (w0, h0) = base().output_size(SRC.0, SRC.1);
         let aspect = w0 / h0;
 
+        // No Shift: a corner keeps the source's shape. A display capture dragged by its corner
+        // must not turn into a different aspect by accident.
         let corner = run(
+            HandleKind::SE,
+            HandleMode::Resize,
+            pos2(900.0, 500.0),
+            pos2(1000.0, 510.0),
+            base(),
+            CanvasKind::Vertical,
+            false,
+        );
+        let (w, h) = corner.output_size(SRC.0, SRC.1);
+        assert!(close(w / h, aspect), "corner aspect {} != {aspect}", w / h);
+        assert!(close(corner.x, 500.0) && close(corner.y, 300.0));
+
+        // Shift releases it: the same drag stretches.
+        let free = run(
             HandleKind::SE,
             HandleMode::Resize,
             pos2(900.0, 500.0),
@@ -867,10 +918,15 @@ mod tests {
             CanvasKind::Vertical,
             true,
         );
-        let (w, h) = corner.output_size(SRC.0, SRC.1);
-        assert!(close(w / h, aspect), "corner aspect {} != {aspect}", w / h);
-        assert!(close(corner.x, 500.0) && close(corner.y, 300.0));
+        let (w, h) = free.output_size(SRC.0, SRC.1);
+        assert!(
+            (w / h - aspect).abs() > 0.01,
+            "shift should free the corner, got {} vs {aspect}",
+            w / h
+        );
 
+        // An edge is single-axis; Shift makes it grow the other dimension too.
+        // An edge with Shift stretches: it moves only its own dimension, so the shape is not kept.
         let edge = run(
             HandleKind::E,
             HandleMode::Resize,
@@ -881,10 +937,10 @@ mod tests {
             true,
         );
         let (w, h) = edge.output_size(SRC.0, SRC.1);
-        assert!(close(w / h, aspect));
         assert!(
-            close(edge.y + h * 0.5, 400.0),
-            "the edge grows symmetrically"
+            (w / h - aspect).abs() > 0.01,
+            "shift should free the edge, got {} vs {aspect}",
+            w / h
         );
     }
 
