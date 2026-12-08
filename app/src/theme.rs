@@ -580,6 +580,150 @@ pub fn font_ui(size: f32) -> egui::FontId {
     crate::fonts::font(size, crate::fonts::UI)
 }
 
+/// The rail's decorative icons. They are painted as paths on a 16 x 16 grid, not
+/// Unicode glyphs: a fallback font's `⚙`/`▶`/`⌂` has a different weight and
+/// baseline on every machine, while these scale with the target rect and take the
+/// exact ink the caller asks for. Decorative means no widget info: the row's
+/// label is the accessible name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum SettingsIcon {
+    Home,
+    Sliders,
+    Broadcast,
+    Record,
+    Monitor,
+    Speaker,
+    Keyboard,
+    Link,
+    Wrench,
+}
+
+/// Paints `icon` centred in `rect`. `width` is the stroke weight in 16-grid units
+/// (1.7 is the rail's weight). Shapes are authored on the 16 x 16 grid, so the
+/// icon is crisp at every UI scale and DPI.
+pub fn paint_settings_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    icon: SettingsIcon,
+    color: Color32,
+    width: f32,
+) {
+    let side = rect.width().min(rect.height());
+    if side <= 0.5 {
+        return;
+    }
+    let scale = side / 16.0;
+    let stroke = Stroke {
+        width: (width * scale).clamp(1.0, 3.0),
+        color,
+    };
+    let pt = |x: f32, y: f32| rect.center() + egui::vec2((x - 8.0) * scale, (y - 8.0) * scale);
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        painter.line_segment([pt(a.0, a.1), pt(b.0, b.1)], stroke);
+    };
+    let poly = |points: &[(f32, f32)], closed: bool| {
+        let points: Vec<egui::Pos2> = points.iter().map(|&(x, y)| pt(x, y)).collect();
+        if closed {
+            painter.add(egui::Shape::closed_line(points, stroke));
+        } else {
+            painter.add(egui::Shape::line(points, stroke));
+        }
+    };
+    let circle = |centre: (f32, f32), radius: f32, filled: bool| {
+        if filled {
+            painter.circle_filled(pt(centre.0, centre.1), radius * scale, color);
+        } else {
+            painter.circle_stroke(pt(centre.0, centre.1), radius * scale, stroke);
+        }
+    };
+    let rrect = |x0: f32, y0: f32, x1: f32, y1: f32, radius: f32| {
+        let rect = egui::Rect::from_min_max(pt(x0, y0), pt(x1, y1));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same((radius * scale).clamp(0.0, 255.0) as u8),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    };
+    let arc = |cx: f32, cy: f32, radius: f32, a0: f32, a1: f32| {
+        let steps = (((a1 - a0).abs() / 12.0).ceil() as usize).max(4);
+        let points: Vec<egui::Pos2> = (0..=steps)
+            .map(|i| {
+                let t = i as f32 / steps as f32;
+                let a = (a0 + (a1 - a0) * t).to_radians();
+                pt(cx + radius * a.cos(), cy + radius * a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, stroke));
+    };
+
+    match icon {
+        SettingsIcon::Home => {
+            poly(&[(3.0, 8.0), (8.0, 3.2), (13.0, 8.0)], false);
+            poly(
+                &[
+                    (4.6, 8.0),
+                    (4.6, 13.0),
+                    (6.8, 13.0),
+                    (6.8, 10.2),
+                    (9.2, 10.2),
+                    (9.2, 13.0),
+                    (11.4, 13.0),
+                    (11.4, 8.0),
+                ],
+                false,
+            );
+        }
+        SettingsIcon::Sliders => {
+            for (y, knob) in [(4.5, 6.0), (8.0, 10.0), (11.5, 5.0)] {
+                line((2.8, y), (13.2, y));
+                circle((knob, y), 1.5, true);
+            }
+        }
+        SettingsIcon::Broadcast => {
+            circle((8.0, 8.0), 1.5, true);
+            arc(8.0, 8.0, 3.6, -55.0, 55.0);
+            arc(8.0, 8.0, 3.6, 125.0, 235.0);
+            arc(8.0, 8.0, 6.2, -50.0, 50.0);
+            arc(8.0, 8.0, 6.2, 130.0, 230.0);
+        }
+        SettingsIcon::Record => {
+            circle((8.0, 8.0), 4.5, true);
+        }
+        SettingsIcon::Monitor => {
+            rrect(2.0, 3.2, 14.0, 11.2, 1.4);
+            line((8.0, 11.2), (8.0, 13.6));
+            line((5.4, 13.6), (10.6, 13.6));
+        }
+        SettingsIcon::Speaker => {
+            rrect(2.4, 5.4, 5.6, 10.6, 1.0);
+            poly(&[(5.6, 5.4), (9.2, 3.2), (9.2, 12.8), (5.6, 10.6)], true);
+            arc(10.0, 8.0, 2.8, -55.0, 55.0);
+            arc(10.0, 8.0, 5.0, -52.0, 52.0);
+        }
+        SettingsIcon::Keyboard => {
+            rrect(1.8, 4.4, 14.2, 11.6, 1.4);
+            for x in [3.4, 5.4, 7.4, 9.4, 11.4] {
+                line((x, 6.6), (x + 1.0, 6.6));
+            }
+            for x in [3.4, 5.4, 7.4, 9.4, 11.4] {
+                line((x, 8.4), (x + 1.0, 8.4));
+            }
+            line((4.8, 10.0), (11.2, 10.0));
+        }
+        SettingsIcon::Link => {
+            circle((5.8, 10.2), 3.0, false);
+            circle((10.2, 5.8), 3.0, false);
+            line((7.4, 8.6), (8.6, 7.4));
+        }
+        SettingsIcon::Wrench => {
+            line((4.2, 12.4), (9.6, 7.0));
+            arc(11.6, 4.4, 3.2, 28.0, 300.0);
+            line((9.6, 7.0), (11.0, 5.6));
+        }
+    }
+}
+
 /// Small section label (micro, uppercase, faint) used above groups of settings
 /// and rows. Uppercase in every style: it is what separates sections.
 pub fn label(ui: &mut egui::Ui, name: &str) {

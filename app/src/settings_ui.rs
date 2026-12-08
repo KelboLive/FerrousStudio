@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ComboBox, DragValue, RichText};
-use ferrous_core::capability::Capability;
+use ferrous_core::capability::{Capability, EncoderClass};
 use ferrous_core::{
     AudioCodec, EncoderSettings, HardwareFacts, RateControl, RecordingFormat, RendererMode,
     Settings, STREAM_SERVICES,
@@ -36,20 +36,34 @@ const HIGHLIGHT_FOR: Duration = Duration::from_millis(1500);
 
 /// A reserved micro line (a hint, a reason or a warning) under a control: one 11 pt line box.
 const LINE_H: f32 = 18.0;
-/// The label column every field grid shares, so rows line up across tabs. Wider than any label in
-/// the dialog, so nothing truncates at the normal width.
+/// The label column every field grid shares, so rows line up across pages. Wider than any label in
+/// the dialog, so nothing truncates at the normal width. The control column starts exactly one
+/// section gap after it (`CONTROL_X`), on every page.
 const LABEL_W: f32 = 168.0;
-/// The hotkey rows' keycap column and Rebind slot: keycaps line up down the tab, and a warning
+/// The one x every field control starts at: the label column plus its grid gap. Pages do not get
+/// their own value; this is the alignment contract.
+const CONTROL_X: f32 = LABEL_W + theme::SPACE_L;
+/// The left rail's width, in points. Fixed so a page swap cannot move the content edge.
+const RAIL_W: f32 = 240.0;
+/// The rail row's inset from its own edge: icons start here, and the selected rail is drawn on the
+/// row edge (never in the text).
+const RAIL_INSET: f32 = theme::SPACE_M;
+/// The rail's icon column. The same 20 pt column the docks use, so a rail icon and a dock action
+/// share one gutter.
+const RAIL_ICON_W: f32 = 20.0;
+/// The gap between a rail icon and its label, and between a button's icon and its label.
+const ICON_LABEL_GAP: f32 = theme::SPACE_S;
+/// The label column's x in a rail row: the row inset + icon column + one gap. No literal x is
+/// used at a call site.
+const RAIL_LABEL_X: f32 = RAIL_INSET + RAIL_ICON_W + ICON_LABEL_GAP;
+/// The hotkey rows' keycap column and Rebind slot: keycaps line up down the page, and a warning
 /// indents to the same column.
 const HOTKEY_KEY_W: f32 = 196.0;
 const HOTKEY_REBIND_W: f32 = 80.0;
 /// Search's trailing shortcut hint, reserved so typing never resizes the field.
 const SHORTCUT_W: f32 = 44.0;
-/// The dialog body's cap; the footer sits outside it and never scrolls.
-const BODY_MAX_H: f32 = 440.0;
-/// The "More" tab's fixed slot: wide enough for "Ferrous Link", so its changing label can never
-/// reflow the tab strip.
-const MORE_W: f32 = 132.0;
+/// The search field's reserved width in the header row. The title and search share one baseline.
+const SEARCH_W: f32 = 360.0;
 
 /// The panel shows six rows before "Show all"; past that it scrolls instead of growing.
 const DIFF_VISIBLE_ROWS: usize = 6;
@@ -73,6 +87,27 @@ fn rule(ui: &mut egui::Ui) {
     );
 }
 
+/// Left-side footer text (the pending summary, a warning) painted on the same ink baseline as the
+/// buttons it sits beside. The row height is the button height, so the footer cannot reflow.
+fn footer_text(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: egui::Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), color);
+    let width = galley.size().x;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, theme::control_height()),
+        egui::Sense::hover(),
+    );
+    let baseline = theme::ink_baseline_in(ui, rect, &font);
+    ui.painter().text(
+        egui::pos2(rect.left(), baseline),
+        egui::Align2::LEFT_BOTTOM,
+        text,
+        font,
+        color,
+    );
+}
+
 /// A 13 px section title: one step above body text, 8 px of air below it.
 fn section(ui: &mut egui::Ui, text: &str) {
     ui.add_space(theme::SPACE_M);
@@ -90,7 +125,7 @@ fn section(ui: &mut egui::Ui, text: &str) {
 fn label_cell(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let response = ui
         .allocate_ui_with_layout(
-            egui::vec2(LABEL_W, theme::control_height()),
+            egui::vec2(CONTROL_X - theme::SPACE_L, theme::control_height()),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.add(
@@ -208,11 +243,43 @@ fn button_named(
     height: f32,
     tip: Option<&str>,
 ) -> bool {
+    button_icon_named(ui, None, label, name, tone, enabled, height, tip)
+}
+
+/// The one horizontal centring rule for every button in the dialog: the content group (icon, an
+/// 8 pt gap, then the label) is centred in the button. A pure function so the test asserts the
+/// rule itself, not pixels. Returns `(icon left, label left)`.
+fn button_content_x(
+    rect: egui::Rect,
+    icon: bool,
+    text_w: f32,
+    icon_w: f32,
+    gap: f32,
+) -> (Option<f32>, f32) {
+    let group = text_w + if icon { icon_w + gap } else { 0.0 };
+    let left = rect.center().x - group / 2.0;
+    let label_x = if icon { left + icon_w + gap } else { left };
+    (icon.then_some(left), label_x)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn button_icon_named(
+    ui: &mut egui::Ui,
+    icon: Option<theme::SettingsIcon>,
+    label: &str,
+    name: Option<&str>,
+    tone: Btn,
+    enabled: bool,
+    height: f32,
+    tip: Option<&str>,
+) -> bool {
     let font = theme::font_ui(theme::TYPE_BODY);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), theme::text());
-    let width = (galley.size().x + theme::SPACE_M * 2.0)
+    let icon_w = if icon.is_some() { RAIL_ICON_W } else { 0.0 };
+    let gap = if icon.is_some() { ICON_LABEL_GAP } else { 0.0 };
+    let width = (galley.size().x + icon_w + gap + theme::SPACE_M * 2.0)
         .max(64.0)
         .min(ui.available_width().max(64.0));
     let (rect, response) = ui.allocate_exact_size(
@@ -297,9 +364,23 @@ fn button_named(
         ui.painter()
             .rect_stroke(rect, radius, theme::focus_ring(), egui::StrokeKind::Inside);
     }
-    ui.painter().galley(
-        rect.center() - galley.size() * 0.5,
-        ui.painter().layout_no_wrap(label.to_owned(), font, ink),
+    // One alignment rule for every button: the icon + label group is horizontally centred, and
+    // the label's *ink* is centred vertically (`ink_baseline_in`), not its widget box. Box
+    // centring is what leaves 12 pt glyphs low in a 28 pt row.
+    let (icon_left, label_x) = button_content_x(rect, icon.is_some(), galley.size().x, icon_w, gap);
+    if let (Some(icon), Some(left)) = (icon, icon_left) {
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(left, rect.center().y - RAIL_ICON_W / 2.0),
+            egui::vec2(RAIL_ICON_W, RAIL_ICON_W),
+        );
+        theme::paint_settings_icon(ui.painter(), icon_rect, icon, ink, 1.7);
+    }
+    let baseline = theme::ink_baseline_in(ui, rect, &font);
+    ui.painter().text(
+        egui::pos2(label_x, baseline),
+        egui::Align2::LEFT_BOTTOM,
+        label,
+        font,
         ink,
     );
     if hovered {
@@ -402,26 +483,21 @@ fn paint_icon_button(
     enabled && (response.clicked() || activated)
 }
 
-/// One tab: equal 12 px padding, a 2 px accent rail along the bottom for the selected tab, and a
-/// fixed slot for the "More" tab so its changing label never reflows the strip.
-///
-/// The underline is the selected state, per `docs/UI-POLISH.md` §6.6: a tint alone disappears on
-/// the Glass surface, and a rail drawn inside the row adds no height, so switching tabs cannot move
-/// the strip.
-fn tab_button(
+/// One rail row: a decorative icon in the fixed 20 pt column, the label left-aligned on
+/// [`RAIL_LABEL_X`], and an optional pending-changes count on the right. Selected uses the same
+/// language as a dock row (`selected_fill()` plus the 2 pt left rail). The icon is painted, never a
+/// widget, so the label is the whole accessible name.
+fn rail_item(
     ui: &mut egui::Ui,
     label: &str,
+    icon: theme::SettingsIcon,
     selected: bool,
+    badge: usize,
     highlighted: bool,
-    fixed_width: Option<f32>,
 ) -> (egui::Response, bool) {
     let font = theme::font_ui(theme::TYPE_BODY);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), theme::text());
-    let width = fixed_width.unwrap_or(galley.size().x + theme::SPACE_M * 2.0);
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(width, theme::control_height()),
+        egui::vec2(RAIL_W, theme::control_height()),
         egui::Sense::click(),
     );
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
@@ -429,15 +505,7 @@ fn tab_button(
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, radius, theme::selected_fill());
-        // §6.6: the active tab is marked by a 2 px accent underline, not the row rail.
-        let rail = egui::Rect::from_min_max(
-            egui::pos2(
-                rect.left() + theme::SPACE_S,
-                rect.bottom() - theme::SELECTED_RAIL,
-            ),
-            egui::pos2(rect.right() - theme::SPACE_S, rect.bottom()),
-        );
-        p.rect_filled(rail, egui::CornerRadius::same(1), theme::accent());
+        theme::selection_rail(p, rect, theme::radius_control(), theme::accent());
     } else if response.hovered() || response.is_pointer_button_down_on() {
         p.rect_filled(
             rect,
@@ -460,9 +528,112 @@ fn tab_button(
             egui::StrokeKind::Inside,
         );
     }
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            rect.left() + RAIL_INSET,
+            rect.center().y - RAIL_ICON_W / 2.0,
+        ),
+        egui::vec2(RAIL_ICON_W, RAIL_ICON_W),
+    );
+    theme::paint_settings_icon(
+        p,
+        icon_rect,
+        icon,
+        if selected {
+            theme::accent()
+        } else {
+            theme::muted()
+        },
+        1.7,
+    );
+    let baseline = theme::ink_baseline_in(ui, rect, &font);
     p.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
+        egui::pos2(rect.left() + RAIL_LABEL_X, baseline),
+        egui::Align2::LEFT_BOTTOM,
+        label,
+        theme::font_ui(theme::TYPE_BODY),
+        if selected {
+            theme::text()
+        } else {
+            theme::muted()
+        },
+    );
+    if badge > 0 {
+        let badge_text = badge.to_string();
+        let badge_font = theme::font_mono(theme::TYPE_MICRO);
+        let galley = p.layout_no_wrap(badge_text.clone(), badge_font.clone(), theme::muted());
+        let pill = egui::Rect::from_min_size(
+            egui::pos2(
+                rect.right() - RAIL_INSET - (galley.size().x + theme::SPACE_S * 1.5),
+                rect.center().y - LINE_H / 2.0,
+            ),
+            egui::vec2(galley.size().x + theme::SPACE_S * 1.5, LINE_H),
+        );
+        p.rect_filled(
+            pill,
+            egui::CornerRadius::same((LINE_H / 2.0) as u8),
+            theme::surface(),
+        );
+        p.text(
+            pill.center(),
+            egui::Align2::CENTER_CENTER,
+            badge_text,
+            badge_font,
+            theme::muted(),
+        );
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let activated = response.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+    let clicked = response.clicked() || activated;
+    (response, clicked)
+}
+
+/// One sub-nav item: left-aligned label, a 2 pt accent underline on the active one, and the same
+/// hover/focus states as a rail row. Sub-nav is the second and last level: a page never gets a
+/// third.
+fn subnav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> (egui::Response, bool) {
+    let font = theme::font_ui(theme::TYPE_BODY);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), theme::text());
+    let width = galley.size().x + theme::SPACE_M * 2.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, theme::control_height()),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
+    let radius = egui::CornerRadius::same(theme::radius_control() as u8);
+    let p = ui.painter();
+    if selected {
+        let rail = egui::Rect::from_min_max(
+            egui::pos2(
+                rect.left() + theme::SPACE_M,
+                rect.bottom() - theme::SELECTED_RAIL,
+            ),
+            egui::pos2(rect.right() - theme::SPACE_M, rect.bottom()),
+        );
+        p.rect_filled(rail, egui::CornerRadius::same(1), theme::accent());
+    } else if response.hovered() || response.is_pointer_button_down_on() {
+        p.rect_filled(
+            rect,
+            radius,
+            if response.is_pointer_button_down_on() {
+                theme::pressed_fill()
+            } else {
+                theme::hover_fill()
+            },
+        );
+    }
+    if response.has_focus() {
+        p.rect_stroke(rect, radius, theme::focus_ring(), egui::StrokeKind::Inside);
+    }
+    let baseline = theme::ink_baseline_in(ui, rect, &font);
+    p.text(
+        egui::pos2(rect.left() + theme::SPACE_M, baseline),
+        egui::Align2::LEFT_BOTTOM,
         label,
         font,
         if selected {
@@ -502,8 +673,9 @@ pub fn start_probe(ffmpeg_setting: &str, ctx: egui::Context) -> SharedProbe {
     state
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
+    Home,
     General,
     Stream,
     Recording,
@@ -513,6 +685,60 @@ enum Tab {
     Link,
     Advanced,
 }
+
+/// Every page, in rail order. The mapping test walks this and the old tabs, so nothing can be
+/// orphaned by a rename.
+const TAB_ORDER: &[Tab] = &[
+    Tab::Home,
+    Tab::General,
+    Tab::Stream,
+    Tab::Recording,
+    Tab::Video,
+    Tab::Audio,
+    Tab::Hotkeys,
+    Tab::Link,
+    Tab::Advanced,
+];
+
+/// The old horizontal strip's tabs. Kept as a named list so the mapping test can prove each one is
+/// still reachable from a rail item.
+#[cfg(test)]
+const OLD_TABS: &[Tab] = &[
+    Tab::General,
+    Tab::Stream,
+    Tab::Recording,
+    Tab::Video,
+    Tab::Audio,
+    Tab::Hotkeys,
+    Tab::Link,
+    Tab::Advanced,
+];
+
+struct RailGroup {
+    title: &'static str,
+    items: &'static [Tab],
+}
+
+/// The rail: Home on its own, then SETUP / OUTPUT / SYSTEM. One page at a time; no "More" menu and
+/// no third level.
+const RAIL: &[RailGroup] = &[
+    RailGroup {
+        title: "",
+        items: &[Tab::Home],
+    },
+    RailGroup {
+        title: "SETUP",
+        items: &[Tab::General],
+    },
+    RailGroup {
+        title: "OUTPUT",
+        items: &[Tab::Stream, Tab::Recording, Tab::Video, Tab::Audio],
+    },
+    RailGroup {
+        title: "SYSTEM",
+        items: &[Tab::Hotkeys, Tab::Link, Tab::Advanced],
+    },
+];
 
 /// Everything worth finding in Settings, for the search box:
 /// (what the setting is called, where it lives, extra words people might type).
@@ -665,6 +891,7 @@ const INDEX: &[(&str, Tab, &str)] = &[
 impl Tab {
     fn key(self) -> &'static str {
         match self {
+            Tab::Home => "home",
             Tab::General => "general",
             Tab::Stream => "stream",
             Tab::Recording => "recording",
@@ -677,19 +904,102 @@ impl Tab {
     }
 
     fn from_key(k: &str) -> Self {
-        [
-            Tab::General,
-            Tab::Stream,
-            Tab::Recording,
-            Tab::Video,
-            Tab::Audio,
-            Tab::Hotkeys,
-            Tab::Link,
-            Tab::Advanced,
-        ]
-        .into_iter()
-        .find(|t| t.key() == k)
-        .unwrap_or(Tab::General)
+        TAB_ORDER
+            .iter()
+            .copied()
+            .find(|t| t.key() == k)
+            .unwrap_or(Tab::Home)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Home => "Home",
+            Tab::General => "General",
+            Tab::Stream => "Stream",
+            Tab::Recording => "Recording",
+            Tab::Video => "Video",
+            Tab::Audio => "Audio",
+            Tab::Hotkeys => "Hotkeys",
+            Tab::Link => "Ferrous Link",
+            Tab::Advanced => "Advanced",
+        }
+    }
+
+    fn icon(self) -> theme::SettingsIcon {
+        match self {
+            Tab::Home => theme::SettingsIcon::Home,
+            Tab::General => theme::SettingsIcon::Sliders,
+            Tab::Stream => theme::SettingsIcon::Broadcast,
+            Tab::Recording => theme::SettingsIcon::Record,
+            Tab::Video => theme::SettingsIcon::Monitor,
+            Tab::Audio => theme::SettingsIcon::Speaker,
+            Tab::Hotkeys => theme::SettingsIcon::Keyboard,
+            Tab::Link => theme::SettingsIcon::Link,
+            Tab::Advanced => theme::SettingsIcon::Wrench,
+        }
+    }
+
+    /// One sentence under the title: what this page is for, in the operator's words.
+    fn subtitle(self) -> &'static str {
+        match self {
+            Tab::Home => "This PC at a glance. Change anything here, or open a page for the details.",
+            Tab::General => "Look, size and the checks that run before you go live.",
+            Tab::Stream => "Where it goes, how it is encoded, and which audio track it carries.",
+            Tab::Recording => "What lands on disk: the recording, the encoder it shares with Stream, and the replay buffer.",
+            Tab::Video => "The canvas everything is composed on, and the size the encoder receives.",
+            Tab::Audio => "Desktop, microphone and monitoring devices.",
+            Tab::Hotkeys => "Global shortcuts, and whether Windows accepted each chord.",
+            Tab::Link => "Send this PC's video and audio to another Ferrous Studio on the network.",
+            Tab::Advanced => "FFmpeg, remote control, plugins and the encoder scan.",
+        }
+    }
+
+    /// The page's real sections, if it has any. Only these two pages draw a sub-nav; everything
+    /// else is one flat field grid.
+    fn sections(self) -> &'static [&'static str] {
+        match self {
+            Tab::Video => &["Canvas", "Output", "Compositor", "Performance"],
+            Tab::Recording => &["Recording", "Stream", "Replay"],
+            _ => &[],
+        }
+    }
+
+    /// Which sub-nav section a search result / pending row belongs to, so a jump opens the section
+    /// that actually contains the control.
+    fn section_for_path(self, path: &str) -> Option<usize> {
+        match self {
+            Tab::Video => {
+                if path.starts_with("video.output") {
+                    Some(1)
+                } else if path.starts_with("video.renderer") {
+                    Some(2)
+                } else if path.starts_with("video.gpu")
+                    || path.starts_with("video.zero_copy")
+                    || path.starts_with("video.link_frames")
+                    || path.starts_with("cpu_mode")
+                {
+                    Some(3)
+                } else if path.starts_with("video.") {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            Tab::Recording => {
+                if path.starts_with("replay.") {
+                    Some(2)
+                } else if path.starts_with("record.same_as_stream")
+                    || path.starts_with("record.encoder")
+                {
+                    Some(1)
+                } else if path.starts_with("record.") || path.starts_with("recording_presets") {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 }
 
@@ -699,16 +1009,7 @@ pub fn index() -> Vec<(&'static str, &'static str, &'static str)> {
 }
 
 fn tab_name(t: Tab) -> &'static str {
-    match t {
-        Tab::General => "General",
-        Tab::Stream => "Stream",
-        Tab::Recording => "Recording",
-        Tab::Video => "Video",
-        Tab::Audio => "Audio",
-        Tab::Hotkeys => "Hotkeys",
-        Tab::Link => "Ferrous Link",
-        Tab::Advanced => "Advanced",
-    }
+    t.label()
 }
 
 /// Entries matching every word of `query`. The palette exports [`INDEX`]; this helper is kept for
@@ -870,6 +1171,7 @@ pub fn canvas_verdicts(draft: &Settings, facts: &HardwareFacts) -> Vec<(&'static
 
 /// The warning rows the Video tab shows: one line per canvas/output the model is not `Ok` about,
 /// carrying the model's own sentence (which names the number and the file).
+#[allow(dead_code)] // the long-form sentence stays covered by the capability tests
 pub fn capability_rows(draft: &Settings, facts: &HardwareFacts) -> Vec<String> {
     let v = &draft.video;
     canvas_verdicts(draft, facts)
@@ -886,10 +1188,454 @@ pub fn capability_rows(draft: &Settings, facts: &HardwareFacts) -> Vec<String> {
         .collect()
 }
 
+/// One visible capability warning: a short sentence for the form, and the model's full reason
+/// (with its citation and experiment) for the `Details` hover. The raw text never reaches the
+/// visible line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CapabilityWarning {
+    sentence: String,
+    detail: String,
+}
+
+/// `libx264` -> `x264`, because the visible warning names the operator's encoder, not the FFmpeg
+/// binary. Unknown names pass through unchanged.
+fn short_encoder(name: &str) -> String {
+    match name {
+        "libx264" => "x264".into(),
+        "libx265" => "x265".into(),
+        "libsvtav1" => "SVT-AV1".into(),
+        "libaom-av1" => "AOM AV1".into(),
+        "h264_nvenc" => "NVENC H.264".into(),
+        "hevc_nvenc" => "NVENC HEVC".into(),
+        "av1_nvenc" => "NVENC AV1".into(),
+        "h264_amf" => "AMF H.264".into(),
+        "hevc_amf" => "AMF HEVC".into(),
+        "av1_amf" => "AMF AV1".into(),
+        "h264_qsv" => "QSV H.264".into(),
+        "hevc_qsv" => "QSV HEVC".into(),
+        "av1_qsv" => "QSV AV1".into(),
+        other => other.to_string(),
+    }
+}
+
+/// `2560 x 1440 at 60` -> `1440p60`, so the visible warning is one readable sentence.
+fn short_canvas_size(width: u32, height: u32, fps: u32) -> String {
+    match (width, height) {
+        (1280, 720) => format!("720p{fps}"),
+        (1920, 1080) => format!("1080p{fps}"),
+        (2560, 1440) => format!("1440p{fps}"),
+        (3840, 2160) => format!("4K{fps}"),
+        _ => format!("{width}×{height} at {fps} fps"),
+    }
+}
+
+/// The form's warnings: at most one per distinct verdict. Canvas and output are combined when
+/// their verdicts are identical, so a size change cannot draw the same four-line reason twice.
+/// The full model text is in `detail`, for hover.
+fn capability_warnings(draft: &Settings, facts: &HardwareFacts) -> Vec<CapabilityWarning> {
+    if facts.adapter.is_empty() {
+        return Vec::new();
+    }
+    let v = &draft.video;
+    let encoders = effective_encoders(draft);
+    let encoder_text = encoders
+        .iter()
+        .map(|enc| short_encoder(enc))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let software = !encoders.is_empty()
+        && encoders.iter().all(|enc| {
+            matches!(
+                ferrous_core::capability::encoder_class(enc),
+                EncoderClass::Software
+            )
+        });
+    let rows: Vec<(&'static str, u32, u32, Capability)> = canvas_verdicts(draft, facts)
+        .into_iter()
+        .map(|(what, verdict)| {
+            let (w, h) = if what == "Canvas" {
+                (v.base_width, v.base_height)
+            } else {
+                (v.output_width, v.output_height)
+            };
+            (what, w, h, verdict)
+        })
+        .collect();
+    let mut used = vec![false; rows.len()];
+    let mut warnings = Vec::new();
+    for index in 0..rows.len() {
+        if used[index] {
+            continue;
+        }
+        let (what, width, height, verdict) = &rows[index];
+        let Some(reason) = verdict.reason() else {
+            used[index] = true;
+            continue;
+        };
+        used[index] = true;
+        let mut labels = vec![*what];
+        for other in index + 1..rows.len() {
+            if used[other] || rows[other].1 != *width || rows[other].2 != *height {
+                continue;
+            }
+            if rows[other].3.reason() == Some(reason) {
+                labels.push(rows[other].0);
+                used[other] = true;
+            }
+        }
+        let label = if labels.len() > 1 {
+            "Canvas and output".to_string()
+        } else {
+            labels[0].to_string()
+        };
+        let size = short_canvas_size(*width, *height, v.fps);
+        let problem = match verdict {
+            Capability::No(_) => "is beyond this PC".to_string(),
+            _ if software => "will compete with the game for the CPU".to_string(),
+            _ => "may not keep up at this size".to_string(),
+        };
+        warnings.push(CapabilityWarning {
+            sentence: format!("{label}: {size} with {encoder_text} {problem}"),
+            detail: reason.to_string(),
+        });
+    }
+    warnings
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HomeRow {
+    label: &'static str,
+    value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HomeCard {
+    title: &'static str,
+    open: Tab,
+    rows: Vec<HomeRow>,
+}
+
+fn encoder_summary(encoder: &EncoderSettings) -> String {
+    let name = catalog::find(&encoder.encoder)
+        .map(|info| info.display_name())
+        .unwrap_or_else(|| encoder.encoder.clone());
+    let rate = match encoder.rate_control {
+        RateControl::Cbr | RateControl::Vbr => {
+            format!(
+                "{} · {} kbps",
+                encoder.rate_control.label(),
+                encoder.bitrate_kbps
+            )
+        }
+        RateControl::Quality | RateControl::Cqp => format!(
+            "{} · {}{}",
+            encoder.rate_control.label(),
+            if encoder.rate_control == RateControl::Quality {
+                "CRF/CQ "
+            } else {
+                "QP "
+            },
+            encoder.quality
+        ),
+    };
+    format!("{name} · {rate}")
+}
+
+fn capability_summary(draft: &Settings, facts: &HardwareFacts) -> String {
+    if facts.adapter.is_empty() {
+        return "Not measured yet".into();
+    }
+    canvas_verdicts(draft, facts)
+        .into_iter()
+        .map(|(what, verdict)| {
+            let (w, h) = if what == "Canvas" {
+                (draft.video.base_width, draft.video.base_height)
+            } else {
+                (draft.video.output_width, draft.video.output_height)
+            };
+            let verdict = match verdict {
+                Capability::Ok => "Ok",
+                Capability::Marginal(_) => "Marginal",
+                Capability::No(_) => "No",
+            };
+            format!("{w}×{h} {verdict}")
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn device_label(device: &Option<String>, enabled: bool) -> String {
+    if !enabled {
+        "Off".into()
+    } else {
+        device.clone().unwrap_or_else(|| "Default device".into())
+    }
+}
+
+fn track_summary(mask: u32) -> String {
+    let tracks: Vec<String> = (0..6)
+        .filter(|bit| mask & (1 << bit) != 0)
+        .map(|bit| format!("Track {}", bit + 1))
+        .collect();
+    if tracks.is_empty() {
+        "None".into()
+    } else {
+        tracks.join(", ")
+    }
+}
+
+/// The Home page's four cards, read live from the draft and `HardwareFacts`. Pure so a test can
+/// prove a changed setting reaches the card rather than a hard-coded example.
+fn home_cards(draft: &Settings, facts: &HardwareFacts) -> Vec<HomeCard> {
+    let adapter = if facts.adapter.is_empty() {
+        "Not probed yet".to_string()
+    } else {
+        facts
+            .adapter
+            .trim_start_matches("GPU: ")
+            .trim_end_matches(" (Dx12)")
+            .to_string()
+    };
+    let record_encoder = draft.effective_record_encoder();
+    vec![
+        HomeCard {
+            title: "Hardware",
+            open: Tab::Video,
+            rows: vec![
+                HomeRow {
+                    label: "GPU",
+                    value: adapter,
+                },
+                HomeRow {
+                    label: "Encoder",
+                    value: encoder_summary(&draft.stream.encoder),
+                },
+                HomeRow {
+                    label: "Capability",
+                    value: capability_summary(draft, facts),
+                },
+                HomeRow {
+                    label: "Encoder API",
+                    value: if facts.nvenc {
+                        "NVENC available".into()
+                    } else if facts.adapter.is_empty() {
+                        "Not probed yet".into()
+                    } else {
+                        "NVENC not detected".into()
+                    },
+                },
+            ],
+        },
+        HomeCard {
+            title: "Output",
+            open: Tab::Stream,
+            rows: vec![
+                HomeRow {
+                    label: "Canvas",
+                    value: format!(
+                        "{} × {} · {} fps",
+                        draft.video.base_width, draft.video.base_height, draft.video.fps
+                    ),
+                },
+                HomeRow {
+                    label: "Stream",
+                    value: format!(
+                        "{} · {}",
+                        draft.stream.service,
+                        encoder_summary(&draft.stream.encoder)
+                    ),
+                },
+                HomeRow {
+                    label: "Recording",
+                    value: format!(
+                        "{} · {}",
+                        draft.record.format.extension().to_uppercase(),
+                        encoder_summary(record_encoder)
+                    ),
+                },
+                HomeRow {
+                    label: "Replay",
+                    value: format!(
+                        "{} s · {}",
+                        draft.replay.seconds,
+                        draft.replay.format.extension().to_uppercase()
+                    ),
+                },
+            ],
+        },
+        HomeCard {
+            title: "Audio",
+            open: Tab::Audio,
+            rows: vec![
+                HomeRow {
+                    label: "Desktop",
+                    value: device_label(&draft.audio.desktop_device, draft.audio.desktop_enabled),
+                },
+                HomeRow {
+                    label: "Microphone",
+                    value: device_label(&draft.audio.mic_device, draft.audio.mic_enabled),
+                },
+                HomeRow {
+                    label: "Stream track",
+                    value: format!("Track {}", draft.stream.audio_track + 1),
+                },
+                HomeRow {
+                    label: "Record tracks",
+                    value: track_summary(draft.record.audio_tracks),
+                },
+            ],
+        },
+        HomeCard {
+            title: "Files & updates",
+            open: Tab::Advanced,
+            rows: vec![
+                HomeRow {
+                    label: "Recordings",
+                    value: draft.record.folder.display().to_string(),
+                },
+                HomeRow {
+                    label: "Format",
+                    value: draft.record.format.extension().to_uppercase(),
+                },
+                HomeRow {
+                    label: "Updates",
+                    value: if draft.ui.check_updates {
+                        "Check on launch".into()
+                    } else {
+                        "Manual only".into()
+                    },
+                },
+                HomeRow {
+                    label: "Profile",
+                    value: format!("Default · schema v{}", draft.schema_version.max(1)),
+                },
+            ],
+        },
+    ]
+}
+
+/// One Home card: title and Open on the header row, then a two-column key/value grid. The Open
+/// affordance is a normal button (centred label, 12 pt inset); it returns true when clicked.
+fn home_card(ui: &mut egui::Ui, card: &HomeCard, width: f32) -> bool {
+    let mut open = false;
+    theme::card().show(ui, |ui| {
+        // The Grid cell that holds a card is a horizontal parent; without our own vertical, every
+        // row would be laid out side by side.
+        ui.vertical(|ui| {
+            ui.set_width((width - theme::SPACE_M * 2.0).max(120.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                ui.label(
+                    RichText::new(card.title)
+                        .font(theme::font_display(theme::TYPE_TITLE))
+                        .color(theme::text()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let name = format!("Open the {} page", card.title);
+                    if button_named(
+                        ui,
+                        "Open",
+                        Some(&name),
+                        Btn::Ghost,
+                        true,
+                        theme::control_height_compact(),
+                        Some(&format!("Go to the {} page.", card.title)),
+                    ) {
+                        open = true;
+                    }
+                });
+            });
+            ui.add_space(theme::SPACE_XS);
+            // Manual rows, not a Grid: a wrapping value inside a Grid asks for its full
+            // single-line width during measurement and can inflate the whole card. Here the label
+            // column is exactly `LABEL_W` wide and the value gets the remaining width.
+            for row in &card.rows {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = theme::SPACE_M;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(LABEL_W, LINE_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_width(LABEL_W);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(row.label)
+                                        .font(theme::font_ui(theme::TYPE_BODY))
+                                        .color(theme::muted()),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&row.value)
+                                    .font(theme::font_ui(theme::TYPE_BODY))
+                                    .color(theme::text()),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            }
+        });
+    });
+    open
+}
+
+/// One Home preset card. The reason line is reserved at two lines so choosing a preset never
+/// reflows the row.
+fn preset_card(ui: &mut egui::Ui, preset: &presets::Preset, width: f32) -> bool {
+    let mut clicked = false;
+    theme::card().show(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.set_width((width - theme::SPACE_M * 2.0).max(120.0));
+            ui.label(
+                RichText::new(preset.name)
+                    .font(theme::font_display(theme::TYPE_BODY))
+                    .color(theme::text()),
+            );
+            ui.add_space(theme::SPACE_XS);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), LINE_H * 3.0),
+                egui::Layout::left_to_right(egui::Align::Min),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(preset.summary)
+                                .font(theme::font_ui(theme::TYPE_MICRO))
+                                .color(theme::muted()),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+            ui.add_space(theme::SPACE_XS);
+            let name = format!("Preview {}", preset.name);
+            if button_named(
+                ui,
+                "Preview changes",
+                Some(&name),
+                Btn::Ghost,
+                true,
+                theme::control_height_compact(),
+                Some("Writes the preset's fields into the draft. Nothing is applied until you press Apply."),
+            ) {
+                clicked = true;
+            }
+        });
+    });
+    clicked
+}
+
 pub struct SettingsWindow {
     pub open: bool,
     draft: Settings,
     tab: Tab,
+    /// The active sub-nav section on a page that declares sections (0 otherwise).
+    sub: usize,
     /// What's typed in the search box.
     search: String,
     /// Focus the search box the next time the window is shown (opening Settings).
@@ -946,7 +1692,8 @@ impl SettingsWindow {
         Self {
             open: false,
             draft: Settings::default(),
-            tab: Tab::General,
+            tab: Tab::Home,
+            sub: 0,
             search: String::new(),
             focus_search: false,
             show_key: false,
@@ -982,6 +1729,9 @@ impl SettingsWindow {
             })
             .collect();
         self.draft = current.clone();
+        // Home is the landing page; a rail click or a caller's tab moves on from here.
+        self.tab = Tab::Home;
+        self.sub = 0;
         // The pending-changes bar is "since you opened this"; a fresh open is a fresh baseline.
         self.baseline = Some(settings_diff::Baseline::capture(current));
         self.show_diff = false;
@@ -1043,6 +1793,7 @@ impl SettingsWindow {
     ) {
         self.open_with(current, scenes);
         self.tab = Tab::from_key(tab);
+        self.sub = 0;
         self.search.clear();
     }
 
@@ -1075,18 +1826,31 @@ impl SettingsWindow {
         };
         let mut open = self.open;
         let mut chosen: Option<settings_diff::Field> = None;
-        let mut close_clicked = false;
         // The dialog frame: 14 px panel corners and a uniform 16 px outer padding, which is the
         // grid the title row, the search box, the tab strip and the footer all share.
+        // Opaque panel fill: Settings is a page of controls, and the Glass theme's translucent
+        // window fill let the docks behind it read through the rail and field grid.
         let frame = egui::Frame::window(&ctx.global_style())
+            .fill(theme::panel())
             .corner_radius(egui::CornerRadius::same(theme::radius_panel() as u8))
             .inner_margin(egui::Margin::same(theme::SPACE_L as i8));
+        // Fit the screen the dialog is opening on: at 125 % the same 1280 x 800 display is 1024 x
+        // 640 points, and a fixed 1240 pt window would be clipped before the rail could scroll.
+        let screen = ctx.content_rect().size();
+        let want_w = (screen.x - theme::SPACE_XL * 2.0).clamp(760.0, 1400.0);
+        let want_h = (screen.y - theme::SPACE_XL * 2.0).clamp(480.0, 860.0);
+        let default_pos = egui::pos2(
+            ((screen.x - want_w) / 2.0).max(0.0),
+            ((screen.y - want_h) / 2.0).max(0.0),
+        );
         egui::Window::new("Settings")
             .open(&mut open)
             .title_bar(false)
             .drag_area(egui::WindowDrag::Anywhere)
             .frame(frame)
-            .default_size([760.0, 600.0])
+            .default_pos(default_pos)
+            .default_size([want_w, want_h])
+            .min_size([760.0, (want_h - 120.0).max(420.0)])
             .collapsible(false)
             .show(ctx, |ui| {
                 // A hotkey row in capture mode takes the next key anywhere in the dialog, so Esc
@@ -1096,9 +1860,10 @@ impl SettingsWindow {
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
                     self.focus_search = true;
                 }
-                close_clicked = self.title_row(ui);
+                let search_focused = self.header_row(ui);
                 ui.add_space(theme::SPACE_M);
-                let search_focused = self.search_row(ui);
+                rule(ui);
+                ui.add_space(theme::SPACE_S);
                 let searching = !self.search.trim().is_empty();
                 let results = if searching {
                     let draft_json =
@@ -1129,13 +1894,14 @@ impl SettingsWindow {
                             .map(|hit| hit.field.clone());
                     }
                 }
-                ui.add_space(theme::SPACE_S);
+                // Size the body from the window we asked for, not from `ui.available_height()`:
+                // in an auto-sized Window that is a circular dependency and the first frame's
+                // small value would lock the dialog short.
+                let body_h = (want_h - 120.0).max(260.0);
                 if searching {
-                    rule(ui);
-                    ui.add_space(theme::SPACE_S);
                     egui::ScrollArea::vertical()
                         .id_salt("settings_search")
-                        .max_height(BODY_MAX_H)
+                        .max_height(body_h)
                         .show(ui, |ui| {
                             search_results_ui(
                                 ui,
@@ -1146,32 +1912,61 @@ impl SettingsWindow {
                             );
                         });
                 } else {
-                    self.tab_strip(ui);
-                    // The tab strip's one rule; the pending card and the body sit under it.
-                    rule(ui);
-                    ui.add_space(theme::SPACE_S);
-                    // What Apply will change, in words. Present only while the draft differs
-                    // from the document the dialog opened on.
-                    self.pending_bar(ui, &changes);
-                    self.recommended_bar(ui);
-                    ui.add_space(theme::SPACE_S);
-                    egui::ScrollArea::vertical()
-                        .id_salt("settings_body")
-                        .max_height(BODY_MAX_H)
-                        .show(ui, |ui| match self.tab {
-                            Tab::General => self.appearance(ui),
-                            Tab::Stream => self.stream_tab(ui, probe),
-                            Tab::Recording => self.record_tab(ui, probe),
-                            Tab::Video => self.video_tab(ui),
-                            Tab::Audio => self.audio_tab(ui),
-                            Tab::Hotkeys => self.hotkeys_tab(ui),
-                            Tab::Link => self.link_tab(ui, probe),
-                            Tab::Advanced => {
-                                if self.advanced_tab(ui, probe) {
-                                    action = SettingsAction::Reprobe;
-                                }
-                            }
-                        });
+                    // The rail and the page share one fixed-height band; only the page body
+                    // scrolls, so the title, sub-nav and footer never move.
+                    let size = egui::vec2(ui.available_width(), body_h);
+                    ui.allocate_ui_with_layout(
+                        size,
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(size.x);
+                            ui.horizontal_top(|ui| {
+                                self.rail(ui, &changes);
+                                ui.add_space(theme::SPACE_XL);
+                                ui.vertical(|ui| {
+                                    ui.set_width(ui.available_width());
+                                    let band_top = ui.cursor().top();
+                                    self.page_header(ui);
+                                    ui.add_space(theme::SPACE_S);
+                                    if !changes.is_empty() {
+                                        self.pending_bar(ui, &changes);
+                                    }
+                                    if self.tab != Tab::Home {
+                                        self.recommended_bar(ui);
+                                    }
+                                    // The page band ends at `band_top + body_h`; size the scroll
+                                    // viewport from that, not from a nested `available_height`
+                                    // (which can shrink to the content and leave dead space).
+                                    let used = (ui.cursor().top() - band_top).max(0.0);
+                                    let scroll_h = (body_h - used).max(140.0);
+                                    let body_w = ui.available_width();
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("settings_body", self.tab.key()))
+                                        .max_width(body_w)
+                                        .max_height(scroll_h)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.set_width(body_w);
+                                            match self.tab {
+                                            Tab::Home => self.home_page(ui),
+                                            Tab::General => self.appearance(ui),
+                                            Tab::Stream => self.stream_tab(ui, probe),
+                                            Tab::Recording => self.record_tab(ui, probe),
+                                            Tab::Video => self.video_tab(ui),
+                                            Tab::Audio => self.audio_tab(ui),
+                                            Tab::Hotkeys => self.hotkeys_tab(ui),
+                                            Tab::Link => self.link_tab(ui, probe),
+                                            Tab::Advanced => {
+                                                if self.advanced_tab(ui, probe) {
+                                                    action = SettingsAction::Reprobe;
+                                                }
+                                            }
+                                            }
+                                        });
+                                });
+                            });
+                        },
+                    );
                 }
                 ui.add_space(theme::SPACE_S);
                 rule(ui);
@@ -1190,39 +1985,43 @@ impl SettingsWindow {
                 let hotkeys_ok = hotkey_issues(&self.draft.hotkeys)
                     .iter()
                     .all(|issues| issues.is_empty());
-                // The footer: three roles, one each, right-aligned with 8 px gaps and the same
-                // height. OK is the primary (it applies and closes); Cancel is the secondary;
-                // Apply is the ghost twin that applies without closing. The Esc hint and the
-                // hotkey warning share the left side of the same row.
+                // The footer: the pending summary sits left on the buttons' baseline; the actions
+                // are right-aligned with 8 pt gaps and one rule. OK is the only filled accent,
+                // Apply is its ghost twin that does not close, Cancel is the outlined secondary.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                    // The pending bar above already carries the only change count. The footer's
+                    // left side says something that is not a duplicate: what OK will do, or the
+                    // one warning that blocks it.
                     if !hotkeys_ok {
-                        ui.label(
-                            RichText::new("Resolve the hotkey warnings first")
-                                .font(theme::font_ui(theme::TYPE_MICRO))
-                                .color(theme::warn()),
+                        footer_text(
+                            ui,
+                            "Resolve the hotkey warnings first",
+                            theme::font_ui(theme::TYPE_MICRO),
+                            theme::warn(),
+                        );
+                    } else {
+                        footer_text(
+                            ui,
+                            if changes.is_empty() {
+                                "Esc closes without applying"
+                            } else {
+                                "Nothing is live until you press OK"
+                            },
+                            theme::font_ui(theme::TYPE_MICRO),
+                            theme::muted(),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                        // right-to-left: Cancel is the rightmost button, then OK, then Apply.
-                        if button(
-                            ui,
-                            "Cancel",
-                            Btn::Secondary,
-                            true,
-                            theme::control_height(),
-                            None,
-                        ) {
-                            self.open = false;
-                        }
+                        // right-to-left: OK (rightmost), then Apply, then Cancel, then Revert all.
                         if button(
                             ui,
                             "OK",
                             Btn::Primary,
                             hotkeys_ok,
                             theme::control_height(),
-                            (!hotkeys_ok).then_some("Resolve the Hotkeys tab warnings first."),
+                            (!hotkeys_ok).then_some("Resolve the Hotkeys page warnings first."),
                         ) {
                             action = SettingsAction::Apply(Box::new(self.draft.clone()));
                             self.open = false;
@@ -1236,24 +2035,41 @@ impl SettingsWindow {
                             Some(if hotkeys_ok {
                                 "Apply now and keep this window open."
                             } else {
-                                "Resolve the warnings on the Hotkeys tab first: a duplicate, \
+                                "Resolve the warnings on the Hotkeys page first: a duplicate, \
                                  reserved or invalid chord cannot be applied."
                             }),
                         ) {
                             action = SettingsAction::Apply(Box::new(self.draft.clone()));
                         }
-                        ui.add_space(theme::SPACE_M);
-                        ui.label(
-                            RichText::new("Esc closes without applying")
-                                .font(theme::font_ui(theme::TYPE_MICRO))
-                                .color(theme::muted()),
-                        );
+                        if button(
+                            ui,
+                            "Cancel",
+                            Btn::Secondary,
+                            true,
+                            theme::control_height(),
+                            None,
+                        ) {
+                            self.open = false;
+                        }
+                        if !changes.is_empty() {
+                            ui.add_space(theme::SPACE_M);
+                            if button(
+                                ui,
+                                "Revert all",
+                                Btn::Ghost,
+                                true,
+                                theme::control_height(),
+                                Some("Restore every pending value to what it was when Settings opened."),
+                            ) {
+                                if let Some(baseline) = self.baseline.as_ref() {
+                                    settings_diff::revert_all(&mut self.draft, baseline);
+                                }
+                                self.show_all_rows = false;
+                            }
+                        }
                     });
                 });
             });
-        if close_clicked {
-            open = false;
-        }
         if !open {
             self.open = false;
         }
@@ -1284,10 +2100,11 @@ impl SettingsWindow {
         action
     }
 
-    /// The title row: 15 px title on the left, the close affordance in the same 20 px icon column
-    /// a dock header uses on the right. The window is dragged from anywhere, so the title row does
-    /// not also have to be the drag handle.
-    fn title_row(&self, ui: &mut egui::Ui) -> bool {
+    /// The title and search share one header row: 15 pt "Settings" on the left, the search field
+    /// on the right, the clear affordance and `Ctrl+F` in fixed slots, and the close button in the
+    /// same 20 pt icon column a dock header uses.
+    fn header_row(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut focused = false;
         let mut close = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = theme::SPACE_S;
@@ -1297,108 +2114,148 @@ impl SettingsWindow {
                     .color(theme::text()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                 close = icon_button(ui, "✖", "Close Settings", true);
+                ui.add_sized(
+                    [SHORTCUT_W, theme::control_height()],
+                    egui::Label::new(
+                        RichText::new("Ctrl+F")
+                            .font(theme::font_ui(theme::TYPE_MICRO))
+                            .color(theme::faint()),
+                    ),
+                );
+                if icon_button(ui, "✖", "Clear the search", !self.search.is_empty()) {
+                    self.search.clear();
+                    self.search_selected = 0;
+                }
+                let field = (ui.available_width() - theme::SPACE_S).clamp(160.0, SEARCH_W);
+                let search = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .hint_text("Search every setting — label, page, key path or value")
+                            .desired_width(field),
+                    )
+                    .accessible_name("Search");
+                focused = search.has_focus();
+                if self.focus_search {
+                    search.request_focus();
+                    self.focus_search = false;
+                }
+                if search.changed() {
+                    self.search_selected = 0;
+                }
             });
         });
-        close
-    }
-
-    /// The search box, on the same 16 px grid as the tab strip: same content edge, same row height,
-    /// the clear affordance in the 20 px icon column and the shortcut hint in a reserved slot.
-    fn search_row(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut focused = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-            let field =
-                (ui.available_width() - theme::icon_column() - SHORTCUT_W - theme::SPACE_S * 2.0)
-                    .max(120.0);
-            let search = ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("🔍 Search every setting — label, tab, key path or value")
-                        .desired_width(field),
-                )
-                .accessible_name("Search");
-            focused = search.has_focus();
-            if self.focus_search {
-                search.request_focus();
-                self.focus_search = false;
-            }
-            if search.changed() {
-                self.search_selected = 0;
-            }
-            if icon_button(ui, "✖", "Clear the search", !self.search.is_empty()) {
-                self.search.clear();
-                self.search_selected = 0;
-            }
-            ui.add_sized(
-                [SHORTCUT_W, theme::control_height()],
-                egui::Label::new(
-                    RichText::new("Ctrl+F")
-                        .font(theme::font_ui(theme::TYPE_MICRO))
-                        .color(theme::faint()),
-                ),
-            );
-        });
+        if close {
+            self.open = false;
+        }
         focused
     }
 
-    /// One row of equal tabs. Five fixed tabs plus the "More" tab in its fixed slot; the selected
-    /// tab gets a tint and a 2 px accent rail, and the menu holds the three less-used tabs.
-    fn tab_strip(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
-            for tab in [
-                Tab::General,
-                Tab::Stream,
-                Tab::Recording,
-                Tab::Video,
-                Tab::Audio,
-            ] {
-                let (_, clicked) = tab_button(
-                    ui,
-                    tab_name(tab),
-                    self.tab == tab,
-                    self.is_tab_highlighted(tab.key()),
-                    None,
-                );
-                if clicked {
-                    self.tab = tab;
-                }
-            }
-            let more_active = matches!(self.tab, Tab::Hotkeys | Tab::Link | Tab::Advanced);
-            let more_label = if more_active {
-                format!("{} ▾", tab_name(self.tab))
-            } else {
-                "More ▾".to_string()
-            };
-            let highlighted = ["hotkeys", "link", "advanced"]
-                .iter()
-                .any(|key| self.is_tab_highlighted(key));
-            let (more, clicked) =
-                tab_button(ui, &more_label, more_active, highlighted, Some(MORE_W));
-            egui::Popup::menu(&more)
-                .open_memory(clicked.then_some(egui::SetOpenCommand::Toggle))
-                .show(|ui| {
-                    for tab in [Tab::Hotkeys, Tab::Link, Tab::Advanced] {
-                        if ui
-                            .selectable_label(self.tab == tab, tab_name(tab))
-                            .clicked()
-                        {
-                            self.tab = tab;
-                            ui.close();
+    /// The left rail: Home, then the three groups. One page at a time, a badge for a page with
+    /// pending changes, and a search highlight ring when a row click landed here.
+    fn rail(&mut self, ui: &mut egui::Ui, changes: &[settings_diff::Change]) {
+        ui.allocate_ui_with_layout(
+            egui::vec2(RAIL_W, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(RAIL_W);
+                ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
+                for (index, group) in RAIL.iter().enumerate() {
+                    if index > 0 {
+                        ui.add_space(theme::SPACE_M);
+                    }
+                    if !group.title.is_empty() {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(RAIL_W, LINE_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add_space(RAIL_INSET);
+                                ui.label(
+                                    RichText::new(group.title)
+                                        .font(theme::font_ui(theme::TYPE_MICRO))
+                                        .color(theme::faint()),
+                                );
+                            },
+                        );
+                        ui.add_space(theme::SPACE_XS);
+                    }
+                    for tab in group.items {
+                        let badge = changes
+                            .iter()
+                            .filter(|change| change.section.tab_key() == tab.key())
+                            .count();
+                        let (_, clicked) = rail_item(
+                            ui,
+                            tab.label(),
+                            tab.icon(),
+                            self.tab == *tab,
+                            badge,
+                            self.is_tab_highlighted(tab.key()),
+                        );
+                        if clicked {
+                            self.tab = *tab;
+                            self.sub = 0;
                         }
                     }
-                });
-            let _ = more
-                .on_hover_text("More settings tabs")
-                .accessible_name("More settings tabs");
+                }
+            },
+        );
+    }
+
+    /// The page's title, one-line subtitle, and its sub-nav where the page declares sections.
+    /// The sub-nav is sticky: it is drawn before the scrolling body and never scrolls away.
+    fn page_header(&mut self, ui: &mut egui::Ui) {
+        let tab = self.tab;
+        ui.label(
+            RichText::new(tab.label())
+                .font(theme::font_display(theme::TYPE_DIALOG))
+                .color(theme::text()),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(tab.subtitle())
+                .font(theme::font_ui(theme::TYPE_MICRO))
+                .color(theme::muted()),
+        );
+        let sections = tab.sections();
+        if sections.is_empty() {
+            return;
+        }
+        if self.sub >= sections.len() {
+            self.sub = 0;
+        }
+        // Left/Right move between the sections, except while a text field owns the keyboard (the
+        // search box, a server URL, custom arguments).
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let mut next = None;
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+                next = Some((self.sub + 1) % sections.len());
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                next = Some((self.sub + sections.len() - 1) % sections.len());
+            }
+            if let Some(next) = next {
+                self.sub = next;
+            }
+        }
+        ui.add_space(theme::SPACE_XS);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
+            for (index, label) in sections.iter().enumerate() {
+                let (_, clicked) = subnav_item(ui, label, self.sub == index);
+                if clicked {
+                    self.sub = index;
+                }
+            }
         });
     }
 
-    /// Switches to a search result's tab and marks its field for the 1.5 s ring/scroll.
+    /// Switches to a search result's page and section and marks its field for the 1.5 s ring and
+    /// scroll. A jump must land on a control that the active sub-nav actually draws.
     fn jump_to_field(&mut self, field: &settings_diff::Field) {
         self.tab = Tab::from_key(field.section.tab_key());
+        self.sub = self.tab.section_for_path(&field.key_path).unwrap_or(0);
         self.search.clear();
         self.search_selected = 0;
         self.pending_field = Some((field.key_path.clone(), Instant::now()));
@@ -1679,12 +2536,140 @@ impl SettingsWindow {
                 })
                 .unwrap_or_else(|| "general".to_string());
             self.tab = Tab::from_key(&tab);
+            self.sub = self.tab.section_for_path(&path).unwrap_or(0);
             self.search.clear();
             if let Some(field) = field {
                 self.pending_field = Some((field.key_path.clone(), Instant::now()));
             }
             self.jump_highlight = Some((tab, Instant::now()));
             ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    /// Home: the recommendation banner, four live cards, then the presets row. Every value is read
+    /// from the draft and `HardwareFacts`; none of it is an example string.
+    fn home_page(&mut self, ui: &mut egui::Ui) {
+        self.home_recommendation(ui);
+        ui.add_space(theme::SPACE_M);
+        let cards = home_cards(&self.draft, &self.facts);
+        let gap = theme::SPACE_M;
+        let two_up = ui.available_width() >= 900.0;
+        let card_w = if two_up {
+            (ui.available_width() - gap) / 2.0
+        } else {
+            ui.available_width()
+        };
+        let mut open_page = None;
+        let columns = if two_up { 2 } else { 1 };
+        egui::Grid::new("home_cards")
+            .num_columns(columns)
+            .spacing([gap, gap])
+            .show(ui, |ui| {
+                for (index, card) in cards.iter().enumerate() {
+                    if home_card(ui, card, card_w) {
+                        open_page = Some(card.open);
+                    }
+                    if (index + 1) % columns == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        if let Some(page) = open_page {
+            self.tab = page;
+            self.sub = 0;
+        }
+        ui.add_space(theme::SPACE_L);
+        self.home_presets(ui);
+    }
+
+    /// The recommendation banner. It names the field and both values, and Review stages the
+    /// recommended values in the draft so the pending panel shows exactly what would change.
+    fn home_recommendation(&mut self, ui: &mut egui::Ui) {
+        let rows = recommended_diff_rows(&self.draft, &self.facts);
+        if rows.is_empty() {
+            return;
+        }
+        let title = if rows.len() == 1 {
+            "1 setting differs from the recommendation".to_string()
+        } else {
+            format!("{} settings differ from the recommendation", rows.len())
+        };
+        let detail = rows
+            .iter()
+            .map(|(path, current, wanted)| format!("{path}: {current} (recommended {wanted})"))
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        let frame = egui::Frame::new()
+            .fill(theme::warn().linear_multiply(0.10))
+            .stroke(egui::Stroke::new(1.0, theme::warn().linear_multiply(0.40)))
+            .corner_radius(egui::CornerRadius::same(theme::radius_card() as u8))
+            .inner_margin(egui::Margin::same(theme::SPACE_M as i8));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                ui.label(
+                    RichText::new(title)
+                        .font(theme::font_display(theme::TYPE_BODY))
+                        .color(theme::text()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if button(
+                        ui,
+                        "Review",
+                        Btn::Ghost,
+                        true,
+                        theme::control_height_compact(),
+                        Some("Stage the recommended values and show them in the pending-changes list."),
+                    ) {
+                        reset_to_recommended(&mut self.draft, &self.facts);
+                        self.show_diff = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(detail)
+                    .font(theme::font_ui(theme::TYPE_MICRO))
+                    .color(theme::warn()),
+            );
+        });
+    }
+
+    /// The presets row below the Home cards. A preset writes its declared fields into the draft
+    /// only; the pending panel and Apply still decide when anything is saved.
+    fn home_presets(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("QUICK PRESETS")
+                .font(theme::font_ui(theme::TYPE_MICRO))
+                .color(theme::faint()),
+        );
+        ui.add_space(theme::SPACE_XS);
+        let width = ui.available_width();
+        let gap = theme::SPACE_S;
+        let count = presets::all().len().max(1);
+        // Fit as many preset cards as the width honestly allows, up to the number that exists:
+        // the whole row is visible at 100 % on a 1280-wide window, and wraps (still scrollable)
+        // only when the interface scale makes it narrower.
+        let columns: usize = (((width + gap) / (150.0 + gap)).floor() as usize).clamp(1, count);
+        let card_w = (width - gap * (columns.saturating_sub(1) as f32)) / columns as f32;
+        let mut chosen: Option<&'static str> = None;
+        for row in presets::all().chunks(columns) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for preset in row {
+                    if preset_card(ui, preset, card_w) {
+                        chosen = Some(preset.id);
+                    }
+                }
+            });
+            ui.add_space(theme::SPACE_S);
+        }
+        if let Some(id) = chosen {
+            self.preset_id = Some(id);
+            if let Some(preset) = presets::find(id) {
+                self.draft = preset.applied(&self.draft);
+                ui.ctx().request_repaint();
+            }
         }
     }
 
@@ -1874,173 +2859,209 @@ impl SettingsWindow {
         });
     }
 
+    /// Recording, split into the three sections its sub-nav declares: the file, the encoder it
+    /// shares with Stream, and the replay buffer. No control is lost or duplicated.
     fn record_tab(&mut self, ui: &mut egui::Ui, probe: &ProbeState) {
         let focus = self.pending_field_path();
-        let r = &mut self.draft.record;
-        egui::Grid::new("rec")
-            .num_columns(2)
-            .spacing([theme::SPACE_L, theme::SPACE_S])
-            .show(ui, |ui| {
-                focus_row_label(ui, "record.folder", "Folder", focus.as_deref());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                    let mut folder = r.folder.display().to_string();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut folder).desired_width(330.0))
-                        .accessible_name("Recording folder")
-                        .changed()
-                    {
-                        r.folder = folder.into();
-                    }
-                    if button(
+        match self.sub {
+            1 => {
+                crate::presets_ui::quick_row(ui, &mut self.presets, &mut self.draft, probe);
+                let r = &mut self.draft.record;
+                let same = ui.checkbox(&mut r.same_as_stream, "Use the streaming encoder settings");
+                focus_mark(ui, same, "record.same_as_stream", focus.as_deref());
+                if !r.same_as_stream {
+                    encoder_editor(
                         ui,
-                        "Browse…",
-                        Btn::Secondary,
-                        true,
-                        theme::control_height_compact(),
-                        None,
-                    ) {
-                        if let Some(dir) = rfd::FileDialog::new()
-                            .set_directory(&r.folder)
-                            .pick_folder()
-                        {
-                            r.folder = dir;
-                        }
-                    }
-                });
-                ui.end_row();
-                focus_row_label(ui, "record.filename_format", "File name", focus.as_deref());
-                ui.add(egui::TextEdit::singleline(&mut r.filename_format).desired_width(220.0))
-                    .on_hover_text("strftime format, e.g. %Y-%m-%d %H-%M-%S")
-                    .accessible_name("File name format");
-                ui.end_row();
-                focus_row_label(ui, "record.format", "Format", focus.as_deref());
-                ComboBox::from_id_salt("fmt")
-                    .selected_text(r.format.label())
-                    .show_ui(ui, |ui| {
-                        for f in RecordingFormat::ALL {
-                            ui.selectable_value(&mut r.format, f, f.label());
-                        }
-                    })
-                    .response
-                    .accessible_name("Recording format");
-                ui.end_row();
-                focus_text(ui, "record.audio_codec", "Audio codec", focus.as_deref());
-                let opus_ok = matches!(probe, ProbeState::Done(p) if p.audio.opus);
-                ComboBox::from_id_salt("acodec")
-                    .selected_text(r.audio_codec.label())
-                    .show_ui(ui, |ui| {
-                        for c in AudioCodec::ALL {
-                            let enabled = c != AudioCodec::Opus
-                                || opus_ok
-                                || !matches!(probe, ProbeState::Done(_));
-                            ui.add_enabled_ui(enabled, |ui| {
-                                ui.selectable_value(&mut r.audio_codec, c, c.label());
-                            });
-                        }
-                    })
-                    .response
-                    .accessible_name("Recording audio codec");
-                ui.end_row();
-                if matches!(r.audio_codec, AudioCodec::Aac | AudioCodec::Opus) {
-                    focus_row_label(
-                        ui,
-                        "record.audio_bitrate_kbps",
-                        "Audio bitrate",
+                        "rec_enc",
+                        "record.encoder",
+                        &mut r.encoder,
+                        probe,
                         focus.as_deref(),
                     );
-                    ui.add(
-                        DragValue::new(&mut r.audio_bitrate_kbps)
-                            .range(64..=512)
-                            .suffix(" kbps"),
+                }
+                ui.add_space(theme::SPACE_XS);
+                ui.label(
+                    RichText::new(
+                        "The encoder Recording shares with Stream. Service, server and key are on the Stream page.",
                     )
-                    .accessible_name("Recording audio bitrate");
-                    ui.end_row();
-                }
-            });
-        if matches!(r.format, RecordingFormat::Mp4 | RecordingFormat::Mov) {
-            ui.add_space(theme::SPACE_XS);
-            ui.label(
-                RichText::new("⚠ MP4/MOV files are unreadable if the app crashes mid-recording. MKV or fragmented MP4 are safer.")
                     .font(theme::font_ui(theme::TYPE_MICRO))
-                    .color(theme::warn()),
-            );
-        }
-        ui.add_space(theme::SPACE_S);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-            let response = label_cell(ui, "Audio tracks");
-            focus_mark(ui, response, "record.audio_tracks", focus.as_deref());
-            for t in 0..6 {
-                let mut on = r.audio_tracks & (1 << t) != 0;
-                let response = ui
-                    .checkbox(&mut on, format!("{}", t + 1))
-                    .accessible_name(format!("Audio track {}", t + 1));
-                if response.changed() {
-                    r.audio_tracks ^= 1 << t;
-                    if r.audio_tracks == 0 {
-                        r.audio_tracks = 1;
-                    }
+                    .color(theme::muted()),
+                );
+            }
+            2 => {
+                let has_vertical = self.draft.video.vertical.is_some();
+                let rp = &mut self.draft.replay;
+                if has_vertical {
+                    let response = ui.checkbox(
+                        &mut rp.vertical_too,
+                        "Also save a vertical (9:16) clip, ready to post",
+                    );
+                    focus_mark(ui, response, "replay.vertical_too", focus.as_deref());
+                    ui.add_space(theme::SPACE_XS);
+                }
+                egui::Grid::new("rec_replay")
+                    .num_columns(2)
+                    .spacing([theme::SPACE_L, theme::SPACE_S])
+                    .show(ui, |ui| {
+                        focus_row_label(ui, "replay.seconds", "Keep the last", focus.as_deref());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                            ui.add(
+                                DragValue::new(&mut rp.seconds)
+                                    .range(5..=600)
+                                    .suffix(" s"),
+                            )
+                            .accessible_name("Replay buffer length");
+                            let combo = ComboBox::from_id_salt("rpfmt")
+                                .selected_text(rp.format.label())
+                                .show_ui(ui, |ui| {
+                                    for f in [
+                                        RecordingFormat::Mkv,
+                                        RecordingFormat::Mp4,
+                                        RecordingFormat::Mov,
+                                    ] {
+                                        ui.selectable_value(&mut rp.format, f, f.label());
+                                    }
+                                });
+                            let combo_response =
+                                combo.response.accessible_name("Replay clip format");
+                            focus_mark(ui, combo_response, "replay.format", focus.as_deref());
+                        });
+                        ui.end_row();
+                        hint_row(
+                            ui,
+                            "The buffer keeps this much video in memory, ready to save with the replay hotkey.",
+                        );
+                    });
+            }
+            _ => {
+                let r = &mut self.draft.record;
+                egui::Grid::new("rec")
+                    .num_columns(2)
+                    .spacing([theme::SPACE_L, theme::SPACE_S])
+                    .show(ui, |ui| {
+                        focus_row_label(ui, "record.folder", "Folder", focus.as_deref());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                            let mut folder = r.folder.display().to_string();
+                            if ui
+                                .add(egui::TextEdit::singleline(&mut folder).desired_width(330.0))
+                                .accessible_name("Recording folder")
+                                .changed()
+                            {
+                                r.folder = folder.into();
+                            }
+                            if button(
+                                ui,
+                                "Browse…",
+                                Btn::Secondary,
+                                true,
+                                theme::control_height_compact(),
+                                None,
+                            ) {
+                                if let Some(dir) = rfd::FileDialog::new()
+                                    .set_directory(&r.folder)
+                                    .pick_folder()
+                                {
+                                    r.folder = dir;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        focus_row_label(
+                            ui,
+                            "record.filename_format",
+                            "File name",
+                            focus.as_deref(),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut r.filename_format).desired_width(220.0),
+                        )
+                        .on_hover_text("strftime format, e.g. %Y-%m-%d %H-%M-%S")
+                        .accessible_name("File name format");
+                        ui.end_row();
+                        focus_row_label(ui, "record.format", "Format", focus.as_deref());
+                        ComboBox::from_id_salt("fmt")
+                            .selected_text(r.format.label())
+                            .show_ui(ui, |ui| {
+                                for f in RecordingFormat::ALL {
+                                    ui.selectable_value(&mut r.format, f, f.label());
+                                }
+                            })
+                            .response
+                            .accessible_name("Recording format");
+                        ui.end_row();
+                        focus_text(ui, "record.audio_codec", "Audio codec", focus.as_deref());
+                        let opus_ok = matches!(probe, ProbeState::Done(p) if p.audio.opus);
+                        ComboBox::from_id_salt("acodec")
+                            .selected_text(r.audio_codec.label())
+                            .show_ui(ui, |ui| {
+                                for c in AudioCodec::ALL {
+                                    let enabled = c != AudioCodec::Opus
+                                        || opus_ok
+                                        || !matches!(probe, ProbeState::Done(_));
+                                    ui.add_enabled_ui(enabled, |ui| {
+                                        ui.selectable_value(&mut r.audio_codec, c, c.label());
+                                    });
+                                }
+                            })
+                            .response
+                            .accessible_name("Recording audio codec");
+                        ui.end_row();
+                        if matches!(r.audio_codec, AudioCodec::Aac | AudioCodec::Opus) {
+                            focus_row_label(
+                                ui,
+                                "record.audio_bitrate_kbps",
+                                "Audio bitrate",
+                                focus.as_deref(),
+                            );
+                            ui.add(
+                                DragValue::new(&mut r.audio_bitrate_kbps)
+                                    .range(64..=512)
+                                    .suffix(" kbps"),
+                            )
+                            .accessible_name("Recording audio bitrate");
+                            ui.end_row();
+                        }
+                        focus_row_label(
+                            ui,
+                            "record.audio_tracks",
+                            "Audio tracks",
+                            focus.as_deref(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                            for t in 0..6 {
+                                let mut on = r.audio_tracks & (1 << t) != 0;
+                                let response = ui
+                                    .checkbox(&mut on, format!("{}", t + 1))
+                                    .accessible_name(format!("Audio track {}", t + 1));
+                                if response.changed() {
+                                    r.audio_tracks ^= 1 << t;
+                                    if r.audio_tracks == 0 {
+                                        r.audio_tracks = 1;
+                                    }
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+                if matches!(r.format, RecordingFormat::Mp4 | RecordingFormat::Mov) {
+                    ui.add_space(theme::SPACE_XS);
+                    ui.label(
+                        RichText::new("⚠ MP4/MOV files are unreadable if the app crashes mid-recording. MKV or fragmented MP4 are safer.")
+                            .font(theme::font_ui(theme::TYPE_MICRO))
+                            .color(theme::warn()),
+                    );
                 }
             }
-        });
-        ui.add_space(theme::SPACE_M);
-        let has_vertical = self.draft.video.vertical.is_some();
-        egui::CollapsingHeader::new(
-            RichText::new("Replay buffer")
-                .font(theme::font_ui(theme::TYPE_MICRO))
-                .color(theme::muted()),
-        )
-        .id_salt("rec_replay")
-        .show(ui, |ui| {
-            let rp = &mut self.draft.replay;
-            if has_vertical {
-                let response = ui.checkbox(
-                    &mut rp.vertical_too,
-                    "Also save a vertical (9:16) clip, ready to post",
-                );
-                focus_mark(ui, response, "replay.vertical_too", focus.as_deref());
-            }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                focus_row_label(ui, "replay.seconds", "Keep the last", focus.as_deref());
-                ui.add(DragValue::new(&mut rp.seconds).range(5..=600).suffix(" s"))
-                    .accessible_name("Replay buffer length");
-                let combo = ComboBox::from_id_salt("rpfmt")
-                    .selected_text(rp.format.label())
-                    .show_ui(ui, |ui| {
-                        for f in [
-                            RecordingFormat::Mkv,
-                            RecordingFormat::Mp4,
-                            RecordingFormat::Mov,
-                        ] {
-                            ui.selectable_value(&mut rp.format, f, f.label());
-                        }
-                    });
-                let combo_response = combo.response.accessible_name("Replay clip format");
-                focus_mark(ui, combo_response, "replay.format", focus.as_deref());
-            });
-        });
-        section(ui, "Video encoder");
-        crate::presets_ui::quick_row(ui, &mut self.presets, &mut self.draft, probe);
-        let r = &mut self.draft.record;
-        let same = ui.checkbox(&mut r.same_as_stream, "Use the streaming encoder settings");
-        focus_mark(ui, same, "record.same_as_stream", focus.as_deref());
-        if !r.same_as_stream {
-            encoder_editor(
-                ui,
-                "rec_enc",
-                "record.encoder",
-                &mut r.encoder,
-                probe,
-                focus.as_deref(),
-            );
         }
     }
 
+    /// Video, split into the four sections its sub-nav declares. Each one is a normal field grid;
+    /// moving between them never changes the label column or the control column.
     fn video_tab(&mut self, ui: &mut egui::Ui) {
         let focus = self.pending_field_path();
-        let v = &mut self.draft.video;
         const PRESETS: &[(u32, u32)] = &[
             (3840, 2160),
             (2560, 1440),
@@ -2049,7 +3070,28 @@ impl SettingsWindow {
             (1280, 720),
             (854, 480),
         ];
-        egui::Grid::new("video")
+        match self.sub {
+            1 => self.video_output(ui, focus.as_deref(), PRESETS),
+            2 => self.video_compositor(ui, focus.as_deref()),
+            3 => self.video_performance(ui, focus.as_deref()),
+            _ => self.video_canvas(ui, focus.as_deref(), PRESETS),
+        }
+        // Encoders want even dimensions for 4:2:0 chroma.
+        self.draft.video.output_width &= !1;
+        self.draft.video.output_height &= !1;
+        if self.sub == 0 {
+            ui.add_space(theme::SPACE_S);
+            // Is this canvas something the machine can actually keep up with? The model's own
+            // sentence, beside the numbers it is about. It never blocks Apply.
+            self.capability_warning(ui);
+        }
+        ui.add_space(theme::SPACE_S);
+        self.recommended_card(ui);
+    }
+
+    fn video_canvas(&mut self, ui: &mut egui::Ui, focus: Option<&str>, presets: &[(u32, u32)]) {
+        let v = &mut self.draft.video;
+        egui::Grid::new("video_canvas")
             .num_columns(2)
             .spacing([theme::SPACE_L, theme::SPACE_S])
             .show(ui, |ui| {
@@ -2057,7 +3099,7 @@ impl SettingsWindow {
                     ui,
                     "video.base_width",
                     "Base (canvas) resolution",
-                    focus.as_deref(),
+                    focus,
                 );
                 res_picker(
                     ui,
@@ -2065,25 +3107,10 @@ impl SettingsWindow {
                     "Canvas resolution",
                     &mut v.base_width,
                     &mut v.base_height,
-                    PRESETS,
+                    presets,
                 );
                 ui.end_row();
-                focus_row_label(
-                    ui,
-                    "video.output_width",
-                    "Output (scaled) resolution",
-                    focus.as_deref(),
-                );
-                res_picker(
-                    ui,
-                    "out",
-                    "Output resolution",
-                    &mut v.output_width,
-                    &mut v.output_height,
-                    PRESETS,
-                );
-                ui.end_row();
-                focus_row_label(ui, "video.fps", "Frame rate", focus.as_deref());
+                focus_row_label(ui, "video.fps", "Frame rate", focus);
                 ComboBox::from_id_salt("fps")
                     .selected_text(format!("{} fps", v.fps))
                     .show_ui(ui, |ui| {
@@ -2094,7 +3121,7 @@ impl SettingsWindow {
                     .response
                     .accessible_name("Frame rate");
                 ui.end_row();
-                focus_row_label(ui, "video.vertical", "Vertical canvas", focus.as_deref());
+                focus_row_label(ui, "video.vertical", "Vertical canvas", focus);
                 ui.horizontal(|ui| {
                     let mut on = v.vertical.is_some();
                     if ui
@@ -2110,7 +3137,14 @@ impl SettingsWindow {
                         ui.add(DragValue::new(h).range(426..=3840))
                             .accessible_name("Vertical canvas height");
                         for (pw, ph) in [(1080, 1920), (720, 1280)] {
-                            if ui.small_button(format!("{pw}×{ph}")).clicked() {
+                            if button(
+                                ui,
+                                &format!("{pw}×{ph}"),
+                                Btn::Secondary,
+                                true,
+                                theme::control_height_compact(),
+                                None,
+                            ) {
                                 *w = pw;
                                 *h = ph;
                             }
@@ -2118,7 +3152,56 @@ impl SettingsWindow {
                     }
                 });
                 ui.end_row();
-                focus_row_label(ui, "video.renderer", "Compositor", focus.as_deref());
+                hint_row(
+                    ui,
+                    "The canvas everything is composed on. Sources keep their positions when it changes.",
+                );
+            });
+    }
+
+    fn video_output(&mut self, ui: &mut egui::Ui, focus: Option<&str>, presets: &[(u32, u32)]) {
+        let v = &mut self.draft.video;
+        egui::Grid::new("video_output")
+            .num_columns(2)
+            .spacing([theme::SPACE_L, theme::SPACE_S])
+            .show(ui, |ui| {
+                focus_row_label(
+                    ui,
+                    "video.output_width",
+                    "Output (scaled) resolution",
+                    focus,
+                );
+                res_picker(
+                    ui,
+                    "out",
+                    "Output resolution",
+                    &mut v.output_width,
+                    &mut v.output_height,
+                    presets,
+                );
+                ui.end_row();
+                hint_row(
+                    ui,
+                    "The size encoders receive. Same as the canvas unless you scale it.",
+                );
+            });
+        if v.base_width == v.output_width && v.base_height == v.output_height {
+            ui.add_space(theme::SPACE_XS);
+            ui.label(
+                RichText::new("Same as canvas.")
+                    .font(theme::font_ui(theme::TYPE_MICRO))
+                    .color(theme::faint()),
+            );
+        }
+    }
+
+    fn video_compositor(&mut self, ui: &mut egui::Ui, focus: Option<&str>) {
+        let v = &mut self.draft.video;
+        egui::Grid::new("video_compositor")
+            .num_columns(2)
+            .spacing([theme::SPACE_L, theme::SPACE_S])
+            .show(ui, |ui| {
+                focus_row_label(ui, "video.renderer", "Compositor", focus);
                 ComboBox::from_id_salt("renderer")
                     .selected_text(match v.renderer {
                         RendererMode::Auto => "GPU (fall back to CPU)",
@@ -2135,112 +3218,97 @@ impl SettingsWindow {
                     .response
                     .accessible_name("Compositor");
                 ui.end_row();
+                hint_row(
+                    ui,
+                    "GPU is the measured zero-copy path; CPU is the fallback for machines without a usable adapter.",
+                );
             });
-        // Encoders want even dimensions for 4:2:0 chroma.
-        v.output_width &= !1;
-        v.output_height &= !1;
-        // The GPU scheduling switches are for tuning a machine that is already set up; they
-        // open themselves if any of them was changed from its default.
-        egui::CollapsingHeader::new(RichText::new("Advanced rendering").font(theme::font_ui(theme::TYPE_MICRO)).color(theme::muted()))
-            .id_salt("video_advanced")
-            .default_open(!v.gpu_priority || !v.zero_copy_encoding || !v.gpu_link_frames || v.gpu_preview)
+    }
+
+    fn video_performance(&mut self, ui: &mut egui::Ui, focus: Option<&str>) {
+        let v = &mut self.draft.video;
+        egui::Grid::new("video_advanced")
+            .num_columns(2)
+            .spacing([theme::SPACE_L, theme::SPACE_S])
             .show(ui, |ui| {
-                egui::Grid::new("video_adv").num_columns(2).spacing([theme::SPACE_L, theme::SPACE_S]).show(ui, |ui| {
-                    focus_row_label(
-                        ui,
-                        "cpu_mode",
-                        "CPU placement (X3D)",
-                        focus.as_deref(),
+                focus_row_label(ui, "cpu_mode", "CPU placement (X3D)", focus);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut self.draft.cpu_mode,
+                            ferrous_core::cpu::CpuMode::Auto,
+                            "Auto (while a game is focused)",
+                        )
+                        .accessible_name("CPU placement: Auto (while a game is focused)");
+                        ui.selectable_value(
+                            &mut self.draft.cpu_mode,
+                            ferrous_core::cpu::CpuMode::Always,
+                            "Always",
+                        )
+                        .accessible_name("CPU placement: Always");
+                        ui.selectable_value(
+                            &mut self.draft.cpu_mode,
+                            ferrous_core::cpu::CpuMode::Off,
+                            "Off",
+                        )
+                        .accessible_name("CPU placement: Off");
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Auto keeps Ferrous's threads on the CCD without the extra 3D \
+                             V-Cache while a fullscreen game is focused, leaving the cache \
+                             CCD to the game. Always splits whenever the CPU has that layout; \
+                             Off leaves affinity alone (normally all cores). Changes apply immediately.",
+                        )
+                        .font(theme::font_ui(theme::TYPE_MICRO))
+                        .color(theme::muted()),
                     );
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(
-                                &mut self.draft.cpu_mode,
-                                ferrous_core::cpu::CpuMode::Auto,
-                                "Auto (while a game is focused)",
-                            )
-                            .accessible_name(
-                                "CPU placement: Auto (while a game is focused)",
-                            );
-                            ui.selectable_value(
-                                &mut self.draft.cpu_mode,
-                                ferrous_core::cpu::CpuMode::Always,
-                                "Always",
-                            )
-                            .accessible_name("CPU placement: Always");
-                            ui.selectable_value(
-                                &mut self.draft.cpu_mode,
-                                ferrous_core::cpu::CpuMode::Off,
-                                "Off",
-                            )
-                            .accessible_name("CPU placement: Off");
-                        });
-                        ui.label(
-                            RichText::new(
-                                "Auto keeps Ferrous's threads on the CCD without the extra 3D \
-                                 V-Cache while a fullscreen game is focused, leaving the cache \
-                                 CCD to the game. Always splits whenever the CPU has that layout; \
-                                 Off leaves affinity alone (normally all cores). Changes apply immediately.",
-                            )
-                            .font(theme::font_ui(theme::TYPE_MICRO))
-                            .color(theme::muted()),
-                        );
-                        match ferrous_core::cpu::describe() {
-                            Some(text) => {
-                                ui.label(
-                                    RichText::new(format!("Detected: {text}"))
-                                        .font(theme::font_ui(theme::TYPE_MICRO))
-                                        .color(theme::faint()),
-                                );
-                            }
-                            None => {
-                                ui.label(
-                                    RichText::new(
-                                        "No dual-cache X3D CPU detected; all cores are used.",
-                                    )
+                    match ferrous_core::cpu::describe() {
+                        Some(text) => {
+                            ui.label(
+                                RichText::new(format!("Detected: {text}"))
                                     .font(theme::font_ui(theme::TYPE_MICRO))
                                     .color(theme::faint()),
-                                );
-                            }
+                            );
                         }
-                    });
-                    ui.end_row();
-                    crate::widgets::row_label(ui, "GPU priority");
-                    let gpu_priority = ui.checkbox(&mut v.gpu_priority, "Schedule Ferrous Studio's GPU work ahead of other programs")
-                        .on_hover_text("Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Turn it off if you would rather the game get the GPU and Ferrous tolerate a dropped frame. Takes effect on restart.");
-                    focus_mark(ui, gpu_priority, "video.gpu_priority", focus.as_deref());
-                    ui.end_row();
-                    crate::widgets::row_label(ui, "Zero-copy encoding");
-                    let zero_copy = ui.checkbox(&mut v.zero_copy_encoding, "Encode on the GPU without copying frames (NVIDIA)")
-                        .on_hover_text("Recording, streaming and the replay buffer encode with NVENC inside Ferrous Studio, straight from the picture on the graphics card, the way OBS does; FFmpeg only writes the file or sends the stream. Much less CPU and memory traffic. Used with NVIDIA encoders on the GPU renderer; anything else, or any problem starting it, uses the FFmpeg path automatically. Turn off if a recording misbehaves. Applies to the next recording or stream.");
-                    focus_mark(
-                        ui,
-                        zero_copy,
-                        "video.zero_copy_encoding",
-                        focus.as_deref(),
-                    );
-                    ui.end_row();
-                    crate::widgets::row_label(ui, "Link pictures");
-                    let link_frames = ui.checkbox(&mut v.gpu_link_frames, "Keep Ferrous Link pictures on the GPU (experimental)")
-                        .on_hover_text("A Link picture decoded by the graphics card is converted to colour and drawn without being copied to system memory and back, which saves memory traffic and a little GPU work. Only for hardware (H.264/HEVC) Links with the GPU renderer, on the same graphics card. Anything that goes wrong uses the normal path by itself. Takes effect when the Link reconnects or on restart.");
-                    focus_mark(ui, link_frames, "video.gpu_link_frames", focus.as_deref());
-                    ui.end_row();
-                    crate::widgets::row_label(ui, "GPU preview");
-                    let gpu_preview = ui.checkbox(&mut v.gpu_preview, "Show the preview straight from the GPU (experimental)")
-                        .on_hover_text("The window and the renderer share one graphics device, so the preview is drawn where the window shows it and never copied to system memory, as in OBS. Turn off if the preview looks wrong or the window misbehaves. Takes effect on restart.");
-                    focus_mark(ui, gpu_preview, "video.gpu_preview", focus.as_deref());
-                    ui.end_row();
+                        None => {
+                            ui.label(
+                                RichText::new("No dual-cache X3D CPU detected; all cores are used.")
+                                    .font(theme::font_ui(theme::TYPE_MICRO))
+                                    .color(theme::faint()),
+                            );
+                        }
+                    }
                 });
+                ui.end_row();
+                crate::widgets::row_label(ui, "GPU priority");
+                let gpu_priority = ui.checkbox(&mut v.gpu_priority, "Schedule Ferrous Studio's GPU work ahead of other programs")
+                    .on_hover_text("Helps when a game uses the whole GPU and Ferrous Studio reports rendering lag (frames missed in the Stats dock). Works best when Ferrous Studio runs as administrator, and with Windows Game Mode on. Turn it off if you would rather the game get the GPU and Ferrous tolerate a dropped frame. Takes effect on restart.");
+                focus_mark(ui, gpu_priority, "video.gpu_priority", focus);
+                ui.end_row();
+                crate::widgets::row_label(ui, "Zero-copy encoding");
+                let zero_copy = ui.checkbox(&mut v.zero_copy_encoding, "Encode on the GPU without copying frames (NVIDIA)")
+                    .on_hover_text("Recording, streaming and the replay buffer encode with NVENC inside Ferrous Studio, straight from the picture on the graphics card, the way OBS does; FFmpeg only writes the file or sends the stream. Much less CPU and memory traffic. Used with NVIDIA encoders on the GPU renderer; anything else, or any problem starting it, uses the FFmpeg path automatically. Turn off if a recording misbehaves. Applies to the next recording or stream.");
+                focus_mark(ui, zero_copy, "video.zero_copy_encoding", focus);
+                ui.end_row();
+                crate::widgets::row_label(ui, "Link pictures");
+                let link_frames = ui.checkbox(&mut v.gpu_link_frames, "Keep Ferrous Link pictures on the GPU (experimental)")
+                    .on_hover_text("A Link picture decoded by the graphics card is converted to colour and drawn without being copied to system memory and back, which saves memory traffic and a little GPU work. Only for hardware (H.264/HEVC) Links with the GPU renderer, on the same graphics card. Anything that goes wrong uses the normal path by itself. Takes effect when the Link reconnects or on restart.");
+                focus_mark(ui, link_frames, "video.gpu_link_frames", focus);
+                ui.end_row();
+                crate::widgets::row_label(ui, "GPU preview");
+                let gpu_preview = ui.checkbox(&mut v.gpu_preview, "Show the preview straight from the GPU (experimental)")
+                    .on_hover_text("The window and the renderer share one graphics device, so the preview is drawn where the window shows it and never copied to system memory, as in OBS. Turn off if the preview looks wrong or the window misbehaves. Takes effect on restart.");
+                focus_mark(ui, gpu_preview, "video.gpu_preview", focus);
+                ui.end_row();
             });
-        // Is this canvas something the machine can actually keep up with? The capability model's
-        // own sentence, next to the numbers it is about, recomputed from the draft every frame (so
-        // typing a size shows the verdict immediately). It never blocks Apply: a warned choice is
-        // still the user's.
-        self.capability_warning(ui);
-        ui.add_space(theme::SPACE_S);
-        // The recommended encoder pair for this machine. `Settings::restore_recommended` decides
-        // what moves (only values still at the portable default); this only asks it.
+    }
+
+    /// The recommended encoder pair for this machine. `Settings::restore_recommended` decides what
+    /// moves (only values still at the portable default); this only asks it.
+    fn recommended_card(&mut self, ui: &mut egui::Ui) {
         theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Recommended for this machine")
@@ -2309,28 +3377,47 @@ impl SettingsWindow {
     /// The capability warning rows for the draft's canvas and output. Nothing is shown while the
     /// adapter is unknown, and nothing blocks Apply.
     fn capability_warning(&mut self, ui: &mut egui::Ui) {
-        let rows = capability_rows(&self.draft, &self.facts);
-        if rows.is_empty() {
-            return;
-        }
-        for row in rows {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("\u{26a0}").color(theme::warn()));
-                ui.label(
-                    RichText::new(row)
-                        .font(theme::font_ui(theme::TYPE_MICRO))
-                        .color(theme::warn()),
-                );
-                // The model's reason names the evidence file; this opens the page that holds the
-                // whole matrix and every source.
-                ui.hyperlink_to(
-                    RichText::new("evidence")
-                        .font(theme::font_ui(theme::TYPE_MICRO))
-                        .color(theme::muted()),
-                    CAPABILITY_DOC_URL,
-                );
-            });
-        }
+        let warnings = capability_warnings(&self.draft, &self.facts);
+        let width = ui.available_width();
+        // Reserve two short lines even with nothing to say: the verdict is recomputed from the
+        // draft every frame, and typing a size must not move the recommended card below it.
+        let slot_h = LINE_H * 2.0 + theme::SPACE_XS;
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, slot_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(width);
+                for warning in warnings {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("\u{26a0}").color(theme::warn()));
+                        let sentence = ui.add(
+                            egui::Label::new(
+                                RichText::new(&warning.sentence)
+                                    .font(theme::font_ui(theme::TYPE_MICRO))
+                                    .color(theme::warn()),
+                            )
+                            .wrap(),
+                        );
+                        sentence.on_hover_text(&warning.detail);
+                        let details = ui.label(
+                            RichText::new("Details")
+                                .font(theme::font_ui(theme::TYPE_MICRO))
+                                .color(theme::muted())
+                                .underline(),
+                        );
+                        details.on_hover_text(&warning.detail);
+                        // The model's reason names the evidence file; this opens the page that
+                        // holds the whole matrix and every source.
+                        ui.hyperlink_to(
+                            RichText::new("evidence")
+                                .font(theme::font_ui(theme::TYPE_MICRO))
+                                .color(theme::muted()),
+                            CAPABILITY_DOC_URL,
+                        );
+                    });
+                }
+            },
+        );
     }
 
     /// The one recommended action: `Settings::restore_recommended` on the draft. Disabled, with the
@@ -4746,7 +5833,7 @@ mod a11y_tests {
         stop("", "tab.recording", "Recording", Role::Tab),
         stop("", "tab.video", "Video", Role::Tab),
         stop("", "tab.audio", "Audio", Role::Tab),
-        stop("", "tab.more", "More settings tabs", Role::Tab),
+        stop("", "tab.home", "Home", Role::Tab),
         stop("", "pending.rows", "Pending change rows", Role::Button),
         stop("", "pending.show", "Show pending changes", Role::Button),
         stop(
@@ -5351,6 +6438,56 @@ mod recommendation_tests {
         assert!(capability_rows(&Settings::default(), &HardwareFacts::unknown()).is_empty());
     }
 
+    /// The form shows one readable sentence, combines identical canvas/output verdicts, and keeps
+    /// the raw model text (paths, backticks, experiment) behind the `Details` hover.
+    #[test]
+    fn warnings_are_one_sentence_and_deduplicated() {
+        let facts = nvenc();
+        let mut draft = Settings::recommended(&facts);
+        draft.stream.encoder.encoder = "libx264".into();
+        draft.stream.encoder.preset = "veryfast".into();
+        draft.record.same_as_stream = true;
+        draft.video.base_width = 2560;
+        draft.video.base_height = 1440;
+        draft.video.output_width = 2560;
+        draft.video.output_height = 1440;
+
+        let warnings = capability_warnings(&draft, &facts);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            warnings[0].sentence,
+            "Canvas and output: 1440p60 with x264 will compete with the game for the CPU"
+        );
+        assert!(!warnings[0].sentence.contains('`'));
+        assert!(!warnings[0].sentence.contains("tools/"));
+        assert!(!warnings[0].sentence.contains("ESTIMATE"));
+        assert!(!warnings[0].sentence.contains("APP-ERIC.md"));
+        // The full citation and the experiment still exist, but only on hover.
+        assert!(
+            warnings[0].detail.contains("ESTIMATE"),
+            "{}",
+            warnings[0].detail
+        );
+        assert!(
+            warnings[0].detail.contains("APP-ERIC.md"),
+            "{}",
+            warnings[0].detail
+        );
+
+        // A different output size is a different verdict and must stay its own row.
+        draft.video.output_width = 3840;
+        draft.video.output_height = 2160;
+        let warnings = capability_warnings(&draft, &facts);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].sentence.starts_with("Canvas: 1440p60 "));
+        assert!(warnings[1].sentence.starts_with("Output: 4K60 "));
+
+        // The recommendation is quiet, and so is an unprobed machine.
+        let recommended = Settings::recommended(&facts);
+        assert!(capability_warnings(&recommended, &facts).is_empty());
+        assert!(capability_warnings(&Settings::default(), &HardwareFacts::unknown()).is_empty());
+    }
+
     /// The header's count, singular included, and the list behind it.
     #[test]
     fn the_summary_counts_and_lists_the_differences() {
@@ -5488,5 +6625,188 @@ mod recommendation_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    fn rail_tabs() -> Vec<Tab> {
+        RAIL.iter()
+            .flat_map(|group| group.items.iter().copied())
+            .collect()
+    }
+
+    /// The mapping test the redesign asked for: each old horizontal tab still has exactly one rail
+    /// item. A rename or a removed item fails here instead of orphaning a page.
+    #[test]
+    fn every_old_tab_is_reachable_from_exactly_one_rail_item() {
+        let items = rail_tabs();
+        for old in OLD_TABS {
+            assert_eq!(
+                items.iter().filter(|tab| *tab == old).count(),
+                1,
+                "{old:?} is not reachable from the rail"
+            );
+        }
+        // Every page in the order is in the rail too, and nothing appears twice.
+        for tab in TAB_ORDER {
+            assert_eq!(
+                items.iter().filter(|item| *item == tab).count(),
+                1,
+                "{tab:?} must appear once"
+            );
+        }
+        assert_eq!(items.len(), TAB_ORDER.len());
+        assert_eq!(items.first(), Some(&Tab::Home));
+    }
+
+    /// The alignment contract: the rail width, its icon column, the form label column and the
+    /// control column are named constants, and the label's x is derived from the icon column (no
+    /// literal x at a call site).
+    #[test]
+    fn rail_and_form_columns_are_named_constants() {
+        assert_eq!(RAIL_W, 240.0);
+        assert_eq!(RAIL_ICON_W, theme::icon_column());
+        assert_eq!(LABEL_W, 168.0);
+        assert_eq!(CONTROL_X, LABEL_W + theme::SPACE_L);
+        assert_eq!(RAIL_LABEL_X, RAIL_INSET + RAIL_ICON_W + ICON_LABEL_GAP);
+        assert_eq!(ICON_LABEL_GAP, 8.0);
+    }
+
+    /// The one centring rule every button goes through. With or without an icon, the content group
+    /// has equal margins, and an icon keeps exactly one fixed 8 pt gap before the label.
+    #[test]
+    fn button_content_is_centred_as_one_group() {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(10.0, 10.0),
+            egui::vec2(140.0, theme::control_height()),
+        );
+        let text_w = 46.0;
+        let (icon, label) = button_content_x(rect, true, text_w, RAIL_ICON_W, ICON_LABEL_GAP);
+        let icon = icon.expect("an icon button has an icon left");
+        assert!((label - (icon + RAIL_ICON_W + ICON_LABEL_GAP)).abs() < 0.01);
+        let left_margin = icon - rect.left();
+        let right_margin = rect.right() - (label + text_w);
+        assert!(
+            (left_margin - right_margin).abs() < 0.01,
+            "icon + label group is off-centre: {left_margin} vs {right_margin}"
+        );
+
+        // No icon: the label alone is centred, by the same function.
+        let (none, label) = button_content_x(rect, false, text_w, RAIL_ICON_W, ICON_LABEL_GAP);
+        assert!(none.is_none());
+        assert!(((label - rect.left()) - (rect.right() - (label + text_w))).abs() < 0.01);
+    }
+
+    /// The Home cards are built from the live draft and facts. Change a value and the card must
+    /// change; a hard-coded example fails this.
+    #[test]
+    fn home_cards_read_the_live_settings() {
+        let mut draft = Settings::default();
+        draft.video.base_width = 2560;
+        draft.video.base_height = 1440;
+        draft.video.fps = 30;
+        draft.stream.service = "YouTube".into();
+        draft.stream.encoder.encoder = "hevc_nvenc".into();
+        draft.stream.encoder.rate_control = RateControl::Cbr;
+        draft.stream.encoder.bitrate_kbps = 9000;
+        draft.record.format = RecordingFormat::Mov;
+        draft.audio.desktop_device = Some("Speakers (Realtek)".into());
+        draft.audio.mic_enabled = false;
+        draft.ui.check_updates = false;
+        draft.record.folder = std::path::PathBuf::from("D:\\Clips");
+        let facts = HardwareFacts::unknown();
+        let cards = home_cards(&draft, &facts);
+        let row = |title: &str, label: &str| {
+            cards
+                .iter()
+                .find(|card| card.title == title)
+                .and_then(|card| card.rows.iter().find(|row| row.label == label))
+                .map(|row| row.value.clone())
+                .unwrap_or_else(|| panic!("{title} · {label} is missing"))
+        };
+        assert_eq!(row("Hardware", "GPU"), "Not probed yet");
+        assert_eq!(row("Hardware", "Capability"), "Not measured yet");
+        assert_eq!(row("Output", "Canvas"), "2560 × 1440 · 30 fps");
+        assert!(row("Output", "Stream").contains("YouTube"));
+        assert!(row("Output", "Recording").starts_with("MOV"));
+        assert_eq!(row("Audio", "Desktop"), "Speakers (Realtek)");
+        assert_eq!(row("Audio", "Microphone"), "Off");
+        assert_eq!(row("Files & updates", "Updates"), "Manual only");
+        assert_eq!(row("Files & updates", "Recordings"), "D:\\Clips");
+
+        // A known machine fills the hardware card from `HardwareFacts`, not from the draft.
+        let facts = HardwareFacts {
+            nvenc: true,
+            adapter: "GPU: NVIDIA GeForce RTX 4070 Ti SUPER (Dx12)".into(),
+            vendor: ferrous_core::GpuVendor::Nvidia,
+        };
+        let cards = home_cards(&Settings::recommended(&facts), &facts);
+        let gpu = cards[0]
+            .rows
+            .iter()
+            .find(|row| row.label == "GPU")
+            .map(|row| row.value.clone())
+            .unwrap();
+        assert_eq!(gpu, "NVIDIA GeForce RTX 4070 Ti SUPER");
+        assert!(row_of(&cards, "Hardware", "Capability").contains("Ok"));
+        assert_eq!(row_of(&cards, "Hardware", "Encoder API"), "NVENC available");
+    }
+
+    fn row_of(cards: &[HomeCard], title: &str, label: &str) -> String {
+        cards
+            .iter()
+            .find(|card| card.title == title)
+            .and_then(|card| card.rows.iter().find(|row| row.label == label))
+            .map(|row| row.value.clone())
+            .unwrap_or_else(|| panic!("{title} · {label} is missing"))
+    }
+
+    /// Only the pages that declare real sections draw a sub-nav, and there are exactly two.
+    #[test]
+    fn subnav_only_appears_on_pages_that_declare_sections() {
+        let declared: Vec<Tab> = TAB_ORDER
+            .iter()
+            .copied()
+            .filter(|tab| !tab.sections().is_empty())
+            .collect();
+        assert_eq!(declared, vec![Tab::Recording, Tab::Video]);
+        assert_eq!(
+            Tab::Video.sections(),
+            &["Canvas", "Output", "Compositor", "Performance"]
+        );
+        assert_eq!(
+            Tab::Recording.sections(),
+            &["Recording", "Stream", "Replay"]
+        );
+        for tab in [
+            Tab::Home,
+            Tab::General,
+            Tab::Stream,
+            Tab::Audio,
+            Tab::Hotkeys,
+            Tab::Link,
+            Tab::Advanced,
+        ] {
+            assert!(tab.sections().is_empty(), "{tab:?} must not add a sub-nav");
+        }
+    }
+
+    /// A search jump or a pending-row click must open the section that actually draws the control.
+    #[test]
+    fn a_jump_opens_the_section_that_holds_the_field() {
+        assert_eq!(Tab::Video.section_for_path("video.base_width"), Some(0));
+        assert_eq!(Tab::Video.section_for_path("video.output_width"), Some(1));
+        assert_eq!(Tab::Video.section_for_path("video.renderer"), Some(2));
+        assert_eq!(Tab::Video.section_for_path("video.gpu_preview"), Some(3));
+        assert_eq!(Tab::Recording.section_for_path("record.folder"), Some(0));
+        assert_eq!(
+            Tab::Recording.section_for_path("record.encoder.encoder"),
+            Some(1)
+        );
+        assert_eq!(Tab::Recording.section_for_path("replay.seconds"), Some(2));
+        assert_eq!(Tab::General.section_for_path("ui.theme"), None);
     }
 }
