@@ -148,8 +148,9 @@ enum PointerNeed {
 /// rides the next sampled frame (it does not escalate the rate — chasing every widget crossing
 /// would recreate the 30-60 Hz repaint this exists to stop); `hover_changed` is passed for the
 /// decision's diagnostics and the tests. A drag is immediate; a visible cursor tracker gets 20 Hz;
-/// otherwise the window polls at 20 Hz unless its measured frame gap is already shorter than 40 ms
-/// (a live preview, a hover animation, Eric) — those frames sample the pointer anyway.
+/// otherwise the window polls at 20 Hz unless its **last** frame started less than 40 ms ago (a
+/// live preview, a hover animation, Eric) — that frame already sampled the pointer and the next
+/// one is close behind. A still window's last frame is old, so it falls through to the poll.
 ///
 /// A tooltip's deadline needs no input here: egui schedules it itself
 /// (`containers/tooltip.rs`, `request_repaint_after_secs(time_til_tooltip)`), so the tooltip frame
@@ -159,19 +160,21 @@ fn pointer_need(
     hover_changed: bool,
     dragging: bool,
     tracking: bool,
-    frame_gap: Duration,
+    since_frame: Duration,
     poll_wait: Duration,
 ) -> PointerNeed {
     if dragging {
         return PointerNeed::Now;
     }
-    if tracking && frame_gap >= Duration::from_millis(POINTER_TRACK_MS) {
+    if tracking && since_frame >= Duration::from_millis(POINTER_TRACK_MS) {
         return PointerNeed::After(POINTER_TRACK_MS);
     }
-    // A frame is already coming sooner than the poll: it samples the pointer. This is what makes
-    // a moving pointer free on a live preview (30 fps), during hover animations and with Eric on
-    // screen (60 fps). A still window has a large measured gap and falls through to the poll.
-    if frame_gap < Duration::from_millis(POINTER_SUPPRESS_MS) {
+    // A frame started less than 40 ms ago: a live preview (30 fps), a hover animation or Eric's
+    // 60 fps frames are delivering the pointer. A still window's last frame is older and falls
+    // through. This must be "time since the last frame", not the historic frame gap: with the gap,
+    // one fast pair of frames (startup, a tooltip) suppressed the poll until something else drew,
+    // which is exactly the 2-3 redraws/s a real sweep measured before this fix.
+    if since_frame < Duration::from_millis(POINTER_SUPPRESS_MS) {
         return PointerNeed::None;
     }
     // A hover change is drawn by the poll frame that samples it; it never asks for an extra one.
@@ -226,6 +229,18 @@ impl FramePace {
         Duration::from_nanos(self.frame_gap.load(Ordering::Relaxed))
     }
 
+    /// Time since the frame that is currently being drawn started (`Duration::MAX` before the
+    /// first frame). The pointer hook uses this, not [`Self::frame_gap`]: a still window must poll
+    /// even if some earlier pair of frames happened to land 16 ms apart.
+    fn since_last_frame(&self) -> Duration {
+        let last = self.last.load(Ordering::Relaxed);
+        if last == 0 {
+            Duration::MAX
+        } else {
+            Duration::from_nanos(self.now_nanos().saturating_sub(last))
+        }
+    }
+
     /// The preview publication serial the last drawn frame made available to egui.
     fn drawn_preview(&self) -> u64 {
         self.drawn_preview.load(Ordering::Relaxed)
@@ -275,7 +290,7 @@ impl FramePace {
             self.pointer_hover.load(Ordering::Relaxed),
             self.pointer_down.load(Ordering::Relaxed),
             self.pointer_tracking.load(Ordering::Relaxed),
-            self.frame_gap(),
+            self.since_last_frame(),
             poll_wait,
         );
         match need {
